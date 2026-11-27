@@ -64,6 +64,8 @@ pub struct VmSpec {
     pub shader_cache_dir: String,
     /// Whether to disable hardware video decoding with the manifest property.
     pub disable_video_decode: bool,
+    /// Vulkan GPU to hand the guest, as `VID:DID`, or empty for the host default.
+    pub gpu_select: String,
 }
 
 /// Fully rendered QEMU invocation.
@@ -339,6 +341,19 @@ fn environment(spec: &VmSpec, engine: &str) -> BTreeMap<String, String> {
             );
         }
     }
+    // reims-ctl's device-select path: the bundled layer exposes the guest to
+    // one GPU even where several report identical VID:DID pairs. Without this
+    // the guest window can stay black or never open at all.
+    if spec.vm.graphics != GraphicsMode::SvgaSafe {
+        env.insert(
+            String::from("VK_LOADER_LAYERS_ENABLE"),
+            String::from("VK_LAYER_REIMS_gpu_select"),
+        );
+        env.insert(String::from("VK_ADD_LAYER_PATH"), format!("{engine}/bin"));
+        if !spec.gpu_select.is_empty() {
+            env.insert(String::from("REIMS_GPU_SELECT"), spec.gpu_select.clone());
+        }
+    }
     if let (Some(name), Some(path)) = (
         &spec.manifest.va_driver_name,
         &spec.manifest.va_drivers_relpath,
@@ -399,6 +414,7 @@ mod tests {
             bridge_port: 8080,
             shader_cache_dir: String::from("../../cache/shaders/linux64"),
             disable_video_decode: false,
+            gpu_select: String::new(),
         }
     }
 
@@ -493,6 +509,34 @@ mod tests {
         let command = adapter.build(&input).expect("command");
         assert!(has_arg(&command, "Other.rom"));
         assert!(has_arg(&command, ",custom-video-disable"));
+    }
+
+    #[test]
+    fn gpu_select_enables_the_bundled_layer() {
+        let adapter = EngineAdapter::for_abi(1).expect("adapter");
+        let mut input = spec(HostOs::Windows, GraphicsMode::Reims);
+        input.gpu_select = String::from("10de:2204");
+        let command = adapter.build(&input).expect("command");
+        assert_eq!(
+            command
+                .env
+                .get("VK_LOADER_LAYERS_ENABLE")
+                .map(String::as_str),
+            Some("VK_LAYER_REIMS_gpu_select")
+        );
+        assert_eq!(
+            command.env.get("VK_ADD_LAYER_PATH").map(String::as_str),
+            Some("../../engines/linux64-master-abc/bin")
+        );
+        assert_eq!(
+            command.env.get("REIMS_GPU_SELECT").map(String::as_str),
+            Some("10de:2204")
+        );
+
+        let safe = adapter
+            .build(&spec(HostOs::Windows, GraphicsMode::SvgaSafe))
+            .expect("safe command");
+        assert!(!safe.env.contains_key("VK_LOADER_LAYERS_ENABLE"));
     }
 
     #[test]

@@ -426,6 +426,18 @@ pub struct EngineRelease {
     pub url: String,
     /// macOS versions supported by this bundle.
     pub supported_macos_range: String,
+    /// Commit summaries since the previous engine build, if published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<String>,
+    /// UTC timestamp of this engine build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_at: Option<String>,
+    /// Pinned `reims-vgpu` revision recorded in the index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    /// Pinned QEMU fork revision recorded in the index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qemu_revision: Option<String>,
 }
 
 impl Validate for EngineRelease {
@@ -494,6 +506,13 @@ pub struct Settings {
     pub bridge_port: u16,
     /// TCP port of the local QMP socket.
     pub qmp_port: u16,
+    /// Vulkan GPU to give the guest, as `VID:DID` (for example `10de:2204`).
+    ///
+    /// Empty leaves the host's Vulkan loader to choose. When set, the bundled
+    /// `VkLayer_reims_gpu_select` layer is enabled for QEMU, which is the only
+    /// reliable way to pick one GPU when several report identical IDs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gpu_select: String,
 }
 
 impl Settings {
@@ -504,6 +523,7 @@ impl Settings {
             channel: Channel::for_host(os),
             bridge_port: 8080,
             qmp_port: 4444,
+            gpu_select: String::new(),
         }
     }
 }
@@ -978,6 +998,10 @@ mod tests {
             archive_size: 1,
             url: String::from("https://example.invalid/engine.tar.zst"),
             supported_macos_range: String::from("26.4+"),
+            changelog: None,
+            built_at: None,
+            source_revision: None,
+            qemu_revision: None,
         };
         let index = EngineIndex {
             schema_version: INDEX_SCHEMA_VERSION,
