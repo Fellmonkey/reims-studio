@@ -1,0 +1,214 @@
+//! Host tuning that the upstream install scripts apply, surfaced as explicit
+//! actions in the launcher. Elevation is unavoidable here: a GUI application
+//! cannot write sysctl, udev rules or Windows optional features as a normal
+//! user. Each action shows the exact command it runs.
+
+use std::path::Path;
+use std::process::Command;
+
+use reims_core::contracts::HostOs;
+
+/// One host-side fix, computed from the current machine state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostFix {
+    /// Short name shown in the UI.
+    pub title: String,
+    /// Why the fix matters, and what happens after it.
+    pub detail: String,
+    /// Command run with elevated privileges.
+    pub command: String,
+    /// Whether the desired state is already present.
+    pub done: bool,
+}
+
+const UDEV_RULE: &str = "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{bDeviceClass}!=\"09\", GROUP=\"kvm\", MODE=\"0664\", TAG+=\"uaccess\"";
+const UDEV_FILE: &str = "/etc/udev/rules.d/70-reims-ctl-usb.rules";
+const MIN_TTL_FILE: &str = "/sys/kernel/mm/lru_gen/min_ttl_ms";
+const MIN_TTL_TMPFILES: &str = "w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0";
+
+/// The `vm.max_map_count` at which an NVIDIA GPU stops copying a guest of
+/// `memory_mib`, and the power-of-two value to raise it to (upstream's rule).
+pub fn map_count_target(memory_mib: u64) -> (u64, u64) {
+    let want = memory_mib.saturating_mul(256).saturating_add(24_576);
+    (want, want.next_power_of_two().max(1 << 20))
+}
+
+/// Host fixes for this OS, in the order the upstream scripts handle them.
+pub fn fixes(os: HostOs, memory_mib: u64) -> Vec<HostFix> {
+    match os {
+        HostOs::Windows => vec![whpx_fix()],
+        HostOs::Linux => linux_fixes(memory_mib),
+        #[allow(unreachable_patterns, reason = "future host operating systems")]
+        _ => Vec::new(),
+    }
+}
+
+fn whpx_fix() -> HostFix {
+    let state = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform'\").InstallState",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok()
+        });
+    let done = state == Some(1);
+    // Only this step is elevated; Windows asks for administrator rights and
+    // the feature takes effect at the next restart.
+    let inner = "try { Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart -ErrorAction Stop | Out-Null; exit 0 } catch { exit 1 }";
+    let command = format!(
+        "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command','{inner}' | Out-Null"
+    );
+    HostFix {
+        title: String::from("Windows Hypervisor Platform"),
+        detail: if done {
+            String::from("Already enabled. VMs run on WHPX.")
+        } else {
+            String::from("Windows will ask for administrator rights; restart after enabling.")
+        },
+        command,
+        done,
+    }
+}
+
+fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
+    let mut out = Vec::new();
+
+    let udmabuf_exists = Path::new("/dev/udmabuf").exists();
+    out.push(HostFix {
+        title: String::from("Load udmabuf"),
+        detail: String::from(
+            "The guest's memory reaches the GPU through /dev/udmabuf; without it the guest can crash at 4K.",
+        ),
+        command: String::from(
+            "modprobe udmabuf && printf 'udmabuf\\n' > /etc/modules-load.d/reims-studio.conf",
+        ),
+        done: udmabuf_exists,
+    });
+
+    let kvm_ok = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok();
+    if !kvm_ok {
+        out.push(HostFix {
+            title: String::from("Add this user to kvm"),
+            detail: String::from("Log in again after this change for /dev/kvm access."),
+            command: String::from("usermod -aG kvm \"$USER\""),
+            done: false,
+        });
+    }
+
+    let (want, raise) = map_count_target(memory_mib);
+    let maps = std::fs::read_to_string("/proc/sys/vm/max_map_count")
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if maps < want {
+        out.push(HostFix {
+            title: String::from("Raise vm.max_map_count"),
+            detail: format!(
+                "Current {maps}, want at least {want}: on an NVIDIA GPU the guest's views are otherwise copied."
+            ),
+            command: format!(
+                "sysctl -w vm.max_map_count={raise} && printf 'vm.max_map_count={raise}\\n' > /etc/sysctl.d/99-reims-studio.conf"
+            ),
+            done: false,
+        });
+    }
+
+    let min_ttl = std::fs::read_to_string(MIN_TTL_FILE)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if min_ttl > 0 {
+        out.push(HostFix {
+            title: String::from("Disable MGLRU thrashing guard"),
+            detail: format!(
+                "min_ttl_ms is {min_ttl}: the kernel can kill QEMU with RAM still free. 0 turns the guard off."
+            ),
+            command: format!(
+                "printf 0 > {MIN_TTL_FILE} && printf '{MIN_TTL_TMPFILES}\\n' > /etc/tmpfiles.d/reims-studio-min-ttl.conf"
+            ),
+            done: false,
+        });
+    }
+
+    let rule_present = std::fs::read_to_string(UDEV_FILE)
+        .is_ok_and(|text| text.lines().any(|line| line.trim() == UDEV_RULE));
+    if !rule_present {
+        out.push(HostFix {
+            title: String::from("USB passthrough rule"),
+            detail: String::from(
+                "Lets QEMU open the host's USB devices without root; relog or replug applies it.",
+            ),
+            command: format!(
+                "printf '# reims-studio: USB devices for VMs\\n%s\\n' '{UDEV_RULE}' > {UDEV_FILE} && udevadm control --reload && udevadm trigger --subsystem-match=usb"
+            ),
+            done: false,
+        });
+    }
+    out
+}
+
+/// Runs one fix, asking the desktop's privilege helper for elevation.
+pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
+    if fix.done {
+        return Ok(String::from("Already applied."));
+    }
+    let mut command = if os == HostOs::Windows {
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-Command", &fix.command]);
+        command
+    } else {
+        // pkexec shows a graphical prompt; `sudo` without one cannot work
+        // from a GUI process. Fall back only for environments with askpass.
+        let helper = if which("pkexec") { "pkexec" } else { "sudo" };
+        let mut command = Command::new(helper);
+        command.args(["sh", "-c", &fix.command]);
+        command
+    };
+    let output = command
+        .output()
+        .map_err(|error| format!("cannot start {}: {error}", fix.title))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        Err(format!(
+            "{} failed: {}",
+            fix.title,
+            if detail.trim().is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                detail.trim().to_owned()
+            }
+        ))
+    }
+}
+
+fn which(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_count_uses_the_upstream_rule() {
+        let (want, raise) = map_count_target(8192);
+        assert_eq!(want, 8192 * 256 + 24_576);
+        assert!(raise >= want);
+        assert!(raise.is_power_of_two());
+    }
+}
