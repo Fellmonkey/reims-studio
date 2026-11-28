@@ -1,10 +1,9 @@
 //! Core contracts and runtime primitives for Reims Studio.
 //!
 //! The launcher treats every on-disk file as a versioned contract. The engine
-//! bundle supplies `manifest.json`; the release supplies `index.json` and
-//! `signatures.json`; the user supplies `settings.toml` and `vm.toml`. Rust
-//! code validates these files before use and never hardcodes firmware,
-//! kext or device property names.
+//! bundle supplies `manifest.json`; the release supplies `index.json`; the
+//! user supplies `settings.toml` and `vm.toml`. Archive digests come from the
+//! index and firmware is produced by the bundled `reims-util` at setup time.
 //!
 //! # Quick start
 //!

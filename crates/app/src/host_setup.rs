@@ -11,6 +11,8 @@ use reims_core::contracts::HostOs;
 /// One host-side fix, computed from the current machine state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostFix {
+    /// Doctor finding this fix belongs to.
+    pub code: &'static str,
     /// Short name shown in the UI.
     pub title: String,
     /// Why the fix matters, and what happens after it.
@@ -19,11 +21,24 @@ pub struct HostFix {
     pub command: String,
     /// Whether the desired state is already present.
     pub done: bool,
+    /// Whether a restart is needed after the command succeeds.
+    pub restart: bool,
+}
+
+/// Hides the console for child processes started from a GUI application.
+pub(crate) fn no_console_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    let _ = command;
 }
 
 const UDEV_RULE: &str = "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{bDeviceClass}!=\"09\", GROUP=\"kvm\", MODE=\"0664\", TAG+=\"uaccess\"";
 const UDEV_FILE: &str = "/etc/udev/rules.d/70-reims-ctl-usb.rules";
-const MIN_TTL_FILE: &str = "/sys/kernel/mm/lru_gen/min_ttl_ms";
+pub const MIN_TTL_FILE: &str = "/sys/kernel/mm/lru_gen/min_ttl_ms";
 const MIN_TTL_TMPFILES: &str = "w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0";
 
 /// The `vm.max_map_count` at which an NVIDIA GPU stops copying a guest of
@@ -44,12 +59,14 @@ pub fn fixes(os: HostOs, memory_mib: u64) -> Vec<HostFix> {
 }
 
 fn whpx_fix() -> HostFix {
-    let state = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "(Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform'\").InstallState",
-        ])
+    let mut probe = Command::new("powershell.exe");
+    probe.args([
+        "-NoProfile",
+        "-Command",
+        "(Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform'\").InstallState",
+    ]);
+    no_console_window(&mut probe);
+    let state = probe
         .output()
         .ok()
         .filter(|output| output.status.success())
@@ -67,6 +84,7 @@ fn whpx_fix() -> HostFix {
         "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command','{inner}' | Out-Null"
     );
     HostFix {
+        code: "whpx",
         title: String::from("Windows Hypervisor Platform"),
         detail: if done {
             String::from("Already enabled. VMs run on WHPX.")
@@ -75,6 +93,7 @@ fn whpx_fix() -> HostFix {
         },
         command,
         done,
+        restart: true,
     }
 }
 
@@ -83,6 +102,7 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
 
     let udmabuf_exists = Path::new("/dev/udmabuf").exists();
     out.push(HostFix {
+        code: "udmabuf",
         title: String::from("Load udmabuf"),
         detail: String::from(
             "The guest's memory reaches the GPU through /dev/udmabuf; without it the guest can crash at 4K.",
@@ -91,6 +111,7 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
             "modprobe udmabuf && printf 'udmabuf\\n' > /etc/modules-load.d/reims-studio.conf",
         ),
         done: udmabuf_exists,
+        restart: false,
     });
 
     let kvm_ok = std::fs::OpenOptions::new()
@@ -100,10 +121,12 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
         .is_ok();
     if !kvm_ok {
         out.push(HostFix {
+            code: "kvm",
             title: String::from("Add this user to kvm"),
             detail: String::from("Log in again after this change for /dev/kvm access."),
             command: String::from("usermod -aG kvm \"$USER\""),
             done: false,
+            restart: false,
         });
     }
 
@@ -114,6 +137,7 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
         .unwrap_or(0);
     if maps < want {
         out.push(HostFix {
+            code: "vm.max_map_count",
             title: String::from("Raise vm.max_map_count"),
             detail: format!(
                 "Current {maps}, want at least {want}: on an NVIDIA GPU the guest's views are otherwise copied."
@@ -122,6 +146,7 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
                 "sysctl -w vm.max_map_count={raise} && printf 'vm.max_map_count={raise}\\n' > /etc/sysctl.d/99-reims-studio.conf"
             ),
             done: false,
+            restart: false,
         });
     }
 
@@ -131,6 +156,7 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
         .unwrap_or(0);
     if min_ttl > 0 {
         out.push(HostFix {
+            code: "lru_gen min_ttl_ms",
             title: String::from("Disable MGLRU thrashing guard"),
             detail: format!(
                 "min_ttl_ms is {min_ttl}: the kernel can kill QEMU with RAM still free. 0 turns the guard off."
@@ -139,13 +165,13 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
                 "printf 0 > {MIN_TTL_FILE} && printf '{MIN_TTL_TMPFILES}\\n' > /etc/tmpfiles.d/reims-studio-min-ttl.conf"
             ),
             done: false,
+            restart: false,
         });
     }
 
-    let rule_present = std::fs::read_to_string(UDEV_FILE)
-        .is_ok_and(|text| text.lines().any(|line| line.trim() == UDEV_RULE));
-    if !rule_present {
+    if !udev_rule_present() {
         out.push(HostFix {
+            code: "usb",
             title: String::from("USB passthrough rule"),
             detail: String::from(
                 "Lets QEMU open the host's USB devices without root; relog or replug applies it.",
@@ -154,9 +180,62 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
                 "printf '# reims-studio: USB devices for VMs\\n%s\\n' '{UDEV_RULE}' > {UDEV_FILE} && udevadm control --reload && udevadm trigger --subsystem-match=usb"
             ),
             done: false,
+            restart: false,
         });
     }
     out
+}
+
+/// Whether upstream's USB passthrough rule is installed.
+pub fn udev_rule_present() -> bool {
+    std::fs::read_to_string(UDEV_FILE)
+        .is_ok_and(|text| text.lines().any(|line| line.trim() == UDEV_RULE))
+}
+
+/// The name of the node's owning group, for the Doctor's /dev/udmabuf hint.
+pub fn group_name(meta: &std::fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let gid = meta.gid().to_string();
+        std::fs::read_to_string("/etc/group")
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let mut fields = line.split(':');
+                    let name = fields.next()?;
+                    fields.next()?;
+                    (fields.next()? == gid).then(|| name.to_owned())
+                })
+            })
+            .or(Some(gid))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Restarts the host after a fix that needs it. Windows asks for elevation
+/// again: a restart must never happen silently.
+pub fn restart_host(os: HostOs) -> Result<(), String> {
+    let command = if os == HostOs::Windows {
+        String::from(
+            "Start-Process shutdown.exe -Verb RunAs -ArgumentList '/r','/t','10','/c','Reims Studio: applying host settings' | Out-Null",
+        )
+    } else {
+        String::from("reboot")
+    };
+    let fix = HostFix {
+        code: "restart",
+        title: String::from("Restart PC"),
+        detail: String::from("Restart so the new host settings take effect."),
+        command,
+        done: false,
+        restart: false,
+    };
+    apply(os, &fix).map(|_| ())
 }
 
 /// Runs one fix, asking the desktop's privilege helper for elevation.
@@ -176,6 +255,7 @@ pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
         command.args(["sh", "-c", &fix.command]);
         command
     };
+    no_console_window(&mut command);
     let output = command
         .output()
         .map_err(|error| format!("cannot start {}: {error}", fix.title))?;

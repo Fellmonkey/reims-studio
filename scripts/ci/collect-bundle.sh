@@ -51,7 +51,10 @@ fi
 # way upstream install-ctl.sh does it. Windows hosts do not run arm64 VMs, so
 # only the Linux bundle needs the extra binary.
 if [[ "${RUNNER_OS:-}" == "Linux" ]] && command -v cargo >/dev/null 2>&1; then
-  (cd "$root" && cargo build --release --locked -p reims-ctl)
+  # reims-ctl is its own Cargo workspace, not a member of reims-vgpu's: -p
+  # cannot see it. Build its manifest directly into the engine target dir.
+  CARGO_TARGET_DIR="$root/target" \
+    cargo build --release --locked --manifest-path "$root/crates/reims-ctl/Cargo.toml"
   cp "$root/target/release/reims-ctl" "$root/bundle/bin/"
 fi
 

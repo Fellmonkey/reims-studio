@@ -107,6 +107,9 @@ pub fn check(portable_root: &Path, require_archive: bool) -> Result<CheckReport,
         shader_cache_dir: String::from("../../cache/shaders/default"),
         disable_video_decode: false,
         gpu_select: settings.gpu_select.clone(),
+        gpu_ids: None,
+        gpu_driver_file: None,
+        guest_share: None,
     };
     let command = adapter.build(&spec).map_err(|error| error.to_string())?;
     Ok(CheckReport {

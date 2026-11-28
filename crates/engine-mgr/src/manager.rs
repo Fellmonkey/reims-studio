@@ -48,20 +48,6 @@ pub enum EngineError {
     /// The archive format is invalid.
     #[error("invalid engine archive: {0}")]
     InvalidArchive(String),
-    /// The engine does not support the requested macOS version.
-    #[error("engine supports {range}, not {version}")]
-    UnsupportedMacos {
-        /// Declared support range.
-        range: String,
-        /// Requested version.
-        version: String,
-    },
-    /// The DMG audit reported High or Critical anomalies.
-    #[error("DMG audit blocked the image: {}", .0.join("; "))]
-    DmgAudit(Vec<String>),
-    /// A chunk signature could not be decoded.
-    #[error("invalid chunk signature: {0}")]
-    InvalidSignature(String),
 }
 
 /// Returns the first release matching host and channel.
@@ -77,47 +63,6 @@ pub fn select_release(index: &EngineIndex, os: HostOs, channel: Channel) -> Opti
         .engines
         .iter()
         .find(|release| release.os == os && release.channel == channel)
-}
-
-/// Returns true when `range` from `index.json` contains `version`.
-///
-/// Supported forms are `26.4+` and `26.4-27.9`.
-///
-/// # Errors
-///
-/// Returns [`EngineError::UnsupportedMacos`] when either value cannot be parsed.
-pub fn supports_macos(range: &str, version: &str) -> Result<bool, EngineError> {
-    let requested = parse_version(version)?;
-    let supported = if let Some(minimum) = range.strip_suffix('+') {
-        let minimum = parse_version(minimum)?;
-        requested >= minimum
-    } else if let Some((minimum, maximum)) = range.split_once('-') {
-        let minimum = parse_version(minimum)?;
-        let maximum = parse_version(maximum)?;
-        requested >= minimum && requested <= maximum
-    } else {
-        let exact = parse_version(range)?;
-        requested == exact
-    };
-    Ok(supported)
-}
-
-fn parse_version(value: &str) -> Result<(u32, u32), EngineError> {
-    let (major, minor) = value
-        .split_once('.')
-        .ok_or_else(|| EngineError::UnsupportedMacos {
-            range: value.to_owned(),
-            version: value.to_owned(),
-        })?;
-    let major = major.parse().map_err(|_| EngineError::UnsupportedMacos {
-        range: value.to_owned(),
-        version: value.to_owned(),
-    })?;
-    let minor = minor.parse().map_err(|_| EngineError::UnsupportedMacos {
-        range: value.to_owned(),
-        version: value.to_owned(),
-    })?;
-    Ok((major, minor))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -239,15 +184,6 @@ mod tests {
             verify_archive(&path, &"0".repeat(64)),
             Err(EngineError::HashMismatch { .. })
         ));
-    }
-
-    #[test]
-    fn macos_ranges_are_checked() {
-        assert!(supports_macos("26.4+", "27.1").expect("range"));
-        assert!(!supports_macos("26.4+", "26.3").expect("range"));
-        assert!(supports_macos("26.4-27.9", "27.0").expect("range"));
-        assert!(!supports_macos("26.4-27.9", "28.0").expect("range"));
-        assert!(supports_macos("26.4", "26.4").expect("range"));
     }
 
     #[test]

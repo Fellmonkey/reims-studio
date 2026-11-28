@@ -5,12 +5,10 @@ use iced::{Element, Length, Theme};
 use shadcn_iced::Mode;
 use shadcn_iced::button as si_button;
 
-use reims_core::contracts::HostOs;
-
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
 use crate::ui::widgets::field;
-use crate::{Channel, Message, Studio, catalog, host_setup};
+use crate::{Channel, Message, Studio, catalog};
 
 /// Renders the settings screen.
 pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme> {
@@ -46,10 +44,14 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
         );
     }
 
-    let memory = studio.ram.parse::<u64>().unwrap_or(8192);
-    let fixes = host_setup::fixes(HostOs::current(), memory);
     let mut fix_items: Vec<iced::Element<'_, Message, Theme>> = Vec::new();
-    for (index, fix) in fixes.iter().enumerate() {
+    if studio.host_fixes.is_empty() {
+        fix_items.push(t::muted(
+            theme,
+            "Run host checks in setup to see available fixes.",
+        ));
+    }
+    for (index, fix) in studio.host_fixes.iter().enumerate() {
         fix_items.push(
             iced::widget::column![
                 iced::widget::row![
@@ -141,6 +143,33 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
             ]
             .spacing(10)
             .into(),
+        ),
+        t::card_headed(
+            "Diagnostics",
+            "Host checks",
+            "Re-run from here",
+            match &studio.preflight {
+                Some(report) => {
+                    let mut items: Vec<iced::Element<'_, Message, Theme>> = Vec::new();
+                    for finding in &report.findings {
+                        let tone = match finding.level {
+                            reims_platform::preflight::Level::Ok => Tone::Success,
+                            reims_platform::preflight::Level::Warning => Tone::Warning,
+                            reims_platform::preflight::Level::Blocker => Tone::Error,
+                        };
+                        items.push(
+                            iced::widget::row![
+                                t::badge(finding.code, tone),
+                                t::body(theme, finding.message.clone())
+                            ]
+                            .spacing(8)
+                            .into(),
+                        );
+                    }
+                    t::scroll_box(column(items).spacing(6))
+                }
+                None => t::muted(theme, "No report yet. Press Re-run checks."),
+            },
         ),
         t::card_headed(
             "Host tuning",
