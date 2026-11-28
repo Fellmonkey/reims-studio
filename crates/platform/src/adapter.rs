@@ -66,6 +66,12 @@ pub struct VmSpec {
     pub disable_video_decode: bool,
     /// Vulkan GPU to hand the guest, as `VID:DID`, or empty for the host default.
     pub gpu_select: String,
+    /// Autodetected GPU IDs, for both loader device-select variables.
+    pub gpu_ids: Option<(u16, u16)>,
+    /// ICD manifest of that GPU, needed when two devices share their IDs.
+    pub gpu_driver_file: Option<String>,
+    /// Host folder with guest agent files, exposed as 9p `mount_tag=reims`.
+    pub guest_share: Option<String>,
 }
 
 /// Fully rendered QEMU invocation.
@@ -261,6 +267,13 @@ impl EngineAdapter {
             ));
         }
 
+        if let Some(share) = &spec.guest_share {
+            args.push(String::from("-fsdev"));
+            args.push(format!("local,id=reims,path={share},security_model=none"));
+            args.push(String::from("-device"));
+            args.push(String::from("virtio-9p-pci,fsdev=reims,mount_tag=reims"));
+        }
+
         args.push(String::from("-device"));
         args.push(format!("isa-applesmc,osk={APPLE_SMC_OSK}"));
         args.push(String::from("-qmp"));
@@ -353,6 +366,22 @@ fn environment(spec: &VmSpec, engine: &str) -> BTreeMap<String, String> {
         if !spec.gpu_select.is_empty() {
             env.insert(String::from("REIMS_GPU_SELECT"), spec.gpu_select.clone());
         }
+        if let Some((vendor, device)) = spec.gpu_ids {
+            // Upstream sets Mesa's variable and the loader's, in that order.
+            env.insert(
+                String::from("MESA_VK_DEVICE_SELECT"),
+                format!("{vendor:04x}:{device:04x}"),
+            );
+            env.insert(
+                String::from("VK_LOADER_DEVICE_SELECT"),
+                format!("{vendor:#06x}:{device:#06x}"),
+            );
+        }
+    }
+    if let Some(file) = &spec.gpu_driver_file {
+        // Loaders before 1.3.207 read VK_ICD_FILENAMES instead.
+        env.insert(String::from("VK_DRIVER_FILES"), file.clone());
+        env.insert(String::from("VK_ICD_FILENAMES"), file.clone());
     }
     if let (Some(name), Some(path)) = (
         &spec.manifest.va_driver_name,
@@ -415,6 +444,9 @@ mod tests {
             shader_cache_dir: String::from("../../cache/shaders/linux64"),
             disable_video_decode: false,
             gpu_select: String::new(),
+            gpu_ids: None,
+            gpu_driver_file: None,
+            guest_share: Some(String::from("guest")),
         }
     }
 
@@ -462,6 +494,7 @@ mod tests {
         ));
         assert!(has_arg(&command, "addr=0x7,streams=1"));
         assert!(has_arg(&command, "addr=0x8,streams=1,input-streams=1"));
+        assert!(has_arg(&command, "mount_tag=reims"));
         assert!(has_arg(&command, "isa-applesmc,osk="));
         assert!(has_arg(&command, "tcp:127.0.0.1:4444,server=on,wait=off"));
         assert_eq!(
@@ -537,6 +570,30 @@ mod tests {
             .build(&spec(HostOs::Windows, GraphicsMode::SvgaSafe))
             .expect("safe command");
         assert!(!safe.env.contains_key("VK_LOADER_LAYERS_ENABLE"));
+    }
+
+    #[test]
+    fn autodetected_gpu_sets_both_device_select_variables() {
+        let adapter = EngineAdapter::for_abi(1).expect("adapter");
+        let mut input = spec(HostOs::Windows, GraphicsMode::Reims);
+        input.gpu_ids = Some((0x10de, 0x2204));
+        input.gpu_driver_file = Some(String::from("/icd/nvidia.json"));
+        let command = adapter.build(&input).expect("command");
+        assert_eq!(
+            command.env.get("MESA_VK_DEVICE_SELECT").map(String::as_str),
+            Some("10de:2204")
+        );
+        assert_eq!(
+            command
+                .env
+                .get("VK_LOADER_DEVICE_SELECT")
+                .map(String::as_str),
+            Some("0x10de:0x2204")
+        );
+        assert_eq!(
+            command.env.get("VK_DRIVER_FILES").map(String::as_str),
+            Some("/icd/nvidia.json")
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use reims_core::contracts::{EngineIndex, EngineRelease, HostOs, Validate, load_json, parse_json};
@@ -78,10 +78,11 @@ fn cache(root: &Path, raw: &[u8]) -> Result<(), String> {
 ///
 /// Returns a network, hash or archive error and leaves the partial download
 /// in a `.part` file so a retry does not claim the archive is installed.
-pub fn install(
+pub fn install_with_cancel(
     root: &Path,
     engine: &EngineRelease,
     downloaded: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let cache = root.join("cache");
     std::fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
@@ -102,6 +103,9 @@ pub fn install(
     let mut buffer = [0_u8; 64 * 1024];
     downloaded.store(0, Ordering::Relaxed);
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(String::from("cancelled by user"));
+        }
         let read = reader
             .read(&mut buffer)
             .map_err(|error| format!("download read failed: {error}"))?;
@@ -266,7 +270,13 @@ mod tests {
             .find(|engine| engine.os == HostOs::current())
             .expect("host engine");
         let counter = Arc::new(AtomicU64::new(0));
-        install(directory.path(), &engine, counter.clone()).expect("install engine");
+        install_with_cancel(
+            directory.path(),
+            &engine,
+            counter.clone(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("install engine");
         assert!(counter.load(Ordering::Relaxed) > 0);
         let bundle = reims_engine_mgr::engine_dir(directory.path(), &engine.engine_id);
         assert!(bundle.join("manifest.json").exists());

@@ -20,6 +20,9 @@ fn vm_config(studio: &Studio) -> Option<reims_core::contracts::VmConfig> {
 pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme> {
     let engine =
         selected(studio).map_or_else(|| String::from("No engine selected."), catalog::line);
+    let log_page = studio
+        .log_page
+        .min(studio.logs.len().saturating_sub(crate::LOG_LINES));
     let verdict = studio.preflight.as_ref().map_or_else(
         || String::from("checks not run"),
         |report| {
@@ -28,10 +31,17 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                 .iter()
                 .filter(|f| f.level == reims_platform::preflight::Level::Blocker)
                 .count();
-            if blockers == 0 {
-                "host ready".to_string()
+            let warnings = report
+                .findings
+                .iter()
+                .filter(|f| f.level == reims_platform::preflight::Level::Warning)
+                .count();
+            if blockers > 0 {
+                format!("host has {blockers} blocker(s)")
+            } else if warnings > 0 {
+                format!("host ready with {warnings} warning(s)")
             } else {
-                "host has blockers".to_string()
+                "host ready".to_string()
             }
         },
     );
@@ -73,6 +83,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                     t::secondary("Stop VM", Message::StopVm),
                     t::secondary("VM status", Message::VmStatus),
                     t::secondary("Snapshot", Message::SnapshotVm),
+                    t::secondary("Re-run checks", Message::RunDoctor),
                 ]
                 .spacing(8),
                 if let Some(status) = &studio.vm_status {
@@ -124,19 +135,23 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
         ),
         t::card_headed(
             "Diagnostics",
-            "Engine log",
-            "Latest",
+            "Launcher log",
+            "Live",
             column![
-                t::scroll_box(text(studio.logs.page(studio.log_page, crate::LOG_LINES)).size(12.0)),
+                t::scroll_box(text(studio.logs.page(log_page, crate::LOG_LINES)).size(12.0)),
                 slider(
-                    0.0..=studio.logs.len().saturating_sub(1) as f32,
-                    studio.log_page as f32,
+                    0.0..=studio.logs.len().saturating_sub(crate::LOG_LINES) as f32,
+                    log_page as f32,
                     Message::LogPage,
                 ),
                 row![
                     t::secondary(
                         if studio.paused { "Resume" } else { "Pause" },
                         Message::Pause
+                    ),
+                    t::secondary(
+                        "Latest",
+                        Message::LogPage(studio.logs.len().saturating_sub(crate::LOG_LINES) as f32)
                     ),
                     t::secondary("Copy page", Message::CopyLogs),
                 ]

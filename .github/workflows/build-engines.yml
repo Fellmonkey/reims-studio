@@ -39,7 +39,7 @@ permissions:
 env:
   VGPU_REPO: https://github.com/steelbrain/reims-vgpu.git
   QEMU_REPO: https://github.com/steelbrain/qemu-reims-vgpu.git
-  VGPU_REF: ${{ vars.VGPU_REF || 'master' }}
+  VGPU_REF: ${{ vars.VGPU_REF || '3731afd9b13416a24f74ec27a90b3913aef2dcc0' }}
   # Upstream has no `reims-graphics` branch; the QEMU changes live on
   # `steelbrain/reims-vgpu`. Pin that branch's commit for reproducibility.
   QEMU_REF: ${{ vars.QEMU_REF || '1f6f4ea455370bd8f26cebf3de8304bb1fefb945' }}
@@ -61,7 +61,12 @@ jobs:
       - name: Clone the engine source for input comparison
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$VGPU_REF" "$VGPU_REPO" upstream/reims-vgpu
+          if [[ "$VGPU_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            git clone --filter=blob:none "$VGPU_REPO" upstream/reims-vgpu
+            git -C upstream/reims-vgpu checkout "$VGPU_REF"
+          else
+            git clone --depth 1 --branch "$VGPU_REF" "$VGPU_REPO" upstream/reims-vgpu
+          fi
 
       - name: Download the previous build state
         id: previous
@@ -146,6 +151,14 @@ jobs:
             -c rustfmt -c clippy --no-self-update
           rustup default $env:RUSTUP_TOOLCHAIN
 
+      - name: Free runner disk space
+        shell: pwsh
+        run: |
+          Get-ChildItem "$env:RUNNER_TEMP\reims-*" -Recurse -Force -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem 'C:\msys64\var\cache\pacman\pkg' -Filter '*.pkg.tar.zst' -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+
       - name: Check patch queue
         if: env.CHANNEL == 'patched'
         shell: bash
@@ -188,6 +201,18 @@ jobs:
           RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
           TARGET: x86_64-pc-windows-msvc
         run: bash scripts/ci/build-layer.sh
+
+      - name: Build reims-ctl (MSVC) for GPU probing
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $pwd 'target\reims-ctl-msvc'
+          cargo build --release --locked `
+            --manifest-path 'upstream/reims-vgpu/crates/reims-ctl/Cargo.toml'
+          $binary = Join-Path $env:CARGO_TARGET_DIR 'release\reims-ctl.exe'
+          if (-not (Test-Path $binary)) { throw 'reims-ctl.exe was not built' }
+          Copy-Item $binary 'upstream/reims-vgpu/bundle/bin/'
 
       - name: Embed UTF-8 and longPathAware manifests
         shell: pwsh

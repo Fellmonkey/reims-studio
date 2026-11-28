@@ -8,7 +8,7 @@ use iced::alignment::Horizontal;
 use iced::widget::{column, container, row, text};
 use iced::{Element, Length, Theme};
 use shadcn_iced::button as si_button;
-use shadcn_iced::prelude::{Icon, Mode};
+use shadcn_iced::prelude::{Icon, Mode, dialog};
 
 use crate::{Message, Stage, Studio};
 
@@ -50,11 +50,55 @@ pub fn view(studio: &Studio) -> Element<'_, Message, Theme> {
         Stage::Dashboard => frame(studio, theme, screens::dashboard::view(studio, theme)),
         Stage::Settings => frame(studio, theme, screens::settings::view(studio, theme)),
     };
-    container(content)
+    let page: Element<'_, Message, Theme> = container(content)
         .padding(16.0)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::page_style)
+        .into();
+    let Some(help) = &studio.fix_help else {
+        return page;
+    };
+    let steps: Vec<Element<'_, Message, Theme>> = help
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            row![
+                text(format!("{}.", index + 1)).size(13.0),
+                text(*step).size(14.0),
+            ]
+            .spacing(8)
+            .into()
+        })
+        .collect();
+    let mut buttons: Vec<Element<'_, Message, Theme>> = vec![
+        si_button::button("Close")
+            .variant(si_button::Variant::Outline)
+            .on_press(Message::CloseFixHelp)
+            .into(),
+    ];
+    for (label, url) in &help.docs {
+        buttons.push(
+            si_button::button(*label)
+                .variant(si_button::Variant::Ghost)
+                .on_press(Message::OpenDoc((*url).to_owned()))
+                .into(),
+        );
+    }
+    dialog(page, true)
+        .title(help.title)
+        .description(help.description)
+        .content(
+            column![
+                text("Steps").size(13.0),
+                column(steps).spacing(8),
+                text("Official documentation").size(13.0),
+            ]
+            .spacing(10),
+        )
+        .footer(row(buttons).spacing(6).wrap())
+        .on_close(Message::CloseFixHelp)
         .into()
 }
 

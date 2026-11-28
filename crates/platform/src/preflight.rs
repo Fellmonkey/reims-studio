@@ -25,6 +25,18 @@
 //!     audio_enabled: true,
 //!     wayland_nvidia: false,
 //!     amd_debug_kernel: false,
+//!     vm_max_map_count: Some(1_048_576),
+//!     min_ttl_ms: Some(0),
+//!     nvidia_gpu: false,
+//!     planned_memory_mib: 8192,
+//!     udev_rule_present: true,
+//!     usb_devices_usable: true,
+//!     vulkan_loader: true,
+//!     vulkan_probed: true,
+//!     sound_output: true,
+//!     sound_input: true,
+//!     desktop_session: true,
+//!     windowed_vms: 0,
 //! };
 //! let report = PreflightDoctor.check(&input);
 //! assert!(!report.has_blocker());
@@ -74,6 +86,8 @@ pub enum WhpxState {
     PendingReboot,
     /// WHPX is disabled.
     Disabled,
+    /// The feature is on, but virtualization is off in the PC's firmware.
+    NoHypervisor,
 }
 
 /// GPU selection decided by Pre-Flight.
@@ -128,6 +142,30 @@ pub struct PreflightInput {
     pub wayland_nvidia: bool,
     /// Whether an AMD KDK debug kernel is running.
     pub amd_debug_kernel: bool,
+    /// Current `vm.max_map_count` (Linux).
+    pub vm_max_map_count: Option<u64>,
+    /// MGLRU thrashing guard in milliseconds (Linux).
+    pub min_ttl_ms: Option<u64>,
+    /// Whether an NVIDIA GPU is present, where the map-count note applies.
+    pub nvidia_gpu: bool,
+    /// Memory of the largest configured VM, for the map-count note.
+    pub planned_memory_mib: u64,
+    /// Whether upstream's USB udev rule is installed (Linux).
+    pub udev_rule_present: bool,
+    /// Whether the plugged-in USB devices can be opened by this user (Linux).
+    pub usb_devices_usable: bool,
+    /// Whether the host has a Vulkan loader at all.
+    pub vulkan_loader: bool,
+    /// Whether the GPU list was actually probed (`vulkaninfo` available).
+    pub vulkan_probed: bool,
+    /// Whether the host has an audio output device.
+    pub sound_output: bool,
+    /// Whether the host has a recording device (a microphone).
+    pub sound_input: bool,
+    /// Whether this process has a signed-in desktop session.
+    pub desktop_session: bool,
+    /// Number of configured VMs that would open a reims-vgpu window.
+    pub windowed_vms: usize,
 }
 
 /// Result of all Pre-Flight checks.
@@ -162,6 +200,19 @@ impl PreflightDoctor {
         let mut findings = Vec::new();
         let mut disable_video_decode = false;
 
+        findings.push(Finding::new(
+            "host",
+            Level::Ok,
+            format!(
+                "{:?} host; x86-64 VMs run on {}",
+                input.os,
+                if input.os == HostOs::Linux {
+                    "KVM"
+                } else {
+                    "WHPX"
+                }
+            ),
+        ));
         findings.push(filesystem_check(&input.filesystem));
         findings.push(memory_check(input.available_memory_mib));
         if input.virtualization_enabled {
@@ -189,7 +240,7 @@ impl PreflightDoctor {
 
         if input.os == HostOs::Linux {
             match &input.kernel_release {
-                Some(release) => findings.push(kernel_check(release, input.cpu_vendor)),
+                Some(release) => findings.push(kernel_check(release)),
                 None => findings.push(Finding::new(
                     "kernel",
                     Level::Blocker,
@@ -218,31 +269,52 @@ impl PreflightDoctor {
                     "Grant read and write access to /dev/udmabuf for AMD guests.",
                 ));
             }
-            if input.display_available {
-                findings.push(Finding::new(
-                    "display",
-                    Level::Ok,
-                    "A display server is available.",
-                ));
-            } else {
-                findings.push(Finding::new(
-                    "display",
-                    Level::Blocker,
-                    "Set DISPLAY or WAYLAND_DISPLAY before starting the VM.",
-                ));
-            }
         }
 
-        let gpu_selection = select_gpu(input);
-        findings.push(gpu_check(gpu_selection));
-
-        if !input.audio_enabled {
+        // Upstream's doctor: the loader and its devices, host tuning, USB and
+        // the desktop a VM's window opens on.
+        if !input.vulkan_loader {
             findings.push(Finding::new(
-                "audio",
+                "vulkan",
+                Level::Blocker,
+                "No Vulkan loader found; install your GPU driver's Vulkan runtime.",
+            ));
+        } else if !input.vulkan_probed {
+            // A missing vulkaninfo tool is not a missing GPU. Do not block a
+            // user whose driver is fine just because the SDK tool is absent.
+            findings.push(Finding::new(
+                "vulkan",
                 Level::Warning,
-                "Audio is disabled; Safari and YouTube may report an error.",
+                "vulkaninfo is not installed: the GPU list could not be checked.",
+            ));
+        } else if input.gpu_count == 0 {
+            findings.push(Finding::new(
+                "vulkan",
+                Level::Blocker,
+                "No Vulkan GPU found; the guest has nothing to render on.",
+            ));
+        } else {
+            findings.push(Finding::new(
+                "vulkan",
+                Level::Ok,
+                format!("{} Vulkan GPU(s) found.", input.gpu_count),
             ));
         }
+
+        if input.os == HostOs::Linux {
+            findings.push(map_count_check(input));
+            findings.push(min_ttl_check(input.min_ttl_ms));
+            findings.push(usb_check(input));
+        }
+
+        findings.push(sound_check(input));
+        findings.push(desktop_check(input));
+
+        let gpu_selection = select_gpu(input);
+        if input.gpu_count > 0 {
+            findings.push(gpu_check(gpu_selection));
+        }
+
         if input.cpu_vendor == CpuVendor::Intel {
             disable_video_decode = true;
             findings.push(Finding::new(
@@ -322,7 +394,12 @@ fn whpx_check(state: WhpxState) -> Finding {
         WhpxState::Disabled => Finding::new(
             "whpx",
             Level::Blocker,
-            "Enable Windows Hypervisor Platform and virtualization in BIOS.",
+            "Enable Windows Hypervisor Platform in Windows Features, then restart.",
+        ),
+        WhpxState::NoHypervisor => Finding::new(
+            "whpx",
+            Level::Blocker,
+            "WHPX is on but no hypervisor runs: enable VT-x or AMD-V in the PC's firmware.",
         ),
     }
 }
@@ -355,20 +432,145 @@ fn parse_kernel_release(release: &str) -> Option<(u32, u32)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-fn kernel_check(release: &str, vendor: CpuVendor) -> Finding {
+fn kernel_check(release: &str) -> Finding {
     match parse_kernel_release(release) {
         Some((major, minor)) if major > 7 || (major == 7 && minor >= 2) => Finding::new(
             "kernel",
             Level::Ok,
-            "Kernel meets the guest memory protection requirement.",
+            format!("Linux {major}.{minor} can run a VM on reims-vgpu's GPU."),
         ),
-        Some((6, minor)) if minor >= 13 && vendor != CpuVendor::Amd => Finding::new(
+        Some((major, minor)) => Finding::new(
             "kernel",
-            Level::Warning,
-            "Kernel 6.13-7.1 needs a manual override and is unsupported with AMD GPUs.",
+            Level::Blocker,
+            format!(
+                "Linux {major}.{minor} is too old: before 7.2 a udmabuf over large pages is malformed and an AMD GPU binds to the wrong guest pages. Install a newer kernel."
+            ),
         ),
-        Some(_) => Finding::new("kernel", Level::Blocker, "Kernel 7.2 or newer is required."),
         None => Finding::new("kernel", Level::Blocker, "Cannot parse the kernel release."),
+    }
+}
+
+/// Upstream's map-count note: only a speed-up on NVIDIA where udmabuf works.
+fn map_count_check(input: &PreflightInput) -> Finding {
+    let Some(count) = input.vm_max_map_count else {
+        return Finding::new(
+            "vm.max_map_count",
+            Level::Warning,
+            "Cannot read /proc/sys/vm/max_map_count.",
+        );
+    };
+    let want = input
+        .planned_memory_mib
+        .saturating_mul(256)
+        .saturating_add(24_576);
+    if input.nvidia_gpu && input.udmabuf_accessible && count < want {
+        let raise = want.next_power_of_two().max(1 << 20);
+        let uncopied = count.saturating_sub(24_576) / 256;
+        Finding::new(
+            "vm.max_map_count",
+            Level::Warning,
+            format!(
+                "{count}: on an NVIDIA GPU, past about {uncopied} MiB of a new VM's {} GiB its buffers are copied, which is slower. Raise it to {raise} in Host tuning.",
+                input.planned_memory_mib / 1024
+            ),
+        )
+    } else {
+        Finding::new(
+            "vm.max_map_count",
+            Level::Ok,
+            format!("{count} is sufficient for this host."),
+        )
+    }
+}
+
+/// MGLRU's thrashing guard is never a blocker: VMs run with it, but it can
+/// kill QEMU with RAM still free (upstream's runtime::min_ttl_note).
+fn min_ttl_check(ms: Option<u64>) -> Finding {
+    match ms {
+        Some(0) => Finding::new(
+            "lru_gen min_ttl_ms",
+            Level::Ok,
+            String::from("0: the thrashing guard is off."),
+        ),
+        Some(value) => Finding::new(
+            "lru_gen min_ttl_ms",
+            Level::Warning,
+            format!(
+                "{value}: where the kernel cannot keep the pages used in the last {value} ms in memory it kills a process, which can be QEMU even with RAM free. 0 turns this off; Host tuning applies it."
+            ),
+        ),
+        None => Finding::new(
+            "lru_gen min_ttl_ms",
+            Level::Ok,
+            String::from("The kernel has no thrashing guard to configure."),
+        ),
+    }
+}
+
+fn usb_check(input: &PreflightInput) -> Finding {
+    if input.udev_rule_present && input.usb_devices_usable {
+        Finding::new(
+            "usb",
+            Level::Ok,
+            "USB passthrough is available for this user.",
+        )
+    } else {
+        Finding::new(
+            "usb",
+            Level::Warning,
+            "USB devices other than hubs need upstream's udev rule and kvm group; Host tuning applies them.",
+        )
+    }
+}
+
+fn sound_check(input: &PreflightInput) -> Finding {
+    if !input.audio_enabled {
+        return Finding::new(
+            "audio",
+            Level::Warning,
+            "Audio is disabled; Safari and YouTube may report an error.",
+        );
+    }
+    if !input.sound_output {
+        return Finding::new(
+            "audio",
+            Level::Warning,
+            "No output device: VMs run without sound.",
+        );
+    }
+    if !input.sound_input {
+        return Finding::new(
+            "audio",
+            Level::Warning,
+            "No recording device (a microphone): VMs record silence.",
+        );
+    }
+    Finding::new("audio", Level::Ok, "Output and recording devices found.")
+}
+
+fn desktop_check(input: &PreflightInput) -> Finding {
+    if input.desktop_session {
+        return Finding::new(
+            "desktop",
+            Level::Ok,
+            "A signed-in desktop session is available for VM windows.",
+        );
+    }
+    if input.windowed_vms > 0 {
+        Finding::new(
+            "desktop",
+            Level::Blocker,
+            format!(
+                "{} VM(s) open a window but this is no desktop session: start them from one, or make them headless.",
+                input.windowed_vms
+            ),
+        )
+    } else {
+        Finding::new(
+            "desktop",
+            Level::Warning,
+            "No desktop session; headless VMs still run.",
+        )
     }
 }
 
@@ -440,6 +642,18 @@ mod tests {
             audio_enabled: true,
             wayland_nvidia: false,
             amd_debug_kernel: false,
+            vm_max_map_count: Some(1_048_576),
+            min_ttl_ms: Some(0),
+            nvidia_gpu: false,
+            planned_memory_mib: 8192,
+            udev_rule_present: true,
+            usb_devices_usable: true,
+            vulkan_loader: true,
+            vulkan_probed: true,
+            sound_output: true,
+            sound_input: true,
+            desktop_session: true,
+            windowed_vms: 0,
         }
     }
 
@@ -475,21 +689,22 @@ mod tests {
     }
 
     #[test]
-    fn old_kernel_blocks_amd_and_warns_intel() {
-        let mut input = input(HostOs::Linux);
-        input.kernel_release = Some(String::from("6.15.4-generic"));
-        assert!(PreflightDoctor.check(&input).has_blocker());
-        input.cpu_vendor = CpuVendor::Intel;
-        let report = PreflightDoctor.check(&input);
-        assert!(!report.has_blocker());
-        assert_eq!(
-            report
-                .findings
-                .iter()
-                .find(|f| f.code == "kernel")
-                .map(|f| f.level),
-            Some(Level::Warning)
-        );
+    fn old_kernel_blocks_both_vendors() {
+        for vendor in [CpuVendor::Amd, CpuVendor::Intel] {
+            let mut input = input(HostOs::Linux);
+            input.kernel_release = Some(String::from("6.15.4-generic"));
+            input.cpu_vendor = vendor;
+            let report = PreflightDoctor.check(&input);
+            assert!(report.has_blocker());
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .find(|f| f.code == "kernel")
+                    .map(|f| f.level),
+                Some(Level::Blocker)
+            );
+        }
     }
 
     #[test]
@@ -526,7 +741,8 @@ mod tests {
         let mut input = input(HostOs::Linux);
         input.kvm_accessible = false;
         input.udmabuf_accessible = false;
-        input.display_available = false;
+        input.desktop_session = false;
+        input.windowed_vms = 1;
         let report = PreflightDoctor.check(&input);
         assert_eq!(
             report
@@ -535,6 +751,67 @@ mod tests {
                 .filter(|f| f.level == Level::Blocker)
                 .count(),
             3
+        );
+        assert!(report.findings.iter().any(|f| f.code == "desktop"));
+    }
+
+    #[test]
+    fn nvidia_map_count_and_mglru_are_advisory() {
+        let mut input = input(HostOs::Linux);
+        input.nvidia_gpu = true;
+        input.vm_max_map_count = Some(65_536);
+        input.min_ttl_ms = Some(100);
+        let report = PreflightDoctor.check(&input);
+        assert!(!report.has_blocker());
+        for code in ["vm.max_map_count", "lru_gen min_ttl_ms"] {
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .find(|f| f.code == code)
+                    .map(|f| f.level),
+                Some(Level::Warning)
+            );
+        }
+    }
+
+    #[test]
+    fn missing_vulkan_loader_blocks_the_vm() {
+        let mut no_loader = input(HostOs::Windows);
+        no_loader.vulkan_loader = false;
+        assert!(PreflightDoctor.check(&no_loader).has_blocker());
+        let mut no_gpu = input(HostOs::Windows);
+        no_gpu.gpu_count = 0;
+        assert!(PreflightDoctor.check(&no_gpu).has_blocker());
+        // No vulkaninfo tool must not be read as "no GPU".
+        let mut unprobed = input(HostOs::Windows);
+        unprobed.vulkan_probed = false;
+        unprobed.gpu_count = 0;
+        let report = PreflightDoctor.check(&unprobed);
+        assert!(!report.has_blocker());
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .find(|f| f.code == "vulkan")
+                .map(|f| f.level),
+            Some(Level::Warning)
+        );
+    }
+
+    #[test]
+    fn whpx_without_firmware_virtualization_blocks() {
+        let mut input = input(HostOs::Windows);
+        input.whpx = WhpxState::NoHypervisor;
+        let report = PreflightDoctor.check(&input);
+        assert!(report.has_blocker());
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .find(|f| f.code == "whpx")
+                .map(|f| f.level),
+            Some(Level::Blocker)
         );
     }
 }

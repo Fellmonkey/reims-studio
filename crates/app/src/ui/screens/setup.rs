@@ -2,7 +2,9 @@
 
 use crate::ui::theme::{self as t, Tone};
 use crate::ui::widgets::field;
-use crate::{Message, POST_INSTALL_COMMAND, SetupStep, Studio, can_continue};
+use crate::{
+    ActionKind, InstallerKind, Message, POST_INSTALL_COMMAND, SetupStep, Studio, can_continue,
+};
 use crate::{catalog, selected, warning_signature};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{checkbox, column, container, row, text};
@@ -181,6 +183,35 @@ fn doctor<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Them
                     .spacing(10)
                     .into(),
                 );
+                let automatic = studio
+                    .host_fixes
+                    .iter()
+                    .find(|fix| fix.code == finding.code && !fix.done);
+                if let Some(fix) = automatic {
+                    items.push(
+                        shadcn_iced::button::button(format!("Apply fix: {}", fix.title))
+                            .variant(shadcn_iced::button::Variant::Secondary)
+                            .on_press(Message::ApplyDoctorFix(finding.code.to_string()))
+                            .into(),
+                    );
+                } else if finding.level != reims_platform::preflight::Level::Ok {
+                    items.push(t::secondary(
+                        "How to fix this",
+                        Message::ShowFixHelp(finding.code),
+                    ));
+                }
+            }
+            if studio.restart_pending || studio.whpx_pending_reboot {
+                items.push(
+                    shadcn_iced::button::button(if studio.restart_confirm {
+                        "Click again to confirm restart"
+                    } else {
+                        "Restart PC"
+                    })
+                    .variant(shadcn_iced::button::Variant::Secondary)
+                    .on_press(Message::RestartHost)
+                    .into(),
+                );
             }
             if let Some(signature) = warning_signature(report) {
                 let acknowledged = studio.warning_signature.as_deref() == Some(signature.as_str());
@@ -199,13 +230,25 @@ fn doctor<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Them
             t::scroll_box(column(items).spacing(8))
         }
     };
+    let checking = studio
+        .pending_action
+        .as_ref()
+        .is_some_and(|(kind, _)| *kind == ActionKind::Doctor);
     t::card_headed(
         "Diagnostics",
         "Host checks",
-        "Best effort",
-        column![body, t::secondary("Re-run checks", Message::RunDoctor)]
-            .spacing(12)
-            .into(),
+        "Real host probes",
+        column![
+            if checking {
+                t::badge("Checking this PC...", Tone::Warning)
+            } else {
+                t::badge("Checks complete", Tone::Success)
+            },
+            body,
+            t::secondary("Re-run checks", Message::RunDoctor)
+        ]
+        .spacing(12)
+        .into(),
     )
 }
 
@@ -253,6 +296,14 @@ fn engine<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Them
                         )
                     ),
                     t::bytes(studio.install_progress, studio.install_total),
+                    t::secondary("Cancel download", Message::CancelInstall),
+                ]
+                .spacing(8)
+                .into()
+            } else if studio.install_failed {
+                column![
+                    t::badge("Download failed", Tone::Error),
+                    t::primary("Retry install", Message::RetryInstall),
                 ]
                 .spacing(8)
                 .into()
@@ -343,6 +394,22 @@ fn macos<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Theme
         .iter()
         .filter(|engine| catalog::supports_macos(engine, studio.macos_version.trim()))
         .count();
+    let kind_index = match studio.installer_kind {
+        InstallerKind::Online => 0,
+        InstallerKind::Offline => 1,
+        InstallerKind::Custom => 2,
+    };
+    let kind_tabs: Element<'_, Message, Theme> = shadcn_iced::tabs::tabs(kind_index, |index| {
+        Message::InstallerKind(match index {
+            0 => InstallerKind::Online,
+            1 => InstallerKind::Offline,
+            _ => InstallerKind::Custom,
+        })
+    })
+    .tab(0, "Online")
+    .tab(1, "Offline")
+    .tab(2, "Custom image")
+    .into();
     t::card_headed(
         "Guest",
         "macOS version",
@@ -367,6 +434,28 @@ fn macos<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Theme
                 theme,
                 format!("{count} compatible build(s) for this version.")
             ),
+            t::body(theme, "Installer source"),
+            kind_tabs,
+            t::muted(
+                theme,
+                match studio.installer_kind {
+                    InstallerKind::Online =>
+                        "Apple's recovery image, about 1 GB, downloads the newest release.",
+                    InstallerKind::Offline =>
+                        "An exact release, 13-20 GB, installs without a network.",
+                    InstallerKind::Custom => "A local DMG or raw image you already have.",
+                }
+            ),
+            if studio.installer_kind == InstallerKind::Custom {
+                field(
+                    "Image path",
+                    &studio.installer_source,
+                    "C:\\path\\to\\installer.dmg",
+                    Message::InstallerSource,
+                )
+            } else {
+                iced::Element::from(iced::widget::Space::new())
+            },
         ]
         .spacing(10)
         .into(),
@@ -427,19 +516,33 @@ fn install<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, The
             host_state,
             if studio.vm_launched {
                 t::badge("QEMU running", Tone::Success)
-            } else {
+            } else if studio.vm_launch_error.is_some() {
                 t::badge("QEMU did not start", Tone::Error)
+            } else {
+                t::badge("VM not started yet", Tone::Warning)
             },
             if let Some(error) = &studio.vm_launch_error {
                 t::muted(theme, format!("Launch error: {error}"))
-            } else {
+            } else if studio.installer.ready() {
                 t::muted(theme, "The macOS installer is running in the VM window.")
+            } else {
+                t::muted(theme, "The VM starts automatically once the installer is ready.")
+            },
+            if matches!(studio.installer, crate::InstallerState::Failed(_)) {
+                t::secondary("Retry installer", Message::RetryInstaller)
+            } else if studio.vm_launch_error.is_some() {
+                t::secondary("Start VM", Message::StartVm)
+            } else {
+                iced::Element::from(iced::widget::Space::new())
             },
             t::muted(
                 theme,
                 "Inside the guest's macOS Recovery Terminal, if needed:"
             ),
             text(POST_INSTALL_COMMAND).size(12.0),
+            t::muted(theme, "To enable clipboard sync, once macOS boots, in Terminal:"),
+            text("mkdir -p /tmp/reims && mount -t 9p -o trans=virtio reims /tmp/reims && sh /tmp/reims/install.sh")
+                .size(12.0),
         ]
         .spacing(10)
         .into(),
@@ -542,6 +645,16 @@ fn summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, The
         .spacing(12)
         .into(),
     ];
-    rows.insert(0, t::badge("Setup complete", Tone::Success));
+    rows.insert(
+        0,
+        if crate::setup_succeeded(studio) {
+            t::badge("Setup complete", Tone::Success)
+        } else {
+            t::badge(
+                "Setup not complete: fix the VM or installer above",
+                Tone::Error,
+            )
+        },
+    );
     t::card("Summary", column(rows).spacing(8).into())
 }
