@@ -209,6 +209,23 @@ pub fn parse_changelog(raw: &str) -> Vec<CommitEntry> {
     entries
 }
 
+/// Returns the prepared AI summary at the top of a generated changelog.
+///
+/// The rest of the file is `## sha · date` sections, which the accordion
+/// renders separately; the summary must stay above them.
+pub fn changelog_summary(raw: &str) -> Option<String> {
+    let head = raw.split("\n## ").next().unwrap_or(raw);
+    let text = head
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#') && !line.starts_with("Range:")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.trim().is_empty()).then(|| text.trim().to_owned())
+}
+
 /// Returns the release page for an engine's download URL.
 pub fn release_url(engine: &EngineRelease) -> Option<String> {
     let marker = "/releases/download/";
@@ -242,6 +259,16 @@ pub fn supports_macos(engine: &EngineRelease, version: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changelog_summary_is_split_from_commit_sections() {
+        let raw = "# Engine build — AI summary\n\nRange: `a` → HEAD\n\n### Summary\n\nOne big change.\n\nMore detail.\n\n## abc1234 · 2026-11-28\n\n### A commit\n\nBody.\n";
+        assert_eq!(
+            changelog_summary(raw),
+            Some(String::from("One big change.\nMore detail."))
+        );
+        assert_eq!(parse_changelog(raw).len(), 1);
+    }
 
     #[test]
     fn size_uses_binary_units() {

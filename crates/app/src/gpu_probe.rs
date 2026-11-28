@@ -48,12 +48,6 @@ pub struct GpuChoice {
     pub driver_file: String,
 }
 
-impl GpuChoice {
-    pub fn select(&self) -> String {
-        format!("{:04x}:{:04x}", self.vendor_id, self.device_id)
-    }
-}
-
 /// Result of probing the host's driver manifests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Probe {
@@ -223,6 +217,6 @@ mod tests {
             device_id: raw.device_id as u16,
             driver_file: raw.driver_file.to_string_lossy().into_owned(),
         };
-        assert_eq!(choice.select(), "10de:2204");
+        assert_eq!((choice.vendor_id, choice.device_id), (0x10de, 0x2204));
     }
 }

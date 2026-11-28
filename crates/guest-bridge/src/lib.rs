@@ -129,6 +129,17 @@ async fn dispatch(
     if target == "/health" && method == "GET" {
         return respond(stream, "200 OK", "text/plain", b"ok").await;
     }
+    // One-time guest bootstrap. It is public because the guest has no token
+    // yet; the host is only reachable from the guest through SLIRP.
+    if target == "/bootstrap" && method == "GET" {
+        return match tokio::fs::read(state.share_dir.join("install.sh")).await {
+            Ok(content) => respond(stream, "200 OK", "text/x-shellscript", &content).await,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                respond(stream, "404 Not Found", "text/plain", b"not found").await
+            }
+            Err(error) => Err(error.into()),
+        };
+    }
     if bearer(header) != Some(state.token.as_str()) {
         return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
     }
@@ -307,6 +318,25 @@ mod tests {
         .await;
         assert!(response.contains("200 OK"));
         assert!(response.ends_with("ok"));
+        fixture.server.abort();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_script_is_public() {
+        let fixture = fixture().await;
+        tokio::fs::create_dir_all(&fixture.share)
+            .await
+            .expect("share dir");
+        tokio::fs::write(fixture.share.join("install.sh"), b"echo bootstrap")
+            .await
+            .expect("write script");
+        let response = request(
+            fixture.address,
+            b"GET /bootstrap HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("200 OK"));
+        assert!(response.ends_with("echo bootstrap"));
         fixture.server.abort();
     }
 
