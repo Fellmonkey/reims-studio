@@ -2,14 +2,13 @@
 
 use crate::ui::theme::{self as t, Tone};
 use crate::ui::widgets::field;
-use crate::{
-    ActionKind, InstallerKind, Message, POST_INSTALL_COMMAND, SetupStep, Studio, can_continue,
-};
+use crate::{InstallerKind, Message, POST_INSTALL_COMMAND, SetupStep, Studio, can_continue};
 use crate::{catalog, selected, warning_signature};
-use iced::alignment::{Horizontal, Vertical};
+use iced::alignment::Vertical;
 use iced::widget::{checkbox, column, container, row, text};
 use iced::{Element, Length, Theme};
 use reims_platform::preflight::Level;
+use shadcn_iced::item::{self, item};
 
 /// Labels of the pinned navigation bar, used by tests.
 #[cfg(test)]
@@ -39,16 +38,52 @@ pub fn view<'a>(
     theme: &'a Theme,
     step: SetupStep,
 ) -> Element<'a, Message, Theme> {
-    let number = step.index() + 1;
-    let header = column![
-        text("Set up Reims Studio").size(22.0),
-        t::muted(
-            theme,
-            format!("Step {number}/7 · {}", SetupStep::TITLES[step.index()])
-        ),
-        t::steps(number, SetupStep::ALL.len()),
-    ]
-    .spacing(8);
+    let index = step.index();
+    let number = index + 1;
+    let mut rail: Vec<Element<'_, Message, Theme>> = Vec::new();
+    for (position, title) in SetupStep::TITLES.iter().enumerate() {
+        let (tone, marker) = if position < index {
+            (Tone::Success, String::from("✓"))
+        } else if position == index {
+            (Tone::Warning, format!("{}", position + 1))
+        } else {
+            (Tone::Info, format!("{}", position + 1))
+        };
+        let caption = if position < index {
+            "Done"
+        } else if position == index {
+            "In progress"
+        } else {
+            "Pending"
+        };
+        rail.push(
+            item(*title)
+                .description(caption)
+                .media(t::badge(marker, tone))
+                .variant(if position == index {
+                    item::Variant::Muted
+                } else {
+                    item::Variant::Default
+                })
+                .into(),
+        );
+    }
+    let sidebar = container(
+        column![
+            text("Set up Reims Studio").size(19.0),
+            t::muted(theme, "Portable macOS VM"),
+            t::divider(),
+            column(rail).spacing(4),
+            iced::widget::Space::new().height(Length::Fill),
+            t::steps(number, SetupStep::ALL.len()),
+            t::muted(theme, format!("Step {number} of 7")),
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .width(220)
+    .height(Length::Fill)
+    .style(t::panel_style);
 
     let body = match step {
         SetupStep::Welcome => welcome(theme),
@@ -87,28 +122,33 @@ pub fn view<'a>(
             label,
             allowed.then_some(Message::SetupNext),
         ));
-        if !allowed {
-            controls.push(t::muted(theme, reason));
-        }
     }
 
+    // Progress and one-shot results now live in toasts. The footer only has
+    // the controls and the reason why Continue is disabled, left-aligned.
+    let busy = studio.pending_action.is_some()
+        || studio.fix_busy
+        || matches!(studio.installer, crate::InstallerState::Downloading(_));
+    let reason_view: Element<'_, Message, Theme> = if !allowed && !busy {
+        t::muted(theme, reason)
+    } else {
+        iced::widget::Space::new().into()
+    };
     let footer = row![
         row(controls).spacing(10),
-        container(t::feedback_line(
-            theme,
-            &studio.status,
-            studio.last_action.as_ref()
-        ))
-        .width(Length::Fill)
-        .align_x(Horizontal::Right),
+        container(reason_view).width(Length::Fill),
     ]
     .spacing(16)
-    .align_y(Vertical::Bottom);
+    .align_y(Vertical::Center);
 
-    column![header, t::divider(), body, t::divider(), footer,]
-        .spacing(12)
-        .height(Length::Fill)
-        .into()
+    let main = column![
+        container(body).width(Length::Fill).height(Length::Fill),
+        t::divider(),
+        footer,
+    ]
+    .spacing(12)
+    .height(Length::Fill);
+    row![sidebar, main].spacing(16).height(Length::Fill).into()
 }
 
 fn welcome<'a>(theme: &'a Theme) -> Element<'a, Message, Theme> {
@@ -230,19 +270,15 @@ fn doctor<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Them
             t::scroll_box(column(items).spacing(8))
         }
     };
-    let checking = studio
-        .pending_action
-        .as_ref()
-        .is_some_and(|(kind, _)| *kind == ActionKind::Doctor);
     t::card_headed(
         "Diagnostics",
         "Host checks",
         "Real host probes",
         column![
-            if checking {
-                t::badge("Checking this PC...", Tone::Warning)
-            } else {
+            if studio.preflight.is_some() {
                 t::badge("Checks complete", Tone::Success)
+            } else {
+                t::badge("Checks not run", Tone::Warning)
             },
             body,
             t::secondary("Re-run checks", Message::RunDoctor)
@@ -283,8 +319,7 @@ fn engine<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Them
     }
     let detail: Element<'_, Message, Theme> = match selected(studio) {
         Some(engine) => {
-            let installed =
-                studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str());
+            let installed = crate::engine_is_installed(&studio.portable_root, engine);
             let install_control: Element<'_, Message, Theme> = if studio.installing {
                 column![
                     t::muted(
@@ -317,6 +352,14 @@ fn engine<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Them
                 .as_deref()
                 .unwrap_or("No changelog published yet.");
             let entries = catalog::parse_changelog(changelog);
+            let summary_view = catalog::changelog_summary(changelog).map(|summary| {
+                column![
+                    t::badge("AI summary", Tone::Success),
+                    container(t::scroll_box(text(summary).size(12.0))).height(120),
+                ]
+                .spacing(6)
+                .into()
+            });
             let changelog_view: Element<'_, Message, Theme> = if entries.is_empty() {
                 t::scroll_box(text(changelog).size(12.0).width(Length::Fill))
             } else {
@@ -350,6 +393,12 @@ fn engine<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Them
                         engine.qemu_revision.as_deref().unwrap_or("unknown")
                     )
                 ),
+                if let Some(summary) = summary_view {
+                    summary
+                } else {
+                    iced::Element::from(iced::widget::Space::new())
+                },
+                t::muted(theme, "Commit history"),
                 changelog_view,
                 row![
                     install_control,
@@ -439,11 +488,16 @@ fn macos<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Theme
             t::muted(
                 theme,
                 match studio.installer_kind {
-                    InstallerKind::Online =>
-                        "Apple's recovery image, about 1 GB, downloads the newest release.",
-                    InstallerKind::Offline =>
-                        "An exact release, 13-20 GB, installs without a network.",
-                    InstallerKind::Custom => "A local DMG or raw image you already have.",
+                    InstallerKind::Online => String::from(
+                        "Downloads Apple's recovery image (~1 GB). The newest macOS release is downloaded during installation.",
+                    ),
+                    InstallerKind::Offline => format!(
+                        "Downloads the FULL installer for macOS {} (13-20 GB) so the VM installs without a network. The image stays in the portable folder.",
+                        studio.macos_version
+                    ),
+                    InstallerKind::Custom => String::from(
+                        "Uses an image you already have. Nothing is downloaded: give a DMG or raw image path below.",
+                    ),
                 }
             ),
             if studio.installer_kind == InstallerKind::Custom {
@@ -499,18 +553,33 @@ fn install<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, The
             t::badge("Firmware and disk provisioned", Tone::Success),
             match &studio.installer {
                 crate::InstallerState::Idle => t::badge("Installer not started", Tone::Warning),
-                crate::InstallerState::Downloading(message) => {
-                    t::badge(message.clone(), Tone::Warning)
+                crate::InstallerState::Downloading(_) => {
+                    t::badge("Preparing installer", Tone::Warning)
                 }
                 crate::InstallerState::Ready => t::badge("Installer attached", Tone::Success),
                 crate::InstallerState::Failed(_) => t::badge("Installer failed", Tone::Error),
+            },
+            if matches!(studio.installer, crate::InstallerState::Downloading(_))
+                && studio.installer_progress > 0
+            {
+                t::bytes(studio.installer_progress, studio.installer_total_value)
+            } else {
+                iced::Element::from(iced::widget::Space::new())
             },
             if let crate::InstallerState::Failed(error) = &studio.installer {
                 t::muted(theme, format!("Installer error: {error}"))
             } else {
                 t::muted(
                     theme,
-                    "Apple's recovery image is attached as installer.img.",
+                    match studio.installer_kind {
+                        crate::InstallerKind::Online => {
+                            "Apple's recovery image is attached as installer.img."
+                        }
+                        crate::InstallerKind::Offline => {
+                            "The downloaded full installer is attached as installer.img."
+                        }
+                        crate::InstallerKind::Custom => "Your image is attached as installer.img.",
+                    },
                 )
             },
             host_state,
@@ -526,7 +595,10 @@ fn install<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, The
             } else if studio.installer.ready() {
                 t::muted(theme, "The macOS installer is running in the VM window.")
             } else {
-                t::muted(theme, "The VM starts automatically once the installer is ready.")
+                t::muted(
+                    theme,
+                    "The VM starts automatically once the installer is ready.",
+                )
             },
             if matches!(studio.installer, crate::InstallerState::Failed(_)) {
                 t::secondary("Retry installer", Message::RetryInstaller)
@@ -535,14 +607,40 @@ fn install<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, The
             } else {
                 iced::Element::from(iced::widget::Space::new())
             },
+            t::body(
+                theme,
+                "In macOS Recovery: open Disk Utility, erase the largest QEMU HARDDISK Media as APFS, quit Disk Utility, then choose Reinstall macOS.",
+            ),
             t::muted(
                 theme,
-                "Inside the guest's macOS Recovery Terminal, if needed:"
+                match studio.installer_kind {
+                    crate::InstallerKind::Offline => "For the offline image, run this in Recovery Terminal instead of Reinstall macOS:",
+                    _ => "Inside the guest's macOS Recovery Terminal, if needed:",
+                }
             ),
-            text(POST_INSTALL_COMMAND).size(12.0),
-            t::muted(theme, "To enable clipboard sync, once macOS boots, in Terminal:"),
-            text("mkdir -p /tmp/reims && mount -t 9p -o trans=virtio reims /tmp/reims && sh /tmp/reims/install.sh")
-                .size(12.0),
+            text(if studio.installer_kind == crate::InstallerKind::Offline {
+                "sh /Volumes/Installer/install-macos.sh"
+            } else {
+                POST_INSTALL_COMMAND
+            })
+            .size(12.0),
+            if studio.installer_kind == crate::InstallerKind::Offline {
+                t::muted(
+                    theme,
+                    "Offline installs start with the VM network off; it is restored when you eject the installer.",
+                )
+            } else {
+                iced::Element::from(iced::widget::Space::new())
+            },
+            t::muted(
+                theme,
+                "To enable clipboard sync, once macOS boots, in Terminal:"
+            ),
+            text(format!(
+                "curl -fsS http://10.222.0.2:{}/bootstrap | sh",
+                studio.bridge_port
+            ))
+            .size(12.0),
         ]
         .spacing(10)
         .into(),
@@ -605,8 +703,8 @@ fn summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, The
                 crate::InstallerState::Failed(error) => {
                     t::badge(error.clone(), Tone::Error)
                 }
-                crate::InstallerState::Downloading(message) => {
-                    t::badge(message.clone(), Tone::Warning)
+                crate::InstallerState::Downloading(_) => {
+                    t::badge("Preparing installer", Tone::Warning)
                 }
                 crate::InstallerState::Idle => t::badge("not prepared", Tone::Warning),
             }

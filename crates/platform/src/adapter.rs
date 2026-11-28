@@ -70,8 +70,6 @@ pub struct VmSpec {
     pub gpu_ids: Option<(u16, u16)>,
     /// ICD manifest of that GPU, needed when two devices share their IDs.
     pub gpu_driver_file: Option<String>,
-    /// Host folder with guest agent files, exposed as 9p `mount_tag=reims`.
-    pub guest_share: Option<String>,
 }
 
 /// Fully rendered QEMU invocation.
@@ -190,8 +188,31 @@ impl EngineAdapter {
         args.push(ram.clone());
         args.push(String::from("-object"));
         args.push(memory_backend(spec, &vcpus, &ram));
+        args.push(String::from("-accel"));
+        args.push(String::from(if spec.os == HostOs::Windows {
+            "whpx"
+        } else {
+            "kvm"
+        }));
+        args.push(String::from("-cpu"));
+        args.push(String::from(
+            "Skylake-Client-noTSX-IBRS,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check",
+        ));
+        args.push(String::from("-global"));
+        args.push(String::from(
+            "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
+        ));
         args.push(String::from("-global"));
         args.push(String::from("ICH9-LPC.disable_s3=1"));
+        args.push(String::from("-device"));
+        args.push(String::from(
+            "pcie-root-port,bus=pcie.0,addr=0x1,slot=1,speed=16,width=32",
+        ));
+        // Upstream runs every disk on an AHCI controller. The legacy ISA IDE
+        // bus makes QEMU look for kvmvapic.bin, which is absent from the
+        // portable bundle, and the VM exits before firmware starts.
+        args.push(String::from("-device"));
+        args.push(String::from("ich9-ahci,id=sata,addr=0x2"));
 
         args.push(String::from("-drive"));
         args.push(format!(
@@ -205,17 +226,15 @@ impl EngineAdapter {
             "if=none,id=opencore,format=qcow2,file=OpenCore.qcow2",
         ));
         args.push(String::from("-device"));
-        args.push(String::from(
-            "ide-hd,bus=ide.0,unit=0,drive=opencore,bootindex=1",
-        ));
+        args.push(String::from("ide-hd,bus=sata.0,drive=opencore,bootindex=1"));
 
         if let Some(image) = &spec.installer_image {
             args.push(String::from("-drive"));
             args.push(format!(
-                "if=none,id=installer,format=raw,readonly=on,file={image}"
+                "if=none,id=installer,format=raw,snapshot=on,file={image}"
             ));
             args.push(String::from("-device"));
-            args.push(String::from("ide-hd,bus=ide.1,unit=0,drive=installer"));
+            args.push(String::from("ide-hd,bus=sata.1,drive=installer"));
         }
 
         args.push(String::from("-drive"));
@@ -228,7 +247,9 @@ impl EngineAdapter {
                 "nvme,addr=0xa,id=nvme0,serial=REIMSSTUDIO1,drive=disk0",
             ));
         } else {
-            args.push(String::from("ide-hd,bus=ide.2,unit=0,drive=disk0"));
+            args.push(String::from(
+                "ide-hd,bus=sata.2,drive=disk0,rotation_rate=1",
+            ));
         }
 
         args.push(String::from("-device"));
@@ -236,7 +257,7 @@ impl EngineAdapter {
 
         args.push(String::from("-device"));
         args.push(format!(
-            "virtio-net-pci,addr=0x4,netdev=net0,ctrl_vq=off,mac={}",
+            "virtio-net-pci,addr=0x4,netdev=net0,ctrl_vq=off,mac={},romfile=",
             spec.vm.mac
         ));
         args.push(String::from("-netdev"));
@@ -267,15 +288,14 @@ impl EngineAdapter {
             ));
         }
 
-        if let Some(share) = &spec.guest_share {
-            args.push(String::from("-fsdev"));
-            args.push(format!("local,id=reims,path={share},security_model=none"));
-            args.push(String::from("-device"));
-            args.push(String::from("virtio-9p-pci,fsdev=reims,mount_tag=reims"));
-        }
-
         args.push(String::from("-device"));
         args.push(format!("isa-applesmc,osk={APPLE_SMC_OSK}"));
+        args.push(String::from("-serial"));
+        args.push(String::from("none"));
+        args.push(String::from("-monitor"));
+        args.push(String::from("none"));
+        args.push(String::from("-pidfile"));
+        args.push(String::from("qemu.pid"));
         args.push(String::from("-qmp"));
         args.push(format!(
             "tcp:127.0.0.1:{},server=on,wait=off",
@@ -292,7 +312,7 @@ impl EngineAdapter {
 }
 
 fn machine_arg(os: HostOs, gpu: bool) -> String {
-    let mut value = String::from("q35,max-ram-below-4g=1G,memory-backend=pc.ram");
+    let mut value = String::from("q35,memory-backend=ram,max-ram-below-4g=1G");
     if os == HostOs::Linux && gpu {
         value.push_str(",dump-guest-core=off");
     }
@@ -301,9 +321,11 @@ fn machine_arg(os: HostOs, gpu: bool) -> String {
 
 fn memory_backend(spec: &VmSpec, vcpus: &str, ram: &str) -> String {
     if spec.os == HostOs::Windows {
-        format!("memory-backend-ram,id=pc.ram,size={ram},share=on")
+        format!("memory-backend-ram,id=ram,size={ram},share=on")
     } else {
-        format!("memory-backend-memfd,id=pc.ram,size={ram},prealloc=on,prealloc-threads={vcpus}")
+        format!(
+            "memory-backend-memfd,id=ram,size={ram},share=on,prealloc=on,prealloc-threads={vcpus}"
+        )
     }
 }
 
@@ -446,7 +468,6 @@ mod tests {
             gpu_select: String::new(),
             gpu_ids: None,
             gpu_driver_file: None,
-            guest_share: Some(String::from("guest")),
         }
     }
 
@@ -478,8 +499,18 @@ mod tests {
             "readonly=on,file=../../engines/linux64-master-abc/firmware/OVMF_CODE.fd"
         ));
         assert!(has_arg(&command, "if=pflash,format=raw,file=OVMF_VARS.fd"));
-        assert!(has_arg(&command, "bus=ide.0,unit=0"));
-        assert!(has_arg(&command, "bus=ide.1,unit=0"));
+        assert!(has_arg(&command, "ich9-ahci,id=sata,addr=0x2"));
+        assert!(has_arg(&command, "bus=sata.0,drive=opencore,bootindex=1"));
+        assert!(has_arg(&command, "bus=sata.1,drive=installer"));
+        assert!(
+            !command
+                .args
+                .iter()
+                .filter(|arg| arg.starts_with("ide-hd,"))
+                .any(|arg| arg.contains("romfile="))
+        );
+        assert!(has_arg(&command, "-accel"));
+        assert!(has_arg(&command, "Skylake-Client-noTSX-IBRS"));
         assert!(has_arg(&command, "nvme,addr=0xa"));
         assert!(has_arg(&command, "Custom.rom"));
         assert!(has_arg(&command, "addr=0x4,netdev=net0,ctrl_vq=off"));
@@ -494,7 +525,6 @@ mod tests {
         ));
         assert!(has_arg(&command, "addr=0x7,streams=1"));
         assert!(has_arg(&command, "addr=0x8,streams=1,input-streams=1"));
-        assert!(has_arg(&command, "mount_tag=reims"));
         assert!(has_arg(&command, "isa-applesmc,osk="));
         assert!(has_arg(&command, "tcp:127.0.0.1:4444,server=on,wait=off"));
         assert_eq!(
@@ -512,10 +542,11 @@ mod tests {
         assert!(command.program.ends_with("qemu-system-x86_64.exe"));
         assert!(has_arg(
             &command,
-            "memory-backend-ram,id=pc.ram,size=8192M,share=on"
+            "memory-backend-ram,id=ram,size=8192M,share=on"
         ));
         assert!(!has_arg(&command, "dump-guest-core=off"));
         assert!(has_arg(&command, "-display"));
+        assert!(command.args.iter().any(|arg| arg == "whpx"));
         assert!(command.env.contains_key("LIBVA_DRIVERS_PATH"));
         assert!(!command.env.contains_key("XDG_CACHE_HOME"));
     }

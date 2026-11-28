@@ -9,6 +9,7 @@ use iced::widget::{column, container, row, text};
 use iced::{Element, Length, Theme};
 use shadcn_iced::button as si_button;
 use shadcn_iced::prelude::{Icon, Mode, dialog};
+use shadcn_iced::sonner;
 
 use crate::{Message, Stage, Studio};
 
@@ -57,7 +58,9 @@ pub fn view(studio: &Studio) -> Element<'_, Message, Theme> {
         .style(theme::page_style)
         .into();
     let Some(help) = &studio.fix_help else {
-        return page;
+        return sonner::toaster(page, &studio.toasts, Message::DismissToast)
+            .position(sonner::Position::TopRight)
+            .into();
     };
     let steps: Vec<Element<'_, Message, Theme>> = help
         .steps
@@ -86,7 +89,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message, Theme> {
                 .into(),
         );
     }
-    dialog(page, true)
+    let modal: Element<'_, Message, Theme> = dialog(page, true)
         .title(help.title)
         .description(help.description)
         .content(
@@ -99,6 +102,9 @@ pub fn view(studio: &Studio) -> Element<'_, Message, Theme> {
         )
         .footer(row(buttons).spacing(6).wrap())
         .on_close(Message::CloseFixHelp)
+        .into();
+    sonner::toaster(modal, &studio.toasts, Message::DismissToast)
+        .position(sonner::Position::TopRight)
         .into()
 }
 

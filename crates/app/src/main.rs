@@ -11,6 +11,7 @@
 // attach to a console explicitly in console.rs.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -24,12 +25,12 @@ use reims_core::contracts::{
     load_json, load_toml,
 };
 use reims_core::log::LogBuffer;
-use reims_platform::adapter::CommandSpec;
 use reims_platform::preflight::{
     Finding, Level, PreflightDoctor, PreflightInput, PreflightReport, WhpxState,
     available_memory_mib,
 };
 use shadcn_iced::prelude::{ApplicationExt, Mode};
+use shadcn_iced::sonner::{Kind as ToastKind, Toast};
 
 use catalog::CatalogSource;
 use ui::theme::Notice;
@@ -325,6 +326,19 @@ pub(crate) fn fix_help(code: &str) -> FixHelp {
     }
 }
 
+/// Inputs needed to create a VM on a background task.
+#[derive(Debug, Clone)]
+struct VmCreateJob {
+    root: PathBuf,
+    name: String,
+    ram: String,
+    vcpus: String,
+    resolution: String,
+    token: String,
+    bridge_port: String,
+    engine_id: String,
+}
+
 /// Everything the background Doctor run learned about this host.
 #[derive(Debug, Clone)]
 struct Diagnosis {
@@ -397,7 +411,6 @@ struct Studio {
     warning_signature: Option<String>,
     pending_action: Option<(ActionKind, Instant)>,
     last_action: Option<ActionFeedback>,
-    flash_started: Option<Instant>,
     macos_version: String,
     vm_name: String,
     ram: String,
@@ -414,6 +427,10 @@ struct Studio {
     installer: InstallerState,
     installer_kind: InstallerKind,
     installer_source: String,
+    installer_done: Arc<AtomicU64>,
+    installer_total: Arc<AtomicU64>,
+    installer_progress: u64,
+    installer_total_value: u64,
     /// Host-side guest bridge process, started with the VM.
     bridge_child: Option<std::process::Child>,
     /// A fix that succeeded needs a restart; the user must confirm it.
@@ -433,6 +450,8 @@ struct Studio {
     whpx_pending_reboot: bool,
     /// Modal explanation currently open.
     fix_help: Option<FixHelp>,
+    /// An elevated fix is running off the UI thread.
+    fix_busy: bool,
     installed_engine_id: Option<String>,
     installing: bool,
     install_failed: bool,
@@ -441,6 +460,9 @@ struct Studio {
     install_progress: u64,
     install_total: u64,
     status: Notice,
+    toasts: Vec<Toast<Message>>,
+    toast_seq: u64,
+    busy_toast: Option<u64>,
     logs: LogBuffer,
     log_page: usize,
     paused: bool,
@@ -454,8 +476,8 @@ struct Studio {
 enum Message {
     /// Periodic timer tick.
     Tick,
-    /// Repaint frame while a completion flash is running.
-    Frame,
+    /// Dismiss a toast by id.
+    DismissToast(u64),
     /// Change the visible screen.
     Stage(Stage),
     /// Switch between dark and light appearance.
@@ -498,6 +520,8 @@ enum Message {
     InstallerSource(String),
     /// Result of the automatic installer preparation.
     InstallerPrepared(Result<(), String>),
+    /// Result of creating the VM on a background task.
+    VmCreated(Result<VmConfig, String>),
     /// Detach the macOS installer after installation.
     EjectInstaller,
     /// Edit the Vulkan GPU selection passed to QEMU.
@@ -726,7 +750,6 @@ fn boot_from(
             warning_signature: None,
             pending_action: None,
             last_action: None,
-            flash_started: None,
             macos_version: String::from("26.4"),
             vm_name: String::from("macos-tahoe"),
             ram: String::from("8192"),
@@ -741,6 +764,10 @@ fn boot_from(
             installer: InstallerState::Idle,
             installer_kind: InstallerKind::Online,
             installer_source: String::new(),
+            installer_done: Arc::new(AtomicU64::new(0)),
+            installer_total: Arc::new(AtomicU64::new(0)),
+            installer_progress: 0,
+            installer_total_value: 0,
             bridge_child: None,
             restart_pending: false,
             restart_confirm: false,
@@ -751,6 +778,7 @@ fn boot_from(
             host_fixes: Vec::new(),
             whpx_pending_reboot: false,
             fix_help: None,
+            fix_busy: false,
             installed_engine_id,
             installing: false,
             install_failed: false,
@@ -759,6 +787,9 @@ fn boot_from(
             install_progress: 0,
             install_total: 0,
             status,
+            toasts: Vec::new(),
+            toast_seq: 0,
+            busy_toast: None,
             logs,
             log_page: 0,
             paused: false,
@@ -776,6 +807,13 @@ fn run_doctor(studio: &mut Studio) -> Task<Message> {
     studio.preflight = None;
     studio.warning_signature = None;
     studio.status = Notice::info("Checking this PC...");
+    let busy = studio.busy_toast;
+    studio.drop_toast(busy);
+    studio.busy_toast = Some(studio.toast(
+        "Checking this PC",
+        Some(String::from("Probing the host, GPU and installed tools")),
+        ToastKind::Loading,
+    ));
     let root = studio.portable_root.clone();
     let ram = studio.ram.clone();
     Task::perform(
@@ -810,7 +848,6 @@ fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, String>) {
                 .logs
                 .push("Pre-Flight checks completed with host probes");
             finish_action(studio, ActionKind::Doctor, true);
-            flash(studio);
             studio.status = Notice::info("Host checks complete. Review the results below.");
         }
         Err(error) => {
@@ -1005,6 +1042,159 @@ fn diagnose(root: &Path, ram: &str) -> Diagnosis {
     }
 }
 
+/// Bundled reims-util expects an MSYS2-style environment: it reads `$HOME`
+/// and `$XDG_CACHE_HOME` for its pinned-asset cache. A GUI launch on Windows
+/// has neither, so point every bundled tool at the portable folder.
+fn set_portable_env(command: &mut Command, root: &Path) {
+    command
+        .env("HOME", root)
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_DATA_HOME", root.join("data"));
+    host_setup::no_console_window(command);
+}
+
+fn ctl_binary(root: &Path, engine_id: &str) -> PathBuf {
+    reims_engine_mgr::engine_dir(root, engine_id)
+        .join("bin")
+        .join(if cfg!(windows) {
+            "reims-ctl.exe"
+        } else {
+            "reims-ctl"
+        })
+}
+
+fn ctl_vm_dir(root: &Path, name: &str) -> PathBuf {
+    root.join("reims-ctl").join("vms").join(name)
+}
+
+fn prepare_ctl_command(command: &mut Command, root: &Path, engine_id: &str) {
+    let bin = reims_engine_mgr::engine_dir(root, engine_id).join("bin");
+    set_portable_env(command, root);
+    command.env(
+        "REIMS_CTL_UTIL",
+        bin.join(if cfg!(windows) {
+            "reims-util.exe"
+        } else {
+            "reims-util"
+        }),
+    );
+    let qemu = bin.join(if cfg!(windows) {
+        "qemu-system-x86_64.exe"
+    } else {
+        "qemu-system-x86_64"
+    });
+    // reims-ctl otherwise looks for its own qemu/current install under its
+    // data dir; our portable bundle keeps QEMU beside the tool.
+    command.env("REIMS_CTL_QEMU", &qemu);
+    command.env("REIMS_CTL__QEMU", &qemu);
+    command.env("XDG_DATA_HOME", root.join("reims-ctl"));
+}
+
+/// Registers our already-provisioned disk/OpenCore/installer in reims-ctl so
+/// that the bundled tool owns the authoritative QEMU command and lifecycle.
+fn register_vm_with_ctl(studio: &Studio, config: &VmConfig) -> Result<(), String> {
+    let engine_id = studio
+        .installed_engine_id
+        .as_deref()
+        .or_else(|| selected(studio).map(|engine| engine.engine_id.as_str()))
+        .ok_or_else(|| String::from("no installed engine selected"))?;
+    let ctl = ctl_binary(&studio.portable_root, engine_id);
+    if !ctl.is_file() {
+        return Err(String::from("engine bundle has no reims-ctl binary"));
+    }
+    let vm_dir = studio.portable_root.join("vms").join(&config.name);
+    let ctl_dir = ctl_vm_dir(&studio.portable_root, &config.name);
+    // Removing the directory is not enough: reims-ctl keeps a registry entry.
+    // Drop it first, ignoring "not found" when this is the first registration.
+    let mut forget = Command::new(&ctl);
+    prepare_ctl_command(&mut forget, &studio.portable_root, engine_id);
+    forget.args(["delete", &config.name, "--yes"]);
+    let _ = forget.output();
+    if ctl_dir.exists() {
+        std::fs::remove_dir_all(&ctl_dir).map_err(|error| error.to_string())?;
+    }
+    std::fs::create_dir_all(ctl_dir.parent().ok_or("bad VM name")?)
+        .map_err(|error| error.to_string())?;
+    // reims-ctl expects OVMF_CODE.fd beside the OpenCore image.
+    let bundle_code = reims_engine_mgr::engine_dir(&studio.portable_root, engine_id)
+        .join("firmware")
+        .join("OVMF_CODE.fd");
+    let code = vm_dir.join("OVMF_CODE.fd");
+    if !code.is_file() && bundle_code.is_file() {
+        std::fs::copy(&bundle_code, &code).map_err(|error| error.to_string())?;
+    }
+    let mut command = Command::new(&ctl);
+    prepare_ctl_command(&mut command, &studio.portable_root, engine_id);
+    command
+        .arg("create")
+        .arg(&config.name)
+        .arg("--dir")
+        .arg(&ctl_dir)
+        .arg("--disk")
+        .arg(vm_dir.join("disk.qcow2"))
+        .args(["--disk-mode", "in-place"])
+        .arg("--opencore")
+        .arg(vm_dir.join("OpenCore.qcow2"))
+        .arg("--installer")
+        .arg(vm_dir.join("installer.img"))
+        .args(["--cpus", &config.vcpus.to_string()])
+        .args(["--memory", &format!("{}M", config.ram_mib)])
+        .arg("--resolution")
+        .arg(format!(
+            "{}x{}",
+            config.resolution.width, config.resolution.height
+        ))
+        .args([
+            "--audio",
+            "true",
+            "--network",
+            if studio.installer_kind == InstallerKind::Offline {
+                // Upstream: an offline installer must not fetch a second copy
+                // of the release while it installs.
+                "false"
+            } else {
+                "true"
+            },
+        ]);
+    if !studio.gpu_select.trim().is_empty() {
+        command.arg("--gpu").arg(studio.gpu_select.trim());
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("cannot run reims-ctl create: {error}"))?;
+    if output.status.success() {
+        // Bundled QEMU keeps its BIOS ROMs in share/qemu, not in the data dir
+        // reims-ctl assumes. `-L` must use forward slashes: extra_args is
+        // shell-split and backslashes would be eaten.
+        let bios = reims_engine_mgr::engine_dir(&studio.portable_root, engine_id)
+            .join("share")
+            .join("qemu");
+        if bios.is_dir() {
+            // extra_args is shell-split: quote the path because the portable
+            // folder may contain spaces (e.g. "C:\Users\me\Documents\reims studio").
+            let arg = format!("-L \"{}\"", bios.to_string_lossy().replace('\\', "/"));
+            let mut set = Command::new(&ctl);
+            prepare_ctl_command(&mut set, &studio.portable_root, engine_id);
+            set.args(["set", &config.name, "--extra-args", &arg]);
+            let result = set
+                .output()
+                .map_err(|error| format!("cannot set QEMU data dir: {error}"))?;
+            if !result.status.success() {
+                return Err(format!(
+                    "reims-ctl set failed: {}",
+                    String::from_utf8_lossy(&result.stderr).trim()
+                ));
+            }
+        }
+        Ok(())
+    } else {
+        Err(format!(
+            "reims-ctl create failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
 /// Number of configured VMs whose graphics would open a reims-vgpu window.
 fn count_windowed_vms(root: &Path) -> usize {
     let Ok(directories) = std::fs::read_dir(root.join("vms")) else {
@@ -1051,7 +1241,6 @@ fn apply_catalog(studio: &mut Studio, result: Result<(Vec<EngineRelease>, Catalo
                 .logs
                 .push(format!("catalog: {} build(s)", engines.len()));
             studio.engines = engines;
-            flash(studio);
         }
         Err(error) => {
             let fallback = catalog::load(&studio.portable_root.join("index.json"));
@@ -1091,6 +1280,13 @@ fn start_install(studio: &mut Studio) -> Task<Message> {
     studio.install_failed = false;
     studio.pending_action = Some((ActionKind::Install, Instant::now()));
     studio.status = Notice::info(format!("Downloading {}...", engine.engine_id));
+    let busy = studio.busy_toast;
+    studio.drop_toast(busy);
+    studio.busy_toast = Some(studio.toast(
+        "Installing engine",
+        Some(format!("Downloading {}", engine.engine_id)),
+        ToastKind::Loading,
+    ));
     let root = studio.portable_root.clone();
     let engine_id = engine.engine_id.clone();
     Task::perform(
@@ -1153,20 +1349,6 @@ fn vm_is_running(studio: &Studio) -> bool {
     .is_ok()
 }
 
-async fn qmp_call(port: u16, command: &str) -> Result<String, String> {
-    use reims_core::qmp::QmpClient;
-    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let mut qmp = QmpClient::connect(address, Duration::from_secs(2))
-        .await
-        .map_err(|error| error.to_string())?;
-    qmp.greet().await.map_err(|error| error.to_string())?;
-    let reply = qmp
-        .command(command, serde_json::json!({}), Duration::from_secs(8))
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(reply.to_string())
-}
-
 fn snapshot_vm(img: &Path, disk: &Path, tag: &str) -> Result<String, String> {
     if !img.is_file() {
         return Err(String::from("engine bundle has no qemu-img binary"));
@@ -1205,8 +1387,10 @@ fn warning_signature(report: &PreflightReport) -> Option<String> {
     Some(codes.join("|"))
 }
 
-/// Records the duration of the most recent action of a given kind.
-fn finish_action(studio: &mut Studio, kind: ActionKind, ok: bool) {
+/// Records the duration of the most recent action of a given kind and returns
+/// the id of its completion toast, so callers can retitle it with a better
+/// result message.
+fn finish_action(studio: &mut Studio, kind: ActionKind, ok: bool) -> u64 {
     let elapsed_ms = studio
         .pending_action
         .filter(|(pending, _)| *pending == kind)
@@ -1217,11 +1401,23 @@ fn finish_action(studio: &mut Studio, kind: ActionKind, ok: bool) {
         elapsed_ms,
         ok,
     });
-}
-
-/// Starts a short tint decay on the status badge after a successful action.
-fn flash(studio: &mut Studio) {
-    studio.flash_started = Some(Instant::now());
+    let busy = studio.busy_toast;
+    studio.drop_toast(busy);
+    studio.busy_toast = None;
+    let (title, detail, toast_kind) = if ok {
+        (
+            format!("{} done", kind.label()),
+            format!("Completed in {elapsed_ms} ms"),
+            ToastKind::Success,
+        )
+    } else {
+        (
+            format!("{} failed", kind.label()),
+            studio.status.text.clone(),
+            ToastKind::Error,
+        )
+    };
+    studio.toast(title, Some(detail), toast_kind)
 }
 
 /// Returns whether a setup step may advance and why it may not.
@@ -1267,10 +1463,19 @@ fn can_continue(studio: &Studio, step: SetupStep) -> (bool, &'static str) {
                 )
             }
         }
-        SetupStep::Vm => (
-            vm_config(studio).is_ok(),
-            "Fix the VM settings before continuing.",
-        ),
+        SetupStep::Vm => {
+            if studio
+                .pending_action
+                .is_some_and(|(kind, _)| kind == ActionKind::Vm)
+            {
+                (false, "Creating the VM...")
+            } else {
+                (
+                    vm_config(studio).is_ok(),
+                    "Fix the VM settings before continuing.",
+                )
+            }
+        }
         SetupStep::Install => {
             if matches!(studio.installer, InstallerState::Downloading(_)) {
                 (false, "Preparing the macOS installer...")
@@ -1326,6 +1531,36 @@ impl Studio {
             self.logs.push(line);
         }
     }
+
+    fn toast(
+        &mut self,
+        title: impl Into<String>,
+        description: Option<String>,
+        kind: ToastKind,
+    ) -> u64 {
+        self.toast_seq += 1;
+        let id = self.toast_seq;
+        let mut toast = Toast::new(id, title).kind(kind);
+        if let Some(description) = description {
+            toast = toast.description(description);
+        }
+        self.toasts.push(toast);
+        id
+    }
+
+    fn drop_toast(&mut self, id: Option<u64>) {
+        if let Some(id) = id {
+            self.toasts.retain(|toast| toast.id != id);
+        }
+    }
+
+    /// Retitles a live toast without restarting its timer or spinner.
+    fn update_toast(&mut self, id: u64, title: impl Into<String>, description: Option<String>) {
+        if let Some(toast) = self.toasts.iter_mut().find(|toast| toast.id == id) {
+            toast.title = title.into();
+            toast.description = description;
+        }
+    }
 }
 
 fn save_settings(studio: &Studio) -> Result<(), String> {
@@ -1352,6 +1587,10 @@ fn save_settings(studio: &Studio) -> Result<(), String> {
 
 fn update(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
+        Message::DismissToast(id) => {
+            studio.toasts.retain(|toast| toast.id != id);
+            Task::none()
+        }
         Message::Tick => {
             studio.ticks += 1;
             if studio.ticks == TICKS_TO_CLEAR_SENTINEL {
@@ -1361,16 +1600,45 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.ram_usage = 0.18 + f32::from((studio.ticks % 8) as u8) / 100.0;
             if studio.installing {
                 studio.install_progress = studio.install_counter.load(Ordering::Relaxed);
+                if let Some(id) = studio.busy_toast {
+                    let done = studio.install_progress;
+                    let total = studio.install_total;
+                    let detail = done
+                        .saturating_mul(100)
+                        .checked_div(total)
+                        .map(|percent| {
+                            format!(
+                                "{percent}% · {} / {}",
+                                human_bytes(done),
+                                human_bytes(total)
+                            )
+                        })
+                        .unwrap_or_else(|| format!("{} downloaded", human_bytes(done)));
+                    studio.update_toast(id, "Installing engine", Some(detail));
+                }
             }
-            if studio
-                .flash_started
-                .is_some_and(|started| started.elapsed() >= Duration::from_millis(200))
-            {
-                studio.flash_started = None;
+            if matches!(studio.installer, InstallerState::Downloading(_)) {
+                studio.installer_progress = studio.installer_done.load(Ordering::Relaxed);
+                studio.installer_total_value = studio.installer_total.load(Ordering::Relaxed);
+                if let Some(id) = studio.busy_toast {
+                    let done = studio.installer_progress;
+                    let total = studio.installer_total_value;
+                    let detail = done
+                        .saturating_mul(100)
+                        .checked_div(total)
+                        .map(|percent| {
+                            format!(
+                                "{percent}% · {} / {}",
+                                human_bytes(done),
+                                human_bytes(total)
+                            )
+                        })
+                        .unwrap_or_else(|| format!("{} downloaded", human_bytes(done)));
+                    studio.update_toast(id, "Preparing macOS installer", Some(detail));
+                }
             }
             Task::none()
         }
-        Message::Frame => Task::none(),
         Message::Stage(stage) => {
             studio.stage = stage;
             Task::none()
@@ -1405,35 +1673,34 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                 SetupStep::Engine => SetupStep::MacOs,
                 SetupStep::MacOs => SetupStep::Vm,
                 SetupStep::Vm => {
-                    studio.pending_action = Some((ActionKind::Vm, Instant::now()));
-                    match create_vm(studio) {
-                        Ok(config) => {
-                            finish_action(studio, ActionKind::Vm, true);
-                            studio.push_log(format!(
-                                "VM {} saved: {} MiB, {} vCPUs",
-                                config.name, config.ram_mib, config.vcpus
-                            ));
-                            match apply_host_settings(studio) {
-                                Ok(()) => {
-                                    studio.post_install_applied = true;
-                                    studio
-                                        .logs
-                                        .push("host OpenCore settings applied automatically");
-                                }
-                                Err(error) => studio
-                                    .logs
-                                    .push(format!("host OpenCore settings failed: {error}")),
-                            }
-                            let task = prepare_installer_task(studio);
-                            studio.stage = Stage::Setup(SetupStep::Install);
-                            return task;
-                        }
+                    // OpenCore generation and thin disk creation can take
+                    // seconds; show a spinner and do them off the UI thread so
+                    // the window never looks frozen on "Create VM".
+                    let job = match vm_create_job(studio) {
+                        Ok(job) => job,
                         Err(error) => {
-                            finish_action(studio, ActionKind::Vm, false);
-                            studio.status = Notice::error(format!("VM not created: {error}"));
+                            studio.status = Notice::error(error.clone());
+                            studio.toast("VM not created", Some(error), ToastKind::Error);
                             return Task::none();
                         }
-                    }
+                    };
+                    studio.pending_action = Some((ActionKind::Vm, Instant::now()));
+                    let busy = studio.busy_toast;
+                    studio.drop_toast(busy);
+                    studio.busy_toast = Some(studio.toast(
+                        "Creating VM",
+                        Some(format!("Writing {} and its OpenCore image", job.name)),
+                        ToastKind::Loading,
+                    ));
+                    return Task::perform(
+                        async move {
+                            match tokio::task::spawn_blocking(move || create_vm(&job)).await {
+                                Ok(result) => result,
+                                Err(error) => Err(format!("VM creation task failed: {error}")),
+                            }
+                        },
+                        Message::VmCreated,
+                    );
                 }
                 SetupStep::Install => SetupStep::Summary,
                 SetupStep::Summary => return update(studio, Message::FinishSetup),
@@ -1505,6 +1772,12 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::SelectEngine(index) => {
             if let Some(engine) = studio.engines.get(index) {
                 studio.selected_engine = Some(index);
+                studio.install_failed = false;
+                // Re-running setup keeps the previous session's active build;
+                // selecting an already unpacked one must not ask to download it.
+                if engine_is_installed(&studio.portable_root, engine) {
+                    studio.installed_engine_id = Some(engine.engine_id.clone());
+                }
                 studio.status = Notice::success(format!("Selected engine {}", engine.engine_id));
                 studio
                     .logs
@@ -1534,7 +1807,7 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                 }
             };
             studio.installed_engine_id = Some(engine.engine_id.clone());
-            match provision_vm(studio, &config) {
+            match provision_vm(&studio.portable_root, &engine.engine_id, &config) {
                 Ok(()) => {
                     studio.status = Notice::success(format!("VM now uses {}", engine.engine_id));
                     studio
@@ -1564,25 +1837,89 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::InstallerPrepared(result) => {
+            let busy = studio.busy_toast;
+            studio.drop_toast(busy);
+            studio.busy_toast = None;
             match result {
                 Ok(()) => {
                     studio.installer = InstallerState::Ready;
-                    studio.status = Notice::success("macOS installer ready; starting the VM...");
-                    studio
-                        .logs
-                        .push("macOS installer attached as installer.img");
+                    let vm_path = studio
+                        .portable_root
+                        .join("vms")
+                        .join(&studio.vm_name)
+                        .join("vm.toml");
+                    let registered = load_toml::<VmConfig>(&vm_path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|config| register_vm_with_ctl(studio, &config));
+                    match registered {
+                        Ok(()) => {
+                            studio.status =
+                                Notice::success("VM registered in reims-ctl; starting it...");
+                            studio.push_log("VM registered in reims-ctl");
+                        }
+                        Err(error) => {
+                            studio.status = Notice::error(error.clone());
+                            studio.toast("VM setup failed", Some(error), ToastKind::Error);
+                            return Task::none();
+                        }
+                    }
                 }
                 Err(error) => {
                     studio.installer = InstallerState::Failed(error.clone());
                     studio.status = Notice::error(format!("Installer failed: {error}"));
+                    studio.toast("Installer failed", Some(error.clone()), ToastKind::Error);
                     studio
                         .logs
                         .push(format!("installer preparation failed: {error}"));
                     return Task::none();
                 }
             }
-            launch_vm(studio);
+            let toast = launch_vm(studio);
+            match studio.vm_launch_error.clone() {
+                Some(error) => studio.update_toast(toast, "VM did not start", Some(error)),
+                None => studio.update_toast(toast, "VM started", None),
+            }
             Task::none()
+        }
+        Message::VmCreated(result) => {
+            let busy = studio.busy_toast;
+            studio.drop_toast(busy);
+            studio.busy_toast = None;
+            let ok = result.is_ok();
+            let toast = finish_action(studio, ActionKind::Vm, ok);
+            match result {
+                Ok(config) => {
+                    studio.push_log(format!(
+                        "VM {} saved: {} MiB, {} vCPUs",
+                        config.name, config.ram_mib, config.vcpus
+                    ));
+                    match apply_host_settings(studio) {
+                        Ok(()) => {
+                            studio.post_install_applied = true;
+                            studio.push_log("host OpenCore settings applied automatically");
+                        }
+                        Err(error) => {
+                            studio.push_log(format!("host OpenCore settings failed: {error}"));
+                        }
+                    }
+                    studio.update_toast(
+                        toast,
+                        "VM created",
+                        Some(format!(
+                            "{} · {} MiB, {} vCPUs",
+                            config.name, config.ram_mib, config.vcpus
+                        )),
+                    );
+                    let task = prepare_installer_task(studio);
+                    studio.stage = Stage::Setup(SetupStep::Install);
+                    task
+                }
+                Err(error) => {
+                    studio.status = Notice::error(format!("VM not created: {error}"));
+                    studio.update_toast(toast, "VM not created", Some(error));
+                    Task::none()
+                }
+            }
         }
         Message::EjectInstaller => {
             match apply_post_install(studio) {
@@ -1624,6 +1961,7 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
             result,
             restart,
         } => {
+            studio.fix_busy = false;
             let mut applied = false;
             match result {
                 Ok(output) => {
@@ -1676,6 +2014,7 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
             let Some(fix) = studio.host_fixes.get(index).cloned() else {
                 return Task::none();
             };
+            studio.fix_busy = true;
             studio.status = Notice::info(format!("Applying {}...", fix.title));
             apply_fix_task(fix)
         }
@@ -1726,17 +2065,21 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.install_failed = !ok;
             match result {
                 Ok(()) => {
-                    studio.installed_engine_id = Some(engine_id);
+                    studio.installed_engine_id = Some(engine_id.clone());
                     studio.status = Notice::success("Engine downloaded, verified and installed.");
                     studio.push_log("engine installed");
-                    flash(studio);
                 }
                 Err(error) => {
                     studio.status = Notice::error(format!("Engine install failed: {error}"));
                     studio.push_log(format!("engine install failed: {error}"));
                 }
             }
-            finish_action(studio, ActionKind::Install, ok);
+            let toast = finish_action(studio, ActionKind::Install, ok);
+            if ok {
+                studio.update_toast(toast, "Engine installed", Some(engine_id));
+            } else {
+                studio.update_toast(toast, "Engine install failed", None);
+            }
             Task::none()
         }
         Message::MacVersion(value) => {
@@ -1770,25 +2113,78 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::StartVm => {
-            launch_vm(studio);
+            let toast = launch_vm(studio);
+            match studio.vm_launch_error.clone() {
+                Some(error) => studio.update_toast(toast, "VM did not start", Some(error)),
+                None => studio.update_toast(toast, "VM started", None),
+            }
             Task::none()
         }
         Message::StopVm => {
-            let port = studio.qmp_port.parse::<u16>().unwrap_or(4444);
+            let root = studio.portable_root.clone();
+            let engine_id = studio.installed_engine_id.clone();
+            let name = studio.vm_name.clone();
             Task::perform(
                 async move {
-                    let result = qmp_call(port, "system_powerdown").await;
-                    (String::from("VM stop requested"), result)
+                    match tokio::task::spawn_blocking(move || {
+                        let ctl = ctl_binary(&root, engine_id.as_deref().unwrap_or(""));
+                        let mut command = Command::new(ctl);
+                        prepare_ctl_command(
+                            &mut command,
+                            &root,
+                            engine_id.as_deref().unwrap_or(""),
+                        );
+                        command.current_dir(&root).args(["stop", &name]);
+                        command
+                            .output()
+                            .map_err(|error| format!("cannot stop VM: {error}"))
+                    })
+                    .await
+                    {
+                        Ok(Ok(output)) if output.status.success() => (
+                            String::from("VM stopped"),
+                            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned()),
+                        ),
+                        Ok(Ok(output)) => (
+                            String::from("VM stop"),
+                            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+                        ),
+                        Ok(Err(error)) => (String::from("VM stop"), Err(error)),
+                        Err(error) => (String::from("VM stop"), Err(error.to_string())),
+                    }
                 },
                 |(what, result)| Message::VmCommandDone { what, result },
             )
         }
         Message::VmStatus => {
-            let port = studio.qmp_port.parse::<u16>().unwrap_or(4444);
+            let root = studio.portable_root.clone();
+            let engine_id = studio.installed_engine_id.clone();
+            let name = studio.vm_name.clone();
             Task::perform(
                 async move {
-                    let result = qmp_call(port, "query-status").await;
-                    (String::from("VM status"), result)
+                    match tokio::task::spawn_blocking(move || {
+                        let id = engine_id.unwrap_or_default();
+                        let ctl = ctl_binary(&root, &id);
+                        let mut command = Command::new(ctl);
+                        prepare_ctl_command(&mut command, &root, &id);
+                        command.current_dir(&root).args(["show", &name]);
+                        command
+                            .output()
+                            .map_err(|error| format!("cannot query VM: {error}"))
+                    })
+                    .await
+                    {
+                        Ok(Ok(output)) if output.status.success() => (
+                            String::from("VM status"),
+                            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned()),
+                        ),
+                        Ok(Ok(output)) => (
+                            String::from("VM status"),
+                            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+                        ),
+                        Ok(Err(error)) => (String::from("VM status"), Err(error)),
+                        Err(error) => (String::from("VM status"), Err(error.to_string())),
+                    }
                 },
                 |(what, result)| Message::VmCommandDone { what, result },
             )
@@ -1884,13 +2280,12 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                 async move {
                     match tokio::task::spawn_blocking(move || {
                         let mut command = Command::new(&ctl);
+                        set_portable_env(&mut command, &root);
                         command
                             .current_dir(&root)
-                            .args(["create", "mac", &name, "--ipsw", "latest", "--start"])
+                            .args(["create", &name, "--ipsw", "latest", "--start"])
                             .env("REIMS_CTL_UTIL", &util)
-                            .env("XDG_DATA_HOME", root.join("reims-ctl-data"))
-                            .env("XDG_CACHE_HOME", root.join("cache"));
-                        host_setup::no_console_window(&mut command);
+                            .env("XDG_DATA_HOME", root.join("reims-ctl-data"));
                         let output = command
                             .output()
                             .map_err(|error| format!("cannot run reims-ctl: {error}"))?;
@@ -1938,7 +2333,6 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                     finish_action(studio, ActionKind::Settings, true);
                     studio.status = Notice::success("Settings saved to settings.toml.");
                     studio.push_log("settings saved");
-                    flash(studio);
                 }
                 Err(error) => {
                     finish_action(studio, ActionKind::Settings, false);
@@ -1968,37 +2362,50 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
     }
 }
 
-fn subscription(studio: &Studio) -> Subscription<Message> {
-    let mut subscriptions =
-        vec![iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick)];
-    if studio.flash_started.is_some() {
-        // ~6 frames over 200 ms; opacity-only so tiny-skia does no relayout.
-        subscriptions.push(iced::time::every(Duration::from_millis(33)).map(|_| Message::Frame));
-    }
-    Subscription::batch(subscriptions)
+fn subscription(_studio: &Studio) -> Subscription<Message> {
+    iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick)
 }
 
-fn create_vm(studio: &Studio) -> Result<VmConfig, String> {
-    let ram = studio
+/// Captures the UI state a VM creation needs before moving to a worker task.
+fn vm_create_job(studio: &Studio) -> Result<VmCreateJob, String> {
+    let engine_id = studio
+        .installed_engine_id
+        .clone()
+        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
+        .ok_or_else(|| String::from("no installed engine selected"))?;
+    Ok(VmCreateJob {
+        root: studio.portable_root.clone(),
+        name: studio.vm_name.clone(),
+        ram: studio.ram.clone(),
+        vcpus: studio.vcpus.clone(),
+        resolution: studio.resolution.clone(),
+        token: studio.bridge_token.clone(),
+        bridge_port: studio.bridge_port.clone(),
+        engine_id,
+    })
+}
+
+fn create_vm(job: &VmCreateJob) -> Result<VmConfig, String> {
+    let ram = job
         .ram
         .parse::<u64>()
         .map_err(|error| format!("invalid RAM: {error}"))?;
-    let vcpus = studio
+    let vcpus = job
         .vcpus
         .parse::<u32>()
         .map_err(|error| format!("invalid vCPU count: {error}"))?;
-    let (width, height) = studio
+    let (width, height) = job
         .resolution
         .split_once('x')
         .ok_or_else(|| String::from("resolution must be WIDTHxHEIGHT"))?;
-    let mut config = VmConfig::new(studio.vm_name.clone());
+    let mut config = VmConfig::new(job.name.clone());
     config.ram_mib = ram;
     config.vcpus = vcpus;
     config.resolution.width = width.parse().map_err(|_| String::from("invalid width"))?;
     config.resolution.height = height.parse().map_err(|_| String::from("invalid height"))?;
     config.validate().map_err(|error| error.to_string())?;
 
-    let vm_dir = studio.portable_root.join("vms").join(&config.name);
+    let vm_dir = job.root.join("vms").join(&config.name);
     std::fs::create_dir_all(&vm_dir).map_err(|error| error.to_string())?;
     std::fs::write(
         vm_dir.join("vm.toml"),
@@ -2007,10 +2414,10 @@ fn create_vm(studio: &Studio) -> Result<VmConfig, String> {
     .map_err(|error| error.to_string())?;
     // The bridge token is written here so the install step can inject it into
     // the guest LaunchAgent later.
-    std::fs::write(vm_dir.join("bridge.token"), studio.bridge_token.as_bytes())
+    std::fs::write(vm_dir.join("bridge.token"), job.token.as_bytes())
         .map_err(|error| error.to_string())?;
-    provision_vm(studio, &config)?;
-    prepare_guest_agent(studio, &config)?;
+    provision_vm(&job.root, &job.engine_id, &config)?;
+    prepare_guest_agent(&job.root, &job.token, &job.bridge_port)?;
     Ok(config)
 }
 
@@ -2051,36 +2458,39 @@ fn kexts_in_order(guest: &Path) -> Result<Vec<PathBuf>, String> {
 const GUEST_AGENT_PLIST: &str = include_str!("../../../guest-agent/reims-clip-agent.plist");
 const GUEST_AGENT_SCRIPT: &str = include_str!("../../../guest-agent/clip-agent.sh");
 
-/// Writes the guest agent files with this VM's token and port into the folder
-/// exposed to the guest as 9p `mount_tag=reims`.
-fn prepare_guest_agent(studio: &Studio, config: &VmConfig) -> Result<(), String> {
-    let vm_dir = studio.portable_root.join("vms").join(&config.name);
-    let guest = vm_dir.join("guest");
-    std::fs::create_dir_all(&guest).map_err(|error| error.to_string())?;
-    let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
-        .unwrap_or_else(|_| studio.bridge_token.clone());
+/// Writes the guest agent files into the bridge's share folder. The guest
+/// fetches them over the existing HTTP bridge (the bundled QEMU has no 9p).
+fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> Result<(), String> {
+    let share = root.join("share");
+    std::fs::create_dir_all(&share).map_err(|error| error.to_string())?;
     let plist = GUEST_AGENT_PLIST
         .replace("REPLACE_WITH_GENERATED_TOKEN", token.trim())
         .replace(
             "<string>8080</string>",
-            &format!("<string>{}</string>", studio.bridge_port),
+            &format!("<string>{}</string>", bridge_port),
         );
-    std::fs::write(guest.join("reims-clip-agent.plist"), plist)
-        .map_err(|error| error.to_string())?;
-    std::fs::write(guest.join("clip-agent.sh"), GUEST_AGENT_SCRIPT)
-        .map_err(|error| error.to_string())?;
-    let install = concat!(
-        "#!/bin/sh\n",
-        "set -eu\n",
-        "mkdir -p \"$HOME/Library/LaunchAgents\" /usr/local/bin\n",
-        "cp /tmp/reims/clip-agent.sh /usr/local/bin/reims-clip-agent.sh\n",
-        "chmod +x /usr/local/bin/reims-clip-agent.sh\n",
-        "cp /tmp/reims/reims-clip-agent.plist \"$HOME/Library/LaunchAgents/\"\n",
-        "launchctl unload \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\" 2>/dev/null || true\n",
-        "launchctl load \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n",
-        "echo 'Reims clipboard agent installed.'\n",
+    let install = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         base=http://10.222.0.2:{}\n\
+         token={}\n\
+         mkdir -p \"$HOME/Library/LaunchAgents\" /usr/local/bin\n\
+         curl -fsS -H \"Authorization: Bearer $token\" \"$base/files/clip-agent.sh\" -o /usr/local/bin/reims-clip-agent.sh\n\
+         chmod +x /usr/local/bin/reims-clip-agent.sh\n\
+         curl -fsS -H \"Authorization: Bearer $token\" \"$base/files/reims-clip-agent.plist\" -o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         launchctl unload \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\" 2>/dev/null || true\n\
+         launchctl load \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         echo 'Reims clipboard agent installed.'\n",
+        bridge_port,
+        token.trim()
     );
-    std::fs::write(guest.join("install.sh"), install).map_err(|error| error.to_string())?;
+    for (name, content) in [
+        ("reims-clip-agent.plist", plist.as_str()),
+        ("clip-agent.sh", GUEST_AGENT_SCRIPT),
+        ("install.sh", install.as_str()),
+    ] {
+        std::fs::write(share.join(name), content).map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -2143,14 +2553,9 @@ fn stop_bridge(studio: &mut Studio) {
 /// Uses the bundled reims-util to create OpenCore/OVMF for the VM, then the
 /// bundled qemu-img to make its thin system disk. Mirrors upstream
 /// install-ctl.sh: CI only compiles tools, the launcher does setup work.
-fn provision_vm(studio: &Studio, config: &VmConfig) -> Result<(), String> {
-    let engine_id = studio
-        .installed_engine_id
-        .as_deref()
-        .or_else(|| selected(studio).map(|engine| engine.engine_id.as_str()))
-        .ok_or_else(|| String::from("no installed engine selected"))?;
-    let bundle = reims_engine_mgr::engine_dir(&studio.portable_root, engine_id);
-    let vm_dir = studio.portable_root.join("vms").join(&config.name);
+fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> Result<(), String> {
+    let bundle = reims_engine_mgr::engine_dir(root, engine_id);
+    let vm_dir = root.join("vms").join(&config.name);
     let util = bundle.join("bin").join(if cfg!(windows) {
         "reims-util.exe"
     } else {
@@ -2158,6 +2563,7 @@ fn provision_vm(studio: &Studio, config: &VmConfig) -> Result<(), String> {
     });
     if util.is_file() {
         let mut command = Command::new(&util);
+        set_portable_env(&mut command, root);
         command
             .current_dir(&vm_dir)
             .args(["opencore", "-o", "OpenCore.qcow2"]);
@@ -2245,6 +2651,7 @@ fn apply_doctor_fix(studio: &mut Studio, code: &str) -> Task<Message> {
         .find(|fix| fix.code == code)
         .cloned();
     if let Some(fix) = fix {
+        studio.fix_busy = true;
         studio.status = Notice::info(format!(
             "Applying {} — your OS will ask for administrator rights.",
             fix.title
@@ -2270,7 +2677,13 @@ fn apply_host_settings(studio: &Studio) -> Result<(), String> {
 
 /// Ejects the installer after macOS has been installed (upstream `reims-ctl eject`).
 fn apply_post_install(studio: &Studio) -> Result<(), String> {
-    set_vm_settings(studio, Some(false))
+    set_vm_settings(studio, Some(false))?;
+    if studio.installer_kind == InstallerKind::Offline {
+        // The offline install starts with the network off; bring it back once
+        // the installer is out, as upstream's `eject` guidance says.
+        let _ = ctl_action(studio, &["set", &studio.vm_name, "--network", "true"]);
+    }
+    Ok(())
 }
 
 fn set_vm_settings(studio: &Studio, installer_attached: Option<bool>) -> Result<(), String> {
@@ -2292,24 +2705,36 @@ fn set_vm_settings(studio: &Studio, installer_attached: Option<bool>) -> Result<
     .map_err(|error| error.to_string())
 }
 
-/// Starts QEMU and records a truthful result instead of just requesting a launch.
-fn launch_vm(studio: &mut Studio) {
+/// Starts QEMU and records a truthful result instead of just requesting a
+/// launch. Returns the completion toast so callers can retitle its result.
+fn launch_vm(studio: &mut Studio) -> u64 {
     studio.pending_action = Some((ActionKind::Launch, Instant::now()));
-    match start_vm(studio) {
+    let ok = match start_vm(studio) {
         Ok(()) => {
-            finish_action(studio, ActionKind::Launch, true);
             studio.vm_launched = true;
             studio.vm_launch_error = None;
             studio.status = Notice::success("QEMU is running with the macOS installer attached.");
             studio.push_log("QEMU started with installer attached");
             start_bridge(studio);
+            true
         }
         Err(error) => {
-            finish_action(studio, ActionKind::Launch, false);
             studio.vm_launched = false;
-            studio.vm_launch_error = Some(error.clone());
-            studio.status = Notice::error(error);
+            studio.vm_launch_error = Some(error);
+            studio.status = Notice::error(studio.vm_launch_error.clone().unwrap_or_default());
+            false
         }
+    };
+    finish_action(studio, ActionKind::Launch, ok)
+}
+
+fn human_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{} MiB", bytes / (1024 * 1024))
+    } else {
+        format!("{} KiB", bytes / 1024)
     }
 }
 
@@ -2340,6 +2765,19 @@ fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
         studio.macos_version
     ));
     studio.installer = InstallerState::Downloading(studio.status.text.clone());
+    let busy = studio.busy_toast;
+    studio.drop_toast(busy);
+    studio.busy_toast = Some(studio.toast(
+        "Preparing macOS installer",
+        Some(String::from("Starting download...")),
+        ToastKind::Loading,
+    ));
+    studio.installer_done = Arc::new(AtomicU64::new(0));
+    studio.installer_total = Arc::new(AtomicU64::new(0));
+    studio.installer_progress = 0;
+    studio.installer_total_value = 0;
+    let done_counter = studio.installer_done.clone();
+    let total_counter = studio.installer_total.clone();
     let engine_id = studio
         .installed_engine_id
         .clone()
@@ -2383,6 +2821,8 @@ fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
                     custom: &custom,
                     installers: &installers,
                     vm_dir: &vm_dir,
+                    done: &done_counter,
+                    total: &total_counter,
                 })
             })
             .await;
@@ -2406,6 +2846,8 @@ struct InstallerJob<'a> {
     custom: &'a str,
     installers: &'a Path,
     vm_dir: &'a Path,
+    done: &'a AtomicU64,
+    total: &'a AtomicU64,
 }
 
 fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String> {
@@ -2418,6 +2860,8 @@ fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String> {
         custom,
         installers,
         vm_dir,
+        done,
+        total,
     } = job;
     let dst = vm_dir.join("installer.img");
     if dst.is_file() && std::fs::metadata(&dst).is_ok_and(|meta| meta.len() > 0) {
@@ -2445,23 +2889,38 @@ fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String> {
             version
         };
         let mut command = Command::new(util);
+        set_portable_env(&mut command, installers.parent().unwrap_or(installers));
         command
             .arg("--json")
             .args([subcommand, requested])
             .arg("-o")
             .arg(installers);
-        host_setup::no_console_window(&mut command);
-        let output = command
-            .output()
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = command
+            .spawn()
             .map_err(|error| format!("cannot run reims-util: {error}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| String::from("cannot read reims-util progress"))?;
         let mut image = None;
         let mut failure = None;
-        for line in stdout.lines() {
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let line = line.map_err(|error| format!("cannot read reims-util output: {error}"))?;
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
                 continue;
             };
             match value.get("event").and_then(|event| event.as_str()) {
+                Some("progress") => {
+                    if let Some(value) = value.get("done").and_then(|v| v.as_u64()) {
+                        done.store(value, Ordering::Relaxed);
+                    }
+                    if let Some(value) = value.get("total").and_then(|v| v.as_u64()) {
+                        total.store(value, Ordering::Relaxed);
+                    }
+                }
                 Some("done") => {
                     image = value
                         .get("result")
@@ -2478,21 +2937,17 @@ fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String> {
                 _ => {}
             }
         }
+        let status = child
+            .wait()
+            .map_err(|error| format!("cannot wait for reims-util: {error}"))?;
         if let Some(message) = failure {
             return Err(message);
         }
+        if !status.success() {
+            return Err(format!("reims-util exited with {status}"));
+        }
         let Some(path) = image else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "reims-util produced no installer: {}",
-                stderr
-                    .trim()
-                    .lines()
-                    .rev()
-                    .take(3)
-                    .collect::<Vec<_>>()
-                    .join(" | ")
-            ));
+            return Err(String::from("reims-util produced no installer image"));
         };
         path
     };
@@ -2540,144 +2995,80 @@ fn is_udif_dmg(path: &Path) -> Result<bool, String> {
     Ok(&trailer[..4] == b"koly")
 }
 
-fn parse_gpu_select(value: &str) -> Option<(u16, u16)> {
-    let (vendor, device) = value.split_once(':')?;
-    Some((
-        u16::from_str_radix(vendor.trim().trim_start_matches("0x"), 16).ok()?,
-        u16::from_str_radix(device.trim().trim_start_matches("0x"), 16).ok()?,
-    ))
+/// Builds the full QEMU invocation, including the environment, for the current VM.
+fn render_command(studio: &Studio) -> Result<String, String> {
+    ctl_action(studio, &["command", &studio.vm_name])
 }
 
-/// Builds the full QEMU invocation, including the environment, for the current VM.
-fn qemu_execution(studio: &Studio) -> Result<CommandSpec, String> {
-    let vm_path = studio
-        .portable_root
-        .join("vms")
-        .join(&studio.vm_name)
-        .join("vm.toml");
-    let config: VmConfig = load_toml(&vm_path).map_err(|error| error.to_string())?;
+/// Starts the emulator for the configured VM.
+fn ctl_action(studio: &Studio, args: &[&str]) -> Result<String, String> {
     let engine_id = studio
         .installed_engine_id
         .as_deref()
         .or_else(|| selected(studio).map(|engine| engine.engine_id.as_str()))
         .ok_or_else(|| String::from("no installed engine selected"))?;
-    let manifest_path =
-        reims_engine_mgr::engine_dir(&studio.portable_root, engine_id).join("manifest.json");
-    let manifest: reims_core::contracts::EngineManifest =
-        load_json(&manifest_path).map_err(|error| error.to_string())?;
-    let adapter = reims_platform::adapter::EngineAdapter::for_manifest(&manifest)
-        .map_err(|error| error.to_string())?;
-    let installer_image = config
-        .installer_attached
-        .then(|| String::from("installer.img"));
-    // Manual VID:DID wins; otherwise use the GPU the Doctor picked from the
-    // ICD manifests. Both go to the layer and to the loader's own variables.
-    let manual = studio.gpu_select.trim();
-    let manual_ids = parse_gpu_select(manual);
-    let (gpu_select, gpu_ids, gpu_driver_file) = if !manual.is_empty() {
-        (manual.to_owned(), manual_ids, None)
-    } else if let Some(choice) = studio.auto_gpu.clone() {
-        let ids = Some((choice.vendor_id, choice.device_id));
-        (choice.select(), ids, Some(choice.driver_file))
+    let ctl = ctl_binary(&studio.portable_root, engine_id);
+    if !ctl.is_file() {
+        return Err(String::from("engine bundle has no reims-ctl binary"));
+    }
+    let mut command = Command::new(&ctl);
+    prepare_ctl_command(&mut command, &studio.portable_root, engine_id);
+    command.current_dir(&studio.portable_root).args(args);
+    let output = command
+        .output()
+        .map_err(|error| format!("cannot run reims-ctl: {error}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if output.status.success() {
+        Ok(text.trim().to_owned())
     } else {
-        (String::new(), None, None)
-    };
-    let spec = reims_platform::adapter::VmSpec {
-        os: manifest.os,
-        engine_id: manifest.engine_id.clone(),
-        manifest,
-        vm: config,
-        installer_image,
-        qmp_port: studio.qmp_port.parse().unwrap_or(4444),
-        bridge_port: studio.bridge_port.parse().unwrap_or(8080),
-        shader_cache_dir: String::from("../../cache/shaders/default"),
-        disable_video_decode: false,
-        gpu_select,
-        gpu_ids,
-        gpu_driver_file,
-        guest_share: Some(format!("../../vms/{}/guest", studio.vm_name)),
-    };
-    adapter.build(&spec).map_err(|error| error.to_string())
+        Err(format!("reims-ctl failed: {}", text.trim()))
+    }
 }
 
-fn render_command(studio: &Studio) -> Result<String, String> {
-    let command = qemu_execution(studio)?;
-    let env = command
-        .env
-        .iter()
-        .map(|(key, value)| format!("{key}={value} "))
-        .collect::<String>();
-    Ok(format!(
-        "cd {} && {}{} {}",
-        command.working_dir,
-        env,
-        command.program,
-        command.args.join(" ")
-    ))
-}
-
-/// Starts the emulator for the configured VM.
 fn start_vm(studio: &Studio) -> Result<(), String> {
-    let command_spec = qemu_execution(studio)?;
-    let workdir = studio.portable_root.join(&command_spec.working_dir);
-    let mut missing = Vec::new();
-    for name in ["OVMF_VARS.fd", "OpenCore.qcow2", "disk.qcow2"] {
-        if !workdir.join(name).is_file() {
-            missing.push(name);
-        }
+    let engine_id = studio
+        .installed_engine_id
+        .as_deref()
+        .or_else(|| selected(studio).map(|engine| engine.engine_id.as_str()))
+        .ok_or_else(|| String::from("no installed engine selected"))?;
+    let ctl = ctl_binary(&studio.portable_root, engine_id);
+    if !ctl.is_file() {
+        return Err(String::from("engine bundle has no reims-ctl binary"));
     }
-    let vm_config: VmConfig =
-        load_toml(&workdir.join("vm.toml")).map_err(|error| error.to_string())?;
-    if vm_config.installer_attached && !workdir.join("installer.img").is_file() {
-        missing.push("installer.img");
-    }
-    if !missing.is_empty() {
-        return Err(format!(
-            "VM files missing: {}. Recreate the VM to provision them.",
-            missing.join(", ")
-        ));
-    }
-    let executable = if Path::new(&command_spec.program).is_absolute() {
-        PathBuf::from(&command_spec.program)
-    } else {
-        workdir.join(&command_spec.program)
-    };
-    if !executable.is_file() {
-        return Err(format!("QEMU binary not found: {}", executable.display()));
-    }
-    let log_path = workdir.join("vm-launch.log");
-    let log = std::fs::File::create(&log_path).map_err(|error| error.to_string())?;
-    let mut command = Command::new(&executable);
-    command
-        .args(&command_spec.args)
-        .current_dir(&workdir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::from(log));
-    for (key, value) in &command_spec.env {
-        command.env(key, value);
-    }
-    host_setup::no_console_window(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("cannot start QEMU: {error}"))?;
-    // A QEMU that exits immediately is a failure, not a successful launch.
-    std::thread::sleep(Duration::from_millis(600));
-    if let Some(status) = child
-        .try_wait()
-        .map_err(|error| format!("cannot check QEMU: {error}"))?
+    if !ctl_vm_dir(&studio.portable_root, &studio.vm_name)
+        .join("vm.toml")
+        .is_file()
     {
-        let detail = std::fs::read_to_string(&log_path).unwrap_or_default();
-        let tail = detail.lines().rev().take(6).collect::<Vec<_>>().join(" | ");
-        return Err(format!(
-            "QEMU exited with status {status}: {}",
-            if tail.is_empty() {
-                "no diagnostic output"
-            } else {
-                &tail
-            }
-        ));
+        return Err(String::from("VM is not registered in reims-ctl yet"));
     }
-    Ok(())
+    let mut command = Command::new(&ctl);
+    prepare_ctl_command(&mut command, &studio.portable_root, engine_id);
+    command
+        .current_dir(&studio.portable_root)
+        .args(["start", &studio.vm_name]);
+    let output = command
+        .output()
+        .map_err(|error| format!("cannot start VM with reims-ctl: {error}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = studio
+        .portable_root
+        .join("vms")
+        .join(&studio.vm_name)
+        .join("vm-launch.log");
+    let _ = std::fs::write(&log, &text);
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!("reims-ctl start failed: {}", text.trim()))
+    }
 }
 
 #[cfg(test)]
@@ -2687,19 +3078,110 @@ mod tests {
     use crate::ui::theme::Tone;
 
     #[test]
+    fn portable_env_sets_home_for_bundled_tools() {
+        let root = Path::new("C:/ReimsStudio");
+        let mut command = Command::new("reims-util");
+        set_portable_env(&mut command, root);
+        let values: Vec<_> = command
+            .get_envs()
+            .filter_map(|(key, value)| value.map(|value| (key.to_str(), value.to_str())))
+            .collect();
+        assert!(
+            values
+                .iter()
+                .any(|(key, value)| *key == Some("HOME") && *value == root.to_str())
+        );
+        assert!(values.iter().any(|(key, value)| {
+            *key == Some("XDG_CACHE_HOME") && *value == root.join("cache").to_str()
+        }));
+    }
+
+    #[test]
+    #[ignore = "needs a locally installed engine bundle"]
+    fn bundled_reims_util_creates_firmware_without_an_msys2_shell() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/engines");
+        let engine = std::fs::read_dir(&root)
+            .expect("engine dir")
+            .flatten()
+            .find(|entry| entry.path().join("bin/reims-util.exe").is_file())
+            .expect("installed engine with reims-util");
+        let bundle = engine.path();
+        let util = bundle.join("bin/reims-util.exe");
+        let directory = tempfile::tempdir().expect("temp dir");
+        let vm = directory.path();
+        let mut command = Command::new(&util);
+        set_portable_env(&mut command, directory.path());
+        command
+            .current_dir(vm)
+            .args(["opencore", "-o", "OpenCore.qcow2"]);
+        let output = command.output().expect("reims-util");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(vm.join("OpenCore.qcow2").is_file());
+        assert!(vm.join("OVMF_CODE.fd").is_file());
+        assert!(vm.join("OVMF_VARS.fd").is_file());
+    }
+
+    #[test]
+    #[ignore = "needs locally built reims-ctl and reims-util"]
+    fn registers_vm_with_bundled_reims_ctl() {
+        let ctl_path = std::env::var_os("REIMS_TEST_CTL").expect("REIMS_TEST_CTL");
+        let util_path = std::env::var_os("REIMS_TEST_UTIL").expect("REIMS_TEST_UTIL");
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let id = "win64-master-test";
+        let engine = reims_engine_mgr::engine_dir(root, id);
+        std::fs::create_dir_all(engine.join("bin")).expect("engine bin");
+        std::fs::create_dir_all(engine.join("firmware")).expect("engine firmware");
+        std::fs::write(
+            engine.join("firmware").join("OVMF_CODE.fd"),
+            vec![0u8; 4096],
+        )
+        .expect("ovmf code");
+        std::fs::copy(&ctl_path, engine.join("bin").join("reims-ctl.exe")).expect("copy ctl");
+        std::fs::copy(&util_path, engine.join("bin").join("reims-util.exe")).expect("copy util");
+        std::fs::write(engine.join("bin").join("qemu-system-x86_64.exe"), b"qemu")
+            .expect("fake qemu");
+        let bios = engine.join("share").join("qemu");
+        std::fs::create_dir_all(&bios).expect("bios dir");
+        std::fs::write(bios.join("kvmvapic.bin"), b"rom").expect("rom");
+        let vm_dir = root.join("vms").join("macos-tahoe");
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        for name in [
+            "disk.qcow2",
+            "OpenCore.qcow2",
+            "installer.img",
+            "OVMF_VARS.fd",
+        ] {
+            std::fs::write(vm_dir.join(name), vec![0u8; 4096]).expect("vm file");
+        }
+        let mut studio = boot_with_root(root);
+        studio.installed_engine_id = Some(String::from(id));
+        studio.vm_name = String::from("macos-tahoe");
+        let config = vm_config(&studio).expect("valid config");
+        register_vm_with_ctl(&studio, &config).expect("register VM");
+        register_vm_with_ctl(&studio, &config).expect("re-register VM");
+        let config_text = std::fs::read_to_string(ctl_vm_dir(root, "macos-tahoe").join("vm.toml"))
+            .expect("ctl config");
+        assert!(config_text.contains("extra_args"));
+        assert!(config_text.contains("\"-L\""));
+        assert!(
+            ctl_action(&studio, &["show", "macos-tahoe"])
+                .expect("show")
+                .contains("macos-tahoe")
+        );
+    }
+
+    #[test]
     fn doctor_help_has_steps_and_official_links() {
         for code in ["virtualization", "whpx", "vulkan", "kernel"] {
             let help = fix_help(code);
             assert!(!help.steps.is_empty(), "{code} has no steps");
             assert!(help.docs.iter().all(|(_, url)| url.starts_with("https://")));
         }
-    }
-
-    #[test]
-    fn gpu_select_parses_manual_vid_did() {
-        assert_eq!(parse_gpu_select("10de:2204"), Some((0x10de, 0x2204)));
-        assert_eq!(parse_gpu_select("0x1002:0x73bf"), Some((0x1002, 0x73bf)));
-        assert_eq!(parse_gpu_select("nonsense"), None);
     }
 
     #[test]
@@ -2912,6 +3394,11 @@ mod tests {
         studio.installed_engine_id = Some(String::from(id));
         studio.stage = Stage::Setup(SetupStep::Vm);
         let _ = update(&mut studio, Message::SetupNext);
+        // The real app finishes this on a worker task; drive it synchronously
+        // here so the test does not need a iced runtime.
+        let job = vm_create_job(&studio).expect("vm job");
+        let config = create_vm(&job).expect("vm created");
+        let _ = update(&mut studio, Message::VmCreated(Ok(config)));
         let vm_dir = directory.path().join("vms/macos-tahoe");
         assert!(vm_dir.join("vm.toml").exists());
         assert_eq!(
@@ -2923,24 +3410,6 @@ mod tests {
         let config: VmConfig =
             reims_core::contracts::load_toml(&vm_dir.join("vm.toml")).expect("vm config");
         assert_eq!(config.scan_policy, 983_299);
-    }
-
-    #[test]
-    fn render_command_uses_the_installed_engine_manifest() {
-        let directory = tempfile::tempdir().expect("temp dir");
-        let mut studio = boot_with_root(directory.path());
-        let id = if cfg!(windows) {
-            "win64-master-test"
-        } else {
-            "linux64-master-test"
-        };
-        write_manifest(directory.path(), id);
-        studio.installed_engine_id = Some(String::from(id));
-        studio.stage = Stage::Setup(SetupStep::Vm);
-        let _ = update(&mut studio, Message::SetupNext);
-        let rendered = render_command(&studio).expect("rendered command");
-        assert!(rendered.contains("qemu-system-x86_64"));
-        assert!(rendered.contains("macos-tahoe"));
     }
 
     #[test]

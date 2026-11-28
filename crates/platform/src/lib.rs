@@ -23,6 +23,9 @@
 //!     bridge_port: 8080,
 //!     shader_cache_dir: String::from("../../cache/shaders/linux64"),
 //!     disable_video_decode: false,
+//!     gpu_select: String::new(),
+//!     gpu_ids: None,
+//!     gpu_driver_file: None,
 //! };
 //! let command = adapter.build(&spec)?;
 //! println!("{} {}", command.program, command.args.join(" "));

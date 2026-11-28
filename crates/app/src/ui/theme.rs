@@ -76,6 +76,20 @@ pub fn page_style(theme: &Theme) -> container::Style {
     }
 }
 
+/// Sidebar surface for the wizard's step rail.
+pub fn panel_style(theme: &Theme) -> container::Style {
+    let palette = tokens(theme).palette;
+    container::Style {
+        background: Some(Background::Color(palette.card)),
+        border: iced::Border {
+            color: palette.border,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 /// Returns a shadcn card with a title and one body element.
 pub fn card<'a, Message: 'a>(
     title: &'static str,
@@ -170,31 +184,36 @@ pub fn badge<'a, Message: Clone + 'a>(
     si_badge::badge(value.into()).variant(variant).into()
 }
 
-/// Returns a persistent status line with the last action's duration.
+/// Shortens a notice so it cannot push the footer badge off screen.
+fn shortened(value: &str, limit: usize) -> String {
+    if value.chars().count() <= limit {
+        return value.to_owned();
+    }
+    let mut text: String = value.chars().take(limit.saturating_sub(1)).collect();
+    text.push('…');
+    text
+}
+
+/// Returns the footer: one muted status line and at most one compact badge.
 pub fn feedback_line<'a, Message: Clone + 'a>(
-    _theme: &Theme,
+    theme: &Theme,
     status: &Notice,
     action: Option<&ActionFeedback>,
 ) -> Element<'a, Message, Theme> {
-    let mut items = vec![badge(status.text.clone(), status.tone)];
+    let mut items: Vec<Element<'a, Message, Theme>> =
+        vec![muted(theme, shortened(&status.text, 72))];
     if let Some(action) = action {
         let tone = if action.ok {
             Tone::Success
         } else {
             Tone::Error
         };
-        let verb = if action.ok { "done in" } else { "failed in" };
         items.push(badge(
-            format!(
-                "{} · {} {} ms",
-                action.kind.label(),
-                verb,
-                action.elapsed_ms
-            ),
+            format!("{} · {} ms", action.kind.label(), action.elapsed_ms),
             tone,
         ));
     }
-    iced::widget::row(items).spacing(8).into()
+    iced::widget::row(items).spacing(10).into()
 }
 
 /// Returns a 1px separator.

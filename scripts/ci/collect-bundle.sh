@@ -20,6 +20,23 @@ cp "target/dist-vulkan/bin/$helper_name" "$root/bundle/bin/"
 cp firmware/prebuilt/*.rom "$root/bundle/firmware/"
 cp -r guest/prebuilt/. "$root/bundle/firmware/guest/"
 
+# QEMU looks up kvmvapic.bin / efi-virtio.rom in its data directory. A plain
+# ninja build leaves those in build/qemu/pc-bios; reims-ctl is started with
+# `-L <engine>/share/qemu` by the launcher, so ship them in the bundle.
+mkdir -p "$root/bundle/share/qemu"
+if [ -d build/qemu/pc-bios ]; then
+  cp -a build/qemu/pc-bios/. "$root/bundle/share/qemu/"
+fi
+# The ROM binaries themselves are in the QEMU source tree; the build dir only
+# has generated descriptors and Makefiles.
+shopt -s nullglob
+for rom in vendor/qemu/pc-bios/*.bin vendor/qemu/pc-bios/*.rom; do
+  cp "$rom" "$root/bundle/share/qemu/"
+done
+shopt -u nullglob
+test -f "$root/bundle/share/qemu/kvmvapic.bin" || \
+  echo "warning: kvmvapic.bin is missing from QEMU's pc-bios" >&2
+
 # CI only compiles tools. The launcher performs install-time work with them,
 # just like upstream install-ctl.sh does on a user's machine. Take the pin from
 # the very reims-ctl source this bundle was built from, not a copy that can
