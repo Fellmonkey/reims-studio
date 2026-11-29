@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use iced::{Size, Subscription, Task, Theme};
 
+use crate::ui::toast::{Kind as ToastKind, Toast};
 use reims_core::contracts::{
     Channel, EngineManifest, EngineRelease, HostOs, Settings as StudioSettings, Validate, VmConfig,
     load_json, load_toml,
@@ -30,7 +31,6 @@ use reims_platform::preflight::{
     available_memory_mib,
 };
 use shadcn_iced::prelude::{ApplicationExt, Mode};
-use shadcn_iced::sonner::{Kind as ToastKind, Toast};
 
 use catalog::CatalogSource;
 use ui::theme::Notice;
@@ -419,6 +419,10 @@ struct Studio {
     bridge_port: String,
     qmp_port: String,
     post_install_applied: bool,
+    /// The VM exists; the user still has to perform the Recovery steps.
+    vm_created: bool,
+    /// Show the mandatory Recovery checklist when entering the install step.
+    install_guide: bool,
     vm_launched: bool,
     vm_launch_error: Option<String>,
     /// Last QMP status reply for the running VM.
@@ -476,6 +480,8 @@ struct Studio {
 enum Message {
     /// Periodic timer tick.
     Tick,
+    /// Redraw driver for the toast spinner (no app state changes).
+    AnimationTick,
     /// Dismiss a toast by id.
     DismissToast(u64),
     /// Change the visible screen.
@@ -540,6 +546,8 @@ enum Message {
     ShowFixHelp(&'static str),
     /// Close the explanation modal.
     CloseFixHelp,
+    /// Acknowledge the mandatory Recovery checklist.
+    CloseInstallGuide,
     /// Open an official instruction page in the browser.
     OpenDoc(String),
     /// Restart the PC, with a second click as confirmation.
@@ -758,6 +766,8 @@ fn boot_from(
             bridge_port: settings.bridge_port.to_string(),
             qmp_port: settings.qmp_port.to_string(),
             post_install_applied: false,
+            vm_created: false,
+            install_guide: false,
             vm_launched: false,
             vm_launch_error: None,
             vm_status: None,
@@ -807,13 +817,11 @@ fn run_doctor(studio: &mut Studio) -> Task<Message> {
     studio.preflight = None;
     studio.warning_signature = None;
     studio.status = Notice::info("Checking this PC...");
-    let busy = studio.busy_toast;
-    studio.drop_toast(busy);
-    studio.busy_toast = Some(studio.toast(
+    studio.start_busy(
         "Checking this PC",
         Some(String::from("Probing the host, GPU and installed tools")),
         ToastKind::Loading,
-    ));
+    );
     let root = studio.portable_root.clone();
     let ram = studio.ram.clone();
     Task::perform(
@@ -1280,13 +1288,11 @@ fn start_install(studio: &mut Studio) -> Task<Message> {
     studio.install_failed = false;
     studio.pending_action = Some((ActionKind::Install, Instant::now()));
     studio.status = Notice::info(format!("Downloading {}...", engine.engine_id));
-    let busy = studio.busy_toast;
-    studio.drop_toast(busy);
-    studio.busy_toast = Some(studio.toast(
+    studio.start_busy(
         "Installing engine",
         Some(format!("Downloading {}", engine.engine_id)),
         ToastKind::Loading,
-    ));
+    );
     let root = studio.portable_root.clone();
     let engine_id = engine.engine_id.clone();
     Task::perform(
@@ -1554,11 +1560,32 @@ impl Studio {
         }
     }
 
+    /// Replaces the current loading toast and remembers its base text.
+    fn start_busy(
+        &mut self,
+        title: impl Into<String>,
+        description: Option<String>,
+        kind: ToastKind,
+    ) -> u64 {
+        let title = title.into();
+        let old = self.busy_toast;
+        self.drop_toast(old);
+        let id = self.toast(title, description, kind);
+        self.busy_toast = Some(id);
+        id
+    }
+
     /// Retitles a live toast without restarting its timer or spinner.
     fn update_toast(&mut self, id: u64, title: impl Into<String>, description: Option<String>) {
         if let Some(toast) = self.toasts.iter_mut().find(|toast| toast.id == id) {
             toast.title = title.into();
             toast.description = description;
+        }
+    }
+
+    fn describe_toast(&mut self, id: u64, description: impl Into<String>) {
+        if let Some(toast) = self.toasts.iter_mut().find(|toast| toast.id == id) {
+            toast.description = Some(description.into());
         }
     }
 }
@@ -1614,7 +1641,7 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                             )
                         })
                         .unwrap_or_else(|| format!("{} downloaded", human_bytes(done)));
-                    studio.update_toast(id, "Installing engine", Some(detail));
+                    studio.describe_toast(id, detail);
                 }
             }
             if matches!(studio.installer, InstallerState::Downloading(_)) {
@@ -1634,11 +1661,14 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                             )
                         })
                         .unwrap_or_else(|| format!("{} downloaded", human_bytes(done)));
-                    studio.update_toast(id, "Preparing macOS installer", Some(detail));
+                    studio.describe_toast(id, detail);
                 }
             }
             Task::none()
         }
+        // Drives full window redraws so the canvas spinner animates. The
+        // RepaintAll layer inside the toast keeps its whole area in damage.
+        Message::AnimationTick => Task::none(),
         Message::Stage(stage) => {
             studio.stage = stage;
             Task::none()
@@ -1672,6 +1702,11 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                 SetupStep::Doctor => SetupStep::Engine,
                 SetupStep::Engine => SetupStep::MacOs,
                 SetupStep::MacOs => SetupStep::Vm,
+                SetupStep::Vm if studio.vm_created => {
+                    studio.install_guide = true;
+                    task = prepare_installer_task(studio);
+                    SetupStep::Install
+                }
                 SetupStep::Vm => {
                     // OpenCore generation and thin disk creation can take
                     // seconds; show a spinner and do them off the UI thread so
@@ -1685,13 +1720,11 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                         }
                     };
                     studio.pending_action = Some((ActionKind::Vm, Instant::now()));
-                    let busy = studio.busy_toast;
-                    studio.drop_toast(busy);
-                    studio.busy_toast = Some(studio.toast(
+                    studio.start_busy(
                         "Creating VM",
                         Some(format!("Writing {} and its OpenCore image", job.name)),
                         ToastKind::Loading,
-                    ));
+                    );
                     return Task::perform(
                         async move {
                             match tokio::task::spawn_blocking(move || create_vm(&job)).await {
@@ -1910,9 +1943,10 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                             config.name, config.ram_mib, config.vcpus
                         )),
                     );
-                    let task = prepare_installer_task(studio);
-                    studio.stage = Stage::Setup(SetupStep::Install);
-                    task
+                    // Stay on step 5 so the Recovery checklist is visible
+                    // before the installer starts downloading.
+                    studio.vm_created = true;
+                    Task::none()
                 }
                 Err(error) => {
                     studio.status = Notice::error(format!("VM not created: {error}"));
@@ -1940,6 +1974,10 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::ApplyDoctorFix(code) => apply_doctor_fix(studio, &code),
         Message::ShowFixHelp(code) => {
             studio.fix_help = Some(fix_help(code));
+            Task::none()
+        }
+        Message::CloseInstallGuide => {
+            studio.install_guide = false;
             Task::none()
         }
         Message::CloseFixHelp => {
@@ -2363,7 +2401,11 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
 }
 
 fn subscription(_studio: &Studio) -> Subscription<Message> {
-    iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick)
+    Subscription::batch([
+        iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick),
+        // ~60 fps: the toast's canvas spinner follows these full redraws.
+        iced::time::every(Duration::from_millis(16)).map(|_| Message::AnimationTick),
+    ])
 }
 
 /// Captures the UI state a VM creation needs before moving to a worker task.
@@ -2765,13 +2807,11 @@ fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
         studio.macos_version
     ));
     studio.installer = InstallerState::Downloading(studio.status.text.clone());
-    let busy = studio.busy_toast;
-    studio.drop_toast(busy);
-    studio.busy_toast = Some(studio.toast(
+    studio.start_busy(
         "Preparing macOS installer",
         Some(String::from("Starting download...")),
         ToastKind::Loading,
-    ));
+    );
     studio.installer_done = Arc::new(AtomicU64::new(0));
     studio.installer_total = Arc::new(AtomicU64::new(0));
     studio.installer_progress = 0;
@@ -3347,6 +3387,51 @@ mod tests {
     }
 
     #[test]
+    fn busy_toast_shows_live_progress() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let id = studio.toast(
+            "Preparing macOS installer",
+            Some(String::from("Starting download...")),
+            ToastKind::Loading,
+        );
+        studio.busy_toast = Some(id);
+        studio.installer = InstallerState::Downloading(String::from("downloading"));
+        let mib = 1024 * 1024;
+        studio.installer_done.store(50 * mib, Ordering::Relaxed);
+        studio.installer_total.store(100 * mib, Ordering::Relaxed);
+        let _ = update(&mut studio, Message::Tick);
+        let toast = studio
+            .toasts
+            .iter()
+            .find(|toast| toast.id == id)
+            .expect("toast");
+        assert_eq!(toast.description.as_deref(), Some("50% · 50 MiB / 100 MiB"));
+    }
+
+    #[test]
+    fn busy_toast_keeps_its_description_while_spinning() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let id = studio.start_busy(
+            "Creating VM",
+            Some(String::from("Writing macos-tahoe and its OpenCore image")),
+            ToastKind::Loading,
+        );
+        let _ = update(&mut studio, Message::Tick);
+        let toast = studio
+            .toasts
+            .iter()
+            .find(|toast| toast.id == id)
+            .expect("toast");
+        assert_eq!(toast.title, "Creating VM");
+        assert_eq!(
+            toast.description.as_deref(),
+            Some("Writing macos-tahoe and its OpenCore image")
+        );
+    }
+
+    #[test]
     fn setup_requires_a_selected_engine() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = boot_with_root(directory.path());
@@ -3405,8 +3490,12 @@ mod tests {
             std::fs::read_to_string(vm_dir.join("bridge.token")).expect("token"),
             studio.bridge_token
         );
-        assert_eq!(studio.stage, Stage::Setup(SetupStep::Install));
+        assert_eq!(studio.stage, Stage::Setup(SetupStep::Vm));
+        assert!(studio.vm_created);
         assert!(studio.post_install_applied);
+        let _ = update(&mut studio, Message::SetupNext);
+        assert_eq!(studio.stage, Stage::Setup(SetupStep::Install));
+        assert!(studio.install_guide);
         let config: VmConfig =
             reims_core::contracts::load_toml(&vm_dir.join("vm.toml")).expect("vm config");
         assert_eq!(config.scan_policy, 983_299);

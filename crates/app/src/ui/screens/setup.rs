@@ -10,6 +10,9 @@ use iced::{Element, Length, Theme};
 use reims_platform::preflight::Level;
 use shadcn_iced::item::{self, item};
 
+pub(crate) const RECOVERY_STEPS: &str = "In macOS Recovery: open Disk Utility, erase the largest QEMU HARDDISK Media (~137 GB) as APFS, quit Disk Utility, then choose Reinstall macOS and select the new Macintosh HD.";
+pub(crate) const RECOVERY_NOTE: &str = "The locked 2.5 GB macOS Base System is the installer itself, not the install target; the ~134 MB disk is OpenCore. The launcher cannot format the guest disk: macOS is not running yet.";
+
 /// Labels of the pinned navigation bar, used by tests.
 #[cfg(test)]
 pub(crate) fn nav_labels(step: SetupStep) -> Vec<&'static str> {
@@ -114,6 +117,7 @@ pub fn view<'a>(
             SetupStep::Doctor => "Continue",
             SetupStep::Engine => "Continue",
             SetupStep::MacOs => "Continue",
+            SetupStep::Vm if studio.vm_created => "Continue to macOS installer",
             SetupStep::Vm => "Create VM and continue",
             SetupStep::Install => "Review summary",
             SetupStep::Summary => unreachable!(),
@@ -516,24 +520,30 @@ fn macos<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Theme
     )
 }
 
-fn vm<'a>(studio: &'a Studio, _theme: &'a Theme) -> Element<'a, Message, Theme> {
+fn vm<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Theme> {
+    let mut body = column![
+        field("Name", &studio.vm_name, "vm name", Message::VmName),
+        field("RAM MiB", &studio.ram, "8192", Message::Ram),
+        field("vCPUs", &studio.vcpus, "4", Message::Vcpus),
+        field(
+            "Resolution",
+            &studio.resolution,
+            "1920x1080",
+            Message::Resolution
+        ),
+    ]
+    .spacing(10);
+    if studio.vm_created {
+        body = body
+            .push(t::body(theme, "VM created. What to do in macOS Recovery:"))
+            .push(t::body(theme, RECOVERY_STEPS))
+            .push(t::muted(theme, RECOVERY_NOTE));
+    }
     t::card_headed(
         "Virtual machine",
         "VM settings",
         "Defaults work",
-        column![
-            field("Name", &studio.vm_name, "vm name", Message::VmName),
-            field("RAM MiB", &studio.ram, "8192", Message::Ram),
-            field("vCPUs", &studio.vcpus, "4", Message::Vcpus),
-            field(
-                "Resolution",
-                &studio.resolution,
-                "1920x1080",
-                Message::Resolution
-            ),
-        ]
-        .spacing(10)
-        .into(),
+        body.into(),
     )
 }
 
@@ -607,10 +617,8 @@ fn install<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, The
             } else {
                 iced::Element::from(iced::widget::Space::new())
             },
-            t::body(
-                theme,
-                "In macOS Recovery: open Disk Utility, erase the largest QEMU HARDDISK Media as APFS, quit Disk Utility, then choose Reinstall macOS.",
-            ),
+            t::body(theme, RECOVERY_STEPS),
+            t::muted(theme, RECOVERY_NOTE),
             t::muted(
                 theme,
                 match studio.installer_kind {

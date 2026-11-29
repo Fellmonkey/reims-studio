@@ -2,6 +2,7 @@
 
 pub mod screens;
 pub mod theme;
+pub mod toast;
 pub mod widgets;
 
 use iced::alignment::Horizontal;
@@ -9,7 +10,6 @@ use iced::widget::{column, container, row, text};
 use iced::{Element, Length, Theme};
 use shadcn_iced::button as si_button;
 use shadcn_iced::prelude::{Icon, Mode, dialog};
-use shadcn_iced::sonner;
 
 use crate::{Message, Stage, Studio};
 
@@ -57,10 +57,30 @@ pub fn view(studio: &Studio) -> Element<'_, Message, Theme> {
         .height(Length::Fill)
         .style(theme::page_style)
         .into();
-    let Some(help) = &studio.fix_help else {
-        return sonner::toaster(page, &studio.toasts, Message::DismissToast)
-            .position(sonner::Position::TopRight)
+    if studio.install_guide {
+        let modal: Element<'_, Message, Theme> = dialog(page, true)
+            .title("Install macOS in the VM")
+            .description(
+                "The VM boots into macOS Recovery. Do this before choosing Reinstall macOS:",
+            )
+            .content(
+                column![
+                    text(screens::setup::RECOVERY_STEPS).size(14.0),
+                    text(screens::setup::RECOVERY_NOTE).size(13.0),
+                ]
+                .spacing(10),
+            )
+            .footer(row![
+                si_button::button("Got it")
+                    .variant(si_button::Variant::Outline)
+                    .on_press(Message::CloseInstallGuide),
+            ])
+            .on_close(Message::CloseInstallGuide)
             .into();
+        return toast::toaster(modal, &studio.toasts, Message::DismissToast, theme);
+    }
+    let Some(help) = &studio.fix_help else {
+        return toast::toaster(page, &studio.toasts, Message::DismissToast, theme);
     };
     let steps: Vec<Element<'_, Message, Theme>> = help
         .steps
@@ -103,9 +123,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message, Theme> {
         .footer(row(buttons).spacing(6).wrap())
         .on_close(Message::CloseFixHelp)
         .into();
-    sonner::toaster(modal, &studio.toasts, Message::DismissToast)
-        .position(sonner::Position::TopRight)
-        .into()
+    toast::toaster(modal, &studio.toasts, Message::DismissToast, theme)
 }
 
 /// Post-setup frame with an icon rail and fixed status line.
