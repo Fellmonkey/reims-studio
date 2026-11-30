@@ -1,5 +1,6 @@
 [toolchain]
-# Лаунчер и утилиты: stable Rust. Движок собирается своим toolchain из апстрима.
+# Launcher and utilities use stable Rust. The engine is built with its own
+# toolchain from upstream (see docs/ENGINE.md).
 channel = "stable"
 profile = "minimal"
 components = ["rustfmt", "clippy", "rust-src"]

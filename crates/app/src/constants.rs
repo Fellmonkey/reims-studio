@@ -1,0 +1,53 @@
+//! Fixed values the launcher and its host-facing scripts already treat as a
+//! contract.
+//!
+//! One-off layout numbers stay next to their widget in [`crate::ui::tokens`];
+//! everything here is either mirrored in a bundled file, shared by several
+//! modules, or documented upstream.
+
+use std::time::Duration;
+
+/// Environment variable that relocates the portable folder.
+pub(crate) const PORTABLE_DIR_ENV: &str = "REIMS_PORTABLE_DIR";
+
+/// Environment variable announcing the bundled `reims-util` to `reims-ctl`.
+pub(crate) const CTL_UTIL_ENV: &str = "REIMS_CTL_UTIL";
+
+/// Environment variable announcing the bundled QEMU to `reims-ctl`.
+pub(crate) const CTL_QEMU_ENV: &str = "REIMS_CTL_QEMU";
+
+/// Legacy spelling of [`CTL_QEMU_ENV`] that older bundles still read.
+pub(crate) const CTL_QEMU_COMPAT_ENV: &str = "REIMS_CTL__QEMU";
+
+/// Address QEMU user networking gives the host, as seen from the guest.
+pub(crate) const SLIRP_GATEWAY: &str = "10.222.0.2";
+
+/// Default guest bridge port, mirrored in the bundled guest LaunchAgent.
+pub(crate) const DEFAULT_BRIDGE_PORT: &str = "8080";
+
+/// Default local QMP port.
+pub(crate) const DEFAULT_QMP_PORT: &str = "4444";
+
+/// Thin system disk size passed to `qemu-img create` (upstream default).
+pub(crate) const SYSTEM_DISK_SIZE: &str = "128G";
+
+/// `scan_policy` value owned by the launcher's OpenCore settings.
+pub(crate) const SCAN_POLICY: u32 = 983_299;
+
+/// Timer that advances toast expiry and live progress.
+pub(crate) const TICK: Duration = Duration::from_millis(250);
+
+/// Timer that repaints the animated toast spinner (~60 fps).
+pub(crate) const ANIMATION_TICK: Duration = Duration::from_millis(16);
+
+/// How long a QMP port probe may take before QEMU counts as stopped.
+pub(crate) const VM_STATUS_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// Release index download timeout.
+pub(crate) const INDEX_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Engine archive download timeout.
+pub(crate) const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Lifetime of a toast that does not represent a running action.
+pub(crate) const TOAST_LIFETIME: Duration = Duration::from_secs(5);

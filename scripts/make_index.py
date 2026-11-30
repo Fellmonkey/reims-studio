@@ -1,45 +1,69 @@
 #!/usr/bin/env python3
-"""Build index.json from the engine archives published in a release."""
+"""Build index.json from the engine archives published in a release.
+
+``abi_version`` and ``supported_macos_range`` default to ``engine-meta.toml``
+(D-9), so the index, the manifest and the launcher contract cannot drift apart.
+
+The changelog is published once, as a ``CHANGELOG.md`` asset next to the index,
+instead of being copied into every engine entry (PY-07/PY-20). Pass
+``--changelog-mode embed`` to restore the per-entry copy.
+"""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
+import logging
+import shutil
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
+from release_tools import (
+    EXIT_USAGE,
+    ReleaseError,
+    atomic_write_json,
+    load_engine_meta,
+    parse_engine_id,
+    run,
+    sha256_file,
+)
 
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def describe(engine_id: str) -> tuple[str, str]:
-    os_name = "windows" if engine_id.startswith("win64-") else "linux"
-    if "-development-" in engine_id:
-        channel = "development"
-    elif "-patched-" in engine_id:
-        channel = "patched"
-    else:
-        channel = "master"
-    return os_name, channel
+LOGGER = logging.getLogger("make_index")
 
 
 def parse_args() -> argparse.Namespace:
+    meta = load_engine_meta()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assets", required=True, type=Path)
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--abi-version", type=int, default=1)
-    parser.add_argument("--supported-macos-range", default="26.4+")
+    parser.add_argument(
+        "--abi-version",
+        type=int,
+        default=meta["abi_version"],
+        help=f"ABI version (default from engine-meta.toml: {meta['abi_version']})",
+    )
+    parser.add_argument(
+        "--supported-macos-range",
+        default=meta["supported_macos_range"],
+        help="macOS range (default from engine-meta.toml)",
+    )
+    parser.add_argument(
+        "--engine-meta",
+        type=Path,
+        help="alternative engine-meta.toml",
+    )
     parser.add_argument(
         "--changelog",
         type=Path,
-        help="Commit summaries published with this engine build",
+        help="commit summaries published as the CHANGELOG.md asset",
+    )
+    parser.add_argument(
+        "--changelog-mode",
+        choices=("reference", "embed"),
+        default="reference",
+        help="'reference' publishes the changelog once as an asset (default); "
+        "'embed' copies it into every engine entry (legacy)",
     )
     parser.add_argument("--built-at", default="", help="UTC build timestamp")
     parser.add_argument("--source-revision", default="", help="pinned engine source revision")
@@ -47,24 +71,76 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
-    changelog = (
-        args.changelog.read_text(encoding="utf-8").strip()
-        if args.changelog and args.changelog.is_file()
-        else None
-    )
-    engines = []
+def resolve_meta(args: argparse.Namespace) -> None:
+    """Fills the ABI fields from ``--engine-meta`` when one was given (D-9)."""
+    if args.engine_meta is None:
+        return
+    meta = load_engine_meta(args.engine_meta)
+    args.abi_version = meta["abi_version"]
+    args.supported_macos_range = meta["supported_macos_range"]
+
+
+def validate(args: argparse.Namespace) -> None:
+    """Rejects arguments that would produce an index the launcher refuses."""
+    if not args.base_url.startswith("https://"):
+        raise ReleaseError(f"--base-url must use HTTPS, got {args.base_url!r}", EXIT_USAGE)
+    if args.abi_version < 1:
+        raise ReleaseError("--abi-version must be at least 1", EXIT_USAGE)
+    if not args.supported_macos_range.strip():
+        raise ReleaseError("--supported-macos-range must not be empty", EXIT_USAGE)
+    if not args.assets.is_dir():
+        raise ReleaseError(f"asset directory not found: {args.assets}")
+
+
+def publish_changelog(args: argparse.Namespace) -> str | None:
+    """Returns the changelog text, copying the asset next to the output once.
+
+    In ``reference`` mode (default) the text is written to ``CHANGELOG.md`` in
+    the output directory and omitted from the engine entries; in ``embed`` mode
+    it is returned for per-entry embedding. Returns ``None`` when no changelog
+    was requested.
+    """
+    if args.changelog is None:
+        return None
+    if not args.changelog.is_file():
+        raise ReleaseError(f"--changelog not found: {args.changelog}")
+    text = args.changelog.read_text(encoding="utf-8").strip()
+    if not text:
+        raise ReleaseError(f"--changelog is empty: {args.changelog}")
+    if args.changelog_mode == "embed":
+        return text
+    asset = args.output.parent / "CHANGELOG.md"
+    try:
+        same_file = asset.exists() and asset.samefile(args.changelog)
+    except OSError:
+        same_file = False
+    if not same_file:
+        asset.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(args.changelog, asset)
+        LOGGER.info("changelog published once as %s", asset)
+    return None
+
+
+def build_index(args: argparse.Namespace, changelog: str | None) -> dict[str, Any]:
+    """Returns the ``index.json`` document for the archives in ``args.assets``.
+
+    Archives whose names are not ``<prefix>-<channel>-<sha>`` are skipped with
+    a warning instead of being mislabelled as a Linux ``master`` engine.
+    """
+    engines: list[dict[str, Any]] = []
     for archive in sorted(args.assets.glob("*.tar.zst")):
-        engine_id = archive.name.removesuffix(".tar.zst")
-        os_name, channel = describe(engine_id)
+        try:
+            engine = parse_engine_id(archive.name.removesuffix(".tar.zst"))
+        except ReleaseError as error:
+            LOGGER.warning("skipping %s: %s", archive.name, error)
+            continue
         engines.append(
             {
-                "engine_id": engine_id,
-                "os": os_name,
-                "channel": channel,
+                "engine_id": str(engine),
+                "os": engine.os_name,
+                "channel": engine.channel,
                 "abi_version": args.abi_version,
-                "archive_sha256": sha256(archive),
+                "archive_sha256": sha256_file(archive),
                 "archive_size": archive.stat().st_size,
                 "url": f"{args.base_url.rstrip('/')}/{quote(archive.name)}",
                 "supported_macos_range": args.supported_macos_range,
@@ -74,11 +150,20 @@ def main() -> None:
                 **({"qemu_revision": args.qemu_revision} if args.qemu_revision else {}),
             }
         )
-    args.output.write_text(
-        json.dumps({"schema_version": 1, "engines": engines}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    return {"schema_version": 1, "engines": engines}
+
+
+def main() -> int:
+    args = parse_args()
+    resolve_meta(args)
+    validate(args)
+    changelog = publish_changelog(args)
+    index = build_index(args, changelog)
+    if not index["engines"]:
+        raise ReleaseError(f"no engine archives found in {args.assets}")
+    atomic_write_json(args.output, index)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    run(main)

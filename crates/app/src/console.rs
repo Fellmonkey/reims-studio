@@ -22,6 +22,8 @@ pub fn attach_for_cli() {
         if GetStdHandle(STD_OUTPUT_HANDLE) == INVALID_HANDLE_VALUE
             && AttachConsole(ATTACH_PARENT_PROCESS) == 0
         {
+            // Nothing can be printed if allocation fails; the exit code still
+            // reports the check result.
             let _ = AllocConsole();
         }
     }

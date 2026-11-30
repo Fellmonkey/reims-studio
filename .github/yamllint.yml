@@ -1,0 +1,28 @@
+# yamllint policy for the GitHub configuration tree.
+#
+# Run locally with:
+#   yamllint -c .github/yamllint.yml .github
+#
+# GitHub workflows start without a document marker, use `on:` as a key (which
+# the truthy rule would flag) and have long `run:` strings, so those rules are
+# relaxed. Everything else stays at the default strictness.
+extends: default
+
+rules:
+  document-start: disable
+  truthy:
+    check-keys: false
+  comments:
+    min-spaces-from-content: 1
+  comments-indentation: disable
+  line-length: disable
+  indentation:
+    spaces: 2
+    indent-sequences: true
+    check-multi-line-strings: false
+  braces:
+    min-spaces-inside: 0
+    max-spaces-inside: 0
+  brackets:
+    min-spaces-inside: 0
+    max-spaces-inside: 0

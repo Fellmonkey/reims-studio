@@ -29,8 +29,9 @@ AI tools used to write this change: <!-- yes / no; if yes, which parts and why -
 
 - [ ] Commits are signed and verified (GitHub shows "Verified")
 - [ ] The author is a person; an AI agent is not the contributor (see [CONTRIBUTING.md](../CONTRIBUTING.md))
-- [ ] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run --workspace --profile ci --locked`, and `cargo test --workspace --doc --locked` pass
-- [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked`, `cargo deny check`, and `cargo audit --deny warnings` pass
-- [ ] Public docs match the delivered behavior
-- [ ] If this fixes a bug, a regression check exists and is named in `tests/regressions.tsv`
-- [ ] Hot-path changes include before and after benchmarks
+- [ ] The gates in [`.github/actions/rust-gates`](actions/rust-gates/action.yml) pass locally (commands in [CONTRIBUTING.md](../CONTRIBUTING.md), "Quick start")
+- [ ] New or changed shell scripts, workflows or Python pass the scripts job (`shellcheck --severity=error`, `actionlint`, `yamllint -c .github/yamllint.yml .github`, `python -m unittest discover -s scripts/tests -v`)
+- [ ] Public docs match the delivered behavior and `CHANGELOG.md` has an `Unreleased` entry
+- [ ] If this fixes a bug, the regression test is named `regression_<area>_<number>` and its row exists in `tests/regressions.tsv`
+- [ ] Hot-path changes include a repeatable before and after measurement (no criterion bench required)
+- [ ] Security issues are not reported here: see [SECURITY.md](../SECURITY.md)

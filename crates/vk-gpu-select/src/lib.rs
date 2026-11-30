@@ -22,9 +22,10 @@
 // SAFETY scope: this crate is the Vulkan loader boundary. Every unsafe block
 // below documents the invariant that makes the call valid.
 #![allow(unsafe_code, reason = "Vulkan loader FFI boundary")]
+#![warn(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// Vulkan result code for success.
 pub const VK_SUCCESS: i32 = 0;
@@ -51,7 +52,15 @@ type PfnEnumeratePhysicalDevices =
     unsafe extern "system" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> i32;
 type PfnGetPhysicalDeviceProperties = unsafe extern "system" fn(VkPhysicalDevice, *mut c_void);
 
-static NEXT_GET_INSTANCE_PROC_ADDR: AtomicU64 = AtomicU64::new(0);
+static NEXT_GET_INSTANCE_PROC_ADDR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Upper bound for the `VkPhysicalDeviceProperties` buffer.
+///
+/// Vulkan 1.3 defines the struct at 824 bytes (`VkPhysicalDeviceLimits`
+/// dominates); drivers are allowed to report their own `vulkan-1.dll`-sized
+/// structure, so the buffer keeps a wide margin. The buffer is a plain byte
+/// array because the layer deliberately does not link the loader's headers.
+const VK_PROPERTIES_MAX_BYTES: usize = 2048;
 
 #[repr(C)]
 struct VkNegotiateLayerInterface {
@@ -92,7 +101,7 @@ struct VkPhysicalDevicePropertiesPrefix {
 }
 
 #[repr(C, align(16))]
-struct PropertiesBuffer([u8; 2048]);
+struct PropertiesBuffer([u8; VK_PROPERTIES_MAX_BYTES]);
 
 /// Parses a `vid:did` selector into numeric IDs.
 ///
@@ -120,17 +129,22 @@ pub fn selected_index(devices: &[(u32, u32)], target: (u32, u32)) -> Option<usiz
 }
 
 fn store_next_proc_addr(proc_addr: PfnGetInstanceProcAddr) {
-    NEXT_GET_INSTANCE_PROC_ADDR.store(proc_addr as usize as u64, Ordering::Release);
+    // A function pointer carries no data, so widening it to `*mut c_void` only
+    // parks the address in an atomic; the pointer is never dereferenced.
+    NEXT_GET_INSTANCE_PROC_ADDR.store(proc_addr as *mut c_void, Ordering::Release);
 }
 
 fn next_proc_addr() -> Option<PfnGetInstanceProcAddr> {
     let raw = NEXT_GET_INSTANCE_PROC_ADDR.load(Ordering::Acquire);
-    if raw == 0 {
+    if raw.is_null() {
         return None;
     }
-    // SAFETY: the stored value was written from a live Vulkan function
-    // pointer and Vulkan function pointers remain valid for the process.
-    Some(unsafe { std::mem::transmute::<usize, PfnGetInstanceProcAddr>(raw as usize) })
+    // SAFETY: `raw` was written by `store_next_proc_addr` from a live Vulkan
+    // `vkGetInstanceProcAddr` and function pointers stay valid for the process
+    // lifetime. Code and data pointers have the same size on every supported
+    // Vulkan host, so the round trip loses no bits and the result is only ever
+    // called, never dereferenced.
+    Some(unsafe { std::mem::transmute::<*mut c_void, PfnGetInstanceProcAddr>(raw) })
 }
 
 unsafe fn delegate(instance: VkInstance, name: &[u8]) -> Option<PfnVoid> {
@@ -192,7 +206,12 @@ unsafe extern "system" fn vkGetInstanceProcAddr(
                 )
             })
         }
-        _ => unsafe { delegate(instance, name) },
+        _ => {
+            // SAFETY: `instance` is the handle passed in by the loader (null
+            // for global queries) and `name` is the null-terminated name read
+            // above; `delegate` only forwards them to the lower layer.
+            unsafe { delegate(instance, name) }
+        }
     }
 }
 
@@ -222,9 +241,12 @@ unsafe extern "system" fn vkCreateInstance(
             cursor = node.next;
         }
     }
+    // SAFETY: `create_info` was validated by the loader and may be null for
+    // a global lookup; `delegate` forwards both arguments unchanged.
     let raw = unsafe { delegate(std::ptr::null_mut(), CREATE_INSTANCE) };
     // SAFETY: Vulkan returns vkCreateInstance with this signature.
     let real: PfnCreateInstance = match raw {
+        // SAFETY: both function pointer types use the system ABI.
         Some(function) => unsafe { std::mem::transmute::<PfnVoid, PfnCreateInstance>(function) },
         None => return VK_ERROR_INITIALIZATION_FAILED,
     };
@@ -238,9 +260,12 @@ unsafe extern "system" fn vkEnumeratePhysicalDevices(
     count: *mut u32,
     devices: *mut VkPhysicalDevice,
 ) -> i32 {
+    // SAFETY: `instance` is the live instance handle passed in by the loader;
+    // `delegate` forwards it to the lower layer unchanged.
     let raw = unsafe { delegate(instance, ENUMERATE_PHYSICAL_DEVICES) };
     // SAFETY: Vulkan returns vkEnumeratePhysicalDevices with this signature.
     let real: PfnEnumeratePhysicalDevices = match raw {
+        // SAFETY: both function pointer types use the system ABI.
         Some(function) => unsafe {
             std::mem::transmute::<PfnVoid, PfnEnumeratePhysicalDevices>(function)
         },
@@ -254,9 +279,12 @@ unsafe extern "system" fn vkEnumeratePhysicalDevices(
     let Some(target) = selected_ids() else {
         return result;
     };
+    // SAFETY: `instance` is the same live instance handle used above;
+    // `delegate` forwards it to the lower layer unchanged.
     let raw = unsafe { delegate(instance, GET_PHYSICAL_DEVICE_PROPERTIES) };
     // SAFETY: Vulkan returns vkGetPhysicalDeviceProperties with this signature.
     let get_properties: PfnGetPhysicalDeviceProperties = match raw {
+        // SAFETY: both function pointer types use the system ABI.
         Some(function) => unsafe {
             std::mem::transmute::<PfnVoid, PfnGetPhysicalDeviceProperties>(function)
         },
@@ -266,16 +294,15 @@ unsafe extern "system" fn vkEnumeratePhysicalDevices(
     let handles = unsafe { std::slice::from_raw_parts_mut(devices, *count as usize) };
     let mut chosen = None;
     for (index, handle) in handles.iter().enumerate() {
-        let mut buffer = PropertiesBuffer([0_u8; 2048]);
+        let mut buffer = PropertiesBuffer([0_u8; VK_PROPERTIES_MAX_BYTES]);
         // SAFETY: the buffer is 16-byte aligned and large enough for any
         // VkPhysicalDeviceProperties returned by a conforming driver.
         unsafe { get_properties(*handle, buffer.0.as_mut_ptr().cast::<c_void>()) };
-        // SAFETY: the prefix matches the Vulkan structure layout and the
-        // driver wrote the full structure into `buffer`.
+        // SAFETY: the prefix matches the Vulkan structure layout, the driver
+        // wrote the full structure into `buffer`, and the buffer's 16-byte
+        // alignment covers the prefix's 4-byte one.
         let properties = unsafe {
-            buffer
-                .0
-                .as_ptr()
+            (&raw const buffer)
                 .cast::<VkPhysicalDevicePropertiesPrefix>()
                 .read()
         };

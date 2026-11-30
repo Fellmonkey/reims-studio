@@ -2,7 +2,7 @@
 //!
 //! The manager never compiles an engine and never downloads installers: it
 //! selects a release from `index.json`, verifies its SHA256 digest and unpacks
-//! a CI-built `.tar.zst` archive into the portable folder. Firmware, OpenCore
+//! a CI-built `.tar.zst` archive into the portable folder. Firmware, `OpenCore`
 //! and macOS installers are produced by the bundled `reims-util` at setup
 //! time; this crate only checks the OVMF pair afterwards.
 
@@ -15,5 +15,5 @@ mod unpack;
 
 pub use manager::{EngineError, select_release, sha256_file, verify_archive};
 pub use opencore::check_ovmf_pair;
-pub use paths::{engine_dir, vm_dir};
+pub use paths::{DEFAULT_VM, Tool, engine_dir, tool, vm_dir};
 pub use unpack::unpack_tar_zst;

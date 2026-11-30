@@ -1,0 +1,904 @@
+//! Message dispatch for the launcher.
+//!
+//! [`update`] only routes a message to the handler for its domain; the
+//! handlers below own the behaviour, one scenario per function.
+
+use std::sync::atomic::Ordering;
+
+use iced::{Task, clipboard};
+use reims_engine_mgr::{Tool, engine_dir};
+
+use crate::actions::ctl::{CtlClient, CtlReplyKind};
+use crate::error::AppError;
+use crate::ui::help::help_for;
+use crate::ui::load::Job;
+use crate::ui::theme::{Notice, Tone};
+use crate::ui::toast::Kind as ToastKind;
+use crate::{
+    ActionKind, ActionResult, HostOs, InstallerState, LOG_LINES, Message, Modal, SetupStep, Stage,
+    Studio, TICKS_TO_CLEAR_SENTINEL, apply_catalog, apply_doctor_fix, apply_edit, apply_fix_task,
+    apply_host_settings, apply_post_install, can_continue, catalog, create_vm, engine_is_installed,
+    finish_action, finish_doctor, host_setup, launch_vm, load_vm_config, open_url,
+    prepare_installer_task, progress_detail, provision_vm, read_vm_config, register_vm_with_ctl,
+    render_command, run_doctor, save_settings, selected, setup_succeeded, snapshot_vm,
+    start_install, stop_bridge, tool, vm_create_job, vm_is_running,
+};
+
+/// Which handler owns a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Domain {
+    /// Window, navigation, logs and the setup wizard.
+    Shell,
+    /// Host checks, fixes and their help.
+    Doctor,
+    /// Engine catalog and release links.
+    Catalog,
+    /// Engine download and macOS installer preparation.
+    Install,
+    /// VM lifecycle, snapshots and `reims-ctl` replies.
+    Vm,
+    /// Settings form and its persistence.
+    Form,
+}
+
+/// Routes one message to its domain handler.
+pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
+    match domain(&message) {
+        Domain::Shell => on_shell(studio, message),
+        Domain::Doctor => on_doctor(studio, message),
+        Domain::Catalog => on_catalog(studio, message),
+        Domain::Install => on_install(studio, message),
+        Domain::Vm => on_vm(studio, message),
+        Domain::Form => on_form(studio, message),
+    }
+}
+
+/// Exhaustive routing table: a new message cannot be forgotten here.
+fn domain(message: &Message) -> Domain {
+    match message {
+        Message::Tick
+        | Message::AnimationTick
+        | Message::DismissToast(_)
+        | Message::Stage(_)
+        | Message::SetTheme(_)
+        | Message::SetupNext
+        | Message::SetupBack
+        | Message::FinishSetup
+        | Message::RerunSetup
+        | Message::OpenDoc(_)
+        | Message::CopyLogs
+        | Message::LogPage(_)
+        | Message::Pause
+        | Message::Exit => Domain::Shell,
+        Message::RunDoctor
+        | Message::DoctorFinished(_)
+        | Message::AckWarnings(_)
+        | Message::ApplyHostFix(_)
+        | Message::FixApplied { .. }
+        | Message::ApplyDoctorFix(_)
+        | Message::ShowFixHelp(_)
+        | Message::CloseFixHelp
+        | Message::RestartHost => Domain::Doctor,
+        Message::RefreshCatalog
+        | Message::CatalogFetched(_)
+        | Message::SelectEngine(_)
+        | Message::ApplyEngine
+        | Message::Channel(_)
+        | Message::CopyEngineUrl
+        | Message::OpenRelease => Domain::Catalog,
+        Message::PrepareInstaller
+        | Message::RetryInstaller
+        | Message::InstallerKind(_)
+        | Message::InstallerPrepared(_)
+        | Message::InstallEngine
+        | Message::RetryInstall
+        | Message::CancelInstall
+        | Message::EngineInstalled { .. } => Domain::Install,
+        Message::VmCreated(_)
+        | Message::EjectInstaller
+        | Message::BuildCommand
+        | Message::StartVm
+        | Message::StopVm
+        | Message::VmStatus
+        | Message::SnapshotVm
+        | Message::VmCommandDone { .. }
+        | Message::CreateArmVm
+        | Message::CloseInstallGuide => Domain::Vm,
+        Message::Edit(_, _) | Message::SaveSettings => Domain::Form,
+    }
+}
+
+/// Window, navigation, logs and the setup wizard.
+fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
+    match message {
+        Message::Tick => on_tick(studio),
+        Message::AnimationTick => Task::none(),
+        Message::DismissToast(id) => {
+            studio.toasts.dismiss(id);
+            Task::none()
+        }
+        Message::Stage(stage) => {
+            if matches!(stage, Stage::Dashboard) {
+                studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
+            }
+            studio.stage = stage;
+            Task::none()
+        }
+        Message::SetTheme(mode) => {
+            studio.mode = mode;
+            studio.ui_theme = crate::ui::theme_for(mode);
+            match crate::ui::save_theme(&studio.portable_root, mode) {
+                Ok(()) => studio.status = Notice::success("Appearance saved."),
+                Err(error) => {
+                    studio.status = Notice::error(format!("Appearance not saved: {error}"));
+                }
+            }
+            Task::none()
+        }
+        Message::SetupNext => on_setup_next(studio),
+        Message::SetupBack => {
+            if let Stage::Setup(step) = studio.stage
+                && let Some(previous) = step.previous()
+            {
+                studio.stage = Stage::Setup(previous);
+            }
+            Task::none()
+        }
+        Message::FinishSetup => {
+            if !setup_succeeded(studio) {
+                studio.status =
+                    Notice::error("Setup is not complete yet: the VM must start successfully.");
+                return Task::none();
+            }
+            let flag = studio.portable_root.join("setup_done.flag");
+            if let Some(parent) = flag.parent()
+                && std::fs::create_dir_all(parent).is_ok()
+                && let Err(error) = std::fs::write(&flag, b"done")
+            {
+                studio.push_log(format!("setup_done.flag not written: {error}"));
+            }
+            studio.stage = Stage::Dashboard;
+            studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
+            studio.status = Notice::success("Setup complete. You can now use the dashboard.");
+            studio.push_log("setup complete");
+            Task::none()
+        }
+        Message::RerunSetup => {
+            let flag = studio.portable_root.join("setup_done.flag");
+            if let Err(error) = std::fs::remove_file(&flag)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                studio.push_log(format!("setup_done.flag not removed: {error}"));
+            }
+            studio.stage = Stage::Setup(SetupStep::Welcome);
+            Task::none()
+        }
+        Message::OpenDoc(url) => {
+            match open_url(&url) {
+                Ok(()) => {
+                    studio.status = Notice::success(format!("Opened documentation: {url}"));
+                }
+                Err(error) => {
+                    studio.status = Notice::error(format!("Browser could not start: {error}"));
+                }
+            }
+            Task::none()
+        }
+        Message::CopyLogs => clipboard::write(studio.logs.page(studio.log_page, LOG_LINES)),
+        Message::LogPage(value) => {
+            studio.log_page = value as usize;
+            Task::none()
+        }
+        Message::Pause => {
+            studio.paused = !studio.paused;
+            studio.push_log(if studio.paused {
+                "log paused"
+            } else {
+                "log resumed"
+            });
+            Task::none()
+        }
+        Message::Exit => {
+            stop_bridge(studio);
+            iced::exit()
+        }
+        _ => Task::none(),
+    }
+}
+
+/// Periodic tick: sentinel lifetime and live progress in the busy toast.
+fn on_tick(studio: &mut Studio) -> Task<Message> {
+    studio.ticks += 1;
+    if studio.ticks == TICKS_TO_CLEAR_SENTINEL {
+        match std::fs::remove_file(&studio.sentinel) {
+            Ok(()) => studio.push_log("ui_booting.flag cleared after 3s"),
+            Err(error) => studio.push_log(format!("ui_booting.flag not cleared: {error}")),
+        }
+    }
+    if studio.installing {
+        studio.install_progress = studio.install_counter.load(Ordering::Relaxed);
+        if let Some(job) = studio.pending_action.as_mut()
+            && job.kind == ActionKind::Install
+        {
+            job.set_progress(studio.install_progress, studio.install_total);
+        }
+        let (done, total) = studio
+            .pending_action
+            .as_ref()
+            .and_then(Job::progress)
+            .unwrap_or((studio.install_progress, studio.install_total));
+        if let Some(id) = studio.toasts.busy_id() {
+            studio.toasts.describe(id, progress_detail(done, total));
+        }
+    }
+    if matches!(studio.installer, InstallerState::Downloading(_)) {
+        studio.installer_progress = studio.installer_done.load(Ordering::Relaxed);
+        studio.installer_total_value = studio.installer_total.load(Ordering::Relaxed);
+        if let Some(id) = studio.toasts.busy_id() {
+            studio.toasts.describe(
+                id,
+                progress_detail(studio.installer_progress, studio.installer_total_value),
+            );
+        }
+    }
+    Task::none()
+}
+
+/// Advance in the wizard, creating the VM on a worker thread when needed.
+fn on_setup_next(studio: &mut Studio) -> Task<Message> {
+    let step = match studio.stage {
+        Stage::Setup(step) => step,
+        _ => return Task::none(),
+    };
+    let (allowed, reason) = can_continue(studio, step);
+    if !allowed {
+        studio.status = Notice::warning(reason);
+        return Task::none();
+    }
+    let mut task = Task::none();
+    match step {
+        SetupStep::Welcome => task = run_doctor(studio),
+        SetupStep::Vm if studio.vm_created => {
+            studio.modal = Some(Modal::InstallGuide);
+            task = prepare_installer_task(studio);
+        }
+        SetupStep::Vm => {
+            // OpenCore generation and thin disk creation can take seconds;
+            // show a spinner and do them off the UI thread so the window never
+            // looks frozen on "Create VM".
+            let job = match vm_create_job(studio) {
+                Ok(job) => job,
+                Err(error) => {
+                    let error = error.to_string();
+                    studio.status = Notice::error(error.clone());
+                    studio
+                        .toasts
+                        .push("VM not created", Some(error), ToastKind::Error);
+                    return Task::none();
+                }
+            };
+            studio.pending_action = Some(Job::start(ActionKind::Vm));
+            studio.toasts.busy(
+                "Creating VM",
+                Some(format!("Writing {} and its OpenCore image", job.name)),
+            );
+            return Task::perform(
+                async move {
+                    match tokio::task::spawn_blocking(move || create_vm(&job)).await {
+                        Ok(result) => result.map_err(|error| error.to_string()),
+                        Err(error) => Err(format!("VM creation task failed: {error}")),
+                    }
+                },
+                Message::VmCreated,
+            );
+        }
+        SetupStep::Summary => return update(studio, Message::FinishSetup),
+        SetupStep::Doctor | SetupStep::Engine | SetupStep::MacOs | SetupStep::Install => {}
+    }
+    if let Some(next) = step.next() {
+        studio.stage = Stage::Setup(next);
+    }
+    task
+}
+
+/// Host checks, fixes and their help.
+fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> {
+    match message {
+        Message::RunDoctor => run_doctor(studio),
+        Message::DoctorFinished(result) => {
+            finish_doctor(studio, result);
+            Task::none()
+        }
+        Message::AckWarnings(value) => {
+            studio.warning_signature = value
+                .then(|| studio.preflight.as_ref().and_then(crate::warning_signature))
+                .flatten();
+            Task::none()
+        }
+        Message::ApplyHostFix(index) => {
+            let Some(fix) = studio.host_fixes.get(index).cloned() else {
+                return Task::none();
+            };
+            studio.fix_busy = true;
+            studio.status = Notice::info(format!("Applying {}...", fix.title));
+            apply_fix_task(fix)
+        }
+        Message::FixApplied {
+            label,
+            result,
+            restart,
+        } => {
+            studio.fix_busy = false;
+            let mut applied = false;
+            match result {
+                Ok(output) => {
+                    applied = true;
+                    studio.status = Notice::success(format!(
+                        "{label} applied. {}",
+                        if output.is_empty() { "Done." } else { &output }
+                    ));
+                    studio.push_log(format!("host fix applied: {label}"));
+                    if restart {
+                        studio.restart_pending = true;
+                        studio.restart_confirm = false;
+                        studio
+                            .logs
+                            .push("a restart is required for the new setting");
+                    }
+                    if let Some(fix) = studio.host_fixes.iter_mut().find(|fix| fix.title == label) {
+                        fix.done = true;
+                    }
+                }
+                Err(error) => studio.status = Notice::error(error),
+            }
+            // A successful fix changes host facts; re-run Doctor so the
+            // blocker actually clears instead of requiring a manual click.
+            if applied && !restart {
+                studio.status = Notice::info("Fix applied. Re-running host checks...");
+                return run_doctor(studio);
+            }
+            Task::none()
+        }
+        Message::ApplyDoctorFix(code) => apply_doctor_fix(studio, &code),
+        Message::ShowFixHelp(code) => {
+            let under_guide = matches!(studio.modal, Some(Modal::InstallGuide));
+            studio.modal = Some(Modal::FixHelp {
+                help: help_for(code),
+                under_guide,
+            });
+            Task::none()
+        }
+        Message::CloseFixHelp => {
+            studio.modal = match studio.modal {
+                // The Recovery checklist is mandatory: restore it when the
+                // explanation was opened on top of it.
+                Some(Modal::FixHelp {
+                    under_guide: true, ..
+                }) => Some(Modal::InstallGuide),
+                _ => None,
+            };
+            Task::none()
+        }
+        Message::RestartHost => {
+            if !studio.restart_pending && !studio.whpx_pending_reboot {
+                studio.status = Notice::info("No restart is pending.");
+            } else if !studio.restart_confirm {
+                studio.restart_confirm = true;
+                studio.status = Notice::warning("Click Restart PC again to confirm the restart.");
+            } else {
+                match host_setup::restart_host(HostOs::current()) {
+                    Ok(()) => {
+                        studio.status = Notice::info("Restart requested. The PC will reboot.");
+                    }
+                    Err(error) => studio.status = Notice::error(error),
+                }
+                studio.restart_pending = false;
+                studio.restart_confirm = false;
+            }
+            Task::none()
+        }
+        _ => Task::none(),
+    }
+}
+
+/// Engine catalog, channel and release links.
+fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message> {
+    match message {
+        Message::RefreshCatalog => {
+            studio.pending_action = Some(Job::start(ActionKind::Catalog));
+            studio.status = Notice::info("Downloading the engine catalog from GitHub...");
+            studio.toasts.busy(
+                "Refreshing engines",
+                Some(String::from("Downloading the release index")),
+            );
+            let root = studio.portable_root.clone();
+            let channel = studio.channel;
+            Task::perform(
+                async move {
+                    match tokio::task::spawn_blocking(move || catalog::fetch(&root, channel)).await
+                    {
+                        Ok(result) => result,
+                        Err(error) => Err(format!("catalog task failed: {error}")),
+                    }
+                },
+                Message::CatalogFetched,
+            )
+        }
+        Message::CatalogFetched(result) => {
+            let outcome = ActionResult::of(&result);
+            apply_catalog(studio, result);
+            finish_action(studio, ActionKind::Catalog, outcome);
+            Task::none()
+        }
+        Message::SelectEngine(index) => {
+            if let Some(engine) = studio.engines.get(index) {
+                studio.selected_engine = Some(index);
+                studio.install_failed = false;
+                // Re-running setup keeps the previous session's active build;
+                // selecting an already unpacked one must not ask to download it.
+                if engine_is_installed(&studio.portable_root, engine) {
+                    studio.installed_engine_id = Some(engine.engine_id.clone());
+                }
+                studio.status = Notice::success(format!("Selected engine {}", engine.engine_id));
+                studio
+                    .logs
+                    .push(format!("selected engine {}", engine.engine_id));
+            }
+            Task::none()
+        }
+        Message::ApplyEngine => {
+            if vm_is_running(studio) {
+                studio.status = Notice::error("Stop the VM before changing its engine build.");
+                return Task::none();
+            }
+            let Some(engine) = selected(studio).cloned() else {
+                studio.status = Notice::error("Select an engine first.");
+                return Task::none();
+            };
+            let config = match read_vm_config(&studio.portable_root, &studio.vm_name) {
+                Ok(config) => config,
+                Err(error) => {
+                    studio.status = Notice::error(format!("No VM to update: {error}"));
+                    return Task::none();
+                }
+            };
+            studio.installed_engine_id = Some(engine.engine_id.clone());
+            match provision_vm(&studio.portable_root, &engine.engine_id, &config) {
+                Ok(()) => {
+                    studio.status = Notice::success(format!("VM now uses {}", engine.engine_id));
+                    studio
+                        .logs
+                        .push(format!("VM reprovisioned with {}", engine.engine_id));
+                }
+                Err(error) => studio.status = Notice::error(error.to_string()),
+            }
+            Task::none()
+        }
+        Message::Channel(channel) => {
+            studio.channel = channel;
+            studio.selected_engine = studio
+                .engines
+                .iter()
+                .position(|engine| engine.channel == channel);
+            studio.status = Notice::info(format!("Engine channel: {channel}"));
+            Task::none()
+        }
+        Message::CopyEngineUrl => match selected(studio) {
+            Some(engine) => clipboard::write(engine.url.clone()),
+            None => {
+                studio.status = Notice::error("Select an engine before copying its URL.");
+                Task::none()
+            }
+        },
+        Message::OpenRelease => {
+            match selected(studio).and_then(catalog::release_url) {
+                Some(url) => match open_url(&url) {
+                    Ok(()) => {
+                        studio.status = Notice::success(format!("Opened release page: {url}"));
+                    }
+                    Err(error) => {
+                        studio.status = Notice::error(format!("Browser could not start: {error}"));
+                    }
+                },
+                None => {
+                    studio.status = Notice::error("This engine has no release page URL.");
+                }
+            }
+            Task::none()
+        }
+        _ => Task::none(),
+    }
+}
+
+/// Engine download and macOS installer preparation.
+fn on_install(studio: &mut Studio, message: Message) -> Task<Message> {
+    match message {
+        Message::PrepareInstaller => prepare_installer_task(studio),
+        Message::RetryInstaller => {
+            let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+            for name in ["installer.img", "installer.img.part"] {
+                let path = vm_dir.join(name);
+                // A stale image would make the retry look like a no-op, so a
+                // failed removal is reported instead of ignored.
+                if let Err(error) = std::fs::remove_file(&path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    studio.status =
+                        Notice::error(format!("Could not remove the old installer: {error}"));
+                    return Task::none();
+                }
+            }
+            studio.vm_launched = false;
+            studio.vm_launch_error = None;
+            prepare_installer_task(studio)
+        }
+        Message::InstallerKind(kind) => {
+            studio.installer_kind = kind;
+            Task::none()
+        }
+        Message::InstallerPrepared(result) => {
+            studio.toasts.clear_busy();
+            match result {
+                Ok(()) => {
+                    studio.installer = InstallerState::Ready;
+                    let registered = match read_vm_config(&studio.portable_root, &studio.vm_name) {
+                        Ok(config) => {
+                            register_vm_with_ctl(studio, &config).map_err(|error| error.to_string())
+                        }
+                        Err(error) => Err(error.to_string()),
+                    };
+                    match registered {
+                        Ok(()) => {
+                            studio.status =
+                                Notice::success("VM registered in reims-ctl; starting it...");
+                            studio.push_log("VM registered in reims-ctl");
+                        }
+                        Err(error) => {
+                            studio.status = Notice::error(error.clone());
+                            studio
+                                .toasts
+                                .push("VM setup failed", Some(error), ToastKind::Error);
+                            return Task::none();
+                        }
+                    }
+                }
+                Err(error) => {
+                    studio.installer = InstallerState::Failed(error.clone());
+                    studio.status = Notice::error(format!("Installer failed: {error}"));
+                    studio
+                        .toasts
+                        .push("Installer failed", Some(error.clone()), ToastKind::Error);
+                    studio
+                        .logs
+                        .push(format!("installer preparation failed: {error}"));
+                    return Task::none();
+                }
+            }
+            let toast = launch_vm(studio);
+            match studio.vm_launch_error.clone() {
+                Some(error) => studio
+                    .toasts
+                    .retitle(toast, "VM did not start", Some(error)),
+                None => studio.toasts.retitle(toast, "VM started", None),
+            };
+            Task::none()
+        }
+        Message::InstallEngine | Message::RetryInstall => start_install(studio),
+        Message::CancelInstall => {
+            if studio.installing {
+                studio.install_cancel.store(true, Ordering::Relaxed);
+                studio.status = Notice::warning("Cancelling the download...");
+            }
+            Task::none()
+        }
+        Message::EngineInstalled { engine_id, result } => {
+            studio.installing = false;
+            studio.install_cancel.store(false, Ordering::Relaxed);
+            let outcome = ActionResult::of(&result);
+            let ok = outcome == ActionResult::Succeeded;
+            studio.install_failed = !ok;
+            match result {
+                Ok(()) => {
+                    studio.installed_engine_id = Some(engine_id.clone());
+                    studio.status = Notice::success("Engine downloaded, verified and installed.");
+                    studio.push_log("engine installed");
+                }
+                Err(error) => {
+                    studio.status = Notice::error(format!("Engine install failed: {error}"));
+                    studio.push_log(format!("engine install failed: {error}"));
+                }
+            }
+            let toast = finish_action(studio, ActionKind::Install, outcome);
+            if ok {
+                studio
+                    .toasts
+                    .retitle(toast, "Engine installed", Some(engine_id));
+            } else {
+                studio.toasts.retitle(toast, "Engine install failed", None);
+            }
+            Task::none()
+        }
+        _ => Task::none(),
+    }
+}
+
+/// VM lifecycle, snapshots and `reims-ctl` replies.
+fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
+    match message {
+        Message::VmCreated(result) => {
+            studio.toasts.clear_busy();
+            let toast = finish_action(studio, ActionKind::Vm, ActionResult::of(&result));
+            match result {
+                Ok(config) => {
+                    studio.vm_config = Some(config.clone());
+                    studio.push_log(format!(
+                        "VM {} saved: {} MiB, {} vCPUs",
+                        config.name, config.ram_mib, config.vcpus
+                    ));
+                    match apply_host_settings(studio) {
+                        Ok(()) => {
+                            studio.post_install_applied = true;
+                            studio.push_log("host OpenCore settings applied automatically");
+                        }
+                        Err(error) => {
+                            studio.push_log(format!("host OpenCore settings failed: {error}"));
+                        }
+                    }
+                    studio.toasts.retitle(
+                        toast,
+                        "VM created",
+                        Some(format!(
+                            "{} · {} MiB, {} vCPUs",
+                            config.name, config.ram_mib, config.vcpus
+                        )),
+                    );
+                    // Stay on step 5 so the Recovery checklist is visible
+                    // before the installer starts downloading.
+                    studio.vm_created = true;
+                    Task::none()
+                }
+                Err(error) => {
+                    studio.status = Notice::error(format!("VM not created: {error}"));
+                    studio.toasts.retitle(toast, "VM not created", Some(error));
+                    Task::none()
+                }
+            }
+        }
+        Message::EjectInstaller => {
+            match apply_post_install(studio) {
+                Ok(()) => {
+                    studio.status = Notice::success("Installer ejected for the next VM start.");
+                    studio.push_log("installer ejected from the VM");
+                }
+                Err(error) => {
+                    studio.status = Notice::error(format!("Could not eject installer: {error}"));
+                }
+            }
+            Task::none()
+        }
+        Message::CloseInstallGuide => {
+            if matches!(studio.modal, Some(Modal::InstallGuide)) {
+                studio.modal = None;
+            }
+            Task::none()
+        }
+        Message::BuildCommand => {
+            match render_command(studio) {
+                Ok(command) => {
+                    studio.status = Notice::success("QEMU command rendered; see logs.");
+                    studio.push_log(command);
+                }
+                Err(error) => studio.status = Notice::error(format!("Command failed: {error}")),
+            }
+            Task::none()
+        }
+        Message::StartVm => {
+            let toast = launch_vm(studio);
+            match studio.vm_launch_error.clone() {
+                Some(error) => studio
+                    .toasts
+                    .retitle(toast, "VM did not start", Some(error)),
+                None => studio.toasts.retitle(toast, "VM started", None),
+            };
+            Task::none()
+        }
+        Message::StopVm => on_stop_vm(studio),
+        Message::VmStatus => on_vm_status(studio),
+        Message::SnapshotVm => on_snapshot_vm(studio),
+        Message::VmCommandDone { kind, result } => on_vm_command_done(studio, kind, result),
+        Message::CreateArmVm => on_create_arm_vm(studio),
+        _ => Task::none(),
+    }
+}
+
+/// `reims-ctl stop` on a worker thread.
+fn on_stop_vm(studio: &mut Studio) -> Task<Message> {
+    let client = CtlClient::at(
+        studio.portable_root.clone(),
+        studio.installed_engine_id.clone().unwrap_or_default(),
+    );
+    let name = studio.vm_name.clone();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || client.stop(&name)).await {
+                Ok(result) => result,
+                Err(error) => Err(AppError::Task(error.to_string())),
+            }
+        },
+        |result| Message::VmCommandDone {
+            kind: CtlReplyKind::Stop,
+            result: result.map_err(|error| error.to_string()),
+        },
+    )
+}
+
+/// `reims-ctl show` on a worker thread.
+fn on_vm_status(studio: &mut Studio) -> Task<Message> {
+    let client = CtlClient::at(
+        studio.portable_root.clone(),
+        studio.installed_engine_id.clone().unwrap_or_default(),
+    );
+    let name = studio.vm_name.clone();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || client.show(&name)).await {
+                Ok(result) => result,
+                Err(error) => Err(AppError::Task(error.to_string())),
+            }
+        },
+        |result| Message::VmCommandDone {
+            kind: CtlReplyKind::Status,
+            result: result.map_err(|error| error.to_string()),
+        },
+    )
+}
+
+/// `qemu-img snapshot` for the stopped VM, on a worker thread.
+fn on_snapshot_vm(studio: &mut Studio) -> Task<Message> {
+    if vm_is_running(studio) {
+        studio.status = Notice::error("Stop the VM before taking a snapshot.");
+        return Task::none();
+    }
+    let Some(engine_id) = studio
+        .installed_engine_id
+        .clone()
+        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
+    else {
+        studio.status = Notice::error("No engine selected for the snapshot.");
+        return Task::none();
+    };
+    let img = tool(&studio.portable_root, &engine_id, Tool::QemuImg);
+    let disk = studio
+        .portable_root
+        .join("vms")
+        .join(&studio.vm_name)
+        .join("disk.qcow2");
+    let tag = format!(
+        "studio-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    );
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || snapshot_vm(&img, &disk, &tag)).await {
+                Ok(result) => result,
+                Err(error) => Err(AppError::Task(format!("snapshot task failed: {error}"))),
+            }
+        },
+        |result| Message::VmCommandDone {
+            kind: CtlReplyKind::Snapshot,
+            result: result.map_err(|error| error.to_string()),
+        },
+    )
+}
+
+/// Reports a finished `reims-ctl` or snapshot command.
+fn on_vm_command_done(
+    studio: &mut Studio,
+    kind: CtlReplyKind,
+    result: Result<String, String>,
+) -> Task<Message> {
+    if kind == CtlReplyKind::ArmCreate {
+        return match result {
+            Ok(output) => {
+                studio.status = Notice::success("arm64 VM created; see logs for its status.");
+                studio.push_log(format!("reims-ctl: {output}"));
+                Task::none()
+            }
+            Err(error) => {
+                studio.status = Notice::error(error);
+                Task::none()
+            }
+        };
+    }
+    match result {
+        Ok(reply) => {
+            if kind == CtlReplyKind::Status {
+                studio.vm_status = Some(reply.clone());
+            }
+            if kind == CtlReplyKind::Stop {
+                stop_bridge(studio);
+                studio.vm_launched = false;
+                studio.vm_status = None;
+            }
+            studio.notify(Tone::Success, format!("{}: {reply}", kind.success_label()));
+        }
+        Err(error) => {
+            studio.notify(Tone::Error, format!("{} failed: {error}", kind.label()));
+        }
+    }
+    Task::none()
+}
+
+/// Creates the arm64 VM with the bundled `reims-ctl` (Linux only).
+fn on_create_arm_vm(studio: &mut Studio) -> Task<Message> {
+    if !cfg!(target_os = "linux") {
+        studio.status = Notice::error("arm64 VMs need an arm64 Mac or a Linux host.");
+        return Task::none();
+    }
+    let Some(engine_id) = studio
+        .installed_engine_id
+        .clone()
+        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
+    else {
+        studio.status = Notice::error("Install an engine first.");
+        return Task::none();
+    };
+    let dir = engine_dir(&studio.portable_root, &engine_id).join("bin");
+    let ctl = dir.join("reims-ctl");
+    let util = dir.join("reims-util");
+    if !ctl.is_file() {
+        studio.status = Notice::error("This engine bundle has no reims-ctl for arm64 VMs.");
+        return Task::none();
+    }
+    let root = studio.portable_root.clone();
+    let name = format!("{}-arm64", studio.vm_name);
+    studio.status = Notice::info("Creating the arm64 VM with reims-ctl...");
+    let client = CtlClient::at(root.clone(), engine_id);
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || client.create_arm(&name, &util, &root)).await
+            {
+                Ok(result) => result,
+                Err(error) => Err(AppError::Task(format!("arm64 task failed: {error}"))),
+            }
+        },
+        |result| Message::VmCommandDone {
+            kind: CtlReplyKind::ArmCreate,
+            result: result.map_err(|error| error.to_string()),
+        },
+    )
+}
+
+/// Settings form edits and persistence.
+fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
+    match message {
+        Message::Edit(field, value) => {
+            apply_edit(studio, field, value);
+            Task::none()
+        }
+        Message::SaveSettings => {
+            match save_settings(studio) {
+                Ok(()) => {
+                    studio.status = Notice::success("Settings saved to settings.toml.");
+                    studio.push_log("settings saved");
+                    studio
+                        .toasts
+                        .push("Settings saved", None, ToastKind::Success);
+                }
+                Err(error) => {
+                    studio.status = Notice::error(format!("Settings not saved: {error}"));
+                    studio.toasts.push(
+                        "Settings not saved",
+                        Some(error.to_string()),
+                        ToastKind::Error,
+                    );
+                }
+            }
+            Task::none()
+        }
+        _ => Task::none(),
+    }
+}

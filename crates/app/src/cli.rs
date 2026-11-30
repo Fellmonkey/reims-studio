@@ -7,8 +7,8 @@ use std::fmt;
 use std::path::Path;
 
 use reims_core::contracts::{
-    EngineIndex, EngineManifest, HostOs, Settings as StudioSettings, Validate, VmConfig, load_json,
-    load_toml,
+    Channel, EngineIndex, EngineManifest, HostOs, Settings as StudioSettings, Validate, VmConfig,
+    load_json, load_toml,
 };
 use reims_engine_mgr::{check_ovmf_pair, engine_dir, select_release, verify_archive, vm_dir};
 use reims_platform::adapter::{EngineAdapter, VmSpec};
@@ -21,7 +21,7 @@ pub struct CheckReport {
     /// Declared ABI version.
     pub abi_version: u32,
     /// Engine channel from `settings.toml`.
-    pub channel: String,
+    pub channel: Channel,
     /// Rendered QEMU binary path.
     pub program: String,
     /// Number of rendered QEMU arguments.
@@ -44,12 +44,27 @@ impl fmt::Display for CheckReport {
     }
 }
 
+/// How much of the portable bundle a headless run must verify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Verify the installed engine and rendered VM command.
+    Check,
+    /// Also re-hash the engine archive, as release automation does.
+    Install,
+}
+
+impl Mode {
+    const fn requires_archive(self) -> bool {
+        matches!(self, Self::Install)
+    }
+}
+
 /// Verifies that `portable_root` contains a usable engine and VM.
 ///
 /// # Errors
 ///
 /// Returns a human-readable error for a missing or invalid contract.
-pub fn check(portable_root: &Path, require_archive: bool) -> Result<CheckReport, String> {
+pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     let settings: StudioSettings =
         load_toml(&portable_root.join("settings.toml")).map_err(|error| error.to_string())?;
     settings.validate().map_err(|error| error.to_string())?;
@@ -73,24 +88,25 @@ pub fn check(portable_root: &Path, require_archive: bool) -> Result<CheckReport,
         return Err(String::from("manifest and index disagree on abi_version"));
     }
 
-    if require_archive {
+    if mode.requires_archive() {
         let archive = portable_root
             .join("cache")
             .join(format!("{}.tar.zst", release.engine_id));
         verify_archive(&archive, &release.archive_sha256).map_err(|error| error.to_string())?;
     }
 
-    let code = bundle.join("firmware/OVMF_CODE.fd");
-    let variables = vm_dir(portable_root, "macos-tahoe").join("OVMF_VARS.fd");
-    if code.exists() && variables.exists() {
+    let variables = vm_dir(portable_root, reims_engine_mgr::DEFAULT_VM).join("OVMF_VARS.fd");
+    if let Some(code) = crate::bundle_ovmf_code(&bundle)
+        && variables.exists()
+    {
         check_ovmf_pair(&code, &variables).map_err(|error| error.to_string())?;
     }
 
-    let vm_path = vm_dir(portable_root, "macos-tahoe").join("vm.toml");
+    let vm_path = vm_dir(portable_root, reims_engine_mgr::DEFAULT_VM).join("vm.toml");
     let vm = if vm_path.exists() {
         load_toml(&vm_path).map_err(|error| error.to_string())?
     } else {
-        VmConfig::new("macos-tahoe")
+        VmConfig::new(reims_engine_mgr::DEFAULT_VM)
     };
     vm.validate().map_err(|error| error.to_string())?;
 
@@ -114,7 +130,7 @@ pub fn check(portable_root: &Path, require_archive: bool) -> Result<CheckReport,
     Ok(CheckReport {
         engine_id: spec.engine_id,
         abi_version: adapter.abi_version(),
-        channel: settings.channel.to_string(),
+        channel: settings.channel,
         program: command.program,
         argument_count: command.args.len(),
         working_dir: command.working_dir,

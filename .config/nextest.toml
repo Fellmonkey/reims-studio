@@ -5,3 +5,11 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 retries = { backoff = "fixed", count = 1, delay = "5s" }
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 2 }
+
+# Nightly job: runs the `#[ignore]`d GPU, network and real-binary guards too.
+# CI invokes: cargo nextest run --workspace --profile nightly --run-ignored all
+# Retries stay at zero so a flaky real-host probe is reported, not hidden.
+[profile.nightly]
+retries = 0
+fail-fast = false
+slow-timeout = { period = "300s", terminate-after = 1 }

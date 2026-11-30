@@ -1,0 +1,176 @@
+# Engine build
+
+The engine is built by CI, never by the launcher and never on a user machine.
+`.github/workflows/build-engines.yml` clones the pinned upstream revisions,
+compiles QEMU and the engine tools twice (Windows and Linux), packs a bundle per
+platform and publishes the archives plus `index.json` to a per-channel GitHub
+Release.
+
+This page is the operator reference: what to configure, how to trigger a build,
+how to reproduce one locally and what the published state means.
+
+## Repository variables
+
+The workflow reads these variables (`gh variable set NAME --body VALUE`). Each
+has a pinned-commit default, so a run without variables is still reproducible;
+set the variable to move a pin without editing the workflow.
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `VGPU_REF` | `reims-vgpu` commit (40-hex SHA) or branch | pinned SHA in `build-engines.yml` |
+| `QEMU_REF` | QEMU fork commit used for the Linux bundle | pinned SHA |
+| `QEMU_REF_WINDOWS` | QEMU fork commit used for the Windows bundle (the `rebase-2` branch enables WHPX) | pinned SHA |
+
+Always prefer a 40-character SHA. A branch name is accepted, but the workflow
+then stores the resolved SHA in `build-state.json` for the next changelog range.
+
+The engine toolchain is the nightly in the workflow `env` block (`NIGHTLY`);
+the Windows leg appends `-x86_64-pc-windows-gnullvm`. `rust-toolchain.toml`
+pins the launcher toolchain and is unrelated to the engine build.
+
+## Channels and tags
+
+| Channel | Default host | Release tag | Purpose |
+|---|---|---|---|
+| `master` | Linux | `engines-master` | Stable upstream revision |
+| `development` | Windows | `engines-development` | Latest WHPX and iGPU fixes |
+| `patched` | opt-in | `engines-patched` | Pinned upstream plus `patches/*.patch` |
+
+- A manual run takes the channel from the `channel` input.
+- A tag push takes it from the tag name: pushing `engines/development` builds
+  the `development` channel and publishes it. Any other `engines/**` tag name is
+  rejected by the `Resolve the engine channel` step.
+- The channel is passed to every job as one output, so the archive name, the
+  `manifest.json` `engine_id`, the release tag and the index base URL cannot
+  disagree.
+- `v*` tags belong to the launcher release (`.github/workflows/release-app.yml`).
+
+## Targets
+
+| Leg | Runner | Bundle prefix | Notes |
+|---|---|---|---|
+| Windows | `windows-latest` | `win64` | MSYS2 CLANG64 toolchain, MSVC `reims-ctl`, `.exe` binaries |
+| Linux | `ubuntu-22.04` | `linux64` | system `gcc`/`clang`, GNU binutils `nm`, glibc 2.35 baseline |
+
+Both legs produce `<prefix>-<channel>-<sha>.tar.zst` with a `manifest.json`
+inside. The launcher only ever sees these bundles.
+
+## Triggers
+
+| Trigger | Behaviour |
+|---|---|
+| `workflow_dispatch` | Builds; publishes only when `publish` is checked |
+| Tag push `engines/**` | Builds and publishes |
+| Weekly `schedule` | Compares watched inputs only; compiles when something changed and never publishes |
+
+`decide` prints why a rebuild is or is not needed. Set `skip_unchanged` on a
+manual run to get the same compare-only behaviour.
+
+## What a build does
+
+1. `decide` clones `VGPU_REF`, downloads `build-state.json` from the channel
+   release and runs `scripts/ci/check_rebuild.py`. Its output (`rebuild`,
+   `previous_revision`) gates the two compile jobs.
+2. `clone-upstream.sh` checks out the pinned `reims-vgpu`, `QEMU_REF` (Linux) or
+   `QEMU_REF_WINDOWS` (Windows) into `upstream/`.
+3. The runner installs the engine packages, the pinned nightly and Python 3.12
+   (needed by QEMU's meson).
+4. `make qemu` builds the system emulator; `ninja` adds `qemu-img`.
+5. `collect-bundle.sh` assembles `upstream/reims-vgpu/bundle/` (`bin/`,
+   `firmware/`, `vaapi/`, `share/qemu/`), asserts that the built QEMU advertises
+   the engine devices, and reports the video property and VA-API driver.
+6. `build-layer.sh` compiles `VkLayer_reims_gpu_select`, `generate-manifest.sh`
+   writes `bundle/manifest.json`, `pack.sh` writes the archive.
+7. `publish-index` downloads both archives, builds `index.json` with
+   `scripts/make_index.py` and `CHANGELOG.md` with `scripts/make_changelog.py`,
+   then uploads archives, `index.json`, `CHANGELOG.md` and `build-state.json` to
+   `engines-<channel>`. Assets from older revisions are deleted.
+
+Only `publish-index` has `contents: write`. Both compile jobs run upstream code
+with a read-only token.
+
+## The patch queue
+
+`patched` applies every `patches/*.patch` to the throwaway upstream checkout
+with `git apply --check` first. The guard fails the run when `patches/` is
+missing or empty, so an unpatched engine can no longer be published as
+`patched`. Both platforms run the same step.
+
+## Upstream mutations in CI
+
+QEMU's upstream build does not match our bundle layout in a few places, so the
+workflow edits the ephemeral checkout and the disposable runner. These are not
+committed anywhere and must stay no-ops for other channels:
+
+| Where | Mutation | Why |
+|---|---|---|
+| Windows build | `sed` on `upstream/reims-vgpu/Makefile` (`qemu-system-x86_64` → `.exe`) | The Makefile asks ninja for the extensionless name; meson emits `.exe` |
+| Linux build | `nm` calls in `xtask/src` rewritten to `/usr/bin/nm` | `xtask` calls `nm` by bare name |
+| Linux runner | `/usr/lib/bfd-plugins` moved aside | GNU `nm` loads LLVMgold and aborts on rustc bitcode |
+| Windows bundle | `mt.exe` embeds `scripts/app.manifest` into every `bundle/bin/*.exe` | UTF-8 and `longPathAware` for all executables, not just the emulator |
+
+They are tracked as CI-23 in the audit: the long-term fix is to move them into
+the `patches/` queue or upstream, which requires a patch set neither platform
+has today. If you add one, extend the `LOCAL_WATCH` list in
+`scripts/ci/check_rebuild.py` so the fingerprint changes.
+
+## build-state.json
+
+`build-state.json` is published next to `index.json` in each channel release and
+records the inputs of the last build:
+
+- `revision` — resolved `reims-vgpu` HEAD commit;
+- `channel` — the channel that produced the state;
+- `sources` — SHA-256 fingerprints of the watched upstream trees
+  (`Makefile`, `xtask/src`, `guest/prebuilt`, `firmware/prebuilt`, …) and of the
+  local build scripts;
+- `ref/vgpu`, `ref/qemu`, `ref/qemu_windows` — the requested revisions.
+
+The next run rebuilds when any fingerprint differs, when a requested revision
+changes, or when `--force` is passed. Reading it is the fastest way to answer
+"why did CI rebuild?".
+
+## Reproducing a build locally
+
+The scripts run from any directory and take their defaults from `lib.sh`, but
+`collect-bundle.sh` still requires a `GITHUB_OUTPUT` target. Start from a
+clean clone:
+
+```bash
+export VGPU_REPO=https://github.com/steelbrain/reims-vgpu.git
+export QEMU_REPO=https://github.com/steelbrain/qemu-reims-vgpu.git
+export VGPU_REF=<sha> QEMU_REF=<sha>
+export CHANNEL=master ENGINE_PREFIX=linux64 OS_NAME=linux
+export GITHUB_SHA="$(git rev-parse HEAD)"
+export GITHUB_OUTPUT="$(mktemp)"
+export VIDEO_PROP=video-disable        # from collect-bundle's output
+export BINARY_SUFFIX=""                # ".exe" on Windows, empty on Linux
+export QEMU_REF_WINDOWS=<sha>
+
+bash scripts/ci/clone-upstream.sh
+# install the distro packages listed in .github/workflows/build-engines.yml
+bash scripts/ci/collect-bundle.sh
+bash scripts/ci/build-layer.sh
+bash scripts/ci/generate-manifest.sh
+bash scripts/ci/pack.sh
+```
+
+Helper functions (`repo_root`, `require_env`, `python_bin`, `engine_id`,
+`retry`, `die`) live in `scripts/ci/lib.sh`; `python_bin` refuses interpreters
+without `tomllib` (Python < 3.11). A `.env.example` covering this list is
+planned (D-12); until then the block above is the source.
+
+## Known gaps
+
+- `engine-meta.toml` (single source for `abi_version` and
+  `supported_macos_range`) is read by `make_manifest.py` and `make_index.py`,
+  and `publish-index` compares the produced `index.json` against it. The
+  workflow still passes those values explicitly through
+  `generate-manifest.sh`; if the file changes, that script must follow, and the
+  comparison step fails loudly until it does.
+- Version constants and the nightly bump (`NIGHTLY`) are edited by hand. They
+  are outside dependabot's reach.
+- The patch queue has no patches: `patched` currently fails by design until a
+  reviewed patch set is added.
+- `scripts/ci/check_rebuild.py` should watch `engine-meta.toml`; it does not
+  yet, so a change to that file alone does not trigger a rebuild.

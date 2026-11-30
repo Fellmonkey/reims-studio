@@ -1,0 +1,739 @@
+//! Internal flow tests that need the launcher state.
+
+use super::*;
+use crate::ui::screens::dashboard;
+use crate::ui::screens::setup::doctor;
+use crate::ui::screens::setup::forward_label;
+use crate::ui::theme::Tone;
+
+#[test]
+fn portable_env_sets_home_for_bundled_tools() {
+    let root = Path::new("C:/ReimsStudio");
+    let mut command = Command::new("reims-util");
+    set_portable_env(&mut command, root);
+    let values: Vec<_> = command
+        .get_envs()
+        .filter_map(|(key, value)| value.map(|value| (key.to_str(), value.to_str())))
+        .collect();
+    assert!(
+        values
+            .iter()
+            .any(|(key, value)| *key == Some("HOME") && *value == root.to_str())
+    );
+    assert!(values.iter().any(|(key, value)| {
+        *key == Some("XDG_CACHE_HOME") && *value == root.join("cache").to_str()
+    }));
+}
+
+#[test]
+#[ignore = "needs a locally installed engine bundle"]
+fn bundled_reims_util_creates_firmware_without_an_msys2_shell() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/engines");
+    let engine = std::fs::read_dir(&root)
+        .expect("engine dir")
+        .flatten()
+        .find(|entry| entry.path().join("bin/reims-util.exe").is_file())
+        .expect("installed engine with reims-util");
+    let bundle = engine.path();
+    let util = bundle.join("bin/reims-util.exe");
+    let directory = tempfile::tempdir().expect("temp dir");
+    let vm = directory.path();
+    let mut command = Command::new(&util);
+    set_portable_env(&mut command, directory.path());
+    command
+        .current_dir(vm)
+        .args(["opencore", "-o", "OpenCore.qcow2"]);
+    let output = command.output().expect("reims-util");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(vm.join("OpenCore.qcow2").is_file());
+    assert!(vm.join("OVMF_CODE.fd").is_file());
+    assert!(vm.join("OVMF_VARS.fd").is_file());
+}
+
+#[test]
+#[ignore = "needs locally built reims-ctl and reims-util"]
+fn registers_vm_with_bundled_reims_ctl() {
+    let ctl_path = std::env::var_os("REIMS_TEST_CTL").expect("REIMS_TEST_CTL");
+    let util_path = std::env::var_os("REIMS_TEST_UTIL").expect("REIMS_TEST_UTIL");
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let id = "win64-master-test";
+    let engine = reims_engine_mgr::engine_dir(root, id);
+    std::fs::create_dir_all(engine.join("bin")).expect("engine bin");
+    std::fs::create_dir_all(engine.join("firmware")).expect("engine firmware");
+    std::fs::write(
+        engine.join("firmware").join("OVMF_CODE.fd"),
+        vec![0u8; 4096],
+    )
+    .expect("ovmf code");
+    std::fs::copy(&ctl_path, engine.join("bin").join("reims-ctl.exe")).expect("copy ctl");
+    std::fs::copy(&util_path, engine.join("bin").join("reims-util.exe")).expect("copy util");
+    std::fs::write(engine.join("bin").join("qemu-system-x86_64.exe"), b"qemu").expect("fake qemu");
+    let bios = engine.join("share").join("qemu");
+    std::fs::create_dir_all(&bios).expect("bios dir");
+    std::fs::write(bios.join("kvmvapic.bin"), b"rom").expect("rom");
+    let vm_dir = root.join("vms").join("macos-tahoe");
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    for name in [
+        "disk.qcow2",
+        "OpenCore.qcow2",
+        "installer.img",
+        "OVMF_VARS.fd",
+    ] {
+        std::fs::write(vm_dir.join(name), vec![0u8; 4096]).expect("vm file");
+    }
+    let mut studio = boot_with_root(root);
+    studio.installed_engine_id = Some(String::from(id));
+    studio.vm_name = String::from("macos-tahoe");
+    let config = vm_config(&studio).expect("valid config");
+    register_vm_with_ctl(&studio, &config).expect("register VM");
+    register_vm_with_ctl(&studio, &config).expect("re-register VM");
+    let client = CtlClient::for_studio(&studio).expect("ctl client");
+    let config_text = std::fs::read_to_string(
+        crate::actions::ctl::ctl_vm_dir(root, "macos-tahoe").join("vm.toml"),
+    )
+    .expect("ctl config");
+    assert!(config_text.contains("extra_args"));
+    assert!(config_text.contains("\"-L\""));
+    assert!(
+        client
+            .run(&["show", "macos-tahoe"])
+            .expect("show")
+            .contains("macos-tahoe")
+    );
+}
+
+#[test]
+fn apply_edit_routes_every_field_to_its_own_state() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    for (field, value) in [
+        (Field::MacVersion, "26.4"),
+        (Field::VmName, "vm-name"),
+        (Field::Ram, "16384"),
+        (Field::Vcpus, "8"),
+        (Field::Resolution, "2560x1440"),
+        (Field::BridgePort, "9090"),
+        (Field::QmpPort, "4445"),
+        (Field::GpuSelect, "10de:2204"),
+        (Field::InstallerSource, "C:\\installer.dmg"),
+    ] {
+        apply_edit(&mut studio, field, value.to_owned());
+    }
+    assert_eq!(studio.macos_version, "26.4");
+    assert_eq!(studio.vm_name, "vm-name");
+    assert_eq!(studio.ram, "16384");
+    assert_eq!(studio.vcpus, "8");
+    assert_eq!(studio.resolution, "2560x1440");
+    assert_eq!(studio.bridge_port, "9090");
+    assert_eq!(studio.qmp_port, "4445");
+    assert_eq!(studio.gpu_select, "10de:2204");
+    assert_eq!(studio.installer_source, "C:\\installer.dmg");
+    let config = vm_config(&studio).expect("fields form a valid config");
+    assert_eq!(config.ram_mib, 16384);
+    assert_eq!(config.resolution.width, 2560);
+}
+
+#[test]
+fn installer_version_maps_wizard_versions_to_reims_util_slugs() {
+    assert_eq!(installer_version("26.4"), "tahoe");
+    assert_eq!(installer_version("15"), "sequoia");
+    assert_eq!(installer_version("macOS Tahoe"), "tahoe");
+    assert_eq!(installer_version(""), "latest");
+}
+
+#[test]
+fn udif_dmg_trailer_is_recognised() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dmg = directory.path().join("recovery.dmg");
+    let mut bytes = vec![0u8; 1024];
+    bytes[512..516].copy_from_slice(b"koly");
+    std::fs::write(&dmg, bytes).expect("write");
+    assert!(is_udif_dmg(&dmg).expect("probe"));
+    std::fs::write(&dmg, vec![0u8; 1024]).expect("rewrite");
+    assert!(!is_udif_dmg(&dmg).expect("probe"));
+}
+
+#[test]
+fn install_step_waits_for_the_installer_and_the_launch() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    assert!(!can_continue(&studio, SetupStep::Install).0);
+    studio.installer = InstallerState::Ready;
+    assert!(!can_continue(&studio, SetupStep::Install).0);
+    studio.vm_launched = true;
+    assert!(can_continue(&studio, SetupStep::Install).0);
+}
+
+#[test]
+fn sentinel_is_removed_after_three_seconds() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    assert!(studio.sentinel.exists());
+    for _ in 0..TICKS_TO_CLEAR_SENTINEL {
+        let _ = update(&mut studio, Message::Tick);
+    }
+    assert!(!studio.sentinel.exists());
+}
+
+#[test]
+fn first_launch_starts_at_welcome_and_setup_finishes_to_dashboard() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let studio = boot_with_root(directory.path());
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Welcome));
+    let mut studio = studio;
+    studio.installer = InstallerState::Ready;
+    studio.vm_launched = true;
+    let _ = update(&mut studio, Message::FinishSetup);
+    assert_eq!(studio.stage, Stage::Dashboard);
+    assert!(directory.path().join("setup_done.flag").exists());
+}
+
+#[test]
+fn finish_setup_refuses_a_failed_installer() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.installer = InstallerState::Failed(String::from("no image"));
+    let _ = update(&mut studio, Message::FinishSetup);
+    assert!(matches!(studio.stage, Stage::Setup(_)));
+    assert!(!directory.path().join("setup_done.flag").exists());
+    assert!(!can_continue(&studio, SetupStep::Install).0);
+}
+
+#[test]
+fn boot_creates_a_default_settings_file() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (settings, notice) = bootstrap_settings(directory.path());
+    assert!(notice.is_none());
+    let path = directory.path().join("settings.toml");
+    assert!(path.exists());
+    let loaded: StudioSettings = load_toml(&path).expect("settings");
+    loaded.validate().expect("valid settings");
+    assert_eq!(loaded.channel, settings.channel);
+    assert_eq!(loaded.bridge_port, 8080);
+}
+
+#[test]
+fn doctor_warnings_require_acknowledgement() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.stage = Stage::Setup(SetupStep::Doctor);
+    assert!(!can_continue(&studio, SetupStep::Doctor).0);
+    studio.preflight = Some(PreflightReport {
+        findings: vec![Finding {
+            code: "advisory",
+            level: Level::Warning,
+            message: String::from("advisory finding"),
+        }],
+        disable_video_decode: false,
+        allow_wgpu: false,
+        gpu_selection: reims_platform::preflight::GpuSelection::Default,
+    });
+    assert!(!can_continue(&studio, SetupStep::Doctor).0);
+    let signature = warning_signature(studio.preflight.as_ref().unwrap()).unwrap();
+    studio.warning_signature = Some(signature);
+    assert!(can_continue(&studio, SetupStep::Doctor).0);
+    studio.preflight.as_mut().unwrap().findings[0].level = Level::Blocker;
+    assert!(!can_continue(&studio, SetupStep::Doctor).0);
+}
+
+#[test]
+fn setup_navigation_is_present_on_every_step() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    for step in SetupStep::ALL {
+        assert!(
+            !forward_label(step, false).is_empty(),
+            "missing forward label on {step:?}"
+        );
+        assert_eq!(
+            step.previous().is_some(),
+            step != SetupStep::Welcome,
+            "Back availability on {step:?}"
+        );
+    }
+    assert_eq!(
+        forward_label(SetupStep::Vm, true),
+        "Continue to macOS installer"
+    );
+    studio.stage = Stage::Setup(SetupStep::Engine);
+    write_index(directory.path());
+    let engines = catalog::load(&directory.path().join("index.json")).expect("index");
+    let _ = update(&mut studio, Message::CatalogFetched(Ok(engines)));
+    let _ = update(&mut studio, Message::SelectEngine(0));
+    let id = if cfg!(windows) {
+        "win64-master-test"
+    } else {
+        "linux64-master-test"
+    };
+    write_manifest(directory.path(), id);
+    let _ = update(
+        &mut studio,
+        Message::EngineInstalled {
+            engine_id: String::from(id),
+            result: Ok(()),
+        },
+    );
+    assert_eq!(forward_label(SetupStep::Engine, false), "Continue");
+    assert!(can_continue(&studio, SetupStep::Engine).0);
+}
+
+#[test]
+fn completed_actions_record_their_duration() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let started = std::time::Instant::now() - std::time::Duration::from_millis(42);
+    studio.pending_action = Some(Job {
+        kind: ActionKind::Doctor,
+        state: Load::Loading {
+            started,
+            progress: None,
+        },
+    });
+    let toast = finish_action(&mut studio, ActionKind::Doctor, ActionResult::Succeeded);
+    let action = studio.last_action.as_ref().expect("action");
+    assert_eq!(action.kind, ActionKind::Doctor);
+    assert!(action.ok);
+    assert!((42..200).contains(&action.elapsed_ms));
+    let result = studio
+        .toasts
+        .items()
+        .iter()
+        .find(|item| item.id == toast)
+        .expect("result toast");
+    assert_eq!(result.title, "Host checks done");
+    assert_eq!(
+        result.description.as_deref(),
+        Some(format!("Completed in {} ms", action.elapsed_ms).as_str())
+    );
+}
+
+#[test]
+fn catalog_falls_back_to_the_cached_index() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    write_index(directory.path());
+    apply_catalog(&mut studio, Err(String::from("network down")));
+    assert_eq!(studio.catalog_state, CatalogState::Cached);
+    assert_eq!(studio.engines.len(), 1);
+    assert!(studio.status.text.contains("Offline"));
+}
+
+#[test]
+fn vm_step_rejects_invalid_form_values() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.ram = String::from("abc");
+    assert!(!can_continue(&studio, SetupStep::Vm).0);
+    studio.ram = DEFAULT_RAM_MIB.to_string();
+    studio.vcpus = String::from("0");
+    assert!(!can_continue(&studio, SetupStep::Vm).0);
+    studio.vcpus = String::from("4");
+    studio.resolution = String::from("wide");
+    assert!(!can_continue(&studio, SetupStep::Vm).0);
+    studio.resolution = String::from("1920x1080");
+    assert!(can_continue(&studio, SetupStep::Vm).0);
+}
+
+#[test]
+fn dismissing_a_toast_twice_is_harmless() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let id = studio
+        .toasts
+        .push("Saved", None, crate::ui::toast::Kind::Success);
+    let _ = update(&mut studio, Message::DismissToast(id));
+    let _ = update(&mut studio, Message::DismissToast(id));
+    assert!(studio.toasts.is_empty());
+}
+
+#[test]
+fn notify_updates_status_and_respects_the_paused_log() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let before = studio.logs.len();
+    studio.notify(Tone::Warning, "check this");
+    assert_eq!(studio.status, Notice::warning("check this"));
+    assert_eq!(studio.logs.len(), before + 1);
+    assert!(studio.logs.page(before, 1).contains("check this"));
+    studio.paused = true;
+    studio.notify(Tone::Error, "still shown");
+    assert_eq!(studio.status, Notice::error("still shown"));
+    assert_eq!(studio.logs.len(), before + 1);
+}
+
+#[test]
+fn theme_choice_is_persisted_and_restored() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let _ = update(&mut studio, Message::SetTheme(Mode::Light));
+    assert_eq!(studio.mode, Mode::Light);
+    assert_eq!(ui::load_theme(directory.path()), Mode::Light);
+    assert_eq!(studio.ui_theme, ui::theme_for(Mode::Light));
+}
+
+#[test]
+fn saved_theme_is_restored_at_boot() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    ui::save_theme(directory.path(), Mode::Light).expect("save theme");
+    let studio = boot_with_root(directory.path());
+    assert_eq!(studio.mode, Mode::Light);
+    assert_eq!(studio.ui_theme, ui::theme_for(Mode::Light));
+}
+
+#[test]
+fn stopping_a_vm_clears_its_running_state() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.vm_launched = true;
+    studio.vm_status = Some(String::from("running"));
+    let _ = update(
+        &mut studio,
+        Message::VmCommandDone {
+            kind: CtlReplyKind::Stop,
+            result: Ok(String::from("stopped")),
+        },
+    );
+    assert!(!studio.vm_launched);
+    assert!(studio.vm_status.is_none());
+}
+
+#[test]
+#[ignore = "needs a real host probe"]
+fn doctor_probe_records_a_real_action() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    diagnose_into(&mut studio);
+    assert_eq!(
+        studio.last_action.as_ref().map(|a| a.kind),
+        Some(ActionKind::Doctor)
+    );
+    assert!(studio.last_action.as_ref().is_some_and(|a| a.ok));
+}
+
+#[test]
+fn busy_toast_shows_live_progress() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let id = studio.toasts.busy(
+        "Preparing macOS installer",
+        Some(String::from("Starting download...")),
+    );
+    studio.installer = InstallerState::Downloading(String::from("downloading"));
+    let mib = 1024 * 1024;
+    studio.installer_done.store(50 * mib, Ordering::Relaxed);
+    studio.installer_total.store(100 * mib, Ordering::Relaxed);
+    let _ = update(&mut studio, Message::Tick);
+    let toast = studio
+        .toasts
+        .items()
+        .iter()
+        .find(|toast| toast.id == id)
+        .expect("toast");
+    assert_eq!(toast.description.as_deref(), Some("50% · 50 MiB / 100 MiB"));
+}
+
+#[test]
+fn busy_toast_keeps_its_description_while_spinning() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let id = studio.toasts.busy(
+        "Creating VM",
+        Some(String::from("Writing macos-tahoe and its OpenCore image")),
+    );
+    let _ = update(&mut studio, Message::Tick);
+    let toast = studio
+        .toasts
+        .items()
+        .iter()
+        .find(|toast| toast.id == id)
+        .expect("toast");
+    assert_eq!(toast.title, "Creating VM");
+    assert_eq!(
+        toast.description.as_deref(),
+        Some("Writing macos-tahoe and its OpenCore image")
+    );
+}
+
+#[test]
+fn setup_requires_a_selected_engine() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.stage = Stage::Setup(SetupStep::Engine);
+    let _ = update(&mut studio, Message::SetupNext);
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Engine));
+    assert_eq!(studio.status.tone, Tone::Warning);
+    write_index(directory.path());
+    let _ = update(&mut studio, Message::RefreshCatalog);
+    // No network in tests; simulate the downloaded catalog result instead.
+    let engines = catalog::load(&directory.path().join("index.json")).expect("index");
+    let _ = update(&mut studio, Message::CatalogFetched(Ok(engines)));
+    let _ = update(&mut studio, Message::SelectEngine(0));
+    // Simulate a completed download; tests must not hit the network.
+    let id = if cfg!(windows) {
+        "win64-master-test"
+    } else {
+        "linux64-master-test"
+    };
+    write_manifest(directory.path(), id);
+    let _ = update(
+        &mut studio,
+        Message::EngineInstalled {
+            engine_id: String::from(id),
+            result: Ok(()),
+        },
+    );
+    let _ = update(&mut studio, Message::SetupNext);
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::MacOs));
+}
+
+#[test]
+fn vm_step_writes_vm_and_token() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let id = if cfg!(windows) {
+        "win64-master-test"
+    } else {
+        "linux64-master-test"
+    };
+    write_manifest(directory.path(), id);
+    studio.installed_engine_id = Some(String::from(id));
+    studio.stage = Stage::Setup(SetupStep::Vm);
+    let _ = update(&mut studio, Message::SetupNext);
+    // The real app finishes this on a worker task; drive it synchronously
+    // here so the test does not need a iced runtime.
+    let job = vm_create_job(&studio).expect("vm job");
+    let config = create_vm(&job).expect("vm created");
+    let _ = update(&mut studio, Message::VmCreated(Ok(config)));
+    let vm_dir = directory.path().join("vms/macos-tahoe");
+    assert!(vm_dir.join("vm.toml").exists());
+    assert_eq!(
+        std::fs::read_to_string(vm_dir.join("bridge.token")).expect("token"),
+        studio.bridge_token
+    );
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Vm));
+    assert!(studio.vm_created);
+    assert!(studio.post_install_applied);
+    let _ = update(&mut studio, Message::SetupNext);
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Install));
+    assert!(matches!(studio.modal, Some(Modal::InstallGuide)));
+    let config: VmConfig =
+        reims_core::contracts::load_toml(&vm_dir.join("vm.toml")).expect("vm config");
+    assert_eq!(config.scan_policy, crate::constants::SCAN_POLICY);
+}
+
+#[test]
+fn settings_reject_an_invalid_port() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.bridge_port = String::from("not-a-port");
+    let _ = update(&mut studio, Message::SaveSettings);
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(!directory.path().join("settings.toml").exists());
+}
+
+#[test]
+fn animation_frames_follow_the_toast_store() {
+    let mut store = crate::ui::toast::Store::default();
+    assert!(!animation_frames_needed(&store));
+    let id = store.busy("Downloading", None);
+    assert!(animation_frames_needed(&store));
+    store.dismiss(id);
+    assert!(!animation_frames_needed(&store));
+    // A finished action keeps a toast on screen but stops the 60 fps stream.
+    store.push("Saved", None, crate::ui::toast::Kind::Success);
+    assert!(!animation_frames_needed(&store));
+}
+
+#[test]
+fn help_opened_from_the_install_guide_returns_to_it() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.modal = Some(Modal::InstallGuide);
+    let _ = update(&mut studio, Message::ShowFixHelp("virtualization"));
+    assert!(matches!(
+        studio.modal,
+        Some(Modal::FixHelp {
+            under_guide: true,
+            ..
+        })
+    ));
+    let _ = update(&mut studio, Message::CloseFixHelp);
+    assert!(matches!(studio.modal, Some(Modal::InstallGuide)));
+
+    // Help opened on its own closes to no overlay at all.
+    let _ = update(&mut studio, Message::CloseInstallGuide);
+    assert!(studio.modal.is_none());
+    let _ = update(&mut studio, Message::ShowFixHelp("whpx"));
+    let _ = update(&mut studio, Message::CloseFixHelp);
+    assert!(studio.modal.is_none());
+}
+
+#[test]
+fn setup_steps_round_trip_between_previous_and_next() {
+    for step in SetupStep::ALL {
+        if let Some(next) = step.next() {
+            assert_eq!(next.previous(), Some(step), "{step:?} -> {next:?}");
+        }
+        if let Some(previous) = step.previous() {
+            assert_eq!(previous.next(), Some(step), "{step:?} <- {previous:?}");
+        }
+    }
+    assert_eq!(SetupStep::Summary.next(), None);
+}
+
+#[test]
+fn dashboard_enables_only_the_actions_its_state_allows() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let stopped = dashboard::actions(&studio);
+    assert!(stopped.start && stopped.snapshot);
+    assert!(!stopped.stop && !stopped.status && !stopped.eject);
+
+    studio.vm_launched = true;
+    let running = dashboard::actions(&studio);
+    assert!(!running.start && !running.snapshot);
+    assert!(running.stop && running.status);
+
+    studio.vm_config = Some(VmConfig::new(crate::DEFAULT_VM));
+    assert!(dashboard::actions(&studio).eject);
+    studio.vm_config.as_mut().unwrap().installer_attached = false;
+    assert!(!dashboard::actions(&studio).eject);
+}
+
+#[test]
+fn port_validation_names_the_offending_field() {
+    assert_eq!(
+        Ports::parse("not-a-port", "4444")
+            .expect_err("bridge port must fail")
+            .to_string(),
+        "bridge port must be a number"
+    );
+    assert_eq!(
+        Ports::parse("8080", "not-a-port")
+            .expect_err("QMP port must fail")
+            .to_string(),
+        "QMP port must be a number"
+    );
+    assert_eq!(
+        Ports::parse("8080", "4444").expect("valid ports"),
+        Ports {
+            bridge: 8080,
+            qmp: 4444
+        }
+    );
+}
+
+#[test]
+fn vm_form_validation_messages_name_the_field() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.ram = String::from("abc");
+    assert!(
+        vm_config(&studio)
+            .expect_err("RAM must fail")
+            .to_string()
+            .contains("invalid RAM")
+    );
+    studio.ram = DEFAULT_RAM_MIB.to_string();
+    studio.resolution = String::from("wide");
+    assert!(
+        vm_config(&studio)
+            .expect_err("resolution must fail")
+            .to_string()
+            .contains("resolution must be WIDTHxHEIGHT")
+    );
+}
+
+#[test]
+fn one_edit_never_touches_another_field() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.ram = String::from("16384");
+    apply_edit(&mut studio, Field::VmName, String::from("other"));
+    assert_eq!(studio.vm_name, "other");
+    assert_eq!(studio.ram, "16384");
+    assert_eq!(studio.vcpus, "4");
+    assert_eq!(studio.bridge_port, "8080");
+}
+
+#[test]
+fn the_acknowledgement_checkbox_follows_the_report_signature() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.preflight = Some(PreflightReport {
+        findings: vec![Finding {
+            code: "advisory",
+            level: Level::Warning,
+            message: String::from("advisory finding"),
+        }],
+        disable_video_decode: false,
+        allow_wgpu: false,
+        gpu_selection: reims_platform::preflight::GpuSelection::Default,
+    });
+    let report = studio.preflight.clone().expect("report");
+    assert!(!doctor::acknowledged(&studio, &report));
+    let signature = warning_signature(&report).expect("signature");
+    studio.warning_signature = Some(signature);
+    assert!(doctor::acknowledged(&studio, &report));
+    // A new report with different findings unchecks the box again.
+    let mut changed = report;
+    changed.findings[0].message = String::from("different finding");
+    assert!(!doctor::acknowledged(&studio, &changed));
+}
+
+fn write_index(root: &std::path::Path) {
+    let prefix = if cfg!(windows) { "win64" } else { "linux64" };
+    let os = if cfg!(windows) { "windows" } else { "linux" };
+    let content = format!(
+        r#"{{"schema_version":1,"engines":[{{"engine_id":"{prefix}-master-test","os":"{os}","channel":"master","abi_version":1,"archive_sha256":"{}","archive_size":14,"url":"https://example.invalid/a.tar.zst","supported_macos_range":"26.4+"}}]}}"#,
+        "a".repeat(64)
+    );
+    std::fs::write(root.join("index.json"), content).expect("write index");
+}
+
+fn write_manifest(root: &std::path::Path, engine_id: &str) {
+    let os = if cfg!(windows) { "windows" } else { "linux" };
+    let content = format!(
+        r#"{{
+  "schema_version": 1,
+  "abi_version": 1,
+  "engine_id": "{engine_id}",
+  "os": "{os}",
+  "channel": "master",
+  "source_revision": "test",
+  "qemu_revision": "test",
+  "rom_filename": "ReimsGraphics.rom",
+  "video_prop_name": "video-disable",
+  "ovmf_code_size": 2097152,
+  "supported_macos_range": "26.4+",
+  "va_driver_name": null,
+  "va_drivers_relpath": null,
+  "files": {{}},
+  "guest_kexts": []
+}}"#
+    );
+    let path = reims_engine_mgr::engine_dir(root, engine_id).join("manifest.json");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("manifest dir");
+    }
+    std::fs::write(&path, content).expect("write manifest");
+    let _: EngineManifest = load_json(&path).expect("valid manifest fixture");
+    let firmware = reims_engine_mgr::engine_dir(root, engine_id).join("firmware");
+    std::fs::create_dir_all(&firmware).expect("firmware dir");
+    for name in ["OpenCore.qcow2", "OVMF_VARS.fd", "OVMF_CODE.fd"] {
+        std::fs::write(firmware.join(name), b"fixture").expect("firmware fixture");
+    }
+}
+
+fn boot_with_root(root: &std::path::Path) -> Studio {
+    let settings = StudioSettings::for_host(HostOs::current());
+    let mut studio = boot_from(root.to_path_buf(), settings, None).0;
+    studio.sentinel = root.join("ui_booting.flag");
+    let _ = std::fs::write(&studio.sentinel, b"booting");
+    studio
+}

@@ -6,6 +6,8 @@
 //! from the app theme, so the toast text stays readable while it animates.
 
 use crate::Message;
+use crate::ui::load::Load;
+use crate::ui::tokens;
 use iced::advanced::layout::Layout;
 use iced::advanced::widget::{Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell, layout, renderer};
@@ -25,9 +27,9 @@ use shadcn_iced::{Element, button, font, spinner, style, tokens};
 /// Swallows the canvas spinner's own `RedrawRequested` messages. Those force
 /// tiny-skia to repaint only the spinner's bounds, which erases the rest of
 /// the toast; the app's message-driven redraws repaint the whole window.
-struct Ticked<'a, M>(Element<'a, Action<M>>);
+struct Ticked<'a>(Element<'a, Action<Message>>);
 
-impl<'a, M: 'a> Widget<Action<M>, Theme, iced::Renderer> for Ticked<'a, M> {
+impl<'a> Widget<Action<Message>, Theme, iced::Renderer> for Ticked<'a> {
     fn tag(&self) -> tree::Tag {
         self.0.as_widget().tag()
     }
@@ -80,7 +82,7 @@ impl<'a, M: 'a> Widget<Action<M>, Theme, iced::Renderer> for Ticked<'a, M> {
         cursor: mouse::Cursor,
         renderer: &iced::Renderer,
         clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Action<M>>,
+        shell: &mut Shell<'_, Action<Message>>,
         viewport: &Rectangle,
     ) {
         if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
@@ -120,9 +122,12 @@ impl<'a, M: 'a> Widget<Action<M>, Theme, iced::Renderer> for Ticked<'a, M> {
 /// The type of a toast, which decides its icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Kind {
+    /// No icon; used for plain information.
     #[default]
     Default,
+    /// A check mark for a finished action.
     Success,
+    /// An octagon for a failed action.
     Error,
     /// Loading toasts never expire. The rotating glyph is part of the title
     /// and description, advanced by `Message::AnimationTick` in `main.rs`.
@@ -142,39 +147,155 @@ impl Kind {
 
 /// A toast shown in the top-right corner.
 #[derive(Debug, Clone)]
-pub struct Toast<Message> {
+pub struct Toast {
+    /// Stable id used to dismiss or retitle this toast.
     pub id: u64,
+    /// Short headline.
     pub title: String,
+    /// Optional second line with details or live progress.
     pub description: Option<String>,
+    /// Icon and expiry policy.
     pub kind: Kind,
-    pub action: Option<(String, Message)>,
 }
 
-impl<Message> Toast<Message> {
+impl Toast {
+    /// Creates a plain toast with the given id and title.
     pub fn new(id: u64, title: impl Into<String>) -> Self {
         Self {
             id,
             title: title.into(),
             description: None,
             kind: Kind::Default,
-            action: None,
         }
     }
 
+    /// Sets the optional description line.
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
         self
     }
 
+    /// Sets the icon and expiry policy.
     pub fn kind(mut self, kind: Kind) -> Self {
         self.kind = kind;
         self
     }
+}
 
-    #[allow(dead_code)]
-    pub fn action(mut self, label: impl Into<String>, message: Message) -> Self {
-        self.action = Some((label.into(), message));
-        self
+/// The toast queue plus the one entry that tracks a running action.
+///
+/// The launcher used to keep `toasts`, `toast_seq` and `busy_toast` next to
+/// each other in its state, so every call site had to remember to update all
+/// three. The store owns that invariant: [`Store::busy`] replaces the previous
+/// spinner and [`Store::finish`] turns it into a result toast.
+#[derive(Debug, Default)]
+pub(crate) struct Store {
+    seq: u64,
+    items: Vec<Toast>,
+    busy: Option<u64>,
+}
+
+impl Store {
+    /// Pushes a toast and returns its id.
+    pub(crate) fn push(
+        &mut self,
+        title: impl Into<String>,
+        description: Option<String>,
+        kind: Kind,
+    ) -> u64 {
+        self.seq += 1;
+        let id = self.seq;
+        let mut toast = Toast::new(id, title).kind(kind);
+        if let Some(description) = description {
+            toast = toast.description(description);
+        }
+        self.items.push(toast);
+        id
+    }
+
+    /// Replaces the current busy toast with a new loading one and tracks it.
+    pub(crate) fn busy(&mut self, title: impl Into<String>, description: Option<String>) -> u64 {
+        self.clear_busy();
+        let id = self.push(title, description, Kind::Loading);
+        self.busy = Some(id);
+        id
+    }
+
+    /// Retitles a live toast; returns false when it is already gone.
+    pub(crate) fn retitle(
+        &mut self,
+        id: u64,
+        title: impl Into<String>,
+        description: Option<String>,
+    ) -> bool {
+        match self.items.iter_mut().find(|toast| toast.id == id) {
+            Some(toast) => {
+                toast.title = title.into();
+                toast.description = description;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Replaces the description of a live toast, keeping its timer running.
+    pub(crate) fn describe(&mut self, id: u64, description: impl Into<String>) -> bool {
+        match self.items.iter_mut().find(|toast| toast.id == id) {
+            Some(toast) => {
+                toast.description = Some(description.into());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes one toast; dismissing an unknown or repeated id is harmless.
+    pub(crate) fn dismiss(&mut self, id: u64) {
+        self.items.retain(|toast| toast.id != id);
+        if self.busy == Some(id) {
+            self.busy = None;
+        }
+    }
+
+    /// Drops the tracked busy toast without producing a result toast.
+    pub(crate) fn clear_busy(&mut self) {
+        if let Some(id) = self.busy.take() {
+            self.items.retain(|toast| toast.id != id);
+        }
+    }
+
+    /// Replaces the busy toast with a result toast for `outcome`.
+    ///
+    /// `Ready` becomes a success toast carrying its description; `Failed`
+    /// becomes an error toast carrying the reason. A load that is still
+    /// running has no result, so it is treated as a failure without text.
+    pub(crate) fn finish(&mut self, outcome: Load<String>, label: &str) -> u64 {
+        self.clear_busy();
+        if let Some(detail) = outcome.ready().cloned() {
+            return self.push(format!("{label} done"), Some(detail), Kind::Success);
+        }
+        let detail = outcome.failed().map(str::to_owned);
+        self.push(format!("{label} failed"), detail, Kind::Error)
+    }
+
+    /// The id of the tracked busy toast, if one is showing.
+    pub(crate) fn busy_id(&self) -> Option<u64> {
+        self.busy
+    }
+
+    /// All live toasts, oldest first.
+    pub(crate) fn items(&self) -> &[Toast] {
+        &self.items
+    }
+
+    /// Whether any toast is showing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Whether a spinner is on screen and therefore wants animation frames.
+    pub(crate) fn needs_animation(&self) -> bool {
+        self.items.iter().any(|toast| toast.kind == Kind::Loading)
     }
 }
 
@@ -200,11 +321,13 @@ impl<M> canvas::Program<M> for RepaintAll {
     ) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let phase = iced::time::Instant::now().elapsed().subsec_nanos() % 1000;
+        // The phase is one of a thousand values, so the narrowing is exact.
+        let phase = u16::try_from(phase).unwrap_or(0);
         frame.fill_rectangle(
             Point::ORIGIN,
             bounds.size(),
             Color {
-                r: phase as f32 / 1000.0,
+                r: f32::from(phase) / 1000.0,
                 g: 0.0,
                 b: 0.0,
                 a: 0.0,
@@ -214,13 +337,13 @@ impl<M> canvas::Program<M> for RepaintAll {
     }
 }
 
-fn view<'a, M: Clone + 'a>(
-    toast: &Toast<M>,
+fn view<'a>(
+    toast: &Toast,
     title_color: iced::Color,
     muted_color: iced::Color,
-) -> Element<'a, Action<M>> {
+) -> Element<'a, Action<Message>> {
     let kind = toast.kind;
-    let icon: Element<'a, Action<M>> = if kind == Kind::Loading {
+    let icon: Element<'a, Action<Message>> = if kind == Kind::Loading {
         Element::new(Ticked(
             spinner::spinner().size(16.0).color(title_color).into(),
         ))
@@ -250,14 +373,7 @@ fn view<'a, M: Clone + 'a>(
                 }),
         );
     }
-    let body = body.spacing(4).width(Length::Fill);
-
-    let action = toast.action.clone().map(|(label, message)| {
-        button::button(label)
-            .variant(button::Variant::Outline)
-            .size(button::Size::Sm)
-            .on_press(Action::Publish(message))
-    });
+    let body = body.spacing(tokens::GAP_2XS).width(Length::Fill);
 
     let close = button::icon_button(lucide::X)
         .variant(button::Variant::Ghost)
@@ -269,12 +385,11 @@ fn view<'a, M: Clone + 'a>(
         Row::new()
             .push(icon)
             .push(body)
-            .push(action)
             .push(close)
-            .spacing(12)
+            .spacing(tokens::GAP_LG)
             .align_y(Alignment::Center),
     )
-    .padding(17)
+    .padding(tokens::TOAST_PADDING)
     .width(Length::Fill);
     let repaint = Canvas::new(RepaintAll)
         .width(Length::Fill)
@@ -294,9 +409,6 @@ pub fn surface(theme: &Theme) -> container::Style {
         ..container::Style::default()
     }
 }
-
-/// `[--gap:0.75rem]`, between expanded toasts.
-const GAP: f32 = 12.0;
 
 fn ease(t: f32) -> f32 {
     animation::cubic_bezier(0.22, 1.0, 0.36, 1.0, t)
@@ -320,38 +432,131 @@ fn motion() -> Motion {
     }
 }
 
-/// Renders `toasts` over `base` in the top-right corner.
+/// Renders the store's toasts over `base` in the top-right corner.
 pub fn toaster<'a>(
     base: impl Into<Element<'a, Message>>,
-    toasts: &[Toast<Message>],
+    store: &Store,
     on_close: impl Fn(u64) -> Message + 'a,
     theme: &Theme,
 ) -> Element<'a, Message> {
     let t = tokens(theme);
     let title_color = t.palette.popover_foreground;
     let muted_color = t.palette.muted_foreground;
-    let open = !toasts.is_empty();
-    let stack_toasts = toasts
+    let open = !store.is_empty();
+    let stack_toasts = store
+        .items()
         .iter()
         .map(|toast| {
             stack::Toast::new(toast.id, view(toast, title_color, muted_color))
-                .duration((toast.kind != Kind::Loading).then_some(Duration::from_secs(5)))
+                .duration((toast.kind != Kind::Loading).then_some(crate::constants::TOAST_LIFETIME))
         })
         .collect();
     let stack = stack::Toaster::new(stack_toasts, on_close)
-        .gap(GAP)
-        .visible(3)
+        .gap(tokens::TOAST_GAP)
+        .visible(tokens::TOAST_VISIBLE)
         .expand(true)
         .swipe_directions([Direction::Up, Direction::Right])
         .motion(motion())
         .hotkey(None::<Hotkey>)
         .surface(surface);
-    Layer::new(base, container(stack).max_width(384), open)
+    Layer::new(base, container(stack).max_width(tokens::TOAST_MAX_W), open)
         .backdrop(None)
         .modal(false)
         .animation(layer::Animation::None)
         .align_x(Horizontal::Right)
         .align_y(Vertical::Top)
-        .padding(24)
+        .padding(tokens::TOAST_EDGE_PADDING)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loading_toasts_never_expire_in_the_model() {
+        let mut store = Store::default();
+        let id = store.push("Working", None, Kind::Loading);
+        // There is no expiry: only an explicit dismiss removes a loading toast.
+        for _ in 0..10 {
+            let _ = store.describe(id, "still working");
+        }
+        assert_eq!(store.items().len(), 1);
+        assert_eq!(store.items()[0].id, id);
+    }
+
+    #[test]
+    fn busy_replaces_only_the_previous_spinner() {
+        let mut store = Store::default();
+        let first = store.busy("Doctor", None);
+        let done = store.push("Saved", None, Kind::Success);
+        let second = store.busy("Install", None);
+        assert_ne!(first, second);
+        assert!(second > done);
+        assert_eq!(store.busy_id(), Some(second));
+        let ids: Vec<u64> = store.items().iter().map(|toast| toast.id).collect();
+        assert_eq!(ids, vec![done, second]);
+    }
+
+    #[test]
+    fn retitle_after_dismiss_is_reported() {
+        let mut store = Store::default();
+        let id = store.push("Saved", None, Kind::Success);
+        assert!(store.retitle(id, "Synced", None));
+        store.dismiss(id);
+        assert!(!store.retitle(id, "Synced", None));
+        assert!(!store.describe(id, "text"));
+    }
+
+    #[test]
+    fn dismiss_is_idempotent_and_clears_the_busy_marker() {
+        let mut store = Store::default();
+        let id = store.busy("Doctor", None);
+        store.dismiss(id);
+        store.dismiss(id);
+        assert!(store.is_empty());
+        assert_eq!(store.busy_id(), None);
+    }
+
+    #[test]
+    fn needs_animation_only_with_a_loading_toast() {
+        let mut store = Store::default();
+        assert!(!store.needs_animation());
+        let id = store.push("Saved", None, Kind::Success);
+        assert!(!store.needs_animation());
+        store.push("Working", None, Kind::Loading);
+        assert!(store.needs_animation());
+        store.dismiss(id);
+        assert!(store.needs_animation());
+    }
+
+    #[test]
+    fn finish_turns_the_busy_toast_into_a_result() {
+        let mut store = Store::default();
+        store.busy("Installing engine", Some(String::from("Downloading")));
+        let id = store.finish(
+            Load::Ready(String::from("Completed in 5 ms")),
+            "Engine install",
+        );
+        let toast = store
+            .items()
+            .iter()
+            .find(|toast| toast.id == id)
+            .expect("result toast");
+        assert_eq!(toast.title, "Engine install done");
+        assert_eq!(toast.kind, Kind::Success);
+        assert_eq!(toast.description.as_deref(), Some("Completed in 5 ms"));
+        assert_eq!(store.busy_id(), None);
+
+        store.busy("Installing engine", None);
+        let id = store.finish(Load::Failed(String::from("no network")), "Engine install");
+        let toast = store
+            .items()
+            .iter()
+            .find(|toast| toast.id == id)
+            .expect("result toast");
+        assert_eq!(toast.title, "Engine install failed");
+        assert_eq!(toast.kind, Kind::Error);
+        assert_eq!(toast.description.as_deref(), Some("no network"));
+    }
 }

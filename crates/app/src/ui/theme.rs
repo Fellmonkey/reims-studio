@@ -2,16 +2,34 @@
 //!
 //! Every visual decision comes from the current iced theme's shadcn tokens, so
 //! dark and light modes share exactly the same layout.
+//!
+//! Layering note: this module deliberately keeps three layers.
+//!
+//! * tokens and primitives — [`muted`], [`body`], [`badge`], [`progress`];
+//! * composites — [`card`], [`card_headed`], [`empty_state`],
+//!   [`feedback_line`];
+//! * layout — [`page_style`], [`panel_style`], [`divider`], [`scroll_box`],
+//!   [`hint`].
+//!
+//! [`Tone`] and [`Notice`] are the semantic status model, not theme data. They
+//! live here because every consumer of the model also renders it through this
+//! module, and moving them into a new file would only add a module boundary
+//! without reducing the total code. Spacing and size numbers live in
+//! [`crate::ui::tokens`].
 
 use iced::widget::{container, text, tooltip};
-use iced::{Background, Element, Length, Theme};
+use iced::{Background, Length, Theme};
 use shadcn_iced::button as si_button;
 use shadcn_iced::{
     badge as si_badge, card as si_card, empty as si_empty, progress as si_progress, scroll_area,
     separator, tokens,
 };
 
+use reims_platform::preflight::Level;
+
 use crate::ActionFeedback;
+use crate::ui::Ui;
+use crate::ui::tokens;
 
 /// Semantic tone of a status message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +42,15 @@ pub enum Tone {
     Warning,
     /// Blocking failure.
     Error,
+}
+
+/// Maps a preflight severity to its badge tone.
+pub(crate) fn tone_for(level: Level) -> Tone {
+    match level {
+        Level::Ok => Tone::Success,
+        Level::Warning => Tone::Warning,
+        Level::Blocker => Tone::Error,
+    }
 }
 
 /// A status message with an explicit tone.
@@ -64,6 +91,16 @@ impl Notice {
             text: text.into(),
         }
     }
+    /// Creates a notice carrying the given tone.
+    pub fn with_tone(tone: Tone, text: impl Into<String>) -> Self {
+        let text = text.into();
+        match tone {
+            Tone::Info => Self::info(text),
+            Tone::Success => Self::success(text),
+            Tone::Warning => Self::warning(text),
+            Tone::Error => Self::error(text),
+        }
+    }
 }
 
 /// Surface style that paints the whole window with the background token.
@@ -91,10 +128,7 @@ pub fn panel_style(theme: &Theme) -> container::Style {
 }
 
 /// Returns a shadcn card with a title and one body element.
-pub fn card<'a, Message: 'a>(
-    title: &'static str,
-    body: Element<'a, Message, Theme>,
-) -> Element<'a, Message, Theme> {
+pub fn card<'a>(title: &'static str, body: Ui<'a>) -> Ui<'a> {
     si_card::card()
         .title(title)
         .content(body)
@@ -103,12 +137,12 @@ pub fn card<'a, Message: 'a>(
 }
 
 /// Returns a shadcn card with eyebrow, title, metadata and a header divider.
-pub fn card_headed<'a, Message: 'a>(
+pub fn card_headed<'a>(
     eyebrow_text: &'static str,
     title: &'static str,
     meta: &'static str,
-    body: Element<'a, Message, Theme>,
-) -> Element<'a, Message, Theme> {
+    body: Ui<'a>,
+) -> Ui<'a> {
     si_card::card()
         .title(format!("{eyebrow_text} · {title}"))
         .description(meta)
@@ -119,10 +153,7 @@ pub fn card_headed<'a, Message: 'a>(
 }
 
 /// Returns secondary text using the muted-foreground token.
-pub fn muted<'a, Message: 'a>(
-    theme: &Theme,
-    value: impl Into<String>,
-) -> Element<'a, Message, Theme> {
+pub fn muted<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
     text(value.into())
         .size(13.0)
         .color(tokens(theme).palette.muted_foreground)
@@ -130,10 +161,7 @@ pub fn muted<'a, Message: 'a>(
 }
 
 /// Returns body text using the foreground token.
-pub fn body<'a, Message: 'a>(
-    theme: &Theme,
-    value: impl Into<String>,
-) -> Element<'a, Message, Theme> {
+pub fn body<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
     text(value.into())
         .size(14.0)
         .color(tokens(theme).palette.foreground)
@@ -141,18 +169,12 @@ pub fn body<'a, Message: 'a>(
 }
 
 /// Returns a primary action button.
-pub fn primary<'a, Message: Clone + 'a>(
-    label: &'static str,
-    message: Message,
-) -> Element<'a, Message, Theme> {
+pub fn primary<'a>(label: &'static str, message: crate::Message) -> Ui<'a> {
     si_button::button(label).on_press(message).into()
 }
 
 /// Returns a primary button that can be visibly disabled.
-pub fn primary_enabled<'a, Message: Clone + 'a>(
-    label: &'static str,
-    message: Option<Message>,
-) -> Element<'a, Message, Theme> {
+pub fn primary_enabled<'a>(label: &'static str, message: Option<crate::Message>) -> Ui<'a> {
     si_button::button(label)
         .on_press_maybe(message.clone())
         .disabled(message.is_none())
@@ -160,21 +182,36 @@ pub fn primary_enabled<'a, Message: Clone + 'a>(
 }
 
 /// Returns a secondary action button.
-pub fn secondary<'a, Message: Clone + 'a>(
-    label: &'static str,
-    message: Message,
-) -> Element<'a, Message, Theme> {
+pub fn secondary<'a>(label: &'static str, message: crate::Message) -> Ui<'a> {
     si_button::button(label)
         .variant(si_button::Variant::Secondary)
         .on_press(message)
         .into()
 }
 
+/// Returns a secondary button that can be visibly disabled.
+pub fn secondary_enabled<'a>(label: &'static str, message: Option<crate::Message>) -> Ui<'a> {
+    si_button::button(label)
+        .variant(si_button::Variant::Secondary)
+        .on_press_maybe(message.clone())
+        .disabled(message.is_none())
+        .into()
+}
+
+/// Returns a toggle button highlighted while `selected`.
+pub fn choice<'a>(label: &'static str, message: crate::Message, selected: bool) -> Ui<'a> {
+    si_button::button(label)
+        .variant(if selected {
+            si_button::Variant::Secondary
+        } else {
+            si_button::Variant::Ghost
+        })
+        .on_press(message)
+        .into()
+}
+
 /// Returns a badge for a semantic tone.
-pub fn badge<'a, Message: Clone + 'a>(
-    value: impl Into<String>,
-    tone: Tone,
-) -> Element<'a, Message, Theme> {
+pub fn badge<'a>(value: impl Into<String>, tone: Tone) -> Ui<'a> {
     let variant = match tone {
         Tone::Success => si_badge::Variant::Default,
         Tone::Warning => si_badge::Variant::Outline,
@@ -195,13 +232,12 @@ fn shortened(value: &str, limit: usize) -> String {
 }
 
 /// Returns the footer: one muted status line and at most one compact badge.
-pub fn feedback_line<'a, Message: Clone + 'a>(
+pub fn feedback_line<'a>(
     theme: &Theme,
     status: &Notice,
     action: Option<&ActionFeedback>,
-) -> Element<'a, Message, Theme> {
-    let mut items: Vec<Element<'a, Message, Theme>> =
-        vec![muted(theme, shortened(&status.text, 72))];
+) -> Ui<'a> {
+    let mut items: Vec<Ui<'a>> = vec![muted(theme, shortened(&status.text, 72))];
     if let Some(action) = action {
         let tone = if action.ok {
             Tone::Success
@@ -213,18 +249,16 @@ pub fn feedback_line<'a, Message: Clone + 'a>(
             tone,
         ));
     }
-    iced::widget::row(items).spacing(10).into()
+    iced::widget::row(items).spacing(tokens::GAP_MD).into()
 }
 
 /// Returns a 1px separator.
-pub fn divider<'a, Message: 'a>() -> Element<'a, Message, Theme> {
+pub fn divider<'a>() -> Ui<'a> {
     separator::separator().into()
 }
 
 /// Returns a ScrollArea that fills the space left by sibling widgets.
-pub fn scroll_box<'a, Message: 'a>(
-    content: impl Into<Element<'a, Message, Theme>>,
-) -> Element<'a, Message, Theme> {
+pub fn scroll_box<'a>(content: impl Into<Ui<'a>>) -> Ui<'a> {
     scroll_area::scroll_area(content)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -232,12 +266,12 @@ pub fn scroll_box<'a, Message: 'a>(
 }
 
 /// Returns an empty state with a call to action.
-pub fn empty_state<'a, Message: Clone + 'a>(
+pub fn empty_state<'a>(
     title: &'static str,
     hint: &'static str,
     action_label: &'static str,
-    message: Message,
-) -> Element<'a, Message, Theme> {
+    message: crate::Message,
+) -> Ui<'a> {
     si_empty::empty(title)
         .description(hint)
         .extra(primary(action_label, message))
@@ -246,39 +280,75 @@ pub fn empty_state<'a, Message: Clone + 'a>(
 }
 
 /// Returns a shadcn progress bar from a fraction (0..=1).
-pub fn progress<'a, Message: 'a>(fraction: f32) -> Element<'a, Message, Theme> {
+pub fn progress<'a>(fraction: f32) -> Ui<'a> {
     si_progress::progress(fraction.clamp(0.0, 1.0) * 100.0).into()
 }
 
 /// Returns a byte progress bar.
-pub fn bytes<'a, Message: 'a>(downloaded: u64, total: u64) -> Element<'a, Message, Theme> {
-    progress(if total == 0 {
+pub fn bytes<'a>(downloaded: u64, total: u64) -> Ui<'a> {
+    progress(ratio(downloaded, total))
+}
+
+/// `done / total` as a 0..=1 fraction, `0.0` when the total is unknown.
+///
+/// A progress bar resolves about a thousand positions, so the precision lost
+/// when a byte counter above 2^24 is narrowed to `f32` is not visible.
+#[allow(clippy::cast_precision_loss, reason = "progress bar resolution")]
+fn ratio(done: u64, total: u64) -> f32 {
+    if total == 0 {
         0.0
     } else {
-        downloaded as f32 / total as f32
-    })
+        done as f32 / total as f32
+    }
 }
 
 /// Returns a tooltip-wrapped element, used for icon-only navigation.
-pub fn hint<'a, Message: 'a>(
-    content: impl Into<Element<'a, Message, Theme>>,
-    label: &'static str,
-    theme: &Theme,
-) -> Element<'a, Message, Theme> {
+pub fn hint<'a>(content: impl Into<Ui<'a>>, label: &'static str, theme: &Theme) -> Ui<'a> {
     let caption = text(label)
         .size(12.0)
         .color(tokens(theme).palette.primary_foreground);
     tooltip(content, caption, tooltip::Position::Right)
-        .gap(4.0)
+        .gap(tokens::GAP_2XS)
         .into()
 }
 
-/// Returns the RAM/present-mode meter as a shadcn progress bar.
-pub fn meter<'a, Message: 'a>(_theme: &Theme, usage: f32) -> Element<'a, Message, Theme> {
-    progress(usage)
+/// Step progress bar for the setup flow.
+pub fn steps<'a>(current: usize, total: usize) -> Ui<'a> {
+    progress(ratio(current as u64, total as u64))
 }
 
-/// Step progress bar for the setup flow.
-pub fn steps<'a, Message: 'a>(current: usize, total: usize) -> Element<'a, Message, Theme> {
-    progress(current as f32 / total as f32)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_levels_map_to_tones() {
+        assert_eq!(tone_for(Level::Ok), Tone::Success);
+        assert_eq!(tone_for(Level::Warning), Tone::Warning);
+        assert_eq!(tone_for(Level::Blocker), Tone::Error);
+    }
+
+    #[test]
+    fn every_tone_has_a_matching_notice_constructor() {
+        for tone in [Tone::Info, Tone::Success, Tone::Warning, Tone::Error] {
+            let notice = Notice::with_tone(tone, "text");
+            assert_eq!(notice.tone, tone);
+            assert_eq!(notice.text, "text");
+        }
+        assert_eq!(Notice::with_tone(Tone::Info, "a"), Notice::info("a"));
+        assert_eq!(Notice::with_tone(Tone::Success, "a"), Notice::success("a"));
+        assert_eq!(Notice::with_tone(Tone::Warning, "a"), Notice::warning("a"));
+        assert_eq!(Notice::with_tone(Tone::Error, "a"), Notice::error("a"));
+    }
+
+    #[test]
+    fn progress_fractions_are_clamped_and_guard_a_zero_total() {
+        assert_eq!(ratio(0, 0), 0.0);
+        assert_eq!(ratio(5, 0), 0.0);
+        assert_eq!(ratio(0, 4), 0.0);
+        assert_eq!(ratio(4, 4), 1.0);
+        assert!((ratio(1, 3) - 1.0 / 3.0).abs() < f32::EPSILON);
+        // `progress` clamps the bar itself; the fraction can overshoot.
+        assert!((ratio(5, 4) - 1.25).abs() < f32::EPSILON);
+    }
 }

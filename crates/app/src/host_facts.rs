@@ -14,6 +14,15 @@ use reims_platform::preflight::WhpxState;
 
 use crate::host_setup;
 
+/// Reads a one-line host file and parses its trimmed contents.
+///
+/// Missing files and unparseable values both mean "this fact is unknown", so
+/// callers keep their own default instead of failing the whole probe.
+pub(crate) fn read_trim_parse<T: std::str::FromStr>(path: impl AsRef<Path>) -> Option<T> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.trim().parse().ok()
+}
+
 /// What could be learned about this host by reading its state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
@@ -129,12 +138,8 @@ pub fn collect(root: &Path) -> Facts {
         sound_input: sound.input,
         udev_rule_present: host_setup::udev_rule_present(),
         usb_devices_usable: usb_devices_usable(),
-        vm_max_map_count: std::fs::read_to_string("/proc/sys/vm/max_map_count")
-            .ok()
-            .and_then(|text| text.trim().parse().ok()),
-        min_ttl_ms: std::fs::read_to_string(host_setup::MIN_TTL_FILE)
-            .ok()
-            .and_then(|text| text.trim().parse().ok()),
+        vm_max_map_count: read_trim_parse("/proc/sys/vm/max_map_count"),
+        min_ttl_ms: read_trim_parse(host_setup::MIN_TTL_FILE),
     }
 }
 
@@ -158,15 +163,12 @@ struct WinFacts {
     elevated: bool,
 }
 
-fn windows_facts(root: &Path) -> Option<WinFacts> {
-    let drive = root
-        .canonicalize()
-        .ok()
-        .and_then(|path| path.as_os_str().to_str().map(str::to_owned))
-        .and_then(|path| path.chars().next().filter(char::is_ascii_alphabetic))
-        .unwrap_or('C');
-    let script = format!(
-        "$f=(Get-Volume -DriveLetter {drive} -ErrorAction SilentlyContinue).FileSystem; \
+/// One PowerShell process reads every Windows fact. `Get-Volume` is avoided:
+/// on hosts with slow or offline volumes it alone takes about fifteen seconds,
+/// while the CIM query used here answers in well under a second.
+fn windows_facts_script(drive: char) -> String {
+    format!(
+        "$f=(Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='{drive}:'\" -ErrorAction SilentlyContinue).FileSystem; \
          if(-not $f){{$f='NTFS'}}; \
          $d=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBitsPerPixel; \
          if(-not $d){{$d=32}}; \
@@ -178,9 +180,24 @@ fn windows_facts(root: &Path) -> Option<WinFacts> {
          $i=[Environment]::UserInteractive; \
          $e=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
          Write-Output ($f,$d,$m,$s,$fw,$svc,$sc,$i,$e -join '|')"
-    );
-    let parts = run("powershell.exe", &["-NoProfile", "-Command", &script])?;
-    let parts: Vec<&str> = parts.split('|').collect();
+    )
+}
+
+fn windows_facts(root: &Path) -> Option<WinFacts> {
+    let drive = root
+        .canonicalize()
+        .ok()
+        .and_then(|path| path.as_os_str().to_str().map(str::to_owned))
+        .and_then(|path| path.chars().next().filter(char::is_ascii_alphabetic))
+        .unwrap_or('C');
+    let script = windows_facts_script(drive);
+    let output = run("powershell.exe", &["-NoProfile", "-Command", &script])?;
+    parse_windows_facts(&output)
+}
+
+/// Parses the nine pipe-separated fields printed by the Windows probe.
+fn parse_windows_facts(output: &str) -> Option<WinFacts> {
+    let parts: Vec<&str> = output.split('|').collect();
     if parts.len() < 9 {
         return None;
     }
@@ -418,6 +435,34 @@ mod tests {
     }
 
     #[test]
+    fn windows_facts_script_uses_the_fast_disk_query() {
+        let script = windows_facts_script('C');
+        assert!(script.contains("Win32_LogicalDisk"), "{script}");
+        assert!(script.contains("DeviceID='C:'"), "{script}");
+        assert!(!script.contains("Get-Volume"), "{script}");
+    }
+
+    #[test]
+    fn windows_facts_parses_a_powershell_line() {
+        let facts = parse_windows_facts("NTFS|32|GenuineIntel|1|True|Running|2|True|True")
+            .expect("fixture");
+        assert_eq!(facts.filesystem, "NTFS");
+        assert_eq!(facts.color_depth, 32);
+        assert_eq!(facts.cpu_vendor, CpuVendor::Intel);
+        assert_eq!(facts.whpx, WhpxState::Active);
+        assert!(facts.sound_output);
+        assert!(facts.sound_input);
+        assert!(facts.desktop_session);
+        assert!(facts.elevated);
+    }
+
+    #[test]
+    fn windows_facts_rejects_a_short_line() {
+        assert!(parse_windows_facts("NTFS|32").is_none());
+    }
+
+    #[test]
+    #[ignore = "needs a real host probe"]
     fn host_probe_reads_a_real_directory() {
         let facts = collect(Path::new("."));
         assert!(!facts.filesystem.is_empty());

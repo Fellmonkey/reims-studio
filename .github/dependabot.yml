@@ -1,11 +1,59 @@
 version: 2
+
+# Dependabot keeps the commit-SHA pins in .github/** current and groups the
+# noise. It cannot update the engine revisions in the `VGPU_REF`, `QEMU_REF`
+# and `QEMU_REF_WINDOWS` repository variables, the engine nightly toolchain
+# (`NIGHTLY` in build-engines.yml) or rust-toolchain.toml; those are bumped by
+# hand and are documented in docs/ENGINE.md.
+
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      # One pull request per week for the SHA pins instead of one per action.
+      github-actions:
+        patterns:
+          - "*"
+
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+      day: monday
     open-pull-requests-limit: 5
+    groups:
+      # iced and its rendering stack move together; a split update cannot build.
+      ui-stack:
+        patterns:
+          - "iced*"
+          - "shadcn-iced"
+          - "wgpu*"
+          - "tiny-skia*"
+          - "cosmic-*"
+          - "fontdb"
+          - "rustybuzz"
+      # Everything else, minus the UI stack above.
+      rust-dependencies:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "iced*"
+          - "shadcn-iced"
+          - "wgpu*"
+          - "tiny-skia*"
+          - "cosmic-*"
+          - "fontdb"
+          - "rustybuzz"
+    ignore:
+      # Transitive dependencies pinned by iced 0.14; a major bump cannot land
+      # until iced moves. Tracked in deny.toml advisories.
+      - dependency-name: paste
+        update-types:
+          - version-update:semver-major
+      - dependency-name: lru
+        update-types:
+          - version-update:semver-major

@@ -1,14 +1,18 @@
 name: Release app
 
-# Release path from the technical plan: SemVer tag -> gates -> package checks ->
-# binaries -> GitHub Release. Crate publishing is opt-in via PUBLISH_CRATES
-# because the workspace crate names are not reserved on crates.io yet.
+# Release path: SemVer tag -> version normalization -> gates -> binaries ->
+# provenance attestation -> one GitHub Release.
+#
+# Crate publishing is opt-in via PUBLISH_CRATES because the workspace crate
+# names are not reserved on crates.io yet.
+#
+# Action refs are pinned to commit SHAs with the tag in a comment.
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version to release, for example 1.0.0
+        description: Version to release without a leading v, for example 1.0.0
         required: true
         type: string
   push:
@@ -16,22 +20,77 @@ on:
       - "v[0-9]*"
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
-env:
-  VERSION: ${{ inputs.version || github.ref_name }}
+concurrency:
+  # Releases are serialized, never cancelled: a half-uploaded release is worse
+  # than a queued one.
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Normalize the version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      # A tag push gives `v1.2.3`, a manual dispatch gives `1.2.3`. Everything
+      # downstream uses the normalized pair from this job so both forms behave
+      # the same (tag names, changelog ranges, release title).
+      - name: Normalize the release version
+        id: version
+        shell: bash
+        env:
+          RAW_VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RAW_VERSION#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'${RAW_VERSION}' is not a SemVer version"
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'tag=v%s\n' "$version" >> "$GITHUB_OUTPUT"
+
   verify:
     name: Quality gates
+    needs: prepare
     uses: ./.github/workflows/ci.yml
 
-  release:
-    name: Publish binaries
-    needs: verify
-    environment: release
+  semver:
+    name: SemVer check
+    needs: prepare
+    if: ${{ vars.PUBLISH_CRATES == 'true' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/rust-gates
+        with:
+          gates: "false"
+
+      # Runs once on Linux instead of in every matrix leg: the registry baseline
+      # is identical for all targets.
+      - name: Install cargo-semver-checks
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-semver-checks@0.51.0
+
+      - name: Check the public API
+        shell: bash
+        run: cargo semver-checks check-release -p reims-core
+
+  build:
+    name: Build ${{ matrix.suffix }}
+    needs: [prepare, verify]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -42,21 +101,18 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             suffix: linux-x64
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v2
+        uses: ./.github/actions/rust-gates
         with:
+          gates: "false"
           target: ${{ matrix.target }}
-
-      # reims-core is not published yet, so cargo-semver-checks has no baseline
-      # in the registry. Run it only when crate publishing is explicitly on.
-      - name: SemVer check (opt-in)
-        if: vars.PUBLISH_CRATES == 'true'
-        run: |
-          cargo install cargo-semver-checks --locked
-          cargo semver-checks check-release -p reims-core
 
       - name: Build release binaries
         shell: bash
@@ -65,38 +121,139 @@ jobs:
           cargo build --release --locked --target ${{ matrix.target }} \
             -p reims-studio -p vk-gpu-select
           mkdir -p dist
-          binary="${{ matrix.target }}/release/reims-studio"
+          binary="target/${{ matrix.target }}/release/reims-studio"
           suffix="${{ matrix.suffix }}"
           if [ "$suffix" = "windows-x64" ]; then binary="$binary.exe"; fi
           cp "$binary" "dist/reims-studio-$suffix"
           if [ "$suffix" = "windows-x64" ]; then
-            cp "${{ matrix.target }}/release/vk_gpu_select.dll" dist/VkLayer_reims_gpu_select.dll
+            cp "target/${{ matrix.target }}/release/vk_gpu_select.dll" dist/VkLayer_reims_gpu_select.dll
             cp crates/vk-gpu-select/VkLayer_reims_gpu_select.json dist/
+            # Windows publishes the launcher as an executable file, not a bare
+            # extensionless blob, so a downloaded asset can be started.
+            mv "dist/reims-studio-$suffix" "dist/reims-studio-$suffix.exe"
           else
-            cp "${{ matrix.target }}/release/libvk_gpu_select.so" dist/VkLayer_reims_gpu_select.so
+            cp "target/${{ matrix.target }}/release/libvk_gpu_select.so" dist/VkLayer_reims_gpu_select.so
             cp crates/vk-gpu-select/VkLayer_reims_gpu_select_linux.json dist/VkLayer_reims_gpu_select.json
           fi
-          sha256sum dist/* > dist/SHA256SUMS
+          # Apache-2.0 section 4: ship the license and notice with the binaries.
+          cp LICENSE NOTICE dist/
 
-      - name: Generate changelog
+      # The Linux launcher ships as a tar.gz so the executable bit survives the
+      # download; a bare binary loses it.
+      - name: Package the Linux build
+        if: matrix.suffix == 'linux-x64'
         shell: bash
         run: |
           set -euo pipefail
-          previous="$(git describe --tags --abbrev=0 "${VERSION}^" 2>/dev/null || true)"
+          staging="$(mktemp -d)"
+          cp dist/* "$staging/"
+          chmod +x "$staging/reims-studio-linux-x64"
+          tar -czf "dist/reims-studio-linux-x64.tar.gz" -C "$staging" .
+          rm -rf "$staging"
+          # The archive is the deliverable; the loose files stay only for checksums.
+          find dist -maxdepth 1 -type f \
+            ! -name 'reims-studio-linux-x64.tar.gz' ! -name 'SHA256SUMS-*' -delete
+
+      - name: Smoke test the built launcher
+        if: matrix.suffix == 'windows-x64'
+        shell: bash
+        # Runs the real binary against a generated portable folder: it must see a
+        # finished engine build and must reject a corrupted archive (CI-24).
+        run: |
+          set -euo pipefail
+          python scripts/e2e_harness.py \
+            --launcher "dist/reims-studio-${{ matrix.suffix }}.exe" \
+            --root "$RUNNER_TEMP/reims-release-e2e" \
+            --wait 0
+
+      - name: Write per-leg checksums
+        shell: bash
+        # One file per leg: a shared SHA256SUMS would be overwritten by whichever
+        # leg finished last. The publish job merges them.
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- * > "SHA256SUMS-${{ matrix.suffix }}"
+
+      - name: Upload the release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.suffix }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: [prepare, verify, build]
+    # The only job with write access. Build legs stay read-only, so upstream
+    # build steps and their toolcaches never hold a publishing token.
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      # Full history and tags: the changelog is computed between the previous
+      # v* tag and the current commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Collect the built assets
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Merge the checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat dist/SHA256SUMS-* > dist/SHA256SUMS
+          cat dist/SHA256SUMS
+
+      - name: Generate the changelog
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="HEAD"
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+            target="${TAG}^"
+          fi
+          previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$target" 2>/dev/null || true)"
           if [ -n "$previous" ]; then
-            git log --no-merges --pretty='- %s' "$previous..${VERSION}" > CHANGELOG.tmp
+            git log --no-merges --pretty='- %s' "${previous}..HEAD" > CHANGELOG.tmp
           else
+            echo "::warning::no previous v* tag found; listing the last 20 commits"
             git log --no-merges --pretty='- %s' -20 > CHANGELOG.tmp
           fi
+          if [ ! -s CHANGELOG.tmp ]; then
+            echo "::error::the generated changelog is empty"
+            exit 1
+          fi
 
-      - name: Upload release assets
+      # Build provenance for every uploaded asset; `gh attestation verify`
+      # checks it later. The id-token permission is used only by this step.
+      - name: Attest the release artifacts
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: "dist/*"
+
+      - name: Create or update the release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # A single job owns release creation, so the two build legs can no
+        # longer race on `gh release create`.
         run: |
           set -euo pipefail
-          tag="${VERSION}"
-          gh release view "$tag" >/dev/null 2>&1 || \
-            gh release create "$tag" --title "Reims Studio $tag" --notes-file CHANGELOG.tmp
-          shopt -s nullglob
-          gh release upload "$tag" dist/* --clobber
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "Reims Studio $TAG" --notes-file CHANGELOG.tmp
+          gh release upload "$TAG" dist/* --clobber

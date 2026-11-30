@@ -112,14 +112,8 @@ impl Default for LogBuffer {
 #[derive(Debug, Error)]
 pub enum LogError {
     /// A file operation failed.
-    #[error("log rotation failed for {path}: {source}")]
-    Io {
-        /// Path that failed.
-        path: String,
-        /// Underlying I/O failure.
-        #[source]
-        source: std::io::Error,
-    },
+    #[error("log rotation failed for {0}")]
+    Io(#[from] crate::error::IoError),
     /// `keep` was zero.
     #[error("log rotation must keep at least one file")]
     NoRetention,
@@ -132,10 +126,7 @@ fn numbered(path: &Path, index: usize) -> PathBuf {
 }
 
 fn rotate_error(path: &Path, source: std::io::Error) -> LogError {
-    LogError::Io {
-        path: path.display().to_string(),
-        source,
-    }
+    LogError::Io(crate::error::IoError::new(path, source))
 }
 
 /// Rotates `path` when it reached `max_bytes`, retaining `keep` old files.

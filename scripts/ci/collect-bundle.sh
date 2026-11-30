@@ -2,9 +2,19 @@
 # Builds the portable bundle from a compiled engine tree and checks QMP-capable
 # QEMU devices. Works in both GitHub bash and MSYS2 bash.
 set -euo pipefail
-set -x
 
-: "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+# shellcheck source=scripts/ci/lib.sh
+. "$script_dir/lib.sh"
+
+# Verbose tracing is opt-in: CI logs can contain environment-derived paths.
+if [[ "${REIMS_DEBUG:-}" == "1" ]]; then
+  set -x
+fi
+
+cd "$(repo_root)"
+
+require_env GITHUB_OUTPUT
 
 cd upstream/reims-vgpu
 root="$(pwd)"
@@ -13,12 +23,29 @@ qemu_name="qemu-system-x86_64${suffix}"
 img_name="qemu-img${suffix}"
 helper_name="reims-vgpu-compile${suffix}"
 
+for built in "build/qemu/$qemu_name" "build/qemu/$img_name" \
+  "target/dist-vulkan/bin/$helper_name"; do
+  [[ -f "$built" ]] || die "the build did not produce $built"
+done
+
 mkdir -p "$root/bundle/bin" "$root/bundle/firmware/guest" "$root/bundle/vaapi"
 cp "build/qemu/$qemu_name" "$root/bundle/bin/"
 cp "build/qemu/$img_name" "$root/bundle/bin/"
 cp "target/dist-vulkan/bin/$helper_name" "$root/bundle/bin/"
 cp firmware/prebuilt/*.rom "$root/bundle/firmware/"
 cp -r guest/prebuilt/. "$root/bundle/firmware/guest/"
+
+# OVMF must be a real file: the manifest stores its size and the launcher
+# refuses a mismatched OVMF code/vars pair (SH-04).
+for candidate in firmware/prebuilt/OVMF_CODE.fd firmware/OVMF_CODE.fd \
+  firmware/prebuilt/OVMF_CODE.secboot.fd; do
+  if [[ -f "$candidate" ]]; then
+    cp "$candidate" "$root/bundle/firmware/OVMF_CODE.fd"
+    break
+  fi
+done
+[[ -f "$root/bundle/firmware/OVMF_CODE.fd" ]] || \
+  die "OVMF_CODE.fd is missing from firmware/; refusing to publish a bundle without it"
 
 # QEMU looks up kvmvapic.bin / efi-virtio.rom in its data directory. A plain
 # ninja build leaves those in build/qemu/pc-bios; reims-ctl is started with
@@ -50,24 +77,31 @@ util_name="reims-util"
 # Clone outside every workspace tree (engine checkout and this repository):
 # otherwise cargo refuses to build the standalone crate.
 util_dir="${RUNNER_TEMP:-/tmp}/reims-util-build"
+if [[ "${REIMS_KEEP_UTIL_SRC:-}" != "1" ]]; then
+  trap 'rm -rf "$util_dir"' EXIT
+fi
 rm -rf "$util_dir"
 if [[ "${RUNNER_OS:-}" == "Windows" ]] && command -v cygpath >/dev/null 2>&1; then
   # MSYS2 bash does not inherit the Windows rustup bin directory by default.
   export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
 fi
-if command -v git >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
-  git clone --depth 1 https://github.com/steelbrain/reims-util.git "$util_dir"
-  git -C "$util_dir" checkout "$util_ref"
-  (cd "$util_dir" && cargo build --release --locked)
-  cp "$util_dir/target/release/$util_name" "$root/bundle/bin/"
-  mkdir -p "$root/bundle/licenses"
+# A bundle without reims-util would install but fail on first launch, so a
+# missing toolchain is an error rather than a warning (SH-01).
+command -v git >/dev/null 2>&1 || die "git is required to build reims-util"
+command -v cargo >/dev/null 2>&1 || die "cargo is required to build reims-util"
+git clone --depth 1 https://github.com/steelbrain/reims-util.git "$util_dir"
+git -C "$util_dir" checkout "$util_ref"
+(cd "$util_dir" && cargo build --release --locked)
+cp "$util_dir/target/release/$util_name" "$root/bundle/bin/"
+mkdir -p "$root/bundle/licenses"
+if [[ -f "$util_dir/LICENSE" ]]; then
   cp "$util_dir/LICENSE" "$root/bundle/licenses/reims-util.LICENSE"
 fi
 
 # arm64 VMs are created by reims-ctl itself (IPSW restore + Ambrosia), the same
 # way upstream install-ctl.sh does it. Windows hosts do not run arm64 VMs, so
 # only the Linux bundle needs the extra binary.
-if [[ "${RUNNER_OS:-}" == "Linux" ]] && command -v cargo >/dev/null 2>&1; then
+if [[ "${RUNNER_OS:-}" == "Linux" ]]; then
   # reims-ctl is its own Cargo workspace, not a member of reims-vgpu's: -p
   # cannot see it. Build its manifest directly into the engine target dir.
   CARGO_TARGET_DIR="$root/target" \
@@ -118,15 +152,21 @@ if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
             fi
           done || true
     else
-      cp /clang64/bin/lib*.dll "$root/bundle/bin/"
+      # ldd is part of the MSYS2 toolchain CI installs; this fallback keeps a
+      # developer bundle working but may copy unrelated DLLs (SH-02).
+      echo "warning: ldd is unavailable; copying every clang64 lib*.dll" >&2
+      cp -f /clang64/bin/lib*.dll "$root/bundle/bin/"
     fi
   }
   for binary in "$qemu_name" "$img_name" "$helper_name" "$util_name"; do
     [ -f "$root/bundle/bin/$binary" ] && copy_runtime_dlls "$root/bundle/bin/$binary"
   done
   # ldd on MSYS2 misses some transitive GTK dependencies (libxkbcommon, ...).
-  # Copying every lib*.dll is cheap and makes the bundle genuinely self-contained.
-  cp -f /clang64/bin/lib*.dll "$root/bundle/bin/"
+  # Keep the wholesale copy only when ldd was unavailable, where the fallback
+  # above already ran; otherwise the bundle only carries referenced DLLs.
+  if ! command -v ldd >/dev/null 2>&1; then
+    cp -f /clang64/bin/lib*.dll "$root/bundle/bin/"
+  fi
 
   # VA-API is mandatory on Windows. Never ship the loader DLL.
   rm -f "$root/bundle/bin/vulkan-1.dll"

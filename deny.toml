@@ -1,9 +1,16 @@
 [advisories]
 yanked = "deny"
-# Transitive font/wgpu dependencies of shadcn-iced have no fixed upgrade.
+# Single advisory source (CI-04/D-8): `cargo deny check` owns the ignores and
+# their expiry dates. Do not add .cargo/audit.toml back.
 ignore = [
+  # Transitive font/wgpu dependencies of shadcn-iced have no fixed upgrade.
   { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained but still builds; transitive via iced text shaping", expiry = "2027-12-31" },
   { id = "RUSTSEC-2026-0206", reason = "rustybuzz is unmaintained but still builds; transitive via iced font shaping", expiry = "2027-12-31" },
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser is pulled by cosmic-text via iced_tiny_skia; the launcher does not parse untrusted fonts", expiry = "2027-12-31" },
+  { id = "RUSTSEC-2026-0370", reason = "zbus stack is pulled by iced_winit on Linux for desktop portals; affected APIs are not used", expiry = "2027-12-31" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus stack is pulled by iced_winit on Linux for desktop portals; affected APIs are not used", expiry = "2027-12-31" },
+  { id = "RUSTSEC-2026-0372", reason = "zbus stack is pulled by iced_winit on Linux for desktop portals; affected APIs are not used", expiry = "2027-12-31" },
+  { id = "RUSTSEC-2026-0253", reason = "lru 0.16 is required by iced 0.14; the unsound LruCache::pop path is not used", expiry = "2027-12-31" },
 ]
 
 [bans]

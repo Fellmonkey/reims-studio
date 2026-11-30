@@ -5,23 +5,18 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
 
-use reims_core::contracts::{EngineIndex, EngineRelease, HostOs, Validate, load_json, parse_json};
+use crate::fsutil;
+use reims_core::contracts::{
+    Channel, EngineIndex, EngineRelease, HostOs, Validate, load_json, parse_json,
+};
+use reims_core::units::size;
 use reims_engine_mgr::{engine_dir, unpack_tar_zst, verify_archive};
 
-/// URL of the published release index used by Refresh.
-const INDEX_URL: &str =
-    "https://github.com/Fellmonkey/reims-studio/releases/download/engines-master/index.json";
+/// Release download root; each channel publishes `engines-<channel>/index.json`.
+const INDEX_BASE: &str = "https://github.com/Fellmonkey/reims-studio/releases/download";
 /// Refuse absurdly large indexes before parsing them.
 const MAX_INDEX_BYTES: usize = 1024 * 1024;
-
-/// Where a catalog came from, shown in the UI so results are not ambiguous.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CatalogSource {
-    /// Downloaded from the GitHub release.
-    Remote,
-}
 
 /// Loads engines for the current host from a local `index.json`, newest first.
 ///
@@ -38,14 +33,15 @@ pub fn load(path: &Path) -> Result<Vec<EngineRelease>, String> {
 /// # Errors
 ///
 /// Returns a network, size or contract error; callers fall back to [`load`].
-pub fn fetch(root: &Path) -> Result<(Vec<EngineRelease>, CatalogSource), String> {
+pub fn fetch(root: &Path, channel: Channel) -> Result<Vec<EngineRelease>, String> {
+    let index_url = index_url(channel);
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_global(Some(crate::constants::INDEX_TIMEOUT))
         .https_only(true)
         .build();
     let agent: ureq::Agent = config.into();
     let raw = agent
-        .get(INDEX_URL)
+        .get(&index_url)
         .call()
         .map_err(|error| format!("download failed: {error}"))?
         .body_mut()
@@ -57,17 +53,18 @@ pub fn fetch(root: &Path) -> Result<(Vec<EngineRelease>, CatalogSource), String>
     let index: EngineIndex =
         parse_json(&raw, Path::new("release/index.json")).map_err(|error| error.to_string())?;
     cache(root, raw.as_bytes())?;
-    let engines = host_engines(index)?;
-    Ok((engines, CatalogSource::Remote))
+    host_engines(index)
+}
+
+/// Release asset for a channel; tags are published as `engines-<channel>`.
+fn index_url(channel: Channel) -> String {
+    format!("{INDEX_BASE}/engines-{channel}/index.json")
 }
 
 /// Writes the downloaded index to the portable folder atomically.
 fn cache(root: &Path, raw: &[u8]) -> Result<(), String> {
     std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
-    let final_path = root.join("index.json");
-    let temporary = root.join("index.json.tmp");
-    std::fs::write(&temporary, raw).map_err(|error| error.to_string())?;
-    std::fs::rename(&temporary, &final_path).map_err(|error| error.to_string())
+    fsutil::write_atomic(&root.join("index.json"), raw).map_err(|error| error.to_string())
 }
 
 /// Downloads, verifies and unpacks an engine archive into the portable folder.
@@ -90,7 +87,7 @@ pub fn install_with_cancel(
     let archive = cache.join(format!("{}.tar.zst", engine.engine_id));
 
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(300)))
+        .timeout_global(Some(crate::constants::ARCHIVE_TIMEOUT))
         .https_only(true)
         .build();
     let agent: ureq::Agent = config.into();
@@ -136,17 +133,6 @@ fn host_engines(index: EngineIndex) -> Result<Vec<EngineRelease>, String> {
         .collect();
     engines.sort_by(|left, right| right.engine_id.cmp(&left.engine_id));
     Ok(engines)
-}
-
-/// Returns the archive size in a unit a person can read.
-pub fn size(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{} MiB", bytes / (1024 * 1024))
-    } else if bytes >= 1024 {
-        format!("{} KiB", bytes / 1024)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 /// Returns the compact one-line label used by the engine picker.
@@ -271,18 +257,20 @@ mod tests {
     }
 
     #[test]
-    fn size_uses_binary_units() {
-        assert_eq!(size(512), "512 B");
-        assert_eq!(size(2048), "2 KiB");
-        assert_eq!(size(3 * 1024 * 1024), "3 MiB");
+    fn every_channel_has_its_own_release_asset() {
+        assert_eq!(
+            index_url(Channel::Master),
+            "https://github.com/Fellmonkey/reims-studio/releases/download/engines-master/index.json"
+        );
+        assert!(index_url(Channel::Patched).contains("/engines-patched/"));
+        assert!(index_url(Channel::Development).contains("/engines-development/"));
     }
 
     #[test]
     #[ignore = "requires network access to the published release"]
     fn fetches_the_real_release_index() {
         let directory = tempfile::tempdir().expect("temp dir");
-        let (engines, source) = fetch(directory.path()).expect("fetch release index");
-        assert_eq!(source, CatalogSource::Remote);
+        let engines = fetch(directory.path(), Channel::Master).expect("fetch release index");
         assert!(!engines.is_empty());
         assert!(directory.path().join("index.json").exists());
     }
@@ -291,7 +279,7 @@ mod tests {
     #[ignore = "requires network and downloads a real engine archive"]
     fn installs_a_real_engine_archive() {
         let directory = tempfile::tempdir().expect("temp dir");
-        let (engines, _) = fetch(directory.path()).expect("fetch index");
+        let engines = fetch(directory.path(), Channel::Master).expect("fetch index");
         let engine = engines
             .into_iter()
             .find(|engine| engine.os == HostOs::current())

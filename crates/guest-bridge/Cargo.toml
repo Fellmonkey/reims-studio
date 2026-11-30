@@ -12,6 +12,7 @@ name = "reims-guest-bridge"
 path = "src/bin/bridge.rs"
 
 [dependencies]
+reims-core = { version = "0.1.0", path = "../core" }
 tokio.workspace = true
 thiserror.workspace = true
 

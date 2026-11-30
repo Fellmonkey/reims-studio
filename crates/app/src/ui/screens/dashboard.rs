@@ -1,98 +1,101 @@
 //! Post-setup home screen.
 
 use iced::widget::{column, row, slider, text};
-use iced::{Element, Length, Theme};
+use iced::{Length, Theme};
 
 use crate::ui::theme as t;
-use crate::ui::theme::Tone;
-use crate::{Message, Stage, Studio, catalog, selected};
+use crate::ui::{Ui, format, tokens, widgets};
+use crate::{Message, Page, Studio, catalog, selected};
 
-fn vm_config(studio: &Studio) -> Option<reims_core::contracts::VmConfig> {
-    let path = studio
-        .portable_root
-        .join("vms")
-        .join(&studio.vm_name)
-        .join("vm.toml");
-    reims_core::contracts::load_toml(&path).ok()
+/// Which VM actions the dashboard can offer right now.
+///
+/// Start and Stop are mutually exclusive, and actions that need a running or
+/// stopped VM are disabled rather than left to fail after a click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Actions {
+    /// QEMU is not running yet.
+    pub start: bool,
+    /// QEMU is running.
+    pub stop: bool,
+    /// The QMP socket answers only for a running VM.
+    pub status: bool,
+    /// `qemu-img snapshot` needs a stopped VM.
+    pub snapshot: bool,
+    /// The cached `vm.toml` still attaches an installer.
+    pub eject: bool,
+}
+
+/// Computes the enabled dashboard actions from the cached state.
+pub(crate) fn actions(studio: &Studio) -> Actions {
+    Actions {
+        start: !studio.vm_launched,
+        stop: studio.vm_launched,
+        status: studio.vm_launched,
+        snapshot: !studio.vm_launched,
+        eject: studio
+            .vm_config
+            .as_ref()
+            .is_some_and(|config| config.installer_attached),
+    }
+}
+
+/// Log slider position; log pages stay far below 2^24, where `f32` is exact.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "log page counts stay below 2^24"
+)]
+fn page_position(page: usize) -> f32 {
+    page as f32
 }
 
 /// Renders the compact dashboard.
-pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme> {
+pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
     let engine =
         selected(studio).map_or_else(|| String::from("No engine selected."), catalog::line);
     let log_page = studio
         .log_page
         .min(studio.logs.len().saturating_sub(crate::LOG_LINES));
-    let verdict = studio.preflight.as_ref().map_or_else(
-        || String::from("checks not run"),
-        |report| {
-            let blockers = report
-                .findings
-                .iter()
-                .filter(|f| f.level == reims_platform::preflight::Level::Blocker)
-                .count();
-            let warnings = report
-                .findings
-                .iter()
-                .filter(|f| f.level == reims_platform::preflight::Level::Warning)
-                .count();
-            if blockers > 0 {
-                format!("host has {blockers} blocker(s)")
-            } else if warnings > 0 {
-                format!("host ready with {warnings} warning(s)")
-            } else {
-                "host ready".to_string()
-            }
-        },
-    );
-    let tone = if verdict == "host ready" {
-        Tone::Success
-    } else {
-        Tone::Warning
-    };
+    let last_page = studio.logs.len().saturating_sub(crate::LOG_LINES);
+    let (verdict, verdict_tone) = format::verdict(studio.preflight.as_ref());
+    let (installer_text, installer_tone) = format::badge_for(&studio.installer);
+    let enabled = actions(studio);
     column![
         t::card_headed(
             "Active setup",
             "Current engine",
             "Portable",
             column![
-                t::badge(verdict, tone),
+                t::badge(verdict, verdict_tone),
                 t::body(theme, engine),
                 t::muted(theme, format!("Channel: {}", studio.channel)),
-                match &studio.installer {
-                    crate::InstallerState::Ready => {
-                        t::badge("Installer attached", Tone::Success)
-                    }
-                    crate::InstallerState::Failed(error) => {
-                        t::badge(format!("Installer: {error}"), Tone::Error)
-                    }
-                    crate::InstallerState::Downloading(message) => {
-                        t::badge(message.clone(), Tone::Warning)
-                    }
-                    crate::InstallerState::Idle => {
-                        t::badge("Installer not prepared", Tone::Warning)
-                    }
-                },
+                t::badge(installer_text, installer_tone),
                 row![
-                    t::secondary("Change engine", Message::Stage(Stage::Settings)),
+                    t::secondary("Change engine", Message::Stage(Page::Settings)),
                     t::secondary("Open release page", Message::OpenRelease),
                     t::secondary("Render QEMU command", Message::BuildCommand),
-                    t::secondary("Eject installer", Message::EjectInstaller),
+                    t::secondary_enabled(
+                        "Eject installer",
+                        enabled.eject.then_some(Message::EjectInstaller)
+                    ),
                     t::secondary("Prepare installer", Message::PrepareInstaller),
-                    t::primary("Start VM", Message::StartVm),
-                    t::secondary("Stop VM", Message::StopVm),
-                    t::secondary("VM status", Message::VmStatus),
-                    t::secondary("Snapshot", Message::SnapshotVm),
+                    t::primary_enabled("Start VM", enabled.start.then_some(Message::StartVm)),
+                    t::secondary_enabled("Stop VM", enabled.stop.then_some(Message::StopVm)),
+                    t::secondary_enabled("VM status", enabled.status.then_some(Message::VmStatus)),
+                    t::secondary_enabled(
+                        "Snapshot",
+                        enabled.snapshot.then_some(Message::SnapshotVm)
+                    ),
                     t::secondary("Re-run checks", Message::RunDoctor),
                 ]
-                .spacing(8),
+                .spacing(tokens::GAP_SM)
+                .wrap(),
                 if let Some(status) = &studio.vm_status {
                     t::muted(theme, format!("QMP status: {status}"))
                 } else {
                     t::muted(theme, "QMP status not queried yet.")
                 },
             ]
-            .spacing(10)
+            .spacing(tokens::GAP_MD)
             .into(),
         ),
         t::card_headed(
@@ -109,7 +112,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                 ),
                 t::muted(
                     theme,
-                    vm_config(studio).map_or_else(
+                    studio.vm_config.as_ref().map_or_else(
                         || String::from("No vm.toml found."),
                         |config| format!(
                             "Graphics: {:?} · disk: {:?} · installer: {}",
@@ -124,14 +127,23 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                     )
                 ),
             ]
-            .spacing(6)
+            .spacing(tokens::GAP_XS)
             .into(),
         ),
         t::card_headed(
             "Telemetry",
-            "Host / VM RAM",
-            "Present mode",
-            t::meter(theme, studio.ram_usage),
+            "Memory",
+            "Last host check",
+            t::muted(
+                theme,
+                match studio.host_available_mib {
+                    Some(mib) => format!(
+                        "VM {} MiB planned · host {mib} MiB available to VMs",
+                        studio.ram
+                    ),
+                    None => String::from("Run host checks to measure available memory."),
+                },
+            ),
         ),
         t::card_headed(
             "Diagnostics",
@@ -140,28 +152,27 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
             column![
                 t::scroll_box(text(studio.logs.page(log_page, crate::LOG_LINES)).size(12.0)),
                 slider(
-                    0.0..=studio.logs.len().saturating_sub(crate::LOG_LINES) as f32,
-                    log_page as f32,
+                    0.0..=page_position(last_page),
+                    page_position(log_page),
                     Message::LogPage,
                 ),
-                row![
-                    t::secondary(
-                        if studio.paused { "Resume" } else { "Pause" },
-                        Message::Pause
-                    ),
-                    t::secondary(
-                        "Latest",
-                        Message::LogPage(studio.logs.len().saturating_sub(crate::LOG_LINES) as f32)
-                    ),
-                    t::secondary("Copy page", Message::CopyLogs),
-                ]
-                .spacing(8),
+                widgets::action_bar(
+                    Vec::new(),
+                    vec![
+                        t::secondary(
+                            if studio.paused { "Resume" } else { "Pause" },
+                            Message::Pause
+                        ),
+                        t::secondary("Latest", Message::LogPage(page_position(last_page))),
+                        t::secondary("Copy page", Message::CopyLogs),
+                    ],
+                ),
             ]
-            .spacing(8)
+            .spacing(tokens::GAP_SM)
             .into(),
         ),
     ]
-    .spacing(12)
+    .spacing(tokens::GAP_LG)
     .height(Length::Fill)
     .into()
 }

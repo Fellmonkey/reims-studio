@@ -2,8 +2,14 @@ name: Build engines
 
 # CI builds the engine outside the launcher. The launcher never compiles an
 # engine and never links against reims-vgpu, metal2vulkan or reims-util.
+#
 # Revisions come from repository variables so a pinned upstream SHA can be
-# changed without editing the workflow.
+# changed without editing the workflow. The defaults below are pinned commits,
+# not branches, so a run without variables is still reproducible.
+#
+# Operator documentation: docs/ENGINE.md.
+#
+# Action refs are pinned to commit SHAs with the tag in a comment.
 
 on:
   workflow_dispatch:
@@ -32,9 +38,20 @@ on:
   push:
     tags:
       - "engines/**"
+  # Weekly drift check: `decide` compares the pinned revisions and watched
+  # inputs, and only a real change starts a twenty-minute compile. Nothing is
+  # published from a scheduled run.
+  schedule:
+    - cron: "17 5 * * 1"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  # One engine build per channel/ref. A queued run waits instead of cancelling a
+  # half-finished compile or a release upload.
+  group: engines-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   VGPU_REPO: https://github.com/steelbrain/reims-vgpu.git
@@ -45,18 +62,59 @@ env:
   QEMU_REF: ${{ vars.QEMU_REF || '1f6f4ea455370bd8f26cebf3de8304bb1fefb945' }}
   # Only the rebase-2 branch enables reims-vgpu on Windows hosts.
   QEMU_REF_WINDOWS: ${{ vars.QEMU_REF_WINDOWS || 'b057a987feb64adf641921082fffaf7611373182' }}
-  CHANNEL: ${{ inputs.channel || 'master' }}
-  PUBLISH: ${{ inputs.publish || github.event_name == 'push' }}
+  # One place for the engine toolchain; the Windows triple is appended where it
+  # is needed. Bump both this value and rust-toolchain.toml deliberately.
+  NIGHTLY: nightly-2026-11-03
 
 jobs:
   decide:
     name: Check whether a rebuild is needed
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
     outputs:
       rebuild: ${{ steps.check.outputs.rebuild }}
       previous_revision: ${{ steps.previous.outputs.revision }}
+      channel: ${{ steps.channel.outputs.channel }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The shared Python helpers import tomllib, which needs Python >= 3.11
+      # (ubuntu-22.04 ships 3.10).
+      - name: Install Python for the release scripts
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      # A tag push (`engines/development`) carries the channel in its name; a
+      # manual run carries it in the input. Both are validated here and exported
+      # as one output so every later job uses the same channel (CI-10).
+      - name: Resolve the engine channel
+        id: channel
+        shell: bash
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          case "${GITHUB_EVENT_NAME}" in
+            push)
+              channel="${GITHUB_REF_NAME#engines/}"
+              ;;
+            *)
+              channel="${INPUT_CHANNEL:-master}"
+              ;;
+          esac
+          case "$channel" in
+            master|development|patched) ;;
+            *)
+              echo "::error::unknown engine channel '${channel}'"
+              exit 1
+              ;;
+          esac
+          printf 'channel=%s\n' "$channel" >> "$GITHUB_OUTPUT"
+          # Later steps in this job read CHANNEL from the environment.
+          printf 'CHANNEL=%s\n' "$channel" >> "$GITHUB_ENV"
 
       - name: Clone the engine source for input comparison
         run: |
@@ -88,7 +146,9 @@ jobs:
         run: |
           set -euo pipefail
           force=()
-          if [ "${{ inputs.skip_unchanged }}" != "true" ]; then
+          # A scheduled run only builds when a watched input changed; manual and
+          # tag runs rebuild unless `skip_unchanged` is set.
+          if [ "${{ inputs.skip_unchanged }}" != "true" ] && [ "${GITHUB_EVENT_NAME}" != "schedule" ]; then
             force=(--force)
           fi
           # Store a real SHA, not the branch name, so the next changelog has a base.
@@ -105,7 +165,7 @@ jobs:
             --channel "$CHANNEL" "${force[@]}"
 
       - name: Upload the new build state
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: engine-build-state
           path: state/build-state.json
@@ -116,8 +176,13 @@ jobs:
     needs: decide
     if: ${{ needs.decide.outputs.rebuild == 'true' }}
     runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      CHANNEL: ${{ needs.decide.outputs.channel }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Clone pinned upstream revisions
         shell: bash
@@ -127,7 +192,7 @@ jobs:
 
       - name: Install MSYS2 build dependencies
         # Package list mirrors msys2_pkgs in upstream scripts/install-ctl.sh.
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
           msystem: CLANG64
           update: true
@@ -145,7 +210,7 @@ jobs:
       - name: Install the pinned Rust toolchain (gnullvm host)
         shell: pwsh
         env:
-          RUSTUP_TOOLCHAIN: nightly-2026-11-03-x86_64-pc-windows-gnullvm
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY }}-x86_64-pc-windows-gnullvm
         run: |
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal `
             -c rustfmt -c clippy --no-self-update
@@ -159,12 +224,21 @@ jobs:
           Get-ChildItem 'C:\msys64\var\cache\pacman\pkg' -Filter '*.pkg.tar.zst' -ErrorAction SilentlyContinue |
             Remove-Item -Force -ErrorAction SilentlyContinue
 
-      - name: Check patch queue
+      # `patched` is only meaningful when the patch queue exists. A missing or
+      # empty patches/ directory fails the run instead of publishing an
+      # unpatched engine under the `patched` name (CI-11).
+      - name: Apply the patch queue
         if: env.CHANNEL == 'patched'
         shell: bash
         run: |
+          set -euo pipefail
           shopt -s nullglob
-          for patch in patches/*.patch; do
+          patches=(patches/*.patch)
+          if [ "${#patches[@]}" -eq 0 ]; then
+            echo "::error::channel 'patched' requires at least one patches/*.patch file"
+            exit 1
+          fi
+          for patch in "${patches[@]}"; do
             git -C upstream/reims-vgpu apply --check "../../$patch"
             git -C upstream/reims-vgpu apply "../../$patch"
           done
@@ -172,13 +246,15 @@ jobs:
       - name: Build QEMU and the engine tools
         shell: msys2 {0}
         env:
-          RUSTUP_TOOLCHAIN: nightly-2026-11-03-x86_64-pc-windows-gnullvm
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY }}-x86_64-pc-windows-gnullvm
         run: |
           export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
           cd upstream/reims-vgpu
-          # The Makefile asks ninja for `qemu-system-x86_64`; the Windows
-          # meson target is `qemu-system-x86_64.exe`. Patch only this ephemeral
-          # checkout; the upstream repository stays untouched.
+          # EPHEMERAL CHECKOUT MUTATION (CI-23): the Makefile asks ninja for
+          # `qemu-system-x86_64`; the Windows meson target is
+          # `qemu-system-x86_64.exe`. Only this throwaway checkout is edited; the
+          # upstream repository is untouched and nothing here is committed.
+          # Candidate for patches/ once the patch queue is in use.
           sed -i 's/ qemu-system-x86_64$/ qemu-system-x86_64.exe/' Makefile
           rustc --version
           rm -rf build/qemu
@@ -191,7 +267,7 @@ jobs:
         id: collect
         shell: msys2 {0}
         env:
-          RUSTUP_TOOLCHAIN: nightly-2026-11-03-x86_64-pc-windows-gnullvm
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY }}-x86_64-pc-windows-gnullvm
           BINARY_SUFFIX: .exe
         run: bash scripts/ci/collect-bundle.sh
 
@@ -216,15 +292,19 @@ jobs:
 
       - name: Embed UTF-8 and longPathAware manifests
         shell: pwsh
+        # Every executable shipped in the bundle gets the manifest, not just the
+        # emulator (CI-23): qemu-img and reims-ctl are started by the launcher
+        # with long paths and non-ASCII VM names too.
         run: |
           $sdkBin = 'C:\Program Files (x86)\Windows Kits\10\bin'
           $mt = Get-ChildItem $sdkBin -Recurse -Filter mt.exe -ErrorAction SilentlyContinue |
             Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           if (-not $mt) { throw 'mt.exe from the Windows SDK was not found' }
           $bundle = "upstream/reims-vgpu/bundle/bin"
-          foreach ($binary in @("qemu-system-x86_64.exe", "reims-vgpu-compile.exe")) {
-            $path = Join-Path $bundle $binary
-            & $mt -nologo -manifest scripts/app.manifest "-outputresource:$path;#1"
+          $executables = @(Get-ChildItem (Join-Path $bundle '*.exe') -File)
+          if ($executables.Count -eq 0) { throw 'no executables found in bundle/bin' }
+          foreach ($exe in $executables) {
+            & $mt -nologo -manifest scripts/app.manifest "-outputresource:$($exe.FullName);#1"
           }
 
       - name: Generate manifest.json
@@ -244,9 +324,9 @@ jobs:
         run: bash scripts/ci/pack.sh
 
       - name: Upload the engine archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: engine-win64-${{ env.CHANNEL }}
+          name: engine-win64-${{ needs.decide.outputs.channel }}
           path: upstream/reims-vgpu/*.tar.zst
           if-no-files-found: error
 
@@ -255,8 +335,13 @@ jobs:
     needs: decide
     if: ${{ needs.decide.outputs.rebuild == 'true' }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      CHANNEL: ${{ needs.decide.outputs.channel }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Free runner disk space
         run: |
@@ -285,16 +370,30 @@ jobs:
 
       - name: Install the pinned Rust toolchain
         run: |
-          rustup toolchain install nightly-2026-11-03 --profile minimal \
+          rustup toolchain install "$NIGHTLY" --profile minimal \
             -c rustfmt -c clippy --no-self-update
-          rustup default nightly-2026-11-03
+          rustup default "$NIGHTLY"
 
-      - name: Check patch queue
-        if: env.CHANNEL == 'master'
-        run: echo "Clean upstream channel; no patches to apply."
+      # Same patch-queue contract as Windows (CI-11): this used to be a no-op
+      # echo step, so a `patched` Linux engine was silently identical to master.
+      - name: Apply the patch queue
+        if: env.CHANNEL == 'patched'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          patches=(patches/*.patch)
+          if [ "${#patches[@]}" -eq 0 ]; then
+            echo "::error::channel 'patched' requires at least one patches/*.patch file"
+            exit 1
+          fi
+          for patch in "${patches[@]}"; do
+            git -C upstream/reims-vgpu apply --check "../../$patch"
+            git -C upstream/reims-vgpu apply "../../$patch"
+          done
 
       - name: Install Python 3.12 for QEMU's meson
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
 
@@ -303,16 +402,20 @@ jobs:
         # no RUSTUP_TOOLCHAIN override, and stock GNU binutils nm with the
         # LLVM plugin hidden and Python >= 3.12 from setup-python.
         run: |
+          set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
           which cargo nm
           nm --version | head -n 1
-          # GNU nm loads LLVMgold from /usr/lib/bfd-plugins and aborts on the
-          # bitcode rustc embeds in the staticlib. Hide it for this build.
+          # EPHEMERAL RUNNER MUTATION (CI-23): GNU nm loads LLVMgold from
+          # /usr/lib/bfd-plugins and aborts on the bitcode rustc embeds in the
+          # staticlib. Hide it for this build only; the runner is disposable.
           if [ -d /usr/lib/bfd-plugins ]; then
             sudo mv /usr/lib/bfd-plugins /usr/lib/bfd-plugins.disabled
           fi
           cd upstream/reims-vgpu
-          # xtask calls `nm` by bare name; call GNU binutils absolutely.
+          # EPHEMERAL CHECKOUT MUTATION (CI-23): xtask calls `nm` by bare name;
+          # call GNU binutils absolutely instead. Only the throwaway checkout is
+          # edited, never the upstream repository. Candidate for patches/.
           grep -rl 'output("nm"\|run("nm"' xtask/src | while read -r source_file; do
             sed -i 's/output("nm",/output("\/usr\/bin\/nm",/g; s/run("nm",/run("\/usr\/bin\/nm",/g' "$source_file"
           done
@@ -347,29 +450,51 @@ jobs:
         run: bash scripts/ci/pack.sh
 
       - name: Upload the engine archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: engine-linux64-${{ env.CHANNEL }}
+          name: engine-linux64-${{ needs.decide.outputs.channel }}
           path: upstream/reims-vgpu/*.tar.zst
           if-no-files-found: error
 
   publish-index:
-    name: Publish index and signatures
+    name: Publish index
     needs: [decide, windows, linux]
-    if: ${{ always() && (inputs.publish || github.event_name == 'push') && needs.windows.result == 'success' && needs.linux.result == 'success' }}
+    if: ${{ always() && needs.decide.outputs.rebuild == 'true' && (inputs.publish || github.event_name == 'push') && needs.windows.result == 'success' && needs.linux.result == 'success' }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    # The only job that writes to Releases; every build job stays read-only.
+    permissions:
+      contents: write
+    env:
+      CHANNEL: ${{ needs.decide.outputs.channel }}
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Download the built engine archives
-        uses: actions/download-artifact@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          pattern: engine-*-*
+          persist-credentials: false
+
+      - name: Install Python for the release scripts
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      # Explicit prefixes: the old `engine-*-*` pattern also matched
+      # `engine-build-state` and copied build-state.json into assets/ (CI-12).
+      - name: Download the Windows engine archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: engine-win64-*
+          path: assets
+          merge-multiple: true
+
+      - name: Download the Linux engine archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: engine-linux64-*
           path: assets
           merge-multiple: true
 
       - name: Download the build state
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: engine-build-state
           path: state
@@ -380,6 +505,12 @@ jobs:
           CUSTOM_CHANGELOG: ${{ inputs.changelog }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          archives=(assets/*.tar.zst)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "::error::no engine archives were downloaded"
+            exit 1
+          fi
           custom_args=()
           if [ -n "$CUSTOM_CHANGELOG" ]; then
             printf '%s\n' "$CUSTOM_CHANGELOG" > prepared-changelog.md
@@ -399,19 +530,58 @@ jobs:
             --qemu-revision "$QEMU_REF" \
             --output index.json
 
+      # ABI version and supported macOS range are release-wide constants. They
+      # live in engine-meta.toml (read by make_manifest.py and make_index.py);
+      # this check catches a hardcoded value drifting away from that file before
+      # the index is published.
+      - name: Check the index against engine-meta.toml
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import tomllib
+
+          with open("engine-meta.toml", "rb") as handle:
+              meta = tomllib.load(handle)
+          with open("index.json", encoding="utf-8") as handle:
+              index = json.load(handle)
+
+          engines = index.get("engines") or []
+          if not engines:
+              raise SystemExit("index.json contains no engines")
+          for engine in engines:
+              if engine["abi_version"] != meta["abi_version"]:
+                  raise SystemExit(
+                      f'{engine["engine_id"]}: abi_version {engine["abi_version"]} '
+                      f'!= engine-meta.toml {meta["abi_version"]}'
+                  )
+              if engine["supported_macos_range"] != meta["supported_macos_range"]:
+                  raise SystemExit(
+                      f'{engine["engine_id"]}: supported_macos_range '
+                      f'{engine["supported_macos_range"]} != engine-meta.toml '
+                      f'{meta["supported_macos_range"]}'
+                  )
+          PY
+
       - name: Publish archives and indexes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          archives=(assets/*.tar.zst)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "::error::no engine archives were downloaded"
+            exit 1
+          fi
           tag="engines-$CHANNEL"
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
               --title "Engines $CHANNEL" --notes-file CHANGELOG.md
           # Old revision-suffixed archives would otherwise accumulate forever.
           keep="$(mktemp)"
-          printf '%s\n' index.json CHANGELOG.md build-state.json signatures.json > "$keep"
-          for archive in assets/*.tar.zst; do
+          printf '%s\n' index.json CHANGELOG.md build-state.json > "$keep"
+          for archive in "${archives[@]}"; do
             basename "$archive" >> "$keep"
           done
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
@@ -420,6 +590,7 @@ jobs:
               gh release delete-asset "$tag" "$name" --yes --repo "$GITHUB_REPOSITORY"
             fi
           done
+          # Only the launcher's index and build state ship with an engine
+          # release. Test fixtures (crates/core/tests/fixtures) stay in git.
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
-            assets/*.tar.zst index.json CHANGELOG.md state/build-state.json \
-            "$(pwd)/crates/core/tests/fixtures/signatures.json"
+            "${archives[@]}" index.json CHANGELOG.md state/build-state.json

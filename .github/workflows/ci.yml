@@ -1,7 +1,12 @@
 name: CI
 
 # Quality gates for every pull request and push to main. Also called by the
-# release workflow so the same checks guard a tag.
+# release workflow so the same checks guard a tag. The gate list itself lives in
+# .github/actions/rust-gates so CONTRIBUTING.md and the PR template can point at
+# one place.
+#
+# Action refs are pinned to commit SHAs with the tag in a comment; dependabot
+# updates the pins (.github/dependabot.yml).
 
 on:
   workflow_call:
@@ -13,37 +18,162 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A newer push to the same branch or PR replaces the running one. Tag builds
+  # are never cancelled because the release workflow calls this file.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   gates:
     name: Format, lints, tests, docs and dependency policy
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          components: rustfmt, clippy, rust-src
+          persist-credentials: false
 
-      - name: Install gate tools
+      - uses: ./.github/actions/rust-gates
+
+      # The gates build debug artifacts only; a release build catches
+      # profile-specific breakage (LTO, panic=abort, winres) before the tag.
+      - name: Release build
+        shell: bash
+        run: cargo build --release --locked --workspace
+
+  windows:
+    name: Windows build and tests
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Toolchain and cache only: the full gate list already runs on Linux.
+      # This job exists so `cfg(windows)` code (build.rs manifests, PowerShell
+      # host probes, the clip-agent setup) is compiled and tested.
+      - uses: ./.github/actions/rust-gates
+        with:
+          gates: "false"
+
+      - name: Format
+        shell: bash
+        run: cargo fmt --all -- --check
+
+      # No `--all-features` here: that would pull Linux-only features into a
+      # Windows build. The all-features lint runs in the Linux gate.
+      - name: Lints
+        shell: bash
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        shell: bash
+        run: cargo test --workspace --locked
+
+      # The Windows release binary is published, so it must link and run here
+      # and not only in the release workflow.
+      - name: Release build
+        shell: bash
+        run: cargo build --release --locked -p reims-studio -p vk-gpu-select
+
+  msrv:
+    name: Minimum supported Rust version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Keep this version equal to `rust-version` in Cargo.toml and `msrv` in
+      # clippy.toml; it is written here because neither file can be read from a
+      # workflow expression.
+      - name: Install the MSRV toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          toolchain: "1.95.0"
+          override: true
+          cache: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: msrv
+
+      - name: Check the workspace with the MSRV
+        shell: bash
+        run: cargo check --workspace --locked
+
+  scripts:
+    name: Shell scripts, workflows and Python
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/rust-gates
+        with:
+          gates: "false"
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      # guest-agent/clip-agent.sh is a zsh script for the guest; it is owned by
+      # the guest-agent work and is not linted here.
+      - name: Parse every shell script
+        shell: bash
         run: |
-          cargo install cargo-nextest cargo-deny cargo-audit --locked
+          set -euo pipefail
+          while IFS= read -r script; do
+            echo "bash -n ${script}"
+            bash -n "$script"
+          done < <(git ls-files '*.sh' ':!guest-agent/*')
 
-      - name: Format and lints
+      - name: ShellCheck
+        shell: bash
+        # Error severity only: warning-level findings (SC2012/SC2155 and the
+        # audit items SH-01..SH-17) are tracked in the scripts backlog, and this
+        # gate must not depend on that work landing first.
         run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+          mapfile -t scripts < <(git ls-files '*.sh' ':!guest-agent/*')
+          shellcheck --severity=error "${scripts[@]}"
 
-      - name: Tests and docs
+      - name: Install actionlint
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: actionlint@1.7.12
+
+      - name: Lint the workflows
+        shell: bash
+        run: actionlint -color
+
+      - name: Lint the YAML files
+        shell: bash
         run: |
-          cargo nextest run --workspace --profile ci --locked
-          cargo test --workspace --doc --locked
-          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check "yamllint==1.38.0"
+          yamllint -c .github/yamllint.yml .github
 
-      - name: Dependency policy
-        run: |
-          cargo deny check
-          cargo audit --deny warnings
+      - name: Compile the Python scripts
+        shell: bash
+        run: python -m compileall -q scripts
 
-      - name: Package list
-        run: cargo package --list --workspace --locked
+      - name: Python unit tests
+        shell: bash
+        run: python -m unittest discover -s scripts/tests -v
+
+      - name: Python to Rust contract check
+        shell: bash
+        env:
+          REIMS_PYTHON_CONTRACTS: "1"
+        run: cargo test -p reims-core --test python_contracts --locked

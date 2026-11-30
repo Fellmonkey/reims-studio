@@ -1,0 +1,46 @@
+name: Nightly
+
+# Runs the ignored tests: real GPU probes, network downloads and tests that need
+# a built launcher binary. They are too slow or too host-dependent for a pull
+# request, but they must run regularly so they do not rot.
+#
+# The nextest profile `nightly` lives in .config/nextest.toml (a longer timeout
+# and retries for hardware-dependent cases). That file is owned by the testkit
+# work; this workflow only references the profile name.
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ignored:
+    name: Ignored tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/rust-gates
+        with:
+          gates: "false"
+
+      - name: GPU, network and binary tests
+        shell: bash
+        # `--run-ignored all` also runs tests marked ignored by default. A host
+        # without the required hardware reports the test as failed, which is the
+        # signal we want from a nightly run.
+        run: cargo nextest run --workspace --profile nightly --run-ignored all --locked

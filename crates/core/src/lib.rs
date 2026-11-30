@@ -18,7 +18,22 @@
 //! ```
 
 pub mod contracts;
-pub mod crash;
-pub mod lock;
+pub mod error;
 pub mod log;
-pub mod qmp;
+pub mod units;
+
+pub use error::IoError;
+
+/// The types a launcher-side module normally needs in scope.
+///
+/// Importing through the facade keeps deep module paths an implementation
+/// detail: moving `contracts::VmConfig` does not touch every call site.
+pub mod prelude {
+    pub use crate::contracts::{
+        ContractError, EngineIndex, EngineManifest, EngineRelease, HostOs, HostProfile, Settings,
+        SignatureCatalog, SmbiosConfig, VmConfig, load_json, load_toml, parse_json, parse_toml,
+    };
+    pub use crate::error::IoError;
+    pub use crate::log::LogBuffer;
+    pub use crate::units::size;
+}

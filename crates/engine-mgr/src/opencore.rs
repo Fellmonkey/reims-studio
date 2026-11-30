@@ -1,6 +1,6 @@
 //! Validation of the OVMF pair that `reims-util` writes for a VM.
 //!
-//! OpenCore images and OVMF files themselves are produced by the bundled
+//! `OpenCore` images and OVMF files themselves are produced by the bundled
 //! `reims-util`; this crate only checks that the two firmware files form a
 //! usable pair before the launcher attaches them.
 
@@ -16,16 +16,10 @@ use crate::manager::EngineError;
 /// their sizes differ.
 pub fn check_ovmf_pair(code: &Path, variables: &Path) -> Result<(), EngineError> {
     let code_size = std::fs::metadata(code)
-        .map_err(|source| EngineError::Io {
-            path: code.display().to_string(),
-            source,
-        })?
+        .map_err(|source| EngineError::io(code, source))?
         .len();
     let vars_size = std::fs::metadata(variables)
-        .map_err(|source| EngineError::Io {
-            path: variables.display().to_string(),
-            source,
-        })?
+        .map_err(|source| EngineError::io(variables, source))?
         .len();
     if code_size == 0 || code_size != vars_size {
         return Err(EngineError::InvalidArchive(String::from(

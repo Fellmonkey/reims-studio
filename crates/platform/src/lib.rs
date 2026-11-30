@@ -35,4 +35,8 @@
 
 pub mod adapter;
 pub mod preflight;
-pub mod process;
+
+pub use adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
+pub use preflight::{
+    Finding, GpuSelection, HostInput, Level, PreflightDoctor, PreflightInput, PreflightReport,
+};
