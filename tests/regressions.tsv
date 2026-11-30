@@ -1,2 +1,3 @@
 local/001	rotation created an extra .3 file outside the retention window
 local/002	Windows vm.lock contention was reported as a raw I/O error
+local/003	Get-Volume made the Windows host probe and Doctor wait about 15 seconds

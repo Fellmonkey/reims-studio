@@ -26,4 +26,5 @@ fn regression_registry_is_well_formed() {
     }
     assert!(names.contains("local/001"));
     assert!(names.contains("local/002"));
+    assert!(names.contains("local/003"));
 }

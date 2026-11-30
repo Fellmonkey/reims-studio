@@ -3378,6 +3378,20 @@ mod tests {
     fn completed_actions_record_their_duration() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = boot_with_root(directory.path());
+        let started = std::time::Instant::now() - std::time::Duration::from_millis(42);
+        studio.pending_action = Some((ActionKind::Doctor, started));
+        finish_action(&mut studio, ActionKind::Doctor, true);
+        let action = studio.last_action.as_ref().expect("action");
+        assert_eq!(action.kind, ActionKind::Doctor);
+        assert!(action.ok);
+        assert!((42..200).contains(&action.elapsed_ms));
+    }
+
+    #[test]
+    #[ignore = "needs a real host probe"]
+    fn doctor_probe_records_a_real_action() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
         diagnose_into(&mut studio);
         assert_eq!(
             studio.last_action.as_ref().map(|a| a.kind),
