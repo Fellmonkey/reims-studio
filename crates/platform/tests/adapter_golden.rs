@@ -164,8 +164,11 @@ fn built(case: &Case) -> CommandSpec {
 #[test]
 fn command_snapshot_matrix() {
     for case in CASES {
-        let expected = std::fs::read_to_string(fixture_dir().join(format!("{}.txt", case.name)))
+        let raw = std::fs::read_to_string(fixture_dir().join(format!("{}.txt", case.name)))
             .unwrap_or_else(|error| panic!("missing golden {}: {error}", case.name));
+        // Git may check the fixtures out with CRLF on Windows; the renderer
+        // always emits LF.
+        let expected = raw.replace("\r\n", "\n");
         assert_eq!(render(&built(case)), expected, "snapshot {}", case.name);
     }
 }
@@ -232,6 +235,117 @@ fn rejects_invalid_specs() {
         adapter.build(&invalid_vm),
         Err(AdapterError::Contract(_))
     ));
+}
+
+#[test]
+fn rejects_zero_ports_empty_cache_and_abi_mismatch() {
+    let adapter = EngineAdapter::for_abi(1).expect("adapter");
+    let base = spec(
+        HostOs::Linux,
+        GraphicsMode::Reims,
+        DiskBus::Nvme,
+        true,
+        true,
+    );
+
+    let mut zero_ports = base.clone();
+    zero_ports.qmp_port = 0;
+    zero_ports.bridge_port = 0;
+    assert!(matches!(
+        adapter.build(&zero_ports),
+        Err(AdapterError::InvalidSpec(message)) if message.contains("ports")
+    ));
+
+    let mut empty_cache = base.clone();
+    empty_cache.shader_cache_dir = String::new();
+    assert!(matches!(
+        adapter.build(&empty_cache),
+        Err(AdapterError::InvalidSpec(message)) if message.contains("shader cache")
+    ));
+
+    let mut abi_mismatch = base;
+    abi_mismatch.manifest.abi_version = 2;
+    assert!(matches!(
+        adapter.build(&abi_mismatch),
+        Err(AdapterError::InvalidSpec(message)) if message.contains("ABI")
+    ));
+}
+
+#[test]
+fn requires_installer_image_only_when_set() {
+    let adapter = EngineAdapter::for_abi(1).expect("adapter");
+    let with_installer = spec(
+        HostOs::Linux,
+        GraphicsMode::Reims,
+        DiskBus::Nvme,
+        false,
+        true,
+    );
+    let command = adapter.build(&with_installer).expect("command");
+    assert!(command.args.iter().any(|argument| {
+        argument == "if=none,id=installer,format=raw,snapshot=on,file=BaseSystem.img"
+    }));
+
+    let without_installer = spec(
+        HostOs::Linux,
+        GraphicsMode::Reims,
+        DiskBus::Nvme,
+        false,
+        false,
+    );
+    let command = adapter.build(&without_installer).expect("command");
+    assert!(
+        !command
+            .args
+            .iter()
+            .any(|argument| argument.contains("id=installer")),
+        "installer drive args leaked without an installer image"
+    );
+    assert!(
+        !command
+            .args
+            .iter()
+            .any(|argument| argument.contains("BaseSystem.img"))
+    );
+}
+
+#[test]
+fn legacy_sata_and_audio_off() {
+    let command = built(&CASES[1]);
+    assert!(
+        command
+            .args
+            .iter()
+            .any(|argument| argument.starts_with("ide-hd,bus=sata.2,drive=disk0")),
+        "the disk is not attached to the AHCI controller"
+    );
+    assert!(
+        command
+            .args
+            .iter()
+            .any(|argument| argument == "ich9-ahci,id=sata,addr=0x2")
+    );
+    assert!(
+        !command
+            .args
+            .iter()
+            .any(|argument| argument.starts_with("virtio-sound")),
+        "an audio device was added although audio is off"
+    );
+    assert!(
+        !command
+            .args
+            .iter()
+            .any(|argument| argument.contains("audiodev")),
+        "an audio backend was added although audio is off"
+    );
+    assert!(
+        command.env.keys().all(|key| {
+            let key = key.to_ascii_uppercase();
+            !key.contains("AUDIO") && !key.contains("PULSE") && !key.contains("SDL")
+        }),
+        "an audio environment variable was set although audio is off"
+    );
 }
 
 #[test]

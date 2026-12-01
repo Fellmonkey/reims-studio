@@ -6,12 +6,12 @@
 use std::fmt;
 use std::path::Path;
 
-use reims_core::contracts::{
+use reims_core::prelude::{
     Channel, EngineIndex, EngineManifest, HostOs, Settings as StudioSettings, Validate, VmConfig,
     load_json, load_toml,
 };
 use reims_engine_mgr::{check_ovmf_pair, engine_dir, select_release, verify_archive, vm_dir};
-use reims_platform::adapter::{EngineAdapter, VmSpec};
+use reims_platform::{EngineAdapter, VmSpec};
 
 /// Result of a headless launcher check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +87,30 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     if manifest.abi_version != release.abi_version {
         return Err(String::from("manifest and index disagree on abi_version"));
     }
+    if manifest.engine_id != release.engine_id {
+        return Err(format!(
+            "manifest engine_id {} != index {}",
+            manifest.engine_id, release.engine_id
+        ));
+    }
+    if manifest.os != release.os {
+        return Err(format!(
+            "manifest os {} != index {}",
+            manifest.os, release.os
+        ));
+    }
+    if manifest.channel != release.channel {
+        return Err(format!(
+            "manifest channel {} != index {}",
+            manifest.channel, release.channel
+        ));
+    }
+    if manifest.supported_macos_range != release.supported_macos_range {
+        return Err(format!(
+            "manifest macOS range {} != index {}",
+            manifest.supported_macos_range, release.supported_macos_range
+        ));
+    }
 
     if mode.requires_archive() {
         let archive = portable_root
@@ -136,4 +160,32 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
         working_dir: command.working_dir,
         bridge_port: settings.bridge_port,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_report_display_is_stable() {
+        let report = CheckReport {
+            engine_id: String::from("win64-development-abc123"),
+            abi_version: 2,
+            channel: Channel::Development,
+            program: String::from(r"C:\Reims\engines\win64-development-abc123\qemu.exe"),
+            argument_count: 42,
+            working_dir: String::from(r"C:\Reims\vms\default"),
+            bridge_port: 8080,
+        };
+        let expected = concat!(
+            "engine: win64-development-abc123\n",
+            "abi: 2\n",
+            "channel: development\n",
+            "qemu: C:\\Reims\\engines\\win64-development-abc123\\qemu.exe\n",
+            "arguments: 42\n",
+            "working_dir: C:\\Reims\\vms\\default\n",
+            "bridge_port: 8080",
+        );
+        assert_eq!(report.to_string(), expected);
+    }
 }

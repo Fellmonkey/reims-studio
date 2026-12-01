@@ -8,10 +8,11 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use reims_core::contracts::VmConfig;
+use reims_core::prelude::VmConfig;
 use reims_engine_mgr::{Tool, engine_dir, tool};
 
 use crate::error::{AppError, AppResult};
+use crate::output::{combined, stderr, stdout};
 use crate::{InstallerKind, Studio, bundle_ovmf_code};
 
 /// Which `reims-ctl` reply a background result belongs to.
@@ -362,23 +363,6 @@ pub(crate) fn prepare_ctl_command(command: &mut Command, root: &Path, engine_id:
     command.env(crate::constants::CTL_QEMU_ENV, &qemu);
     command.env(crate::constants::CTL_QEMU_COMPAT_ENV, &qemu);
     command.env("XDG_DATA_HOME", root.join("reims-ctl"));
-}
-
-/// stdout followed by stderr, as reims-ctl splits its messages between them.
-fn combined(output: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).trim().to_owned()
 }
 
 #[cfg(test)]

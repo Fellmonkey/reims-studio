@@ -128,15 +128,20 @@ def build_index(args: argparse.Namespace, changelog: str | None) -> dict[str, An
     a warning instead of being mislabelled as a Linux ``master`` engine.
     """
     engines: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for archive in sorted(args.assets.glob("*.tar.zst")):
         try:
             engine = parse_engine_id(archive.name.removesuffix(".tar.zst"))
         except ReleaseError as error:
             LOGGER.warning("skipping %s: %s", archive.name, error)
             continue
+        engine_id = str(engine)
+        if engine_id in seen:
+            raise ReleaseError(f"duplicate engine id in {args.assets}: {engine_id}")
+        seen.add(engine_id)
         engines.append(
             {
-                "engine_id": str(engine),
+                "engine_id": engine_id,
                 "os": engine.os_name,
                 "channel": engine.channel,
                 "abi_version": args.abi_version,

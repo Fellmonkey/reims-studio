@@ -9,8 +9,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use reims_core::contracts::{CpuVendor, HostOs};
-use reims_platform::preflight::WhpxState;
+use reims_core::prelude::{CpuVendor, HostOs};
+use reims_platform::WhpxState;
 
 use crate::host_setup;
 
@@ -233,6 +233,11 @@ fn filesystem(root: &Path) -> String {
         return String::from("unknown");
     };
     let target = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    parse_mounts(&mounts, &target)
+}
+
+/// Returns the kind of the longest mount that contains `target`.
+fn parse_mounts(mounts: &str, target: &Path) -> String {
     let best = mounts
         .lines()
         .filter_map(|line| {
@@ -270,14 +275,19 @@ struct DirectVulkan {
     count: usize,
 }
 
-fn direct_vulkan_probe() -> DirectVulkan {
-    let loader = if cfg!(windows) {
+/// Whether the platform Vulkan loader is present where drivers install it.
+fn vulkan_loader_present() -> bool {
+    if cfg!(windows) {
         Path::new("C:\\Windows\\System32\\vulkan-1.dll").is_file()
     } else {
         ["/usr/lib/libvulkan.so.1", "/usr/lib64/libvulkan.so.1"]
             .iter()
             .any(|path| Path::new(path).is_file())
-    };
+    }
+}
+
+fn direct_vulkan_probe() -> DirectVulkan {
+    let loader = vulkan_loader_present();
     // SAFETY: dlopen/dynamic loading follows ash's contract; the instance is
     // created and destroyed within this block and no Vulkan pointers escape.
     unsafe {
@@ -318,21 +328,22 @@ struct Vulkan {
 }
 
 fn vulkan_probe() -> Vulkan {
-    let loader = if cfg!(windows) {
-        Path::new("C:\\Windows\\System32\\vulkan-1.dll").is_file()
-    } else {
-        ["/usr/lib/libvulkan.so.1", "/usr/lib64/libvulkan.so.1"]
-            .iter()
-            .any(|path| Path::new(path).is_file())
-    };
-    let mut result = Vulkan {
-        loader,
-        ..Vulkan::default()
-    };
+    let loader = vulkan_loader_present();
     let Some(output) = run("vulkaninfo", &["--summary"]) else {
-        return result;
+        return Vulkan {
+            loader,
+            ..Vulkan::default()
+        };
     };
+    let mut result = parse_vulkaninfo(&output);
+    result.loader = loader;
     result.probed = true;
+    result
+}
+
+/// Reads devices and the loader version from `vulkaninfo --summary` output.
+fn parse_vulkaninfo(output: &str) -> Vulkan {
+    let mut result = Vulkan::default();
     let mut ids = Vec::new();
     for line in output.lines() {
         let line = line.trim();
@@ -418,7 +429,7 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
     output
         .status
         .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .then(|| crate::output::stdout(&output))
 }
 
 #[cfg(test)]
@@ -459,6 +470,133 @@ mod tests {
     #[test]
     fn windows_facts_rejects_a_short_line() {
         assert!(parse_windows_facts("NTFS|32").is_none());
+    }
+
+    #[test]
+    fn windows_facts_state_matrix() {
+        let cases = [
+            (
+                "NTFS|32|GenuineIntel|1|True|Running|2|True|True",
+                Some((WhpxState::Active, CpuVendor::Intel)),
+            ),
+            (
+                "NTFS|32|GenuineIntel|0|True|Running|0|False|False",
+                Some((WhpxState::Disabled, CpuVendor::Intel)),
+            ),
+            (
+                "NTFS|32|AuthenticAMD|1|False|Running|1|True|False",
+                Some((WhpxState::NoHypervisor, CpuVendor::Amd)),
+            ),
+            (
+                "NTFS|32|AuthenticAMD|1|True|Stopped|1|True|True",
+                Some((WhpxState::PendingReboot, CpuVendor::Amd)),
+            ),
+            (
+                "NTFS|32|Garbage Vendor|1|True|Running|1|True|True",
+                Some((WhpxState::Active, CpuVendor::Amd)),
+            ),
+            ("NTFS|32|GenuineIntel|1|True|Running|1", None),
+            ("garbage", None),
+            ("", None),
+        ];
+        for (line, expected) in cases {
+            match (parse_windows_facts(line), expected) {
+                (Some(facts), Some((whpx, vendor))) => {
+                    assert_eq!(facts.whpx, whpx, "{line}");
+                    assert_eq!(facts.cpu_vendor, vendor, "{line}");
+                }
+                (None, None) => {}
+                _ => panic!("{line}: unexpected parse result"),
+            }
+        }
+        let facts =
+            parse_windows_facts("exfat|bogus|GenuineIntel|1|True|Running|bogus|maybe|True\n")
+                .expect("extra fields and garbage numbers still parse");
+        assert_eq!(facts.color_depth, 32);
+        assert!(!facts.sound_output);
+        assert!(!facts.sound_input);
+        assert!(!facts.desktop_session);
+        assert!(facts.elevated);
+    }
+
+    #[test]
+    fn filesystem_picks_the_longest_mount() {
+        let mounts = "\
+/dev/sda1 / ext4 rw 0 0
+/dev/sdb1 /home btrfs rw 0 0
+/dev/sdc1 /home/user/My\\040Folder xfs rw 0 0
+tmpfs /run tmpfs rw 0 0
+";
+        assert_eq!(
+            parse_mounts(mounts, Path::new("/home/user/My Folder/portable")),
+            "xfs"
+        );
+        assert_eq!(parse_mounts(mounts, Path::new("/home/other")), "btrfs");
+        assert_eq!(parse_mounts(mounts, Path::new("/")), "ext4");
+        assert_eq!(parse_mounts(mounts, Path::new("/srv/data")), "ext4");
+        assert_eq!(
+            parse_mounts(mounts, Path::new("/home/user/My FolderX")),
+            "btrfs"
+        );
+        assert_eq!(parse_mounts(mounts, Path::new("/home/user2/x")), "btrfs");
+        assert_eq!(parse_mounts("", Path::new("/")), "unknown");
+        assert_eq!(
+            parse_mounts("garbage\n/dev/sda1\n", Path::new("/")),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn vulkaninfo_parser_reads_names_and_ids() {
+        let output = "\
+==========
+VULKANINFO
+==========
+Vulkan instance version: 1.3.280
+
+GPU0:
+    deviceName = NVIDIA GeForce RTX 4070
+    deviceID = 0x2786
+GPU1:
+    deviceName = Intel(R) UHD Graphics 770
+    deviceID = 0x4680
+";
+        let vulkan = parse_vulkaninfo(output);
+        assert_eq!(
+            vulkan.devices,
+            [
+                String::from("NVIDIA GeForce RTX 4070"),
+                String::from("Intel(R) UHD Graphics 770")
+            ]
+        );
+        assert!(!vulkan.identical_ids);
+        assert!(!vulkan.old_loader);
+        let ids_only = parse_vulkaninfo("    deviceID = 0x2786\n");
+        assert_eq!(ids_only.devices, [String::from("0x2786")]);
+        let empty = parse_vulkaninfo("");
+        assert!(empty.devices.is_empty());
+        assert!(!empty.probed);
+    }
+
+    #[test]
+    fn vulkaninfo_parser_detects_identical_ids() {
+        let identical = parse_vulkaninfo(
+            "deviceName = A\ndeviceID = 0x2786\ndeviceName = B\ndeviceID = 0x2786\n",
+        );
+        assert!(identical.identical_ids);
+        let distinct = parse_vulkaninfo("deviceID = 0x2786\ndeviceID = 0x4680\n");
+        assert!(!distinct.identical_ids);
+        let single = parse_vulkaninfo("deviceID = 0x2786\n");
+        assert!(!single.identical_ids);
+    }
+
+    #[test]
+    fn vulkaninfo_parser_flags_old_loader() {
+        assert!(parse_vulkaninfo("Vulkan instance version: 1.3.206\n").old_loader);
+        assert!(!parse_vulkaninfo("Vulkan instance version: 1.3.207\n").old_loader);
+        assert!(!parse_vulkaninfo("Vulkan instance version: 1.4.0\n").old_loader);
+        assert!(parse_vulkaninfo("Vulkan instance version: 1.2.999\n").old_loader);
+        assert!(!parse_vulkaninfo("no version here\n").old_loader);
     }
 
     #[test]

@@ -22,11 +22,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
+import make_index  # noqa: E402
 import release_tools as rt  # noqa: E402
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -334,6 +336,33 @@ class MakeIndexCliTests(TempDirTestCase):
         self.assertIn("--assets", result.stdout)
 
 
+class BuildIndexTests(TempDirTestCase):
+    def test_rejects_duplicate_engine_ids(self) -> None:
+        name = f"win64-development-{SHA}.tar.zst"
+        paths: list[Path] = []
+        for directory in ("a", "b"):
+            archive = self.tmp / directory / name
+            archive.parent.mkdir()
+            archive.write_bytes(b"engine archive")
+            paths.append(archive)
+
+        class Assets:
+            def glob(self, pattern: str) -> list[Path]:
+                return paths
+
+        args = SimpleNamespace(
+            assets=Assets(),
+            base_url="https://example.test/rel",
+            abi_version=1,
+            supported_macos_range="26.4+",
+            built_at="",
+            source_revision="",
+            qemu_revision="",
+        )
+        with self.assertRaises(rt.ReleaseError):
+            make_index.build_index(args, None)
+
+
 class MakeManifestCliTests(TempDirTestCase):
     def _bundle(self) -> Path:
         bundle = self.tmp / "bundle"
@@ -384,6 +413,32 @@ class MakeManifestCliTests(TempDirTestCase):
             ["Lilu.kext/Contents/Info.plist", "VirtualSMC.kext/Contents/Info.plist"],
         )
         self.assertNotIn("manifest.json", manifest["files"])
+
+    def test_rejects_unsafe_kext_paths(self) -> None:
+        bundle = self._bundle()
+        set_toml = self.tmp / "set.toml"
+        set_toml.write_text(
+            '[kexts]\npath = "../../evil.kext/Contents/Info.plist"\n',
+            encoding="utf-8",
+        )
+        result = run_script(
+            "make_manifest.py",
+            "--bundle", str(bundle),
+            "--output", str(self.tmp / "manifest.json"),
+            "--engine-id", f"win64-development-{SHA}",
+            "--os", "windows",
+            "--channel", "development",
+            "--abi-version", "1",
+            "--source-revision", SHA,
+            "--qemu-revision", "qemu-ref",
+            "--rom-filename", "ReimsGraphics.rom",
+            "--video-prop-name", "video-disable",
+            "--ovmf-size", "4",
+            "--supported-macos-range", "26.4+",
+            "--set-toml", str(set_toml),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unsafe kext path", result.stderr)
 
     def test_help(self) -> None:
         result = run_script("make_manifest.py", "--help")

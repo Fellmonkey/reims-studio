@@ -511,6 +511,10 @@ jobs:
             echo "::error::no engine archives were downloaded"
             exit 1
           fi
+          # The build state records the resolved upstream HEAD; use that one
+          # revision for the changelog range and the index so a branch-valued
+          # VGPU_REF never leaks into the published metadata (PY-01).
+          revision="$(python3 -c 'import json; print(json.load(open("state/build-state.json"))["revision"])')"
           custom_args=()
           if [ -n "$CUSTOM_CHANGELOG" ]; then
             printf '%s\n' "$CUSTOM_CHANGELOG" > prepared-changelog.md
@@ -518,7 +522,7 @@ jobs:
           else
             custom_args=(--repo "$VGPU_REPO" \
               --from "${{ needs.decide.outputs.previous_revision }}" \
-              --to "$VGPU_REF")
+              --to "$revision")
           fi
           python3 scripts/make_changelog.py "${custom_args[@]}" --output CHANGELOG.md
           python3 scripts/make_index.py \
@@ -526,7 +530,7 @@ jobs:
             --base-url "https://github.com/${{ github.repository }}/releases/download/engines-$CHANNEL" \
             --changelog CHANGELOG.md \
             --built-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --source-revision "$VGPU_REF" \
+            --source-revision "$revision" \
             --qemu-revision "$QEMU_REF" \
             --output index.json
 

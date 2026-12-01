@@ -902,3 +902,347 @@ fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
         _ => Task::none(),
     }
 }
+
+#[cfg(test)]
+mod reducer {
+    //! Reducer tests: one message in, observable state (and files) out.
+
+    use super::*;
+    use crate::app_flow::boot_with_root;
+    use crate::host_setup::HostFix;
+    use crate::{
+        Channel, Diagnosis, Field, Finding, InstallerKind, Level, PreflightReport, VmConfig,
+        fsutil, load_toml,
+    };
+    use shadcn_iced::prelude::Mode;
+
+    #[test]
+    fn cancel_install_sets_flag() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let _ = update(&mut studio, Message::CancelInstall);
+        assert!(
+            !studio.install_cancel.load(Ordering::Relaxed),
+            "nothing is installing, so nothing is cancelled"
+        );
+
+        studio.installing = true;
+        let _ = update(&mut studio, Message::CancelInstall);
+        assert!(studio.install_cancel.load(Ordering::Relaxed));
+        assert_eq!(studio.status.tone, Tone::Warning);
+        assert!(
+            studio.status.text.contains("Cancelling"),
+            "{}",
+            studio.status.text
+        );
+    }
+
+    #[test]
+    fn doctor_finished_records_signature() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        studio.stage = Stage::Setup(SetupStep::Doctor);
+        studio.warning_signature = Some(String::from("stale signature"));
+        let report = PreflightReport {
+            findings: vec![Finding {
+                code: "gpu",
+                level: Level::Warning,
+                message: String::from("no ICD answered"),
+            }],
+            disable_video_decode: false,
+            allow_wgpu: false,
+            gpu_selection: reims_platform::GpuSelection::Default,
+        };
+        let signature = crate::warning_signature(&report).expect("advisory signature");
+
+        let diagnosis = Diagnosis {
+            report: report.clone(),
+            gpus: Vec::new(),
+            auto_gpu: None,
+            gpu_probe_ok: true,
+            fixes: Vec::new(),
+            whpx_pending_reboot: true,
+            available_memory_mib: 6144,
+        };
+        let _ = update(&mut studio, Message::DoctorFinished(Ok(diagnosis)));
+
+        assert_eq!(studio.preflight.as_ref(), Some(&report));
+        assert_eq!(
+            studio.warning_signature, None,
+            "a fresh report must be acknowledged again"
+        );
+        assert_eq!(studio.host_available_mib, Some(6144));
+        assert!(studio.whpx_pending_reboot);
+        assert!(studio.gpu_probe_ok);
+        assert_eq!(
+            studio.last_action.as_ref().map(|action| action.kind),
+            Some(ActionKind::Doctor)
+        );
+        assert!(studio.last_action.as_ref().is_some_and(|action| action.ok));
+        assert!(
+            !can_continue(&studio, SetupStep::Doctor).0,
+            "the new advisory is not acknowledged yet"
+        );
+
+        let _ = update(&mut studio, Message::AckWarnings(true));
+        assert_eq!(studio.warning_signature, Some(signature));
+        assert!(can_continue(&studio, SetupStep::Doctor).0);
+
+        let _ = update(
+            &mut studio,
+            Message::DoctorFinished(Err(String::from("probe failed"))),
+        );
+        assert!(studio.preflight.is_none());
+        assert_eq!(studio.status.tone, Tone::Error);
+        assert!(studio.last_action.as_ref().is_some_and(|action| !action.ok));
+    }
+
+    #[test]
+    fn eject_installer_rewrites_vm_toml() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let mut studio = boot_with_root(root);
+        let vm_dir = root.join("vms").join(&studio.vm_name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let path = vm_dir.join("vm.toml");
+        let config = VmConfig::new(studio.vm_name.clone());
+        assert!(config.installer_attached);
+        fsutil::write_toml(&path, &config).expect("vm.toml");
+        studio.vm_config = None;
+        studio.installer_kind = InstallerKind::Online;
+
+        let _ = update(&mut studio, Message::EjectInstaller);
+
+        assert_eq!(studio.status.tone, Tone::Success);
+        let saved: VmConfig = load_toml(&path).expect("rewritten vm.toml");
+        assert!(!saved.installer_attached);
+        assert_eq!(saved.scan_policy, crate::constants::SCAN_POLICY);
+        assert!(
+            studio
+                .vm_config
+                .as_ref()
+                .is_some_and(|config| !config.installer_attached),
+            "the cached config follows the file"
+        );
+    }
+
+    #[test]
+    fn fix_applied_marks_fix_and_reruns() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        studio.host_fixes = vec![HostFix {
+            code: "whpx",
+            title: String::from("Enable WHPX"),
+            detail: String::from("detail"),
+            command: String::from("command"),
+            done: false,
+            restart: false,
+        }];
+        let _ = update(
+            &mut studio,
+            Message::FixApplied {
+                label: String::from("Enable WHPX"),
+                result: Ok(String::from("feature enabled")),
+                restart: false,
+            },
+        );
+        assert!(studio.host_fixes[0].done, "the fix is recorded");
+        assert!(!studio.fix_busy);
+        assert_eq!(
+            studio.pending_action.as_ref().map(|job| job.kind),
+            Some(ActionKind::Doctor),
+            "a fix that needs no restart re-runs the host checks"
+        );
+        assert!(
+            studio.status.text.contains("Checking this PC"),
+            "{}",
+            studio.status.text
+        );
+
+        let mut studio = boot_with_root(directory.path());
+        studio.host_fixes = vec![HostFix {
+            code: "whpx",
+            title: String::from("Enable WHPX"),
+            detail: String::from("detail"),
+            command: String::from("command"),
+            done: false,
+            restart: true,
+        }];
+        let _ = update(
+            &mut studio,
+            Message::FixApplied {
+                label: String::from("Enable WHPX"),
+                result: Ok(String::new()),
+                restart: true,
+            },
+        );
+        assert!(studio.host_fixes[0].done);
+        assert!(studio.restart_pending);
+        assert!(!studio.restart_confirm);
+        assert!(
+            studio.pending_action.is_none(),
+            "a fix that needs a restart is not re-checked yet"
+        );
+        assert!(studio.logs.page(0, 64).contains("restart"));
+    }
+
+    #[test]
+    fn set_theme_saves_file() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let _ = update(&mut studio, Message::SetTheme(Mode::Light));
+        assert_eq!(studio.mode, Mode::Light);
+        assert_eq!(crate::ui::load_theme(directory.path()), Mode::Light);
+        let raw = std::fs::read_to_string(directory.path().join("ui_settings.toml"))
+            .expect("ui_settings.toml");
+        assert_eq!(raw, "theme = \"light\"\n");
+        assert_eq!(studio.status.tone, Tone::Success);
+    }
+
+    /// Every `Message` variant, once, for the routing table below.
+    fn every_message() -> Vec<Message> {
+        vec![
+            Message::Tick,
+            Message::AnimationTick,
+            Message::DismissToast(1),
+            Message::Stage(Stage::Dashboard),
+            Message::SetTheme(Mode::Dark),
+            Message::SetupNext,
+            Message::SetupBack,
+            Message::FinishSetup,
+            Message::RerunSetup,
+            Message::RunDoctor,
+            Message::DoctorFinished(Err(String::from("x"))),
+            Message::AckWarnings(false),
+            Message::CatalogFetched(Err(String::from("x"))),
+            Message::RefreshCatalog,
+            Message::SelectEngine(0),
+            Message::ApplyEngine,
+            Message::Channel(Channel::Master),
+            Message::CopyEngineUrl,
+            Message::OpenRelease,
+            Message::PrepareInstaller,
+            Message::RetryInstaller,
+            Message::InstallerKind(InstallerKind::Offline),
+            Message::InstallerPrepared(Err(String::from("x"))),
+            Message::VmCreated(Err(String::from("x"))),
+            Message::EjectInstaller,
+            Message::ApplyHostFix(0),
+            Message::FixApplied {
+                label: String::from("Enable WHPX"),
+                result: Ok(String::new()),
+                restart: false,
+            },
+            Message::ApplyDoctorFix(String::from("virtualization")),
+            Message::ShowFixHelp("virtualization"),
+            Message::CloseFixHelp,
+            Message::CloseInstallGuide,
+            Message::OpenDoc(String::from("https://example.invalid")),
+            Message::RestartHost,
+            Message::StopVm,
+            Message::VmStatus,
+            Message::SnapshotVm,
+            Message::VmCommandDone {
+                kind: CtlReplyKind::Status,
+                result: Ok(String::new()),
+            },
+            Message::CreateArmVm,
+            Message::InstallEngine,
+            Message::CancelInstall,
+            Message::RetryInstall,
+            Message::EngineInstalled {
+                engine_id: String::from("engine"),
+                result: Ok(()),
+            },
+            Message::Edit(Field::Ram, String::from("8192")),
+            Message::BuildCommand,
+            Message::StartVm,
+            Message::SaveSettings,
+            Message::CopyLogs,
+            Message::LogPage(0.0),
+            Message::Pause,
+            Message::Exit,
+        ]
+    }
+
+    /// The expected owner of each message, written out independently of
+    /// [`domain`]. Exhaustive, so a new variant fails this test at compile time.
+    fn expected_domain(message: &Message) -> Domain {
+        match message {
+            Message::Tick
+            | Message::AnimationTick
+            | Message::DismissToast(_)
+            | Message::Stage(_)
+            | Message::SetTheme(_)
+            | Message::SetupNext
+            | Message::SetupBack
+            | Message::FinishSetup
+            | Message::RerunSetup
+            | Message::OpenDoc(_)
+            | Message::CopyLogs
+            | Message::LogPage(_)
+            | Message::Pause
+            | Message::Exit => Domain::Shell,
+            Message::RunDoctor
+            | Message::DoctorFinished(_)
+            | Message::AckWarnings(_)
+            | Message::ApplyHostFix(_)
+            | Message::FixApplied { .. }
+            | Message::ApplyDoctorFix(_)
+            | Message::ShowFixHelp(_)
+            | Message::CloseFixHelp
+            | Message::RestartHost => Domain::Doctor,
+            Message::RefreshCatalog
+            | Message::CatalogFetched(_)
+            | Message::SelectEngine(_)
+            | Message::ApplyEngine
+            | Message::Channel(_)
+            | Message::CopyEngineUrl
+            | Message::OpenRelease => Domain::Catalog,
+            Message::PrepareInstaller
+            | Message::RetryInstaller
+            | Message::InstallerKind(_)
+            | Message::InstallerPrepared(_)
+            | Message::InstallEngine
+            | Message::RetryInstall
+            | Message::CancelInstall
+            | Message::EngineInstalled { .. } => Domain::Install,
+            Message::VmCreated(_)
+            | Message::EjectInstaller
+            | Message::BuildCommand
+            | Message::StartVm
+            | Message::StopVm
+            | Message::VmStatus
+            | Message::SnapshotVm
+            | Message::VmCommandDone { .. }
+            | Message::CreateArmVm
+            | Message::CloseInstallGuide => Domain::Vm,
+            Message::Edit(_, _) | Message::SaveSettings => Domain::Form,
+        }
+    }
+
+    #[test]
+    fn every_message_has_a_handler() {
+        let messages = every_message();
+        for message in &messages {
+            assert_eq!(
+                domain(message),
+                expected_domain(message),
+                "{message:?} is routed to the wrong handler"
+            );
+        }
+        for category in [
+            Domain::Shell,
+            Domain::Doctor,
+            Domain::Catalog,
+            Domain::Install,
+            Domain::Vm,
+            Domain::Form,
+        ] {
+            assert!(
+                messages.iter().any(|message| domain(message) == category),
+                "no message covers {category:?}"
+            );
+        }
+    }
+}

@@ -21,14 +21,12 @@ use iced::{Size, Subscription, Task, Theme};
 
 use crate::ui::load::{Job, Load};
 use crate::ui::toast::Store;
-use reims_core::contracts::{
-    Channel, EngineManifest, EngineRelease, HostOs, Settings as StudioSettings, Validate, VmConfig,
-    load_json, load_toml,
+use reims_core::prelude::{
+    Channel, EngineManifest, EngineRelease, HostOs, LogBuffer, Settings as StudioSettings,
+    Validate, VmConfig, load_json, load_toml, size,
 };
-use reims_core::log::LogBuffer;
-use reims_core::units::size;
 use reims_engine_mgr::{DEFAULT_VM, Tool, tool};
-use reims_platform::preflight::{
+use reims_platform::{
     AudioInput, Finding, GpuInput, HostInput, Level, LinuxInput, PreflightDoctor, PreflightInput,
     PreflightReport, VulkanInput, WhpxState, available_memory_mib,
 };
@@ -51,6 +49,8 @@ mod fsutil;
 mod gpu_probe;
 mod host_facts;
 mod host_setup;
+mod http;
+mod output;
 mod ui;
 
 pub use crate::ui::toast::{Kind, Toast};
@@ -631,9 +631,7 @@ fn bootstrap_settings(root: &Path) -> (StudioSettings, Option<Notice>) {
                 // recreated below, so the warning text stays truthful enough.
                 let _ = std::fs::rename(&path, &backup);
                 let settings = StudioSettings::for_host(HostOs::current());
-                if let Ok(content) = toml::to_string(&settings)
-                    && let Err(error) = fsutil::write_atomic(&path, content.as_bytes())
-                {
+                if let Err(error) = fsutil::write_toml(&path, &settings) {
                     return (
                         settings,
                         Some(Notice::error(format!(
@@ -662,19 +660,11 @@ fn bootstrap_settings(root: &Path) -> (StudioSettings, Option<Notice>) {
             ))),
         );
     }
-    match toml::to_string(&settings) {
-        Ok(content) => match fsutil::write_atomic(&path, content.as_bytes()) {
-            Ok(()) => (settings, None),
-            Err(error) => (
-                settings,
-                Some(Notice::error(format!("settings.toml not written: {error}"))),
-            ),
-        },
+    match fsutil::write_toml(&path, &settings) {
+        Ok(()) => (settings, None),
         Err(error) => (
             settings,
-            Some(Notice::error(format!(
-                "settings.toml not serialized: {error}"
-            ))),
+            Some(Notice::error(format!("settings.toml not written: {error}"))),
         ),
     }
 }
@@ -876,27 +866,25 @@ fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, String>) {
     }
 }
 
-/// Collects real host facts, probes every ICD manifest, then adds the
-/// bundle's own checks. Returns the GPU choice along with the report.
-fn diagnose(root: &Path, ram: &str) -> Diagnosis {
-    let os = HostOs::current();
-    let engine = cli::check(root, cli::Mode::Check);
-    let tools = engine.as_ref().ok().map(|value| value.engine_id.clone());
-    let ctl = tools.as_ref().map(|id| tool(root, id, Tool::ReimsCtl));
-    let gpu = gpu_probe::probe(ctl.as_deref());
-    let facts = host_facts::collect(root);
-    // On Windows this probes WHPX through PowerShell: do it once here, not
-    // on every rendered frame. Calling it from `view()` froze the app.
-    let planned_memory = ram.trim().parse::<u64>().ok();
-    let fixes = host_setup::fixes(os, planned_memory.unwrap_or(DEFAULT_RAM_MIB));
-    let auto_gpu = gpu.best();
+/// Builds the Pre-Flight input from facts that were already probed.
+///
+/// Kept apart from [`diagnose`] so the mapping is a pure transformation: the
+/// probes stay in one place and the translation into [`PreflightInput`] can be
+/// checked without touching the host.
+fn preflight_input(
+    os: HostOs,
+    facts: &host_facts::Facts,
+    gpu: &gpu_probe::Probe,
+    planned_memory: Option<u64>,
+    available_memory_mib: u64,
+    windowed_vms: usize,
+) -> PreflightInput {
     let nvidia = facts.nvidia
         || gpu
             .gpus
             .iter()
             .any(|device| device.label.to_ascii_lowercase().contains("nvidia"));
-    let available_memory_mib = available_memory_mib();
-    let input = PreflightInput {
+    PreflightInput {
         host: HostInput {
             os,
             filesystem: facts.filesystem.clone(),
@@ -907,13 +895,12 @@ fn diagnose(root: &Path, ram: &str) -> Diagnosis {
             elevated: facts.elevated,
             cpu_vendor: facts.cpu_vendor,
             desktop_session: facts.desktop_session,
-            windowed_vms: count_windowed_vms(root),
+            windowed_vms,
         },
         linux: LinuxInput {
             kernel_release: facts.kernel_release.clone(),
             kvm_accessible: facts.kvm_accessible,
             udmabuf_accessible: facts.udmabuf_accessible,
-            display_available: facts.desktop_session,
             vm_max_map_count: facts.vm_max_map_count,
             min_ttl_ms: facts.min_ttl_ms,
             udev_rule_present: facts.udev_rule_present,
@@ -952,7 +939,32 @@ fn diagnose(root: &Path, ram: &str) -> Diagnosis {
             sound_output: facts.sound_output,
             sound_input: facts.sound_input,
         },
-    };
+    }
+}
+
+/// Collects real host facts, probes every ICD manifest, then adds the
+/// bundle's own checks. Returns the GPU choice along with the report.
+fn diagnose(root: &Path, ram: &str) -> Diagnosis {
+    let os = HostOs::current();
+    let engine = cli::check(root, cli::Mode::Check);
+    let tools = engine.as_ref().ok().map(|value| value.engine_id.clone());
+    let ctl = tools.as_ref().map(|id| tool(root, id, Tool::ReimsCtl));
+    let gpu = gpu_probe::probe(ctl.as_deref());
+    let facts = host_facts::collect(root);
+    // On Windows this probes WHPX through PowerShell: do it once here, not
+    // on every rendered frame. Calling it from `view()` froze the app.
+    let planned_memory = ram.trim().parse::<u64>().ok();
+    let fixes = host_setup::fixes(os, planned_memory.unwrap_or(DEFAULT_RAM_MIB));
+    let auto_gpu = gpu.best();
+    let available_memory_mib = available_memory_mib();
+    let input = preflight_input(
+        os,
+        &facts,
+        &gpu,
+        planned_memory,
+        available_memory_mib,
+        count_windowed_vms(root),
+    );
     let mut report = PreflightDoctor.check(&input);
     if gpu.answered
         && let Some(finding) = report
@@ -1243,7 +1255,7 @@ fn snapshot_vm(img: &Path, disk: &Path, tag: &str) -> AppResult<String> {
     } else {
         Err(AppError::Task(format!(
             "qemu-img snapshot failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            output::stderr(&output)
         )))
     }
 }
@@ -1471,9 +1483,7 @@ fn save_settings(studio: &Studio) -> AppResult<()> {
     settings.qmp_port = ports.qmp;
     settings.gpu_select = studio.gpu_select.trim().to_owned();
     settings.validate()?;
-    let text = toml::to_string(&settings)?;
-    fsutil::write_atomic(&studio.portable_root.join("settings.toml"), text.as_bytes())
-        .map_err(AppError::io)
+    fsutil::write_toml(&studio.portable_root.join("settings.toml"), &settings)
 }
 
 /// Human progress line for a toast, e.g. `42% · 1 MiB / 3 MiB`.
@@ -1561,8 +1571,7 @@ fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
 
     let vm_dir = job.root.join("vms").join(&config.name);
     std::fs::create_dir_all(&vm_dir).map_err(AppError::io)?;
-    let config_text = toml::to_string(&config)?;
-    fsutil::write_atomic(&vm_dir.join("vm.toml"), config_text.as_bytes()).map_err(AppError::io)?;
+    fsutil::write_toml(&vm_dir.join("vm.toml"), &config)?;
     // The bridge token is written here so the install step can inject it into
     // the guest LaunchAgent later.
     std::fs::write(vm_dir.join("bridge.token"), job.token.as_bytes()).map_err(AppError::io)?;
@@ -1730,7 +1739,7 @@ fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> AppResult<()
         if !output.status.success() {
             return Err(AppError::Task(format!(
                 "reims-util opencore failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                output::stderr(&output)
             )));
         }
         // The adapter resolves OVMF_CODE.fd inside the engine bundle.
@@ -1764,7 +1773,7 @@ fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> AppResult<()
         if !output.status.success() {
             return Err(AppError::Task(format!(
                 "cannot create system disk: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                output::stderr(&output)
             )));
         }
     } else {
@@ -1850,8 +1859,7 @@ fn set_vm_settings(studio: &mut Studio, installer_attached: Option<bool>) -> App
         config.installer_attached = value;
     }
     config.validate()?;
-    let text = toml::to_string(&config)?;
-    fsutil::write_atomic(&path, text.as_bytes()).map_err(AppError::io)?;
+    fsutil::write_toml(&path, &config)?;
     studio.vm_config = Some(config);
     Ok(())
 }
@@ -1977,6 +1985,67 @@ struct InstallerJob<'a> {
     total: &'a AtomicU64,
 }
 
+/// Runs `reims-util --json` to completion, forwarding progress and returning
+/// the image path from its final `done` event.
+fn run_with_progress(
+    command: &mut Command,
+    done: &AtomicU64,
+    total: &AtomicU64,
+) -> Result<PathBuf, String> {
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot run reims-util: {error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| String::from("cannot read reims-util progress"))?;
+    let mut image = None;
+    let mut failure = None;
+    for line in std::io::BufReader::new(stdout).lines() {
+        let line = line.map_err(|error| format!("cannot read reims-util output: {error}"))?;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        match value.get("event").and_then(serde_json::Value::as_str) {
+            Some("progress") => {
+                if let Some(value) = value.get("done").and_then(serde_json::Value::as_u64) {
+                    done.store(value, Ordering::Relaxed);
+                }
+                if let Some(value) = value.get("total").and_then(serde_json::Value::as_u64) {
+                    total.store(value, Ordering::Relaxed);
+                }
+            }
+            Some("done") => {
+                image = value
+                    .get("result")
+                    .and_then(|result| result.get("image"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(PathBuf::from);
+            }
+            Some("error") => {
+                failure = value
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+            }
+            _ => {}
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|error| format!("cannot wait for reims-util: {error}"))?;
+    if let Some(message) = failure {
+        return Err(message);
+    }
+    if !status.success() {
+        return Err(format!("reims-util exited with {status}"));
+    }
+    image.ok_or_else(|| String::from("reims-util produced no installer image"))
+}
+
 fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String> {
     let InstallerJob {
         util,
@@ -2022,61 +2091,7 @@ fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String> {
             .args([subcommand, requested])
             .arg("-o")
             .arg(installers);
-        command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("cannot run reims-util: {error}"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| String::from("cannot read reims-util progress"))?;
-        let mut image = None;
-        let mut failure = None;
-        for line in std::io::BufReader::new(stdout).lines() {
-            let line = line.map_err(|error| format!("cannot read reims-util output: {error}"))?;
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            match value.get("event").and_then(|event| event.as_str()) {
-                Some("progress") => {
-                    if let Some(value) = value.get("done").and_then(|v| v.as_u64()) {
-                        done.store(value, Ordering::Relaxed);
-                    }
-                    if let Some(value) = value.get("total").and_then(|v| v.as_u64()) {
-                        total.store(value, Ordering::Relaxed);
-                    }
-                }
-                Some("done") => {
-                    image = value
-                        .get("result")
-                        .and_then(|result| result.get("image"))
-                        .and_then(|path| path.as_str())
-                        .map(PathBuf::from);
-                }
-                Some("error") => {
-                    failure = value
-                        .get("message")
-                        .and_then(|message| message.as_str())
-                        .map(str::to_owned);
-                }
-                _ => {}
-            }
-        }
-        let status = child
-            .wait()
-            .map_err(|error| format!("cannot wait for reims-util: {error}"))?;
-        if let Some(message) = failure {
-            return Err(message);
-        }
-        if !status.success() {
-            return Err(format!("reims-util exited with {status}"));
-        }
-        let Some(path) = image else {
-            return Err(String::from("reims-util produced no installer image"));
-        };
-        path
+        run_with_progress(&mut command, done, total)?
     };
     if !source.is_file() {
         return Err(format!("installer image not found: {}", source.display()));
@@ -2095,7 +2110,7 @@ fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String> {
         if !result.status.success() {
             return Err(format!(
                 "installer conversion failed: {}",
-                String::from_utf8_lossy(&result.stderr).trim()
+                output::stderr(&result)
             ));
         }
     } else {

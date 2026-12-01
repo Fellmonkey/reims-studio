@@ -185,6 +185,25 @@ mod tests {
     }
 
     #[test]
+    fn verify_rejects_corrupted_and_accepts_uppercase_digest() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("engine.tar.zst");
+        std::fs::write(&path, b"engine payload").expect("write archive");
+        let digest = sha256_file(&path).expect("digest");
+        let upper = digest.to_ascii_uppercase();
+
+        verify_archive(&path, &upper).expect("uppercase digest is accepted");
+
+        std::fs::write(&path, b"engine payloae").expect("corrupt archive");
+        for expected in [digest.as_str(), upper.as_str()] {
+            assert!(matches!(
+                verify_archive(&path, expected),
+                Err(EngineError::HashMismatch { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn manifest_fixture_still_validates() {
         let manifest = EngineManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,

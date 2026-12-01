@@ -492,7 +492,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wrong_token_is_unauthorized() {
+    async fn wrong_token_is_unauthorized() {
         let fixture = fixture().await;
         let response = request(
             fixture.address,
@@ -542,7 +542,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_oversized_body_is_refused_before_reading() {
+    async fn oversized_body_is_rejected() {
         let fixture = fixture().await;
         let raw = format!(
             "POST /clipboard HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nContent-Length: {}\r\n\r\n",
@@ -556,11 +556,21 @@ mod tests {
         fixture.server.abort();
     }
 
+    /// Boundary units of the two string validators: file names from the
+    /// shared contract policy and the `Authorization` header grammar.
     #[test]
-    fn safe_names_come_from_the_contract_policy() {
+    fn safe_name_and_bearer_units() {
         let longest = "a".repeat(255);
         let too_long = "a".repeat(256);
-        for name in ["a", "note.txt", "ВМ-1", longest.as_str()] {
+        let wide_longest = "ä".repeat(127);
+        let wide_too_long = "ä".repeat(128);
+        for name in [
+            "a",
+            "note.txt",
+            "ВМ-1",
+            longest.as_str(),
+            wide_longest.as_str(),
+        ] {
             assert!(is_safe_name(name), "{name:?} should be safe");
         }
         for name in [
@@ -572,14 +582,13 @@ mod tests {
             "a\\b",
             "a\0b",
             "tab\there",
+            "newline\nhere",
             too_long.as_str(),
+            wide_too_long.as_str(),
         ] {
             assert!(!is_safe_name(name), "{name:?} should be unsafe");
         }
-    }
 
-    #[test]
-    fn headers_and_bearer_tokens_are_parsed() {
         assert_eq!(
             header_value("Content-Length: 42\r\nHost: x", "content-length"),
             Some("42")
@@ -587,9 +596,26 @@ mod tests {
         assert_eq!(header_value("Host: x", "content-length"), None);
         assert_eq!(bearer("Authorization: Bearer secret"), Some("secret"));
         assert_eq!(bearer("authorization: Bearer secret"), Some("secret"));
-        assert_eq!(bearer("Authorization: Basic secret"), None);
-        assert_eq!(bearer("Authorization: bearer secret"), None);
-        assert_eq!(bearer("Host: localhost"), None);
+        assert_eq!(bearer("AUTHORIZATION:Bearer secret"), Some("secret"));
+        assert_eq!(
+            bearer("Authorization: Bearer secret extra"),
+            Some("secret extra")
+        );
+        assert_eq!(
+            bearer("Authorization: Bearer first\r\nAuthorization: Bearer second"),
+            Some("first")
+        );
+        for header in [
+            "Authorization: Basic secret",
+            "Authorization: bearer secret",
+            "Authorization: Bearer",
+            "Authorization: Bearer ",
+            "X-Authorization: Bearer secret",
+            "Host: localhost",
+            "",
+        ] {
+            assert_eq!(bearer(header), None, "{header:?} was accepted");
+        }
     }
 
     #[test]

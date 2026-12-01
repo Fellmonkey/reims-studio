@@ -141,4 +141,16 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn recovery_steps_mention_disk_utility() {
+        for phrase in ["Disk Utility", "APFS", "Reinstall macOS"] {
+            assert!(
+                RECOVERY_STEPS.contains(phrase),
+                "the Recovery checklist no longer mentions {phrase:?}"
+            );
+        }
+        assert!(!RECOVERY_STEPS.is_empty());
+        assert!(RECOVERY_NOTE.contains("installer"));
+    }
 }

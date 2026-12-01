@@ -72,6 +72,65 @@ impl Probe {
     }
 }
 
+/// Adds one decoded device line to the probe result.
+///
+/// A repeated `VID:DID` from the same manifest is the case a loader variable
+/// cannot resolve, so it flips `identical_ids` instead of listing the device
+/// twice.
+fn absorb(
+    result: &mut Probe,
+    seen: &mut std::collections::BTreeSet<(u32, u32, PathBuf)>,
+    manifest: &Path,
+    raw: RawGpu,
+) {
+    // `__vulkan-probe` prints no driver_file; the manifest we set is
+    // the one that reached this device, so record it here.
+    let driver_file = if raw.driver_file.as_os_str().is_empty() {
+        manifest.to_path_buf()
+    } else {
+        raw.driver_file
+    };
+    let key = (raw.vendor_id, raw.device_id, driver_file.clone());
+    if !seen.insert(key) {
+        result.identical_ids = true;
+        return;
+    }
+    let file = driver_file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    result.gpus.push(Gpu {
+        label: if raw.past_manifest || file.is_empty() {
+            format!("{} ({})", raw.name, raw.kind)
+        } else {
+            format!("{} ({}, {file})", raw.name, raw.kind)
+        },
+        vendor_id: (raw.vendor_id & 0xffff) as u16,
+        device_id: (raw.device_id & 0xffff) as u16,
+        kind: raw.kind,
+        driver_file: driver_file.to_string_lossy().into_owned(),
+    });
+}
+
+/// Upstream's ranking: discrete before integrated before virtual/other.
+fn rank(kind: &str) -> u8 {
+    match kind {
+        "discrete" => 0,
+        "integrated" => 1,
+        "virtual" => 2,
+        "cpu" => 3,
+        _ => 4,
+    }
+}
+
+fn ranked(mut result: Probe) -> Probe {
+    // An empty probe result is "unknown", not "no GPU": older reims-ctl
+    // binaries may answer without the hidden __vulkan-probe command at all.
+    result.answered = !result.gpus.is_empty();
+    result.gpus.sort_by_key(|gpu| rank(&gpu.kind));
+    result
+}
+
 /// Runs `reims-ctl __vulkan-probe` once per ICD manifest.
 pub fn probe(ctl: Option<&Path>) -> Probe {
     let Some(ctl) = ctl.filter(|path| path.is_file()) else {
@@ -98,47 +157,10 @@ pub fn probe(ctl: Option<&Path>) -> Probe {
             let Ok(raw) = serde_json::from_str::<RawGpu>(line) else {
                 continue;
             };
-            // `__vulkan-probe` prints no driver_file; the manifest we set is
-            // the one that reached this device, so record it here.
-            let driver_file = if raw.driver_file.as_os_str().is_empty() {
-                manifest.clone()
-            } else {
-                raw.driver_file.clone()
-            };
-            let key = (raw.vendor_id, raw.device_id, driver_file.clone());
-            if !seen.insert(key) {
-                result.identical_ids = true;
-                continue;
-            }
-            let file = driver_file
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            result.gpus.push(Gpu {
-                label: if raw.past_manifest || file.is_empty() {
-                    format!("{} ({})", raw.name, raw.kind)
-                } else {
-                    format!("{} ({}, {file})", raw.name, raw.kind)
-                },
-                vendor_id: (raw.vendor_id & 0xffff) as u16,
-                device_id: (raw.device_id & 0xffff) as u16,
-                kind: raw.kind,
-                driver_file: driver_file.to_string_lossy().into_owned(),
-            });
+            absorb(&mut result, &mut seen, &manifest, raw);
         }
     }
-    // An empty probe result is "unknown", not "no GPU": older reims-ctl
-    // binaries may answer without the hidden __vulkan-probe command at all.
-    result.answered = !result.gpus.is_empty();
-    let rank = |kind: &str| match kind {
-        "discrete" => 0,
-        "integrated" => 1,
-        "virtual" => 2,
-        "cpu" => 3,
-        _ => 4,
-    };
-    result.gpus.sort_by_key(|gpu| rank(&gpu.kind));
-    result
+    ranked(result)
 }
 
 /// The manifests the Vulkan loader reads, in its own order.
@@ -205,6 +227,55 @@ mod tests {
         assert!(found.answered, "the probe did not answer");
         assert!(!found.gpus.is_empty(), "no GPU found");
         assert!(found.best().is_some());
+    }
+
+    fn probe_lines(lines: &[&str]) -> Probe {
+        let manifest = Path::new("/icd/nvidia.json");
+        let mut result = Probe::default();
+        let mut seen = std::collections::BTreeSet::new();
+        for line in lines {
+            let raw: RawGpu = serde_json::from_str(line).expect("probe line");
+            absorb(&mut result, &mut seen, manifest, raw);
+        }
+        ranked(result)
+    }
+
+    #[test]
+    fn probe_ranks_discrete_first() {
+        let probe = probe_lines(&[
+            r#"{"name":"UHD 630","vendor_id":32902,"device_id":39877,"kind":"integrated"}"#,
+            r#"{"name":"Lavapipe","vendor_id":65535,"device_id":1,"kind":"cpu"}"#,
+            r#"{"name":"Virtio","vendor_id":5140,"device_id":2,"kind":"virtual"}"#,
+            r#"{"name":"RTX 3090","vendor_id":4318,"device_id":8708,"kind":"discrete"}"#,
+            r#"{"name":"Mystery","vendor_id":1,"device_id":3,"kind":"other"}"#,
+            r#"{"name":"No kind","vendor_id":2,"device_id":4}"#,
+        ]);
+        let kinds: Vec<&str> = probe.gpus.iter().map(|gpu| gpu.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["discrete", "integrated", "virtual", "cpu", "other", ""]
+        );
+        assert!(probe.answered);
+        let best = probe.best().expect("best GPU");
+        assert_eq!((best.vendor_id, best.device_id), (0x10de, 0x2204));
+        assert!(best.driver_file.ends_with("nvidia.json"));
+    }
+
+    #[test]
+    fn identical_ids_are_detected() {
+        let duplicated =
+            r#"{"name":"RTX 3090","vendor_id":4318,"device_id":8708,"kind":"discrete"}"#;
+        let probe = probe_lines(&[duplicated, duplicated]);
+        assert!(probe.identical_ids);
+        assert_eq!(probe.gpus.len(), 1);
+        assert!(probe.answered);
+
+        let distinct = probe_lines(&[
+            duplicated,
+            r#"{"name":"UHD 630","vendor_id":32902,"device_id":39877,"kind":"integrated"}"#,
+        ]);
+        assert!(!distinct.identical_ids);
+        assert_eq!(distinct.gpus.len(), 2);
     }
 
     #[test]

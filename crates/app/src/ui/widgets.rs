@@ -5,7 +5,7 @@
 
 use iced::widget::{column, row, text};
 use iced::{Length, Theme};
-use reims_platform::preflight::{Finding, Level};
+use reims_platform::{Finding, Level};
 use shadcn_iced::button as si_button;
 use shadcn_iced::prelude::{dialog, input};
 

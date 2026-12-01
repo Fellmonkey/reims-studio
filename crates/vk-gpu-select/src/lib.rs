@@ -118,9 +118,15 @@ pub fn parse_device_select(value: &str) -> Option<(u32, u32)> {
     Some((vendor, device))
 }
 
+/// Name of the environment variable that carries the target device.
+const DEVICE_SELECT_VARIABLE: &str = "REIMS_GPU_SELECT";
+
+fn selected_ids_from(lookup: impl Fn(&str) -> Option<String>) -> Option<(u32, u32)> {
+    parse_device_select(&lookup(DEVICE_SELECT_VARIABLE)?)
+}
+
 fn selected_ids() -> Option<(u32, u32)> {
-    let value = std::env::var("REIMS_GPU_SELECT").ok()?;
-    parse_device_select(&value)
+    selected_ids_from(|name| std::env::var(name).ok())
 }
 
 /// Returns the index of the device matching `target`.
@@ -163,13 +169,21 @@ extern "system" fn vkNegotiateLoaderLayerInterfaceVersion(
     }
     // SAFETY: the loader passes a writable pointer to its interface structure.
     unsafe {
+        // A loader version of 0 was never negotiated, so the layer cannot
+        // know which interface to provide. Newer loaders are negotiated down
+        // to the highest version this layer implements.
+        let loader_version = (*interface).loader_layer_interface_version;
+        if loader_version == 0 {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         let next = (*interface).get_instance_proc_addr;
         if let Some(next) = next {
             store_next_proc_addr(next);
         }
         (*interface).function = 0;
         (*interface).next = std::ptr::null_mut();
-        (*interface).loader_layer_interface_version = LOADER_LAYER_INTERFACE_VERSION;
+        (*interface).loader_layer_interface_version =
+            loader_version.min(LOADER_LAYER_INTERFACE_VERSION);
         (*interface).get_instance_proc_addr = Some(vkGetInstanceProcAddr);
         (*interface).get_device_proc_addr = None;
         (*interface).get_physical_device_proc_addr = None;
@@ -334,6 +348,48 @@ mod tests {
         let devices = [(0x8086, 0x9bc5), (0x10de, 0x2484), (0x10de, 0x2484)];
         assert_eq!(selected_index(&devices, (0x10de, 0x2484)), Some(1));
         assert_eq!(selected_index(&devices, (0x1002, 0x73bf)), None);
+    }
+
+    #[test]
+    fn device_select_env_is_parsed() {
+        let real = |name: &str| (name == DEVICE_SELECT_VARIABLE).then(|| String::from("10de:2484"));
+        assert_eq!(selected_ids_from(real), Some((0x10de, 0x2484)));
+        // A value stored under any other name is ignored.
+        assert_eq!(
+            selected_ids_from(|name| (name != DEVICE_SELECT_VARIABLE).then(|| String::from("0:0"))),
+            None
+        );
+        assert_eq!(
+            selected_ids_from(|name| (name == DEVICE_SELECT_VARIABLE).then(|| String::from("x"))),
+            None
+        );
+        assert_eq!(selected_ids_from(|_| None), None);
+    }
+
+    fn negotiate(version: u32) -> (i32, u32) {
+        let mut interface = VkNegotiateLayerInterface {
+            function: 0,
+            next: std::ptr::null_mut(),
+            loader_layer_interface_version: version,
+            get_instance_proc_addr: None,
+            get_device_proc_addr: None,
+            get_physical_device_proc_addr: None,
+        };
+        let result = vkNegotiateLoaderLayerInterfaceVersion(&mut interface);
+        (result, interface.loader_layer_interface_version)
+    }
+
+    #[test]
+    fn negotiation_accepts_v1_and_v2_and_rejects_unknown() {
+        assert_eq!(negotiate(1), (VK_SUCCESS, 1));
+        assert_eq!(negotiate(2), (VK_SUCCESS, 2));
+        assert_eq!(negotiate(0), (VK_ERROR_INITIALIZATION_FAILED, 0));
+        assert_eq!(negotiate(3), (VK_SUCCESS, 2));
+        assert_eq!(negotiate(u32::MAX), (VK_SUCCESS, 2));
+        assert_eq!(
+            vkNegotiateLoaderLayerInterfaceVersion(std::ptr::null_mut()),
+            VK_ERROR_INITIALIZATION_FAILED
+        );
     }
 
     #[test]

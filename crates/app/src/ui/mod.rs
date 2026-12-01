@@ -164,11 +164,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn appearance_round_trips_and_tolerates_extra_keys() {
+    fn load_theme_defaults_to_dark() {
         let directory = tempfile::tempdir().expect("temp dir");
         assert_eq!(load_theme(directory.path()), Mode::Dark);
+
+        let settings = directory.path().join("ui_settings.toml");
+        std::fs::write(&settings, "theme = \"sepia\"\n").expect("write fixture");
+        assert_eq!(load_theme(directory.path()), Mode::Dark);
+
+        std::fs::write(&settings, "this is not toml [").expect("write fixture");
+        assert_eq!(load_theme(directory.path()), Mode::Dark);
+    }
+
+    #[test]
+    fn theme_round_trips_through_ui_settings_toml() {
+        let directory = tempfile::tempdir().expect("temp dir");
         save_theme(directory.path(), Mode::Light).expect("save theme");
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("ui_settings.toml")).expect("read"),
+            "theme = \"light\"\n"
+        );
         assert_eq!(load_theme(directory.path()), Mode::Light);
+
+        save_theme(directory.path(), Mode::Dark).expect("save theme");
+        assert_eq!(load_theme(directory.path()), Mode::Dark);
+
         std::fs::write(
             directory.path().join("ui_settings.toml"),
             "theme = \"light\"\nlast_page = \"dashboard\"\n",

@@ -5,9 +5,13 @@
 
 use std::path::Path;
 
-use reims_core::contracts::VmConfig;
-
-const ARCHIVE_SHA256: &str = "707748c22ceaddb5a1057403c94a835994a72bbebfbec8bca82c0beb00fa8313";
+const SETTINGS: &str = include_str!("../../../scripts/fixtures/e2e/settings.toml");
+const VM: &str = include_str!("../../../scripts/fixtures/e2e/vm.toml");
+const INDEX: &str = include_str!("../../../scripts/fixtures/e2e/index.json");
+const MANIFEST: &str = include_str!("../../../scripts/fixtures/e2e/manifest.json");
+const ARCHIVE: &[u8] = include_bytes!("../../../scripts/fixtures/e2e/archive.bin");
+const ARCHIVE_URL: &str = "https://example.invalid/engine.tar.zst";
+const SUPPORTED_MACOS_RANGE: &str = "26.4+";
 
 fn engine_id() -> String {
     if cfg!(windows) {
@@ -28,50 +32,28 @@ fn write(path: &Path, content: &[u8]) {
     std::fs::write(path, content).expect("write fixture");
 }
 
+fn render(template: &str, digest: &str) -> String {
+    template
+        .replace("__ENGINE_ID__", &engine_id())
+        .replace("__OS__", os_name())
+        .replace("__ARCHIVE_SHA256__", digest)
+        .replace("__ARCHIVE_SIZE__", &ARCHIVE.len().to_string())
+        .replace("__ARCHIVE_URL__", ARCHIVE_URL)
+        .replace("__SUPPORTED_MACOS_RANGE__", SUPPORTED_MACOS_RANGE)
+}
+
 fn fixture(root: &Path) {
     let id = engine_id();
-    write(
-        &root.join("settings.toml"),
-        b"schema_version = 1\nchannel = \"development\"\nbridge_port = 8080\nqmp_port = 4444\n",
-    );
-    write(
-        &root.join("index.json"),
-        format!(
-            r#"{{"schema_version":1,"engines":[{{"engine_id":"{id}","os":"{}","channel":"development","abi_version":1,"archive_sha256":"{ARCHIVE_SHA256}","archive_size":14,"url":"https://example.invalid/engine.tar.zst","supported_macos_range":"26.4+"}}]}}"#,
-            os_name()
-        )
-        .as_bytes(),
-    );
+    let archive = root.join("cache").join(format!("{id}.tar.zst"));
+    write(&root.join("settings.toml"), SETTINGS.as_bytes());
+    write(&root.join("vms/macos-tahoe/vm.toml"), VM.as_bytes());
+    write(&archive, ARCHIVE);
+    let digest = reims_engine_mgr::sha256_file(&archive).expect("hash fixture archive");
+    write(&root.join("index.json"), render(INDEX, &digest).as_bytes());
     write(
         &root.join("engines").join(&id).join("manifest.json"),
-        format!(
-            r#"{{
-  "schema_version": 1,
-  "abi_version": 1,
-  "engine_id": "{id}",
-  "os": "{}",
-  "channel": "development",
-  "source_revision": "e2e",
-  "qemu_revision": "e2e",
-  "rom_filename": "ReimsGraphics.rom",
-  "video_prop_name": "video-disable",
-  "ovmf_code_size": 2097152,
-  "supported_macos_range": "26.4+",
-  "va_driver_name": null,
-  "va_drivers_relpath": null,
-  "files": {{}},
-  "guest_kexts": []
-}}"#,
-            os_name()
-        )
-        .as_bytes(),
+        render(MANIFEST, &digest).as_bytes(),
     );
-    write(
-        &root.join("cache").join(format!("{id}.tar.zst")),
-        b"engine archive",
-    );
-    let vm = toml::to_string(&VmConfig::new("macos-tahoe")).expect("serialize vm config");
-    write(&root.join("vms/macos-tahoe/vm.toml"), vm.as_bytes());
 }
 
 fn run(root: &Path, mode: &str) -> (bool, String) {
@@ -123,4 +105,22 @@ fn e2e_detects_a_corrupted_archive() {
 
     let (ok, output) = run(directory.path(), "--check");
     assert!(ok, "check should not require the archive: {output}");
+}
+
+#[test]
+fn check_rejects_manifest_index_disagreement() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    fixture(directory.path());
+    let manifest = directory
+        .path()
+        .join("engines")
+        .join(engine_id())
+        .join("manifest.json");
+    let raw = std::fs::read_to_string(&manifest).expect("read manifest");
+    std::fs::write(&manifest, raw.replace("\"development\"", "\"master\""))
+        .expect("rewrite manifest");
+
+    let (ok, output) = run(directory.path(), "--check");
+    assert!(!ok, "mismatched manifest was accepted: {output}");
+    assert!(output.contains("manifest channel master != index development"));
 }

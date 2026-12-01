@@ -7,7 +7,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use reims_core::contracts::ContractError;
+use reims_core::prelude::ContractError;
 
 /// Result alias used by the launcher's fallible helpers.
 pub(crate) type AppResult<T> = Result<T, AppError>;

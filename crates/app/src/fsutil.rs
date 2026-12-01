@@ -6,6 +6,18 @@
 use std::io::{Error, ErrorKind, Write};
 use std::path::Path;
 
+use crate::error::{AppError, AppResult};
+
+/// Serializes `value` as TOML and replaces `path` atomically.
+///
+/// # Errors
+///
+/// Returns the serialization or atomic-write failure.
+pub(crate) fn write_toml<T: serde::Serialize>(path: &Path, value: &T) -> AppResult<()> {
+    let text = toml::to_string(value)?;
+    write_atomic(path, text.as_bytes()).map_err(AppError::io)
+}
+
 /// Replaces `path` with `contents`, leaving the old file intact on failure.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let name = path

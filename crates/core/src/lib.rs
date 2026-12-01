@@ -30,8 +30,9 @@ pub use error::IoError;
 /// detail: moving `contracts::VmConfig` does not touch every call site.
 pub mod prelude {
     pub use crate::contracts::{
-        ContractError, EngineIndex, EngineManifest, EngineRelease, HostOs, HostProfile, Settings,
-        SignatureCatalog, SmbiosConfig, VmConfig, load_json, load_toml, parse_json, parse_toml,
+        Channel, ContractError, CpuVendor, EngineIndex, EngineManifest, EngineRelease, HostOs,
+        HostProfile, Settings, SignatureCatalog, SmbiosConfig, Validate, VmConfig, load_json,
+        load_toml, parse_json, parse_toml,
     };
     pub use crate::error::IoError;
     pub use crate::log::LogBuffer;

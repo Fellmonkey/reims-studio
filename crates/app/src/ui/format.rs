@@ -4,7 +4,7 @@
 //! matching on that state themselves, so the same wording cannot drift between
 //! the dashboard, the wizard and the settings screen.
 
-use reims_platform::preflight::{Level, PreflightReport};
+use reims_platform::{Level, PreflightReport};
 
 use crate::InstallerState;
 use crate::ui::theme::Tone;
@@ -69,7 +69,7 @@ pub(crate) fn maybe<'a>(element: Option<Ui<'a>>) -> Ui<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reims_platform::preflight::{Finding, GpuSelection};
+    use reims_platform::{Finding, GpuSelection};
 
     fn report(levels: &[Level]) -> PreflightReport {
         PreflightReport {

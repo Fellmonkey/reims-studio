@@ -6,7 +6,8 @@
 use std::path::Path;
 use std::process::Command;
 
-use reims_core::contracts::HostOs;
+use reims_core::prelude::HostOs;
+use reims_platform::map_count_target;
 
 use crate::host_facts;
 
@@ -44,13 +45,6 @@ const UDEV_FILE: &str = "/etc/udev/rules.d/70-reims-ctl-usb.rules";
 pub const MIN_TTL_FILE: &str = "/sys/kernel/mm/lru_gen/min_ttl_ms";
 const MIN_TTL_TMPFILES: &str = "w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0";
 
-/// The `vm.max_map_count` at which an NVIDIA GPU stops copying a guest of
-/// `memory_mib`, and the power-of-two value to raise it to (upstream's rule).
-pub fn map_count_target(memory_mib: u64) -> (u64, u64) {
-    let want = memory_mib.saturating_mul(256).saturating_add(24_576);
-    (want, want.next_power_of_two().max(1 << 20))
-}
-
 /// Host fixes for this OS, in the order the upstream scripts handle them.
 pub fn fixes(os: HostOs, memory_mib: u64) -> Vec<HostFix> {
     match os {
@@ -73,12 +67,7 @@ fn whpx_fix() -> HostFix {
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .and_then(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .parse::<u32>()
-                .ok()
-        });
+        .and_then(|output| crate::output::stdout(&output).parse::<u32>().ok());
     let done = state == Some(1);
     // Only this step is elevated; Windows asks for administrator rights and
     // the feature takes effect at the next restart.
@@ -101,9 +90,35 @@ fn whpx_fix() -> HostFix {
 }
 
 fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
+    linux_fixes_for(memory_mib, &linux_state())
+}
+
+/// Host state the Linux fixes react to, probed once per call.
+struct LinuxState {
+    udmabuf: bool,
+    kvm: bool,
+    maps: u64,
+    min_ttl: u64,
+    udev: bool,
+}
+
+fn linux_state() -> LinuxState {
+    LinuxState {
+        udmabuf: Path::new("/dev/udmabuf").exists(),
+        kvm: std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_ok(),
+        maps: host_facts::read_trim_parse::<u64>("/proc/sys/vm/max_map_count").unwrap_or(0),
+        min_ttl: host_facts::read_trim_parse::<u64>(MIN_TTL_FILE).unwrap_or(0),
+        udev: udev_rule_present(),
+    }
+}
+
+fn linux_fixes_for(memory_mib: u64, state: &LinuxState) -> Vec<HostFix> {
     let mut out = Vec::new();
 
-    let udmabuf_exists = Path::new("/dev/udmabuf").exists();
     out.push(HostFix {
         code: "udmabuf",
         title: String::from("Load udmabuf"),
@@ -113,16 +128,11 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
         command: String::from(
             "modprobe udmabuf && printf 'udmabuf\\n' > /etc/modules-load.d/reims-studio.conf",
         ),
-        done: udmabuf_exists,
+        done: state.udmabuf,
         restart: false,
     });
 
-    let kvm_ok = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/kvm")
-        .is_ok();
-    if !kvm_ok {
+    if !state.kvm {
         out.push(HostFix {
             code: "kvm",
             title: String::from("Add this user to kvm"),
@@ -134,7 +144,7 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
     }
 
     let (want, raise) = map_count_target(memory_mib);
-    let maps = host_facts::read_trim_parse::<u64>("/proc/sys/vm/max_map_count").unwrap_or(0);
+    let maps = state.maps;
     if maps < want {
         out.push(HostFix {
             code: "vm.max_map_count",
@@ -150,7 +160,7 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
         });
     }
 
-    let min_ttl = host_facts::read_trim_parse::<u64>(MIN_TTL_FILE).unwrap_or(0);
+    let min_ttl = state.min_ttl;
     if min_ttl > 0 {
         out.push(HostFix {
             code: "lru_gen min_ttl_ms",
@@ -166,7 +176,7 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
         });
     }
 
-    if !udev_rule_present() {
+    if !state.udev {
         out.push(HostFix {
             code: "usb",
             title: String::from("USB passthrough rule"),
@@ -268,17 +278,12 @@ pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
         .output()
         .map_err(|error| format!("cannot start {}: {error}", fix.title))?;
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        Ok(crate::output::stdout(&output))
     } else {
-        let detail = String::from_utf8_lossy(&output.stderr);
         Err(format!(
             "{} failed: {}",
             fix.title,
-            if detail.trim().is_empty() {
-                format!("exit status {}", output.status)
-            } else {
-                detail.trim().to_owned()
-            }
+            crate::output::detail(&output)
         ))
     }
 }
@@ -298,5 +303,66 @@ mod tests {
         assert_eq!(want, 8192 * 256 + 24_576);
         assert!(raise >= want);
         assert!(raise.is_power_of_two());
+    }
+
+    #[test]
+    fn linux_fixes_emit_expected_commands() {
+        let memory_mib = 8192;
+        let (want, raise) = map_count_target(memory_mib);
+        let broken = LinuxState {
+            udmabuf: false,
+            kvm: false,
+            maps: want - 1,
+            min_ttl: 1_000,
+            udev: false,
+        };
+        let fixes = linux_fixes_for(memory_mib, &broken);
+        let codes: Vec<&str> = fixes.iter().map(|fix| fix.code).collect();
+        assert_eq!(
+            codes,
+            [
+                "udmabuf",
+                "kvm",
+                "vm.max_map_count",
+                "lru_gen min_ttl_ms",
+                "usb"
+            ]
+        );
+        assert!(fixes.iter().all(|fix| !fix.restart));
+        assert!(fixes.iter().all(|fix| !fix.done));
+        assert_eq!(
+            fixes[0].command,
+            "modprobe udmabuf && printf 'udmabuf\\n' > /etc/modules-load.d/reims-studio.conf"
+        );
+        assert_eq!(fixes[1].command, "usermod -aG kvm \"$USER\"");
+        assert_eq!(
+            fixes[2].command,
+            format!(
+                "sysctl -w vm.max_map_count={raise} && printf 'vm.max_map_count={raise}\\n' > /etc/sysctl.d/99-reims-studio.conf"
+            )
+        );
+        assert_eq!(
+            fixes[3].command,
+            "printf 0 > /sys/kernel/mm/lru_gen/min_ttl_ms && printf 'w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0\\n' > /etc/tmpfiles.d/reims-studio-min-ttl.conf"
+        );
+        assert_eq!(
+            fixes[4].command,
+            format!(
+                "printf '# reims-studio: USB devices for VMs\\n%s\\n' '{UDEV_RULE}' > {UDEV_FILE} && udevadm control --reload && udevadm trigger --subsystem-match=usb"
+            )
+        );
+
+        let healthy = LinuxState {
+            udmabuf: true,
+            kvm: true,
+            maps: want,
+            min_ttl: 0,
+            udev: true,
+        };
+        let fixes = linux_fixes_for(memory_mib, &healthy);
+        assert_eq!(fixes.len(), 1);
+        assert_eq!(fixes[0].code, "udmabuf");
+        assert!(fixes[0].done);
+        assert!(!fixes[0].restart);
     }
 }

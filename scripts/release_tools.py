@@ -51,6 +51,13 @@ OS_PREFIXES: dict[str, str] = {"win64": "windows", "linux64": "linux"}
 #: Release-wide engine constants shared by every script (D-9).
 ENGINE_META_FILE = "engine-meta.toml"
 
+#: Values used by the E2E fixtures and local release harnesses (PY-18/PY-24).
+FIXTURE_ARCHIVE_URL = "https://example.invalid/engine.tar.zst"
+FIXTURE_SUPPORTED_MACOS_RANGE = "26.4+"
+
+#: Upstream repository that provides the bundled ``reims-util`` helper.
+REIMS_UTIL_REPO = "https://github.com/steelbrain/reims-util.git"
+
 #: Environment variable that points at an alternative ``engine-meta.toml``.
 ENGINE_META_ENV = "REIMS_ENGINE_META"
 

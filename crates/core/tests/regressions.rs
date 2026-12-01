@@ -78,7 +78,7 @@ fn is_rust_identifier(name: &str) -> bool {
 }
 
 #[test]
-fn regression_registry_is_well_formed() {
+fn every_entry_has_a_matching_test() {
     let path = workspace_root().join("tests/regressions.tsv");
     let raw = std::fs::read_to_string(&path).expect("read regression registry");
     let mut ids = BTreeSet::new();
@@ -117,7 +117,7 @@ fn regression_registry_is_well_formed() {
     let sources = rust_sources();
     // A broken scan would silently pass every row, so pin the scanner itself.
     assert!(
-        defining_source(&sources, "regression_registry_is_well_formed").is_some(),
+        defining_source(&sources, "every_entry_has_a_matching_test").is_some(),
         "the source scan found {} files and missed this test",
         sources.len()
     );

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "abi_version": 1,
+  "engine_id": "__ENGINE_ID__",
+  "os": "__OS__",
+  "channel": "development",
+  "source_revision": "e2e",
+  "qemu_revision": "e2e",
+  "rom_filename": "ReimsGraphics.rom",
+  "video_prop_name": "video-disable",
+  "ovmf_code_size": 2097152,
+  "supported_macos_range": "__SUPPORTED_MACOS_RANGE__",
+  "va_driver_name": null,
+  "va_drivers_relpath": null,
+  "files": {},
+  "guest_kexts": []
+}

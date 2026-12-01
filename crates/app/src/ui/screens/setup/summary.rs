@@ -6,7 +6,7 @@ use crate::ui::{Ui, format, tokens, widgets};
 use crate::{Studio, selected};
 use iced::Theme;
 use iced::widget::{column, row};
-use reims_platform::preflight::Level;
+use reims_platform::Level;
 
 /// One row of the summary card, in display order.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -19,15 +19,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         );
     }
     let engine_items = widgets::choice_list(
-        studio.engines.iter().map(|engine| {
-            format!(
-                "{} · {} · {} · macOS {}",
-                engine.engine_id,
-                engine.channel,
-                format::bytes(engine.archive_size),
-                engine.supported_macos_range
-            )
-        }),
+        studio.engines.iter().map(catalog::line),
         studio.selected_engine,
         Message::SelectEngine,
     );

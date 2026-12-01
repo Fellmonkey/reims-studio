@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 import shutil
 import subprocess
@@ -17,7 +16,13 @@ import sys
 import time
 from pathlib import Path
 
-ARCHIVE_BYTES = b"engine archive"
+from release_tools import (
+    FIXTURE_ARCHIVE_URL,
+    FIXTURE_SUPPORTED_MACOS_RANGE,
+)
+
+FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "e2e"
+ARCHIVE_BYTES = (FIXTURE_DIR / "archive.bin").read_bytes()
 
 
 def engine_id(host_os: str) -> str:
@@ -40,61 +45,42 @@ def write(path: Path, content: bytes) -> None:
     path.write_bytes(content)
 
 
+def fixture(name: str) -> bytes:
+    """Reads a fixture shared with ``crates/app/tests/e2e.rs``."""
+    return (FIXTURE_DIR / name).read_bytes()
+
+
+def render_fixture(name: str, *, engine: str, host: str, digest: str) -> bytes:
+    text = (FIXTURE_DIR / name).read_text(encoding="utf-8")
+    replacements = {
+        "__ENGINE_ID__": engine,
+        "__OS__": host,
+        "__ARCHIVE_SHA256__": digest,
+        "__ARCHIVE_SIZE__": str(len(ARCHIVE_BYTES)),
+        "__ARCHIVE_URL__": FIXTURE_ARCHIVE_URL,
+        "__SUPPORTED_MACOS_RANGE__": FIXTURE_SUPPORTED_MACOS_RANGE,
+    }
+    for placeholder, value in replacements.items():
+        text = text.replace(placeholder, value)
+    return text.encode()
+
+
 def write_initial_state(root: Path) -> None:
-    write(
-        root / "settings.toml",
-        b'schema_version = 1\nchannel = "development"\nbridge_port = 8080\nqmp_port = 4444\n',
-    )
-    write(
-        root / "vms/macos-tahoe/vm.toml",
-        b'schema_version = 1\nname = "macos-tahoe"\nram_mib = 8192\nvcpus = 4\n'
-        b'disk_bus = "nvme"\ninstaller_attached = false\ngraphics = "reims"\n'
-        b'audio = true\nverbose = false\nresolution = { width = 1920, height = 1080 }\n'
-        b'hidpi = "1x"\nmac = "52:54:00:11:22:33"\nusb_devices = []\n'
-        b'scan_policy = 983299\n',
-    )
+    write(root / "settings.toml", fixture("settings.toml"))
+    write(root / "vms/macos-tahoe/vm.toml", fixture("vm.toml"))
 
 
 def write_build_result(root: Path, host: str) -> str:
     engine = engine_id(host)
-    manifest = {
-        "schema_version": 1,
-        "abi_version": 1,
-        "engine_id": engine,
-        "os": host,
-        "channel": "development",
-        "source_revision": "local-e2e",
-        "qemu_revision": "local-e2e",
-        "rom_filename": "ReimsGraphics.rom",
-        "video_prop_name": "video-disable",
-        "ovmf_code_size": 2097152,
-        "supported_macos_range": "26.4+",
-        "va_driver_name": None,
-        "va_drivers_relpath": None,
-        "files": {},
-        "guest_kexts": [],
-    }
     digest = hashlib.sha256(ARCHIVE_BYTES).hexdigest()
-    index = {
-        "schema_version": 1,
-        "engines": [
-            {
-                "engine_id": engine,
-                "os": host,
-                "channel": "development",
-                "abi_version": 1,
-                "archive_sha256": digest,
-                "archive_size": len(ARCHIVE_BYTES),
-                "url": "https://example.invalid/engine.tar.zst",
-                "supported_macos_range": "26.4+",
-            }
-        ],
-    }
     write(
         root / f"engines/{engine}/manifest.json",
-        (json.dumps(manifest, indent=2) + "\n").encode(),
+        render_fixture("manifest.json", engine=engine, host=host, digest=digest),
     )
-    write(root / "index.json", (json.dumps(index, indent=2) + "\n").encode())
+    write(
+        root / "index.json",
+        render_fixture("index.json", engine=engine, host=host, digest=digest),
+    )
     write(root / f"cache/{engine}.tar.zst", ARCHIVE_BYTES)
     return engine
 

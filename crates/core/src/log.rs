@@ -209,6 +209,47 @@ mod tests {
     }
 
     #[test]
+    fn clear_and_empty() {
+        let mut buffer = LogBuffer::new(4);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.len(), 0);
+        assert_eq!(buffer.page(0, 4), "");
+
+        buffer.push("one");
+        buffer.push("two");
+        assert!(!buffer.is_empty());
+        assert_eq!(buffer.len(), 2);
+
+        buffer.clear();
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.len(), 0);
+        assert_eq!(buffer.page(0, 4), "");
+
+        buffer.push("three");
+        assert_eq!(buffer.page(0, 4), "three");
+    }
+
+    #[test]
+    fn rotation_preserves_content_and_drops_oldest() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = dir.path().join("session.log");
+        for content in [b"one".as_slice(), b"two".as_slice(), b"three".as_slice()] {
+            std::fs::write(&log, content).expect("write log");
+            assert!(rotate_if_needed(&log, 1, 2).expect("rotate"));
+        }
+        assert_eq!(
+            std::fs::read(numbered(&log, 1)).expect("newest rotated file"),
+            b"three"
+        );
+        assert_eq!(
+            std::fs::read(numbered(&log, 2)).expect("older rotated file"),
+            b"two"
+        );
+        assert!(!numbered(&log, 3).exists());
+        assert_eq!(std::fs::read(&log).expect("current log"), b"");
+    }
+
+    #[test]
     fn rotation_keeps_the_configured_number_of_files() {
         let dir = tempfile::tempdir().expect("temp dir");
         let log = dir.path().join("session.log");

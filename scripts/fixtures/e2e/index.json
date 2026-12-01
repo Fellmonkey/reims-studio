@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "engines": [
+    {
+      "engine_id": "__ENGINE_ID__",
+      "os": "__OS__",
+      "channel": "development",
+      "abi_version": 1,
+      "archive_sha256": "__ARCHIVE_SHA256__",
+      "archive_size": __ARCHIVE_SIZE__,
+      "url": "__ARCHIVE_URL__",
+      "supported_macos_range": "__SUPPORTED_MACOS_RANGE__"
+    }
+  ]
+}

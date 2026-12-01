@@ -25,7 +25,7 @@ use shadcn_iced::{
     separator, tokens,
 };
 
-use reims_platform::preflight::Level;
+use reims_platform::Level;
 
 use crate::ActionFeedback;
 use crate::ui::Ui;
@@ -339,6 +339,22 @@ mod tests {
         assert_eq!(Notice::with_tone(Tone::Success, "a"), Notice::success("a"));
         assert_eq!(Notice::with_tone(Tone::Warning, "a"), Notice::warning("a"));
         assert_eq!(Notice::with_tone(Tone::Error, "a"), Notice::error("a"));
+    }
+
+    #[test]
+    fn shortened_ellipsis() {
+        assert_eq!(shortened("", 10), "");
+        assert_eq!(shortened("short", 5), "short");
+        assert_eq!(shortened("longer", 5), "long…");
+        assert_eq!(shortened("ab", 1), "…");
+        assert_eq!(shortened("a", 1), "a");
+        assert_eq!(shortened("anything", 0), "…");
+        // The limit counts characters, not bytes.
+        assert_eq!(shortened("ВМ-1", 3), "ВМ…");
+        let full = shortened(&"x".repeat(72), 72);
+        assert_eq!(full.chars().count(), 72);
+        assert!(!full.ends_with('…'));
+        assert_eq!(shortened(&"x".repeat(73), 72).chars().count(), 72);
     }
 
     #[test]

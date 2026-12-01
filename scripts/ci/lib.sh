@@ -14,6 +14,9 @@
 _REIMS_CI_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 _REIMS_CI_REPO_ROOT="$(cd -- "${_REIMS_CI_LIB_DIR}/../.." >/dev/null 2>&1 && pwd)"
 
+#: Upstream repository that provides the bundled reims-util helper (PY-24).
+REIMS_UTIL_REPO="${REIMS_UTIL_REPO:-https://github.com/steelbrain/reims-util.git}"
+
 # Prints the repository root (the directory containing Cargo.toml).
 repo_root() {
   printf '%s\n' "${REIMS_REPO_ROOT:-${_REIMS_CI_REPO_ROOT}}"

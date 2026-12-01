@@ -19,11 +19,20 @@ from release_tools import ReleaseError, atomic_write_json, load_engine_meta, run
 
 
 def kext_names(value: Any) -> list[str]:
-    """Collect kext names from any shape of upstream set.toml."""
+    """Collect safe relative kext paths from any shape of upstream set.toml."""
     found: list[str] = []
     if isinstance(value, str):
         if ".kext" in value:
-            found.append(value.replace("\\", "/"))
+            path = value.replace("\\", "/")
+            parts = path.split("/")
+            if (
+                not path.startswith("/")
+                and ":" not in parts[0]
+                and all(part not in ("", ".", "..") for part in parts)
+            ):
+                found.append(path)
+            else:
+                raise ReleaseError(f"unsafe kext path in set.toml: {value!r}")
     elif isinstance(value, dict):
         for item in value.values():
             found.extend(kext_names(item))

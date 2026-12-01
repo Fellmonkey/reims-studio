@@ -7,10 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::fsutil;
-use reims_core::contracts::{
-    Channel, EngineIndex, EngineRelease, HostOs, Validate, load_json, parse_json,
+use reims_core::prelude::{
+    Channel, EngineIndex, EngineRelease, HostOs, Validate, load_json, parse_json, size,
 };
-use reims_core::units::size;
 use reims_engine_mgr::{engine_dir, unpack_tar_zst, verify_archive};
 
 /// Release download root; each channel publishes `engines-<channel>/index.json`.
@@ -35,25 +34,18 @@ pub fn load(path: &Path) -> Result<Vec<EngineRelease>, String> {
 /// Returns a network, size or contract error; callers fall back to [`load`].
 pub fn fetch(root: &Path, channel: Channel) -> Result<Vec<EngineRelease>, String> {
     let index_url = index_url(channel);
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(crate::constants::INDEX_TIMEOUT))
-        .https_only(true)
-        .build();
-    let agent: ureq::Agent = config.into();
-    let raw = agent
-        .get(&index_url)
-        .call()
-        .map_err(|error| format!("download failed: {error}"))?
-        .body_mut()
-        .read_to_string()
-        .map_err(|error| format!("read failed: {error}"))?;
+    let raw = crate::http::get_with_retry(&index_url, crate::constants::INDEX_TIMEOUT)?;
+    let index = parse_index(&raw)?;
+    cache(root, raw.as_bytes())?;
+    host_engines(index)
+}
+
+/// Rejects an implausibly large body before parsing the release index contract.
+fn parse_index(raw: &str) -> Result<EngineIndex, String> {
     if raw.len() > MAX_INDEX_BYTES {
         return Err(String::from("release index is too large"));
     }
-    let index: EngineIndex =
-        parse_json(&raw, Path::new("release/index.json")).map_err(|error| error.to_string())?;
-    cache(root, raw.as_bytes())?;
-    host_engines(index)
+    parse_json(raw, Path::new("release/index.json")).map_err(|error| error.to_string())
 }
 
 /// Release asset for a channel; tags are published as `engines-<channel>`.
@@ -86,19 +78,34 @@ pub fn install_with_cancel(
     let partial = cache.join(format!("{}.tar.zst.part", engine.engine_id));
     let archive = cache.join(format!("{}.tar.zst", engine.engine_id));
 
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(crate::constants::ARCHIVE_TIMEOUT))
-        .https_only(true)
-        .build();
-    let agent: ureq::Agent = config.into();
+    let agent = crate::http::agent(crate::constants::ARCHIVE_TIMEOUT);
     let mut response = agent
         .get(&engine.url)
         .call()
         .map_err(|error| format!("download failed: {error}"))?;
     let mut file = File::create(&partial).map_err(|error| error.to_string())?;
     let mut reader = response.body_mut().as_reader();
-    let mut buffer = [0_u8; 64 * 1024];
     downloaded.store(0, Ordering::Relaxed);
+    copy_body(&mut reader, &mut file, &downloaded, &cancel)?;
+    drop(file);
+
+    verify_archive(&partial, &engine.archive_sha256).map_err(|error| error.to_string())?;
+    std::fs::rename(&partial, &archive).map_err(|error| error.to_string())?;
+    let destination = engine_dir(root, &engine.engine_id);
+    unpack_tar_zst(&archive, &destination).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Copies a response body into `file`, updating progress and honouring cancel.
+///
+/// Bytes already written stay in the partial archive when the caller cancels.
+fn copy_body(
+    reader: &mut impl Read,
+    file: &mut File,
+    downloaded: &AtomicU64,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut buffer = [0_u8; 64 * 1024];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(String::from("cancelled by user"));
@@ -107,19 +114,12 @@ pub fn install_with_cancel(
             .read(&mut buffer)
             .map_err(|error| format!("download read failed: {error}"))?;
         if read == 0 {
-            break;
+            return Ok(());
         }
         file.write_all(&buffer[..read])
             .map_err(|error| error.to_string())?;
         downloaded.fetch_add(read as u64, Ordering::Relaxed);
     }
-    drop(file);
-
-    verify_archive(&partial, &engine.archive_sha256).map_err(|error| error.to_string())?;
-    std::fs::rename(&partial, &archive).map_err(|error| error.to_string())?;
-    let destination = engine_dir(root, &engine.engine_id);
-    unpack_tar_zst(&archive, &destination).map_err(|error| error.to_string())?;
-    Ok(())
 }
 
 /// Filters an index to the current host and sorts newest revision first.
@@ -354,5 +354,185 @@ mod tests {
         engine.supported_macos_range = String::from("26.4");
         assert!(supports_macos(&engine, "26.4"));
         assert!(!supports_macos(&engine, "26.5"));
+    }
+
+    fn engine(id: &str, os: HostOs) -> EngineRelease {
+        EngineRelease {
+            engine_id: String::from(id),
+            os,
+            channel: Channel::Master,
+            abi_version: 1,
+            archive_sha256: "a".repeat(64),
+            archive_size: 1,
+            url: String::from("https://example.invalid/a.tar.zst"),
+            supported_macos_range: String::from("26.4+"),
+            changelog: None,
+            built_at: None,
+            source_revision: None,
+            qemu_revision: None,
+        }
+    }
+
+    #[test]
+    fn host_engines_filters_and_sorts_newest_first() {
+        let host = HostOs::current();
+        let other = if host == HostOs::Windows {
+            HostOs::Linux
+        } else {
+            HostOs::Windows
+        };
+        let index = EngineIndex {
+            schema_version: 1,
+            engines: vec![
+                engine("host-master-aaa", host),
+                engine("host-master-zzz", host),
+                engine("host-development-mmm", host),
+                engine("other-master-bbb", other),
+            ],
+        };
+        let engines = host_engines(index).expect("host engines");
+        let ids: Vec<&str> = engines.iter().map(|e| e.engine_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["host-master-zzz", "host-master-aaa", "host-development-mmm"]
+        );
+        assert!(engines.iter().all(|engine| engine.os == host));
+        let mut descending = ids.clone();
+        descending.sort_by(|left, right| right.cmp(left));
+        assert_eq!(ids, descending);
+    }
+
+    #[test]
+    fn load_rejects_broken_index() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.json");
+        assert!(load(&path).is_err(), "missing index must fail");
+        std::fs::write(&path, b"{ not json").expect("write index");
+        assert!(load(&path).is_err(), "truncated index must fail");
+        std::fs::write(
+            &path,
+            br#"{"schema_version":1,"engines":[{"engine_id":"nope","os":"windows","channel":"master","abi_version":1,"archive_sha256":"short","archive_size":1,"url":"http://insecure","supported_macos_range":"26.4+"}]}"#,
+        )
+        .expect("write index");
+        assert!(load(&path).is_err(), "invalid contract must fail");
+    }
+
+    #[test]
+    fn fetch_rejects_oversized_index() {
+        let oversized = "x".repeat(MAX_INDEX_BYTES + 1);
+        let error = parse_index(&oversized).expect_err("oversized index");
+        assert!(error.contains("too large"), "{error}");
+        let boundary = "x".repeat(MAX_INDEX_BYTES);
+        let error = parse_index(&boundary).expect_err("garbage index at the size limit");
+        assert!(!error.contains("too large"), "{error}");
+        assert!(parse_index(r#"{"schema_version":1,"engines":[]}"#).is_ok());
+    }
+
+    #[test]
+    fn install_cancel_leaves_part_file_and_reports() {
+        struct CancellingReader<'a> {
+            data: &'a [u8],
+            cancel: Arc<AtomicBool>,
+        }
+        impl Read for CancellingReader<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.data.is_empty() {
+                    return Ok(0);
+                }
+                let read = self.data.len().min(buffer.len());
+                buffer[..read].copy_from_slice(&self.data[..read]);
+                self.data = &self.data[read..];
+                // The UI sets this flag while the body is streaming.
+                self.cancel.store(true, Ordering::Relaxed);
+                Ok(read)
+            }
+        }
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let partial = directory.path().join("win64-master-a.tar.zst.part");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let downloaded = Arc::new(AtomicU64::new(0));
+        let mut file = File::create(&partial).expect("create part");
+        let mut reader = CancellingReader {
+            data: b"engine-archive-bytes",
+            cancel: Arc::clone(&cancel),
+        };
+        let error = copy_body(&mut reader, &mut file, &downloaded, &cancel)
+            .expect_err("cancel must stop the copy");
+        assert_eq!(error, "cancelled by user");
+        drop(file);
+        assert_eq!(
+            downloaded.load(Ordering::Relaxed),
+            b"engine-archive-bytes".len() as u64
+        );
+        assert_eq!(
+            std::fs::read(&partial).expect("read part"),
+            b"engine-archive-bytes"
+        );
+    }
+
+    #[test]
+    fn changelog_parser_property() {
+        let fragments = [
+            "",
+            "# Engine changelog",
+            "Range: `a` → HEAD",
+            "### Summary",
+            "## ",
+            "## x",
+            "## a · b",
+            "## · ",
+            "##  ·  ",
+            "body · line",
+            "\u{1F600}",
+            "###",
+        ];
+        for left in fragments {
+            for right in fragments {
+                let raw = format!("{left}\n{right}");
+                let _ = parse_changelog(&raw);
+                let _ = changelog_summary(&raw);
+            }
+        }
+        for index in 0..64_u32 {
+            let sha = format!("sha{index:02}");
+            let raw = format!(
+                "# Engine changelog\n\n## {sha} · 2026-11-{:02}T12:00:00Z\n\n### Subject {index}\n\nBody {index}.\n",
+                index % 28 + 1
+            );
+            let entries = parse_changelog(&raw);
+            assert_eq!(entries.len(), 1, "{raw}");
+            assert_eq!(entries[0].sha, sha);
+            assert_eq!(entries[0].subject, format!("Subject {index}"));
+            assert_eq!(entries[0].body, format!("Body {index}."));
+            assert!(entries[0].date.starts_with("2026-11-"));
+        }
+    }
+
+    #[test]
+    fn supports_macos_table() {
+        let cases = [
+            ("26", "26", true),
+            ("26", "26.0", false),
+            ("26.4.1", "26.4.1", true),
+            ("26.4.1", "26.4", false),
+            ("26.4+", "26.4", true),
+            ("26.4+", "26.4.1", true),
+            ("26.4+", "27.1", true),
+            ("26.4+", "26.3", false),
+            ("26.4+", "garbage", false),
+            ("garbage+", "26.4", false),
+            ("26.4-Beta", "26.4-beta", true),
+            ("26.4-Beta", "26.4", false),
+        ];
+        for (range, version, expected) in cases {
+            let mut release = engine("host-master-aaa", HostOs::current());
+            release.supported_macos_range = String::from(range);
+            assert_eq!(
+                supports_macos(&release, version),
+                expected,
+                "range {range:?} version {version:?}"
+            );
+        }
     }
 }

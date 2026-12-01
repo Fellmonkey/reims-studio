@@ -26,7 +26,6 @@
 //!         kernel_release: None,
 //!         kvm_accessible: false,
 //!         udmabuf_accessible: false,
-//!         display_available: true,
 //!         vm_max_map_count: Some(1_048_576),
 //!         min_ttl_ms: Some(0),
 //!         udev_rule_present: true,
@@ -171,8 +170,6 @@ pub struct LinuxInput {
     pub kvm_accessible: bool,
     /// Whether `/dev/udmabuf` is readable and writable.
     pub udmabuf_accessible: bool,
-    /// Whether `DISPLAY` or `WAYLAND_DISPLAY` is available.
-    pub display_available: bool,
     /// Current `vm.max_map_count`.
     pub vm_max_map_count: Option<u64>,
     /// MGLRU thrashing guard in milliseconds.
@@ -660,6 +657,13 @@ fn kernel_check(release: &str) -> Finding {
     }
 }
 
+/// The `vm.max_map_count` at which an NVIDIA GPU stops copying a guest of
+/// `memory_mib`, and the power-of-two value to raise it to (upstream's rule).
+pub fn map_count_target(memory_mib: u64) -> (u64, u64) {
+    let want = memory_mib.saturating_mul(256).saturating_add(24_576);
+    (want, want.next_power_of_two().max(1 << 20))
+}
+
 /// Upstream's map-count note: only a speed-up on NVIDIA where udmabuf works.
 fn map_count_check(input: &PreflightInput) -> Finding {
     let Some(count) = input.linux.vm_max_map_count else {
@@ -669,13 +673,8 @@ fn map_count_check(input: &PreflightInput) -> Finding {
             "Cannot read /proc/sys/vm/max_map_count.",
         );
     };
-    let want = input
-        .gpu
-        .planned_memory_mib
-        .saturating_mul(256)
-        .saturating_add(24_576);
+    let (want, raise) = map_count_target(input.gpu.planned_memory_mib);
     if input.gpu.nvidia_gpu && input.linux.udmabuf_accessible && count < want {
-        let raise = want.next_power_of_two().max(1 << 20);
         let uncopied = count.saturating_sub(24_576) / 256;
         Finding::new(
             "vm.max_map_count",
@@ -851,7 +850,6 @@ mod tests {
                 kernel_release: Some(String::from("7.2.0-generic")),
                 kvm_accessible: true,
                 udmabuf_accessible: true,
-                display_available: true,
                 vm_max_map_count: Some(1_048_576),
                 min_ttl_ms: Some(0),
                 udev_rule_present: true,
@@ -1035,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn distinct_gpus_use_the_loader_variable() {
+    fn distinct_gpus_use_loader_variable() {
         let mut input = input(HostOs::Windows);
         input.vulkan.gpu_count = 2;
         let report = PreflightDoctor.check(&input);
@@ -1044,13 +1042,71 @@ mod tests {
     }
 
     #[test]
-    fn an_old_loader_falls_back_to_the_layer() {
+    fn old_loader_falls_back_to_layer() {
         let mut input = input(HostOs::Windows);
         input.vulkan.gpu_count = 2;
         input.vulkan.old_vulkan_loader = true;
         let report = PreflightDoctor.check(&input);
         assert_eq!(report.gpu_selection, GpuSelection::FallbackLayer);
         assert_eq!(level_of(&report, "gpu"), Some(Level::Warning));
+    }
+
+    /// The audio, desktop and USB advisory rules, one row per input state.
+    #[test]
+    fn sound_desktop_usb_warning_table() {
+        let base = input(HostOs::Linux);
+
+        let mut sound = base.clone();
+        for (audio_enabled, sound_output, sound_input, level) in [
+            (true, true, true, Level::Ok),
+            (true, true, false, Level::Warning),
+            (true, false, true, Level::Warning),
+            (true, false, false, Level::Warning),
+            (false, true, true, Level::Warning),
+        ] {
+            sound.audio = AudioInput {
+                audio_enabled,
+                sound_output,
+                sound_input,
+            };
+            assert_eq!(
+                sound_check(&sound).level,
+                level,
+                "audio enabled={audio_enabled} out={sound_output} in={sound_input}"
+            );
+        }
+
+        let mut desktop = base.clone();
+        for (session, windowed_vms, level) in [
+            (true, 0, Level::Ok),
+            (true, 2, Level::Ok),
+            (false, 0, Level::Warning),
+            (false, 2, Level::Blocker),
+        ] {
+            desktop.host.desktop_session = session;
+            desktop.host.windowed_vms = windowed_vms;
+            assert_eq!(
+                desktop_check(&desktop).level,
+                level,
+                "session={session} windowed={windowed_vms}"
+            );
+        }
+
+        let mut usb = base;
+        for (udev_rule_present, usb_devices_usable, level) in [
+            (true, true, Level::Ok),
+            (false, true, Level::Warning),
+            (true, false, Level::Warning),
+            (false, false, Level::Warning),
+        ] {
+            usb.linux.udev_rule_present = udev_rule_present;
+            usb.linux.usb_devices_usable = usb_devices_usable;
+            assert_eq!(
+                usb_check(&usb).level,
+                level,
+                "udev={udev_rule_present} devices={usb_devices_usable}"
+            );
+        }
     }
 
     #[test]
@@ -1068,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn kernel_bounds_are_exact() {
+    fn kernel_boundaries_and_garbage() {
         for (release, blocked) in [
             ("7.2.0-generic", false),
             ("7.2", false),
@@ -1109,7 +1165,6 @@ mod tests {
                 kernel_release: Some(String::from("7.2.0-generic")),
                 kvm_accessible: true,
                 udmabuf_accessible: true,
-                display_available: true,
                 vm_max_map_count: Some(1_048_576),
                 min_ttl_ms: Some(0),
                 udev_rule_present: true,

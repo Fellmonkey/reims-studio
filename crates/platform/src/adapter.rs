@@ -172,10 +172,10 @@ impl EngineAdapter {
         let mut args = Vec::new();
         if safe_mode {
             args.push(String::from("-machine"));
-            args.push(machine_arg(spec.os, false));
+            args.push(machine_arg(spec.os, spec.vm.graphics));
         } else {
             args.push(String::from("-machine"));
-            args.push(machine_arg(spec.os, true));
+            args.push(machine_arg(spec.os, spec.vm.graphics));
             args.push(String::from("-display"));
             args.push(String::from("none"));
             args.push(String::from("-vga"));
@@ -312,9 +312,9 @@ impl EngineAdapter {
     }
 }
 
-fn machine_arg(os: HostOs, gpu: bool) -> String {
+fn machine_arg(os: HostOs, graphics: GraphicsMode) -> String {
     let mut value = String::from("q35,memory-backend=ram,max-ram-below-4g=1G");
-    if os == HostOs::Linux && gpu {
+    if os == HostOs::Linux && graphics != GraphicsMode::SvgaSafe {
         value.push_str(",dump-guest-core=off");
     }
     value

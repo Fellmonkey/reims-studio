@@ -414,6 +414,12 @@ fn ease(t: f32) -> f32 {
     animation::cubic_bezier(0.22, 1.0, 0.36, 1.0, t)
 }
 
+/// Expiry of a toast: loading toasts live until they are replaced or
+/// dismissed, every other kind expires after the toast lifetime.
+fn duration(kind: Kind) -> Option<Duration> {
+    (kind != Kind::Loading).then_some(crate::constants::TOAST_LIFETIME)
+}
+
 /// No transitions at all. The toaster draws an invisible quad with a changing
 /// RGB whenever a transition is in progress; under tiny-skia's damage tracking
 /// that slowly paints over the toast text. Zero durations keep it from ever
@@ -448,7 +454,7 @@ pub fn toaster<'a>(
         .iter()
         .map(|toast| {
             stack::Toast::new(toast.id, view(toast, title_color, muted_color))
-                .duration((toast.kind != Kind::Loading).then_some(crate::constants::TOAST_LIFETIME))
+                .duration(duration(toast.kind))
         })
         .collect();
     let stack = stack::Toaster::new(stack_toasts, on_close)
@@ -472,6 +478,31 @@ pub fn toaster<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_depends_on_kind() {
+        for kind in [Kind::Default, Kind::Success, Kind::Error] {
+            assert_eq!(
+                duration(kind),
+                Some(crate::constants::TOAST_LIFETIME),
+                "{kind:?}"
+            );
+        }
+        assert_eq!(duration(Kind::Loading), None);
+    }
+
+    #[test]
+    fn ease_is_monotonic() {
+        assert!(ease(0.0).abs() < f32::EPSILON);
+        assert!((ease(1.0) - 1.0).abs() < 1e-5);
+        let mut previous = ease(0.0);
+        for step in 1..=100 {
+            let value = ease(step as f32 / 100.0);
+            assert!(value >= previous, "ease fell at step {step}");
+            assert!((0.0..=1.0).contains(&value), "ease left 0..=1 at {step}");
+            previous = value;
+        }
+    }
 
     #[test]
     fn loading_toasts_never_expire_in_the_model() {

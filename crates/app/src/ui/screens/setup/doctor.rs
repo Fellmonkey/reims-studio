@@ -6,7 +6,7 @@ use crate::ui::{Ui, format, tokens, widgets};
 use crate::{Message, Studio, warning_signature};
 use iced::Theme;
 use iced::widget::{checkbox, column, row};
-use reims_platform::preflight::{Level, PreflightReport};
+use reims_platform::{Level, PreflightReport};
 
 /// Whether the user accepted the advisory findings currently on screen.
 ///

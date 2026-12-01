@@ -281,14 +281,19 @@ fn has_extension(value: &str, extension: &str) -> bool {
 /// Reason reported by both checks that constrain `EngineManifest::rom_filename`.
 const ROM_FILENAME_REASON: &str = "must be a relative .rom filename";
 
+fn has_windows_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 fn is_safe_relative_path(value: &str) -> bool {
     !value.is_empty()
-        && !value.starts_with('/')
-        && !value.starts_with('\\')
+        && !has_windows_prefix(value)
+        && !value.starts_with(['/', '\\'])
         && !value.contains('\0')
         && !value
             .split(['/', '\\'])
-            .any(|part| part.is_empty() || part == "..")
+            .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
 /// Returns true when `value` is a colon-separated six-byte MAC address.
@@ -1002,6 +1007,60 @@ mod tests {
     }
 
     #[test]
+    fn settings_rejects_zero_ports() {
+        let mut settings = Settings::for_host(HostOs::Windows);
+        settings.validate().expect("default ports are valid");
+
+        settings.bridge_port = 0;
+        assert_invalid(settings.validate(), "bridge_port", "must not be 0");
+
+        settings.bridge_port = 8080;
+        settings.qmp_port = 0;
+        assert_invalid(settings.validate(), "qmp_port", "must not be 0");
+
+        settings.qmp_port = 4444;
+        settings.validate().expect("non-zero ports are valid");
+    }
+
+    #[test]
+    fn vm_config_rejects_out_of_range_values() {
+        fn with(mutate: impl FnOnce(&mut VmConfig)) -> VmConfig {
+            let mut config = VmConfig::new("macos-tahoe");
+            mutate(&mut config);
+            config
+        }
+
+        let cases = [
+            (
+                "ram_mib",
+                with(|config| config.ram_mib = RAM_MIB_RANGE.start() - 1),
+            ),
+            (
+                "vcpus",
+                with(|config| config.vcpus = VCPU_RANGE.start() - 1),
+            ),
+            (
+                "resolution",
+                with(|config| config.resolution.height = RESOLUTION_HEIGHT_RANGE.start() - 1),
+            ),
+            (
+                "mac",
+                with(|config| config.mac = String::from("52:54:00:11:22")),
+            ),
+            (
+                "scan_policy",
+                with(|config| config.scan_policy = SCAN_POLICY_RUNTIME + 1),
+            ),
+        ];
+        for (expected, config) in cases {
+            match config.validate() {
+                Err(ContractError::Invalid { field, .. }) => assert_eq!(field, expected),
+                other => panic!("expected Invalid {{ field: {expected:?} }}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn vm_config_round_trips_through_toml() {
         let config = VmConfig::new("macos-tahoe");
         let raw = toml::to_string(&config).expect("serialize vm config");
@@ -1369,6 +1428,20 @@ mod tests {
             prop_assert!(!is_safe_name(&embedded));
             let hidden = format!(".{body}");
             prop_assert!(!is_safe_name(&hidden));
+        }
+
+        #[test]
+        fn safe_names_and_paths_property(body in ".*") {
+            for value in ["", ".", "..", "./x", "a/../b", "a//b", "/x", "\\x", "C:\\x"] {
+                prop_assert!(!is_safe_name(value));
+                prop_assert!(!is_safe_relative_path(value));
+            }
+            for separator in ['/', '\\', '\0'] {
+                let name = format!("a{body}{separator}b");
+                prop_assert!(!is_safe_name(&name));
+            }
+            let nul_path = format!("a{body}\0b");
+            prop_assert!(!is_safe_relative_path(&nul_path));
         }
     }
 }

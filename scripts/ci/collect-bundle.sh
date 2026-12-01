@@ -89,7 +89,7 @@ fi
 # missing toolchain is an error rather than a warning (SH-01).
 command -v git >/dev/null 2>&1 || die "git is required to build reims-util"
 command -v cargo >/dev/null 2>&1 || die "cargo is required to build reims-util"
-git clone --depth 1 https://github.com/steelbrain/reims-util.git "$util_dir"
+git clone --depth 1 "$REIMS_UTIL_REPO" "$util_dir"
 git -C "$util_dir" checkout "$util_ref"
 (cd "$util_dir" && cargo build --release --locked)
 cp "$util_dir/target/release/$util_name" "$root/bundle/bin/"
@@ -122,11 +122,16 @@ grep -q usb-host device-help.txt
 # QEMU prints indented `name=type` lines, not `name=<on|off>`.
 "$qemu" -device reims-graphics-pci,help | head -40
 props="$("$qemu" -device reims-graphics-pci,help | sed -n 's/^[[:space:]]*\([A-Za-z0-9_-][A-Za-z0-9_-]*\)=.*/\1/p')"
-prop="$(printf '%s\n' "$props" | grep -Ei 'video|disable' | head -n1 || true)"
-if [ -z "$prop" ]; then
-  prop="$(printf '%s\n' "$props" | grep -v -E '^(addr|id|bus|romfile|multifunction|bootindex)$' | head -n1 || true)"
+# The launcher disables host video decode through this property. Only the two
+# upstream spellings are accepted; falling back to the first unrelated
+# property would publish a manifest that names a random switch (SH-03).
+candidates="$(printf '%s\n' "$props" | grep -Ei '^(disable[-_]?video|video[-_]?disable)$' || true)"
+if [ -z "$candidates" ]; then
+  echo "::error::reims-graphics-pci has no video-disable property; found:" >&2
+  printf '%s\n' "$props" >&2
+  exit 1
 fi
-test -n "$prop"
+prop="$(printf '%s\n' "$candidates" | head -n1)"
 
 outputs="$GITHUB_OUTPUT"
 if command -v cygpath >/dev/null 2>&1; then

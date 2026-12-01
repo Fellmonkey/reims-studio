@@ -149,9 +149,20 @@ jobs:
           shellcheck --severity=error "${scripts[@]}"
 
       - name: Install actionlint
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
-        with:
-          tool: actionlint@1.7.12
+        shell: bash
+        # taiki-e/install-action has no actionlint recipe and the crate is not
+        # on crates.io, so fetch the pinned release and verify its checksum.
+        run: |
+          set -euo pipefail
+          version=1.7.12
+          base=https://github.com/rhysd/actionlint/releases/download/v${version}
+          archive=actionlint_${version}_linux_amd64.tar.gz
+          curl -fsSL -o "/tmp/${archive}" "${base}/${archive}"
+          curl -fsSL -o /tmp/actionlint_checksums.txt "${base}/actionlint_${version}_checksums.txt"
+          (cd /tmp && grep " ${archive}$" actionlint_checksums.txt | sha256sum --check --strict -)
+          tar -xzf "/tmp/${archive}" -C /tmp actionlint
+          sudo install -m 0755 /tmp/actionlint /usr/local/bin/actionlint
+          actionlint --version
 
       - name: Lint the workflows
         shell: bash

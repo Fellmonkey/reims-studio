@@ -11,8 +11,18 @@ use zstd::stream::read::Decoder;
 
 use crate::manager::EngineError;
 
+fn has_windows_prefix(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 fn validate_entry_path(path: &Path) -> Result<(), EngineError> {
-    let unsafe_path = path.as_os_str().is_empty()
+    let has_normal_component = path
+        .components()
+        .any(|component| matches!(component, Component::Normal(_)));
+    let unsafe_path = !has_normal_component
+        || has_windows_prefix(path)
         || path.components().any(|component| {
             matches!(
                 component,
@@ -192,6 +202,36 @@ mod tests {
     }
 
     #[test]
+    fn rejects_absolute_and_prefixed_paths() {
+        for name in ["/etc/x", "C:\\x", "", "."] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let archive = dir.path().join("unsafe.tar.zst");
+            with_tar(&archive, |tar| {
+                let mut header = raw_header(name, 0);
+                header.set_cksum();
+                tar.append(&header, &[][..]).expect("append entry");
+            })
+            .expect("archive");
+
+            let destination = dir.path().join("engines");
+            assert!(
+                matches!(
+                    unpack_tar_zst(&archive, &destination),
+                    Err(EngineError::UnsafePath(_))
+                ),
+                "entry {name:?} must be rejected"
+            );
+            assert_eq!(
+                std::fs::read_dir(&destination)
+                    .expect("destination")
+                    .count(),
+                0,
+                "entry {name:?} must not be extracted"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_symlink_entries_before_they_escape() {
         let dir = tempfile::tempdir().expect("temp dir");
         let archive = dir.path().join("symlink.tar.zst");
@@ -212,6 +252,41 @@ mod tests {
         ));
         assert!(!destination.join("link").exists());
         assert!(!dir.path().join("outside.txt").exists());
+    }
+
+    #[test]
+    fn rejects_symlink_escape() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("outside.txt");
+        std::fs::write(&target, b"untouched").expect("outside file");
+        let archive = dir.path().join("escape.tar.zst");
+        with_tar(&archive, |tar| {
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(EntryType::Symlink);
+            link.set_size(0);
+            link.set_mode(0o777);
+            tar.append_link(&mut link, "firmware/link", "../../outside.txt")
+                .expect("append symlink");
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(
+                &mut header,
+                "firmware/link/overwritten.txt",
+                b"evil".as_slice(),
+            )
+            .expect("append write-through entry");
+        })
+        .expect("archive");
+
+        let destination = dir.path().join("engines");
+        assert!(matches!(
+            unpack_tar_zst(&archive, &destination),
+            Err(EngineError::InvalidArchive(_))
+        ));
+        assert_eq!(std::fs::read(&target).expect("outside file"), b"untouched");
+        assert!(!destination.join("firmware").exists());
     }
 
     #[test]
@@ -257,6 +332,28 @@ mod tests {
         let file = std::fs::File::create(&archive).expect("create");
         let mut encoder = zstd::stream::write::Encoder::new(file, 1).expect("encoder");
         encoder.write_all(&[b'X'; 1024]).expect("write garbage tar");
+        encoder.finish().expect("finish zstd");
+
+        assert!(matches!(
+            unpack_tar_zst(&archive, &dir.path().join("engines")),
+            Err(EngineError::InvalidArchive(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_broken_tar_inside_valid_zstd() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = dir.path().join("broken-tail.tar.zst");
+        let mut header = raw_header("firmware/OVMF_CODE.fd", 4);
+        header.set_cksum();
+        let mut payload = header.as_bytes().to_vec();
+        payload.extend_from_slice(b"data");
+        payload.resize(1024, 0);
+        payload.extend_from_slice(&[b'X'; 512]);
+
+        let file = std::fs::File::create(&archive).expect("create");
+        let mut encoder = zstd::stream::write::Encoder::new(file, 1).expect("encoder");
+        encoder.write_all(&payload).expect("write payload");
         encoder.finish().expect("finish zstd");
 
         assert!(matches!(

@@ -38,5 +38,7 @@ pub mod preflight;
 
 pub use adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
 pub use preflight::{
-    Finding, GpuSelection, HostInput, Level, PreflightDoctor, PreflightInput, PreflightReport,
+    AudioInput, Finding, GpuInput, GpuSelection, HostInput, Level, LinuxInput, PreflightDoctor,
+    PreflightInput, PreflightReport, VulkanInput, WhpxState, available_memory_mib,
+    map_count_target,
 };

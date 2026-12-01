@@ -12,6 +12,9 @@ require_env CHANNEL GITHUB_SHA OS_NAME QEMU_REF ENGINE_PREFIX VIDEO_PROP
 py="$(python_bin)"
 abi_version="$(engine_meta abi_version)"
 macos_range="$(engine_meta supported_macos_range)"
+# The manifest names the engine source, not this repository, so resolve the
+# upstream checkout instead of copying the workflow's own commit (PY-01).
+source_revision="${SOURCE_REVISION:-$(git -C upstream/reims-vgpu rev-parse HEAD)}"
 
 bundle="upstream/reims-vgpu/bundle"
 rom="$(basename "$(find "$bundle/firmware" -maxdepth 1 -name '*.rom' -print | sort | head -n1)")"
@@ -29,7 +32,7 @@ args=(
   --os "$OS_NAME"
   --channel "$CHANNEL"
   --abi-version "$abi_version"
-  --source-revision "$GITHUB_SHA"
+  --source-revision "$source_revision"
   --qemu-revision "$QEMU_REF"
   --rom-filename "$rom"
   --video-prop-name "$VIDEO_PROP"

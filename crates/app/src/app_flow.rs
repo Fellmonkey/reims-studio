@@ -231,7 +231,7 @@ fn doctor_warnings_require_acknowledgement() {
         }],
         disable_video_decode: false,
         allow_wgpu: false,
-        gpu_selection: reims_platform::preflight::GpuSelection::Default,
+        gpu_selection: reims_platform::GpuSelection::Default,
     });
     assert!(!can_continue(&studio, SetupStep::Doctor).0);
     let signature = warning_signature(studio.preflight.as_ref().unwrap()).unwrap();
@@ -673,7 +673,7 @@ fn the_acknowledgement_checkbox_follows_the_report_signature() {
         }],
         disable_video_decode: false,
         allow_wgpu: false,
-        gpu_selection: reims_platform::preflight::GpuSelection::Default,
+        gpu_selection: reims_platform::GpuSelection::Default,
     });
     let report = studio.preflight.clone().expect("report");
     assert!(!doctor::acknowledged(&studio, &report));
@@ -684,6 +684,685 @@ fn the_acknowledgement_checkbox_follows_the_report_signature() {
     let mut changed = report;
     changed.findings[0].message = String::from("different finding");
     assert!(!doctor::acknowledged(&studio, &changed));
+}
+
+/// One row of the `can_continue` policy table.
+struct ContinueCase {
+    name: &'static str,
+    step: SetupStep,
+    setup: fn(&mut Studio),
+    allowed: bool,
+    reason: &'static str,
+}
+
+fn report_with(findings: Vec<Finding>) -> PreflightReport {
+    PreflightReport {
+        findings,
+        disable_video_decode: false,
+        allow_wgpu: false,
+        gpu_selection: reims_platform::GpuSelection::Default,
+    }
+}
+
+fn advisory_report() -> PreflightReport {
+    report_with(vec![Finding {
+        code: "advisory",
+        level: Level::Warning,
+        message: String::from("advisory finding"),
+    }])
+}
+
+#[test]
+fn can_continue_matrix() {
+    fn doctor_clean(studio: &mut Studio) {
+        studio.preflight = Some(report_with(Vec::new()));
+    }
+    fn doctor_advisory(studio: &mut Studio) {
+        studio.preflight = Some(advisory_report());
+    }
+    fn doctor_advisory_acked(studio: &mut Studio) {
+        doctor_advisory(studio);
+        studio.warning_signature = studio.preflight.as_ref().and_then(warning_signature);
+    }
+    fn doctor_blocker(studio: &mut Studio) {
+        studio.preflight = Some(report_with(vec![Finding {
+            code: "virtualization",
+            level: Level::Blocker,
+            message: String::from("virtualization is off"),
+        }]));
+    }
+    fn doctor_running(studio: &mut Studio) {
+        studio.pending_action = Some(Job::start(ActionKind::Doctor));
+    }
+    fn engine_installed(studio: &mut Studio) {
+        install_selected_engine(studio);
+    }
+    fn macos_unsupported(studio: &mut Studio) {
+        install_selected_engine(studio);
+        studio.macos_version = String::from("26.3");
+    }
+    fn macos_blank(studio: &mut Studio) {
+        install_selected_engine(studio);
+        studio.macos_version = String::from("  ");
+    }
+    fn vm_invalid(studio: &mut Studio) {
+        studio.vcpus = String::from("0");
+    }
+    fn installer_downloading(studio: &mut Studio) {
+        studio.installer = InstallerState::Downloading(String::from("downloading"));
+    }
+    fn installer_idle(studio: &mut Studio) {
+        studio.installer = InstallerState::Idle;
+    }
+    fn installer_ready(studio: &mut Studio) {
+        studio.installer = InstallerState::Ready;
+    }
+    fn installer_ready_launched(studio: &mut Studio) {
+        studio.installer = InstallerState::Ready;
+        studio.vm_launched = true;
+    }
+    fn launch_pending(studio: &mut Studio) {
+        studio.installer = InstallerState::Ready;
+        studio.pending_action = Some(Job::start(ActionKind::Launch));
+    }
+    fn launch_failed(studio: &mut Studio) {
+        studio.installer = InstallerState::Ready;
+        studio.vm_launched = true;
+        studio.vm_launch_error = Some(String::from("qemu exited"));
+    }
+
+    let cases = [
+        ContinueCase {
+            name: "welcome is always allowed",
+            step: SetupStep::Welcome,
+            setup: |_| {},
+            allowed: true,
+            reason: "",
+        },
+        ContinueCase {
+            name: "doctor needs a report",
+            step: SetupStep::Doctor,
+            setup: |_| {},
+            allowed: false,
+            reason: "Run the host checks first.",
+        },
+        ContinueCase {
+            name: "doctor waits for its own run",
+            step: SetupStep::Doctor,
+            setup: doctor_running,
+            allowed: false,
+            reason: "Host checks are still running.",
+        },
+        ContinueCase {
+            name: "clean doctor report is allowed",
+            step: SetupStep::Doctor,
+            setup: doctor_clean,
+            allowed: true,
+            reason: "",
+        },
+        ContinueCase {
+            name: "an advisory must be acknowledged",
+            step: SetupStep::Doctor,
+            setup: doctor_advisory,
+            allowed: false,
+            reason: "Acknowledge the advisory findings to continue.",
+        },
+        ContinueCase {
+            name: "acknowledged advisories are allowed",
+            step: SetupStep::Doctor,
+            setup: doctor_advisory_acked,
+            allowed: true,
+            reason: "",
+        },
+        ContinueCase {
+            name: "a blocker stops doctor",
+            step: SetupStep::Doctor,
+            setup: doctor_blocker,
+            allowed: false,
+            reason: "Fix the blocking checks first.",
+        },
+        ContinueCase {
+            name: "engine must be installed",
+            step: SetupStep::Engine,
+            setup: |_| {},
+            allowed: false,
+            reason: "Download and install the selected engine first.",
+        },
+        ContinueCase {
+            name: "installed engine is allowed",
+            step: SetupStep::Engine,
+            setup: engine_installed,
+            allowed: true,
+            reason: "",
+        },
+        ContinueCase {
+            name: "macos needs an engine",
+            step: SetupStep::MacOs,
+            setup: |_| {},
+            allowed: false,
+            reason: "Choose a macOS version supported by the selected engine.",
+        },
+        ContinueCase {
+            name: "macos must be supported",
+            step: SetupStep::MacOs,
+            setup: macos_unsupported,
+            allowed: false,
+            reason: "Choose a macOS version supported by the selected engine.",
+        },
+        ContinueCase {
+            name: "blank macos version is rejected",
+            step: SetupStep::MacOs,
+            setup: macos_blank,
+            allowed: false,
+            reason: "Choose a macOS version supported by the selected engine.",
+        },
+        ContinueCase {
+            name: "supported macos version is allowed",
+            step: SetupStep::MacOs,
+            setup: engine_installed,
+            allowed: true,
+            reason: "",
+        },
+        ContinueCase {
+            name: "valid vm form is allowed",
+            step: SetupStep::Vm,
+            setup: |_| {},
+            allowed: true,
+            // The Vm arm always carries its hint; callers read it only when
+            // the step is not allowed.
+            reason: "Fix the VM settings before continuing.",
+        },
+        ContinueCase {
+            name: "invalid vm form is rejected",
+            step: SetupStep::Vm,
+            setup: vm_invalid,
+            allowed: false,
+            reason: "Fix the VM settings before continuing.",
+        },
+        ContinueCase {
+            name: "installer download blocks install",
+            step: SetupStep::Install,
+            setup: installer_downloading,
+            allowed: false,
+            reason: "Preparing the macOS installer...",
+        },
+        ContinueCase {
+            name: "pending launch blocks install",
+            step: SetupStep::Install,
+            setup: launch_pending,
+            allowed: false,
+            reason: "Starting the VM...",
+        },
+        ContinueCase {
+            name: "missing installer blocks install",
+            step: SetupStep::Install,
+            setup: installer_idle,
+            allowed: false,
+            reason: "Installer failed. Press Retry installer to try again.",
+        },
+        ContinueCase {
+            name: "unlaunched vm blocks install",
+            step: SetupStep::Install,
+            setup: installer_ready,
+            allowed: false,
+            reason: "Waiting for QEMU to start...",
+        },
+        ContinueCase {
+            name: "launch error blocks install",
+            step: SetupStep::Install,
+            setup: launch_failed,
+            allowed: false,
+            reason: "The VM failed to start. Press Start VM to try again.",
+        },
+        ContinueCase {
+            name: "running vm allows install",
+            step: SetupStep::Install,
+            setup: installer_ready_launched,
+            allowed: true,
+            reason: "",
+        },
+        ContinueCase {
+            name: "summary is always allowed",
+            step: SetupStep::Summary,
+            setup: |_| {},
+            allowed: true,
+            reason: "",
+        },
+    ];
+    for step in SetupStep::ALL {
+        assert!(
+            cases.iter().any(|case| case.step == step),
+            "no policy case for {step:?}"
+        );
+    }
+    for case in cases {
+        // A fresh root per case: `engine_installed` writes an index that would
+        // otherwise make later "no engine yet" cases pass on Linux, whose
+        // default channel matches the fixture.
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        (case.setup)(&mut studio);
+        let (allowed, reason) = can_continue(&studio, case.step);
+        assert_eq!(
+            (allowed, reason),
+            (case.allowed, case.reason),
+            "{}",
+            case.name
+        );
+    }
+}
+
+fn facts_fixture() -> host_facts::Facts {
+    host_facts::Facts {
+        filesystem: String::from("NTFS"),
+        cpu_vendor: reims_core::prelude::CpuVendor::Intel,
+        elevated: true,
+        whpx: WhpxState::PendingReboot,
+        virtualization_enabled: true,
+        color_depth: 32,
+        kernel_release: Some(String::from("7.2.0-debug+")),
+        kvm_accessible: true,
+        udmabuf_accessible: false,
+        udmabuf_group: Some(String::from("kvm")),
+        desktop_session: true,
+        vulkan_loader: false,
+        vulkan_probed: false,
+        gpu_count: 1,
+        identical_gpu_ids: false,
+        old_vulkan_loader: false,
+        nvidia: false,
+        sound_output: true,
+        sound_input: false,
+        udev_rule_present: true,
+        usb_devices_usable: false,
+        vm_max_map_count: Some(65530),
+        min_ttl_ms: Some(1000),
+    }
+}
+
+#[test]
+fn diagnose_builds_preflight_input_from_facts() {
+    let os = HostOs::current();
+    let facts = facts_fixture();
+    let probe = gpu_probe::Probe {
+        gpus: vec![gpu_probe::Gpu {
+            label: String::from("NVIDIA GeForce RTX 4090"),
+            vendor_id: 0x10de,
+            device_id: 0x2684,
+            kind: String::from("discrete"),
+            driver_file: String::from("/icd/nvidia_icd.json"),
+        }],
+        answered: true,
+        identical_ids: true,
+        old_loader: true,
+    };
+    let input = preflight_input(os, &facts, &probe, Some(16_384), 12_288, 2);
+    assert_eq!(input.host.os, os);
+    assert_eq!(input.host.filesystem, "NTFS");
+    assert_eq!(input.host.available_memory_mib, 12_288);
+    assert!(input.host.virtualization_enabled);
+    assert_eq!(input.host.whpx, WhpxState::PendingReboot);
+    assert_eq!(input.host.color_depth, 32);
+    assert!(input.host.elevated);
+    assert_eq!(input.host.cpu_vendor, reims_core::prelude::CpuVendor::Intel);
+    assert!(input.host.desktop_session);
+    assert_eq!(input.host.windowed_vms, 2);
+
+    assert_eq!(input.linux.kernel_release.as_deref(), Some("7.2.0-debug+"));
+    assert!(input.linux.kvm_accessible);
+    assert!(!input.linux.udmabuf_accessible);
+    assert_eq!(input.linux.vm_max_map_count, Some(65_530));
+    assert_eq!(input.linux.min_ttl_ms, Some(1000));
+    assert!(input.linux.udev_rule_present);
+    assert!(!input.linux.usb_devices_usable);
+    assert!(input.linux.amd_debug_kernel, "a debug kernel is detected");
+
+    // The probe answered, so its device list wins over `vulkaninfo`.
+    assert_eq!(input.vulkan.gpu_count, 1);
+    assert!(input.vulkan.identical_gpu_ids);
+    assert!(input.vulkan.old_vulkan_loader);
+    assert!(input.vulkan.vulkan_loader);
+    assert!(input.vulkan.vulkan_probed);
+
+    assert!(input.gpu.nvidia_gpu, "the device label names NVIDIA");
+    assert_eq!(input.gpu.planned_memory_mib, 16_384);
+    assert_eq!(
+        input.gpu.wayland_nvidia,
+        std::env::var_os("WAYLAND_DISPLAY").is_some()
+    );
+    assert!(input.audio.audio_enabled);
+    assert!(input.audio.sound_output);
+    assert!(!input.audio.sound_input);
+}
+
+#[test]
+fn preflight_input_falls_back_to_host_facts_without_a_probe() {
+    let facts = host_facts::Facts {
+        kernel_release: Some(String::from("7.2.0-generic")),
+        vulkan_probed: true,
+        gpu_count: 3,
+        identical_gpu_ids: true,
+        old_vulkan_loader: true,
+        ..facts_fixture()
+    };
+    let input = preflight_input(
+        HostOs::current(),
+        &facts,
+        &gpu_probe::Probe::default(),
+        None,
+        1024,
+        0,
+    );
+    assert_eq!(input.vulkan.gpu_count, 3);
+    assert!(input.vulkan.identical_gpu_ids);
+    assert!(input.vulkan.old_vulkan_loader);
+    assert!(
+        !input.vulkan.vulkan_loader,
+        "no probe and no loader is not a loader"
+    );
+    assert!(input.vulkan.vulkan_probed);
+    assert!(!input.gpu.nvidia_gpu);
+    assert_eq!(input.gpu.planned_memory_mib, 0, "unknown memory is zero");
+    assert!(!input.gpu.wayland_nvidia);
+    assert!(!input.linux.amd_debug_kernel);
+    assert_eq!(input.host.windowed_vms, 0);
+}
+
+#[cfg(windows)]
+fn write_script(path: &Path, body: &str) {
+    std::fs::write(path, format!("@echo off\r\n{body}")).expect("script");
+}
+
+#[cfg(unix)]
+fn write_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, format!("#!/bin/sh\nset -eu\n{body}")).expect("script");
+    let mut permissions = std::fs::metadata(path)
+        .expect("script metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(path, permissions).expect("script mode");
+}
+
+/// One JSON progress line the fake `reims-util` prints.
+#[cfg(windows)]
+fn progress_line(text: &str) -> String {
+    format!("echo {text}\r\n")
+}
+
+#[cfg(unix)]
+fn progress_line(text: &str) -> String {
+    format!("echo '{text}'\n")
+}
+
+/// A minimal UDIF DMG: the `koly` trailer is what `is_udif_dmg` looks for.
+fn udif_fixture() -> Vec<u8> {
+    let mut bytes = vec![0u8; 2048];
+    bytes[..8].copy_from_slice(b"udifdata");
+    let length = bytes.len();
+    bytes[length - 512..length - 508].copy_from_slice(b"koly");
+    bytes
+}
+
+/// A fake `qemu-img` that copies its input to its output, standing in for the
+/// real DMG -> raw conversion.
+#[cfg(windows)]
+const QEMU_IMG_SHIM: &str = "copy /y \"%7\" \"%8\"\r\n";
+
+#[cfg(unix)]
+const QEMU_IMG_SHIM: &str = "cp \"$7\" \"$8\"\n";
+
+#[test]
+fn installer_pipeline_converts_dmg_and_reports_progress() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let vm_dir = root.join("vms").join("macos-tahoe");
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    let installers = root.join("installers");
+    std::fs::create_dir_all(&installers).expect("installers dir");
+    let source_bytes = udif_fixture();
+    let source = installers.join("recovery.dmg");
+    std::fs::write(&source, &source_bytes).expect("installer source");
+    assert!(
+        is_udif_dmg(&source).expect("probe"),
+        "the fixture must drive the conversion branch"
+    );
+
+    let util = root.join(if cfg!(windows) {
+        "reims-util.cmd"
+    } else {
+        "reims-util"
+    });
+    // JSON-escape the path so the fake tool prints a single valid JSON string:
+    // Windows separators become `\\`, which parses back to one backslash.
+    let image = source.display().to_string().replace('\\', "\\\\");
+    write_script(
+        &util,
+        &[
+            progress_line("starting download"),
+            progress_line(r#"{"event":"progress","done":128,"total":512}"#),
+            progress_line(r#"{"event":"progress","done":512,"total":512}"#),
+            progress_line(&format!(
+                r#"{{"event":"done","result":{{"image":"{image}"}}}}"#
+            )),
+        ]
+        .concat(),
+    );
+    // `prepare_installer_sync` runs whatever image path it is given, so the
+    // shim works on both hosts without a real qemu-img binary.
+    let qemu_img = root.join(if cfg!(windows) {
+        "qemu-img.cmd"
+    } else {
+        "qemu-img"
+    });
+    write_script(&qemu_img, QEMU_IMG_SHIM);
+
+    let done = std::sync::atomic::AtomicU64::new(0);
+    let total = std::sync::atomic::AtomicU64::new(0);
+    prepare_installer_sync(InstallerJob {
+        util: &util,
+        img: &qemu_img,
+        kind: InstallerKind::Online,
+        version: "tahoe",
+        full_version: "26.4",
+        custom: "",
+        installers: &installers,
+        vm_dir: &vm_dir,
+        done: &done,
+        total: &total,
+    })
+    .expect("installer prepared");
+
+    assert_eq!(done.load(Ordering::Relaxed), 512, "last progress wins");
+    assert_eq!(total.load(Ordering::Relaxed), 512);
+    let prepared = std::fs::read(vm_dir.join("installer.img")).expect("installer image");
+    assert_eq!(prepared, source_bytes);
+    assert!(!vm_dir.join("installer.img.part").exists());
+
+    // An `error` event fails the run even when reims-util exits successfully.
+    let failing = root.join(if cfg!(windows) {
+        "reims-util-fail.cmd"
+    } else {
+        "reims-util-fail"
+    });
+    write_script(
+        &failing,
+        &[
+            progress_line("not json at all"),
+            progress_line(r#"{"event":"error","message":"recovery image unavailable"}"#),
+        ]
+        .concat(),
+    );
+    let mut command = Command::new(&failing);
+    let error = run_with_progress(&mut command, &done, &total).expect_err("error event");
+    assert!(error.contains("recovery image unavailable"), "{error}");
+}
+
+#[test]
+fn is_udif_dmg_handles_short_and_missing_file() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let short = directory.path().join("short.img");
+    std::fs::write(&short, vec![0u8; 511]).expect("short fixture");
+    assert!(!is_udif_dmg(&short).expect("short probe"));
+
+    let exact = directory.path().join("exact.dmg");
+    let mut bytes = vec![0u8; 512];
+    bytes[..4].copy_from_slice(b"koly");
+    std::fs::write(&exact, &bytes).expect("exact fixture");
+    assert!(is_udif_dmg(&exact).expect("exact probe"));
+
+    let trailing = directory.path().join("trailing.dmg");
+    let mut bytes = vec![0u8; 4096];
+    let length = bytes.len();
+    bytes[length - 512..length - 508].copy_from_slice(b"koly");
+    std::fs::write(&trailing, &bytes).expect("trailer fixture");
+    assert!(is_udif_dmg(&trailing).expect("trailer probe"));
+
+    let misplaced = directory.path().join("misplaced.dmg");
+    let mut bytes = vec![0u8; 4096];
+    bytes[100..104].copy_from_slice(b"koly");
+    std::fs::write(&misplaced, &bytes).expect("misplaced fixture");
+    assert!(!is_udif_dmg(&misplaced).expect("misplaced probe"));
+
+    let missing = directory.path().join("missing.dmg");
+    assert!(
+        is_udif_dmg(&missing).is_err(),
+        "a missing file is an error, not a raw image"
+    );
+}
+
+#[test]
+fn kexts_follow_set_toml_order() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let guest = directory.path().join("guest");
+    for name in [
+        "Lilu.kext",
+        "VirtualSMC.kext",
+        "WhateverGreen.kext",
+        "Unlisted.kext",
+    ] {
+        std::fs::create_dir_all(guest.join(name)).expect("kext dir");
+    }
+    std::fs::write(guest.join("Notes.txt"), b"not a kext").expect("plain file");
+    std::fs::write(
+        guest.join("set.toml"),
+        "BundlePath = \"VirtualSMC.kext\"\n\
+         BundlePath = \"Lilu.kext\"\n\
+         BundlePath = \"Missing.kext\"\n\
+         BundlePath = \"WhateverGreen.kext\"\n",
+    )
+    .expect("set.toml");
+
+    let names = |paths: Vec<PathBuf>| -> Vec<String> {
+        paths
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    };
+    let ordered = kexts_in_order(&guest).expect("set.toml order");
+    assert_eq!(
+        names(ordered),
+        ["VirtualSMC.kext", "Lilu.kext", "WhateverGreen.kext"],
+        "OpenCore's Kernel > Add order is set.toml order"
+    );
+
+    std::fs::remove_file(guest.join("set.toml")).expect("drop set.toml");
+    let fallback = kexts_in_order(&guest).expect("alphabetical fallback");
+    assert_eq!(
+        names(fallback),
+        [
+            "Lilu.kext",
+            "Unlisted.kext",
+            "VirtualSMC.kext",
+            "WhateverGreen.kext"
+        ],
+        "older bundles fall back to sorted kext folders"
+    );
+
+    assert!(
+        kexts_in_order(&directory.path().join("absent")).is_err(),
+        "a missing guest folder is an error"
+    );
+}
+
+#[test]
+fn save_settings_writes_valid_toml_and_rejects_zero_ports() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.channel = Channel::Patched;
+    studio.bridge_port = String::from("9090");
+    studio.qmp_port = String::from("4455");
+    studio.gpu_select = String::from("10de:2684");
+    save_settings(&studio).expect("settings saved");
+
+    let path = directory.path().join("settings.toml");
+    let saved: StudioSettings = load_toml(&path).expect("settings.toml");
+    saved.validate().expect("saved settings are valid");
+    assert_eq!(saved.channel, Channel::Patched);
+    assert_eq!(saved.bridge_port, 9090);
+    assert_eq!(saved.qmp_port, 4455);
+    assert_eq!(saved.gpu_select, "10de:2684");
+
+    // Port 0 parses as a number but violates the contract: nothing is written.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.bridge_port = String::from("0");
+    let error = save_settings(&studio).expect_err("zero bridge port");
+    assert!(error.to_string().contains("bridge_port"), "{error}");
+    assert!(!directory.path().join("settings.toml").exists());
+
+    studio.bridge_port = String::from("8080");
+    studio.qmp_port = String::from("0");
+    assert!(save_settings(&studio).is_err(), "zero QMP port");
+    assert!(!directory.path().join("settings.toml").exists());
+}
+
+#[test]
+fn restart_requires_second_click() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let _ = update(&mut studio, Message::RestartHost);
+    assert!(!studio.restart_confirm);
+    assert_eq!(studio.status, Notice::info("No restart is pending."));
+
+    studio.restart_pending = true;
+    let _ = update(&mut studio, Message::RestartHost);
+    assert!(
+        studio.restart_confirm,
+        "the first click only arms the restart"
+    );
+    assert!(
+        studio.restart_pending,
+        "the first click must never restart the PC"
+    );
+    assert_eq!(
+        studio.status,
+        Notice::warning("Click Restart PC again to confirm the restart.")
+    );
+    // The confirmed second click is deliberately not dispatched: it would
+    // really reboot the machine running this test.
+
+    // A pending WHPX reboot arms the same confirmation.
+    let mut studio = boot_with_root(directory.path());
+    studio.whpx_pending_reboot = true;
+    let _ = update(&mut studio, Message::RestartHost);
+    assert!(studio.restart_confirm);
+    assert!(!studio.restart_pending);
+}
+
+fn install_selected_engine(studio: &mut Studio) {
+    write_index(&studio.portable_root);
+    let engines = catalog::load(&studio.portable_root.join("index.json")).expect("index");
+    let id = engines[0].engine_id.clone();
+    write_manifest(&studio.portable_root, &id);
+    studio.installed_engine_id = Some(id);
+    studio.engines = engines;
+    studio.selected_engine = Some(0);
 }
 
 fn write_index(root: &std::path::Path) {
@@ -730,7 +1409,7 @@ fn write_manifest(root: &std::path::Path, engine_id: &str) {
     }
 }
 
-fn boot_with_root(root: &std::path::Path) -> Studio {
+pub(crate) fn boot_with_root(root: &std::path::Path) -> Studio {
     let settings = StudioSettings::for_host(HostOs::current());
     let mut studio = boot_from(root.to_path_buf(), settings, None).0;
     studio.sentinel = root.join("ui_booting.flag");
