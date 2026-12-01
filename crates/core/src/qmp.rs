@@ -334,4 +334,95 @@ mod tests {
         assert!(matches!(error, QmpError::Timeout { .. }));
         server.abort();
     }
+
+    #[tokio::test]
+    async fn connect_to_a_closed_port_is_an_error() {
+        // Reserve a port, then close it so nothing listens there. Some
+        // sandboxes drop the SYN instead of refusing it, so both mapped
+        // variants are accepted; either way the client must not hang forever
+        // and must not report a connection.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        drop(listener);
+        let error = QmpClient::connect(address, Duration::from_millis(300))
+            .await
+            .expect_err("nothing listens on the port");
+        assert!(
+            matches!(error, QmpError::Io { .. } | QmpError::Timeout { .. }),
+            "got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_return_or_error_is_a_protocol_error()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (client_side, server_side) = duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_side);
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            let request: Value = serde_json::from_str(&line)?;
+            let reply = json!({ "id": request["id"] }).to_string() + "\n";
+            reader.get_mut().write_all(reply.as_bytes()).await?;
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        });
+        let mut client = QmpClient::new(client_side);
+        let error = client
+            .command("query-status", json!({}), Duration::from_secs(1))
+            .await
+            .expect_err("malformed reply");
+        assert!(matches!(error, QmpError::Protocol(_)), "got {error:?}");
+        server.await.expect("server task")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_closed_stream_is_a_protocol_error() {
+        let (client_side, server_side) = duplex(4096);
+        drop(server_side);
+        let mut client = QmpClient::new(client_side);
+        let error = client.greet().await.expect_err("closed stream");
+        assert!(matches!(error, QmpError::Protocol(_)), "got {error:?}");
+        assert!(error.to_string().contains("connection closed"));
+    }
+
+    #[tokio::test]
+    async fn quit_sends_the_quit_command() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (client_side, server_side) = duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_side);
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            let request: Value = serde_json::from_str(&line)?;
+            assert_eq!(request["execute"], "quit");
+            let reply = json!({ "return": {}, "id": request["id"] }).to_string() + "\n";
+            reader.get_mut().write_all(reply.as_bytes()).await?;
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        });
+        let mut client = QmpClient::new(client_side);
+        client.quit().await.expect("quit reply");
+        server.await.expect("server task")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn command_sends_arguments_verbatim()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (client_side, server_side) = duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_side);
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            let request: Value = serde_json::from_str(&line)?;
+            assert_eq!(request["execute"], "screendump");
+            assert_eq!(request["arguments"], json!({ "filename": "shot.png" }));
+            let reply = json!({ "return": {}, "id": request["id"] }).to_string() + "\n";
+            reader.get_mut().write_all(reply.as_bytes()).await?;
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        });
+        let mut client = QmpClient::new(client_side);
+        client.screendump("shot.png").await.expect("screendump");
+        server.await.expect("server task")?;
+        Ok(())
+    }
 }

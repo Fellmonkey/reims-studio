@@ -1,0 +1,271 @@
+//! Golden snapshots of the QEMU command across the adapter matrix.
+//!
+//! The snapshots are exact: an added, removed, reordered or reworded argument
+//! fails the test. Regenerate them with
+//! `cargo test -p reims-platform --test adapter_golden -- --ignored bless`.
+
+// Integration tests are not covered by clippy's `allow-expect-in-tests`.
+#![allow(clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use reims_core::contracts::{
+    Channel, DiskBus, EngineManifest, GraphicsMode, HiDpi, HostOs, MANIFEST_SCHEMA_VERSION,
+    VmConfig,
+};
+use reims_platform::adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
+
+const ENGINE_ID: &str = "linux64-master-abc";
+
+fn manifest(os: HostOs) -> EngineManifest {
+    EngineManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        abi_version: 1,
+        engine_id: String::from(ENGINE_ID),
+        os,
+        channel: Channel::Master,
+        source_revision: String::from("abc"),
+        qemu_revision: String::from("def"),
+        rom_filename: String::from("ReimsGraphics.rom"),
+        video_prop_name: String::from("disable-video"),
+        ovmf_code_size: 2_097_152,
+        supported_macos_range: String::from("26.4+"),
+        va_driver_name: Some(String::from("nvidia")),
+        va_drivers_relpath: Some(String::from("vaapi")),
+        files: BTreeMap::new(),
+        guest_kexts: Vec::new(),
+    }
+}
+
+fn spec(
+    os: HostOs,
+    graphics: GraphicsMode,
+    disk_bus: DiskBus,
+    audio: bool,
+    installer: bool,
+) -> VmSpec {
+    let mut vm = VmConfig::new("macos-tahoe");
+    vm.graphics = graphics;
+    vm.disk_bus = disk_bus;
+    vm.audio = audio;
+    VmSpec {
+        os,
+        engine_id: String::from(ENGINE_ID),
+        manifest: manifest(os),
+        vm,
+        installer_image: installer.then(|| String::from("BaseSystem.img")),
+        qmp_port: 4444,
+        bridge_port: 8080,
+        shader_cache_dir: String::from("../../cache/shaders/linux64"),
+        disable_video_decode: false,
+        gpu_select: String::new(),
+        gpu_ids: None,
+        gpu_driver_file: None,
+    }
+}
+
+fn render(command: &CommandSpec) -> String {
+    let mut text = format!(
+        "program: {}\nworking_dir: {}\nargs:\n",
+        command.program, command.working_dir
+    );
+    for argument in &command.args {
+        text.push_str("  ");
+        text.push_str(argument);
+        text.push('\n');
+    }
+    text.push_str("env:\n");
+    for (key, value) in &command.env {
+        text.push_str(&format!("  {key}={value}\n"));
+    }
+    text
+}
+
+fn fixture_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qemu")
+}
+
+struct Case {
+    name: &'static str,
+    os: HostOs,
+    graphics: GraphicsMode,
+    disk_bus: DiskBus,
+    audio: bool,
+    installer: bool,
+}
+
+const CASES: &[Case] = &[
+    Case {
+        name: "linux-reims-nvme-audio-installer",
+        os: HostOs::Linux,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: true,
+    },
+    Case {
+        name: "linux-svga-sata-noaudio",
+        os: HostOs::Linux,
+        graphics: GraphicsMode::SvgaSafe,
+        disk_bus: DiskBus::SataLegacy,
+        audio: false,
+        installer: false,
+    },
+    Case {
+        name: "linux-lavapipe-nvme-audio",
+        os: HostOs::Linux,
+        graphics: GraphicsMode::Lavapipe,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+    },
+    Case {
+        name: "windows-reims-nvme-audio-installer",
+        os: HostOs::Windows,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: true,
+    },
+    Case {
+        name: "windows-svga-nvme-noaudio",
+        os: HostOs::Windows,
+        graphics: GraphicsMode::SvgaSafe,
+        disk_bus: DiskBus::Nvme,
+        audio: false,
+        installer: false,
+    },
+    Case {
+        name: "windows-lavapipe-sata-audio",
+        os: HostOs::Windows,
+        graphics: GraphicsMode::Lavapipe,
+        disk_bus: DiskBus::SataLegacy,
+        audio: true,
+        installer: false,
+    },
+];
+
+fn built(case: &Case) -> CommandSpec {
+    let manifest = manifest(case.os);
+    let adapter = EngineAdapter::for_manifest(&manifest).expect("adapter");
+    adapter
+        .build(&spec(
+            case.os,
+            case.graphics,
+            case.disk_bus,
+            case.audio,
+            case.installer,
+        ))
+        .expect("command")
+}
+
+#[test]
+fn command_snapshot_matrix() {
+    for case in CASES {
+        let expected = std::fs::read_to_string(fixture_dir().join(format!("{}.txt", case.name)))
+            .unwrap_or_else(|error| panic!("missing golden {}: {error}", case.name));
+        assert_eq!(render(&built(case)), expected, "snapshot {}", case.name);
+    }
+}
+
+#[test]
+#[ignore = "regenerates the golden snapshots"]
+fn bless() {
+    std::fs::create_dir_all(fixture_dir()).expect("fixture dir");
+    for case in CASES {
+        let path = fixture_dir().join(format!("{}.txt", case.name));
+        std::fs::write(path, render(&built(case))).expect("write snapshot");
+    }
+}
+
+#[test]
+fn rejects_invalid_specs() {
+    let adapter = EngineAdapter::for_abi(1).expect("adapter");
+    let base = spec(
+        HostOs::Linux,
+        GraphicsMode::Reims,
+        DiskBus::Nvme,
+        true,
+        true,
+    );
+
+    let mut zero_qmp = base.clone();
+    zero_qmp.qmp_port = 0;
+    assert!(matches!(
+        adapter.build(&zero_qmp),
+        Err(AdapterError::InvalidSpec(message)) if message.contains("ports")
+    ));
+
+    let mut zero_bridge = base.clone();
+    zero_bridge.bridge_port = 0;
+    assert!(matches!(
+        adapter.build(&zero_bridge),
+        Err(AdapterError::InvalidSpec(_))
+    ));
+
+    let mut empty_cache = base.clone();
+    empty_cache.shader_cache_dir = String::new();
+    assert!(matches!(
+        adapter.build(&empty_cache),
+        Err(AdapterError::InvalidSpec(message)) if message.contains("shader cache")
+    ));
+
+    let mut empty_installer = base.clone();
+    empty_installer.installer_image = Some(String::new());
+    assert!(matches!(
+        adapter.build(&empty_installer),
+        Err(AdapterError::InvalidSpec(message)) if message.contains("installer")
+    ));
+
+    let mut abi_mismatch = base.clone();
+    abi_mismatch.manifest.abi_version = 2;
+    assert!(matches!(
+        adapter.build(&abi_mismatch),
+        Err(AdapterError::InvalidSpec(message)) if message.contains("ABI")
+    ));
+
+    let mut invalid_vm = base;
+    invalid_vm.vm.ram_mib = 512;
+    assert!(matches!(
+        adapter.build(&invalid_vm),
+        Err(AdapterError::Contract(_))
+    ));
+}
+
+#[test]
+fn legacy_sata_and_muted_audio_are_rendered() {
+    let command = built(&CASES[1]);
+    assert!(
+        command
+            .args
+            .iter()
+            .any(|argument| argument == "ide-hd,bus=sata.2,drive=disk0,rotation_rate=1")
+    );
+    assert!(
+        !command
+            .args
+            .iter()
+            .any(|argument| argument.starts_with("virtio-sound-pci"))
+    );
+
+    let hdpi = {
+        let mut input = spec(
+            HostOs::Linux,
+            GraphicsMode::Reims,
+            DiskBus::Nvme,
+            true,
+            false,
+        );
+        input.vm.hidpi = HiDpi::TwoX;
+        EngineAdapter::for_abi(1)
+            .expect("adapter")
+            .build(&input)
+            .expect("command")
+    };
+    assert!(
+        hdpi.args
+            .iter()
+            .any(|argument| argument.ends_with(",hidpi=2x"))
+    );
+}

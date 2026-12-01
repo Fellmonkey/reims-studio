@@ -2,9 +2,16 @@
 # Builds the portable bundle from a compiled engine tree and checks QMP-capable
 # QEMU devices. Works in both GitHub bash and MSYS2 bash.
 set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+# shellcheck source=scripts/ci/lib.sh
+. "$script_dir/lib.sh"
+
 set -x
 
-: "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
+cd "$(repo_root)"
+
+require_env GITHUB_OUTPUT
 
 cd upstream/reims-vgpu
 root="$(pwd)"

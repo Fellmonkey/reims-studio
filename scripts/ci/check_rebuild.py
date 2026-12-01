@@ -13,7 +13,13 @@ import argparse
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
+
+# The shared helpers live one directory above this script (scripts/).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from release_tools import atomic_write_json, github_output, run, sha256_file  # noqa: E402
 
 # Upstream files and trees that feed the engine bundle. Changes outside this
 # list (docs, tests, examples) do not affect a published engine.
@@ -35,6 +41,8 @@ LOCAL_WATCH = (
     "scripts/ci/build-layer.sh",
     "scripts/ci/generate-manifest.sh",
     "scripts/ci/pack.sh",
+    "scripts/ci/lib.sh",
+    "scripts/release_tools.py",
     "scripts/make_manifest.py",
     "scripts/make_index.py",
     ".github/workflows/build-engines.yml",
@@ -45,13 +53,12 @@ SCHEMA_VERSION = 1
 
 def digest_path(path: Path) -> str:
     """Hashes a file or the sorted contents of a directory tree."""
-    digest = hashlib.sha256()
     if path.is_file():
-        digest.update(path.read_bytes())
-    else:
-        for child in sorted(p for p in path.rglob("*") if p.is_file()):
-            digest.update(str(child.relative_to(path)).encode())
-            digest.update(child.read_bytes())
+        return sha256_file(path)
+    digest = hashlib.sha256()
+    for child in sorted(p for p in path.rglob("*") if p.is_file()):
+        digest.update(str(child.relative_to(path)).encode())
+        digest.update(child.read_bytes())
     return digest.hexdigest()
 
 
@@ -137,35 +144,29 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
+def main() -> int:
     args = parse_args()
     current = collect(args.upstream, args.local, args)
     rebuild, lines = verdict(current, previous_sources(args.state), args.force)
-    args.output.write_text(
-        json.dumps(
-            {
-                "schema_version": SCHEMA_VERSION,
-                "revision": args.revision or args.vgpu_ref,
-                "sources": current,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+    atomic_write_json(
+        args.output,
+        {
+            "schema_version": SCHEMA_VERSION,
+            "revision": args.revision or args.vgpu_ref,
+            "sources": current,
+        },
     )
     report = "\n".join(lines) + "\n"
     if args.report:
         args.report.write_text(report, encoding="utf-8")
     print(report)
-    outputs = os.environ.get("GITHUB_OUTPUT")
-    if outputs:
-        with Path(outputs).open("a", encoding="utf-8") as handle:
-            handle.write(f"rebuild={'true' if rebuild else 'false'}\n")
+    github_output("rebuild", "true" if rebuild else "false")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with Path(summary).open("a", encoding="utf-8") as handle:
             handle.write("## Engine rebuild check\n\n" + report)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    run(main)

@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""Regression tests for ``scripts/release_tools.py`` and its consumers.
+
+The suite uses only the standard library. Run it from the repository root::
+
+    python -m unittest discover -s scripts/tests -v
+
+The integration cases execute the real CLIs (``make_index.py``,
+``make_manifest.py``, ``ci/check_rebuild.py``) in subprocesses so the JSON
+formats published to the launcher stay covered.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+
+import release_tools as rt  # noqa: E402
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+BASH = shutil.which("bash")
+
+
+def native_path(value: str) -> Path:
+    """Converts a Git Bash ``/c/...`` path into a native Windows path."""
+    if os.name == "nt" and re.match(r"^/[A-Za-z]/", value):
+        return Path(value[1].upper() + ":" + value[2:])
+    return Path(value)
+
+
+def run_script(name: str, *arguments: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Runs a repository script with the current interpreter."""
+    environment = dict(os.environ)
+    environment.pop("REIMS_REPO_ROOT", None)
+    environment.pop("GITHUB_OUTPUT", None)
+    environment.pop("GITHUB_STEP_SUMMARY", None)
+    if env:
+        environment.update(env)
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / name), *arguments],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=environment,
+        check=False,
+        timeout=120,
+    )
+
+
+class TempDirTestCase(unittest.TestCase):
+    """Base class providing a per-test temporary directory."""
+
+    def setUp(self) -> None:
+        self._temporary = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._temporary.name)
+        self.addCleanup(self._temporary.cleanup)
+
+
+class Sha256FileTests(TempDirTestCase):
+    def test_matches_hashlib(self) -> None:
+        path = self.tmp / "archive.tar.zst"
+        payload = b"reims" * 1000
+        path.write_bytes(payload)
+        self.assertEqual(rt.sha256_file(path), hashlib.sha256(payload).hexdigest())
+
+    def test_empty_file(self) -> None:
+        path = self.tmp / "empty"
+        path.write_bytes(b"")
+        self.assertEqual(
+            rt.sha256_file(path),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        )
+
+    def test_streams_large_file(self) -> None:
+        path = self.tmp / "big.bin"
+        payload = os.urandom(rt.CHUNK_SIZE * 2 + 17)
+        path.write_bytes(payload)
+        self.assertEqual(rt.sha256_file(path), hashlib.sha256(payload).hexdigest())
+
+    def test_missing_file_raises(self) -> None:
+        with self.assertRaises(rt.ReleaseError) as caught:
+            rt.sha256_file(self.tmp / "absent.bin")
+        self.assertEqual(caught.exception.code, rt.EXIT_ERROR)
+
+
+class AtomicWriteJsonTests(TempDirTestCase):
+    def test_creates_parent_directories(self) -> None:
+        target = self.tmp / "state" / "nested" / "build-state.json"
+        rt.atomic_write_json(target, {"schema_version": 1})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"schema_version": 1})
+
+    def test_layout_matches_previous_writer(self) -> None:
+        target = self.tmp / "index.json"
+        payload = {"schema_version": 1, "engines": []}
+        rt.atomic_write_json(target, payload)
+        text = target.read_text(encoding="utf-8")
+        self.assertEqual(text, json.dumps(payload, indent=2) + "\n")
+
+    def test_overwrites_and_leaves_no_temporary_files(self) -> None:
+        target = self.tmp / "manifest.json"
+        rt.atomic_write_json(target, {"value": 1})
+        rt.atomic_write_json(target, {"value": 2})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"value": 2})
+        leftovers = [entry.name for entry in self.tmp.iterdir() if entry.name != target.name]
+        self.assertEqual(leftovers, [])
+
+    def test_unserialisable_payload_keeps_old_file(self) -> None:
+        target = self.tmp / "index.json"
+        rt.atomic_write_json(target, {"ok": True})
+        with self.assertRaises(TypeError):
+            rt.atomic_write_json(target, {"bad": object()})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
+        self.assertEqual([entry.name for entry in self.tmp.iterdir()], ["index.json"])
+
+
+class EngineIdTests(unittest.TestCase):
+    def test_builds_canonical_form(self) -> None:
+        self.assertEqual(rt.engine_id("win64", "development", SHA), f"win64-development-{SHA}")
+        self.assertEqual(rt.engine_id("linux64", "patched", SHA), f"linux64-patched-{SHA}")
+
+    def test_rejects_bad_components(self) -> None:
+        for prefix, channel, sha in (
+            ("Win64", "master", SHA),
+            ("", "master", SHA),
+            ("win64", "beta", SHA),
+            ("win64", "master", "not-a-sha"),
+            ("win64", "master", "abc"),
+            ("win64", "master", SHA.upper()),
+        ):
+            with self.subTest(prefix=prefix, channel=channel, sha=sha):
+                with self.assertRaises(rt.ReleaseError) as caught:
+                    rt.engine_id(prefix, channel, sha)
+                self.assertEqual(caught.exception.code, rt.EXIT_USAGE)
+
+    def test_parse_roundtrip(self) -> None:
+        for prefix in rt.OS_PREFIXES:
+            for channel in rt.CHANNELS:
+                parsed = rt.parse_engine_id(f"{prefix}-{channel}-{SHA}")
+                self.assertEqual(parsed.prefix, prefix)
+                self.assertEqual(parsed.channel, channel)
+                self.assertEqual(parsed.sha, SHA)
+                self.assertEqual(parsed.os_name, rt.OS_PREFIXES[prefix])
+                self.assertEqual(str(parsed), f"{prefix}-{channel}-{SHA}")
+                self.assertEqual(str(rt.parse_engine_id(str(parsed))), str(parsed))
+
+    def test_parse_rejects_unknown_shapes(self) -> None:
+        for value in (
+            "win64-development",
+            f"mac64-master-{SHA}",
+            f"win64-beta-{SHA}",
+            f"win64-master-{SHA}-extra",
+            f"win64-master-{'g' * 40}",
+            f"linux64-development-{SHA}.tar.zst",
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(rt.ReleaseError):
+                    rt.parse_engine_id(value)
+
+
+class EnvironmentTests(TempDirTestCase):
+    def test_require_env_returns_value(self) -> None:
+        with mock.patch.dict(os.environ, {"REIMS_TEST_VALUE": "present"}, clear=False):
+            self.assertEqual(rt.require_env("REIMS_TEST_VALUE"), "present")
+
+    def test_require_env_missing_uses_usage_code(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(rt.ReleaseError) as caught:
+                rt.require_env("REIMS_TEST_VALUE")
+        self.assertEqual(caught.exception.code, rt.EXIT_USAGE)
+        self.assertIn("REIMS_TEST_VALUE", str(caught.exception))
+
+    def test_require_env_empty_is_missing(self) -> None:
+        with mock.patch.dict(os.environ, {"REIMS_TEST_EMPTY": ""}, clear=False):
+            with self.assertRaises(rt.ReleaseError):
+                rt.require_env("REIMS_TEST_EMPTY")
+
+    def test_github_output_without_variable_is_noop(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(rt.github_output("rebuild", "true"))
+
+    def test_github_output_appends(self) -> None:
+        output = self.tmp / "github-output"
+        output.write_text("", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}, clear=False):
+            self.assertTrue(rt.github_output("rebuild", "true"))
+            self.assertTrue(rt.github_output("archive", "win64-development.tar.zst"))
+        self.assertEqual(
+            output.read_text(encoding="utf-8"),
+            "rebuild=true\narchive=win64-development.tar.zst\n",
+        )
+
+    def test_github_output_multiline_uses_heredoc(self) -> None:
+        output = self.tmp / "github-output"
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}, clear=False):
+            rt.github_output("report", "line one\nline two")
+        text = output.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("report<<"))
+        self.assertIn("line one\nline two", text)
+
+    def test_github_output_rejects_invalid_key(self) -> None:
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.tmp / "out")}, clear=False):
+            with self.assertRaises(rt.ReleaseError):
+                rt.github_output("bad=key", "value")
+
+
+class RepoRootTests(unittest.TestCase):
+    def test_default_root_contains_manifest(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            root = rt.repo_root()
+        self.assertTrue((root / "Cargo.toml").is_file())
+        self.assertTrue((root / "scripts" / "release_tools.py").is_file())
+
+    def test_override_is_respected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            with mock.patch.dict(os.environ, {"REIMS_REPO_ROOT": temporary}, clear=True):
+                self.assertEqual(rt.repo_root(), Path(temporary).resolve())
+
+    def test_missing_root_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(rt.ReleaseError):
+                    rt.repo_root(Path(temporary))
+
+
+class RunHelperTests(unittest.TestCase):
+    def test_success_exits_zero(self) -> None:
+        with self.assertRaises(SystemExit) as caught:
+            rt.run(lambda: None)
+        self.assertEqual(caught.exception.code, rt.EXIT_OK)
+
+    def test_returned_code_is_forwarded(self) -> None:
+        with self.assertRaises(SystemExit) as caught:
+            rt.run(lambda: 7)
+        self.assertEqual(caught.exception.code, 7)
+
+    def test_release_error_maps_to_exit_code(self) -> None:
+        def failing() -> int:
+            raise rt.ReleaseError("boom", rt.EXIT_USAGE)
+
+        with self.assertRaises(SystemExit) as caught:
+            with mock.patch.object(rt.LOGGER, "error"):
+                rt.run(failing)
+        self.assertEqual(caught.exception.code, rt.EXIT_USAGE)
+
+
+class MakeIndexCliTests(TempDirTestCase):
+    def _assets(self, *names: str) -> Path:
+        assets = self.tmp / "assets"
+        assets.mkdir()
+        for name in names:
+            (assets / name).write_bytes(b"engine archive")
+        return assets
+
+    def test_builds_expected_index(self) -> None:
+        assets = self._assets(
+            f"win64-development-{SHA}.tar.zst",
+            f"linux64-patched-{SHA}.tar.zst",
+        )
+        output = self.tmp / "index.json"
+        result = run_script(
+            "make_index.py",
+            "--assets", str(assets),
+            "--base-url", "https://example.test/rel/",
+            "--abi-version", "1",
+            "--supported-macos-range", "26.4+",
+            "--source-revision", SHA,
+            "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        index = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(index["schema_version"], 1)
+        engines = {engine["engine_id"]: engine for engine in index["engines"]}
+        self.assertEqual(set(engines), {f"win64-development-{SHA}", f"linux64-patched-{SHA}"})
+        windows = engines[f"win64-development-{SHA}"]
+        self.assertEqual(windows["os"], "windows")
+        self.assertEqual(windows["channel"], "development")
+        self.assertEqual(windows["abi_version"], 1)
+        self.assertEqual(windows["archive_size"], len(b"engine archive"))
+        self.assertEqual(
+            windows["archive_sha256"], hashlib.sha256(b"engine archive").hexdigest()
+        )
+        self.assertEqual(
+            windows["url"], f"https://example.test/rel/win64-development-{SHA}.tar.zst"
+        )
+        self.assertEqual(engines[f"linux64-patched-{SHA}"]["os"], "linux")
+        self.assertEqual(engines[f"linux64-patched-{SHA}"]["channel"], "patched")
+
+    def test_skips_unknown_archives(self) -> None:
+        assets = self._assets(
+            f"win64-development-{SHA}.tar.zst",
+            "unexpected.tar.zst",
+            "notes.txt",
+        )
+        output = self.tmp / "index.json"
+        result = run_script(
+            "make_index.py",
+            "--assets", str(assets),
+            "--base-url", "https://example.test/rel",
+            "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("skipping unexpected.tar.zst", result.stderr)
+        index = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual([engine["engine_id"] for engine in index["engines"]], [f"win64-development-{SHA}"])
+
+    def test_empty_assets_fail(self) -> None:
+        assets = self.tmp / "assets"
+        assets.mkdir()
+        result = run_script(
+            "make_index.py",
+            "--assets", str(assets),
+            "--base-url", "https://example.test/rel",
+            "--output", str(self.tmp / "index.json"),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no engine archives", result.stderr)
+
+    def test_help(self) -> None:
+        result = run_script("make_index.py", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--assets", result.stdout)
+
+
+class MakeManifestCliTests(TempDirTestCase):
+    def _bundle(self) -> Path:
+        bundle = self.tmp / "bundle"
+        (bundle / "bin").mkdir(parents=True)
+        (bundle / "firmware").mkdir()
+        (bundle / "bin" / "qemu-system-x86_64").write_bytes(b"qemu")
+        (bundle / "firmware" / "ReimsGraphics.rom").write_bytes(b"rom")
+        return bundle
+
+    def test_builds_expected_manifest(self) -> None:
+        bundle = self._bundle()
+        set_toml = self.tmp / "set.toml"
+        set_toml.write_text(
+            '[kexts]\npath = "Lilu.kext/Contents/Info.plist"\n'
+            'extra = "VirtualSMC.kext/Contents/Info.plist"\n',
+            encoding="utf-8",
+        )
+        output = self.tmp / "manifest.json"
+        result = run_script(
+            "make_manifest.py",
+            "--bundle", str(bundle),
+            "--output", str(output),
+            "--engine-id", f"win64-development-{SHA}",
+            "--os", "windows",
+            "--channel", "development",
+            "--abi-version", "1",
+            "--source-revision", SHA,
+            "--qemu-revision", "qemu-ref",
+            "--rom-filename", "ReimsGraphics.rom",
+            "--video-prop-name", "video-disable",
+            "--ovmf-size", "4",
+            "--supported-macos-range", "26.4+",
+            "--set-toml", str(set_toml),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(manifest["engine_id"], f"win64-development-{SHA}")
+        self.assertEqual(
+            manifest["files"],
+            {
+                "bin/qemu-system-x86_64": hashlib.sha256(b"qemu").hexdigest(),
+                "firmware/ReimsGraphics.rom": hashlib.sha256(b"rom").hexdigest(),
+            },
+        )
+        self.assertEqual(
+            manifest["guest_kexts"],
+            ["Lilu.kext/Contents/Info.plist", "VirtualSMC.kext/Contents/Info.plist"],
+        )
+        self.assertNotIn("manifest.json", manifest["files"])
+
+    def test_help(self) -> None:
+        result = run_script("make_manifest.py", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--engine-id", result.stdout)
+
+
+class CheckRebuildCliTests(TempDirTestCase):
+    def test_state_roundtrip_and_step_output(self) -> None:
+        upstream = self.tmp / "upstream"
+        local = self.tmp / "local"
+        upstream.mkdir()
+        local.mkdir()
+        (upstream / "Makefile").write_text("all:\n", encoding="utf-8")
+        output = self.tmp / "state" / "build-state.json"
+        github_output = self.tmp / "github-output"
+        common = (
+            "--upstream", str(upstream),
+            "--local", str(local),
+            "--vgpu-ref", SHA,
+            "--revision", SHA,
+            "--qemu-ref", "qemu-ref",
+            "--qemu-ref-windows", "qemu-ref-win",
+            "--channel", "development",
+        )
+        first = run_script(
+            "ci/check_rebuild.py",
+            *common,
+            "--state", str(self.tmp / "absent.json"),
+            "--output", str(output),
+            env={"GITHUB_OUTPUT": str(github_output)},
+        )
+        self.assertEqual(first.returncode, 0, first.stderr)
+        state = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(state["schema_version"], 1)
+        self.assertEqual(state["revision"], SHA)
+        self.assertEqual(state["sources"]["upstream/Makefile"], rt.sha256_file(upstream / "Makefile"))
+        self.assertEqual(state["sources"]["local/scripts/make_index.py"], "absent")
+        self.assertEqual(github_output.read_text(encoding="utf-8"), "rebuild=true\n")
+
+        github_output.write_text("", encoding="utf-8")
+        second = run_script(
+            "ci/check_rebuild.py",
+            *common,
+            "--state", str(output),
+            "--output", str(output),
+            env={"GITHUB_OUTPUT": str(github_output)},
+        )
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(github_output.read_text(encoding="utf-8"), "rebuild=false\n")
+
+    def test_help(self) -> None:
+        result = run_script("ci/check_rebuild.py", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--qemu-ref-windows", result.stdout)
+
+
+@unittest.skipUnless(BASH, "bash is not available")
+class ShellLibraryTests(TempDirTestCase):
+    """Exercises scripts/ci/lib.sh without shellcheck."""
+
+    lib = SCRIPTS / "ci" / "lib.sh"
+
+    def _bash(self, script: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        environment = dict(os.environ)
+        environment.pop("REIMS_REPO_ROOT", None)
+        if env:
+            environment.update(env)
+        return subprocess.run(
+            [BASH, "-c", f'set -euo pipefail\n. "{self.lib.as_posix()}"\n{script}'],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=environment,
+            check=False,
+            timeout=60,
+        )
+
+    def test_repo_root(self) -> None:
+        result = self._bash("repo_root")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(native_path(result.stdout.strip()).resolve(), SCRIPTS.parent.resolve())
+
+    def test_repo_root_override(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self._bash("repo_root", env={"REIMS_REPO_ROOT": temporary})
+            self.assertEqual(Path(result.stdout.strip()), Path(temporary))
+
+    def test_require_env_exits_when_missing(self) -> None:
+        result = self._bash("require_env REIMS_TEST_MISSING_VAR")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("REIMS_TEST_MISSING_VAR is required", result.stderr)
+
+    def test_require_env_passes(self) -> None:
+        result = self._bash("require_env REIMS_TEST_SET; printf '%s' \"$REIMS_TEST_SET\"", env={"REIMS_TEST_SET": "yes"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "yes")
+
+    def test_engine_id(self) -> None:
+        result = self._bash(f'engine_id win64 development {SHA}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), f"win64-development-{SHA}")
+
+    def test_python_bin_supports_tomllib(self) -> None:
+        result = self._bash("python_bin")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        interpreter = result.stdout.strip()
+        self.assertEqual(
+            subprocess.run([interpreter, "-c", "import tomllib"], check=False).returncode,
+            0,
+        )
+
+    def test_retry_succeeds_and_reports_exhaustion(self) -> None:
+        ok = self._bash("retry --attempts 2 --delay 0 -- true")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        failed = self._bash("retry --attempts 2 --delay 0 -- false")
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("failed after 2 attempt(s)", failed.stderr)
+
+    def test_repo_root_from_foreign_directory(self) -> None:
+        result = subprocess.run(
+            [BASH, "-c", f'set -euo pipefail\n. "{self.lib.as_posix()}"\nrepo_root'],
+            cwd=str(self.tmp),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(native_path(result.stdout.strip()).resolve(), SCRIPTS.parent.resolve())
+
+    def test_engine_scripts_require_env_from_any_directory(self) -> None:
+        environment = dict(os.environ)
+        for name in ("CHANNEL", "GITHUB_SHA", "ENGINE_PREFIX", "OS_NAME", "QEMU_REF", "VIDEO_PROP", "REIMS_REPO_ROOT"):
+            environment.pop(name, None)
+        for script, variable in (
+            ("generate-manifest.sh", "CHANNEL"),
+            ("pack.sh", "CHANNEL"),
+            ("build-layer.sh", "TARGET"),
+        ):
+            with self.subTest(script=script):
+                result = subprocess.run(
+                    [BASH, str(SCRIPTS / "ci" / script)],
+                    cwd=str(self.tmp),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=environment,
+                    check=False,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"{variable} is required", result.stderr)
+
+    def test_die(self) -> None:
+        result = self._bash("die 'boom'")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("error: boom", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

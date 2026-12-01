@@ -8,19 +8,11 @@ them here from the built tree and the upstream ``set.toml``.
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
 import tomllib
 from pathlib import Path
 from typing import Any
 
-
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+from release_tools import atomic_write_json, run, sha256_file
 
 
 def kext_names(value: Any) -> list[str]:
@@ -58,11 +50,11 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
+def main() -> int:
     args = parse_args()
     bundle = args.bundle
     files = {
-        path.relative_to(bundle).as_posix(): sha256(path)
+        path.relative_to(bundle).as_posix(): sha256_file(path)
         for path in sorted(bundle.rglob("*"))
         if path.is_file() and path.name != "manifest.json"
     }
@@ -88,9 +80,9 @@ def main() -> None:
         "files": files,
         "guest_kexts": kexts,
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(args.output, manifest)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    run(main)

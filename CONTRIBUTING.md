@@ -22,10 +22,23 @@ cargo audit --deny warnings
 
 PowerShell uses `$env:RUSTDOCFLAGS = "-D warnings"; cargo doc ...`. `--locked` is mandatory.
 
+These are exactly the commands in `.github/actions/rust-gates`, which `ci.yml` and the release workflow call. CI also runs a Windows job with `cargo fmt --check`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` so `cfg(windows)` code is compiled and tested.
+
+## Headless checks
+
+The GUI needs a display; the launcher also runs without one:
+
+```bash
+REIMS_PORTABLE_DIR=/path/to/ReimsStudio cargo run -p reims-studio -- --check
+REIMS_PORTABLE_DIR=/path/to/ReimsStudio cargo run -p reims-studio -- --e2e
+```
+
+`--check` validates the selected engine, manifest, OVMF pair and the rendered QEMU command. `--e2e` additionally re-hashes the engine archive. Without `REIMS_PORTABLE_DIR` the current directory is used. `crates/app/tests/e2e.rs` builds a fixture folder and asserts both modes, including a corrupted-archive failure.
+
 ## Core rules
 
 - Do not add `reims-vgpu`, `metal2vulkan` or `reims-util` as Cargo dependencies.
-- Do not edit upstream engines. New flags go into `EngineAdapter` and `manifest.abi_version`; new crashes go into `signatures.json`.
+- Do not edit upstream engines. New flags go into `EngineAdapter` and `manifest.abi_version`; new crash signatures go into the catalog (currently the test fixture `crates/core/tests/fixtures/signatures.json`, which is not released).
 - Update public docs with user-facing changes. Development rules stay internal.
 - Unit tests use fixtures. No network CDN in unit tests.
 

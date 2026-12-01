@@ -92,6 +92,14 @@ pub enum ContractError {
         #[source]
         source: regex::Error,
     },
+    /// A string does not name any variant of an enumerated field.
+    #[error("unknown {field}: {value}")]
+    UnknownVariant {
+        /// Name of the field.
+        field: &'static str,
+        /// Offending value.
+        value: String,
+    },
 }
 
 impl ContractError {
@@ -99,6 +107,27 @@ impl ContractError {
         Self::Invalid {
             field,
             reason: reason.into(),
+        }
+    }
+
+    /// Returns [`ContractError::Invalid`] unless `condition` holds.
+    ///
+    /// Validators read as a list of invariants instead of repeated
+    /// `if !… { return Err(…) }` blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractError::Invalid`] with `field` and `reason` when
+    /// `condition` is false.
+    pub fn require(
+        condition: bool,
+        field: &'static str,
+        reason: impl Into<String>,
+    ) -> Result<(), Self> {
+        if condition {
+            Ok(())
+        } else {
+            Err(Self::invalid(field, reason))
         }
     }
 }
@@ -121,10 +150,7 @@ pub trait Validate {
 ///
 /// Returns [`ContractError`] on I/O, JSON or validation failure.
 pub fn load_json<T: DeserializeOwned + Validate>(path: &Path) -> Result<T, ContractError> {
-    let raw = std::fs::read_to_string(path).map_err(|source| ContractError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
+    let raw = std::fs::read_to_string(path).map_err(|source| crate::error::io(path, source))?;
     parse_json(&raw, path)
 }
 
@@ -151,10 +177,7 @@ pub fn parse_json<T: DeserializeOwned + Validate>(
 ///
 /// Returns [`ContractError`] on I/O, TOML or validation failure.
 pub fn load_toml<T: DeserializeOwned + Validate>(path: &Path) -> Result<T, ContractError> {
-    let raw = std::fs::read_to_string(path).map_err(|source| ContractError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
+    let raw = std::fs::read_to_string(path).map_err(|source| crate::error::io(path, source))?;
     parse_toml(&raw, path)
 }
 
@@ -183,11 +206,29 @@ fn is_hex_id(value: &str, len: usize) -> bool {
     value.len() == len && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn is_safe_name(value: &str) -> bool {
+/// Returns true when `value` is a safe single path component.
+///
+/// A safe name is non-empty, at most 255 bytes long, is neither `.` nor `..`,
+/// does not start with `.`, and contains no `/`, `\`, NUL or other control
+/// character. It can be joined onto a directory without escaping it.
+///
+/// The guest bridge validates uploaded file names with the same policy; keep
+/// its `is_safe_name` helper in sync when this changes.
+pub fn is_safe_name(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 128
+        && value.len() <= 255
+        && value != "."
+        && value != ".."
         && !value.starts_with('.')
-        && !value.chars().any(|c| matches!(c, '/' | '\\' | '\0'))
+        && !value
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '\0') || c.is_control())
+}
+
+fn has_extension(value: &str, extension: &str) -> bool {
+    Path::new(value)
+        .extension()
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(extension))
 }
 
 fn is_safe_relative_path(value: &str) -> bool {
@@ -248,13 +289,16 @@ impl fmt::Display for HostOs {
 }
 
 impl FromStr for HostOs {
-    type Err = String;
+    type Err = ContractError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "windows" => Ok(Self::Windows),
             "linux" => Ok(Self::Linux),
-            other => Err(format!("unknown host OS: {other}")),
+            other => Err(ContractError::UnknownVariant {
+                field: "os",
+                value: other.to_owned(),
+            }),
         }
     }
 }
@@ -292,14 +336,17 @@ impl fmt::Display for Channel {
 }
 
 impl FromStr for Channel {
-    type Err = String;
+    type Err = ContractError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "master" => Ok(Self::Master),
             "development" => Ok(Self::Development),
             "patched" => Ok(Self::Patched),
-            other => Err(format!("unknown channel: {other}")),
+            other => Err(ContractError::UnknownVariant {
+                field: "channel",
+                value: other.to_owned(),
+            }),
         }
     }
 }
@@ -347,60 +394,55 @@ impl Validate for EngineManifest {
             MANIFEST_SCHEMA_VERSION,
             "schema_version",
         )?;
-        if self.abi_version == 0 {
-            return Err(ContractError::invalid("abi_version", "must be at least 1"));
-        }
-        if !is_safe_name(&self.engine_id) {
-            return Err(ContractError::invalid("engine_id", "unsafe folder name"));
-        }
-        if !is_safe_name(&self.rom_filename) || !self.rom_filename.ends_with(".rom") {
-            return Err(ContractError::invalid(
-                "rom_filename",
-                "must be a relative .rom filename",
-            ));
-        }
-        if self.video_prop_name.is_empty() {
-            return Err(ContractError::invalid(
-                "video_prop_name",
-                "must not be empty",
-            ));
-        }
-        if self.ovmf_code_size == 0 {
-            return Err(ContractError::invalid("ovmf_code_size", "must be positive"));
-        }
-        if self.supported_macos_range.is_empty() {
-            return Err(ContractError::invalid(
-                "supported_macos_range",
-                "must not be empty",
-            ));
-        }
-        if self.va_driver_name.is_some() != self.va_drivers_relpath.is_some() {
-            return Err(ContractError::invalid(
-                "va_driver_name",
-                "va_driver_name and va_drivers_relpath must be both set or both absent",
-            ));
-        }
+        ContractError::require(self.abi_version != 0, "abi_version", "must be at least 1")?;
+        ContractError::require(
+            is_safe_name(&self.engine_id),
+            "engine_id",
+            "unsafe folder name",
+        )?;
+        ContractError::require(
+            is_safe_name(&self.rom_filename) && has_extension(&self.rom_filename, "rom"),
+            "rom_filename",
+            "must be a relative .rom filename",
+        )?;
+        ContractError::require(
+            !self.video_prop_name.is_empty(),
+            "video_prop_name",
+            "must not be empty",
+        )?;
+        ContractError::require(
+            self.ovmf_code_size != 0,
+            "ovmf_code_size",
+            "must be positive",
+        )?;
+        ContractError::require(
+            !self.supported_macos_range.is_empty(),
+            "supported_macos_range",
+            "must not be empty",
+        )?;
+        ContractError::require(
+            self.va_driver_name.is_some() == self.va_drivers_relpath.is_some(),
+            "va_driver_name",
+            "va_driver_name and va_drivers_relpath must be both set or both absent",
+        )?;
         for (path, digest) in &self.files {
-            if !is_safe_relative_path(path) {
-                return Err(ContractError::invalid(
-                    "files",
-                    format!("unsafe path: {path}"),
-                ));
-            }
-            if !is_sha256(digest) {
-                return Err(ContractError::invalid(
-                    "files",
-                    format!("{path} has no SHA256 digest"),
-                ));
-            }
+            ContractError::require(
+                is_safe_relative_path(path),
+                "files",
+                format!("unsafe path: {path}"),
+            )?;
+            ContractError::require(
+                is_sha256(digest),
+                "files",
+                format!("{path} has no SHA256 digest"),
+            )?;
         }
         for kext in &self.guest_kexts {
-            if !is_safe_relative_path(kext) {
-                return Err(ContractError::invalid(
-                    "guest_kexts",
-                    format!("unsafe path: {kext}"),
-                ));
-            }
+            ContractError::require(
+                is_safe_relative_path(kext),
+                "guest_kexts",
+                format!("unsafe path: {kext}"),
+            )?;
         }
         Ok(())
     }
@@ -442,27 +484,23 @@ pub struct EngineRelease {
 
 impl Validate for EngineRelease {
     fn validate(&self) -> Result<(), ContractError> {
-        if !is_safe_name(&self.engine_id) {
-            return Err(ContractError::invalid("engine_id", "unsafe folder name"));
-        }
-        if !is_sha256(&self.archive_sha256) {
-            return Err(ContractError::invalid(
-                "archive_sha256",
-                "must be a SHA256 digest",
-            ));
-        }
-        if self.archive_size == 0 {
-            return Err(ContractError::invalid("archive_size", "must be positive"));
-        }
-        if !self.url.starts_with("https://") {
-            return Err(ContractError::invalid("url", "must use HTTPS"));
-        }
-        if self.supported_macos_range.is_empty() {
-            return Err(ContractError::invalid(
-                "supported_macos_range",
-                "must not be empty",
-            ));
-        }
+        ContractError::require(
+            is_safe_name(&self.engine_id),
+            "engine_id",
+            "unsafe folder name",
+        )?;
+        ContractError::require(
+            is_sha256(&self.archive_sha256),
+            "archive_sha256",
+            "must be a SHA256 digest",
+        )?;
+        ContractError::require(self.archive_size != 0, "archive_size", "must be positive")?;
+        ContractError::require(self.url.starts_with("https://"), "url", "must use HTTPS")?;
+        ContractError::require(
+            !self.supported_macos_range.is_empty(),
+            "supported_macos_range",
+            "must not be empty",
+        )?;
         Ok(())
     }
 }
@@ -535,12 +573,8 @@ impl Validate for Settings {
             SETTINGS_SCHEMA_VERSION,
             "schema_version",
         )?;
-        if self.bridge_port == 0 {
-            return Err(ContractError::invalid("bridge_port", "must not be 0"));
-        }
-        if self.qmp_port == 0 {
-            return Err(ContractError::invalid("qmp_port", "must not be 0"));
-        }
+        ContractError::require(self.bridge_port != 0, "bridge_port", "must not be 0")?;
+        ContractError::require(self.qmp_port != 0, "qmp_port", "must not be 0")?;
         Ok(())
     }
 }
@@ -609,12 +643,8 @@ pub struct UsbDevice {
 
 impl Validate for UsbDevice {
     fn validate(&self) -> Result<(), ContractError> {
-        if !is_hex_id(&self.vid, 4) {
-            return Err(ContractError::invalid("vid", "expected four hex digits"));
-        }
-        if !is_hex_id(&self.pid, 4) {
-            return Err(ContractError::invalid("pid", "expected four hex digits"));
-        }
+        ContractError::require(is_hex_id(&self.vid, 4), "vid", "expected four hex digits")?;
+        ContractError::require(is_hex_id(&self.pid, 4), "pid", "expected four hex digits")?;
         Ok(())
     }
 }
@@ -678,43 +708,35 @@ impl VmConfig {
 impl Validate for VmConfig {
     fn validate(&self) -> Result<(), ContractError> {
         check_schema(self.schema_version, VM_SCHEMA_VERSION, "schema_version")?;
-        if !is_safe_name(&self.name) {
-            return Err(ContractError::invalid("name", "unsafe folder name"));
-        }
-        if !(2048..=262_144).contains(&self.ram_mib) {
-            return Err(ContractError::invalid(
-                "ram_mib",
-                "expected 2048..=262144 MiB",
-            ));
-        }
-        if !(1..=64).contains(&self.vcpus) {
-            return Err(ContractError::invalid("vcpus", "expected 1..=64"));
-        }
-        if !is_mac_address(&self.mac) {
-            return Err(ContractError::invalid("mac", "expected six hex byte pairs"));
-        }
-        if !(640..=7680).contains(&self.resolution.width)
-            || !(480..=4320).contains(&self.resolution.height)
-        {
-            return Err(ContractError::invalid(
-                "resolution",
-                "resolution out of range",
-            ));
-        }
-        if matches!(self.graphics, GraphicsMode::SvgaSafe)
-            && (self.resolution.width > 1920 || self.resolution.height > 1080)
-        {
-            return Err(ContractError::invalid(
-                "resolution",
-                "Safe Mode is capped at 1920x1080",
-            ));
-        }
-        if !matches!(self.scan_policy, 983_811 | 983_299) {
-            return Err(ContractError::invalid(
-                "scan_policy",
-                "expected 983811 or 983299",
-            ));
-        }
+        ContractError::require(is_safe_name(&self.name), "name", "unsafe folder name")?;
+        ContractError::require(
+            (2048..=262_144).contains(&self.ram_mib),
+            "ram_mib",
+            "expected 2048..=262144 MiB",
+        )?;
+        ContractError::require((1..=64).contains(&self.vcpus), "vcpus", "expected 1..=64")?;
+        ContractError::require(
+            is_mac_address(&self.mac),
+            "mac",
+            "expected six hex byte pairs",
+        )?;
+        ContractError::require(
+            (640..=7680).contains(&self.resolution.width)
+                && (480..=4320).contains(&self.resolution.height),
+            "resolution",
+            "resolution out of range",
+        )?;
+        ContractError::require(
+            !matches!(self.graphics, GraphicsMode::SvgaSafe)
+                || (self.resolution.width <= 1920 && self.resolution.height <= 1080),
+            "resolution",
+            "Safe Mode is capped at 1920x1080",
+        )?;
+        ContractError::require(
+            matches!(self.scan_policy, 983_811 | 983_299),
+            "scan_policy",
+            "expected 983811 or 983299",
+        )?;
         for device in &self.usb_devices {
             device.validate()?;
         }
@@ -757,12 +779,11 @@ impl Default for SmbiosConfig {
 impl Validate for SmbiosConfig {
     fn validate(&self) -> Result<(), ContractError> {
         check_schema(self.schema_version, SMBIOS_SCHEMA_VERSION, "schema_version")?;
-        if self.model.is_empty() || self.serial.is_empty() || self.board_id.is_empty() {
-            return Err(ContractError::invalid(
-                "smbios",
-                "model, serial and board_id must not be empty",
-            ));
-        }
+        ContractError::require(
+            !self.model.is_empty() && !self.serial.is_empty() && !self.board_id.is_empty(),
+            "smbios",
+            "model, serial and board_id must not be empty",
+        )?;
         Ok(())
     }
 }
@@ -818,21 +839,21 @@ impl Validate for HostProfile {
             HOST_PROFILE_SCHEMA_VERSION,
             "schema_version",
         )?;
-        if !is_safe_name(&self.fingerprint) {
-            return Err(ContractError::invalid("fingerprint", "unsafe name"));
-        }
-        if !is_hex_id(&self.gpu_vid, 4) || !is_hex_id(&self.gpu_did, 4) {
-            return Err(ContractError::invalid(
-                "gpu_vid",
-                "GPU identifiers must be four hex digits",
-            ));
-        }
-        if !self.probe_done {
-            return Err(ContractError::invalid(
-                "probe_done",
-                "an incomplete profile must not be cached",
-            ));
-        }
+        ContractError::require(
+            is_safe_name(&self.fingerprint),
+            "fingerprint",
+            "unsafe name",
+        )?;
+        ContractError::require(
+            is_hex_id(&self.gpu_vid, 4) && is_hex_id(&self.gpu_did, 4),
+            "gpu_vid",
+            "GPU identifiers must be four hex digits",
+        )?;
+        ContractError::require(
+            self.probe_done,
+            "probe_done",
+            "an incomplete profile must not be cached",
+        )?;
         Ok(())
     }
 }
@@ -875,12 +896,8 @@ pub struct CrashSignature {
 
 impl Validate for CrashSignature {
     fn validate(&self) -> Result<(), ContractError> {
-        if !is_safe_name(&self.id) {
-            return Err(ContractError::invalid("id", "unsafe identifier"));
-        }
-        if self.advice.is_empty() {
-            return Err(ContractError::invalid("advice", "must not be empty"));
-        }
+        ContractError::require(is_safe_name(&self.id), "id", "unsafe identifier")?;
+        ContractError::require(!self.advice.is_empty(), "advice", "must not be empty")?;
         Regex::new(&self.pattern).map_err(|source| ContractError::Pattern {
             id: self.id.clone(),
             source,
@@ -1035,6 +1052,85 @@ mod tests {
         assert!(catalog.validate().is_err());
     }
 
+    #[test]
+    fn require_reports_the_field_and_reason() {
+        ContractError::require(true, "port", "unused").expect("true passes");
+        match ContractError::require(false, "port", "must not be 0") {
+            Err(ContractError::Invalid { field, reason }) => {
+                assert_eq!(field, "port");
+                assert_eq!(reason, "must not be 0");
+            }
+            other => panic!("expected an Invalid error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn safe_names_accept_ordinary_components() {
+        let longest = "a".repeat(255);
+        for name in [
+            "a",
+            "macos-tahoe",
+            "ReimsGraphics.rom",
+            "ВМ-1",
+            "name.with.dots",
+            longest.as_str(),
+        ] {
+            assert!(is_safe_name(name), "{name:?} should be safe");
+        }
+    }
+
+    #[test]
+    fn safe_names_reject_dangerous_components() {
+        let too_long = "a".repeat(256);
+        let long_unicode = "я".repeat(128);
+        for name in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "bell\u{7}",
+            "new\nline",
+            too_long.as_str(),
+            long_unicode.as_str(),
+        ] {
+            assert!(!is_safe_name(name), "{name:?} should be unsafe");
+        }
+    }
+
+    #[test]
+    fn manifest_accepts_a_case_insensitive_rom_extension() {
+        let mut manifest = fixture_manifest();
+        manifest.rom_filename = String::from("ReimsGraphics.ROM");
+        manifest.validate().expect("uppercase extension");
+        manifest.rom_filename = String::from("ReimsGraphics.rom.exe");
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn enumeration_parsing_uses_contract_errors() {
+        assert_eq!("windows".parse::<HostOs>().expect("host"), HostOs::Windows);
+        assert_eq!("linux".parse::<HostOs>().expect("host"), HostOs::Linux);
+        assert_eq!(
+            "patched".parse::<Channel>().expect("channel"),
+            Channel::Patched
+        );
+        assert!(matches!(
+            "macos".parse::<HostOs>(),
+            Err(ContractError::UnknownVariant { field: "os", .. })
+        ));
+        assert!(matches!(
+            "nightly".parse::<Channel>(),
+            Err(ContractError::UnknownVariant {
+                field: "channel",
+                ..
+            })
+        ));
+    }
+
     fn fixture_manifest() -> EngineManifest {
         EngineManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
@@ -1068,6 +1164,31 @@ mod tests {
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
             );
             prop_assert!(is_mac_address(&text));
+        }
+
+        #[test]
+        fn safe_names_are_single_normal_components(value in "[A-Za-z0-9_-]{1,255}") {
+            prop_assert!(is_safe_name(&value));
+            prop_assert!(value.len() <= 255);
+            prop_assert!(value != "." && value != "..");
+            prop_assert!(!value.starts_with('.'));
+            prop_assert!(!value.chars().any(|c| matches!(c, '/' | '\\' | '\0')));
+            prop_assert!(!value.chars().any(char::is_control));
+            let components: Vec<_> = Path::new(&value).components().collect();
+            prop_assert_eq!(components.len(), 1);
+            prop_assert!(matches!(components[0], std::path::Component::Normal(_)));
+            prop_assert!(!Path::new(&value).is_absolute());
+        }
+
+        #[test]
+        fn safe_names_never_pass_separators_or_hidden_prefixes(
+            body in ".*",
+            separator in prop::sample::select(vec!['/', '\\', '\0', '\u{7}', '\n']),
+        ) {
+            let embedded = format!("a{body}{separator}b");
+            prop_assert!(!is_safe_name(&embedded));
+            let hidden = format!(".{body}");
+            prop_assert!(!is_safe_name(&hidden));
         }
     }
 }

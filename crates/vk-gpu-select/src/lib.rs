@@ -22,6 +22,7 @@
 // SAFETY scope: this crate is the Vulkan loader boundary. Every unsafe block
 // below documents the invariant that makes the call valid.
 #![allow(unsafe_code, reason = "Vulkan loader FFI boundary")]
+#![warn(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -192,7 +193,12 @@ unsafe extern "system" fn vkGetInstanceProcAddr(
                 )
             })
         }
-        _ => unsafe { delegate(instance, name) },
+        _ => {
+            // SAFETY: `instance` is the handle passed in by the loader (null
+            // for global queries) and `name` is the null-terminated name read
+            // above; `delegate` only forwards them to the lower layer.
+            unsafe { delegate(instance, name) }
+        }
     }
 }
 
@@ -222,9 +228,12 @@ unsafe extern "system" fn vkCreateInstance(
             cursor = node.next;
         }
     }
+    // SAFETY: `create_info` was validated by the loader and may be null for
+    // a global lookup; `delegate` forwards both arguments unchanged.
     let raw = unsafe { delegate(std::ptr::null_mut(), CREATE_INSTANCE) };
     // SAFETY: Vulkan returns vkCreateInstance with this signature.
     let real: PfnCreateInstance = match raw {
+        // SAFETY: both function pointer types use the system ABI.
         Some(function) => unsafe { std::mem::transmute::<PfnVoid, PfnCreateInstance>(function) },
         None => return VK_ERROR_INITIALIZATION_FAILED,
     };
@@ -238,9 +247,12 @@ unsafe extern "system" fn vkEnumeratePhysicalDevices(
     count: *mut u32,
     devices: *mut VkPhysicalDevice,
 ) -> i32 {
+    // SAFETY: `instance` is the live instance handle passed in by the loader;
+    // `delegate` forwards it to the lower layer unchanged.
     let raw = unsafe { delegate(instance, ENUMERATE_PHYSICAL_DEVICES) };
     // SAFETY: Vulkan returns vkEnumeratePhysicalDevices with this signature.
     let real: PfnEnumeratePhysicalDevices = match raw {
+        // SAFETY: both function pointer types use the system ABI.
         Some(function) => unsafe {
             std::mem::transmute::<PfnVoid, PfnEnumeratePhysicalDevices>(function)
         },
@@ -254,9 +266,12 @@ unsafe extern "system" fn vkEnumeratePhysicalDevices(
     let Some(target) = selected_ids() else {
         return result;
     };
+    // SAFETY: `instance` is the same live instance handle used above;
+    // `delegate` forwards it to the lower layer unchanged.
     let raw = unsafe { delegate(instance, GET_PHYSICAL_DEVICE_PROPERTIES) };
     // SAFETY: Vulkan returns vkGetPhysicalDeviceProperties with this signature.
     let get_properties: PfnGetPhysicalDeviceProperties = match raw {
+        // SAFETY: both function pointer types use the system ABI.
         Some(function) => unsafe {
             std::mem::transmute::<PfnVoid, PfnGetPhysicalDeviceProperties>(function)
         },

@@ -1,16 +1,31 @@
 # Troubleshooting (User Guide)
 
+## Doctor shows a blocker
+
+The first setup step is **Doctor**. It reports every host finding with a level (`ok`, `warning`, `blocker`) and, where one exists, an inline fix. Press **Re-run checks** after changing the host; results are never cached between runs.
+
+| Finding | Fix |
+|---|---|
+| Virtualization off or `Pending Reboot` | Enable VT-x/AMD-V (or Windows Hypervisor Platform), reboot, re-run Doctor |
+| `/dev/kvm` or `/dev/udmabuf` not accessible | Add your user to the `kvm` group, reload the session |
+| No `vulkaninfo` | Optional: install the Vulkan SDK so Doctor can list GPUs |
+| `wgpu` unavailable | Use a 24-bit desktop; 16-bit RDP keeps `tiny-skia` but disables `wgpu` |
+
+Toasts in the corner summarize the last action; they are not a log. The full record is the debug panel's log block.
+
 ## Black screen or crash right after starting the VM
 
 Use **layer isolation**, from the outside in.
 
 1. Enable **Safe Mode** (`vmware-svga`, 1080p maximum).
-   - If macOS still does not boot, the problem is not graphics. On Windows check that virtualization is enabled and not `Pending Reboot`, try removing `,enforce` or changing the CPU model, and boot verbose to see where startup stops. On Linux check kernel 7.2+, `/dev/kvm` access and `kvm.ignore_msrs=Y`. Also verify that OVMF code and variables form a matching pair and that `ScanPolicy` is `983811` during installation.
+   - If macOS still does not boot, the problem is not graphics. Check the Doctor findings, try removing `,enforce` or changing the CPU model, and boot verbose to see where startup stops. Also verify that OVMF code and variables form a matching pair and that `ScanPolicy` is `983811` during installation.
    - If Safe Mode boots but the normal mode fails, the problem is in the GPU/Vulkan/driver layer.
 2. Check that the VM uses a fixed `q35` topology with `max-ram-below-4g=1G`, a paired OVMF firmware and the engine ROM from the active bundle. On Linux with AMD GPUs, `/dev/udmabuf` must be writable by the `kvm` group.
 3. Run once in **GPU isolation mode** (`lavapipe`).
-   - If it works there but fails on the physical card, the fault is in the GPU driver or shader translation. Search the crash-signature list for the specific GPU family.
-   - If two GPUs are present and the wrong one is selected, start the launcher without administrator rights and check the Vulkan loader selection in a diagnostic log.
+   - If it works there but fails on the physical card, the fault is in the GPU driver or shader translation.
+   - If two GPUs are present and the wrong one is selected, set `gpu_select = "VID:DID"` in the settings screen (this enables `VkLayer_reims_gpu_select`), or clear it and check the Vulkan loader selection in a diagnostic log. The layer is ignored under UAC elevation.
+
+Crash signatures are not decoded in the launcher yet: `CrashDecoder` exists in `reims-core`, but no release catalog is shipped. Attach the relevant log lines instead.
 
 ## macOS installed but behaves incorrectly
 
@@ -21,7 +36,13 @@ Use **layer isolation**, from the outside in.
 | No sound, or Safari / YouTube reports an error | Two sound devices must be present and audio must not be muted in the guest |
 | Host CPU at 1000–1600% idle | CPU topology must use `threads=1` |
 | Slow disk on Windows | Add the VM folder to Defender exclusions; avoid `FAT32`, compact `exFAT` images periodically |
-| Launcher UI freezes while reading logs | Keep `tiny-skia` active and use the single text block with deduplication |
+| Launcher UI freezes while reading logs | Keep `tiny-skia` active and use the single deduplicated text block |
+
+The VM disk can be rolled back with a snapshot. A snapshot covers `disk.qcow2` only; OVMF variables and `vm.toml` are not included. Compacting a QCOW2 image has no launcher command yet: use `qemu-img convert` from the engine bundle while the VM is stopped.
+
+## Recovery checklist will not go away
+
+After the VM disk is created the wizard shows the mandatory Recovery steps (erase the largest `QEMU HARDDISK Media` as APFS, then reinstall macOS). The wizard stays on that step until you acknowledge it; this is intentional, not a stuck button.
 
 ## Missing DLL or GLIBC error
 
@@ -29,4 +50,6 @@ These errors mean the engine bundle does not match the host. Use an official rel
 
 ## Reporting a problem
 
-Use **Export Bug Report** in the debug panel. It packages logs, active VM configuration, engine manifest and the decoded crash signature without exposing host credentials.
+The launcher has no one-click report export yet. In the debug panel, use **Copy page** for the current log block, and attach the active `vm.toml`, the engine `manifest.json` and the exact commands you ran. Do not attach tokens from `settings.toml` or the guest bridge.
+
+CI runs the same launcher headlessly: `reims-studio --check` prints the selected engine, ABI, channel, QEMU command length and VM directory, and `--e2e` also re-hashes the engine archive. Both are useful evidence in a report.

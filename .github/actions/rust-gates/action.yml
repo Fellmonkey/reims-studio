@@ -1,0 +1,83 @@
+name: Rust gates
+description: >-
+  Install the toolchain pinned by rust-toolchain.toml, cache Cargo, and run the
+  workspace quality gates. Checkout stays in the calling workflow so this action
+  never decides which ref or credentials are used.
+
+inputs:
+  target:
+    description: Extra rustup target to install (for example a release triple).
+    required: false
+    default: ""
+  components:
+    description: rustup components installed on top of rust-toolchain.toml.
+    required: false
+    default: "rustfmt, clippy, rust-src"
+  gates:
+    description: >-
+      Run format, lints, tests, docs and dependency policy. Set to "false" to use
+      this action as a toolchain + cache setup step only.
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      if: inputs.target == ''
+      uses: actions-rust-lang/setup-rust-toolchain@v2
+      with:
+        # Caching is owned by the explicit Swatinem/rust-cache step below.
+        cache: false
+        components: ${{ inputs.components }}
+
+    - name: Install Rust toolchain with target
+      if: inputs.target != ''
+      uses: actions-rust-lang/setup-rust-toolchain@v2
+      with:
+        cache: false
+        components: ${{ inputs.components }}
+        target: ${{ inputs.target }}
+
+    - name: Cache Cargo
+      uses: Swatinem/rust-cache@v2
+      with:
+        # Keep the release target and the default host target in separate caches.
+        key: ${{ inputs.target || 'host' }}
+
+    - name: Install gate tools
+      if: inputs.gates == 'true'
+      uses: taiki-e/install-action@v2
+      with:
+        # Prebuilt binaries instead of `cargo install`: no compile on every run.
+        tool: cargo-nextest,cargo-deny,cargo-audit
+
+    - name: Format and lints
+      if: inputs.gates == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo fmt --all -- --check
+        cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+    - name: Tests and docs
+      if: inputs.gates == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo nextest run --workspace --profile ci --locked
+        cargo test --workspace --doc --locked
+        RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+
+    - name: Dependency policy
+      if: inputs.gates == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo deny check
+        cargo audit --deny warnings
+
+    - name: Package list
+      if: inputs.gates == 'true'
+      shell: bash
+      run: set -euo pipefail && cargo package --list --workspace --locked

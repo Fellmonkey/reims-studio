@@ -80,17 +80,18 @@ pub fn check(portable_root: &Path, require_archive: bool) -> Result<CheckReport,
         verify_archive(&archive, &release.archive_sha256).map_err(|error| error.to_string())?;
     }
 
-    let code = bundle.join("firmware/OVMF_CODE.fd");
-    let variables = vm_dir(portable_root, "macos-tahoe").join("OVMF_VARS.fd");
-    if code.exists() && variables.exists() {
+    let variables = vm_dir(portable_root, reims_engine_mgr::DEFAULT_VM).join("OVMF_VARS.fd");
+    if let Some(code) = crate::bundle_ovmf_code(&bundle)
+        && variables.exists()
+    {
         check_ovmf_pair(&code, &variables).map_err(|error| error.to_string())?;
     }
 
-    let vm_path = vm_dir(portable_root, "macos-tahoe").join("vm.toml");
+    let vm_path = vm_dir(portable_root, reims_engine_mgr::DEFAULT_VM).join("vm.toml");
     let vm = if vm_path.exists() {
         load_toml(&vm_path).map_err(|error| error.to_string())?
     } else {
-        VmConfig::new("macos-tahoe")
+        VmConfig::new(reims_engine_mgr::DEFAULT_VM)
     };
     vm.validate().map_err(|error| error.to_string())?;
 

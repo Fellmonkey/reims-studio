@@ -82,15 +82,10 @@ fn read_owner(path: &Path) -> Option<LockRecord> {
 }
 
 fn write_owner(path: &Path, record: &LockRecord) -> Result<(), LockError> {
-    let file = std::fs::File::create(path).map_err(|source| LockError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
+    let file = std::fs::File::create(path).map_err(|source| LockError::io(path, source))?;
     serde_json::to_writer(&file, record).map_err(|source| LockError::Corrupt { source })?;
-    file.sync_all().map_err(|source| LockError::Io {
-        path: path.display().to_string(),
-        source,
-    })
+    file.sync_all()
+        .map_err(|source| LockError::io(path, source))
 }
 
 fn process_start_time(pid: u32) -> u64 {
@@ -126,10 +121,20 @@ pub enum LockError {
     },
 }
 
+impl LockError {
+    fn io(path: &Path, source: std::io::Error) -> Self {
+        Self::Io {
+            path: path.display().to_string(),
+            source,
+        }
+    }
+}
+
 /// Exclusive guard for a VM folder.
 ///
-/// The guard owns the advisory lock until it is dropped. Dropping removes the
-/// `vm.lock` file together with the stale owner record.
+/// The guard owns the advisory lock until it is dropped. Dropping removes
+/// `vm.lock`; the unlocked `vm.owner.json` mirror is left in place so a
+/// competing process can still name the last owner.
 #[derive(Debug)]
 pub struct VmLock {
     file: File,
@@ -146,10 +151,7 @@ impl VmLock {
     /// Returns [`LockError::Held`] when another live process owns the VM.
     pub fn acquire(vm_dir: &Path, host_id: impl Into<String>) -> Result<Self, LockError> {
         let host_id = host_id.into();
-        std::fs::create_dir_all(vm_dir).map_err(|source| LockError::Io {
-            path: vm_dir.display().to_string(),
-            source,
-        })?;
+        std::fs::create_dir_all(vm_dir).map_err(|source| LockError::io(vm_dir, source))?;
         let path = vm_dir.join(LOCK_FILE);
         let owner_path = vm_dir.join(OWNER_FILE);
         let mut file = OpenOptions::new()
@@ -158,28 +160,19 @@ impl VmLock {
             .read(true)
             .write(true)
             .open(&path)
-            .map_err(|source| LockError::Io {
-                path: path.display().to_string(),
-                source,
-            })?;
+            .map_err(|source| LockError::io(&path, source))?;
         // Windows reports ERROR_LOCK_VIOLATION instead of WouldBlock and also
         // blocks reads of the locked region. The unlocked owner mirror gives
         // a typed holder even while another process holds the lock.
         if let Err(source) = file.try_lock_exclusive() {
             return match read_owner(&owner_path) {
                 Some(record) if !record.is_stale(&host_id) => Err(LockError::Held(record)),
-                _ => Err(LockError::Io {
-                    path: path.display().to_string(),
-                    source,
-                }),
+                _ => Err(LockError::io(&path, source)),
             };
         }
 
         file.seek(SeekFrom::Start(0))
-            .map_err(|source| LockError::Io {
-                path: path.display().to_string(),
-                source,
-            })?;
+            .map_err(|source| LockError::io(&path, source))?;
         let existing: Option<LockRecord> = match serde_json::from_reader(&file) {
             Ok(record) => Some(record),
             Err(error) if error.is_eof() => None,
@@ -192,20 +185,13 @@ impl VmLock {
         }
 
         let record = LockRecord::new(host_id);
-        file.set_len(0).map_err(|source| LockError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
+        file.set_len(0)
+            .map_err(|source| LockError::io(&path, source))?;
         file.seek(SeekFrom::Start(0))
-            .map_err(|source| LockError::Io {
-                path: path.display().to_string(),
-                source,
-            })?;
+            .map_err(|source| LockError::io(&path, source))?;
         serde_json::to_writer(&file, &record).map_err(|source| LockError::Corrupt { source })?;
-        file.sync_all().map_err(|source| LockError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
+        file.sync_all()
+            .map_err(|source| LockError::io(&path, source))?;
         write_owner(&owner_path, &record)?;
         Ok(Self {
             file,
@@ -281,5 +267,44 @@ mod tests {
             ..record
         };
         assert!(dead.is_stale("host-a"));
+    }
+
+    #[test]
+    fn corrupt_record_is_reported() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join(LOCK_FILE), b"not a json record").expect("write");
+        assert!(matches!(
+            VmLock::acquire(dir.path(), "test-host"),
+            Err(LockError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn stale_record_is_replaced() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let stale = LockRecord {
+            host_id: String::from("previous-host"),
+            ..LockRecord::new("previous-host")
+        };
+        std::fs::write(
+            dir.path().join(LOCK_FILE),
+            serde_json::to_vec(&stale).expect("serialize"),
+        )
+        .expect("write");
+        let lock = VmLock::acquire(dir.path(), "test-host").expect("replaces the stale record");
+        assert_eq!(lock.record().host_id, "test-host");
+        let mirror = read_owner(&dir.path().join(OWNER_FILE)).expect("owner mirror");
+        assert_eq!(mirror.host_id, "test-host");
+    }
+
+    #[test]
+    fn drop_removes_the_lock_and_keeps_the_owner_mirror() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let lock = VmLock::acquire(dir.path(), "test-host").expect("acquire");
+        assert!(dir.path().join(LOCK_FILE).exists());
+        drop(lock);
+        assert!(!dir.path().join(LOCK_FILE).exists());
+        // The mirror is deliberately left behind: it names the last owner.
+        assert!(dir.path().join(OWNER_FILE).exists());
     }
 }

@@ -26,22 +26,25 @@ use reims_core::contracts::{
     load_json, load_toml,
 };
 use reims_core::log::LogBuffer;
+use reims_core::units::size;
+use reims_engine_mgr::{DEFAULT_VM, Tool, tool};
 use reims_platform::preflight::{
     Finding, Level, PreflightDoctor, PreflightInput, PreflightReport, WhpxState,
     available_memory_mib,
 };
 use shadcn_iced::prelude::{ApplicationExt, Mode};
 
-use catalog::CatalogSource;
 use ui::theme::Notice;
 
 const TICKS_TO_CLEAR_SENTINEL: u64 = 12;
 const LOG_LINES: usize = 72;
+const DEFAULT_RAM_MIB: u64 = 8192;
 const POST_INSTALL_COMMAND: &str = "defaults write \"/Volumes/<Disk>/Library/Preferences/.GlobalPreferences\" METAL_ERROR_MODE -int 5";
 
 mod catalog;
 mod cli;
 mod console;
+mod fsutil;
 mod gpu_probe;
 mod host_facts;
 mod host_setup;
@@ -214,8 +217,6 @@ enum ActionKind {
     Install,
     /// VM creation.
     Vm,
-    /// Settings save.
-    Settings,
     /// Emulator launch.
     Launch,
 }
@@ -228,7 +229,6 @@ impl ActionKind {
             Self::Catalog => "Catalog refresh",
             Self::Install => "Engine install",
             Self::Vm => "VM creation",
-            Self::Settings => "Settings save",
             Self::Launch => "VM launch",
         }
     }
@@ -348,6 +348,7 @@ struct Diagnosis {
     gpu_probe_ok: bool,
     fixes: Vec<host_setup::HostFix>,
     whpx_pending_reboot: bool,
+    available_memory_mib: u64,
 }
 
 /// Where the macOS installer image comes from.
@@ -464,13 +465,16 @@ struct Studio {
     install_progress: u64,
     install_total: u64,
     status: Notice,
-    toasts: Vec<Toast<Message>>,
+    toasts: Vec<Toast>,
     toast_seq: u64,
     busy_toast: Option<u64>,
     logs: LogBuffer,
     log_page: usize,
     paused: bool,
-    ram_usage: f32,
+    /// Host memory available to VMs, measured by the last Doctor run.
+    host_available_mib: Option<u64>,
+    /// Cached `vm.toml` so rendering never touches the disk.
+    vm_config: Option<VmConfig>,
     /// Current shadcn theme, cloned into iced's theme closure.
     ui_theme: Theme,
 }
@@ -503,7 +507,7 @@ enum Message {
     /// Acknowledge advisory findings.
     AckWarnings(bool),
     /// Result of a catalog download.
-    CatalogFetched(Result<(Vec<EngineRelease>, CatalogSource), String>),
+    CatalogFetched(Result<Vec<EngineRelease>, String>),
     /// Reload the catalog from the GitHub release.
     RefreshCatalog,
     /// Pick an engine from the catalog.
@@ -626,7 +630,7 @@ fn bootstrap_settings(root: &Path) -> (StudioSettings, Option<Notice>) {
                 let _ = std::fs::rename(&path, &backup);
                 let settings = StudioSettings::for_host(HostOs::current());
                 if let Ok(content) = toml::to_string(&settings)
-                    && let Err(error) = std::fs::write(&path, content)
+                    && let Err(error) = fsutil::write_atomic(&path, content.as_bytes())
                 {
                     return (
                         settings,
@@ -657,7 +661,7 @@ fn bootstrap_settings(root: &Path) -> (StudioSettings, Option<Notice>) {
         );
     }
     match toml::to_string(&settings) {
-        Ok(content) => match std::fs::write(&path, content) {
+        Ok(content) => match fsutil::write_atomic(&path, content.as_bytes()) {
             Ok(()) => (settings, None),
             Err(error) => (
                 settings,
@@ -739,6 +743,7 @@ fn boot_from(
     });
     let status = settings_notice.unwrap_or(status);
     let ui_theme = ui::theme_for(ui::load_theme(&portable_root));
+    let vm_config = load_vm_config(&portable_root, DEFAULT_VM);
     (
         Studio {
             portable_root,
@@ -759,8 +764,8 @@ fn boot_from(
             pending_action: None,
             last_action: None,
             macos_version: String::from("26.4"),
-            vm_name: String::from("macos-tahoe"),
-            ram: String::from("8192"),
+            vm_name: String::from(DEFAULT_VM),
+            ram: DEFAULT_RAM_MIB.to_string(),
             vcpus: String::from("4"),
             resolution: String::from("1920x1080"),
             bridge_port: settings.bridge_port.to_string(),
@@ -803,7 +808,8 @@ fn boot_from(
             logs,
             log_page: 0,
             paused: false,
-            ram_usage: 0.18,
+            host_available_mib: None,
+            vm_config,
             ui_theme,
         },
         Task::none(),
@@ -852,6 +858,7 @@ fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, String>) {
             studio.gpu_probe_ok = diagnosis.gpu_probe_ok;
             studio.host_fixes = diagnosis.fixes;
             studio.whpx_pending_reboot = diagnosis.whpx_pending_reboot;
+            studio.host_available_mib = Some(diagnosis.available_memory_mib);
             studio
                 .logs
                 .push("Pre-Flight checks completed with host probes");
@@ -873,30 +880,24 @@ fn diagnose(root: &Path, ram: &str) -> Diagnosis {
     let os = HostOs::current();
     let engine = cli::check(root, false);
     let tools = engine.as_ref().ok().map(|value| value.engine_id.clone());
-    let ctl = tools.as_ref().map(|id| {
-        reims_engine_mgr::engine_dir(root, id)
-            .join("bin")
-            .join(if cfg!(windows) {
-                "reims-ctl.exe"
-            } else {
-                "reims-ctl"
-            })
-    });
+    let ctl = tools.as_ref().map(|id| tool(root, id, Tool::ReimsCtl));
     let gpu = gpu_probe::probe(ctl.as_deref());
     let facts = host_facts::collect(root);
     // On Windows this probes WHPX through PowerShell: do it once here, not
     // on every rendered frame. Calling it from `view()` froze the app.
-    let fixes = host_setup::fixes(os, ram.parse().unwrap_or(8192));
+    let planned_memory = ram.trim().parse::<u64>().ok();
+    let fixes = host_setup::fixes(os, planned_memory.unwrap_or(DEFAULT_RAM_MIB));
     let auto_gpu = gpu.best();
     let nvidia = facts.nvidia
         || gpu
             .gpus
             .iter()
             .any(|device| device.label.to_ascii_lowercase().contains("nvidia"));
+    let available_memory_mib = available_memory_mib();
     let input = PreflightInput {
         os,
         filesystem: facts.filesystem.clone(),
-        available_memory_mib: available_memory_mib(),
+        available_memory_mib,
         virtualization_enabled: facts.virtualization_enabled,
         whpx: facts.whpx,
         color_depth: facts.color_depth,
@@ -930,7 +931,7 @@ fn diagnose(root: &Path, ram: &str) -> Diagnosis {
         vm_max_map_count: facts.vm_max_map_count,
         min_ttl_ms: facts.min_ttl_ms,
         nvidia_gpu: nvidia,
-        planned_memory_mib: ram.parse().unwrap_or(8192),
+        planned_memory_mib: planned_memory.unwrap_or(0),
         udev_rule_present: facts.udev_rule_present,
         usb_devices_usable: facts.usb_devices_usable,
         vulkan_loader: facts.vulkan_loader || gpu.answered,
@@ -990,23 +991,14 @@ fn diagnose(root: &Path, ram: &str) -> Diagnosis {
         },
     });
     if let Some(engine_id) = &tools {
-        let dir = reims_engine_mgr::engine_dir(root, engine_id).join("bin");
-        if let Some(version) = tool_version(&dir.join(if cfg!(windows) {
-            "qemu-system-x86_64.exe"
-        } else {
-            "qemu-system-x86_64"
-        })) {
+        if let Some(version) = tool_version(&tool(root, engine_id, Tool::Qemu)) {
             report.findings.push(Finding {
                 code: "qemu",
                 level: Level::Ok,
                 message: format!("{version} from the installed bundle."),
             });
         }
-        let util = dir.join(if cfg!(windows) {
-            "reims-util.exe"
-        } else {
-            "reims-util"
-        });
+        let util = tool(root, engine_id, Tool::ReimsUtil);
         report.findings.push(Finding {
             code: "reims-util",
             level: if util.is_file() {
@@ -1040,6 +1032,15 @@ fn diagnose(root: &Path, ram: &str) -> Diagnosis {
             String::from("arm64 firmware is not cached; an arm64 VM's first start downloads it.")
         },
     });
+    if planned_memory.is_none() {
+        report.findings.push(Finding {
+            code: "vm-memory",
+            level: Level::Warning,
+            message: format!(
+                "VM memory '{ram}' is not a number; advice assumes {DEFAULT_RAM_MIB} MiB."
+            ),
+        });
+    }
     Diagnosis {
         report,
         gpus: gpu.gpus,
@@ -1047,6 +1048,7 @@ fn diagnose(root: &Path, ram: &str) -> Diagnosis {
         gpu_probe_ok: gpu.answered,
         fixes,
         whpx_pending_reboot: facts.whpx == WhpxState::PendingReboot,
+        available_memory_mib,
     }
 }
 
@@ -1062,13 +1064,7 @@ fn set_portable_env(command: &mut Command, root: &Path) {
 }
 
 fn ctl_binary(root: &Path, engine_id: &str) -> PathBuf {
-    reims_engine_mgr::engine_dir(root, engine_id)
-        .join("bin")
-        .join(if cfg!(windows) {
-            "reims-ctl.exe"
-        } else {
-            "reims-ctl"
-        })
+    tool(root, engine_id, Tool::ReimsCtl)
 }
 
 fn ctl_vm_dir(root: &Path, name: &str) -> PathBuf {
@@ -1076,21 +1072,9 @@ fn ctl_vm_dir(root: &Path, name: &str) -> PathBuf {
 }
 
 fn prepare_ctl_command(command: &mut Command, root: &Path, engine_id: &str) {
-    let bin = reims_engine_mgr::engine_dir(root, engine_id).join("bin");
     set_portable_env(command, root);
-    command.env(
-        "REIMS_CTL_UTIL",
-        bin.join(if cfg!(windows) {
-            "reims-util.exe"
-        } else {
-            "reims-util"
-        }),
-    );
-    let qemu = bin.join(if cfg!(windows) {
-        "qemu-system-x86_64.exe"
-    } else {
-        "qemu-system-x86_64"
-    });
+    command.env("REIMS_CTL_UTIL", tool(root, engine_id, Tool::ReimsUtil));
+    let qemu = tool(root, engine_id, Tool::Qemu);
     // reims-ctl otherwise looks for its own qemu/current install under its
     // data dir; our portable bundle keeps QEMU beside the tool.
     command.env("REIMS_CTL_QEMU", &qemu);
@@ -1124,11 +1108,11 @@ fn register_vm_with_ctl(studio: &Studio, config: &VmConfig) -> Result<(), String
     std::fs::create_dir_all(ctl_dir.parent().ok_or("bad VM name")?)
         .map_err(|error| error.to_string())?;
     // reims-ctl expects OVMF_CODE.fd beside the OpenCore image.
-    let bundle_code = reims_engine_mgr::engine_dir(&studio.portable_root, engine_id)
-        .join("firmware")
-        .join("OVMF_CODE.fd");
+    let bundle = reims_engine_mgr::engine_dir(&studio.portable_root, engine_id);
     let code = vm_dir.join("OVMF_CODE.fd");
-    if !code.is_file() && bundle_code.is_file() {
+    if !code.is_file()
+        && let Some(bundle_code) = bundle_ovmf_code(&bundle)
+    {
         std::fs::copy(&bundle_code, &code).map_err(|error| error.to_string())?;
     }
     let mut command = Command::new(&ctl);
@@ -1233,9 +1217,9 @@ fn tool_version(path: &Path) -> Option<String> {
     })
 }
 
-fn apply_catalog(studio: &mut Studio, result: Result<(Vec<EngineRelease>, CatalogSource), String>) {
+fn apply_catalog(studio: &mut Studio, result: Result<Vec<EngineRelease>, String>) {
     match result {
-        Ok((engines, _source)) => {
+        Ok(engines) => {
             studio.selected_engine = engines
                 .iter()
                 .position(|engine| engine.channel == studio.channel)
@@ -1347,7 +1331,9 @@ fn engine_ready(studio: &Studio) -> bool {
 /// engine's binaries underneath it would corrupt the session, as upstream's
 /// `reims-ctl update` also refuses to do.
 fn vm_is_running(studio: &Studio) -> bool {
-    let port = studio.qmp_port.parse::<u16>().unwrap_or(4444);
+    let Ok(port) = studio.qmp_port.parse::<u16>() else {
+        return false;
+    };
     std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_millis(400),
@@ -1605,11 +1591,30 @@ fn save_settings(studio: &Studio) -> Result<(), String> {
     settings.qmp_port = qmp_port;
     settings.gpu_select = studio.gpu_select.trim().to_owned();
     settings.validate().map_err(|error| error.to_string())?;
-    std::fs::write(
-        studio.portable_root.join("settings.toml"),
-        toml::to_string(&settings).map_err(|error| error.to_string())?,
+    let text = toml::to_string(&settings).map_err(|error| error.to_string())?;
+    fsutil::write_atomic(&studio.portable_root.join("settings.toml"), text.as_bytes())
+        .map_err(|error| error.to_string())
+}
+
+/// Human progress line for a toast, e.g. `42% · 1 MiB / 3 MiB`.
+fn progress_detail(done: u64, total: u64) -> String {
+    done.saturating_mul(100).checked_div(total).map_or_else(
+        || format!("{} downloaded", size(done)),
+        |percent| format!("{percent}% · {} / {}", size(done), size(total)),
     )
-    .map_err(|error| error.to_string())
+}
+
+/// Finds OVMF code in either bundle layout: beside the binaries or under `guest/`.
+pub(crate) fn bundle_ovmf_code(bundle: &Path) -> Option<PathBuf> {
+    ["firmware/OVMF_CODE.fd", "firmware/guest/OVMF_CODE.fd"]
+        .into_iter()
+        .map(|relative| bundle.join(relative))
+        .find(|path| path.is_file())
+}
+
+/// Reads `vms/<name>/vm.toml` for the inspector, or `None` when absent.
+fn load_vm_config(root: &Path, name: &str) -> Option<VmConfig> {
+    load_toml(&root.join("vms").join(name).join("vm.toml")).ok()
 }
 
 fn update(studio: &mut Studio, message: Message) -> Task<Message> {
@@ -1624,44 +1629,23 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                 let _ = std::fs::remove_file(&studio.sentinel);
                 studio.push_log("ui_booting.flag cleared after 3s");
             }
-            studio.ram_usage = 0.18 + f32::from((studio.ticks % 8) as u8) / 100.0;
             if studio.installing {
                 studio.install_progress = studio.install_counter.load(Ordering::Relaxed);
                 if let Some(id) = studio.busy_toast {
-                    let done = studio.install_progress;
-                    let total = studio.install_total;
-                    let detail = done
-                        .saturating_mul(100)
-                        .checked_div(total)
-                        .map(|percent| {
-                            format!(
-                                "{percent}% · {} / {}",
-                                human_bytes(done),
-                                human_bytes(total)
-                            )
-                        })
-                        .unwrap_or_else(|| format!("{} downloaded", human_bytes(done)));
-                    studio.describe_toast(id, detail);
+                    studio.describe_toast(
+                        id,
+                        progress_detail(studio.install_progress, studio.install_total),
+                    );
                 }
             }
             if matches!(studio.installer, InstallerState::Downloading(_)) {
                 studio.installer_progress = studio.installer_done.load(Ordering::Relaxed);
                 studio.installer_total_value = studio.installer_total.load(Ordering::Relaxed);
                 if let Some(id) = studio.busy_toast {
-                    let done = studio.installer_progress;
-                    let total = studio.installer_total_value;
-                    let detail = done
-                        .saturating_mul(100)
-                        .checked_div(total)
-                        .map(|percent| {
-                            format!(
-                                "{percent}% · {} / {}",
-                                human_bytes(done),
-                                human_bytes(total)
-                            )
-                        })
-                        .unwrap_or_else(|| format!("{} downloaded", human_bytes(done)));
-                    studio.describe_toast(id, detail);
+                    studio.describe_toast(
+                        id,
+                        progress_detail(studio.installer_progress, studio.installer_total_value),
+                    );
                 }
             }
             Task::none()
@@ -1670,6 +1654,9 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
         // RepaintAll layer inside the toast keeps its whole area in damage.
         Message::AnimationTick => Task::none(),
         Message::Stage(stage) => {
+            if matches!(stage, Stage::Dashboard) {
+                studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
+            }
             studio.stage = stage;
             Task::none()
         }
@@ -1762,6 +1749,7 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                 let _ = std::fs::write(&flag, b"done");
             }
             studio.stage = Stage::Dashboard;
+            studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
             studio.status = Notice::success("Setup complete. You can now use the dashboard.");
             studio.push_log("setup complete");
             Task::none()
@@ -1785,10 +1773,17 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::RefreshCatalog => {
             studio.pending_action = Some((ActionKind::Catalog, Instant::now()));
             studio.status = Notice::info("Downloading the engine catalog from GitHub...");
+            studio.start_busy(
+                "Refreshing engines",
+                Some(String::from("Downloading the release index")),
+                ToastKind::Loading,
+            );
             let root = studio.portable_root.clone();
+            let channel = studio.channel;
             Task::perform(
                 async move {
-                    match tokio::task::spawn_blocking(move || catalog::fetch(&root)).await {
+                    match tokio::task::spawn_blocking(move || catalog::fetch(&root, channel)).await
+                    {
                         Ok(result) => result,
                         Err(error) => Err(format!("catalog task failed: {error}")),
                     }
@@ -1922,6 +1917,7 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
             let toast = finish_action(studio, ActionKind::Vm, ok);
             match result {
                 Ok(config) => {
+                    studio.vm_config = Some(config.clone());
                     studio.push_log(format!(
                         "VM {} saved: {} MiB, {} vCPUs",
                         config.name, config.ram_mib, config.vcpus
@@ -2240,12 +2236,7 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                 studio.status = Notice::error("No engine selected for the snapshot.");
                 return Task::none();
             };
-            let dir = reims_engine_mgr::engine_dir(&studio.portable_root, &engine_id);
-            let img = dir.join("bin").join(if cfg!(windows) {
-                "qemu-img.exe"
-            } else {
-                "qemu-img"
-            });
+            let img = tool(&studio.portable_root, &engine_id, Tool::QemuImg);
             let disk = studio
                 .portable_root
                 .join("vms")
@@ -2278,8 +2269,10 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
                     if what == "VM status" {
                         studio.vm_status = Some(reply.clone());
                     }
-                    if what == "VM stop requested" {
+                    if what == "VM stopped" {
                         stop_bridge(studio);
+                        studio.vm_launched = false;
+                        studio.vm_status = None;
                     }
                     studio.status = Notice::success(format!("{what}: {reply}"));
                     studio.push_log(format!("{what}: {reply}"));
@@ -2365,16 +2358,15 @@ fn update(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SaveSettings => {
-            studio.pending_action = Some((ActionKind::Settings, Instant::now()));
             match save_settings(studio) {
                 Ok(()) => {
-                    finish_action(studio, ActionKind::Settings, true);
                     studio.status = Notice::success("Settings saved to settings.toml.");
                     studio.push_log("settings saved");
+                    studio.toast("Settings saved", None, ToastKind::Success);
                 }
                 Err(error) => {
-                    finish_action(studio, ActionKind::Settings, false);
                     studio.status = Notice::error(format!("Settings not saved: {error}"));
+                    studio.toast("Settings not saved", Some(error), ToastKind::Error);
                 }
             }
             Task::none()
@@ -2449,11 +2441,9 @@ fn create_vm(job: &VmCreateJob) -> Result<VmConfig, String> {
 
     let vm_dir = job.root.join("vms").join(&config.name);
     std::fs::create_dir_all(&vm_dir).map_err(|error| error.to_string())?;
-    std::fs::write(
-        vm_dir.join("vm.toml"),
-        toml::to_string(&config).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
+    let config_text = toml::to_string(&config).map_err(|error| error.to_string())?;
+    fsutil::write_atomic(&vm_dir.join("vm.toml"), config_text.as_bytes())
+        .map_err(|error| error.to_string())?;
     // The bridge token is written here so the install step can inject it into
     // the guest LaunchAgent later.
     std::fs::write(vm_dir.join("bridge.token"), job.token.as_bytes())
@@ -2597,12 +2587,8 @@ fn stop_bridge(studio: &mut Studio) {
 /// install-ctl.sh: CI only compiles tools, the launcher does setup work.
 fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> Result<(), String> {
     let bundle = reims_engine_mgr::engine_dir(root, engine_id);
-    let vm_dir = root.join("vms").join(&config.name);
-    let util = bundle.join("bin").join(if cfg!(windows) {
-        "reims-util.exe"
-    } else {
-        "reims-util"
-    });
+    let vm_dir = reims_engine_mgr::vm_dir(root, &config.name);
+    let util = tool(root, engine_id, Tool::ReimsUtil);
     if util.is_file() {
         let mut command = Command::new(&util);
         set_portable_env(&mut command, root);
@@ -2640,11 +2626,7 @@ fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> Result<(), S
     }
     std::fs::write(vm_dir.join("engine.id"), engine_id).map_err(|error| error.to_string())?;
     let disk = vm_dir.join("disk.qcow2");
-    let img = bundle.join("bin").join(if cfg!(windows) {
-        "qemu-img.exe"
-    } else {
-        "qemu-img"
-    });
+    let img = tool(root, engine_id, Tool::QemuImg);
     if img.is_file() {
         let output = Command::new(&img)
             .args(["create", "-f", "qcow2"])
@@ -2713,12 +2695,12 @@ fn apply_doctor_fix(studio: &mut Studio, code: &str) -> Task<Message> {
 }
 
 /// Writes the host-side OpenCore settings without changing the attached installer.
-fn apply_host_settings(studio: &Studio) -> Result<(), String> {
+fn apply_host_settings(studio: &mut Studio) -> Result<(), String> {
     set_vm_settings(studio, None)
 }
 
 /// Ejects the installer after macOS has been installed (upstream `reims-ctl eject`).
-fn apply_post_install(studio: &Studio) -> Result<(), String> {
+fn apply_post_install(studio: &mut Studio) -> Result<(), String> {
     set_vm_settings(studio, Some(false))?;
     if studio.installer_kind == InstallerKind::Offline {
         // The offline install starts with the network off; bring it back once
@@ -2728,7 +2710,7 @@ fn apply_post_install(studio: &Studio) -> Result<(), String> {
     Ok(())
 }
 
-fn set_vm_settings(studio: &Studio, installer_attached: Option<bool>) -> Result<(), String> {
+fn set_vm_settings(studio: &mut Studio, installer_attached: Option<bool>) -> Result<(), String> {
     let path = studio
         .portable_root
         .join("vms")
@@ -2740,11 +2722,10 @@ fn set_vm_settings(studio: &Studio, installer_attached: Option<bool>) -> Result<
         config.installer_attached = value;
     }
     config.validate().map_err(|error| error.to_string())?;
-    std::fs::write(
-        &path,
-        toml::to_string(&config).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())
+    let text = toml::to_string(&config).map_err(|error| error.to_string())?;
+    fsutil::write_atomic(&path, text.as_bytes()).map_err(|error| error.to_string())?;
+    studio.vm_config = Some(config);
+    Ok(())
 }
 
 /// Starts QEMU and records a truthful result instead of just requesting a
@@ -2768,16 +2749,6 @@ fn launch_vm(studio: &mut Studio) -> u64 {
         }
     };
     finish_action(studio, ActionKind::Launch, ok)
-}
-
-fn human_bytes(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 * 1024 {
-        format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-    } else if bytes >= 1024 * 1024 {
-        format!("{} MiB", bytes / (1024 * 1024))
-    } else {
-        format!("{} KiB", bytes / 1024)
-    }
 }
 
 /// Maps the wizard's macOS version to a `reims-util online-installer` version.
@@ -2823,21 +2794,10 @@ fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
         .clone()
         .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()));
     let (util, img) = match engine_id {
-        Some(id) => {
-            let dir = reims_engine_mgr::engine_dir(&studio.portable_root, &id);
-            (
-                Some(dir.join("bin").join(if cfg!(windows) {
-                    "reims-util.exe"
-                } else {
-                    "reims-util"
-                })),
-                Some(dir.join("bin").join(if cfg!(windows) {
-                    "qemu-img.exe"
-                } else {
-                    "qemu-img"
-                })),
-            )
-        }
+        Some(id) => (
+            Some(tool(&studio.portable_root, &id, Tool::ReimsUtil)),
+            Some(tool(&studio.portable_root, &id, Tool::QemuImg)),
+        ),
         None => (None, None),
     };
     let version = installer_version(&studio.macos_version);
@@ -3114,7 +3074,7 @@ fn start_vm(studio: &Studio) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::screens::setup::nav_labels;
+    use crate::ui::screens::setup::forward_label;
     use crate::ui::theme::Tone;
 
     #[test]
@@ -3332,28 +3292,24 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = boot_with_root(directory.path());
         for step in SetupStep::ALL {
-            let labels: Vec<&str> = nav_labels(step);
-            if step == SetupStep::Welcome {
-                assert!(labels.contains(&"Run checks"));
-            } else {
-                assert!(labels.contains(&"Back"), "missing Back on {step:?}");
-            }
-            if step != SetupStep::Summary && step != SetupStep::Welcome {
-                assert!(
-                    labels.iter().any(|label| {
-                        *label != "Back" && *label != "Settings" && *label != "Open dashboard"
-                    }),
-                    "missing forward button on {step:?}"
-                );
-            }
+            assert!(
+                !forward_label(step, false).is_empty(),
+                "missing forward label on {step:?}"
+            );
+            assert_eq!(
+                step.previous().is_some(),
+                step != SetupStep::Welcome,
+                "Back availability on {step:?}"
+            );
         }
+        assert_eq!(
+            forward_label(SetupStep::Vm, true),
+            "Continue to macOS installer"
+        );
         studio.stage = Stage::Setup(SetupStep::Engine);
         write_index(directory.path());
         let engines = catalog::load(&directory.path().join("index.json")).expect("index");
-        let _ = update(
-            &mut studio,
-            Message::CatalogFetched(Ok((engines, CatalogSource::Remote))),
-        );
+        let _ = update(&mut studio, Message::CatalogFetched(Ok(engines)));
         let _ = update(&mut studio, Message::SelectEngine(0));
         let id = if cfg!(windows) {
             "win64-master-test"
@@ -3368,9 +3324,7 @@ mod tests {
                 result: Ok(()),
             },
         );
-        let labels: Vec<&str> = nav_labels(SetupStep::Engine);
-        assert!(labels.contains(&"Back"));
-        assert!(labels.contains(&"Continue"));
+        assert_eq!(forward_label(SetupStep::Engine, false), "Continue");
         assert!(can_continue(&studio, SetupStep::Engine).0);
     }
 
@@ -3385,6 +3339,69 @@ mod tests {
         assert_eq!(action.kind, ActionKind::Doctor);
         assert!(action.ok);
         assert!((42..200).contains(&action.elapsed_ms));
+    }
+
+    #[test]
+    fn catalog_falls_back_to_the_cached_index() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        write_index(directory.path());
+        apply_catalog(&mut studio, Err(String::from("network down")));
+        assert_eq!(studio.catalog_state, CatalogState::Cached);
+        assert_eq!(studio.engines.len(), 1);
+        assert!(studio.status.text.contains("Offline"));
+    }
+
+    #[test]
+    fn vm_step_rejects_invalid_form_values() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        studio.ram = String::from("abc");
+        assert!(!can_continue(&studio, SetupStep::Vm).0);
+        studio.ram = DEFAULT_RAM_MIB.to_string();
+        studio.vcpus = String::from("0");
+        assert!(!can_continue(&studio, SetupStep::Vm).0);
+        studio.vcpus = String::from("4");
+        studio.resolution = String::from("wide");
+        assert!(!can_continue(&studio, SetupStep::Vm).0);
+        studio.resolution = String::from("1920x1080");
+        assert!(can_continue(&studio, SetupStep::Vm).0);
+    }
+
+    #[test]
+    fn dismissing_a_toast_twice_is_harmless() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let id = studio.toast("Saved", None, ToastKind::Success);
+        let _ = update(&mut studio, Message::DismissToast(id));
+        let _ = update(&mut studio, Message::DismissToast(id));
+        assert!(studio.toasts.is_empty());
+    }
+
+    #[test]
+    fn theme_choice_is_persisted_and_restored() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let _ = update(&mut studio, Message::SetTheme(Mode::Light));
+        assert_eq!(ui::load_theme(directory.path()), Mode::Light);
+        assert_eq!(studio.ui_theme, ui::theme_for(Mode::Light));
+    }
+
+    #[test]
+    fn stopping_a_vm_clears_its_running_state() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        studio.vm_launched = true;
+        studio.vm_status = Some(String::from("running"));
+        let _ = update(
+            &mut studio,
+            Message::VmCommandDone {
+                what: String::from("VM stopped"),
+                result: Ok(String::from("stopped")),
+            },
+        );
+        assert!(!studio.vm_launched);
+        assert!(studio.vm_status.is_none());
     }
 
     #[test]
@@ -3457,10 +3474,7 @@ mod tests {
         let _ = update(&mut studio, Message::RefreshCatalog);
         // No network in tests; simulate the downloaded catalog result instead.
         let engines = catalog::load(&directory.path().join("index.json")).expect("index");
-        let _ = update(
-            &mut studio,
-            Message::CatalogFetched(Ok((engines, CatalogSource::Remote))),
-        );
+        let _ = update(&mut studio, Message::CatalogFetched(Ok(engines)));
         let _ = update(&mut studio, Message::SelectEngine(0));
         // Simulate a completed download; tests must not hit the network.
         let id = if cfg!(windows) {

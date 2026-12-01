@@ -1,26 +1,29 @@
 # Delivered Result
 
-Reims Studio v1.0 publishes a launcher, engine bundles, assets and two JSON indexes. The user receives a portable folder that runs without compilation.
+Reims Studio v1.0 publishes a launcher, engine bundles and a JSON engine index. The user receives a portable folder that runs without compilation.
 
 ## Release artifacts
 
 | Artifact | Description |
 |---|---|
-| `reims-studio.exe` | Windows x64 launcher, MSVC, static CRT, UTF-8 and `longPathAware`, `asInvoker` |
-| `reims-studio` | Linux x64 launcher, Ubuntu 22.04 glibc baseline |
-| Engine archives | Per OS, channel and pinned revision; SHA256 in `index.json` |
+| `reims-studio-windows-x64` | Windows x64 launcher, MSVC, UTF-8 and `longPathAware`, `asInvoker` (published without an `.exe` suffix today) |
+| `reims-studio-linux-x64` | Linux x64 launcher, Ubuntu 22.04 glibc baseline |
+| `VkLayer_reims_gpu_select.dll` / `.so` + `.json` | Static Vulkan layer for identical GPU IDs |
+| `SHA256SUMS-windows-x64`, `SHA256SUMS-linux-x64` | Per-platform checksums, one file per matrix leg |
+| Engine archives | Per OS, channel and pinned revision (`win64-<channel>-<revision>.tar.zst`, `linux64-...`); SHA256 in `index.json` |
 | `index.json` | Available engines, checksums, supported macOS range |
-| `signatures.json` | Updatable crash-signature dictionary |
-| Guest assets | OVMF, option ROM, OpenCore template, guest kexts |
-| `vk-gpu-select` | Static Vulkan layer for identical GPU IDs |
+| `build-state.json` | Last built upstream revisions per channel |
+| Guest assets | OVMF, option ROM, OpenCore template, guest kexts (inside the engine bundle) |
+
+`signatures.json` is a three-entry test fixture in `crates/core/tests/fixtures`; it is not a release artifact. A production crash-signature dictionary is planned.
 
 ## First-run flow
 
-1. Start the launcher. The UI runs on `tiny-skia`; the crash sentinel clears after three seconds.
+1. Start the launcher. The UI runs on `tiny-skia`; `ui_booting.flag` is removed after three seconds.
 2. Select the engine channel in `settings.toml`. Windows uses `development`, Linux uses `master`.
-3. Run Pre-Flight checks: virtualization, filesystem, memory, GPU and display depth.
+3. Run Doctor: virtualization, filesystem, memory, GPU and display depth, with inline fixes.
 4. Create a VM. A thin 128 GiB disk goes directly on NVMe. RAM, vCPU count, resolution, HiDPI, MAC and USB IDs live in `vm.toml`.
-5. Attach the macOS installer, boot with `ScanPolicy=983811`, then follow the Post-Install checklist.
+5. Attach the macOS installer, boot with `ScanPolicy=983811`, then follow the mandatory Recovery checklist and the Post-Install steps.
 
 ## Post-Install checklist
 
@@ -31,25 +34,26 @@ Reims Studio v1.0 publishes a launcher, engine bundles, assets and two JSON inde
 
 The debug panel works over TCP QMP and unbuffered `stderr`. It provides shutdown, reset, kill, screendump, USB hotplug, Safe Mode, GPU isolation and verbose boot.
 
-Telemetry shows host and VM RAM, GPU VRAM, shader count and present mode on a canvas.
+Telemetry shows host and VM RAM usage and the present mode. GPU VRAM and shader counts are planned, not delivered.
 
-The log reader shows 60–80 lines in one text block with deduplication, pause, filters, a page slider and copy buttons. No scrolling widget is used.
+The log reader shows 72 lines in one text block with deduplication, pause, a page slider and copy buttons. No scrolling widget is used. Logs stay in memory.
 
-The crash decoder exports a `.zip` report with logs, VM configuration, engine manifest and decoded signature.
+Crash decoding (`CrashDecoder` in `reims-core`) and a one-click report export are planned; the debug panel currently offers copy buttons only. Snapshots are internal `qemu-img` snapshots of `disk.qcow2`, not copies of OpenCore, OVMF variables or configuration.
 
 ## Known limitations
 
 - `FAT32` is rejected. `exFAT` needs periodic compaction.
 - Windows needs the VA-API module for video acceleration. Video encoding is unavailable on Windows; NVDEC is Linux-only.
 - `wgpu` is disabled below 24-bit color depth. 16-bit RDP keeps `tiny-skia`.
-- Linux kernels 6.13–7.1 require a manual override and are unsupported with AMD GPUs.
+- Kernel versions are not probed; AMD GPUs need `/dev/udmabuf` writable by the `kvm` group.
 - The GPU selection layer is ignored when the launcher runs elevated.
-- GPU driver bugs are tracked in the signature list, not fixed in the launcher.
+- GPU driver bugs are tracked upstream, not fixed in the launcher.
+- The `patched` channel applies `patches/*.patch`, but the repository ships no patches yet.
 
 ## Acceptance criteria
 
 - A VM created on Windows boots on Linux from the same folder, with paths over 260 characters and Cyrillic names.
 - macOS survives snapshot rollback with correct RTC and HTTPS.
-- `Compact QCOW2` runs only with at least 1.1× free space and warns about internal snapshot loss.
+- QCOW2 compaction is not part of the launcher; `exFAT` users must run `qemu-img convert` from the engine bundle. (Planned: a guarded `Compact QCOW2` action with free-space and snapshot checks.)
 - No orphaned `reims-vgpu-compile` processes remain after shutdown.
-- Logs rotate after a GPU crash and the UI stays responsive.
+- The log buffer keeps the UI responsive after a GPU crash, and deduplicates repeating lines.

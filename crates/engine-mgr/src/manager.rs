@@ -50,13 +50,23 @@ pub enum EngineError {
     InvalidArchive(String),
 }
 
+impl EngineError {
+    pub(crate) fn io(path: &Path, source: std::io::Error) -> Self {
+        Self::Io {
+            path: path.display().to_string(),
+            source,
+        }
+    }
+}
+
 /// Returns the first release matching host and channel.
 ///
 /// `index.json` is curated by release automation; its order defines priority.
 ///
-/// # Errors
+/// # Returns
 ///
-/// The index is assumed to be validated by
+/// `None` when the index has no release for `os` and `channel`. The index is
+/// assumed to be validated by
 /// [`reims_core::contracts::Validate::validate`].
 pub fn select_release(index: &EngineIndex, os: HostOs, channel: Channel) -> Option<&EngineRelease> {
     index
@@ -80,17 +90,13 @@ fn hex_encode(bytes: &[u8]) -> String {
 ///
 /// Returns [`EngineError::Io`] when the file cannot be read.
 pub fn sha256_file(path: &Path) -> Result<String, EngineError> {
-    let mut file = std::fs::File::open(path).map_err(|source| EngineError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
+    let mut file = std::fs::File::open(path).map_err(|source| EngineError::io(path, source))?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buffer).map_err(|source| EngineError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
+        let read = file
+            .read(&mut buffer)
+            .map_err(|source| EngineError::io(path, source))?;
         if read == 0 {
             break;
         }

@@ -1,7 +1,9 @@
 name: CI
 
 # Quality gates for every pull request and push to main. Also called by the
-# release workflow so the same checks guard a tag.
+# release workflow so the same checks guard a tag. The gate list itself lives in
+# .github/actions/rust-gates so CONTRIBUTING.md and the PR template can point at
+# one place.
 
 on:
   workflow_call:
@@ -19,31 +21,36 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          components: rustfmt, clippy, rust-src
+          persist-credentials: false
 
-      - name: Install gate tools
-        run: |
-          cargo install cargo-nextest cargo-deny cargo-audit --locked
+      - uses: ./.github/actions/rust-gates
 
-      - name: Format and lints
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --all-features -- -D warnings
+  windows:
+    name: Windows build and tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Tests and docs
-        run: |
-          cargo nextest run --workspace --profile ci --locked
-          cargo test --workspace --doc --locked
-          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+      # Toolchain and cache only: the full gate list already runs on Linux.
+      # This job exists so `cfg(windows)` code (build.rs manifests, PowerShell
+      # host probes, the clip-agent setup) is compiled and tested.
+      - uses: ./.github/actions/rust-gates
+        with:
+          gates: "false"
 
-      - name: Dependency policy
-        run: |
-          cargo deny check
-          cargo audit --deny warnings
+      - name: Format
+        shell: bash
+        run: cargo fmt --all -- --check
 
-      - name: Package list
-        run: cargo package --list --workspace --locked
+      # No `--all-features` here: that would pull Linux-only features into a
+      # Windows build. The all-features lint runs in the Linux gate.
+      - name: Lints
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        shell: bash
+        run: cargo test --workspace --locked

@@ -13,26 +13,16 @@ use shadcn_iced::item::{self, item};
 pub(crate) const RECOVERY_STEPS: &str = "In macOS Recovery: open Disk Utility, erase the largest QEMU HARDDISK Media (~137 GB) as APFS, quit Disk Utility, then choose Reinstall macOS and select the new Macintosh HD.";
 pub(crate) const RECOVERY_NOTE: &str = "The locked 2.5 GB macOS Base System is the installer itself, not the install target; the ~134 MB disk is OpenCore. The launcher cannot format the guest disk: macOS is not running yet.";
 
-/// Labels of the pinned navigation bar, used by tests.
-#[cfg(test)]
-pub(crate) fn nav_labels(step: SetupStep) -> Vec<&'static str> {
-    let mut labels = Vec::new();
-    if step.previous().is_some() {
-        labels.push("Back");
+/// Label of the primary forward button on the current step.
+pub(crate) fn forward_label(step: SetupStep, vm_created: bool) -> &'static str {
+    match step {
+        SetupStep::Welcome => "Run checks",
+        SetupStep::Doctor | SetupStep::Engine | SetupStep::MacOs => "Continue",
+        SetupStep::Vm if vm_created => "Continue to macOS installer",
+        SetupStep::Vm => "Create VM and continue",
+        SetupStep::Install => "Review summary",
+        SetupStep::Summary => "Open dashboard",
     }
-    if step == SetupStep::Summary {
-        labels.push("Open dashboard");
-        labels.push("Settings");
-    } else {
-        labels.push(match step {
-            SetupStep::Welcome => "Run checks",
-            SetupStep::Doctor | SetupStep::Engine | SetupStep::MacOs => "Continue",
-            SetupStep::Vm => "Create VM and continue",
-            SetupStep::Install => "Review summary",
-            SetupStep::Summary => unreachable!(),
-        });
-    }
-    labels
 }
 
 /// Renders the current setup step.
@@ -79,7 +69,7 @@ pub fn view<'a>(
             column(rail).spacing(4),
             iced::widget::Space::new().height(Length::Fill),
             t::steps(number, SetupStep::ALL.len()),
-            t::muted(theme, format!("Step {number} of 7")),
+            t::muted(theme, format!("Step {number} of {}", SetupStep::ALL.len()),),
         ]
         .spacing(12),
     )
@@ -112,18 +102,8 @@ pub fn view<'a>(
             Message::Stage(crate::Stage::Settings),
         ));
     } else {
-        let label = match step {
-            SetupStep::Welcome => "Run checks",
-            SetupStep::Doctor => "Continue",
-            SetupStep::Engine => "Continue",
-            SetupStep::MacOs => "Continue",
-            SetupStep::Vm if studio.vm_created => "Continue to macOS installer",
-            SetupStep::Vm => "Create VM and continue",
-            SetupStep::Install => "Review summary",
-            SetupStep::Summary => unreachable!(),
-        };
         controls.push(t::primary_enabled(
-            label,
+            forward_label(step, studio.vm_created),
             allowed.then_some(Message::SetupNext),
         ));
     }
@@ -182,28 +162,31 @@ fn welcome<'a>(theme: &'a Theme) -> Element<'a, Message, Theme> {
 
 fn doctor<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Theme> {
     let body: Element<'_, Message, Theme> = match &studio.preflight {
-        None => column![
-            t::body(theme, "Checks have not run yet."),
-            t::muted(theme, "Press Run checks on the previous step."),
-        ]
-        .spacing(8)
-        .into(),
+        None => {
+            let checking = matches!(studio.pending_action, Some((crate::ActionKind::Doctor, _)));
+            column![
+                t::body(
+                    theme,
+                    if checking {
+                        "Checking this PC..."
+                    } else {
+                        "Checks have not run yet."
+                    }
+                ),
+                t::muted(
+                    theme,
+                    if checking {
+                        "Host probes can take a few seconds."
+                    } else {
+                        "Press Run checks on the previous step."
+                    }
+                ),
+            ]
+            .spacing(8)
+            .into()
+        }
         Some(report) => {
-            let blockers = report
-                .findings
-                .iter()
-                .filter(|f| f.level == Level::Blocker)
-                .count();
-            let warnings = report
-                .findings
-                .iter()
-                .filter(|f| f.level == Level::Warning)
-                .count();
-            let passed = report
-                .findings
-                .iter()
-                .filter(|f| f.level == Level::Ok)
-                .count();
+            let (blockers, warnings, passed) = report.counts();
             let mut items: Vec<Element<'_, Message, Theme>> = vec![
                 row![
                     t::badge(format!("{blockers} blockers"), Tone::Error),
@@ -214,11 +197,7 @@ fn doctor<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Them
                 .into(),
             ];
             for finding in &report.findings {
-                let tone = match finding.level {
-                    Level::Ok => Tone::Success,
-                    Level::Warning => Tone::Warning,
-                    Level::Blocker => Tone::Error,
-                };
+                let tone = t::tone_for(finding.level);
                 items.push(
                     row![
                         t::badge(finding.code, tone),
@@ -260,12 +239,11 @@ fn doctor<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Them
             if let Some(signature) = warning_signature(report) {
                 let acknowledged = studio.warning_signature.as_deref() == Some(signature.as_str());
                 items.push(
-                    checkbox(studio.warning_signature.is_some())
+                    checkbox(acknowledged)
                         .label("I understand the advisory findings")
                         .on_toggle(Message::AckWarnings)
                         .into(),
                 );
-                let _ = acknowledged;
             }
             items.push(t::muted(
                 theme,
@@ -307,7 +285,7 @@ fn engine<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Them
             "{} · {} · {} · macOS {}",
             engine.engine_id,
             engine.channel,
-            catalog::size(engine.archive_size),
+            reims_core::units::size(engine.archive_size),
             engine.supported_macos_range
         );
         items.push(
@@ -385,7 +363,7 @@ fn engine<'a>(studio: &'a Studio, theme: &'a Theme) -> Element<'a, Message, Them
                         "ABI {} · macOS {} · {}",
                         engine.abi_version,
                         engine.supported_macos_range,
-                        catalog::size(engine.archive_size)
+                        reims_core::units::size(engine.archive_size)
                     )
                 ),
                 t::muted(

@@ -4,29 +4,20 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
+import logging
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
+from release_tools import (
+    ReleaseError,
+    atomic_write_json,
+    parse_engine_id,
+    run,
+    sha256_file,
+)
 
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def describe(engine_id: str) -> tuple[str, str]:
-    os_name = "windows" if engine_id.startswith("win64-") else "linux"
-    if "-development-" in engine_id:
-        channel = "development"
-    elif "-patched-" in engine_id:
-        channel = "patched"
-    else:
-        channel = "master"
-    return os_name, channel
+LOGGER = logging.getLogger("make_index")
 
 
 def parse_args() -> argparse.Namespace:
@@ -47,24 +38,31 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
+def build_index(args: argparse.Namespace) -> dict[str, Any]:
+    """Returns the ``index.json`` document for the archives in ``args.assets``.
+
+    Archives whose names are not ``<prefix>-<channel>-<sha>`` are skipped with
+    a warning instead of being mislabelled as a Linux ``master`` engine.
+    """
     changelog = (
         args.changelog.read_text(encoding="utf-8").strip()
         if args.changelog and args.changelog.is_file()
         else None
     )
-    engines = []
+    engines: list[dict[str, Any]] = []
     for archive in sorted(args.assets.glob("*.tar.zst")):
-        engine_id = archive.name.removesuffix(".tar.zst")
-        os_name, channel = describe(engine_id)
+        try:
+            engine = parse_engine_id(archive.name.removesuffix(".tar.zst"))
+        except ReleaseError as error:
+            LOGGER.warning("skipping %s: %s", archive.name, error)
+            continue
         engines.append(
             {
-                "engine_id": engine_id,
-                "os": os_name,
-                "channel": channel,
+                "engine_id": str(engine),
+                "os": engine.os_name,
+                "channel": engine.channel,
                 "abi_version": args.abi_version,
-                "archive_sha256": sha256(archive),
+                "archive_sha256": sha256_file(archive),
                 "archive_size": archive.stat().st_size,
                 "url": f"{args.base_url.rstrip('/')}/{quote(archive.name)}",
                 "supported_macos_range": args.supported_macos_range,
@@ -74,11 +72,17 @@ def main() -> None:
                 **({"qemu_revision": args.qemu_revision} if args.qemu_revision else {}),
             }
         )
-    args.output.write_text(
-        json.dumps({"schema_version": 1, "engines": engines}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    return {"schema_version": 1, "engines": engines}
+
+
+def main() -> int:
+    args = parse_args()
+    index = build_index(args)
+    if not index["engines"]:
+        raise ReleaseError(f"no engine archives found in {args.assets}")
+    atomic_write_json(args.output, index)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    run(main)

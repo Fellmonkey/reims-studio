@@ -7,6 +7,7 @@
 // SAFETY scope: Win32 Job Object calls below are the only unsafe operations in
 // this module; each call site documents its handle invariant.
 #![allow(unsafe_code, reason = "Win32 Job Object FFI boundary")]
+#![warn(clippy::undocumented_unsafe_blocks)]
 
 #[cfg(windows)]
 use std::ffi::c_void;
@@ -17,7 +18,7 @@ use std::time::Duration;
 
 use reims_core::qmp::{QmpClient, SHUTDOWN_TIMEOUT};
 use thiserror::Error;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, ChildStderr, Command};
 
 use crate::adapter::CommandSpec;
@@ -149,6 +150,10 @@ mod win32 {
     /// Owns a Job Object configured with `KILL_ON_JOB_CLOSE`.
     pub(super) struct JobHandle(*mut c_void);
 
+    // SAFETY: the raw handle is owned by this struct alone; no other thread
+    // touches it, and Win32 job handles may be used from any thread.
+    unsafe impl Send for JobHandle {}
+
     impl std::fmt::Debug for JobHandle {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("JobHandle")
@@ -209,8 +214,9 @@ mod win32 {
 
     impl Drop for JobHandle {
         fn drop(&mut self) {
-            // Closing the last handle triggers KILL_ON_JOB_CLOSE; errors cannot
-            // be reported from Drop.
+            // SAFETY: `self.0` is the live job handle owned by this struct;
+            // closing the last handle triggers KILL_ON_JOB_CLOSE. Errors
+            // cannot be reported from Drop.
             let _ = unsafe { CloseHandle(self.0) };
         }
     }
@@ -329,20 +335,39 @@ impl VmProcess {
 
     /// Requests QMP shutdown, waits for the watchdog, then kills the tree.
     ///
+    /// Any [`AsyncRead`] + [`AsyncWrite`] transport works, so a caller can
+    /// use a Unix socket for QMP as well as TCP.
+    ///
     /// # Errors
     ///
     /// Returns [`ProcessError`] when the final wait fails. QMP failures are
     /// treated as a reason to escalate to `quit` and then to a forced kill.
-    pub async fn graceful_shutdown(
+    pub async fn graceful_shutdown<S>(&mut self, qmp: &mut QmpClient<S>) -> Result<(), ProcessError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        self.graceful_shutdown_with(qmp, SHUTDOWN_WATCHDOG).await
+    }
+
+    /// Same as [`Self::graceful_shutdown`] with an explicit watchdog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] when the final wait fails.
+    pub async fn graceful_shutdown_with<S>(
         &mut self,
-        qmp: &mut QmpClient<TcpStream>,
-    ) -> Result<(), ProcessError> {
+        qmp: &mut QmpClient<S>,
+        watchdog: Duration,
+    ) -> Result<(), ProcessError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         if qmp.shutdown().await.is_err() {
             // The socket may close before the reply arrives; try an immediate
             // quit before escalating to a forced kill.
             let _ = qmp.quit().await;
         }
-        if self.wait_within(SHUTDOWN_WATCHDOG).await?.is_some() {
+        if self.wait_within(watchdog).await?.is_some() {
             return Ok(());
         }
         self.kill()?;
@@ -411,5 +436,106 @@ mod tests {
             .expect("wait")
             .expect("status");
         assert!(status.success());
+    }
+
+    fn long_running_spec() -> CommandSpec {
+        let mut input = spec();
+        input.working_dir = String::from(".");
+        #[cfg(unix)]
+        {
+            input.program = String::from("sh");
+            input.args = vec![String::from("-c"), String::from("sleep 30")];
+        }
+        #[cfg(windows)]
+        {
+            input.program = String::from("cmd");
+            input.args = vec![
+                String::from("/c"),
+                String::from("ping -n 30 127.0.0.1 > NUL"),
+            ];
+        }
+        input
+    }
+
+    #[test]
+    fn a_missing_binary_reports_a_spawn_error() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut input = spec();
+        input.program = String::from("reims-definitely-not-a-binary");
+        input.working_dir = String::from(".");
+        match VmProcess::spawn(&input, directory.path()) {
+            Err(ProcessError::Spawn { program, .. }) => {
+                assert_eq!(program, "reims-definitely-not-a-binary");
+            }
+            other => panic!("expected a Spawn error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_within_returns_none_on_timeout() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut process = VmProcess::spawn(&long_running_spec(), directory.path()).expect("spawn");
+        assert!(
+            process
+                .wait_within(Duration::from_millis(50))
+                .await
+                .expect("wait")
+                .is_none()
+        );
+        process.kill().expect("kill");
+        process
+            .wait_within(Duration::from_secs(5))
+            .await
+            .expect("wait")
+            .expect("killed child exits");
+    }
+
+    #[tokio::test]
+    async fn kill_terminates_the_process_tree() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut process = VmProcess::spawn(&long_running_spec(), directory.path()).expect("spawn");
+        assert!(process.id() != 0);
+        process.kill().expect("kill");
+        assert!(
+            process
+                .wait_within(Duration::from_secs(5))
+                .await
+                .expect("wait")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_escalates_from_qmp_to_kill() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut process = VmProcess::spawn(&long_running_spec(), directory.path()).expect("spawn");
+        let (client_side, server_side) = duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_side);
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            assert!(line.contains("system_powerdown"), "got {line:?}");
+            // QMP ids start at 1 and the first command is the shutdown.
+            reader
+                .get_mut()
+                .write_all(b"{\"return\":{},\"id\":1}\n")
+                .await?;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<(), std::io::Error>(())
+        });
+        let mut qmp = QmpClient::new(client_side);
+        // The future must be Send: it is polled from production tasks.
+        let shutdown = process.graceful_shutdown_with(&mut qmp, Duration::from_millis(200));
+        assert_send(shutdown)
+            .await
+            .expect("escalates to a forced kill");
+        assert!(process.try_wait().expect("status").is_some());
+        server.abort();
+    }
+
+    fn assert_send<T: Send>(value: T) -> T {
+        value
     }
 }

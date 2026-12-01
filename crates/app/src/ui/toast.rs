@@ -25,9 +25,9 @@ use shadcn_iced::{Element, button, font, spinner, style, tokens};
 /// Swallows the canvas spinner's own `RedrawRequested` messages. Those force
 /// tiny-skia to repaint only the spinner's bounds, which erases the rest of
 /// the toast; the app's message-driven redraws repaint the whole window.
-struct Ticked<'a, M>(Element<'a, Action<M>>);
+struct Ticked<'a>(Element<'a, Action<Message>>);
 
-impl<'a, M: 'a> Widget<Action<M>, Theme, iced::Renderer> for Ticked<'a, M> {
+impl<'a> Widget<Action<Message>, Theme, iced::Renderer> for Ticked<'a> {
     fn tag(&self) -> tree::Tag {
         self.0.as_widget().tag()
     }
@@ -80,7 +80,7 @@ impl<'a, M: 'a> Widget<Action<M>, Theme, iced::Renderer> for Ticked<'a, M> {
         cursor: mouse::Cursor,
         renderer: &iced::Renderer,
         clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Action<M>>,
+        shell: &mut Shell<'_, Action<Message>>,
         viewport: &Rectangle,
     ) {
         if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
@@ -142,22 +142,20 @@ impl Kind {
 
 /// A toast shown in the top-right corner.
 #[derive(Debug, Clone)]
-pub struct Toast<Message> {
+pub struct Toast {
     pub id: u64,
     pub title: String,
     pub description: Option<String>,
     pub kind: Kind,
-    pub action: Option<(String, Message)>,
 }
 
-impl<Message> Toast<Message> {
+impl Toast {
     pub fn new(id: u64, title: impl Into<String>) -> Self {
         Self {
             id,
             title: title.into(),
             description: None,
             kind: Kind::Default,
-            action: None,
         }
     }
 
@@ -168,12 +166,6 @@ impl<Message> Toast<Message> {
 
     pub fn kind(mut self, kind: Kind) -> Self {
         self.kind = kind;
-        self
-    }
-
-    #[allow(dead_code)]
-    pub fn action(mut self, label: impl Into<String>, message: Message) -> Self {
-        self.action = Some((label.into(), message));
         self
     }
 }
@@ -214,13 +206,13 @@ impl<M> canvas::Program<M> for RepaintAll {
     }
 }
 
-fn view<'a, M: Clone + 'a>(
-    toast: &Toast<M>,
+fn view<'a>(
+    toast: &Toast,
     title_color: iced::Color,
     muted_color: iced::Color,
-) -> Element<'a, Action<M>> {
+) -> Element<'a, Action<Message>> {
     let kind = toast.kind;
-    let icon: Element<'a, Action<M>> = if kind == Kind::Loading {
+    let icon: Element<'a, Action<Message>> = if kind == Kind::Loading {
         Element::new(Ticked(
             spinner::spinner().size(16.0).color(title_color).into(),
         ))
@@ -252,13 +244,6 @@ fn view<'a, M: Clone + 'a>(
     }
     let body = body.spacing(4).width(Length::Fill);
 
-    let action = toast.action.clone().map(|(label, message)| {
-        button::button(label)
-            .variant(button::Variant::Outline)
-            .size(button::Size::Sm)
-            .on_press(Action::Publish(message))
-    });
-
     let close = button::icon_button(lucide::X)
         .variant(button::Variant::Ghost)
         .size(button::Size::IconSm)
@@ -269,7 +254,6 @@ fn view<'a, M: Clone + 'a>(
         Row::new()
             .push(icon)
             .push(body)
-            .push(action)
             .push(close)
             .spacing(12)
             .align_y(Alignment::Center),
@@ -323,7 +307,7 @@ fn motion() -> Motion {
 /// Renders `toasts` over `base` in the top-right corner.
 pub fn toaster<'a>(
     base: impl Into<Element<'a, Message>>,
-    toasts: &[Toast<Message>],
+    toasts: &[Toast],
     on_close: impl Fn(u64) -> Message + 'a,
     theme: &Theme,
 ) -> Element<'a, Message> {

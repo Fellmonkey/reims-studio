@@ -16,8 +16,7 @@ on:
       - "v[0-9]*"
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 env:
   VERSION: ${{ inputs.version || github.ref_name }}
@@ -31,6 +30,10 @@ jobs:
     name: Publish binaries
     needs: verify
     environment: release
+    # The build job also publishes the release, so it is the only job with
+    # write access. Everything else in this workflow is read-only.
+    permissions:
+      contents: write
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -44,10 +47,13 @@ jobs:
             suffix: linux-x64
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v2
+        uses: ./.github/actions/rust-gates
         with:
+          gates: "false"
           target: ${{ matrix.target }}
 
       # reims-core is not published yet, so cargo-semver-checks has no baseline
@@ -76,7 +82,9 @@ jobs:
             cp "${{ matrix.target }}/release/libvk_gpu_select.so" dist/VkLayer_reims_gpu_select.so
             cp crates/vk-gpu-select/VkLayer_reims_gpu_select_linux.json dist/VkLayer_reims_gpu_select.json
           fi
-          sha256sum dist/* > dist/SHA256SUMS
+          # Each matrix leg publishes its own checksum file. A shared
+          # SHA256SUMS would be overwritten by whichever leg finished last.
+          (cd dist && sha256sum * > "SHA256SUMS-$suffix")
 
       - name: Generate changelog
         shell: bash

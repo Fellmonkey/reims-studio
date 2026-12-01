@@ -2,10 +2,13 @@
 # Clones the pinned upstream engine source and its QEMU fork.
 set -euo pipefail
 
-: "${VGPU_REPO:?VGPU_REPO is required}"
-: "${VGPU_REF:?VGPU_REF is required}"
-: "${QEMU_REPO:?QEMU_REPO is required}"
-: "${QEMU_REF:?QEMU_REF is required}"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+# shellcheck source=scripts/ci/lib.sh
+. "$script_dir/lib.sh"
+
+cd "$(repo_root)"
+
+require_env VGPU_REPO VGPU_REF QEMU_REPO QEMU_REF
 
 if [[ "$VGPU_REF" =~ ^[0-9a-f]{40}$ ]]; then
   # A pinned commit: --branch only accepts refs, so fetch the commit instead.

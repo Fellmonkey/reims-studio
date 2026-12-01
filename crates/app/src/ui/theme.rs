@@ -11,6 +11,8 @@ use shadcn_iced::{
     separator, tokens,
 };
 
+use reims_platform::preflight::Level;
+
 use crate::ActionFeedback;
 
 /// Semantic tone of a status message.
@@ -24,6 +26,15 @@ pub enum Tone {
     Warning,
     /// Blocking failure.
     Error,
+}
+
+/// Maps a preflight severity to its badge tone.
+pub(crate) fn tone_for(level: Level) -> Tone {
+    match level {
+        Level::Ok => Tone::Success,
+        Level::Warning => Tone::Warning,
+        Level::Blocker => Tone::Error,
+    }
 }
 
 /// A status message with an explicit tone.
@@ -273,12 +284,19 @@ pub fn hint<'a, Message: 'a>(
         .into()
 }
 
-/// Returns the RAM/present-mode meter as a shadcn progress bar.
-pub fn meter<'a, Message: 'a>(_theme: &Theme, usage: f32) -> Element<'a, Message, Theme> {
-    progress(usage)
-}
-
 /// Step progress bar for the setup flow.
 pub fn steps<'a, Message: 'a>(current: usize, total: usize) -> Element<'a, Message, Theme> {
     progress(current as f32 / total as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_levels_map_to_tones() {
+        assert_eq!(tone_for(Level::Ok), Tone::Success);
+        assert_eq!(tone_for(Level::Warning), Tone::Warning);
+        assert_eq!(tone_for(Level::Blocker), Tone::Error);
+    }
 }

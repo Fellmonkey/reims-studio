@@ -80,6 +80,8 @@ struct State {
 }
 
 fn is_safe_name(name: &str) -> bool {
+    // Keep in sync with `reims_core::contracts::is_safe_name`; the bridge
+    // cannot depend on the contracts crate, so the policy is mirrored here.
     !name.is_empty()
         && name.len() <= 255
         && name != "."
@@ -92,6 +94,43 @@ fn is_safe_name(name: &str) -> bool {
 
 fn find_headers(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn header_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+    header
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+}
+
+fn parse_request_line(header: &str) -> Result<(String, String), BridgeError> {
+    let line = header.lines().next().unwrap_or_default();
+    let mut words = line.split_whitespace();
+    let method = words.next().unwrap_or_default();
+    let target = words.next().unwrap_or_default();
+    let version = words.next().unwrap_or_default();
+    if method.is_empty() || target.is_empty() {
+        return Err(BridgeError::InvalidRequest(String::from(
+            "malformed request line",
+        )));
+    }
+    if !matches!(method, "GET" | "POST") {
+        return Err(BridgeError::InvalidRequest(format!(
+            "unsupported method {method}"
+        )));
+    }
+    if !version.starts_with("HTTP/") {
+        return Err(BridgeError::InvalidRequest(String::from(
+            "missing HTTP version",
+        )));
+    }
+    if !target.starts_with('/') {
+        return Err(BridgeError::InvalidRequest(format!(
+            "unsupported target {target}"
+        )));
+    }
+    Ok((method.to_owned(), target.to_owned()))
 }
 
 async fn respond(
@@ -111,11 +150,7 @@ async fn respond(
 }
 
 fn bearer(header: &str) -> Option<&str> {
-    header
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .find(|(key, _)| key.trim().eq_ignore_ascii_case("authorization"))
-        .and_then(|(_, value)| value.trim().strip_prefix("Bearer "))
+    header_value(header, "authorization")?.strip_prefix("Bearer ")
 }
 
 async fn dispatch(
@@ -213,20 +248,67 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<State>) -> Result<(
             .await;
         }
     };
+    if header_end > MAX_HEADER_BYTES {
+        respond(
+            &mut stream,
+            "431 Too Large",
+            "text/plain",
+            b"headers too large",
+        )
+        .await?;
+        return Err(BridgeError::InvalidRequest(format!(
+            "{header_end} header bytes exceed {MAX_HEADER_BYTES}"
+        )));
+    }
     let header = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
-    let request_line = header.split("\r\n").next().unwrap_or_default();
-    let mut words = request_line.split_whitespace();
-    let method = words.next().unwrap_or_default().to_owned();
-    let target = words.next().unwrap_or_default().to_owned();
-    let content_length = header
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .find(|(key, _)| key.trim().eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-        .unwrap_or_default();
+    let (method, target) = match parse_request_line(&header) {
+        Ok(request) => request,
+        Err(error) => {
+            respond(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain",
+                b"malformed request",
+            )
+            .await?;
+            return Err(error);
+        }
+    };
+    let content_length = match header_value(&header, "content-length") {
+        Some(value) => match value.parse::<usize>() {
+            Ok(length) => length,
+            Err(_) => {
+                respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"bad content-length",
+                )
+                .await?;
+                return Err(BridgeError::InvalidRequest(format!(
+                    "bad content-length {value}"
+                )));
+            }
+        },
+        None => 0,
+    };
+    // An oversized body is refused before a single byte of it is buffered:
+    // silently truncating it would corrupt uploads and hide the failure.
+    if content_length > MAX_BODY_BYTES {
+        respond(
+            &mut stream,
+            "413 Payload Too Large",
+            "text/plain",
+            b"body too large",
+        )
+        .await?;
+        return Err(BridgeError::InvalidRequest(format!(
+            "body of {content_length} bytes exceeds {MAX_BODY_BYTES}"
+        )));
+    }
 
     let mut body = buffer[header_end + 4..].to_vec();
-    while body.len() < content_length && content_length <= MAX_BODY_BYTES {
+    while body.len() < content_length {
         let read = timeout(REQUEST_TIMEOUT, stream.read(&mut chunk))
             .await
             .map_err(|_| BridgeError::Timeout)??;
@@ -235,7 +317,20 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<State>) -> Result<(
         }
         body.extend_from_slice(&chunk[..read]);
     }
-    body.truncate(content_length.min(body.len()));
+    if body.len() < content_length {
+        respond(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain",
+            b"truncated body",
+        )
+        .await?;
+        return Err(BridgeError::InvalidRequest(format!(
+            "body of {} bytes is shorter than {content_length}",
+            body.len()
+        )));
+    }
+    body.truncate(content_length);
     dispatch(&mut stream, &state, &method, &target, &body, &header).await
 }
 
@@ -401,5 +496,129 @@ mod tests {
         .await;
         assert!(response.contains("400 Bad Request"));
         fixture.server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_wrong_token_is_unauthorized() {
+        let fixture = fixture().await;
+        let response = request(
+            fixture.address,
+            b"GET /clipboard HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("401 Unauthorized"));
+        fixture.server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unknown_path_is_not_found() {
+        let fixture = fixture().await;
+        let response = request(
+            fixture.address,
+            b"GET /nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("404 Not Found"));
+        fixture.server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_headers_are_rejected() {
+        let fixture = fixture().await;
+        let padding = "a".repeat(MAX_HEADER_BYTES + 1024);
+        let raw = format!("GET /health HTTP/1.1\r\nX-Fill: {padding}\r\n\r\n");
+        let response = request(fixture.address, raw.as_bytes()).await;
+        assert!(response.contains("431 Too Large"), "got: {response}");
+        fixture.server.abort();
+    }
+
+    #[tokio::test]
+    async fn unsafe_file_names_are_rejected() {
+        let fixture = fixture().await;
+        for name in [".", "..", ".hidden", "a\0b"] {
+            let raw = format!(
+                "GET /files/{name} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n"
+            );
+            let response = request(fixture.address, raw.as_bytes()).await;
+            assert!(
+                response.contains("400 Bad Request"),
+                "{name} was not rejected: {response}"
+            );
+        }
+        fixture.server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_oversized_body_is_refused_before_reading() {
+        let fixture = fixture().await;
+        let raw = format!(
+            "POST /clipboard HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        let response = request(fixture.address, raw.as_bytes()).await;
+        assert!(
+            response.contains("413 Payload Too Large"),
+            "got: {response}"
+        );
+        fixture.server.abort();
+    }
+
+    #[test]
+    fn safe_names_mirror_the_contract_policy() {
+        let longest = "a".repeat(255);
+        let too_long = "a".repeat(256);
+        for name in ["a", "note.txt", "ВМ-1", longest.as_str()] {
+            assert!(is_safe_name(name), "{name:?} should be safe");
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "tab\there",
+            too_long.as_str(),
+        ] {
+            assert!(!is_safe_name(name), "{name:?} should be unsafe");
+        }
+    }
+
+    #[test]
+    fn headers_and_bearer_tokens_are_parsed() {
+        assert_eq!(
+            header_value("Content-Length: 42\r\nHost: x", "content-length"),
+            Some("42")
+        );
+        assert_eq!(header_value("Host: x", "content-length"), None);
+        assert_eq!(bearer("Authorization: Bearer secret"), Some("secret"));
+        assert_eq!(bearer("authorization: Bearer secret"), Some("secret"));
+        assert_eq!(bearer("Authorization: Basic secret"), None);
+        assert_eq!(bearer("Authorization: bearer secret"), None);
+        assert_eq!(bearer("Host: localhost"), None);
+    }
+
+    #[test]
+    fn request_lines_are_validated() {
+        assert_eq!(
+            parse_request_line("GET /health HTTP/1.1").expect("valid"),
+            (String::from("GET"), String::from("/health"))
+        );
+        for line in [
+            "",
+            "GET",
+            "GET /health",
+            "DELETE /health HTTP/1.1",
+            "GET health HTTP/1.1",
+        ] {
+            assert!(
+                matches!(
+                    parse_request_line(line),
+                    Err(BridgeError::InvalidRequest(_))
+                ),
+                "{line:?} was accepted"
+            );
+        }
     }
 }

@@ -6,9 +6,53 @@
 
 use std::path::{Path, PathBuf};
 
+/// Name of the VM created by the setup wizard.
+pub const DEFAULT_VM: &str = "macos-tahoe";
+
+/// A tool shipped inside an engine bundle's `bin/` folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tool {
+    /// The patched `qemu-system-x86_64` binary.
+    Qemu,
+    /// `qemu-img`, used to convert installers and compact disks.
+    QemuImg,
+    /// `reims-ctl`, the upstream lifecycle CLI.
+    ReimsCtl,
+    /// `reims-util`, the installer and firmware helper.
+    ReimsUtil,
+}
+
+impl Tool {
+    /// Returns the platform file name, with `.exe` on Windows.
+    pub fn file_name(self) -> &'static str {
+        if cfg!(windows) {
+            match self {
+                Self::Qemu => "qemu-system-x86_64.exe",
+                Self::QemuImg => "qemu-img.exe",
+                Self::ReimsCtl => "reims-ctl.exe",
+                Self::ReimsUtil => "reims-util.exe",
+            }
+        } else {
+            match self {
+                Self::Qemu => "qemu-system-x86_64",
+                Self::QemuImg => "qemu-img",
+                Self::ReimsCtl => "reims-ctl",
+                Self::ReimsUtil => "reims-util",
+            }
+        }
+    }
+}
+
 /// Returns the folder of one engine bundle.
 pub fn engine_dir(portable_dir: &Path, engine_id: &str) -> PathBuf {
     portable_dir.join("engines").join(engine_id)
+}
+
+/// Returns the path of a tool inside an engine bundle's `bin/` folder.
+pub fn tool(portable_dir: &Path, engine_id: &str, tool: Tool) -> PathBuf {
+    engine_dir(portable_dir, engine_id)
+        .join("bin")
+        .join(tool.file_name())
 }
 
 /// Returns the folder of one VM.
@@ -30,5 +74,44 @@ mod tests {
             root.join("engines/linux64-master-a")
         );
         assert_eq!(vm_dir(root, "macos-tahoe"), root.join("vms/macos-tahoe"));
+        assert_eq!(vm_dir(root, DEFAULT_VM), root.join("vms/macos-tahoe"));
+    }
+
+    #[test]
+    fn tools_live_in_the_bundle_bin_folder() {
+        let root = Path::new("ReimsStudio");
+        assert_eq!(
+            tool(root, "linux64-master-a", Tool::Qemu),
+            root.join("engines/linux64-master-a/bin")
+                .join(if cfg!(windows) {
+                    "qemu-system-x86_64.exe"
+                } else {
+                    "qemu-system-x86_64"
+                })
+        );
+        for (tool, stem) in [
+            (Tool::QemuImg, "qemu-img"),
+            (Tool::ReimsCtl, "reims-ctl"),
+            (Tool::ReimsUtil, "reims-util"),
+        ] {
+            let path = tool_path(root, tool);
+            let name = path.file_name().and_then(|value| value.to_str());
+            assert!(
+                name.is_some_and(|value| value.starts_with(stem)),
+                "unexpected file name for {tool:?}: {name:?}"
+            );
+        }
+    }
+
+    fn tool_path(root: &Path, tool: Tool) -> PathBuf {
+        super::tool(root, "linux64-master-a", tool)
+    }
+
+    #[test]
+    fn windows_file_names_carry_the_exe_suffix() {
+        let expected = cfg!(windows);
+        for tool in [Tool::Qemu, Tool::QemuImg, Tool::ReimsCtl, Tool::ReimsUtil] {
+            assert_eq!(tool.file_name().ends_with(".exe"), expected, "{tool:?}");
+        }
     }
 }

@@ -2,7 +2,13 @@
 # Builds the fallback Vulkan selection layer for the target triple.
 set -euo pipefail
 
-: "${TARGET:?TARGET is required}"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+# shellcheck source=scripts/ci/lib.sh
+. "$script_dir/lib.sh"
+
+cd "$(repo_root)"
+
+require_env TARGET
 
 if [[ "${RUNNER_OS:-}" == "Windows" ]] && command -v cygpath >/dev/null 2>&1; then
   export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"

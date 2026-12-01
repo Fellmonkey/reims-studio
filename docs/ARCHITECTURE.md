@@ -27,57 +27,93 @@ Engines are immutable bundles published on GitHub Releases. Each bundle has a `m
 |---|---|---|
 | `master` | Linux | Stable upstream revision |
 | `development` | Windows | Latest WHPX and iGPU fixes |
-| `patched` | opt-in | Reviewable local patches |
+| `patched` | opt-in | Reviewed local patches |
 
-The channel is set in `settings.toml`. Updates download to `.part` files, verify SHA256, then replace the active engine folder.
+`patched` means the engine build applies every `patches/*.patch` to the pinned upstream checkout with `git apply --check` first. The directory must exist and contain at least one patch; the repository currently ships no patches, so the channel produces the same engine as `master` and is not yet usable.
+
+The channel is stored in `settings.toml` and survives restarts. The launcher downloads `index.json` from the `engines-master` release today and then filters engines by host and channel; per-channel index URLs are planned. Updates download to `.part` files, verify SHA256, then replace the active engine folder.
 
 ## Portable layout
 
 ```text
 ReimsStudio/
 ├── reims-studio.exe | reims-studio
-├── portable.flag, ui_booting.flag, settings.toml
-├── engines/<os>-<channel>-<sha>/
+├── settings.toml, ui_settings.toml
+├── ui_booting.flag (exists only while the UI starts), setup_done.flag
+├── engines/<engine_id>/            e.g. win64-development-<sha>
 │   ├── manifest.json
 │   ├── bin/
 │   ├── vaapi/
-│   └── firmware/
+│   └── firmware/                   OVMF_CODE.fd, option ROM
 ├── cache/
-│   ├── installers/
-│   └── shaders/<os>-<vid>-<pid>-<drv>/
+│   ├── <engine_id>.tar.zst         verified download, kept for offline reinstall
+│   └── shaders/default/
+├── installers/                     downloaded macOS installers
 └── vms/<name>/
-    ├── vm.lock, vm.toml, smbios.toml, host_profiles/
+    ├── vm.lock, vm.toml, smbios.toml
     ├── disk.qcow2, OpenCore.qcow2, OVMF_VARS.fd
-    ├── snapshots/<tag>/
-    └── logs/
+    └── OVMF_CODE.fd (optional local copy)
 ```
+
+There is no `portable.flag`: portability comes from every path being relative to the launcher, plus UTF-8 names and the `longPathAware` manifest. `ui_booting.flag` is written before the first frame and removed after three seconds, so a leftover file marks an unclean exit. `setup_done.flag` records a finished wizard and hides the setup rail on the next start. `settings.toml` holds launcher-wide settings, `ui_settings.toml` the theme.
+
+Host probe results are described by the `host_profiles/<fingerprint>.toml` contract. The file is not written by the launcher yet; profiles are marked as a planned cache.
 
 ## Runtime model
 
 The VM uses `q35`, `max-ram-below-4g=1G`, UTC RTC with host clock, `threads=1`, paired OVMF firmware, `ide.0` for OpenCore, `ide.1` for the installer and NVMe at `addr=0xa` for the system disk.
 
-Safe Mode (`vmware-svga`, 1080p maximum) isolates boot-chain faults. `lavapipe` isolates GPU-driver faults. Input capture releases with `Ctrl+Alt+Win` on Windows or `Ctrl+Alt+Super` on Linux.
+Safe Mode (`vmware-svga`, 1080p maximum) isolates boot-chain faults. `lavapipe` isolates GPU-driver faults. The guest frame buffer is released with the engine process; the launcher does not capture or grab keyboard input.
 
 Process lifetime uses a Windows Job Object with `KILL_ON_JOB_CLOSE` or a Linux process group with `killpg`. QMP shutdown runs before forced termination.
 
 The guest bridge is an authenticated HTTP portal on the SLIRP gateway `10.222.0.2` for file transfer and clipboard sync.
 
+### GPU selection
+
+`gpu_select` in `settings.toml` accepts `VID:DID` (for example `10de:2204`). When set, the launcher enables `VkLayer_reims_gpu_select` for QEMU, points `VK_ADD_LAYER_PATH` at the engine's `bin/` and passes `REIMS_GPU_SELECT`. Empty means the host default. The layer is skipped in Safe Mode.
+
+## Diagnostics and safety
+
+- **Doctor** is the first setup step. It runs `reims_platform::preflight` plus real host probes from `host_facts.rs` (one PowerShell/WMI call on Windows, `/proc` and `/dev` probes on Linux) and offers inline fixes from `host_setup.rs`. Findings are re-run on demand; a stale result is not reused.
+- **Toasts** are animated, locally themed notifications owned by `ui/toast.rs`. They are non-blocking; the log buffer remains the durable record.
+- **Recovery checklist** is mandatory. After the VM disk is created the install step shows the Recovery steps and the wizard stays there until the user acknowledges them.
+- **Headless checks** validate a portable folder without a display: `--check` verifies engine selection, manifest, OVMF pair and the rendered QEMU command; `--e2e` additionally re-hashes the engine archive. They are used by the e2e tests and release automation.
+
+The debug panel works over TCP QMP and unbuffered `stderr` and provides shutdown, reset, kill, screendump, USB hotplug, Safe Mode, GPU isolation and verbose boot. The log reader shows 72 deduplicated lines in one text block with pause and copy buttons; logs live in memory only and nothing is written to disk.
+
+Telemetry currently reports host and VM RAM usage and the present mode. GPU VRAM and shader counts are planned, not delivered.
+
+Snapshots call `qemu-img snapshot -c` on `disk.qcow2`; they are internal disk snapshots, not copies of OpenCore, OVMF variables or the configuration. Compaction of QCOW2 images is not implemented in the launcher: Pre-Flight only warns that `exFAT` needs it.
+
+Crash signatures: `reims_core::crash::CrashDecoder` parses a signature catalog, but the launcher does not ship a release catalog or export a report yet. `signatures.json` in `crates/core/tests/fixtures` is a three-entry test fixture and is no longer published with engine releases. The decoder is planned for the debug panel.
+
+## UI layer
+
+The GUI uses iced 0.14 with the `tiny-skia` renderer, `shadcn-iced` 0.3.1 components and no GPU usage.
+
+Stateful `Component` is deprecated in iced 0.14, so the launcher does not build its own widgets. Instead:
+
+- Every screen is a pure function `fn(&Studio, &Theme) -> Element<'_, Message, Theme>`; there is no per-screen state and no `update` inside the UI.
+- All mutable state lives in `Studio`. `update` maps `Message` to a new state plus a `Task<Message>`, which keeps the reducer testable without a window.
+- Reuse comes from plain functions in `ui/widgets.rs` (for example `field`) and `ui/theme.rs` (`card`, `badge`, `muted`, `primary`, `meter`, tokens), not from custom widget types. `ui/toast.rs` is the one local widget wrapper, needed because the stock toast fades text forever under tiny-skia damage tracking.
+- Colors and spacing come from the shadcn tokens in `ui/theme.rs` so light and dark modes share one layout.
+
 ## Host requirements
 
 | Windows | Linux |
 |---|---|
-| Virtualization enabled | Kernel 7.2+ for AMD guest memory protection |
-| `WHvGetCapability` = `Active` | `/dev/kvm` and `/dev/udmabuf` accessible |
-| UsbDk or WinUSB | `DISPLAY` or `WAYLAND_DISPLAY` available |
-| Defender exclusions for the VM folder | `kvm.ignore_msrs=Y` |
+| Virtualization enabled | `/dev/kvm` and `/dev/udmabuf` accessible |
+| `WHvGetCapability` = `Active` | `DISPLAY` or `WAYLAND_DISPLAY` available |
+| UsbDk or WinUSB | `kvm.ignore_msrs=Y` |
+| Defender exclusions for the VM folder | AMD GPUs need `/dev/udmabuf` writable by the `kvm` group |
 | 24-bit depth for `wgpu` | `llvmpipe` excluded except for diagnostics |
 
-Vulkan 1.3 with `VK_EXT_external_memory_host` is required. With one GPU nothing is overridden. With several GPUs the host loader variables select the target. A standalone selection layer is used only for identical VID:DID pairs or old loaders, and it is ignored under UAC elevation.
+Kernel versions are not probed: Doctor checks the devices above, so a newer kernel alone is neither required nor sufficient. Vulkan 1.3 with `VK_EXT_external_memory_host` is required. With one GPU nothing is overridden. With several GPUs the host loader variables select the target. A standalone selection layer is used only for identical VID:DID pairs or old loaders, and it is ignored under UAC elevation.
 
 ## Product guarantees
 
 - Users never compile. Engine bundles are verified before use.
 - The UI consumes no VRAM and no GPU time while idle.
 - A portable folder survives moves between hosts and filesystems except `FAT32`.
-- Snapshots are offline copies of OpenCore, OVMF variables and VM configuration. Compaction warns before dropping internal snapshots.
-- Crash decoding reads an updatable signature list. New failures are recognized without rebuilding the launcher.
+- A snapshot rolls the disk back only; OVMF variables and VM configuration are not part of it.

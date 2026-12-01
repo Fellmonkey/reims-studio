@@ -1,5 +1,6 @@
 //! The launcher UI, built on shadcn-iced components and tokens.
 
+pub mod format;
 pub mod screens;
 pub mod theme;
 pub mod toast;
@@ -13,11 +14,20 @@ use shadcn_iced::prelude::{Icon, Mode, dialog};
 
 use crate::{Message, Stage, Studio};
 
+#[derive(serde::Deserialize)]
+struct UiPreferences {
+    theme: Option<String>,
+}
+
 /// Reads the persisted appearance preference; missing files default to dark.
 pub fn load_theme(root: &std::path::Path) -> Mode {
     let raw = std::fs::read_to_string(root.join("ui_settings.toml")).unwrap_or_default();
-    match raw.trim() {
-        "theme = \"light\"" => Mode::Light,
+    match toml::from_str::<UiPreferences>(&raw)
+        .ok()
+        .and_then(|preferences| preferences.theme)
+        .as_deref()
+    {
+        Some("light") => Mode::Light,
         _ => Mode::Dark,
     }
 }
@@ -28,9 +38,9 @@ pub fn save_theme(root: &std::path::Path, mode: Mode) -> Result<(), String> {
         Mode::Light => "light",
         Mode::Dark => "dark",
     };
-    std::fs::write(
-        root.join("ui_settings.toml"),
-        format!("theme = \"{value}\"\n"),
+    crate::fsutil::write_atomic(
+        &root.join("ui_settings.toml"),
+        format!("theme = \"{value}\"\n").as_bytes(),
     )
     .map_err(|error| error.to_string())
 }
@@ -57,7 +67,9 @@ pub fn view(studio: &Studio) -> Element<'_, Message, Theme> {
         .height(Length::Fill)
         .style(theme::page_style)
         .into();
-    if studio.install_guide {
+    // A help dialog opened from the Recovery checklist takes priority; the
+    // mandatory guide returns once the help is closed.
+    if studio.install_guide && studio.fix_help.is_none() {
         let modal: Element<'_, Message, Theme> = dialog(page, true)
             .title("Install macOS in the VM")
             .description(
@@ -200,4 +212,23 @@ fn rail_button<'a>(
         })
         .on_press(message);
     theme::hint(button, label, theme)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_round_trips_and_tolerates_extra_keys() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        assert_eq!(load_theme(directory.path()), Mode::Dark);
+        save_theme(directory.path(), Mode::Light).expect("save theme");
+        assert_eq!(load_theme(directory.path()), Mode::Light);
+        std::fs::write(
+            directory.path().join("ui_settings.toml"),
+            "theme = \"light\"\nlast_page = \"dashboard\"\n",
+        )
+        .expect("write fixture");
+        assert_eq!(load_theme(directory.path()), Mode::Light);
+    }
 }

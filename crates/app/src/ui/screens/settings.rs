@@ -152,11 +152,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                 Some(report) => {
                     let mut items: Vec<iced::Element<'_, Message, Theme>> = Vec::new();
                     for finding in &report.findings {
-                        let tone = match finding.level {
-                            reims_platform::preflight::Level::Ok => Tone::Success,
-                            reims_platform::preflight::Level::Warning => Tone::Warning,
-                            reims_platform::preflight::Level::Blocker => Tone::Error,
-                        };
+                        let tone = crate::ui::theme::tone_for(finding.level);
                         items.push(
                             iced::widget::row![
                                 t::badge(finding.code, tone),

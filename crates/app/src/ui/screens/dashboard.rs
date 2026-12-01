@@ -7,15 +7,6 @@ use crate::ui::theme as t;
 use crate::ui::theme::Tone;
 use crate::{Message, Stage, Studio, catalog, selected};
 
-fn vm_config(studio: &Studio) -> Option<reims_core::contracts::VmConfig> {
-    let path = studio
-        .portable_root
-        .join("vms")
-        .join(&studio.vm_name)
-        .join("vm.toml");
-    reims_core::contracts::load_toml(&path).ok()
-}
-
 /// Renders the compact dashboard.
 pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme> {
     let engine =
@@ -23,40 +14,14 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
     let log_page = studio
         .log_page
         .min(studio.logs.len().saturating_sub(crate::LOG_LINES));
-    let verdict = studio.preflight.as_ref().map_or_else(
-        || String::from("checks not run"),
-        |report| {
-            let blockers = report
-                .findings
-                .iter()
-                .filter(|f| f.level == reims_platform::preflight::Level::Blocker)
-                .count();
-            let warnings = report
-                .findings
-                .iter()
-                .filter(|f| f.level == reims_platform::preflight::Level::Warning)
-                .count();
-            if blockers > 0 {
-                format!("host has {blockers} blocker(s)")
-            } else if warnings > 0 {
-                format!("host ready with {warnings} warning(s)")
-            } else {
-                "host ready".to_string()
-            }
-        },
-    );
-    let tone = if verdict == "host ready" {
-        Tone::Success
-    } else {
-        Tone::Warning
-    };
+    let (verdict, verdict_tone) = crate::ui::format::verdict(studio.preflight.as_ref());
     column![
         t::card_headed(
             "Active setup",
             "Current engine",
             "Portable",
             column![
-                t::badge(verdict, tone),
+                t::badge(verdict, verdict_tone),
                 t::body(theme, engine),
                 t::muted(theme, format!("Channel: {}", studio.channel)),
                 match &studio.installer {
@@ -85,7 +50,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                     t::secondary("Snapshot", Message::SnapshotVm),
                     t::secondary("Re-run checks", Message::RunDoctor),
                 ]
-                .spacing(8),
+                .spacing(8)
+                .wrap(),
                 if let Some(status) = &studio.vm_status {
                     t::muted(theme, format!("QMP status: {status}"))
                 } else {
@@ -109,7 +75,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                 ),
                 t::muted(
                     theme,
-                    vm_config(studio).map_or_else(
+                    studio.vm_config.as_ref().map_or_else(
                         || String::from("No vm.toml found."),
                         |config| format!(
                             "Graphics: {:?} · disk: {:?} · installer: {}",
@@ -129,9 +95,18 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
         ),
         t::card_headed(
             "Telemetry",
-            "Host / VM RAM",
-            "Present mode",
-            t::meter(theme, studio.ram_usage),
+            "Memory",
+            "Last host check",
+            t::muted(
+                theme,
+                match studio.host_available_mib {
+                    Some(mib) => format!(
+                        "VM {} MiB planned · host {mib} MiB available to VMs",
+                        studio.ram
+                    ),
+                    None => String::from("Run host checks to measure available memory."),
+                },
+            ),
         ),
         t::card_headed(
             "Diagnostics",

@@ -184,9 +184,25 @@ pub struct PreflightReport {
 impl PreflightReport {
     /// Returns true when at least one check blocks startup.
     pub fn has_blocker(&self) -> bool {
-        self.findings
-            .iter()
-            .any(|finding| finding.level == Level::Blocker)
+        self.counts().0 > 0
+    }
+
+    /// Returns the number of blockers, warnings and passing checks.
+    ///
+    /// The tuple is `(blockers, warnings, ok)`; the UI renders the same
+    /// counters in the Doctor and on the dashboard.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let mut blockers = 0;
+        let mut warnings = 0;
+        let mut ok = 0;
+        for finding in &self.findings {
+            match finding.level {
+                Level::Blocker => blockers += 1,
+                Level::Warning => warnings += 1,
+                Level::Ok => ok += 1,
+            }
+        }
+        (blockers, warnings, ok)
     }
 }
 
@@ -813,5 +829,99 @@ mod tests {
                 .map(|f| f.level),
             Some(Level::Blocker)
         );
+    }
+
+    #[test]
+    fn counts_agree_with_the_findings() {
+        let mut input = input(HostOs::Windows);
+        input.filesystem = String::from("exFAT");
+        let report = PreflightDoctor.check(&input);
+        let (blockers, warnings, ok) = report.counts();
+        assert_eq!(blockers + warnings + ok, report.findings.len());
+        assert_eq!(blockers, 0);
+        assert_eq!(
+            warnings,
+            report
+                .findings
+                .iter()
+                .filter(|f| f.level == Level::Warning)
+                .count()
+        );
+        assert!(!report.has_blocker());
+    }
+
+    #[test]
+    fn distinct_gpus_use_the_loader_variable() {
+        let mut input = input(HostOs::Windows);
+        input.gpu_count = 2;
+        let report = PreflightDoctor.check(&input);
+        assert_eq!(report.gpu_selection, GpuSelection::LoaderVariable);
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .find(|f| f.code == "gpu")
+                .map(|f| f.level),
+            Some(Level::Ok)
+        );
+    }
+
+    #[test]
+    fn an_old_loader_falls_back_to_the_layer() {
+        let mut input = input(HostOs::Windows);
+        input.gpu_count = 2;
+        input.old_vulkan_loader = true;
+        let report = PreflightDoctor.check(&input);
+        assert_eq!(report.gpu_selection, GpuSelection::FallbackLayer);
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .find(|f| f.code == "gpu")
+                .map(|f| f.level),
+            Some(Level::Warning)
+        );
+    }
+
+    #[test]
+    fn low_memory_and_disabled_virtualization_block() {
+        let mut input = input(HostOs::Windows);
+        input.available_memory_mib = 4095;
+        let report = PreflightDoctor.check(&input);
+        assert_eq!(report.counts().0, 1);
+        input.virtualization_enabled = false;
+        let report = PreflightDoctor.check(&input);
+        assert_eq!(report.counts().0, 2);
+        for code in ["memory", "virtualization"] {
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .find(|f| f.code == code)
+                    .map(|f| f.level),
+                Some(Level::Blocker)
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_bounds_are_exact() {
+        for (release, blocked) in [
+            ("7.2.0-generic", false),
+            ("7.2", false),
+            ("8.0.1-generic", false),
+            ("7.1.99-generic", true),
+            ("6.15.4-generic", true),
+            ("garbage", true),
+            ("", true),
+        ] {
+            let mut input = input(HostOs::Linux);
+            input.kernel_release = Some(String::from(release));
+            let report = PreflightDoctor.check(&input);
+            assert_eq!(report.has_blocker(), blocked, "kernel {release:?}");
+        }
+        let mut unknown = input(HostOs::Linux);
+        unknown.kernel_release = None;
+        assert!(PreflightDoctor.check(&unknown).has_blocker());
     }
 }
