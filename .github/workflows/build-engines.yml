@@ -83,7 +83,7 @@ jobs:
       # The shared Python helpers import tomllib, which needs Python >= 3.11
       # (ubuntu-22.04 ships 3.10).
       - name: Install Python for the release scripts
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -393,7 +393,7 @@ jobs:
           done
 
       - name: Install Python 3.12 for QEMU's meson
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -473,28 +473,28 @@ jobs:
           persist-credentials: false
 
       - name: Install Python for the release scripts
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       # Explicit prefixes: the old `engine-*-*` pattern also matched
       # `engine-build-state` and copied build-state.json into assets/ (CI-12).
       - name: Download the Windows engine archives
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: engine-win64-*
           path: assets
           merge-multiple: true
 
       - name: Download the Linux engine archives
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: engine-linux64-*
           path: assets
           merge-multiple: true
 
       - name: Download the build state
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engine-build-state
           path: state
