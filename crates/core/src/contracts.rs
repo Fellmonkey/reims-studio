@@ -130,6 +130,45 @@ impl ContractError {
             Err(Self::invalid(field, reason))
         }
     }
+
+    /// Returns [`ContractError::Invalid`] unless `value` is a safe single path
+    /// component, as defined by [`is_safe_name`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractError::Invalid`] with `field` and `reason` when
+    /// `value` is unsafe.
+    pub fn require_name(
+        field: &'static str,
+        value: &str,
+        reason: impl Into<String>,
+    ) -> Result<(), Self> {
+        Self::require(is_safe_name(value), field, reason)
+    }
+
+    /// Returns [`ContractError::Invalid`] when `value` is port 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractError::Invalid`] with `field` when `value` is 0.
+    pub fn require_port(field: &'static str, value: u16) -> Result<(), Self> {
+        Self::require(value != 0, field, "must not be 0")
+    }
+
+    /// Returns [`ContractError::Invalid`] unless `value` is a SHA256 digest of
+    /// 64 hexadecimal characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractError::Invalid`] with `field` and `reason` when
+    /// `value` is not a digest.
+    pub fn require_sha256(
+        field: &'static str,
+        value: &str,
+        reason: impl Into<String>,
+    ) -> Result<(), Self> {
+        Self::require(is_sha256(value), field, reason)
+    }
 }
 
 /// A contract that validates its own invariants after deserialization.
@@ -230,6 +269,9 @@ fn has_extension(value: &str, extension: &str) -> bool {
         .extension()
         .is_some_and(|suffix| suffix.eq_ignore_ascii_case(extension))
 }
+
+/// Reason reported by both checks that constrain `EngineManifest::rom_filename`.
+const ROM_FILENAME_REASON: &str = "must be a relative .rom filename";
 
 fn is_safe_relative_path(value: &str) -> bool {
     !value.is_empty()
@@ -395,15 +437,12 @@ impl Validate for EngineManifest {
             "schema_version",
         )?;
         ContractError::require(self.abi_version != 0, "abi_version", "must be at least 1")?;
+        ContractError::require_name("engine_id", &self.engine_id, "unsafe folder name")?;
+        ContractError::require_name("rom_filename", &self.rom_filename, ROM_FILENAME_REASON)?;
         ContractError::require(
-            is_safe_name(&self.engine_id),
-            "engine_id",
-            "unsafe folder name",
-        )?;
-        ContractError::require(
-            is_safe_name(&self.rom_filename) && has_extension(&self.rom_filename, "rom"),
+            has_extension(&self.rom_filename, "rom"),
             "rom_filename",
-            "must be a relative .rom filename",
+            ROM_FILENAME_REASON,
         )?;
         ContractError::require(
             !self.video_prop_name.is_empty(),
@@ -431,11 +470,7 @@ impl Validate for EngineManifest {
                 "files",
                 format!("unsafe path: {path}"),
             )?;
-            ContractError::require(
-                is_sha256(digest),
-                "files",
-                format!("{path} has no SHA256 digest"),
-            )?;
+            ContractError::require_sha256("files", digest, format!("{path} has no SHA256 digest"))?;
         }
         for kext in &self.guest_kexts {
             ContractError::require(
@@ -484,14 +519,10 @@ pub struct EngineRelease {
 
 impl Validate for EngineRelease {
     fn validate(&self) -> Result<(), ContractError> {
-        ContractError::require(
-            is_safe_name(&self.engine_id),
-            "engine_id",
-            "unsafe folder name",
-        )?;
-        ContractError::require(
-            is_sha256(&self.archive_sha256),
+        ContractError::require_name("engine_id", &self.engine_id, "unsafe folder name")?;
+        ContractError::require_sha256(
             "archive_sha256",
+            &self.archive_sha256,
             "must be a SHA256 digest",
         )?;
         ContractError::require(self.archive_size != 0, "archive_size", "must be positive")?;
@@ -573,8 +604,8 @@ impl Validate for Settings {
             SETTINGS_SCHEMA_VERSION,
             "schema_version",
         )?;
-        ContractError::require(self.bridge_port != 0, "bridge_port", "must not be 0")?;
-        ContractError::require(self.qmp_port != 0, "qmp_port", "must not be 0")?;
+        ContractError::require_port("bridge_port", self.bridge_port)?;
+        ContractError::require_port("qmp_port", self.qmp_port)?;
         Ok(())
     }
 }
@@ -708,7 +739,7 @@ impl VmConfig {
 impl Validate for VmConfig {
     fn validate(&self) -> Result<(), ContractError> {
         check_schema(self.schema_version, VM_SCHEMA_VERSION, "schema_version")?;
-        ContractError::require(is_safe_name(&self.name), "name", "unsafe folder name")?;
+        ContractError::require_name("name", &self.name, "unsafe folder name")?;
         ContractError::require(
             (2048..=262_144).contains(&self.ram_mib),
             "ram_mib",
@@ -839,11 +870,7 @@ impl Validate for HostProfile {
             HOST_PROFILE_SCHEMA_VERSION,
             "schema_version",
         )?;
-        ContractError::require(
-            is_safe_name(&self.fingerprint),
-            "fingerprint",
-            "unsafe name",
-        )?;
+        ContractError::require_name("fingerprint", &self.fingerprint, "unsafe name")?;
         ContractError::require(
             is_hex_id(&self.gpu_vid, 4) && is_hex_id(&self.gpu_did, 4),
             "gpu_vid",
@@ -896,7 +923,7 @@ pub struct CrashSignature {
 
 impl Validate for CrashSignature {
     fn validate(&self) -> Result<(), ContractError> {
-        ContractError::require(is_safe_name(&self.id), "id", "unsafe identifier")?;
+        ContractError::require_name("id", &self.id, "unsafe identifier")?;
         ContractError::require(!self.advice.is_empty(), "advice", "must not be empty")?;
         Regex::new(&self.pattern).map_err(|source| ContractError::Pattern {
             id: self.id.clone(),
@@ -1062,6 +1089,116 @@ mod tests {
             }
             other => panic!("expected an Invalid error, got {other:?}"),
         }
+    }
+
+    fn assert_invalid(
+        result: Result<(), ContractError>,
+        expected_field: &'static str,
+        expected_reason: &str,
+    ) {
+        match result {
+            Err(ContractError::Invalid { field, reason }) => {
+                assert_eq!(field, expected_field);
+                assert_eq!(reason, expected_reason);
+            }
+            other => panic!(
+                "expected Invalid {{ field: {expected_field:?}, reason: {expected_reason:?} }}, got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn require_name_accepts_safe_components() {
+        let longest = "a".repeat(255);
+        for name in ["a", "macos-tahoe", "ReimsGraphics.rom", "ВМ-1", &longest] {
+            ContractError::require_name("engine_id", name, "unsafe folder name")
+                .unwrap_or_else(|error| panic!("{name:?} should be safe: {error}"));
+        }
+    }
+
+    #[test]
+    fn require_name_rejects_unsafe_components_and_reports_the_field() {
+        let too_long = "a".repeat(256);
+        let long_unicode = "я".repeat(128);
+        for name in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "bell\u{7}",
+            "new\nline",
+            too_long.as_str(),
+            long_unicode.as_str(),
+        ] {
+            assert_invalid(
+                ContractError::require_name("rom_filename", name, "unsafe folder name"),
+                "rom_filename",
+                "unsafe folder name",
+            );
+        }
+    }
+
+    #[test]
+    fn require_port_accepts_every_non_zero_port() {
+        for port in [1_u16, 80, 8080, u16::MAX] {
+            ContractError::require_port("bridge_port", port).expect("non-zero port is valid");
+        }
+    }
+
+    #[test]
+    fn require_port_rejects_zero_and_reports_the_field() {
+        assert_invalid(
+            ContractError::require_port("qmp_port", 0),
+            "qmp_port",
+            "must not be 0",
+        );
+    }
+
+    #[test]
+    fn require_sha256_accepts_lowercase_and_uppercase_digests() {
+        for digest in [sha('a'), sha('0'), sha('f'), sha('A'), sha('F')] {
+            ContractError::require_sha256("archive_sha256", &digest, "must be a SHA256 digest")
+                .unwrap_or_else(|error| panic!("{digest} should be a digest: {error}"));
+        }
+    }
+
+    #[test]
+    fn require_sha256_rejects_malformed_digests_and_reports_the_field() {
+        let short = "a".repeat(63);
+        let long = "a".repeat(65);
+        let non_hex = format!("{}g", "a".repeat(63));
+        let all_non_hex = "x".repeat(64);
+        for digest in [
+            "",
+            short.as_str(),
+            long.as_str(),
+            non_hex.as_str(),
+            all_non_hex.as_str(),
+        ] {
+            assert_invalid(
+                ContractError::require_sha256("archive_sha256", digest, "must be a SHA256 digest"),
+                "archive_sha256",
+                "must be a SHA256 digest",
+            );
+        }
+    }
+
+    #[test]
+    fn require_sha256_keeps_the_reason_of_the_call_site() {
+        let path = "firmware/OVMF_CODE.fd";
+        assert_invalid(
+            ContractError::require_sha256(
+                "files",
+                "not-a-digest",
+                format!("{path} has no SHA256 digest"),
+            ),
+            "files",
+            "firmware/OVMF_CODE.fd has no SHA256 digest",
+        );
     }
 
     #[test]

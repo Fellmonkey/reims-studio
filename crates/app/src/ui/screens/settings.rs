@@ -1,50 +1,36 @@
 //! Settings screen: theme, engine, ports and setup controls.
 
 use iced::widget::column;
-use iced::{Element, Length, Theme};
+use iced::{Length, Theme};
 use shadcn_iced::Mode;
-use shadcn_iced::button as si_button;
 
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::widgets::field;
-use crate::{Channel, Message, Studio, catalog};
+use crate::ui::widgets::{self, field};
+use crate::ui::{Ui, format, tokens};
+use crate::{Channel, Field, Message, Studio, catalog};
 
 /// Renders the settings screen.
-pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme> {
+pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
     const CHANNELS: [&str; 3] = ["master", "development", "patched"];
-    let index = match studio.channel {
-        Channel::Master => 0,
-        Channel::Development => 1,
-        Channel::Patched => 2,
-    };
-    let channel_tabs: Element<'_, Message, Theme> = shadcn_iced::tabs::tabs(index, |index| {
-        Message::Channel(match index {
+    let channel_tabs = widgets::enum_tabs(
+        &CHANNELS,
+        studio.channel,
+        |index| match index {
             0 => Channel::Master,
             1 => Channel::Development,
             _ => Channel::Patched,
-        })
-    })
-    .tab(0, CHANNELS[0])
-    .tab(1, CHANNELS[1])
-    .tab(2, CHANNELS[2])
-    .into();
+        },
+        Message::Channel,
+    );
 
-    let mut engine_items = Vec::new();
-    for (index, engine) in studio.engines.iter().enumerate() {
-        engine_items.push(
-            si_button::button(catalog::line(engine))
-                .variant(if studio.selected_engine == Some(index) {
-                    si_button::Variant::Secondary
-                } else {
-                    si_button::Variant::Ghost
-                })
-                .on_press(Message::SelectEngine(index))
-                .into(),
-        );
-    }
+    let engine_items = widgets::choice_list(
+        studio.engines.iter().map(catalog::line),
+        studio.selected_engine,
+        Message::SelectEngine,
+    );
 
-    let mut fix_items: Vec<iced::Element<'_, Message, Theme>> = Vec::new();
+    let mut fix_items: Vec<Ui<'a>> = Vec::new();
     if studio.host_fixes.is_empty() {
         fix_items.push(t::muted(
             theme,
@@ -53,7 +39,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
     }
     for (index, fix) in studio.host_fixes.iter().enumerate() {
         fix_items.push(
-            iced::widget::column![
+            column![
                 iced::widget::row![
                     t::body(theme, fix.title.clone()),
                     t::badge(
@@ -69,15 +55,16 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                         }
                     ),
                 ]
-                .spacing(8),
+                .spacing(tokens::GAP_SM),
                 t::muted(theme, fix.detail.clone()),
-                if fix.done {
-                    iced::Element::from(iced::widget::Space::new())
-                } else {
-                    t::secondary("Apply with elevation", Message::ApplyHostFix(index))
-                },
+                format::maybe(
+                    (!fix.done).then(|| t::secondary(
+                        "Apply with elevation",
+                        Message::ApplyHostFix(index)
+                    ))
+                ),
             ]
-            .spacing(6)
+            .spacing(tokens::GAP_XS)
             .into(),
         );
     }
@@ -93,9 +80,9 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                     t::secondary("Dark", Message::SetTheme(Mode::Dark)),
                     t::secondary("Light", Message::SetTheme(Mode::Light)),
                 ]
-                .spacing(8),
+                .spacing(tokens::GAP_SM),
             ]
-            .spacing(10)
+            .spacing(tokens::GAP_MD)
             .into(),
         ),
         t::card_headed(
@@ -104,15 +91,15 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
             "GitHub release",
             column![
                 channel_tabs,
-                column(engine_items).spacing(6),
+                engine_items,
                 iced::widget::row![
                     t::secondary("Refresh from GitHub", Message::RefreshCatalog),
                     t::secondary("Open release page", Message::OpenRelease),
                     t::secondary("Use for VM", Message::ApplyEngine),
                 ]
-                .spacing(10),
+                .spacing(tokens::GAP_MD),
             ]
-            .spacing(10)
+            .spacing(tokens::GAP_MD)
             .into(),
         ),
         t::card_headed(
@@ -120,18 +107,17 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
             "Ports and saves",
             "settings.toml",
             column![
-                field(
-                    "Bridge port",
-                    &studio.bridge_port,
-                    "8080",
-                    Message::BridgePort
-                ),
-                field("QMP port", &studio.qmp_port, "4444", Message::QmpPort),
+                field("Bridge port", &studio.bridge_port, "8080", |value| {
+                    Message::Edit(Field::BridgePort, value)
+                }),
+                field("QMP port", &studio.qmp_port, "4444", |value| {
+                    Message::Edit(Field::QmpPort, value)
+                }),
                 field(
                     "Vulkan GPU",
                     &studio.gpu_select,
                     "10de:2204 (blank = host default)",
-                    Message::GpuSelect
+                    |value| Message::Edit(Field::GpuSelect, value),
                 ),
                 iced::widget::row![
                     t::primary("Save settings", Message::SaveSettings),
@@ -139,9 +125,9 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                     t::secondary("Rerun setup", Message::RerunSetup),
                     t::secondary("Create arm64 VM", Message::CreateArmVm),
                 ]
-                .spacing(10),
+                .spacing(tokens::GAP_MD),
             ]
-            .spacing(10)
+            .spacing(tokens::GAP_MD)
             .into(),
         ),
         t::card_headed(
@@ -150,19 +136,19 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
             "Re-run from here",
             match &studio.preflight {
                 Some(report) => {
-                    let mut items: Vec<iced::Element<'_, Message, Theme>> = Vec::new();
+                    let mut items: Vec<Ui<'a>> = Vec::new();
                     for finding in &report.findings {
-                        let tone = crate::ui::theme::tone_for(finding.level);
+                        let tone = t::tone_for(finding.level);
                         items.push(
                             iced::widget::row![
                                 t::badge(finding.code, tone),
                                 t::body(theme, finding.message.clone())
                             ]
-                            .spacing(8)
+                            .spacing(tokens::GAP_SM)
                             .into(),
                         );
                     }
-                    t::scroll_box(column(items).spacing(6))
+                    t::scroll_box(column(items).spacing(tokens::GAP_XS))
                 }
                 None => t::muted(theme, "No report yet. Press Re-run checks."),
             },
@@ -171,10 +157,10 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
             "Host tuning",
             "Upstream host setup",
             "Elevation required",
-            column(fix_items).spacing(10).into(),
+            column(fix_items).spacing(tokens::GAP_MD).into(),
         ),
     ]
-    .spacing(12)
+    .spacing(tokens::GAP_LG)
     .height(Length::Fill)
     .into()
 }

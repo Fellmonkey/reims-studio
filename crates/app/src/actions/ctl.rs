@@ -1,0 +1,471 @@
+//! The single entry point for every `reims-ctl` invocation.
+//!
+//! The launcher never builds its own QEMU command line: the bundled
+//! `reims-ctl` owns the authoritative one. This module resolves the binary,
+//! exports the portable environment it needs and maps its failures onto
+//! [`AppError`] in one place.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use reims_core::contracts::VmConfig;
+use reims_engine_mgr::{Tool, engine_dir, tool};
+
+use crate::error::{AppError, AppResult};
+use crate::{InstallerKind, Studio, bundle_ovmf_code};
+
+/// Which `reims-ctl` reply a background result belongs to.
+///
+/// The UI displays one label per command; carrying the kind instead of a
+/// pre-formatted string keeps the success/failure wording impossible to mix up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CtlReplyKind {
+    /// `reims-ctl stop`.
+    Stop,
+    /// `reims-ctl show`.
+    Status,
+    /// `qemu-img snapshot` for the stopped VM.
+    Snapshot,
+    /// `reims-ctl create --ipsw` for an arm64 guest.
+    ArmCreate,
+}
+
+impl CtlReplyKind {
+    /// Label used in failure messages, e.g. `VM stop failed: ...`.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Stop => "VM stop",
+            Self::Status => "VM status",
+            Self::Snapshot => "VM snapshot",
+            Self::ArmCreate => "arm64 VM",
+        }
+    }
+
+    /// Label used once the command succeeded; only `stop` differs because it
+    /// reads `VM stopped` rather than `VM stop`.
+    pub(crate) const fn success_label(self) -> &'static str {
+        match self {
+            Self::Stop => "VM stopped",
+            Self::Status => "VM status",
+            Self::Snapshot => "VM snapshot",
+            Self::ArmCreate => "arm64 VM",
+        }
+    }
+}
+
+/// A `reims-ctl` binary bound to one portable root and engine bundle.
+pub(crate) struct CtlClient {
+    root: PathBuf,
+    engine_id: String,
+}
+
+impl CtlClient {
+    /// Binds to the engine the launcher has installed, or the selected one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Ctl`] when no engine was selected yet.
+    pub(crate) fn for_studio(studio: &Studio) -> AppResult<Self> {
+        let engine_id = studio
+            .installed_engine_id
+            .as_deref()
+            .or_else(|| crate::selected(studio).map(|engine| engine.engine_id.as_str()))
+            .ok_or_else(|| AppError::Ctl(String::from("no installed engine selected")))?;
+        Ok(Self::at(&studio.portable_root, engine_id))
+    }
+
+    /// Binds to an explicit root and engine id.
+    pub(crate) fn at(root: impl Into<PathBuf>, engine_id: impl Into<String>) -> Self {
+        Self {
+            root: root.into(),
+            engine_id: engine_id.into(),
+        }
+    }
+
+    /// Path of the bundled `reims-ctl` for this engine.
+    pub(crate) fn bin(&self) -> PathBuf {
+        tool(&self.root, &self.engine_id, Tool::ReimsCtl)
+    }
+
+    /// A command with the portable environment, QEMU/utility overrides and the
+    /// portable root as its working directory.
+    fn command(&self) -> Command {
+        let mut command = Command::new(self.bin());
+        prepare_ctl_command(&mut command, &self.root, &self.engine_id);
+        command.current_dir(&self.root);
+        command
+    }
+
+    /// Refuses to spawn when the engine bundle has no `reims-ctl`.
+    fn ensure_bin(&self) -> AppResult<()> {
+        if self.bin().is_file() {
+            Ok(())
+        } else {
+            Err(AppError::Ctl(String::from(
+                "engine bundle has no reims-ctl binary",
+            )))
+        }
+    }
+
+    fn output(&self, args: &[&str]) -> std::io::Result<Output> {
+        self.command().args(args).output()
+    }
+
+    /// Runs `reims-ctl` with `args` and returns its trimmed output.
+    ///
+    /// # Errors
+    ///
+    /// Returns the tool's stderr (or the spawn failure) when it does not exit
+    /// successfully.
+    pub(crate) fn run(&self, args: &[&str]) -> AppResult<String> {
+        self.ensure_bin()?;
+        let output = self
+            .output(args)
+            .map_err(|error| AppError::Ctl(format!("cannot run reims-ctl: {error}")))?;
+        let text = combined(&output);
+        if output.status.success() {
+            Ok(text.trim().to_owned())
+        } else {
+            Err(AppError::Ctl(format!("reims-ctl failed: {}", text.trim())))
+        }
+    }
+
+    /// Starts a registered VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns the tool's failure text and writes the same text to
+    /// `vms/<name>/vm-launch.log`.
+    pub(crate) fn start(&self, name: &str) -> AppResult<()> {
+        self.ensure_bin()?;
+        if !ctl_vm_dir(&self.root, name).join("vm.toml").is_file() {
+            return Err(AppError::Ctl(String::from(
+                "VM is not registered in reims-ctl yet",
+            )));
+        }
+        let output = self
+            .output(&["start", name])
+            .map_err(|error| AppError::Ctl(format!("cannot start VM with reims-ctl: {error}")))?;
+        let text = combined(&output);
+        let log = self.root.join("vms").join(name).join("vm-launch.log");
+        let _ = std::fs::write(&log, &text);
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(AppError::Ctl(format!(
+                "reims-ctl start failed: {}",
+                text.trim()
+            )))
+        }
+    }
+
+    /// Stops a VM, returning the tool's reply on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns the tool's stderr when it refuses to stop the VM.
+    pub(crate) fn stop(&self, name: &str) -> AppResult<String> {
+        let output = self
+            .output(&["stop", name])
+            .map_err(|error| AppError::Ctl(format!("cannot stop VM: {error}")))?;
+        if output.status.success() {
+            Ok(stdout(&output))
+        } else {
+            Err(AppError::Ctl(stderr(&output)))
+        }
+    }
+
+    /// Returns the VM's registered state (`reims-ctl show`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the tool's stderr when the query fails.
+    pub(crate) fn show(&self, name: &str) -> AppResult<String> {
+        let output = self
+            .output(&["show", name])
+            .map_err(|error| AppError::Ctl(format!("cannot query VM: {error}")))?;
+        if output.status.success() {
+            Ok(stdout(&output))
+        } else {
+            Err(AppError::Ctl(stderr(&output)))
+        }
+    }
+
+    /// Registers the launcher's already-provisioned disk, OpenCore image and
+    /// installer in reims-ctl so the tool owns the QEMU command.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failing step: registry cleanup, firmware copy,
+    /// `reims-ctl create` or the follow-up `reims-ctl set` for the ROM path.
+    pub(crate) fn register(&self, config: &VmConfig, studio: &Studio) -> AppResult<()> {
+        self.ensure_bin()?;
+        let vm_dir = self.root.join("vms").join(&config.name);
+        let ctl_dir = ctl_vm_dir(&self.root, &config.name);
+        // Removing the directory is not enough: reims-ctl keeps a registry
+        // entry. Drop it first, ignoring "not found" on the first registration.
+        let _ = self.output(&["delete", &config.name, "--yes"]);
+        if ctl_dir.exists() {
+            std::fs::remove_dir_all(&ctl_dir).map_err(AppError::io)?;
+        }
+        let parent = ctl_dir
+            .parent()
+            .ok_or_else(|| AppError::Invalid(String::from("bad VM name")))?;
+        std::fs::create_dir_all(parent).map_err(AppError::io)?;
+        // reims-ctl expects OVMF_CODE.fd beside the OpenCore image.
+        let bundle = engine_dir(&self.root, &self.engine_id);
+        let code = vm_dir.join("OVMF_CODE.fd");
+        if !code.is_file()
+            && let Some(bundle_code) = bundle_ovmf_code(&bundle)
+        {
+            std::fs::copy(&bundle_code, &code).map_err(AppError::io)?;
+        }
+        let mut command = self.command();
+        command
+            .arg("create")
+            .arg(&config.name)
+            .arg("--dir")
+            .arg(&ctl_dir)
+            .arg("--disk")
+            .arg(vm_dir.join("disk.qcow2"))
+            .args(["--disk-mode", "in-place"])
+            .arg("--opencore")
+            .arg(vm_dir.join("OpenCore.qcow2"))
+            .arg("--installer")
+            .arg(vm_dir.join("installer.img"))
+            .args(["--cpus", &config.vcpus.to_string()])
+            .args(["--memory", &format!("{}M", config.ram_mib)])
+            .arg("--resolution")
+            .arg(format!(
+                "{}x{}",
+                config.resolution.width, config.resolution.height
+            ))
+            .args([
+                "--audio",
+                "true",
+                "--network",
+                if studio.installer_kind == InstallerKind::Offline {
+                    // Upstream: an offline installer must not fetch a second
+                    // copy of the release while it installs.
+                    "false"
+                } else {
+                    "true"
+                },
+            ]);
+        if !studio.gpu_select.trim().is_empty() {
+            command.arg("--gpu").arg(studio.gpu_select.trim());
+        }
+        let output = command
+            .output()
+            .map_err(|error| AppError::Ctl(format!("cannot run reims-ctl create: {error}")))?;
+        if !output.status.success() {
+            return Err(AppError::Ctl(format!(
+                "reims-ctl create failed: {}",
+                stderr(&output)
+            )));
+        }
+        // Bundled QEMU keeps its BIOS ROMs in share/qemu, not in the data dir
+        // reims-ctl assumes. `-L` must use forward slashes: extra_args is
+        // shell-split and backslashes would be eaten.
+        let bios = engine_dir(&self.root, &self.engine_id)
+            .join("share")
+            .join("qemu");
+        if bios.is_dir() {
+            // extra_args is shell-split: quote the path because the portable
+            // folder may contain spaces (e.g. "C:\Users\me\Documents\reims studio").
+            let arg = format!("-L \"{}\"", bios.to_string_lossy().replace('\\', "/"));
+            let mut set = self.command();
+            set.args(["set", &config.name, "--extra-args", &arg]);
+            let result = set
+                .output()
+                .map_err(|error| AppError::Ctl(format!("cannot set QEMU data dir: {error}")))?;
+            if !result.status.success() {
+                return Err(AppError::Ctl(format!(
+                    "reims-ctl set failed: {}",
+                    stderr(&result)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Command for an arm64 VM; kept separate because it uses reims-ctl's own
+    /// `--ipsw` flow and its own data directory.
+    fn arm_command(&self, name: &str, util: &Path, root: &Path) -> Command {
+        let mut command = Command::new(self.bin());
+        set_portable_env(&mut command, root);
+        command
+            .current_dir(root)
+            .args(["create", name, "--ipsw", "latest", "--start"])
+            .env("REIMS_CTL_UTIL", util)
+            .env("XDG_DATA_HOME", root.join("reims-ctl-data"));
+        command
+    }
+
+    /// Creates an arm64 VM with the bundled `reims-ctl`, returning its reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Ctl`] when the bundle lacks the tool or the create
+    /// fails.
+    pub(crate) fn create_arm(&self, name: &str, util: &Path, root: &Path) -> AppResult<String> {
+        if !self.bin().is_file() {
+            return Err(AppError::Ctl(String::from(
+                "This engine bundle has no reims-ctl for arm64 VMs.",
+            )));
+        }
+        let output = self
+            .arm_command(name, util, root)
+            .output()
+            .map_err(|error| AppError::Ctl(format!("cannot run reims-ctl: {error}")))?;
+        if output.status.success() {
+            Ok(stdout(&output))
+        } else {
+            Err(AppError::Ctl(format!(
+                "reims-ctl failed: {}",
+                stderr(&output)
+            )))
+        }
+    }
+}
+
+/// Bundled reims-util expects an MSYS2-style environment: it reads `$HOME`
+/// and `$XDG_CACHE_HOME` for its pinned-asset cache. A GUI launch on Windows
+/// has neither, so point every bundled tool at the portable folder.
+pub(crate) fn set_portable_env(command: &mut Command, root: &Path) {
+    command
+        .env("HOME", root)
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_DATA_HOME", root.join("data"));
+    crate::host_setup::no_console_window(command);
+}
+
+/// Folder where `reims-ctl` keeps its own copy of a VM's configuration.
+pub(crate) fn ctl_vm_dir(root: &Path, name: &str) -> PathBuf {
+    root.join("reims-ctl").join("vms").join(name)
+}
+
+/// Exports the portable environment and the QEMU/utility paths reims-ctl needs
+/// to run without a system-wide install.
+pub(crate) fn prepare_ctl_command(command: &mut Command, root: &Path, engine_id: &str) {
+    set_portable_env(command, root);
+    command.env("REIMS_CTL_UTIL", tool(root, engine_id, Tool::ReimsUtil));
+    let qemu = tool(root, engine_id, Tool::Qemu);
+    // reims-ctl otherwise looks for its own qemu/current install under its
+    // data dir; our portable bundle keeps QEMU beside the tool.
+    command.env("REIMS_CTL_QEMU", &qemu);
+    command.env("REIMS_CTL__QEMU", &qemu);
+    command.env("XDG_DATA_HOME", root.join("reims-ctl"));
+}
+
+/// stdout followed by stderr, as reims-ctl splits its messages between them.
+fn combined(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_of(command: &Command) -> Vec<(String, String)> {
+        command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_str()?.to_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_binary_is_the_bundled_reims_ctl() {
+        let root = Path::new("C:/ReimsStudio");
+        let client = CtlClient::at(root, "win64-master-test");
+        assert_eq!(
+            client.bin(),
+            tool(root, "win64-master-test", Tool::ReimsCtl)
+        );
+    }
+
+    #[test]
+    fn every_command_carries_the_portable_environment() {
+        let root = Path::new("C:/ReimsStudio");
+        let client = CtlClient::at(root, "win64-master-test");
+        let command = client.command();
+        let env = env_of(&command);
+        let has = |key: &str, value: &Path| {
+            env.iter()
+                .any(|(name, actual)| name == key && Path::new(actual) == value)
+        };
+        assert!(has("HOME", root), "{env:?}");
+        assert!(has("XDG_CACHE_HOME", &root.join("cache")), "{env:?}");
+        assert!(has("XDG_DATA_HOME", &root.join("reims-ctl")), "{env:?}");
+        assert!(
+            has(
+                "REIMS_CTL_UTIL",
+                &tool(root, "win64-master-test", Tool::ReimsUtil)
+            ),
+            "{env:?}"
+        );
+        assert!(
+            has(
+                "REIMS_CTL_QEMU",
+                &tool(root, "win64-master-test", Tool::Qemu)
+            ),
+            "{env:?}"
+        );
+        assert_eq!(command.get_current_dir(), Some(root));
+    }
+
+    #[test]
+    fn arm64_creation_uses_its_own_data_directory() {
+        let root = Path::new("C:/ReimsStudio");
+        let client = CtlClient::at(root, "linux64-master-test");
+        let util = root.join("engines/linux64-master-test/bin/reims-util");
+        let command = client.arm_command("macos-tahoe-arm64", &util, root);
+        let env = env_of(&command);
+        assert!(
+            env.iter().any(|(key, value)| {
+                key == "XDG_DATA_HOME" && Path::new(value) == root.join("reims-ctl-data")
+            }),
+            "{env:?}"
+        );
+        assert!(
+            env.iter()
+                .any(|(key, value)| { key == "REIMS_CTL_UTIL" && Path::new(value) == util }),
+            "{env:?}"
+        );
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            ["create", "macos-tahoe-arm64", "--ipsw", "latest", "--start"]
+        );
+    }
+
+    #[test]
+    fn reply_labels_match_the_previous_status_lines() {
+        assert_eq!(CtlReplyKind::Stop.success_label(), "VM stopped");
+        assert_eq!(CtlReplyKind::Stop.label(), "VM stop");
+        assert_eq!(CtlReplyKind::Status.label(), "VM status");
+        assert_eq!(CtlReplyKind::Snapshot.label(), "VM snapshot");
+        assert_eq!(CtlReplyKind::Snapshot.success_label(), "VM snapshot");
+        assert_eq!(CtlReplyKind::ArmCreate.label(), "arm64 VM");
+    }
+}

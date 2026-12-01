@@ -44,12 +44,27 @@ impl fmt::Display for CheckReport {
     }
 }
 
+/// How much of the portable bundle a headless run must verify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Verify the installed engine and rendered VM command.
+    Check,
+    /// Also re-hash the engine archive, as release automation does.
+    Install,
+}
+
+impl Mode {
+    const fn requires_archive(self) -> bool {
+        matches!(self, Self::Install)
+    }
+}
+
 /// Verifies that `portable_root` contains a usable engine and VM.
 ///
 /// # Errors
 ///
 /// Returns a human-readable error for a missing or invalid contract.
-pub fn check(portable_root: &Path, require_archive: bool) -> Result<CheckReport, String> {
+pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     let settings: StudioSettings =
         load_toml(&portable_root.join("settings.toml")).map_err(|error| error.to_string())?;
     settings.validate().map_err(|error| error.to_string())?;
@@ -73,7 +88,7 @@ pub fn check(portable_root: &Path, require_archive: bool) -> Result<CheckReport,
         return Err(String::from("manifest and index disagree on abi_version"));
     }
 
-    if require_archive {
+    if mode.requires_archive() {
         let archive = portable_root
             .join("cache")
             .join(format!("{}.tar.zst", release.engine_id));

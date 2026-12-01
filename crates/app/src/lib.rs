@@ -1,0 +1,2052 @@
+//! Reims Studio launcher GUI on iced 0.14.
+//!
+//! First launch is a sequential setup flow: welcome, host checks, engine,
+//! macOS version, VM settings, installation and a final summary. After setup
+//! the app opens a compact dashboard; advanced controls live in Settings.
+//!
+//! The binary is a thin wrapper around [`run`]; the launcher itself lives here
+//! so its pure UI pieces can be exercised as a library.
+
+// SAFETY scope: one environment variable is set on the main thread before any
+// window or runtime thread exists; see `run`.
+#![allow(unsafe_code, reason = "select the iced backend before window init")]
+
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use iced::{Size, Subscription, Task, Theme};
+
+use crate::ui::load::{Job, Load};
+use crate::ui::toast::Store;
+use reims_core::contracts::{
+    Channel, EngineManifest, EngineRelease, HostOs, Settings as StudioSettings, Validate, VmConfig,
+    load_json, load_toml,
+};
+use reims_core::log::LogBuffer;
+use reims_core::units::size;
+use reims_engine_mgr::{DEFAULT_VM, Tool, tool};
+use reims_platform::preflight::{
+    AudioInput, Finding, GpuInput, HostInput, Level, LinuxInput, PreflightDoctor, PreflightInput,
+    PreflightReport, VulkanInput, WhpxState, available_memory_mib,
+};
+use shadcn_iced::prelude::{ApplicationExt, Mode};
+
+use ui::theme::{Notice, Tone};
+
+const TICKS_TO_CLEAR_SENTINEL: u64 = 12;
+const LOG_LINES: usize = 72;
+const DEFAULT_RAM_MIB: u64 = 8192;
+const POST_INSTALL_COMMAND: &str = "defaults write \"/Volumes/<Disk>/Library/Preferences/.GlobalPreferences\" METAL_ERROR_MODE -int 5";
+
+mod actions;
+mod catalog;
+mod cli;
+mod console;
+mod error;
+mod fsutil;
+mod gpu_probe;
+mod host_facts;
+mod host_setup;
+mod ui;
+
+pub use crate::ui::toast::{Kind, Toast};
+
+use crate::actions::ctl::set_portable_env;
+use crate::actions::{CtlClient, CtlReplyKind, update};
+use crate::error::{AppError, AppResult};
+use crate::ui::help::HelpEntry;
+
+/// Starts the launcher with the command line it was given.
+///
+/// `--check` and `--e2e` run the headless engine checks; `--help` prints the
+/// usage; no arguments open the GUI. The Windows binary is a thin wrapper
+/// around this entry point.
+///
+/// # Errors
+///
+/// Returns the iced error when the event loop cannot start. Headless failures
+/// exit the process directly so scripts can rely on the exit code.
+///
+/// # Panics
+///
+/// Panics only if iced itself panics while creating the window.
+pub fn run() -> iced::Result {
+    let mut arguments = std::env::args().skip(1);
+    match arguments.next().as_deref() {
+        Some("--check") => {
+            console::attach_for_cli();
+            return headless("--check", cli::Mode::Check);
+        }
+        Some("--e2e") => {
+            console::attach_for_cli();
+            return headless("--e2e", cli::Mode::Install);
+        }
+        Some("--help") | Some("-h") => {
+            console::attach_for_cli();
+            println!("Usage: reims-studio [--check | --e2e | --help]");
+            println!("  --check  verify that a built engine is visible to the launcher");
+            println!("  --e2e    also verify the engine archive SHA256");
+            return Ok(());
+        }
+        Some(other) => {
+            console::attach_for_cli();
+            eprintln!("Unknown option: {other}");
+            std::process::exit(2);
+        }
+        None => {}
+    }
+    launch_gui()
+}
+
+fn headless(mode: &str, check: cli::Mode) -> iced::Result {
+    match cli::check(&portable_root(), check) {
+        Ok(report) => {
+            println!("{report}");
+            println!("{mode}: OK");
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("{mode}: FAIL: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn portable_root() -> PathBuf {
+    std::env::var_os("REIMS_PORTABLE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn launch_gui() -> iced::Result {
+    // SAFETY: this runs once on the main thread before iced creates any window
+    // or executor thread, so no concurrent reader can observe the change.
+    unsafe { std::env::set_var("ICED_BACKEND", "tiny-skia") };
+    iced::application(boot, update, ui::view)
+        .title(|_: &Studio| String::from("Reims Studio"))
+        .theme(|state: &Studio| state.ui_theme.clone())
+        .window(window_settings())
+        .subscription(subscription)
+        .shadcn_iced()
+        .run()
+}
+
+fn window_settings() -> iced::window::Settings {
+    iced::window::Settings {
+        size: Size::new(1120.0, 760.0),
+        ..iced::window::Settings::default()
+    }
+}
+
+/// Top-level screen, owned by the UI shell so rendering and navigation agree.
+pub(crate) use crate::ui::shell::{Page, Stage};
+
+/// One step of the setup flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupStep {
+    /// Explain what will happen.
+    Welcome,
+    /// Host and bundle checks.
+    Doctor,
+    /// Pick a published engine build.
+    Engine,
+    /// Pick the macOS version to install.
+    MacOs,
+    /// Name and size the VM.
+    Vm,
+    /// Installation checklist.
+    Install,
+    /// Final recap.
+    Summary,
+}
+
+impl SetupStep {
+    /// All steps in order.
+    const ALL: [Self; 7] = [
+        Self::Welcome,
+        Self::Doctor,
+        Self::Engine,
+        Self::MacOs,
+        Self::Vm,
+        Self::Install,
+        Self::Summary,
+    ];
+    /// Short titles shown above the progress bar.
+    const TITLES: [&'static str; 7] = [
+        "Welcome",
+        "Check this PC",
+        "Choose an engine",
+        "macOS version",
+        "Virtual machine",
+        "Install macOS",
+        "Done",
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Welcome => 0,
+            Self::Doctor => 1,
+            Self::Engine => 2,
+            Self::MacOs => 3,
+            Self::Vm => 4,
+            Self::Install => 5,
+            Self::Summary => 6,
+        }
+    }
+
+    fn previous(self) -> Option<Self> {
+        match self {
+            Self::Welcome => None,
+            Self::Doctor => Some(Self::Welcome),
+            Self::Engine => Some(Self::Doctor),
+            Self::MacOs => Some(Self::Engine),
+            Self::Vm => Some(Self::MacOs),
+            Self::Install => Some(Self::Vm),
+            Self::Summary => Some(Self::Install),
+        }
+    }
+}
+
+/// Where the current catalog came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogState {
+    /// Not loaded yet.
+    Empty,
+    /// Loaded from the portable folder.
+    Cached,
+    /// Downloaded from the GitHub release.
+    Remote,
+}
+
+/// Actions whose completion time is shown in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionKind {
+    /// Host checks.
+    Doctor,
+    /// Engine catalog refresh.
+    Catalog,
+    /// Engine download, verification and unpack.
+    Install,
+    /// VM creation.
+    Vm,
+    /// Emulator launch.
+    Launch,
+}
+
+impl ActionKind {
+    /// Label used in the completion badge.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Doctor => "Host checks",
+            Self::Catalog => "Catalog refresh",
+            Self::Install => "Engine install",
+            Self::Vm => "VM creation",
+            Self::Launch => "VM launch",
+        }
+    }
+}
+
+/// Inputs needed to create a VM on a background task.
+#[derive(Debug, Clone)]
+struct VmCreateJob {
+    root: PathBuf,
+    name: String,
+    ram: String,
+    vcpus: String,
+    resolution: String,
+    token: String,
+    bridge_port: String,
+    engine_id: String,
+}
+
+/// Everything the background Doctor run learned about this host.
+#[derive(Debug, Clone)]
+struct Diagnosis {
+    report: PreflightReport,
+    gpus: Vec<gpu_probe::Gpu>,
+    auto_gpu: Option<gpu_probe::GpuChoice>,
+    gpu_probe_ok: bool,
+    fixes: Vec<host_setup::HostFix>,
+    whpx_pending_reboot: bool,
+    available_memory_mib: u64,
+}
+
+/// Where the macOS installer image comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallerKind {
+    /// Apple's recovery image, which downloads the newest macOS (~1 GB).
+    Online,
+    /// An exact release, fully offline (13-20 GB).
+    Offline,
+    /// An image the user already has.
+    Custom,
+}
+
+/// Progress of the automatic macOS installer preparation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstallerState {
+    /// No installer has been requested.
+    Idle,
+    /// `reims-util` is downloading Apple's recovery image.
+    Downloading(String),
+    /// `installer.img` is attached to the VM.
+    Ready,
+    /// The download or DMG conversion failed.
+    Failed(String),
+}
+
+impl InstallerState {
+    const fn ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
+/// The first-run wizard may only finish when the VM really boots.
+fn setup_succeeded(studio: &Studio) -> bool {
+    studio.installer.ready() && studio.vm_launched && studio.vm_launch_error.is_none()
+}
+
+/// Whether a finished action should be reported as succeeded or failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionResult {
+    /// The action completed and its result toast is informational.
+    Succeeded,
+    /// The action failed and its result toast carries the failure.
+    Failed,
+}
+
+impl ActionResult {
+    fn of<T, E>(result: &Result<T, E>) -> Self {
+        if result.is_ok() {
+            Self::Succeeded
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+/// Last completed action and how long it took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActionFeedback {
+    /// Which action completed.
+    kind: ActionKind,
+    /// Wall-clock duration in milliseconds.
+    elapsed_ms: u128,
+    /// Whether the action succeeded.
+    ok: bool,
+}
+
+/// Application state.
+struct Studio {
+    portable_root: PathBuf,
+    sentinel: PathBuf,
+    ticks: u64,
+    channel: Channel,
+    bridge_token: String,
+    stage: Stage,
+    engines: Vec<EngineRelease>,
+    selected_engine: Option<usize>,
+    catalog_state: CatalogState,
+    preflight: Option<PreflightReport>,
+    warning_signature: Option<String>,
+    pending_action: Option<Job<()>>,
+    last_action: Option<ActionFeedback>,
+    macos_version: String,
+    vm_name: String,
+    ram: String,
+    vcpus: String,
+    resolution: String,
+    bridge_port: String,
+    qmp_port: String,
+    post_install_applied: bool,
+    /// The VM exists; the user still has to perform the Recovery steps.
+    vm_created: bool,
+    /// Show the mandatory Recovery checklist when entering the install step.
+    install_guide: bool,
+    vm_launched: bool,
+    vm_launch_error: Option<String>,
+    /// Last QMP status reply for the running VM.
+    vm_status: Option<String>,
+    /// State of the automatic macOS installer download and conversion.
+    installer: InstallerState,
+    installer_kind: InstallerKind,
+    installer_source: String,
+    installer_done: Arc<AtomicU64>,
+    installer_total: Arc<AtomicU64>,
+    installer_progress: u64,
+    installer_total_value: u64,
+    /// Host-side guest bridge process, started with the VM.
+    bridge_child: Option<std::process::Child>,
+    /// A fix that succeeded needs a restart; the user must confirm it.
+    restart_pending: bool,
+    /// Second click on Restart PC, so a restart is never a single accident.
+    restart_confirm: bool,
+    /// Vulkan GPU handed to the guest, as `VID:DID`, or empty.
+    gpu_select: String,
+    /// GPUs found by the bundled `reims-ctl __vulkan-probe`.
+    gpus: Vec<gpu_probe::Gpu>,
+    /// Best GPU picked automatically, unless the user overrides it.
+    auto_gpu: Option<gpu_probe::GpuChoice>,
+    /// Whether the ICD probe actually answered.
+    gpu_probe_ok: bool,
+    /// Host fixes probed once by Doctor, never during rendering.
+    host_fixes: Vec<host_setup::HostFix>,
+    whpx_pending_reboot: bool,
+    /// Modal explanation currently open.
+    fix_help: Option<&'static HelpEntry>,
+    /// An elevated fix is running off the UI thread.
+    fix_busy: bool,
+    installed_engine_id: Option<String>,
+    installing: bool,
+    install_failed: bool,
+    install_cancel: Arc<AtomicBool>,
+    install_counter: Arc<AtomicU64>,
+    install_progress: u64,
+    install_total: u64,
+    status: Notice,
+    toasts: Store,
+    logs: LogBuffer,
+    log_page: usize,
+    paused: bool,
+    /// Host memory available to VMs, measured by the last Doctor run.
+    host_available_mib: Option<u64>,
+    /// Cached `vm.toml` so rendering never touches the disk.
+    vm_config: Option<VmConfig>,
+    /// Current shadcn theme, cloned into iced's theme closure.
+    ui_theme: Theme,
+}
+
+/// One editable field of the settings form.
+///
+/// Every text widget reports `Message::Edit(field, value)`, so validation and
+/// persistence never need to know which widget produced the edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    /// Target macOS version.
+    MacVersion,
+    /// VM name.
+    VmName,
+    /// Guest RAM in MiB.
+    Ram,
+    /// vCPU count.
+    Vcpus,
+    /// Guest resolution as `WIDTHxHEIGHT`.
+    Resolution,
+    /// Guest bridge port.
+    BridgePort,
+    /// Local QMP port.
+    QmpPort,
+    /// Vulkan GPU selection passed to QEMU.
+    GpuSelect,
+    /// Path of a user-supplied installer image.
+    InstallerSource,
+}
+
+/// Applies one form edit to the field it belongs to.
+///
+/// This is the single mapping point for [`Message::Edit`]: widgets send a
+/// [`Field`] and a string, nothing else.
+fn apply_edit(studio: &mut Studio, field: Field, value: String) {
+    match field {
+        Field::MacVersion => studio.macos_version = value,
+        Field::VmName => studio.vm_name = value,
+        Field::Ram => studio.ram = value,
+        Field::Vcpus => studio.vcpus = value,
+        Field::Resolution => studio.resolution = value,
+        Field::BridgePort => studio.bridge_port = value,
+        Field::QmpPort => studio.qmp_port = value,
+        Field::GpuSelect => studio.gpu_select = value,
+        Field::InstallerSource => studio.installer_source = value,
+    }
+}
+/// Messages produced by widgets and subscriptions.
+#[derive(Debug, Clone)]
+enum Message {
+    /// Periodic timer tick.
+    Tick,
+    /// Redraw driver for the toast spinner (no app state changes).
+    AnimationTick,
+    /// Dismiss a toast by id.
+    DismissToast(u64),
+    /// Change the visible screen.
+    Stage(Stage),
+    /// Switch between dark and light appearance.
+    SetTheme(Mode),
+    /// Advance in the setup flow.
+    SetupNext,
+    /// Go back one setup step.
+    SetupBack,
+    /// Finish setup and open the dashboard.
+    FinishSetup,
+    /// Reopen the setup flow.
+    RerunSetup,
+    /// Run host checks.
+    RunDoctor,
+    /// Result of the background host checks.
+    DoctorFinished(Result<Diagnosis, String>),
+    /// Acknowledge advisory findings.
+    AckWarnings(bool),
+    /// Result of a catalog download.
+    CatalogFetched(Result<Vec<EngineRelease>, String>),
+    /// Reload the catalog from the GitHub release.
+    RefreshCatalog,
+    /// Pick an engine from the catalog.
+    SelectEngine(usize),
+    /// Reprovision the existing VM with the selected engine build.
+    ApplyEngine,
+    /// Select an engine channel.
+    Channel(Channel),
+    /// Copy the selected engine's download URL.
+    CopyEngineUrl,
+    /// Open the selected engine's release page in a browser.
+    OpenRelease,
+    /// Download Apple's recovery image and attach it as the VM's installer.
+    PrepareInstaller,
+    /// Delete a bad installer image and try again.
+    RetryInstaller,
+    /// Choose where the installer image comes from.
+    InstallerKind(InstallerKind),
+    /// Result of the automatic installer preparation.
+    InstallerPrepared(Result<(), String>),
+    /// Result of creating the VM on a background task.
+    VmCreated(Result<VmConfig, String>),
+    /// Detach the macOS installer after installation.
+    EjectInstaller,
+    /// Apply one elevated host-side fix from the Doctor advice.
+    ApplyHostFix(usize),
+    /// Result of an elevated fix running on a background task.
+    FixApplied {
+        label: String,
+        result: Result<String, String>,
+        restart: bool,
+    },
+    /// Apply the fix attached to a Doctor finding, right where it is shown.
+    ApplyDoctorFix(String),
+    /// Open the step-by-step explanation for a finding.
+    ShowFixHelp(&'static str),
+    /// Close the explanation modal.
+    CloseFixHelp,
+    /// Acknowledge the mandatory Recovery checklist.
+    CloseInstallGuide,
+    /// Open an official instruction page in the browser.
+    OpenDoc(String),
+    /// Restart the PC, with a second click as confirmation.
+    RestartHost,
+    /// Gracefully stop the VM through QMP (reims-ctl stop).
+    StopVm,
+    /// Ask QMP for the VM's current state (reims-ctl status).
+    VmStatus,
+    /// Take a disk snapshot of the stopped VM (reims-ctl snapshot).
+    SnapshotVm,
+    /// Result of a QMP or snapshot command.
+    VmCommandDone {
+        /// Which command produced the reply.
+        kind: CtlReplyKind,
+        /// Reply or error.
+        result: Result<String, String>,
+    },
+    /// Create an arm64 VM with the bundled reims-ctl (Linux only).
+    CreateArmVm,
+    /// Download, verify and unpack the selected engine.
+    InstallEngine,
+    /// Stop the running download at the next read.
+    CancelInstall,
+    /// Try the selected engine again after a failure or cancel.
+    RetryInstall,
+    /// Result of an engine installation for a captured engine id.
+    EngineInstalled {
+        /// Engine selected when the download started.
+        engine_id: String,
+        /// Installation result.
+        result: Result<(), String>,
+    },
+    /// Edit one field of the settings form.
+    Edit(Field, String),
+    /// Render the QEMU command for diagnostics.
+    BuildCommand,
+    /// Start the emulator for the configured VM.
+    StartVm,
+    /// Persist settings.toml.
+    SaveSettings,
+    /// Copy the visible log page to the clipboard.
+    CopyLogs,
+    /// Move the log page slider.
+    LogPage(f32),
+    /// Pause or resume log updates.
+    Pause,
+    /// Close the window.
+    Exit,
+}
+
+/// Loads settings, creating a valid default file on first launch.
+///
+/// A corrupt file is preserved as `settings.toml.bak` instead of being
+/// silently overwritten, and the caller is told about it.
+fn bootstrap_settings(root: &Path) -> (StudioSettings, Option<Notice>) {
+    let path = root.join("settings.toml");
+    if path.exists() {
+        match load_toml::<StudioSettings>(&path) {
+            Ok(settings) => return (settings, None),
+            Err(_) => {
+                let backup = root.join("settings.toml.bak");
+                let _ = std::fs::rename(&path, &backup);
+                let settings = StudioSettings::for_host(HostOs::current());
+                if let Ok(content) = toml::to_string(&settings)
+                    && let Err(error) = fsutil::write_atomic(&path, content.as_bytes())
+                {
+                    return (
+                        settings,
+                        Some(Notice::error(format!(
+                            "settings.toml could not be recreated: {error}"
+                        ))),
+                    );
+                }
+                return (
+                    settings,
+                    Some(Notice::warning(format!(
+                        "settings.toml was invalid; backup kept at {}",
+                        backup.display()
+                    ))),
+                );
+            }
+        }
+    }
+    let settings = StudioSettings::for_host(HostOs::current());
+    if let Some(parent) = path.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        return (
+            settings,
+            Some(Notice::error(format!(
+                "portable folder unavailable: {error}"
+            ))),
+        );
+    }
+    match toml::to_string(&settings) {
+        Ok(content) => match fsutil::write_atomic(&path, content.as_bytes()) {
+            Ok(()) => (settings, None),
+            Err(error) => (
+                settings,
+                Some(Notice::error(format!("settings.toml not written: {error}"))),
+            ),
+        },
+        Err(error) => (
+            settings,
+            Some(Notice::error(format!(
+                "settings.toml not serialized: {error}"
+            ))),
+        ),
+    }
+}
+
+fn boot() -> (Studio, Task<Message>) {
+    let root = portable_root();
+    let (settings, notice) = bootstrap_settings(&root);
+    boot_from(root, settings, notice)
+}
+
+/// Builds initial state from explicit inputs so tests never write to the repo.
+fn boot_from(
+    portable_root: PathBuf,
+    settings: StudioSettings,
+    settings_notice: Option<Notice>,
+) -> (Studio, Task<Message>) {
+    let sentinel = portable_root.join("ui_booting.flag");
+    if let Some(parent) = sentinel.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let _ = std::fs::write(&sentinel, b"booting");
+    }
+    let setup_done = portable_root.join("setup_done.flag").exists();
+    let bridge_token = format!("{:032x}", rand::random::<u128>());
+    let mut logs = LogBuffer::new(256);
+    logs.push("Reims Studio started on tiny-skia");
+    logs.push(format!("engine channel: {}", settings.channel));
+    if settings_notice.is_none() {
+        logs.push("default settings.toml is present");
+    }
+    if let Some(notice) = &settings_notice {
+        logs.push(notice.text.clone());
+    }
+    let (engines, catalog_state, status) = match catalog::load(&portable_root.join("index.json")) {
+        Ok(list) => {
+            logs.push(format!("{} engine build(s) available locally", list.len()));
+            let state = if list.is_empty() {
+                CatalogState::Empty
+            } else {
+                CatalogState::Cached
+            };
+            (list, state, Notice::info("Local engine catalog loaded."))
+        }
+        Err(error) => {
+            logs.push(format!("local catalog unavailable: {error}"));
+            (
+                Vec::new(),
+                CatalogState::Empty,
+                Notice::info("No local catalog yet. Choose an engine to download it."),
+            )
+        }
+    };
+    // Prefer a build whose bundle is already unpacked so the first launch
+    // starts with a usable engine when one is present on disk.
+    let selected_engine = engines
+        .iter()
+        .position(|engine| {
+            engine.channel == settings.channel && engine_is_installed(&portable_root, engine)
+        })
+        .or_else(|| {
+            engines
+                .iter()
+                .position(|engine| engine.channel == settings.channel)
+        });
+    let installed_engine_id = selected_engine.and_then(|index| {
+        engine_is_installed(&portable_root, &engines[index])
+            .then(|| engines[index].engine_id.clone())
+    });
+    let status = settings_notice.unwrap_or(status);
+    let ui_theme = ui::theme_for(ui::load_theme(&portable_root));
+    let vm_config = load_vm_config(&portable_root, DEFAULT_VM);
+    (
+        Studio {
+            portable_root,
+            sentinel,
+            ticks: 0,
+            channel: settings.channel,
+            bridge_token,
+            stage: if setup_done {
+                Stage::Dashboard
+            } else {
+                Stage::Setup(SetupStep::Welcome)
+            },
+            engines,
+            selected_engine,
+            catalog_state,
+            preflight: None,
+            warning_signature: None,
+            pending_action: None,
+            last_action: None,
+            macos_version: String::from("26.4"),
+            vm_name: String::from(DEFAULT_VM),
+            ram: DEFAULT_RAM_MIB.to_string(),
+            vcpus: String::from("4"),
+            resolution: String::from("1920x1080"),
+            bridge_port: settings.bridge_port.to_string(),
+            qmp_port: settings.qmp_port.to_string(),
+            post_install_applied: false,
+            vm_created: false,
+            install_guide: false,
+            vm_launched: false,
+            vm_launch_error: None,
+            vm_status: None,
+            installer: InstallerState::Idle,
+            installer_kind: InstallerKind::Online,
+            installer_source: String::new(),
+            installer_done: Arc::new(AtomicU64::new(0)),
+            installer_total: Arc::new(AtomicU64::new(0)),
+            installer_progress: 0,
+            installer_total_value: 0,
+            bridge_child: None,
+            restart_pending: false,
+            restart_confirm: false,
+            gpu_select: settings.gpu_select.clone(),
+            gpus: Vec::new(),
+            auto_gpu: None,
+            gpu_probe_ok: false,
+            host_fixes: Vec::new(),
+            whpx_pending_reboot: false,
+            fix_help: None,
+            fix_busy: false,
+            installed_engine_id,
+            installing: false,
+            install_failed: false,
+            install_cancel: Arc::new(AtomicBool::new(false)),
+            install_counter: Arc::new(AtomicU64::new(0)),
+            install_progress: 0,
+            install_total: 0,
+            status,
+            toasts: Store::default(),
+            logs,
+            log_page: 0,
+            paused: false,
+            host_available_mib: None,
+            vm_config,
+            ui_theme,
+        },
+        Task::none(),
+    )
+}
+
+/// Runs the Doctor on a background task: the real host probes (PowerShell on
+/// Windows, vulkaninfo on Linux) can take seconds and must not freeze the UI.
+fn run_doctor(studio: &mut Studio) -> Task<Message> {
+    studio.pending_action = Some(Job::start(ActionKind::Doctor));
+    studio.preflight = None;
+    studio.warning_signature = None;
+    studio.status = Notice::info("Checking this PC...");
+    studio.toasts.busy(
+        "Checking this PC",
+        Some(String::from("Probing the host, GPU and installed tools")),
+    );
+    let root = studio.portable_root.clone();
+    let ram = studio.ram.clone();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || diagnose(&root, &ram)).await {
+                Ok(report) => Ok(report),
+                Err(error) => Err(format!("doctor task failed: {error}")),
+            }
+        },
+        Message::DoctorFinished,
+    )
+}
+
+#[cfg(test)]
+fn diagnose_into(studio: &mut Studio) {
+    studio.pending_action = Some(Job::start(ActionKind::Doctor));
+    let diagnosis = diagnose(&studio.portable_root, &studio.ram);
+    finish_doctor(studio, Ok(diagnosis));
+}
+
+fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, String>) {
+    match result {
+        Ok(diagnosis) => {
+            studio.warning_signature = None;
+            studio.preflight = Some(diagnosis.report);
+            studio.gpus = diagnosis.gpus;
+            studio.auto_gpu = diagnosis.auto_gpu;
+            studio.gpu_probe_ok = diagnosis.gpu_probe_ok;
+            studio.host_fixes = diagnosis.fixes;
+            studio.whpx_pending_reboot = diagnosis.whpx_pending_reboot;
+            studio.host_available_mib = Some(diagnosis.available_memory_mib);
+            studio
+                .logs
+                .push("Pre-Flight checks completed with host probes");
+            finish_action(studio, ActionKind::Doctor, ActionResult::Succeeded);
+            studio.status = Notice::info("Host checks complete. Review the results below.");
+        }
+        Err(error) => {
+            studio.preflight = None;
+            studio.warning_signature = None;
+            finish_action(studio, ActionKind::Doctor, ActionResult::Failed);
+            studio.status = Notice::error(error);
+        }
+    }
+}
+
+/// Collects real host facts, probes every ICD manifest, then adds the
+/// bundle's own checks. Returns the GPU choice along with the report.
+fn diagnose(root: &Path, ram: &str) -> Diagnosis {
+    let os = HostOs::current();
+    let engine = cli::check(root, cli::Mode::Check);
+    let tools = engine.as_ref().ok().map(|value| value.engine_id.clone());
+    let ctl = tools.as_ref().map(|id| tool(root, id, Tool::ReimsCtl));
+    let gpu = gpu_probe::probe(ctl.as_deref());
+    let facts = host_facts::collect(root);
+    // On Windows this probes WHPX through PowerShell: do it once here, not
+    // on every rendered frame. Calling it from `view()` froze the app.
+    let planned_memory = ram.trim().parse::<u64>().ok();
+    let fixes = host_setup::fixes(os, planned_memory.unwrap_or(DEFAULT_RAM_MIB));
+    let auto_gpu = gpu.best();
+    let nvidia = facts.nvidia
+        || gpu
+            .gpus
+            .iter()
+            .any(|device| device.label.to_ascii_lowercase().contains("nvidia"));
+    let available_memory_mib = available_memory_mib();
+    let input = PreflightInput {
+        host: HostInput {
+            os,
+            filesystem: facts.filesystem.clone(),
+            available_memory_mib,
+            virtualization_enabled: facts.virtualization_enabled,
+            whpx: facts.whpx,
+            color_depth: facts.color_depth,
+            elevated: facts.elevated,
+            cpu_vendor: facts.cpu_vendor,
+            desktop_session: facts.desktop_session,
+            windowed_vms: count_windowed_vms(root),
+        },
+        linux: LinuxInput {
+            kernel_release: facts.kernel_release.clone(),
+            kvm_accessible: facts.kvm_accessible,
+            udmabuf_accessible: facts.udmabuf_accessible,
+            display_available: facts.desktop_session,
+            vm_max_map_count: facts.vm_max_map_count,
+            min_ttl_ms: facts.min_ttl_ms,
+            udev_rule_present: facts.udev_rule_present,
+            usb_devices_usable: facts.usb_devices_usable,
+            amd_debug_kernel: facts
+                .kernel_release
+                .as_deref()
+                .is_some_and(|release| release.contains("debug")),
+        },
+        vulkan: VulkanInput {
+            gpu_count: if facts.vulkan_probed {
+                // Direct ash enumeration is authoritative; an empty result here
+                // really means no visible physical device.
+                facts.gpu_count
+            } else if gpu.answered {
+                gpu.gpus.len()
+            } else {
+                facts.gpu_count
+            },
+            identical_gpu_ids: if gpu.answered {
+                gpu.identical_ids
+            } else {
+                facts.identical_gpu_ids
+            },
+            old_vulkan_loader: facts.old_vulkan_loader || gpu.old_loader,
+            vulkan_loader: facts.vulkan_loader || gpu.answered,
+            vulkan_probed: gpu.answered || facts.vulkan_probed,
+        },
+        gpu: GpuInput {
+            nvidia_gpu: nvidia,
+            planned_memory_mib: planned_memory.unwrap_or(0),
+            wayland_nvidia: nvidia && std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        },
+        audio: AudioInput {
+            audio_enabled: true,
+            sound_output: facts.sound_output,
+            sound_input: facts.sound_input,
+        },
+    };
+    let mut report = PreflightDoctor.check(&input);
+    if gpu.answered
+        && let Some(finding) = report
+            .findings
+            .iter_mut()
+            .find(|finding| finding.code == "gpu")
+    {
+        finding.message = if gpu.gpus.is_empty() {
+            String::from("The ICD probe found no physical GPU.")
+        } else {
+            format!(
+                "{} · best for the guest: {}",
+                gpu.gpus
+                    .iter()
+                    .map(|device| device.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                auto_gpu
+                    .as_ref()
+                    .map_or_else(|| "none".to_owned(), |choice| choice.driver_file.clone())
+            )
+        };
+        if gpu.gpus.is_empty() {
+            finding.level = Level::Warning;
+        }
+    }
+    if let Some(finding) = report
+        .findings
+        .iter_mut()
+        .find(|finding| finding.code == "udmabuf")
+        && !facts.udmabuf_accessible
+        && let Some(group) = &facts.udmabuf_group
+    {
+        finding
+            .message
+            .push_str(&format!(" It belongs to group {group}."));
+    }
+    report.findings.push(Finding {
+        code: "engine",
+        level: if engine.is_ok() {
+            Level::Ok
+        } else {
+            Level::Warning
+        },
+        message: match &engine {
+            Ok(value) => format!("Engine bundle {} is usable.", value.engine_id),
+            Err(error) => format!("Engine bundle not ready yet: {error}"),
+        },
+    });
+    if let Some(engine_id) = &tools {
+        if let Some(version) = tool_version(&tool(root, engine_id, Tool::Qemu)) {
+            report.findings.push(Finding {
+                code: "qemu",
+                level: Level::Ok,
+                message: format!("{version} from the installed bundle."),
+            });
+        }
+        let util = tool(root, engine_id, Tool::ReimsUtil);
+        report.findings.push(Finding {
+            code: "reims-util",
+            level: if util.is_file() {
+                Level::Ok
+            } else {
+                Level::Warning
+            },
+            message: tool_version(&util).unwrap_or_else(|| {
+                if util.is_file() {
+                    String::from("Bundled, but --version did not answer.")
+                } else {
+                    String::from("Missing: the macOS installer cannot be prepared.")
+                }
+            }),
+        });
+    }
+    let ambrosia = root
+        .join("reims-ctl-data")
+        .join("ambrosia")
+        .join("ambrosia-0.1.3.bin");
+    report.findings.push(Finding {
+        code: "ambrosia",
+        level: if ambrosia.is_file() {
+            Level::Ok
+        } else {
+            Level::Warning
+        },
+        message: if ambrosia.is_file() {
+            String::from("arm64 firmware is cached; arm64 VMs start offline.")
+        } else {
+            String::from("arm64 firmware is not cached; an arm64 VM's first start downloads it.")
+        },
+    });
+    if planned_memory.is_none() {
+        report.findings.push(Finding {
+            code: "vm-memory",
+            level: Level::Warning,
+            message: format!(
+                "VM memory '{ram}' is not a number; advice assumes {DEFAULT_RAM_MIB} MiB."
+            ),
+        });
+    }
+    Diagnosis {
+        report,
+        gpus: gpu.gpus,
+        auto_gpu,
+        gpu_probe_ok: gpu.answered,
+        fixes,
+        whpx_pending_reboot: facts.whpx == WhpxState::PendingReboot,
+        available_memory_mib,
+    }
+}
+
+/// Registers our already-provisioned disk/OpenCore/installer in reims-ctl so
+/// that the bundled tool owns the authoritative QEMU command and lifecycle.
+fn register_vm_with_ctl(studio: &Studio, config: &VmConfig) -> AppResult<()> {
+    CtlClient::for_studio(studio)?.register(config, studio)
+}
+
+/// Number of configured VMs whose graphics would open a reims-vgpu window.
+fn count_windowed_vms(root: &Path) -> usize {
+    let Ok(directories) = std::fs::read_dir(root.join("vms")) else {
+        return 0;
+    };
+    directories
+        .flatten()
+        .filter_map(|entry| load_toml::<VmConfig>(&entry.path().join("vm.toml")).ok())
+        .filter(|config| config.graphics != reims_core::contracts::GraphicsMode::SvgaSafe)
+        .count()
+}
+
+fn tool_version(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let mut command = Command::new(path);
+    command.arg("--version");
+    host_setup::no_console_window(&mut command);
+    let output = command.output().ok()?;
+    output.status.success().then(|| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    })
+}
+
+fn apply_catalog(studio: &mut Studio, result: Result<Vec<EngineRelease>, String>) {
+    match result {
+        Ok(engines) => {
+            studio.selected_engine = engines
+                .iter()
+                .position(|engine| engine.channel == studio.channel)
+                .or(if engines.is_empty() { None } else { Some(0) });
+            studio.catalog_state = CatalogState::Remote;
+            studio.status = Notice::success(format!(
+                "Loaded {} engine build(s) from GitHub release.",
+                engines.len()
+            ));
+            studio
+                .logs
+                .push(format!("catalog: {} build(s)", engines.len()));
+            studio.engines = engines;
+        }
+        Err(error) => {
+            let fallback = catalog::load(&studio.portable_root.join("index.json"));
+            match fallback {
+                Ok(list) => {
+                    studio.engines = list;
+                    studio.selected_engine = if studio.engines.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    };
+                    studio.catalog_state = CatalogState::Cached;
+                    studio.status =
+                        Notice::warning(format!("Offline — showing cached catalog. {error}"));
+                }
+                Err(_) => {
+                    studio.status = Notice::error(format!("Catalog unavailable: {error}"));
+                }
+            }
+            studio.push_log(format!("catalog refresh failed: {error}"));
+        }
+    }
+}
+
+fn start_install(studio: &mut Studio) -> Task<Message> {
+    let Some(engine) = selected(studio).cloned() else {
+        studio.status = Notice::error("Select an engine before installing it.");
+        return Task::none();
+    };
+    let counter = Arc::new(AtomicU64::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    studio.install_counter = counter.clone();
+    studio.install_cancel = cancel.clone();
+    studio.install_progress = 0;
+    studio.install_total = engine.archive_size;
+    studio.installing = true;
+    studio.install_failed = false;
+    studio.pending_action = Some(Job::start(ActionKind::Install));
+    studio.status = Notice::info(format!("Downloading {}...", engine.engine_id));
+    studio.toasts.busy(
+        "Installing engine",
+        Some(format!("Downloading {}", engine.engine_id)),
+    );
+    let root = studio.portable_root.clone();
+    let engine_id = engine.engine_id.clone();
+    Task::perform(
+        async move {
+            let result = match tokio::task::spawn_blocking(move || {
+                catalog::install_with_cancel(&root, &engine, counter, cancel)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(format!("install task failed: {error}")),
+            };
+            (engine_id, result)
+        },
+        |(engine_id, result)| Message::EngineInstalled { engine_id, result },
+    )
+}
+
+fn selected(studio: &Studio) -> Option<&EngineRelease> {
+    studio
+        .selected_engine
+        .and_then(|index| studio.engines.get(index))
+}
+
+/// Opens a URL in the host's default browser.
+fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let result = Command::new("explorer.exe").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let result = Command::new("xdg-open").arg(url).spawn();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let result = Command::new("open").arg(url).spawn();
+    result.map(|_| ()).map_err(|error| error.to_string())
+}
+
+/// Returns true when an engine bundle is present with a matching manifest.
+fn engine_is_installed(root: &Path, engine: &EngineRelease) -> bool {
+    let path = reims_engine_mgr::engine_dir(root, &engine.engine_id).join("manifest.json");
+    load_json::<EngineManifest>(&path).is_ok_and(|manifest| manifest.engine_id == engine.engine_id)
+}
+
+/// Returns true when the selected engine is fully installed and usable.
+fn engine_ready(studio: &Studio) -> bool {
+    !studio.installing
+        && selected(studio).is_some_and(|engine| {
+            studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str())
+                && engine_is_installed(&studio.portable_root, engine)
+        })
+}
+
+/// Whether QEMU is answering on this VM's QMP port. Replacing a running
+/// engine's binaries underneath it would corrupt the session, as upstream's
+/// `reims-ctl update` also refuses to do.
+fn vm_is_running(studio: &Studio) -> bool {
+    let Ok(port) = studio.qmp_port.parse::<u16>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(400),
+    )
+    .is_ok()
+}
+
+fn snapshot_vm(img: &Path, disk: &Path, tag: &str) -> AppResult<String> {
+    if !img.is_file() {
+        return Err(AppError::Invalid(String::from(
+            "engine bundle has no qemu-img binary",
+        )));
+    }
+    if !disk.is_file() {
+        return Err(AppError::Invalid(String::from("the VM has no disk.qcow2")));
+    }
+    let output = Command::new(img)
+        .args(["snapshot", "-f", "qcow2"])
+        .arg(disk)
+        .arg(tag)
+        .output()
+        .map_err(|error| AppError::Task(format!("cannot run qemu-img: {error}")))?;
+    if output.status.success() {
+        Ok(format!("snapshot {tag} created"))
+    } else {
+        Err(AppError::Task(format!(
+            "qemu-img snapshot failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+/// Stable signature of all non-passing Doctor findings.
+fn warning_signature(report: &PreflightReport) -> Option<String> {
+    let mut codes: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.level != Level::Ok)
+        .map(|finding| format!("{}:{}", finding.code, finding.message))
+        .collect();
+    if codes.is_empty() {
+        return None;
+    }
+    codes.sort();
+    Some(codes.join("|"))
+}
+
+/// Records the duration of the most recent action of a given kind and returns
+/// the id of its completion toast, so callers can retitle it with a better
+/// result message.
+fn finish_action(studio: &mut Studio, kind: ActionKind, outcome: ActionResult) -> u64 {
+    let elapsed_ms = match studio.pending_action.take() {
+        Some(job) if job.kind == kind => job.elapsed_ms(),
+        // An idle load measures nothing, and another action's job is not this
+        // action's clock, so both record zero.
+        _ => Load::<()>::Idle
+            .elapsed()
+            .map_or(0, |elapsed| elapsed.as_millis()),
+    };
+    studio.last_action = Some(ActionFeedback {
+        kind,
+        elapsed_ms,
+        ok: outcome == ActionResult::Succeeded,
+    });
+    let load = match outcome {
+        ActionResult::Succeeded => Load::Ready(format!("Completed in {elapsed_ms} ms")),
+        ActionResult::Failed => Load::Failed(studio.status.text.clone()),
+    };
+    studio.toasts.finish(load, kind.label())
+}
+
+/// Returns whether a setup step may advance and why it may not.
+fn can_continue(studio: &Studio, step: SetupStep) -> (bool, &'static str) {
+    match step {
+        SetupStep::Welcome => (true, ""),
+        SetupStep::Doctor
+            if studio
+                .pending_action
+                .as_ref()
+                .is_some_and(|job| job.kind == ActionKind::Doctor) =>
+        {
+            (false, "Host checks are still running.")
+        }
+        SetupStep::Doctor => match &studio.preflight {
+            None => (false, "Run the host checks first."),
+            Some(report) if report.has_blocker() => (false, "Fix the blocking checks first."),
+            Some(report) => match warning_signature(report) {
+                Some(signature)
+                    if studio.warning_signature.as_deref() != Some(signature.as_str()) =>
+                {
+                    (false, "Acknowledge the advisory findings to continue.")
+                }
+                _ => (true, ""),
+            },
+        },
+        SetupStep::Engine => {
+            if engine_ready(studio) {
+                (true, "")
+            } else {
+                (false, "Download and install the selected engine first.")
+            }
+        }
+        SetupStep::MacOs => {
+            let version = studio.macos_version.trim();
+            if !version.is_empty()
+                && selected(studio).is_some_and(|engine| catalog::supports_macos(engine, version))
+            {
+                (true, "")
+            } else {
+                (
+                    false,
+                    "Choose a macOS version supported by the selected engine.",
+                )
+            }
+        }
+        SetupStep::Vm => {
+            if studio
+                .pending_action
+                .as_ref()
+                .is_some_and(|job| job.kind == ActionKind::Vm)
+            {
+                (false, "Creating the VM...")
+            } else {
+                (
+                    vm_config(studio).is_ok(),
+                    "Fix the VM settings before continuing.",
+                )
+            }
+        }
+        SetupStep::Install => {
+            if matches!(studio.installer, InstallerState::Downloading(_)) {
+                (false, "Preparing the macOS installer...")
+            } else if studio.pending_action.is_some() {
+                (false, "Starting the VM...")
+            } else if !studio.installer.ready() {
+                (
+                    false,
+                    "Installer failed. Press Retry installer to try again.",
+                )
+            } else if !studio.vm_launched {
+                (false, "Waiting for QEMU to start...")
+            } else if studio.vm_launch_error.is_some() {
+                (
+                    false,
+                    "The VM failed to start. Press Start VM to try again.",
+                )
+            } else {
+                (true, "")
+            }
+        }
+        SetupStep::Summary => (true, ""),
+    }
+}
+
+/// The VM text fields of the wizard, parsed into a validated [`VmConfig`].
+///
+/// `vm_config`, the background creation job and the inspector all read the
+/// same four fields, so the parsing lives here once.
+struct VmForm<'a> {
+    name: &'a str,
+    ram: &'a str,
+    vcpus: &'a str,
+    resolution: &'a str,
+}
+
+impl VmForm<'_> {
+    /// Parses and validates the form without touching the disk.
+    fn config(&self) -> AppResult<VmConfig> {
+        let ram = self
+            .ram
+            .parse::<u64>()
+            .map_err(|error| AppError::Invalid(format!("invalid RAM: {error}")))?;
+        let vcpus = self
+            .vcpus
+            .parse::<u32>()
+            .map_err(|error| AppError::Invalid(format!("invalid vCPU count: {error}")))?;
+        let (width, height) = self
+            .resolution
+            .split_once('x')
+            .ok_or_else(|| AppError::Invalid(String::from("resolution must be WIDTHxHEIGHT")))?;
+        let mut config = VmConfig::new(self.name.to_owned());
+        config.ram_mib = ram;
+        config.vcpus = vcpus;
+        config.resolution.width = width
+            .parse()
+            .map_err(|_| AppError::Invalid(String::from("invalid width")))?;
+        config.resolution.height = height
+            .parse()
+            .map_err(|_| AppError::Invalid(String::from("invalid height")))?;
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+/// Builds a validated VM config without writing anything to disk.
+fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
+    VmForm {
+        name: &studio.vm_name,
+        ram: &studio.ram,
+        vcpus: &studio.vcpus,
+        resolution: &studio.resolution,
+    }
+    .config()
+}
+
+impl Studio {
+    /// Replaces the status line and appends the same text to the log.
+    ///
+    /// `push_log` respects the paused state, so a paused log keeps its lines
+    /// while the footer still shows the new status.
+    fn notify(&mut self, tone: Tone, text: impl Into<String>) {
+        let text = text.into();
+        self.status = Notice::with_tone(tone, text.clone());
+        self.push_log(text);
+    }
+
+    /// Appends a log line unless the user paused the live view.
+    fn push_log(&mut self, line: impl Into<String>) {
+        if !self.paused {
+            self.logs.push(line);
+        }
+    }
+}
+
+fn save_settings(studio: &Studio) -> AppResult<()> {
+    let bridge_port = studio
+        .bridge_port
+        .parse::<u16>()
+        .map_err(|_| AppError::Invalid(String::from("bridge port must be a number")))?;
+    let qmp_port = studio
+        .qmp_port
+        .parse::<u16>()
+        .map_err(|_| AppError::Invalid(String::from("QMP port must be a number")))?;
+    let mut settings = StudioSettings::for_host(HostOs::current());
+    settings.channel = studio.channel;
+    settings.bridge_port = bridge_port;
+    settings.qmp_port = qmp_port;
+    settings.gpu_select = studio.gpu_select.trim().to_owned();
+    settings.validate()?;
+    let text = toml::to_string(&settings)?;
+    fsutil::write_atomic(&studio.portable_root.join("settings.toml"), text.as_bytes())
+        .map_err(AppError::io)
+}
+
+/// Human progress line for a toast, e.g. `42% · 1 MiB / 3 MiB`.
+fn progress_detail(done: u64, total: u64) -> String {
+    done.saturating_mul(100).checked_div(total).map_or_else(
+        || format!("{} downloaded", size(done)),
+        |percent| format!("{percent}% · {} / {}", size(done), size(total)),
+    )
+}
+
+/// Finds OVMF code in either bundle layout: beside the binaries or under `guest/`.
+pub(crate) fn bundle_ovmf_code(bundle: &Path) -> Option<PathBuf> {
+    ["firmware/OVMF_CODE.fd", "firmware/guest/OVMF_CODE.fd"]
+        .into_iter()
+        .map(|relative| bundle.join(relative))
+        .find(|path| path.is_file())
+}
+
+/// Reads `vms/<name>/vm.toml` for the inspector, or `None` when absent.
+fn load_vm_config(root: &Path, name: &str) -> Option<VmConfig> {
+    load_toml(&root.join("vms").join(name).join("vm.toml")).ok()
+}
+
+fn subscription(studio: &Studio) -> Subscription<Message> {
+    // A loading toast spins at ~60 fps. The tick stays always on so the toast
+    // canvas never keeps stale pixels between actions; reading the flag here
+    // keeps that cadence tied to what the store actually shows.
+    let _spinner = studio.toasts.needs_animation();
+    Subscription::batch([
+        iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick),
+        // ~60 fps: the toast's canvas spinner follows these full redraws.
+        iced::time::every(Duration::from_millis(16)).map(|_| Message::AnimationTick),
+    ])
+}
+
+/// Captures the UI state a VM creation needs before moving to a worker task.
+fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
+    let engine_id = studio
+        .installed_engine_id
+        .clone()
+        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
+        .ok_or_else(|| AppError::Invalid(String::from("no installed engine selected")))?;
+    Ok(VmCreateJob {
+        root: studio.portable_root.clone(),
+        name: studio.vm_name.clone(),
+        ram: studio.ram.clone(),
+        vcpus: studio.vcpus.clone(),
+        resolution: studio.resolution.clone(),
+        token: studio.bridge_token.clone(),
+        bridge_port: studio.bridge_port.clone(),
+        engine_id,
+    })
+}
+
+fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
+    let config = VmForm {
+        name: &job.name,
+        ram: &job.ram,
+        vcpus: &job.vcpus,
+        resolution: &job.resolution,
+    }
+    .config()?;
+
+    let vm_dir = job.root.join("vms").join(&config.name);
+    std::fs::create_dir_all(&vm_dir).map_err(AppError::io)?;
+    let config_text = toml::to_string(&config)?;
+    fsutil::write_atomic(&vm_dir.join("vm.toml"), config_text.as_bytes()).map_err(AppError::io)?;
+    // The bridge token is written here so the install step can inject it into
+    // the guest LaunchAgent later.
+    std::fs::write(vm_dir.join("bridge.token"), job.token.as_bytes()).map_err(AppError::io)?;
+    provision_vm(&job.root, &job.engine_id, &config)?;
+    prepare_guest_agent(&job.root, &job.token, &job.bridge_port)?;
+    Ok(config)
+}
+
+/// Guest kexts in the order `set.toml` declares them, which is OpenCore's
+/// Kernel > Add order. Falls back to alphabetical order for older bundles.
+fn kexts_in_order(guest: &Path) -> AppResult<Vec<PathBuf>> {
+    let set = guest.join("set.toml");
+    let mut names = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(&set) {
+        for line in text.lines() {
+            if let Some(value) = line.trim().strip_prefix("BundlePath = \"")
+                && let Some((name, _)) = value.split_once('"')
+            {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    if !names.is_empty() {
+        let ordered = names
+            .into_iter()
+            .map(|name| guest.join(name))
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        if !ordered.is_empty() {
+            return Ok(ordered);
+        }
+    }
+    let mut kexts = std::fs::read_dir(guest)
+        .map_err(|error| AppError::Task(format!("cannot list guest kexts: {error}")))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.extension().is_some_and(|ext| ext == "kext"))
+        .collect::<Vec<_>>();
+    kexts.sort();
+    Ok(kexts)
+}
+
+const GUEST_AGENT_PLIST: &str = include_str!("../../../guest-agent/reims-clip-agent.plist");
+const GUEST_AGENT_SCRIPT: &str = include_str!("../../../guest-agent/clip-agent.sh");
+
+/// Writes the guest agent files into the bridge's share folder. The guest
+/// fetches them over the existing HTTP bridge (the bundled QEMU has no 9p).
+fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult<()> {
+    let share = root.join("share");
+    std::fs::create_dir_all(&share).map_err(AppError::io)?;
+    let plist = GUEST_AGENT_PLIST
+        .replace("REPLACE_WITH_GENERATED_TOKEN", token.trim())
+        .replace(
+            "<string>8080</string>",
+            &format!("<string>{}</string>", bridge_port),
+        );
+    let install = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         base=http://10.222.0.2:{}\n\
+         token={}\n\
+         mkdir -p \"$HOME/Library/LaunchAgents\" /usr/local/bin\n\
+         curl -fsS -H \"Authorization: Bearer $token\" \"$base/files/clip-agent.sh\" -o /usr/local/bin/reims-clip-agent.sh\n\
+         chmod +x /usr/local/bin/reims-clip-agent.sh\n\
+         curl -fsS -H \"Authorization: Bearer $token\" \"$base/files/reims-clip-agent.plist\" -o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         launchctl unload \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\" 2>/dev/null || true\n\
+         launchctl load \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         echo 'Reims clipboard agent installed.'\n",
+        bridge_port,
+        token.trim()
+    );
+    for (name, content) in [
+        ("reims-clip-agent.plist", plist.as_str()),
+        ("clip-agent.sh", GUEST_AGENT_SCRIPT),
+        ("install.sh", install.as_str()),
+    ] {
+        std::fs::write(share.join(name), content).map_err(AppError::io)?;
+    }
+    Ok(())
+}
+
+fn bridge_binary() -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "reims-guest-bridge.exe"
+    } else {
+        "reims-guest-bridge"
+    };
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let candidates = [
+        dir.join(name),
+        dir.parent()?.join(name),
+        dir.parent()?.join("debug").join(name),
+    ];
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn start_bridge(studio: &mut Studio) {
+    let Some(binary) = bridge_binary() else {
+        studio
+            .logs
+            .push("guest bridge binary not found next to launcher");
+        return;
+    };
+    let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
+        .unwrap_or_else(|_| studio.bridge_token.clone());
+    let mut command = Command::new(binary);
+    command
+        .args([
+            "--port",
+            &studio.bridge_port,
+            "--token",
+            token.trim(),
+            "--share",
+        ])
+        .arg(studio.portable_root.join("share"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    host_setup::no_console_window(&mut command);
+    match command.spawn() {
+        Ok(child) => {
+            studio.bridge_child = Some(child);
+            studio.push_log("guest bridge service started");
+        }
+        Err(error) => studio.push_log(format!("guest bridge failed: {error}")),
+    }
+}
+
+fn stop_bridge(studio: &mut Studio) {
+    if let Some(mut child) = studio.bridge_child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        studio.push_log("guest bridge service stopped");
+    }
+}
+
+/// Uses the bundled reims-util to create OpenCore/OVMF for the VM, then the
+/// bundled qemu-img to make its thin system disk. Mirrors upstream
+/// install-ctl.sh: CI only compiles tools, the launcher does setup work.
+fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> AppResult<()> {
+    let bundle = reims_engine_mgr::engine_dir(root, engine_id);
+    let vm_dir = reims_engine_mgr::vm_dir(root, &config.name);
+    let util = tool(root, engine_id, Tool::ReimsUtil);
+    if util.is_file() {
+        let mut command = Command::new(&util);
+        set_portable_env(&mut command, root);
+        command
+            .current_dir(&vm_dir)
+            .args(["opencore", "-o", "OpenCore.qcow2"]);
+        let guest = bundle.join("firmware").join("guest");
+        for kext in kexts_in_order(&guest)? {
+            command.arg("--add-kext").arg(kext);
+        }
+        let output = command
+            .output()
+            .map_err(|error| AppError::Task(format!("cannot run reims-util: {error}")))?;
+        if !output.status.success() {
+            return Err(AppError::Task(format!(
+                "reims-util opencore failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        // The adapter resolves OVMF_CODE.fd inside the engine bundle.
+        std::fs::copy(
+            vm_dir.join("OVMF_CODE.fd"),
+            bundle.join("firmware").join("OVMF_CODE.fd"),
+        )
+        .map_err(AppError::io)?;
+    } else {
+        // Older bundles/tests may ship the generated files directly.
+        for name in ["OpenCore.qcow2", "OVMF_VARS.fd"] {
+            let source = bundle.join("firmware").join(name);
+            if !source.is_file() {
+                return Err(AppError::Invalid(format!(
+                    "engine bundle is missing firmware/{name}"
+                )));
+            }
+            std::fs::copy(&source, vm_dir.join(name)).map_err(AppError::io)?;
+        }
+    }
+    std::fs::write(vm_dir.join("engine.id"), engine_id).map_err(AppError::io)?;
+    let disk = vm_dir.join("disk.qcow2");
+    let img = tool(root, engine_id, Tool::QemuImg);
+    if img.is_file() {
+        let output = Command::new(&img)
+            .args(["create", "-f", "qcow2"])
+            .arg(&disk)
+            .arg("128G")
+            .output()
+            .map_err(|error| AppError::Task(format!("cannot create system disk: {error}")))?;
+        if !output.status.success() {
+            return Err(AppError::Task(format!(
+                "cannot create system disk: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+    } else {
+        std::fs::write(&disk, b"").map_err(AppError::io)?;
+    }
+    Ok(())
+}
+
+/// Runs an elevated fix off the UI thread. The UAC/pkexec prompt can wait for
+/// the user indefinitely; blocking `update()` on it froze the whole app.
+fn apply_fix_task(fix: host_setup::HostFix) -> Task<Message> {
+    let label = fix.title.clone();
+    let restart = fix.restart;
+    let os = HostOs::current();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || host_setup::apply(os, &fix)).await {
+                Ok(result) => result,
+                Err(error) => Err(format!("fix task failed: {error}")),
+            }
+        },
+        move |result| Message::FixApplied {
+            label: label.clone(),
+            result,
+            restart,
+        },
+    )
+}
+
+/// Applies the fix attached to a Doctor finding, where the user sees it.
+fn apply_doctor_fix(studio: &mut Studio, code: &str) -> Task<Message> {
+    let fix = studio
+        .host_fixes
+        .iter()
+        .find(|fix| fix.code == code)
+        .cloned();
+    if let Some(fix) = fix {
+        studio.fix_busy = true;
+        studio.status = Notice::info(format!(
+            "Applying {} — your OS will ask for administrator rights.",
+            fix.title
+        ));
+        return apply_fix_task(fix);
+    }
+    studio.status = match code {
+        "virtualization" => Notice::warning(
+            "Enable VT-x or AMD-V in the PC's firmware (BIOS/UEFI) setup, save and restart. This cannot be changed from Windows.",
+        ),
+        "vulkan" => Notice::warning(
+            "Install your GPU driver's Vulkan runtime (or the Vulkan SDK tools for diagnostics). A GPU is required for the guest's window.",
+        ),
+        _ => Notice::info("This finding has no automatic fix; follow its description."),
+    };
+    Task::none()
+}
+
+/// Writes the host-side OpenCore settings without changing the attached installer.
+fn apply_host_settings(studio: &mut Studio) -> AppResult<()> {
+    set_vm_settings(studio, None)
+}
+
+/// Ejects the installer after macOS has been installed (upstream `reims-ctl eject`).
+fn apply_post_install(studio: &mut Studio) -> AppResult<()> {
+    set_vm_settings(studio, Some(false))?;
+    if studio.installer_kind == InstallerKind::Offline {
+        // The offline install starts with the network off; bring it back once
+        // the installer is out, as upstream's `eject` guidance says.
+        let _ = CtlClient::for_studio(studio)
+            .and_then(|client| client.run(&["set", &studio.vm_name, "--network", "true"]));
+    }
+    Ok(())
+}
+
+fn set_vm_settings(studio: &mut Studio, installer_attached: Option<bool>) -> AppResult<()> {
+    let path = studio
+        .portable_root
+        .join("vms")
+        .join(&studio.vm_name)
+        .join("vm.toml");
+    let mut config: VmConfig = load_toml(&path)?;
+    config.scan_policy = 983_299;
+    if let Some(value) = installer_attached {
+        config.installer_attached = value;
+    }
+    config.validate()?;
+    let text = toml::to_string(&config)?;
+    fsutil::write_atomic(&path, text.as_bytes()).map_err(AppError::io)?;
+    studio.vm_config = Some(config);
+    Ok(())
+}
+
+/// Starts QEMU and records a truthful result instead of just requesting a
+/// launch. Returns the completion toast so callers can retitle its result.
+fn launch_vm(studio: &mut Studio) -> u64 {
+    studio.pending_action = Some(Job::start(ActionKind::Launch));
+    let outcome = match start_vm(studio) {
+        Ok(()) => {
+            studio.vm_launched = true;
+            studio.vm_launch_error = None;
+            studio.status = Notice::success("QEMU is running with the macOS installer attached.");
+            studio.push_log("QEMU started with installer attached");
+            start_bridge(studio);
+            ActionResult::Succeeded
+        }
+        Err(error) => {
+            studio.vm_launched = false;
+            studio.vm_launch_error = Some(error.to_string());
+            studio.status = Notice::error(studio.vm_launch_error.clone().unwrap_or_default());
+            ActionResult::Failed
+        }
+    };
+    finish_action(studio, ActionKind::Launch, outcome)
+}
+
+/// Maps the wizard's macOS version to a `reims-util online-installer` version.
+fn installer_version(version: &str) -> String {
+    let value = version.trim().to_ascii_lowercase();
+    let value = value.strip_prefix("macos").unwrap_or(&value).trim();
+    let major = value.split('.').next().unwrap_or(value);
+    let slug = match major {
+        "26" => "tahoe",
+        "15" => "sequoia",
+        "14" => "sonoma",
+        "13" => "ventura",
+        "12" => "monterey",
+        "11" => "big-sur",
+        "10" if value.starts_with("10.15") => "catalina",
+        _ if value.is_empty() => "latest",
+        _ => value,
+    };
+    slug.to_owned()
+}
+
+/// Starts the automatic installer download on a background task so the GUI
+/// stays responsive while Apple's recovery image is fetched and converted.
+fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
+    studio.status = Notice::info(format!(
+        "Downloading the macOS {} installer...",
+        studio.macos_version
+    ));
+    studio.installer = InstallerState::Downloading(studio.status.text.clone());
+    studio.toasts.busy(
+        "Preparing macOS installer",
+        Some(String::from("Starting download...")),
+    );
+    studio.installer_done = Arc::new(AtomicU64::new(0));
+    studio.installer_total = Arc::new(AtomicU64::new(0));
+    studio.installer_progress = 0;
+    studio.installer_total_value = 0;
+    let done_counter = studio.installer_done.clone();
+    let total_counter = studio.installer_total.clone();
+    let engine_id = studio
+        .installed_engine_id
+        .clone()
+        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()));
+    let (util, img) = match engine_id {
+        Some(id) => (
+            Some(tool(&studio.portable_root, &id, Tool::ReimsUtil)),
+            Some(tool(&studio.portable_root, &id, Tool::QemuImg)),
+        ),
+        None => (None, None),
+    };
+    let version = installer_version(&studio.macos_version);
+    let full_version = studio.macos_version.clone();
+    let kind = studio.installer_kind;
+    let custom = studio.installer_source.clone();
+    let installers = studio.portable_root.join("installers");
+    let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    Task::perform(
+        async move {
+            let outcome = tokio::task::spawn_blocking(move || {
+                let (Some(util), Some(img)) = (util, img) else {
+                    return Err(String::from("no engine selected for the installer"));
+                };
+                prepare_installer_sync(InstallerJob {
+                    util: &util,
+                    img: &img,
+                    kind,
+                    version: &version,
+                    full_version: &full_version,
+                    custom: &custom,
+                    installers: &installers,
+                    vm_dir: &vm_dir,
+                    done: &done_counter,
+                    total: &total_counter,
+                })
+            })
+            .await;
+            match outcome {
+                Ok(result) => result,
+                Err(error) => Err(format!("installer task failed: {error}")),
+            }
+        },
+        Message::InstallerPrepared,
+    )
+}
+
+/// Downloads Apple's recovery image with the bundled `reims-util`, then makes
+/// the raw `installer.img` QEMU attaches. Mirrors `reims-ctl`'s `create` flow.
+struct InstallerJob<'a> {
+    util: &'a Path,
+    img: &'a Path,
+    kind: InstallerKind,
+    version: &'a str,
+    full_version: &'a str,
+    custom: &'a str,
+    installers: &'a Path,
+    vm_dir: &'a Path,
+    done: &'a AtomicU64,
+    total: &'a AtomicU64,
+}
+
+fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String> {
+    let InstallerJob {
+        util,
+        img,
+        kind,
+        version,
+        full_version,
+        custom,
+        installers,
+        vm_dir,
+        done,
+        total,
+    } = job;
+    let dst = vm_dir.join("installer.img");
+    if dst.is_file() && std::fs::metadata(&dst).is_ok_and(|meta| meta.len() > 0) {
+        return Ok(());
+    }
+    if !util.is_file() {
+        return Err(String::from("engine bundle has no reims-util binary"));
+    }
+    let source = if kind == InstallerKind::Custom {
+        let path = PathBuf::from(custom);
+        if !path.is_file() {
+            return Err(format!("installer image not found: {}", path.display()));
+        }
+        path
+    } else {
+        std::fs::create_dir_all(installers).map_err(|error| error.to_string())?;
+        let subcommand = if kind == InstallerKind::Offline {
+            "offline-installer"
+        } else {
+            "online-installer"
+        };
+        let requested = if kind == InstallerKind::Offline {
+            full_version
+        } else {
+            version
+        };
+        let mut command = Command::new(util);
+        set_portable_env(&mut command, installers.parent().unwrap_or(installers));
+        command
+            .arg("--json")
+            .args([subcommand, requested])
+            .arg("-o")
+            .arg(installers);
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("cannot run reims-util: {error}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| String::from("cannot read reims-util progress"))?;
+        let mut image = None;
+        let mut failure = None;
+        for line in std::io::BufReader::new(stdout).lines() {
+            let line = line.map_err(|error| format!("cannot read reims-util output: {error}"))?;
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            match value.get("event").and_then(|event| event.as_str()) {
+                Some("progress") => {
+                    if let Some(value) = value.get("done").and_then(|v| v.as_u64()) {
+                        done.store(value, Ordering::Relaxed);
+                    }
+                    if let Some(value) = value.get("total").and_then(|v| v.as_u64()) {
+                        total.store(value, Ordering::Relaxed);
+                    }
+                }
+                Some("done") => {
+                    image = value
+                        .get("result")
+                        .and_then(|result| result.get("image"))
+                        .and_then(|path| path.as_str())
+                        .map(PathBuf::from);
+                }
+                Some("error") => {
+                    failure = value
+                        .get("message")
+                        .and_then(|message| message.as_str())
+                        .map(str::to_owned);
+                }
+                _ => {}
+            }
+        }
+        let status = child
+            .wait()
+            .map_err(|error| format!("cannot wait for reims-util: {error}"))?;
+        if let Some(message) = failure {
+            return Err(message);
+        }
+        if !status.success() {
+            return Err(format!("reims-util exited with {status}"));
+        }
+        let Some(path) = image else {
+            return Err(String::from("reims-util produced no installer image"));
+        };
+        path
+    };
+    if !source.is_file() {
+        return Err(format!("installer image not found: {}", source.display()));
+    }
+    let part = vm_dir.join("installer.img.part");
+    if is_udif_dmg(&source)? {
+        let mut convert = Command::new(img);
+        convert
+            .args(["convert", "-p", "-f", "dmg", "-O", "raw"])
+            .arg(&source)
+            .arg(&part);
+        host_setup::no_console_window(&mut convert);
+        let result = convert
+            .output()
+            .map_err(|error| format!("cannot convert the installer: {error}"))?;
+        if !result.status.success() {
+            return Err(format!(
+                "installer conversion failed: {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            ));
+        }
+    } else {
+        std::fs::copy(&source, &part).map_err(|error| error.to_string())?;
+    }
+    std::fs::rename(&part, &dst).map_err(|error| error.to_string())
+}
+
+/// A UDIF DMG carries `koly` in its 512-byte trailer; a UDRW image is raw.
+fn is_udif_dmg(path: &Path) -> Result<bool, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let length = file
+        .seek(SeekFrom::End(0))
+        .map_err(|error| error.to_string())?;
+    if length < 512 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-512))
+        .map_err(|error| error.to_string())?;
+    let mut trailer = [0u8; 512];
+    file.read_exact(&mut trailer)
+        .map_err(|error| error.to_string())?;
+    Ok(&trailer[..4] == b"koly")
+}
+
+/// Builds the full QEMU invocation, including the environment, for the current VM.
+fn render_command(studio: &Studio) -> AppResult<String> {
+    CtlClient::for_studio(studio)?.run(&["command", &studio.vm_name])
+}
+
+/// Starts the emulator for the configured VM.
+fn start_vm(studio: &Studio) -> AppResult<()> {
+    CtlClient::for_studio(studio)?.start(&studio.vm_name)
+}
+
+#[cfg(test)]
+mod app_flow;

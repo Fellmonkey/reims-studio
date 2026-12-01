@@ -1,20 +1,21 @@
 //! Post-setup home screen.
 
 use iced::widget::{column, row, slider, text};
-use iced::{Element, Length, Theme};
+use iced::{Length, Theme};
 
 use crate::ui::theme as t;
-use crate::ui::theme::Tone;
-use crate::{Message, Stage, Studio, catalog, selected};
+use crate::ui::{Ui, format, tokens, widgets};
+use crate::{Message, Page, Studio, catalog, selected};
 
 /// Renders the compact dashboard.
-pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme> {
+pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
     let engine =
         selected(studio).map_or_else(|| String::from("No engine selected."), catalog::line);
     let log_page = studio
         .log_page
         .min(studio.logs.len().saturating_sub(crate::LOG_LINES));
-    let (verdict, verdict_tone) = crate::ui::format::verdict(studio.preflight.as_ref());
+    let (verdict, verdict_tone) = format::verdict(studio.preflight.as_ref());
+    let (installer_text, installer_tone) = format::badge_for(&studio.installer);
     column![
         t::card_headed(
             "Active setup",
@@ -24,22 +25,9 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                 t::badge(verdict, verdict_tone),
                 t::body(theme, engine),
                 t::muted(theme, format!("Channel: {}", studio.channel)),
-                match &studio.installer {
-                    crate::InstallerState::Ready => {
-                        t::badge("Installer attached", Tone::Success)
-                    }
-                    crate::InstallerState::Failed(error) => {
-                        t::badge(format!("Installer: {error}"), Tone::Error)
-                    }
-                    crate::InstallerState::Downloading(message) => {
-                        t::badge(message.clone(), Tone::Warning)
-                    }
-                    crate::InstallerState::Idle => {
-                        t::badge("Installer not prepared", Tone::Warning)
-                    }
-                },
+                t::badge(installer_text, installer_tone),
                 row![
-                    t::secondary("Change engine", Message::Stage(Stage::Settings)),
+                    t::secondary("Change engine", Message::Stage(Page::Settings)),
                     t::secondary("Open release page", Message::OpenRelease),
                     t::secondary("Render QEMU command", Message::BuildCommand),
                     t::secondary("Eject installer", Message::EjectInstaller),
@@ -50,7 +38,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                     t::secondary("Snapshot", Message::SnapshotVm),
                     t::secondary("Re-run checks", Message::RunDoctor),
                 ]
-                .spacing(8)
+                .spacing(tokens::GAP_SM)
                 .wrap(),
                 if let Some(status) = &studio.vm_status {
                     t::muted(theme, format!("QMP status: {status}"))
@@ -58,7 +46,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                     t::muted(theme, "QMP status not queried yet.")
                 },
             ]
-            .spacing(10)
+            .spacing(tokens::GAP_MD)
             .into(),
         ),
         t::card_headed(
@@ -90,7 +78,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                     )
                 ),
             ]
-            .spacing(6)
+            .spacing(tokens::GAP_XS)
             .into(),
         ),
         t::card_headed(
@@ -119,24 +107,28 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Element<'a, Message, Theme
                     log_page as f32,
                     Message::LogPage,
                 ),
-                row![
-                    t::secondary(
-                        if studio.paused { "Resume" } else { "Pause" },
-                        Message::Pause
-                    ),
-                    t::secondary(
-                        "Latest",
-                        Message::LogPage(studio.logs.len().saturating_sub(crate::LOG_LINES) as f32)
-                    ),
-                    t::secondary("Copy page", Message::CopyLogs),
-                ]
-                .spacing(8),
+                widgets::action_bar(
+                    Vec::new(),
+                    vec![
+                        t::secondary(
+                            if studio.paused { "Resume" } else { "Pause" },
+                            Message::Pause
+                        ),
+                        t::secondary(
+                            "Latest",
+                            Message::LogPage(
+                                studio.logs.len().saturating_sub(crate::LOG_LINES) as f32
+                            )
+                        ),
+                        t::secondary("Copy page", Message::CopyLogs),
+                    ],
+                ),
             ]
-            .spacing(8)
+            .spacing(tokens::GAP_SM)
             .into(),
         ),
     ]
-    .spacing(12)
+    .spacing(tokens::GAP_LG)
     .height(Length::Fill)
     .into()
 }

@@ -4,39 +4,52 @@
 //!
 //! ```
 //! use reims_core::contracts::{CpuVendor, HostOs};
-//! use reims_platform::preflight::{PreflightDoctor, PreflightInput, WhpxState};
+//! use reims_platform::preflight::{
+//!     AudioInput, GpuInput, HostInput, LinuxInput, PreflightDoctor, PreflightInput, VulkanInput,
+//!     WhpxState,
+//! };
 //!
 //! let input = PreflightInput {
-//!     os: HostOs::Windows,
-//!     filesystem: String::from("NTFS"),
-//!     available_memory_mib: 16_384,
-//!     virtualization_enabled: true,
-//!     whpx: WhpxState::Active,
-//!     color_depth: 32,
-//!     kernel_release: None,
-//!     kvm_accessible: false,
-//!     udmabuf_accessible: false,
-//!     display_available: true,
-//!     gpu_count: 1,
-//!     identical_gpu_ids: false,
-//!     old_vulkan_loader: false,
-//!     elevated: false,
-//!     cpu_vendor: CpuVendor::Intel,
-//!     audio_enabled: true,
-//!     wayland_nvidia: false,
-//!     amd_debug_kernel: false,
-//!     vm_max_map_count: Some(1_048_576),
-//!     min_ttl_ms: Some(0),
-//!     nvidia_gpu: false,
-//!     planned_memory_mib: 8192,
-//!     udev_rule_present: true,
-//!     usb_devices_usable: true,
-//!     vulkan_loader: true,
-//!     vulkan_probed: true,
-//!     sound_output: true,
-//!     sound_input: true,
-//!     desktop_session: true,
-//!     windowed_vms: 0,
+//!     host: HostInput {
+//!         os: HostOs::Windows,
+//!         filesystem: String::from("NTFS"),
+//!         available_memory_mib: 16_384,
+//!         virtualization_enabled: true,
+//!         whpx: WhpxState::Active,
+//!         color_depth: 32,
+//!         elevated: false,
+//!         cpu_vendor: CpuVendor::Intel,
+//!         desktop_session: true,
+//!         windowed_vms: 0,
+//!     },
+//!     linux: LinuxInput {
+//!         kernel_release: None,
+//!         kvm_accessible: false,
+//!         udmabuf_accessible: false,
+//!         display_available: true,
+//!         vm_max_map_count: Some(1_048_576),
+//!         min_ttl_ms: Some(0),
+//!         udev_rule_present: true,
+//!         usb_devices_usable: true,
+//!         amd_debug_kernel: false,
+//!     },
+//!     vulkan: VulkanInput {
+//!         gpu_count: 1,
+//!         identical_gpu_ids: false,
+//!         old_vulkan_loader: false,
+//!         vulkan_loader: true,
+//!         vulkan_probed: true,
+//!     },
+//!     gpu: GpuInput {
+//!         nvidia_gpu: false,
+//!         planned_memory_mib: 8192,
+//!         wayland_nvidia: false,
+//!     },
+//!     audio: AudioInput {
+//!         audio_enabled: true,
+//!         sound_output: true,
+//!         sound_input: true,
+//!     },
 //! };
 //! let report = PreflightDoctor.check(&input);
 //! assert!(!report.has_blocker());
@@ -103,9 +116,29 @@ pub enum GpuSelection {
     BlockedByElevation,
 }
 
-/// All host facts needed by the Pre-Flight Doctor.
+/// All host facts needed by the Pre-Flight Doctor, grouped by the probe that
+/// produced them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreflightInput {
+    /// Machine-wide facts: OS, storage, memory, virtualization, elevation,
+    /// CPU and the desktop session.
+    pub host: HostInput,
+    /// Linux-only kernel, device node, sysctl and USB facts.
+    pub linux: LinuxInput,
+    /// Vulkan loader and device visibility.
+    pub vulkan: VulkanInput,
+    /// GPU and memory facts behind the map-count note and the Wayland warning.
+    pub gpu: GpuInput,
+    /// Guest audio setting and the host's audio devices.
+    pub audio: AudioInput,
+}
+
+/// Machine-wide host facts that every check may need.
+///
+/// There is no `Default`: [`WhpxState`] has no neutral value, so guessing one
+/// would silently invent a WHPX state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostInput {
     /// Host operating system.
     pub os: HostOs,
     /// Filesystem label of the portable folder.
@@ -118,7 +151,21 @@ pub struct PreflightInput {
     pub whpx: WhpxState,
     /// Host color depth in bits per pixel.
     pub color_depth: u32,
-    /// Kernel release string on Linux, for example `7.2.0-generic`.
+    /// Whether the launcher runs elevated.
+    pub elevated: bool,
+    /// CPU vendor of the host.
+    pub cpu_vendor: CpuVendor,
+    /// Whether this process has a signed-in desktop session.
+    pub desktop_session: bool,
+    /// Number of configured VMs that would open a reims-vgpu window.
+    pub windowed_vms: usize,
+}
+
+/// Linux-only facts. Windows probes leave every field empty, so the only one
+/// the advisory rules read on both hosts is [`LinuxInput::amd_debug_kernel`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinuxInput {
+    /// Kernel release string, for example `7.2.0-generic`.
     pub kernel_release: Option<String>,
     /// Whether `/dev/kvm` is readable and writable.
     pub kvm_accessible: bool,
@@ -126,46 +173,53 @@ pub struct PreflightInput {
     pub udmabuf_accessible: bool,
     /// Whether `DISPLAY` or `WAYLAND_DISPLAY` is available.
     pub display_available: bool,
+    /// Current `vm.max_map_count`.
+    pub vm_max_map_count: Option<u64>,
+    /// MGLRU thrashing guard in milliseconds.
+    pub min_ttl_ms: Option<u64>,
+    /// Whether upstream's USB udev rule is installed.
+    pub udev_rule_present: bool,
+    /// Whether the plugged-in USB devices can be opened by this user.
+    pub usb_devices_usable: bool,
+    /// Whether an AMD KDK debug kernel is running.
+    pub amd_debug_kernel: bool,
+}
+
+/// Vulkan loader and device visibility, as probed on the host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VulkanInput {
     /// Number of Vulkan GPUs visible to the host loader.
     pub gpu_count: usize,
     /// Whether two GPUs report the same VID:DID pair.
     pub identical_gpu_ids: bool,
     /// Whether the Vulkan loader is too old for device selection.
     pub old_vulkan_loader: bool,
-    /// Whether the launcher runs elevated.
-    pub elevated: bool,
-    /// CPU vendor of the host.
-    pub cpu_vendor: CpuVendor,
-    /// Whether guest audio is enabled.
-    pub audio_enabled: bool,
-    /// Whether Wayland is combined with an NVIDIA GPU.
-    pub wayland_nvidia: bool,
-    /// Whether an AMD KDK debug kernel is running.
-    pub amd_debug_kernel: bool,
-    /// Current `vm.max_map_count` (Linux).
-    pub vm_max_map_count: Option<u64>,
-    /// MGLRU thrashing guard in milliseconds (Linux).
-    pub min_ttl_ms: Option<u64>,
-    /// Whether an NVIDIA GPU is present, where the map-count note applies.
-    pub nvidia_gpu: bool,
-    /// Memory of the largest configured VM, for the map-count note.
-    pub planned_memory_mib: u64,
-    /// Whether upstream's USB udev rule is installed (Linux).
-    pub udev_rule_present: bool,
-    /// Whether the plugged-in USB devices can be opened by this user (Linux).
-    pub usb_devices_usable: bool,
     /// Whether the host has a Vulkan loader at all.
     pub vulkan_loader: bool,
     /// Whether the GPU list was actually probed (`vulkaninfo` available).
     pub vulkan_probed: bool,
+}
+
+/// GPU and memory facts behind the map-count advisory and the Wayland warning.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GpuInput {
+    /// Whether an NVIDIA GPU is present, where the map-count note applies.
+    pub nvidia_gpu: bool,
+    /// Memory of the largest configured VM, for the map-count note.
+    pub planned_memory_mib: u64,
+    /// Whether Wayland is combined with an NVIDIA GPU.
+    pub wayland_nvidia: bool,
+}
+
+/// Guest audio setting and the host's audio devices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioInput {
+    /// Whether guest audio is enabled.
+    pub audio_enabled: bool,
     /// Whether the host has an audio output device.
     pub sound_output: bool,
     /// Whether the host has a recording device (a microphone).
     pub sound_input: bool,
-    /// Whether this process has a signed-in desktop session.
-    pub desktop_session: bool,
-    /// Number of configured VMs that would open a reims-vgpu window.
-    pub windowed_vms: usize,
 }
 
 /// Result of all Pre-Flight checks.
@@ -210,157 +264,297 @@ impl PreflightReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PreflightDoctor;
 
+/// Findings collected by the rules, plus the policy decisions they make.
+struct CheckContext {
+    findings: Vec<Finding>,
+    /// Whether the video-decode property from `manifest.json` must be set.
+    disable_video_decode: bool,
+    /// GPU override chosen by [`select_gpu`] before the rules run.
+    gpu_selection: GpuSelection,
+}
+
+impl CheckContext {
+    fn new(input: &PreflightInput) -> Self {
+        Self {
+            findings: Vec::new(),
+            disable_video_decode: false,
+            gpu_selection: select_gpu(input),
+        }
+    }
+
+    fn push(&mut self, finding: Finding) {
+        self.findings.push(finding);
+    }
+}
+
+/// One Pre-Flight rule: reads facts from `input` and appends its findings.
+type Rule = fn(&PreflightInput, &mut CheckContext);
+
+/// Rules every host runs before its OS-specific block.
+const COMMON_RULES: &[Rule] = &[host_rule, filesystem_rule, memory_rule, virtualization_rule];
+
+/// Rules that only Windows runs.
+const WINDOWS_RULES: &[Rule] = &[whpx_rule];
+
+/// Rules that only Linux runs: the kernel and its device nodes.
+const LINUX_RULES: &[Rule] = &[kernel_rule, kvm_rule, udmabuf_rule];
+
+/// Renderer and GPU visibility rules, run on every host after the OS block.
+const RENDER_RULES: &[Rule] = &[color_depth_rule, vulkan_rule];
+
+/// Linux host tuning and USB rules, run after the renderer block.
+const LINUX_TUNING_RULES: &[Rule] = &[map_count_rule, min_ttl_rule, usb_rule];
+
+/// Audio, desktop and GPU policy rules, run last on every host.
+const POLICY_RULES: &[Rule] = &[
+    audio_rule,
+    desktop_rule,
+    gpu_rule,
+    intel_rule,
+    wayland_rule,
+    amd_debug_rule,
+];
+
+/// One ordered step of the pipeline: its common rules run, then those of the OS.
+struct Phase {
+    /// Rules that run on every host.
+    common: &'static [Rule],
+    /// Rules that run only on Windows.
+    windows: &'static [Rule],
+    /// Rules that run only on Linux.
+    linux: &'static [Rule],
+}
+
+impl Phase {
+    fn os_rules(&self, os: HostOs) -> &'static [Rule] {
+        match os {
+            HostOs::Windows => self.windows,
+            HostOs::Linux => self.linux,
+        }
+    }
+}
+
+/// The whole pipeline in order: adding a rule is one table entry.
+const PHASES: &[Phase] = &[
+    Phase {
+        common: COMMON_RULES,
+        windows: WINDOWS_RULES,
+        linux: LINUX_RULES,
+    },
+    Phase {
+        common: RENDER_RULES,
+        windows: &[],
+        linux: &[],
+    },
+    Phase {
+        common: &[],
+        windows: &[],
+        linux: LINUX_TUNING_RULES,
+    },
+    Phase {
+        common: POLICY_RULES,
+        windows: &[],
+        linux: &[],
+    },
+];
+
+fn run(rules: &[Rule], input: &PreflightInput, context: &mut CheckContext) {
+    for rule in rules {
+        rule(input, context);
+    }
+}
+
 impl PreflightDoctor {
     /// Evaluates `input` without touching the host.
     pub fn check(&self, input: &PreflightInput) -> PreflightReport {
-        let mut findings = Vec::new();
-        let mut disable_video_decode = false;
-
-        findings.push(Finding::new(
-            "host",
-            Level::Ok,
-            format!(
-                "{:?} host; x86-64 VMs run on {}",
-                input.os,
-                if input.os == HostOs::Linux {
-                    "KVM"
-                } else {
-                    "WHPX"
-                }
-            ),
-        ));
-        findings.push(filesystem_check(&input.filesystem));
-        findings.push(memory_check(input.available_memory_mib));
-        if input.virtualization_enabled {
-            findings.push(Finding::new(
-                "virtualization",
-                Level::Ok,
-                "Virtualization is enabled.",
-            ));
-        } else {
-            findings.push(Finding::new(
-                "virtualization",
-                Level::Blocker,
-                "Enable VT-x or SVM in BIOS or UEFI.",
-            ));
+        let mut context = CheckContext::new(input);
+        for phase in PHASES {
+            run(phase.common, input, &mut context);
+            run(phase.os_rules(input.host.os), input, &mut context);
         }
-
-        if input.os == HostOs::Windows {
-            findings.push(whpx_check(input.whpx));
-        }
-        let (depth_finding, wgpu_finding) = color_depth_findings(input.color_depth);
-        findings.push(depth_finding);
-        if let Some(finding) = wgpu_finding {
-            findings.push(finding);
-        }
-
-        if input.os == HostOs::Linux {
-            match &input.kernel_release {
-                Some(release) => findings.push(kernel_check(release)),
-                None => findings.push(Finding::new(
-                    "kernel",
-                    Level::Blocker,
-                    "Kernel release is unknown.",
-                )),
-            }
-            if input.kvm_accessible {
-                findings.push(Finding::new("kvm", Level::Ok, "/dev/kvm is accessible."));
-            } else {
-                findings.push(Finding::new(
-                    "kvm",
-                    Level::Blocker,
-                    "Add the user to the kvm group and check /dev/kvm.",
-                ));
-            }
-            if input.udmabuf_accessible {
-                findings.push(Finding::new(
-                    "udmabuf",
-                    Level::Ok,
-                    "/dev/udmabuf is accessible.",
-                ));
-            } else {
-                findings.push(Finding::new(
-                    "udmabuf",
-                    Level::Blocker,
-                    "Grant read and write access to /dev/udmabuf for AMD guests.",
-                ));
-            }
-        }
-
-        // Upstream's doctor: the loader and its devices, host tuning, USB and
-        // the desktop a VM's window opens on.
-        if !input.vulkan_loader {
-            findings.push(Finding::new(
-                "vulkan",
-                Level::Blocker,
-                "No Vulkan loader found; install your GPU driver's Vulkan runtime.",
-            ));
-        } else if !input.vulkan_probed {
-            // A missing vulkaninfo tool is not a missing GPU. Do not block a
-            // user whose driver is fine just because the SDK tool is absent.
-            findings.push(Finding::new(
-                "vulkan",
-                Level::Warning,
-                "vulkaninfo is not installed: the GPU list could not be checked.",
-            ));
-        } else if input.gpu_count == 0 {
-            findings.push(Finding::new(
-                "vulkan",
-                Level::Blocker,
-                "No Vulkan GPU found; the guest has nothing to render on.",
-            ));
-        } else {
-            findings.push(Finding::new(
-                "vulkan",
-                Level::Ok,
-                format!("{} Vulkan GPU(s) found.", input.gpu_count),
-            ));
-        }
-
-        if input.os == HostOs::Linux {
-            findings.push(map_count_check(input));
-            findings.push(min_ttl_check(input.min_ttl_ms));
-            findings.push(usb_check(input));
-        }
-
-        findings.push(sound_check(input));
-        findings.push(desktop_check(input));
-
-        let gpu_selection = select_gpu(input);
-        if input.gpu_count > 0 {
-            findings.push(gpu_check(gpu_selection));
-        }
-
-        if input.cpu_vendor == CpuVendor::Intel {
-            disable_video_decode = true;
-            findings.push(Finding::new(
-                "intel_uhd",
-                Level::Warning,
-                "Hardware video decoding is disabled with the manifest property (issue #142).",
-            ));
-        }
-        if input.wayland_nvidia {
-            findings.push(Finding::new(
-                "wayland_nvidia",
-                Level::Warning,
-                "Use SDL_VIDEODRIVER=x11 or disable borderless mode (issue #132).",
-            ));
-        }
-        if input.amd_debug_kernel {
-            findings.push(Finding::new(
-                "amd_debug_kernel",
-                Level::Warning,
-                "AMD KDK debug kernels are incompatible with the guest memory protection path.",
-            ));
-        }
-
-        let allow_wgpu = input.color_depth >= 24;
         PreflightReport {
-            findings,
-            disable_video_decode,
-            allow_wgpu,
-            gpu_selection,
+            findings: context.findings,
+            disable_video_decode: context.disable_video_decode,
+            allow_wgpu: input.host.color_depth >= 24,
+            gpu_selection: context.gpu_selection,
         }
+    }
+}
+
+fn host_rule(input: &PreflightInput, context: &mut CheckContext) {
+    let os = input.host.os;
+    context.push(Finding::new(
+        "host",
+        Level::Ok,
+        format!(
+            "{os:?} host; x86-64 VMs run on {}",
+            if os == HostOs::Linux { "KVM" } else { "WHPX" }
+        ),
+    ));
+}
+
+fn filesystem_rule(input: &PreflightInput, context: &mut CheckContext) {
+    context.push(filesystem_check(&input.host.filesystem));
+}
+
+fn memory_rule(input: &PreflightInput, context: &mut CheckContext) {
+    context.push(memory_check(input.host.available_memory_mib));
+}
+
+fn virtualization_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if input.host.virtualization_enabled {
+        context.push(Finding::new(
+            "virtualization",
+            Level::Ok,
+            "Virtualization is enabled.",
+        ));
+    } else {
+        context.push(Finding::new(
+            "virtualization",
+            Level::Blocker,
+            "Enable VT-x or SVM in BIOS or UEFI.",
+        ));
+    }
+}
+
+fn whpx_rule(input: &PreflightInput, context: &mut CheckContext) {
+    context.push(whpx_check(input.host.whpx));
+}
+
+fn color_depth_rule(input: &PreflightInput, context: &mut CheckContext) {
+    let (depth_finding, wgpu_finding) = color_depth_findings(input.host.color_depth);
+    context.push(depth_finding);
+    if let Some(finding) = wgpu_finding {
+        context.push(finding);
+    }
+}
+
+fn kernel_rule(input: &PreflightInput, context: &mut CheckContext) {
+    match &input.linux.kernel_release {
+        Some(release) => context.push(kernel_check(release)),
+        None => context.push(Finding::new(
+            "kernel",
+            Level::Blocker,
+            "Kernel release is unknown.",
+        )),
+    }
+}
+
+fn kvm_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if input.linux.kvm_accessible {
+        context.push(Finding::new("kvm", Level::Ok, "/dev/kvm is accessible."));
+    } else {
+        context.push(Finding::new(
+            "kvm",
+            Level::Blocker,
+            "Add the user to the kvm group and check /dev/kvm.",
+        ));
+    }
+}
+
+fn udmabuf_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if input.linux.udmabuf_accessible {
+        context.push(Finding::new(
+            "udmabuf",
+            Level::Ok,
+            "/dev/udmabuf is accessible.",
+        ));
+    } else {
+        context.push(Finding::new(
+            "udmabuf",
+            Level::Blocker,
+            "Grant read and write access to /dev/udmabuf for AMD guests.",
+        ));
+    }
+}
+
+/// Upstream's doctor starts with the loader: no loader, an unprobed device
+/// list and an empty one each need a different answer.
+fn vulkan_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if !input.vulkan.vulkan_loader {
+        context.push(Finding::new(
+            "vulkan",
+            Level::Blocker,
+            "No Vulkan loader found; install your GPU driver's Vulkan runtime.",
+        ));
+    } else if !input.vulkan.vulkan_probed {
+        // A missing vulkaninfo tool is not a missing GPU. Do not block a
+        // user whose driver is fine just because the SDK tool is absent.
+        context.push(Finding::new(
+            "vulkan",
+            Level::Warning,
+            "vulkaninfo is not installed: the GPU list could not be checked.",
+        ));
+    } else if input.vulkan.gpu_count == 0 {
+        context.push(Finding::new(
+            "vulkan",
+            Level::Blocker,
+            "No Vulkan GPU found; the guest has nothing to render on.",
+        ));
+    } else {
+        context.push(Finding::new(
+            "vulkan",
+            Level::Ok,
+            format!("{} Vulkan GPU(s) found.", input.vulkan.gpu_count),
+        ));
+    }
+}
+
+fn map_count_rule(input: &PreflightInput, context: &mut CheckContext) {
+    context.push(map_count_check(input));
+}
+
+fn min_ttl_rule(input: &PreflightInput, context: &mut CheckContext) {
+    context.push(min_ttl_check(input.linux.min_ttl_ms));
+}
+
+fn usb_rule(input: &PreflightInput, context: &mut CheckContext) {
+    context.push(usb_check(input));
+}
+
+fn audio_rule(input: &PreflightInput, context: &mut CheckContext) {
+    context.push(sound_check(input));
+}
+
+fn desktop_rule(input: &PreflightInput, context: &mut CheckContext) {
+    context.push(desktop_check(input));
+}
+
+fn gpu_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if input.vulkan.gpu_count > 0 {
+        let finding = gpu_check(context.gpu_selection);
+        context.push(finding);
+    }
+}
+
+fn intel_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if input.host.cpu_vendor == CpuVendor::Intel {
+        context.disable_video_decode = true;
+        context.push(Finding::new(
+            "intel_uhd",
+            Level::Warning,
+            "Hardware video decoding is disabled with the manifest property (issue #142).",
+        ));
+    }
+}
+
+fn wayland_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if input.gpu.wayland_nvidia {
+        context.push(Finding::new(
+            "wayland_nvidia",
+            Level::Warning,
+            "Use SDL_VIDEODRIVER=x11 or disable borderless mode (issue #132).",
+        ));
+    }
+}
+
+fn amd_debug_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if input.linux.amd_debug_kernel {
+        context.push(Finding::new(
+            "amd_debug_kernel",
+            Level::Warning,
+            "AMD KDK debug kernels are incompatible with the guest memory protection path.",
+        ));
     }
 }
 
@@ -468,7 +662,7 @@ fn kernel_check(release: &str) -> Finding {
 
 /// Upstream's map-count note: only a speed-up on NVIDIA where udmabuf works.
 fn map_count_check(input: &PreflightInput) -> Finding {
-    let Some(count) = input.vm_max_map_count else {
+    let Some(count) = input.linux.vm_max_map_count else {
         return Finding::new(
             "vm.max_map_count",
             Level::Warning,
@@ -476,10 +670,11 @@ fn map_count_check(input: &PreflightInput) -> Finding {
         );
     };
     let want = input
+        .gpu
         .planned_memory_mib
         .saturating_mul(256)
         .saturating_add(24_576);
-    if input.nvidia_gpu && input.udmabuf_accessible && count < want {
+    if input.gpu.nvidia_gpu && input.linux.udmabuf_accessible && count < want {
         let raise = want.next_power_of_two().max(1 << 20);
         let uncopied = count.saturating_sub(24_576) / 256;
         Finding::new(
@@ -487,7 +682,7 @@ fn map_count_check(input: &PreflightInput) -> Finding {
             Level::Warning,
             format!(
                 "{count}: on an NVIDIA GPU, past about {uncopied} MiB of a new VM's {} GiB its buffers are copied, which is slower. Raise it to {raise} in Host tuning.",
-                input.planned_memory_mib / 1024
+                input.gpu.planned_memory_mib / 1024
             ),
         )
     } else {
@@ -524,7 +719,7 @@ fn min_ttl_check(ms: Option<u64>) -> Finding {
 }
 
 fn usb_check(input: &PreflightInput) -> Finding {
-    if input.udev_rule_present && input.usb_devices_usable {
+    if input.linux.udev_rule_present && input.linux.usb_devices_usable {
         Finding::new(
             "usb",
             Level::Ok,
@@ -540,21 +735,21 @@ fn usb_check(input: &PreflightInput) -> Finding {
 }
 
 fn sound_check(input: &PreflightInput) -> Finding {
-    if !input.audio_enabled {
+    if !input.audio.audio_enabled {
         return Finding::new(
             "audio",
             Level::Warning,
             "Audio is disabled; Safari and YouTube may report an error.",
         );
     }
-    if !input.sound_output {
+    if !input.audio.sound_output {
         return Finding::new(
             "audio",
             Level::Warning,
             "No output device: VMs run without sound.",
         );
     }
-    if !input.sound_input {
+    if !input.audio.sound_input {
         return Finding::new(
             "audio",
             Level::Warning,
@@ -565,20 +760,20 @@ fn sound_check(input: &PreflightInput) -> Finding {
 }
 
 fn desktop_check(input: &PreflightInput) -> Finding {
-    if input.desktop_session {
+    if input.host.desktop_session {
         return Finding::new(
             "desktop",
             Level::Ok,
             "A signed-in desktop session is available for VM windows.",
         );
     }
-    if input.windowed_vms > 0 {
+    if input.host.windowed_vms > 0 {
         Finding::new(
             "desktop",
             Level::Blocker,
             format!(
                 "{} VM(s) open a window but this is no desktop session: start them from one, or make them headless.",
-                input.windowed_vms
+                input.host.windowed_vms
             ),
         )
     } else {
@@ -591,11 +786,11 @@ fn desktop_check(input: &PreflightInput) -> Finding {
 }
 
 fn select_gpu(input: &PreflightInput) -> GpuSelection {
-    if input.gpu_count <= 1 {
+    if input.vulkan.gpu_count <= 1 {
         return GpuSelection::Default;
     }
-    if input.identical_gpu_ids || input.old_vulkan_loader {
-        if input.elevated {
+    if input.vulkan.identical_gpu_ids || input.vulkan.old_vulkan_loader {
+        if input.host.elevated {
             return GpuSelection::BlockedByElevation;
         }
         return GpuSelection::FallbackLayer;
@@ -640,37 +835,59 @@ mod tests {
 
     fn input(os: HostOs) -> PreflightInput {
         PreflightInput {
-            os,
-            filesystem: String::from("NTFS"),
-            available_memory_mib: 16_384,
-            virtualization_enabled: true,
-            whpx: WhpxState::Active,
-            color_depth: 32,
-            kernel_release: Some(String::from("7.2.0-generic")),
-            kvm_accessible: true,
-            udmabuf_accessible: true,
-            display_available: true,
-            gpu_count: 1,
-            identical_gpu_ids: false,
-            old_vulkan_loader: false,
-            elevated: false,
-            cpu_vendor: CpuVendor::Amd,
-            audio_enabled: true,
-            wayland_nvidia: false,
-            amd_debug_kernel: false,
-            vm_max_map_count: Some(1_048_576),
-            min_ttl_ms: Some(0),
-            nvidia_gpu: false,
-            planned_memory_mib: 8192,
-            udev_rule_present: true,
-            usb_devices_usable: true,
-            vulkan_loader: true,
-            vulkan_probed: true,
-            sound_output: true,
-            sound_input: true,
-            desktop_session: true,
-            windowed_vms: 0,
+            host: HostInput {
+                os,
+                filesystem: String::from("NTFS"),
+                available_memory_mib: 16_384,
+                virtualization_enabled: true,
+                whpx: WhpxState::Active,
+                color_depth: 32,
+                elevated: false,
+                cpu_vendor: CpuVendor::Amd,
+                desktop_session: true,
+                windowed_vms: 0,
+            },
+            linux: LinuxInput {
+                kernel_release: Some(String::from("7.2.0-generic")),
+                kvm_accessible: true,
+                udmabuf_accessible: true,
+                display_available: true,
+                vm_max_map_count: Some(1_048_576),
+                min_ttl_ms: Some(0),
+                udev_rule_present: true,
+                usb_devices_usable: true,
+                amd_debug_kernel: false,
+            },
+            vulkan: VulkanInput {
+                gpu_count: 1,
+                identical_gpu_ids: false,
+                old_vulkan_loader: false,
+                vulkan_loader: true,
+                vulkan_probed: true,
+            },
+            gpu: GpuInput {
+                nvidia_gpu: false,
+                planned_memory_mib: 8192,
+                wayland_nvidia: false,
+            },
+            audio: AudioInput {
+                audio_enabled: true,
+                sound_output: true,
+                sound_input: true,
+            },
         }
+    }
+
+    fn codes(report: &PreflightReport) -> Vec<&'static str> {
+        report.findings.iter().map(|finding| finding.code).collect()
+    }
+
+    fn level_of(report: &PreflightReport, code: &str) -> Option<Level> {
+        report
+            .findings
+            .iter()
+            .find(|finding| finding.code == code)
+            .map(|finding| finding.level)
     }
 
     #[test]
@@ -684,23 +901,18 @@ mod tests {
     #[test]
     fn fat32_and_exfat_are_handled_differently() {
         let mut input = input(HostOs::Windows);
-        input.filesystem = String::from("FAT32");
+        input.host.filesystem = String::from("FAT32");
         assert!(PreflightDoctor.check(&input).has_blocker());
-        input.filesystem = String::from("exFAT");
+        input.host.filesystem = String::from("exFAT");
         let report = PreflightDoctor.check(&input);
         assert!(!report.has_blocker());
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|f| f.code == "filesystem" && f.level == Level::Warning)
-        );
+        assert_eq!(level_of(&report, "filesystem"), Some(Level::Warning));
     }
 
     #[test]
     fn pending_reboot_blocks_windows() {
         let mut input = input(HostOs::Windows);
-        input.whpx = WhpxState::PendingReboot;
+        input.host.whpx = WhpxState::PendingReboot;
         assert!(PreflightDoctor.check(&input).has_blocker());
     }
 
@@ -708,25 +920,18 @@ mod tests {
     fn old_kernel_blocks_both_vendors() {
         for vendor in [CpuVendor::Amd, CpuVendor::Intel] {
             let mut input = input(HostOs::Linux);
-            input.kernel_release = Some(String::from("6.15.4-generic"));
-            input.cpu_vendor = vendor;
+            input.linux.kernel_release = Some(String::from("6.15.4-generic"));
+            input.host.cpu_vendor = vendor;
             let report = PreflightDoctor.check(&input);
             assert!(report.has_blocker());
-            assert_eq!(
-                report
-                    .findings
-                    .iter()
-                    .find(|f| f.code == "kernel")
-                    .map(|f| f.level),
-                Some(Level::Blocker)
-            );
+            assert_eq!(level_of(&report, "kernel"), Some(Level::Blocker));
         }
     }
 
     #[test]
     fn sixteen_bit_depth_keeps_tiny_skia() {
         let mut input = input(HostOs::Windows);
-        input.color_depth = 16;
+        input.host.color_depth = 16;
         let report = PreflightDoctor.check(&input);
         assert!(!report.allow_wgpu);
         assert!(report.findings.iter().any(|f| f.code == "wgpu"));
@@ -735,11 +940,11 @@ mod tests {
     #[test]
     fn identical_gpus_need_a_layer_except_when_elevated() {
         let mut input = input(HostOs::Windows);
-        input.gpu_count = 2;
-        input.identical_gpu_ids = true;
+        input.vulkan.gpu_count = 2;
+        input.vulkan.identical_gpu_ids = true;
         let report = PreflightDoctor.check(&input);
         assert_eq!(report.gpu_selection, GpuSelection::FallbackLayer);
-        input.elevated = true;
+        input.host.elevated = true;
         let report = PreflightDoctor.check(&input);
         assert_eq!(report.gpu_selection, GpuSelection::BlockedByElevation);
         assert!(report.has_blocker());
@@ -748,17 +953,17 @@ mod tests {
     #[test]
     fn intel_requires_the_manifest_video_property() {
         let mut input = input(HostOs::Windows);
-        input.cpu_vendor = CpuVendor::Intel;
+        input.host.cpu_vendor = CpuVendor::Intel;
         assert!(PreflightDoctor.check(&input).disable_video_decode);
     }
 
     #[test]
     fn missing_linux_devices_block_startup() {
         let mut input = input(HostOs::Linux);
-        input.kvm_accessible = false;
-        input.udmabuf_accessible = false;
-        input.desktop_session = false;
-        input.windowed_vms = 1;
+        input.linux.kvm_accessible = false;
+        input.linux.udmabuf_accessible = false;
+        input.host.desktop_session = false;
+        input.host.windowed_vms = 1;
         let report = PreflightDoctor.check(&input);
         assert_eq!(
             report
@@ -774,67 +979,46 @@ mod tests {
     #[test]
     fn nvidia_map_count_and_mglru_are_advisory() {
         let mut input = input(HostOs::Linux);
-        input.nvidia_gpu = true;
-        input.vm_max_map_count = Some(65_536);
-        input.min_ttl_ms = Some(100);
+        input.gpu.nvidia_gpu = true;
+        input.linux.vm_max_map_count = Some(65_536);
+        input.linux.min_ttl_ms = Some(100);
         let report = PreflightDoctor.check(&input);
         assert!(!report.has_blocker());
         for code in ["vm.max_map_count", "lru_gen min_ttl_ms"] {
-            assert_eq!(
-                report
-                    .findings
-                    .iter()
-                    .find(|f| f.code == code)
-                    .map(|f| f.level),
-                Some(Level::Warning)
-            );
+            assert_eq!(level_of(&report, code), Some(Level::Warning), "{code}");
         }
     }
 
     #[test]
     fn missing_vulkan_loader_blocks_the_vm() {
         let mut no_loader = input(HostOs::Windows);
-        no_loader.vulkan_loader = false;
+        no_loader.vulkan.vulkan_loader = false;
         assert!(PreflightDoctor.check(&no_loader).has_blocker());
         let mut no_gpu = input(HostOs::Windows);
-        no_gpu.gpu_count = 0;
+        no_gpu.vulkan.gpu_count = 0;
         assert!(PreflightDoctor.check(&no_gpu).has_blocker());
         // No vulkaninfo tool must not be read as "no GPU".
         let mut unprobed = input(HostOs::Windows);
-        unprobed.vulkan_probed = false;
-        unprobed.gpu_count = 0;
+        unprobed.vulkan.vulkan_probed = false;
+        unprobed.vulkan.gpu_count = 0;
         let report = PreflightDoctor.check(&unprobed);
         assert!(!report.has_blocker());
-        assert_eq!(
-            report
-                .findings
-                .iter()
-                .find(|f| f.code == "vulkan")
-                .map(|f| f.level),
-            Some(Level::Warning)
-        );
+        assert_eq!(level_of(&report, "vulkan"), Some(Level::Warning));
     }
 
     #[test]
     fn whpx_without_firmware_virtualization_blocks() {
         let mut input = input(HostOs::Windows);
-        input.whpx = WhpxState::NoHypervisor;
+        input.host.whpx = WhpxState::NoHypervisor;
         let report = PreflightDoctor.check(&input);
         assert!(report.has_blocker());
-        assert_eq!(
-            report
-                .findings
-                .iter()
-                .find(|f| f.code == "whpx")
-                .map(|f| f.level),
-            Some(Level::Blocker)
-        );
+        assert_eq!(level_of(&report, "whpx"), Some(Level::Blocker));
     }
 
     #[test]
     fn counts_agree_with_the_findings() {
         let mut input = input(HostOs::Windows);
-        input.filesystem = String::from("exFAT");
+        input.host.filesystem = String::from("exFAT");
         let report = PreflightDoctor.check(&input);
         let (blockers, warnings, ok) = report.counts();
         assert_eq!(blockers + warnings + ok, report.findings.len());
@@ -853,54 +1037,33 @@ mod tests {
     #[test]
     fn distinct_gpus_use_the_loader_variable() {
         let mut input = input(HostOs::Windows);
-        input.gpu_count = 2;
+        input.vulkan.gpu_count = 2;
         let report = PreflightDoctor.check(&input);
         assert_eq!(report.gpu_selection, GpuSelection::LoaderVariable);
-        assert_eq!(
-            report
-                .findings
-                .iter()
-                .find(|f| f.code == "gpu")
-                .map(|f| f.level),
-            Some(Level::Ok)
-        );
+        assert_eq!(level_of(&report, "gpu"), Some(Level::Ok));
     }
 
     #[test]
     fn an_old_loader_falls_back_to_the_layer() {
         let mut input = input(HostOs::Windows);
-        input.gpu_count = 2;
-        input.old_vulkan_loader = true;
+        input.vulkan.gpu_count = 2;
+        input.vulkan.old_vulkan_loader = true;
         let report = PreflightDoctor.check(&input);
         assert_eq!(report.gpu_selection, GpuSelection::FallbackLayer);
-        assert_eq!(
-            report
-                .findings
-                .iter()
-                .find(|f| f.code == "gpu")
-                .map(|f| f.level),
-            Some(Level::Warning)
-        );
+        assert_eq!(level_of(&report, "gpu"), Some(Level::Warning));
     }
 
     #[test]
     fn low_memory_and_disabled_virtualization_block() {
         let mut input = input(HostOs::Windows);
-        input.available_memory_mib = 4095;
+        input.host.available_memory_mib = 4095;
         let report = PreflightDoctor.check(&input);
         assert_eq!(report.counts().0, 1);
-        input.virtualization_enabled = false;
+        input.host.virtualization_enabled = false;
         let report = PreflightDoctor.check(&input);
         assert_eq!(report.counts().0, 2);
         for code in ["memory", "virtualization"] {
-            assert_eq!(
-                report
-                    .findings
-                    .iter()
-                    .find(|f| f.code == code)
-                    .map(|f| f.level),
-                Some(Level::Blocker)
-            );
+            assert_eq!(level_of(&report, code), Some(Level::Blocker), "{code}");
         }
     }
 
@@ -916,12 +1079,165 @@ mod tests {
             ("", true),
         ] {
             let mut input = input(HostOs::Linux);
-            input.kernel_release = Some(String::from(release));
+            input.linux.kernel_release = Some(String::from(release));
             let report = PreflightDoctor.check(&input);
             assert_eq!(report.has_blocker(), blocked, "kernel {release:?}");
         }
         let mut unknown = input(HostOs::Linux);
-        unknown.kernel_release = None;
+        unknown.linux.kernel_release = None;
         assert!(PreflightDoctor.check(&unknown).has_blocker());
+    }
+
+    /// The grouped constructor states the same facts the flat one did, so the
+    /// whole report, not only the verdict, must be identical.
+    #[test]
+    fn grouped_input_reproduces_the_flat_scenario() {
+        let grouped = PreflightInput {
+            host: HostInput {
+                os: HostOs::Linux,
+                filesystem: String::from("NTFS"),
+                available_memory_mib: 16_384,
+                virtualization_enabled: true,
+                whpx: WhpxState::Active,
+                color_depth: 32,
+                elevated: false,
+                cpu_vendor: CpuVendor::Amd,
+                desktop_session: true,
+                windowed_vms: 0,
+            },
+            linux: LinuxInput {
+                kernel_release: Some(String::from("7.2.0-generic")),
+                kvm_accessible: true,
+                udmabuf_accessible: true,
+                display_available: true,
+                vm_max_map_count: Some(1_048_576),
+                min_ttl_ms: Some(0),
+                udev_rule_present: true,
+                usb_devices_usable: true,
+                amd_debug_kernel: false,
+            },
+            vulkan: VulkanInput {
+                gpu_count: 1,
+                identical_gpu_ids: false,
+                old_vulkan_loader: false,
+                vulkan_loader: true,
+                vulkan_probed: true,
+            },
+            gpu: GpuInput {
+                nvidia_gpu: false,
+                planned_memory_mib: 8192,
+                wayland_nvidia: false,
+            },
+            audio: AudioInput {
+                audio_enabled: true,
+                sound_output: true,
+                sound_input: true,
+            },
+        };
+        let report = PreflightDoctor.check(&grouped);
+        assert_eq!(report, PreflightDoctor.check(&input(HostOs::Linux)));
+        assert!(!report.has_blocker());
+        assert!(report.allow_wgpu);
+        assert!(!report.disable_video_decode);
+        assert_eq!(report.gpu_selection, GpuSelection::Default);
+    }
+
+    /// Windows-only and Linux-only tables must not leak into each other.
+    #[test]
+    fn os_specific_rules_do_not_leak() {
+        let linux = codes(&PreflightDoctor.check(&input(HostOs::Linux)));
+        assert!(!linux.contains(&"whpx"), "Linux report has a WHPX finding");
+
+        let windows = codes(&PreflightDoctor.check(&input(HostOs::Windows)));
+        for code in [
+            "kernel",
+            "kvm",
+            "udmabuf",
+            "vm.max_map_count",
+            "lru_gen min_ttl_ms",
+            "usb",
+        ] {
+            assert!(
+                !windows.contains(&code),
+                "Windows report has a Linux finding: {code}"
+            );
+        }
+
+        // The same isolation holds when the Linux facts say "broken".
+        let mut broken_linux = input(HostOs::Linux);
+        broken_linux.linux.kvm_accessible = false;
+        broken_linux.linux.udmabuf_accessible = false;
+        broken_linux.linux.kernel_release = None;
+        broken_linux.linux.usb_devices_usable = false;
+        broken_linux.linux.udev_rule_present = false;
+        let windows = codes(&PreflightDoctor.check(&PreflightInput {
+            host: HostInput {
+                os: HostOs::Windows,
+                ..broken_linux.host.clone()
+            },
+            ..broken_linux
+        }));
+        for code in ["kernel", "kvm", "udmabuf", "usb"] {
+            assert!(
+                !windows.contains(&code),
+                "Windows report has a Linux finding: {code}"
+            );
+        }
+    }
+
+    /// Rule order is part of the report, so the tables are pinned here.
+    #[test]
+    fn rule_tables_keep_the_finding_order() {
+        assert_eq!(
+            codes(&PreflightDoctor.check(&input(HostOs::Windows))),
+            [
+                "host",
+                "filesystem",
+                "memory",
+                "virtualization",
+                "whpx",
+                "color_depth",
+                "vulkan",
+                "audio",
+                "desktop",
+                "gpu",
+            ]
+        );
+        assert_eq!(
+            codes(&PreflightDoctor.check(&input(HostOs::Linux))),
+            [
+                "host",
+                "filesystem",
+                "memory",
+                "virtualization",
+                "kernel",
+                "kvm",
+                "udmabuf",
+                "color_depth",
+                "vulkan",
+                "vm.max_map_count",
+                "lru_gen min_ttl_ms",
+                "usb",
+                "audio",
+                "desktop",
+                "gpu",
+            ]
+        );
+    }
+
+    /// The advisory rules stay reachable from the last phase.
+    #[test]
+    fn advisory_rules_run_last() {
+        let mut input = input(HostOs::Linux);
+        input.host.cpu_vendor = CpuVendor::Intel;
+        input.gpu.wayland_nvidia = true;
+        input.linux.amd_debug_kernel = true;
+        let report = PreflightDoctor.check(&input);
+        assert!(report.disable_video_decode);
+        let codes = codes(&report);
+        assert_eq!(
+            &codes[codes.len() - 3..],
+            ["intel_uhd", "wayland_nvidia", "amd_debug_kernel"]
+        );
     }
 }
