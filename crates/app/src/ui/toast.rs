@@ -321,11 +321,13 @@ impl<M> canvas::Program<M> for RepaintAll {
     ) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let phase = iced::time::Instant::now().elapsed().subsec_nanos() % 1000;
+        // The phase is one of a thousand values, so the narrowing is exact.
+        let phase = u16::try_from(phase).unwrap_or(0);
         frame.fill_rectangle(
             Point::ORIGIN,
             bounds.size(),
             Color {
-                r: phase as f32 / 1000.0,
+                r: f32::from(phase) / 1000.0,
                 g: 0.0,
                 b: 0.0,
                 a: 0.0,
@@ -446,7 +448,7 @@ pub fn toaster<'a>(
         .iter()
         .map(|toast| {
             stack::Toast::new(toast.id, view(toast, title_color, muted_color))
-                .duration((toast.kind != Kind::Loading).then_some(Duration::from_secs(5)))
+                .duration((toast.kind != Kind::Loading).then_some(crate::constants::TOAST_LIFETIME))
         })
         .collect();
     let stack = stack::Toaster::new(stack_toasts, on_close)

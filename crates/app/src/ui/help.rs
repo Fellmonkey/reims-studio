@@ -4,6 +4,7 @@
 //! change to [`HELP`] only.
 
 /// One modal explanation, optionally bound to a Doctor finding code.
+#[derive(Debug)]
 pub(crate) struct HelpEntry {
     /// Finding code this entry documents; `None` for the generic fallback.
     pub code: Option<&'static str>,

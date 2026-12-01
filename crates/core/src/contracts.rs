@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -37,18 +38,25 @@ pub const HOST_PROFILE_SCHEMA_VERSION: u32 = 1;
 /// Schema version of `signatures.json`.
 pub const SIGNATURES_SCHEMA_VERSION: u32 = 1;
 
+/// Guest RAM range accepted in `vm.toml`, in MiB.
+pub const RAM_MIB_RANGE: RangeInclusive<u64> = 2048..=262_144;
+/// vCPU range accepted in `vm.toml`.
+pub const VCPU_RANGE: RangeInclusive<u32> = 1..=64;
+/// Display width range accepted in `vm.toml`, in pixels.
+pub const RESOLUTION_WIDTH_RANGE: RangeInclusive<u32> = 640..=7680;
+/// Display height range accepted in `vm.toml`, in pixels.
+pub const RESOLUTION_HEIGHT_RANGE: RangeInclusive<u32> = 480..=4320;
+/// `OpenCore` `ScanPolicy` used while macOS installs.
+pub const SCAN_POLICY_INSTALL: u32 = 983_811;
+/// `OpenCore` `ScanPolicy` used after installation.
+pub const SCAN_POLICY_RUNTIME: u32 = 983_299;
+
 /// Failures while reading, parsing or validating a contract file.
 #[derive(Debug, Error)]
 pub enum ContractError {
     /// The file could not be read.
-    #[error("cannot read {path}: {source}")]
-    Io {
-        /// Path that failed.
-        path: String,
-        /// Underlying I/O failure.
-        #[source]
-        source: std::io::Error,
-    },
+    #[error("cannot read {0}")]
+    Io(#[from] crate::error::IoError),
     /// The file is not valid JSON.
     #[error("invalid JSON in {path}: {source}")]
     Json {
@@ -656,7 +664,7 @@ pub enum GraphicsMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiskBus {
-    /// NVMe at `addr=0xa`, the default.
+    /// `NVMe` at `addr=0xa`, the default.
     Nvme,
     /// Legacy SATA for macOS 11-13.
     SataLegacy,
@@ -710,7 +718,7 @@ pub struct VmConfig {
     pub mac: String,
     /// USB devices for hotplug-capable passthrough.
     pub usb_devices: Vec<UsbDevice>,
-    /// OpenCore `ScanPolicy`: `983811` during install, `983299` afterwards.
+    /// `OpenCore` `ScanPolicy`: `983811` during install, `983299` afterwards.
     pub scan_policy: u32,
 }
 
@@ -731,7 +739,7 @@ impl VmConfig {
             hidpi: HiDpi::OneX,
             mac: String::from("52:54:00:11:22:33"),
             usb_devices: Vec::new(),
-            scan_policy: 983_811,
+            scan_policy: SCAN_POLICY_INSTALL,
         }
     }
 }
@@ -741,19 +749,27 @@ impl Validate for VmConfig {
         check_schema(self.schema_version, VM_SCHEMA_VERSION, "schema_version")?;
         ContractError::require_name("name", &self.name, "unsafe folder name")?;
         ContractError::require(
-            (2048..=262_144).contains(&self.ram_mib),
+            RAM_MIB_RANGE.contains(&self.ram_mib),
             "ram_mib",
-            "expected 2048..=262144 MiB",
+            format!(
+                "expected {}..={} MiB",
+                RAM_MIB_RANGE.start(),
+                RAM_MIB_RANGE.end()
+            ),
         )?;
-        ContractError::require((1..=64).contains(&self.vcpus), "vcpus", "expected 1..=64")?;
+        ContractError::require(
+            VCPU_RANGE.contains(&self.vcpus),
+            "vcpus",
+            format!("expected {}..={}", VCPU_RANGE.start(), VCPU_RANGE.end()),
+        )?;
         ContractError::require(
             is_mac_address(&self.mac),
             "mac",
             "expected six hex byte pairs",
         )?;
         ContractError::require(
-            (640..=7680).contains(&self.resolution.width)
-                && (480..=4320).contains(&self.resolution.height),
+            RESOLUTION_WIDTH_RANGE.contains(&self.resolution.width)
+                && RESOLUTION_HEIGHT_RANGE.contains(&self.resolution.height),
             "resolution",
             "resolution out of range",
         )?;
@@ -764,9 +780,9 @@ impl Validate for VmConfig {
             "Safe Mode is capped at 1920x1080",
         )?;
         ContractError::require(
-            matches!(self.scan_policy, 983_811 | 983_299),
+            matches!(self.scan_policy, SCAN_POLICY_INSTALL | SCAN_POLICY_RUNTIME),
             "scan_policy",
-            "expected 983811 or 983299",
+            format!("expected {SCAN_POLICY_INSTALL} or {SCAN_POLICY_RUNTIME}"),
         )?;
         for device in &self.usb_devices {
             device.validate()?;
@@ -1063,6 +1079,33 @@ mod tests {
             height: 1440,
         };
         assert!(config.validate().is_err());
+    }
+
+    /// The named range constants must keep the wording users already saw.
+    #[test]
+    fn vm_config_reports_the_named_ranges() {
+        let mut config = VmConfig::new("macos-tahoe");
+        config.ram_mib = RAM_MIB_RANGE.end() + 1;
+        assert_invalid(config.validate(), "ram_mib", "expected 2048..=262144 MiB");
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.vcpus = VCPU_RANGE.end() + 1;
+        assert_invalid(config.validate(), "vcpus", "expected 1..=64");
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.scan_policy = 0;
+        assert_invalid(
+            config.validate(),
+            "scan_policy",
+            "expected 983811 or 983299",
+        );
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.resolution = Resolution {
+            width: RESOLUTION_WIDTH_RANGE.end() + 1,
+            height: Resolution::default().height,
+        };
+        assert_invalid(config.validate(), "resolution", "resolution out of range");
     }
 
     #[test]

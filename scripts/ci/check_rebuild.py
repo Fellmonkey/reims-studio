@@ -19,10 +19,17 @@ from pathlib import Path
 # The shared helpers live one directory above this script (scripts/).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from release_tools import atomic_write_json, github_output, run, sha256_file  # noqa: E402
+from release_tools import (  # noqa: E402
+    ReleaseError,
+    atomic_write_json,
+    atomic_write_text,
+    github_output,
+    run,
+    sha256_file,
+)
 
-# Upstream files and trees that feed the engine bundle. Changes outside this
-# list (docs, tests, examples) do not affect a published engine.
+# Upstream files and trees that feed the engine bundle. Documentation changes do
+# not rebuild an engine (PY-21), so only build inputs are listed here.
 UPSTREAM_WATCH = (
     "Makefile",
     "Cargo.toml",
@@ -30,21 +37,19 @@ UPSTREAM_WATCH = (
     "xtask/src",
     "guest/prebuilt",
     "firmware/prebuilt",
-    "docs/qemu.md",
-    "docs/known-issues.md",
 )
 
 # Files in this repository that change how the engine is built or described.
+# The whole scripts/ci tree is watched rather than a hand-maintained file list,
+# so a new helper cannot silently drop out of the fingerprint (PY-21).
 LOCAL_WATCH = (
-    "scripts/ci/clone-upstream.sh",
-    "scripts/ci/collect-bundle.sh",
-    "scripts/ci/build-layer.sh",
-    "scripts/ci/generate-manifest.sh",
-    "scripts/ci/pack.sh",
-    "scripts/ci/lib.sh",
+    "engine-meta.toml",
+    "patches",
+    "scripts/ci",
     "scripts/release_tools.py",
     "scripts/make_manifest.py",
     "scripts/make_index.py",
+    "scripts/make_changelog.py",
     ".github/workflows/build-engines.yml",
 )
 
@@ -52,11 +57,17 @@ SCHEMA_VERSION = 1
 
 
 def digest_path(path: Path) -> str:
-    """Hashes a file or the sorted contents of a directory tree."""
+    """Hashes a file or the sorted contents of a directory tree.
+
+    Interpreter caches (``__pycache__``, ``*.pyc``) are ignored: they are
+    regenerated locally and must not flip a published build state.
+    """
     if path.is_file():
         return sha256_file(path)
     digest = hashlib.sha256()
     for child in sorted(p for p in path.rglob("*") if p.is_file()):
+        if "__pycache__" in child.parts or child.suffix == ".pyc":
+            continue
         digest.update(str(child.relative_to(path)).encode())
         digest.update(child.read_bytes())
     return digest.hexdigest()
@@ -141,6 +152,16 @@ def parse_args() -> argparse.Namespace:
         help="resolved engine source SHA to record as this build's revision",
     )
     parser.add_argument("--force", action="store_true", help="rebuild even if nothing changed")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the report without writing the state, the report or step outputs",
+    )
+    parser.add_argument(
+        "--no-github",
+        action="store_true",
+        help="do not write GITHUB_OUTPUT/GITHUB_STEP_SUMMARY (local runs)",
+    )
     return parser.parse_args()
 
 
@@ -148,6 +169,13 @@ def main() -> int:
     args = parse_args()
     current = collect(args.upstream, args.local, args)
     rebuild, lines = verdict(current, previous_sources(args.state), args.force)
+    report = "\n".join(lines) + "\n"
+    print(report)
+    if args.dry_run:
+        print("dry run: build-state.json, report and step outputs were not written")
+        return 0
+    # The state is written first: a report that claims a build state only exists
+    # once that state is on disk (PY-22).
     atomic_write_json(
         args.output,
         {
@@ -156,10 +184,10 @@ def main() -> int:
             "sources": current,
         },
     )
-    report = "\n".join(lines) + "\n"
     if args.report:
-        args.report.write_text(report, encoding="utf-8")
-    print(report)
+        atomic_write_text(args.report, report)
+    if args.no_github:
+        return 0
     github_output("rebuild", "true" if rebuild else "false")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:

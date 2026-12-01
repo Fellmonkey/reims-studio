@@ -14,6 +14,15 @@ use reims_platform::preflight::WhpxState;
 
 use crate::host_setup;
 
+/// Reads a one-line host file and parses its trimmed contents.
+///
+/// Missing files and unparseable values both mean "this fact is unknown", so
+/// callers keep their own default instead of failing the whole probe.
+pub(crate) fn read_trim_parse<T: std::str::FromStr>(path: impl AsRef<Path>) -> Option<T> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.trim().parse().ok()
+}
+
 /// What could be learned about this host by reading its state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
@@ -129,12 +138,8 @@ pub fn collect(root: &Path) -> Facts {
         sound_input: sound.input,
         udev_rule_present: host_setup::udev_rule_present(),
         usb_devices_usable: usb_devices_usable(),
-        vm_max_map_count: std::fs::read_to_string("/proc/sys/vm/max_map_count")
-            .ok()
-            .and_then(|text| text.trim().parse().ok()),
-        min_ttl_ms: std::fs::read_to_string(host_setup::MIN_TTL_FILE)
-            .ok()
-            .and_then(|text| text.trim().parse().ok()),
+        vm_max_map_count: read_trim_parse("/proc/sys/vm/max_map_count"),
+        min_ttl_ms: read_trim_parse(host_setup::MIN_TTL_FILE),
     }
 }
 

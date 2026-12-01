@@ -10,13 +10,16 @@ cd "$(repo_root)"
 
 require_env CHANNEL GITHUB_SHA OS_NAME QEMU_REF ENGINE_PREFIX VIDEO_PROP
 py="$(python_bin)"
+abi_version="$(engine_meta abi_version)"
+macos_range="$(engine_meta supported_macos_range)"
 
 bundle="upstream/reims-vgpu/bundle"
-rom="$(basename "$(ls "$bundle"/firmware/*.rom | head -n1)")"
+rom="$(basename "$(find "$bundle/firmware" -maxdepth 1 -name '*.rom' -print | sort | head -n1)")"
+test -n "$rom" || die "no .rom file in $bundle/firmware"
 if [ -f "$bundle/firmware/OVMF_CODE.fd" ]; then
   ovmf="$(stat -c %s "$bundle/firmware/OVMF_CODE.fd")"
 else
-  ovmf=2097152
+  die "$bundle/firmware/OVMF_CODE.fd is missing; the OVMF pair check would fail"
 fi
 
 args=(
@@ -25,13 +28,13 @@ args=(
   --engine-id "$(engine_id "$ENGINE_PREFIX" "$CHANNEL" "$GITHUB_SHA")"
   --os "$OS_NAME"
   --channel "$CHANNEL"
-  --abi-version 1
+  --abi-version "$abi_version"
   --source-revision "$GITHUB_SHA"
   --qemu-revision "$QEMU_REF"
   --rom-filename "$rom"
   --video-prop-name "$VIDEO_PROP"
   --ovmf-size "$ovmf"
-  --supported-macos-range "26.4+"
+  --supported-macos-range "$macos_range"
   --set-toml upstream/reims-vgpu/guest/prebuilt/set.toml
 )
 if [ -n "${VA_DRIVER:-}" ]; then

@@ -2,11 +2,20 @@
 
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::{Ui, format, tokens};
+use crate::ui::{Ui, format, tokens, widgets};
 use crate::{Message, Studio, warning_signature};
 use iced::Theme;
 use iced::widget::{checkbox, column, row};
-use reims_platform::preflight::Level;
+use reims_platform::preflight::{Level, PreflightReport};
+
+/// Whether the user accepted the advisory findings currently on screen.
+///
+/// Doctor can re-run and produce a different set, so the checkbox follows the
+/// stored signature rather than a boolean that outlives the report.
+pub(crate) fn acknowledged(studio: &Studio, report: &PreflightReport) -> bool {
+    warning_signature(report)
+        .is_some_and(|signature| studio.warning_signature.as_deref() == Some(signature.as_str()))
+}
 
 /// Renders the diagnostics card.
 pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
@@ -16,26 +25,21 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .pending_action
                 .as_ref()
                 .is_some_and(|job| job.kind == crate::ActionKind::Doctor && job.is_busy());
-            column![
-                t::body(
-                    theme,
-                    if checking {
-                        "Checking this PC..."
-                    } else {
-                        "Checks have not run yet."
-                    }
-                ),
-                t::muted(
-                    theme,
-                    if checking {
-                        "Host probes can take a few seconds."
-                    } else {
-                        "Press Run checks on the previous step."
-                    }
-                ),
-            ]
-            .spacing(tokens::GAP_SM)
-            .into()
+            if checking {
+                column![
+                    t::body(theme, "Checking this PC..."),
+                    t::muted(theme, "Host probes can take a few seconds."),
+                ]
+                .spacing(tokens::GAP_SM)
+                .into()
+            } else {
+                t::empty_state(
+                    "Checks have not run yet.",
+                    "Press Run checks on the previous step.",
+                    "Run checks",
+                    Message::RunDoctor,
+                )
+            }
         }
         Some(report) => {
             let blockers = format::count_findings(report, Level::Blocker);
@@ -50,34 +54,27 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .spacing(tokens::GAP_SM)
                 .into(),
             ];
-            for finding in &report.findings {
-                let tone = t::tone_for(finding.level);
-                items.push(
-                    row![
-                        t::badge(finding.code, tone),
-                        t::body(theme, finding.message.clone())
-                    ]
-                    .spacing(tokens::GAP_MD)
-                    .into(),
-                );
+            items.push(widgets::finding_list(theme, &report.findings, |finding| {
                 let automatic = studio
                     .host_fixes
                     .iter()
                     .find(|fix| fix.code == finding.code && !fix.done);
                 if let Some(fix) = automatic {
-                    items.push(
+                    Some(
                         shadcn_iced::button::button(format!("Apply fix: {}", fix.title))
                             .variant(shadcn_iced::button::Variant::Secondary)
                             .on_press(Message::ApplyDoctorFix(finding.code.to_string()))
                             .into(),
-                    );
+                    )
                 } else if finding.level != Level::Ok {
-                    items.push(t::secondary(
+                    Some(t::secondary(
                         "How to fix this",
                         Message::ShowFixHelp(finding.code),
-                    ));
+                    ))
+                } else {
+                    None
                 }
-            }
+            }));
             if studio.restart_pending || studio.whpx_pending_reboot {
                 items.push(
                     shadcn_iced::button::button(if studio.restart_confirm {
@@ -90,10 +87,9 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     .into(),
                 );
             }
-            if let Some(signature) = warning_signature(report) {
-                let acknowledged = studio.warning_signature.as_deref() == Some(signature.as_str());
+            if warning_signature(report).is_some() {
                 items.push(
-                    checkbox(acknowledged)
+                    checkbox(acknowledged(studio, report))
                         .label("I understand the advisory findings")
                         .on_toggle(Message::AckWarnings)
                         .into(),

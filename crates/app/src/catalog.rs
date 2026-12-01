@@ -5,7 +5,6 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
 
 use crate::fsutil;
 use reims_core::contracts::{
@@ -37,7 +36,7 @@ pub fn load(path: &Path) -> Result<Vec<EngineRelease>, String> {
 pub fn fetch(root: &Path, channel: Channel) -> Result<Vec<EngineRelease>, String> {
     let index_url = index_url(channel);
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_global(Some(crate::constants::INDEX_TIMEOUT))
         .https_only(true)
         .build();
     let agent: ureq::Agent = config.into();
@@ -88,7 +87,7 @@ pub fn install_with_cancel(
     let archive = cache.join(format!("{}.tar.zst", engine.engine_id));
 
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(300)))
+        .timeout_global(Some(crate::constants::ARCHIVE_TIMEOUT))
         .https_only(true)
         .build();
     let agent: ureq::Agent = config.into();

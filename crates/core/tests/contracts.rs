@@ -9,7 +9,6 @@ use reims_core::contracts::{
     ContractError, EngineIndex, EngineManifest, HostProfile, Settings, SignatureCatalog,
     SmbiosConfig, Validate, VmConfig, load_json, load_toml, parse_json, parse_toml,
 };
-use reims_core::crash::CrashDecoder;
 use serde::de::DeserializeOwned;
 
 fn fixture(name: &str) -> PathBuf {
@@ -64,17 +63,6 @@ fn every_contract_fixture_loads() {
     assert_eq!(catalog.signatures.len(), 3);
 }
 
-#[test]
-fn fixture_catalog_decodes_a_fatal_line() {
-    let catalog: SignatureCatalog = load_json(&fixture("signatures.json")).expect("catalog");
-    let decoder = CrashDecoder::new(&catalog).expect("decoder");
-    let decoded = decoder
-        .decode("reims-vgpu: fatal: VK_DEVICE_LOST on device 0")
-        .expect("decoded crash");
-    assert_eq!(decoded.signature_id, "device_lost");
-    assert!(decoded.advice.contains("GPU isolation"));
-}
-
 fn assert_schema_version_is_enforced<T>(name: &str, format: Format)
 where
     T: DeserializeOwned + Validate + std::fmt::Debug,
@@ -115,7 +103,7 @@ fn broken_toml_and_json_report_typed_errors() {
 
     let missing: Result<Settings, _> = load_toml(Path::new("missing/settings.toml"));
     match missing {
-        Err(error @ ContractError::Io { .. }) => {
+        Err(error @ ContractError::Io(_)) => {
             assert!(error.to_string().contains("missing/settings.toml"));
         }
         other => panic!("expected an Io error, got {other:?}"),

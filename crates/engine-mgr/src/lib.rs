@@ -2,7 +2,7 @@
 //!
 //! The manager never compiles an engine and never downloads installers: it
 //! selects a release from `index.json`, verifies its SHA256 digest and unpacks
-//! a CI-built `.tar.zst` archive into the portable folder. Firmware, OpenCore
+//! a CI-built `.tar.zst` archive into the portable folder. Firmware, `OpenCore`
 //! and macOS installers are produced by the bundled `reims-util` at setup
 //! time; this crate only checks the OVMF pair afterwards.
 

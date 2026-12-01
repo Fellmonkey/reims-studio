@@ -4,7 +4,7 @@
 //! the dispatch to one section module per [`SetupStep`]. Every section lives in
 //! its own file and only renders its card.
 
-mod doctor;
+pub(crate) mod doctor;
 mod engine;
 mod install;
 mod macos;

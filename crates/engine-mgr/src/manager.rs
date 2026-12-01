@@ -14,6 +14,7 @@ use std::io::Read;
 use std::path::Path;
 
 use reims_core::contracts::{Channel, EngineIndex, EngineRelease, HostOs};
+use reims_core::error::IoError;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -26,14 +27,8 @@ pub enum EngineError {
     #[error(transparent)]
     Contract(#[from] reims_core::contracts::ContractError),
     /// A file operation failed.
-    #[error("cannot access {path}: {source}")]
-    Io {
-        /// Path that failed.
-        path: String,
-        /// Underlying I/O failure.
-        #[source]
-        source: std::io::Error,
-    },
+    #[error("cannot access {0}")]
+    Io(#[from] IoError),
     /// The archive digest does not match the release index.
     #[error("SHA256 mismatch: expected {expected}, got {actual}")]
     HashMismatch {
@@ -52,10 +47,7 @@ pub enum EngineError {
 
 impl EngineError {
     pub(crate) fn io(path: &Path, source: std::io::Error) -> Self {
-        Self::Io {
-            path: path.display().to_string(),
-            source,
-        }
+        Self::Io(IoError::new(path, source))
     }
 }
 

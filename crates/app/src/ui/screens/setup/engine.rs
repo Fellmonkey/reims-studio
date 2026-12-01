@@ -35,15 +35,9 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         Some(engine) => {
             let installed = crate::engine_is_installed(&studio.portable_root, engine);
             let install_control: Ui<'a> = if studio.installing {
+                // The bar is the only progress display; the busy toast carries
+                // the same numbers, so the card does not repeat them.
                 column![
-                    t::muted(
-                        theme,
-                        format!(
-                            "Downloading {}/{} MiB",
-                            studio.install_progress / (1024 * 1024),
-                            studio.install_total / (1024 * 1024)
-                        )
-                    ),
                     t::bytes(studio.install_progress, studio.install_total),
                     t::secondary("Cancel download", Message::CancelInstall),
                 ]

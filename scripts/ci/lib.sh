@@ -59,6 +59,37 @@ engine_id() {
   printf '%s-%s-%s\n' "$1" "$2" "$3"
 }
 
+# engine_meta KEY [FILE] - prints a value from engine-meta.toml (D-9).
+# KEY is `abi_version` or `supported_macos_range`; FILE defaults to the
+# repository copy. Keeps shell steps on the same constants as Python.
+engine_meta() {
+  if [[ $# -lt 1 || $# -gt 2 ]]; then
+    die "engine_meta requires <key> [file]"
+  fi
+  local key="$1" file="${2:-}"
+  local py
+  py="$(python_bin)"
+  local args=(scripts/release_tools.py meta --key "$key")
+  if [[ -n "$file" ]]; then
+    args+=(--file "$file")
+  fi
+  (cd "$(repo_root)" && "$py" "${args[@]}")
+}
+
+# env_default NAME VALUE - sets NAME only when it is unset or empty.
+# Callers use it for local runs; CI always passes explicit values (D-12).
+env_default() {
+  local name="$1" value="$2"
+  if [[ -z "${!name:-}" ]]; then
+    export "${name}=${value}"
+  fi
+}
+
+# git_rev [DIR] - prints the current commit of DIR (repository root by default).
+git_rev() {
+  git -C "${1:-$(repo_root)}" rev-parse HEAD
+}
+
 # retry [--attempts N] [--delay SECONDS] -- COMMAND [ARGS...]
 # Runs COMMAND until it succeeds or the attempt budget is exhausted. Defaults
 # are 3 attempts and 5 seconds; RETRY_ATTEMPTS/RETRY_DELAY override them.

@@ -16,7 +16,7 @@ use shadcn_iced::button as si_button;
 use shadcn_iced::prelude::Mode;
 
 use crate::ui::shell::Page;
-use crate::{Message, Studio};
+use crate::{Message, Modal, Studio};
 
 /// One rendered element of this app, so signatures name the renderer once.
 pub(crate) type Ui<'a> = Element<'a, Message, Theme>;
@@ -40,6 +40,11 @@ pub fn load_theme(root: &std::path::Path) -> Mode {
 }
 
 /// Persists the appearance preference outside the launcher's core contracts.
+///
+/// # Errors
+///
+/// Returns the I/O failure text when `ui_settings.toml` cannot be replaced;
+/// the caller shows it in the status line and keeps the current theme.
 pub fn save_theme(root: &std::path::Path, mode: Mode) -> Result<(), String> {
     let value = match mode {
         Mode::Light => "light",
@@ -74,35 +79,43 @@ pub fn view(studio: &Studio) -> Ui<'_> {
         .height(Length::Fill)
         .style(theme::page_style)
         .into();
-    // A help dialog opened from the Recovery checklist takes priority; the
-    // mandatory guide returns once the help is closed.
-    if studio.install_guide && studio.fix_help.is_none() {
-        let body: Ui<'_> = column![
-            text(screens::setup::RECOVERY_STEPS).size(14.0),
-            text(screens::setup::RECOVERY_NOTE).size(13.0),
-        ]
-        .spacing(tokens::GAP_MD)
-        .into();
-        let footer: Vec<Ui<'_>> = vec![
-            si_button::button("Got it")
-                .variant(si_button::Variant::Outline)
-                .on_press(Message::CloseInstallGuide)
-                .into(),
-        ];
-        let modal = widgets::modal(
-            page,
-            "Install macOS in the VM",
-            "The VM boots into macOS Recovery. Do this before choosing Reinstall macOS:",
-            body,
-            footer,
-            Message::CloseInstallGuide,
-        );
-        return toast::toaster(modal, &studio.toasts, Message::DismissToast, theme);
-    }
-    let Some(help) = &studio.fix_help else {
-        return toast::toaster(page, &studio.toasts, Message::DismissToast, theme);
+    // One modal slot means precedence is a plain `match`, not a pair of flags
+    // whose combination decides what is visible.
+    let modal: Ui<'_> = match studio.modal {
+        None => page,
+        Some(Modal::InstallGuide) => install_guide(page),
+        Some(Modal::FixHelp { help, .. }) => fix_help(page, help),
     };
-    let steps: Vec<Ui<'_>> = help
+    toast::toaster(modal, &studio.toasts, Message::DismissToast, theme)
+}
+
+/// The mandatory Recovery checklist shown when the install step opens.
+fn install_guide<'a>(page: Ui<'a>) -> Ui<'a> {
+    let body: Ui<'a> = column![
+        text(screens::setup::RECOVERY_STEPS).size(14.0),
+        text(screens::setup::RECOVERY_NOTE).size(13.0),
+    ]
+    .spacing(tokens::GAP_MD)
+    .into();
+    let footer: Vec<Ui<'a>> = vec![
+        si_button::button("Got it")
+            .variant(si_button::Variant::Outline)
+            .on_press(Message::CloseInstallGuide)
+            .into(),
+    ];
+    widgets::modal(
+        page,
+        "Install macOS in the VM",
+        "The VM boots into macOS Recovery. Do this before choosing Reinstall macOS:",
+        body,
+        footer,
+        Message::CloseInstallGuide,
+    )
+}
+
+/// A Doctor finding's step-by-step explanation.
+fn fix_help<'a>(page: Ui<'a>, help: &'static crate::ui::help::HelpEntry) -> Ui<'a> {
+    let steps: Vec<Ui<'a>> = help
         .steps
         .iter()
         .enumerate()
@@ -115,7 +128,7 @@ pub fn view(studio: &Studio) -> Ui<'_> {
             .into()
         })
         .collect();
-    let mut buttons: Vec<Ui<'_>> = vec![
+    let mut buttons: Vec<Ui<'a>> = vec![
         si_button::button("Close")
             .variant(si_button::Variant::Outline)
             .on_press(Message::CloseFixHelp)
@@ -129,22 +142,21 @@ pub fn view(studio: &Studio) -> Ui<'_> {
                 .into(),
         );
     }
-    let body: Ui<'_> = column![
+    let body: Ui<'a> = column![
         text("Steps").size(13.0),
         column(steps).spacing(tokens::GAP_SM),
         text("Official documentation").size(13.0),
     ]
     .spacing(tokens::GAP_MD)
     .into();
-    let modal = widgets::modal(
+    widgets::modal(
         page,
         help.title,
         help.description,
         body,
         buttons,
         Message::CloseFixHelp,
-    );
-    toast::toaster(modal, &studio.toasts, Message::DismissToast, theme)
+    )
 }
 
 #[cfg(test)]

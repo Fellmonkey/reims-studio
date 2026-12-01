@@ -1,0 +1,16 @@
+# Release-wide engine constants (D-9).
+#
+# Single source of truth for the values that must agree between the engine
+# manifest, the published index and the launcher contract:
+#
+#   scripts/make_manifest.py --abi-version      (default: this file)
+#   scripts/make_index.py     --abi-version     (default: this file)
+#   scripts/ci/generate-manifest.sh             (reads this file via release_tools)
+#   scripts/ci/generate-index.sh                (reads this file via release_tools)
+#
+# `abi_version` bumps whenever the mapping from manifest fields to QEMU command
+# line arguments changes. `supported_macos_range` is the guest macOS range the
+# published bundles are tested against.
+schema_version = 1
+abi_version = 1
+supported_macos_range = "26.4+"

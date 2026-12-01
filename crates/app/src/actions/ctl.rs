@@ -148,6 +148,8 @@ impl CtlClient {
             .map_err(|error| AppError::Ctl(format!("cannot start VM with reims-ctl: {error}")))?;
         let text = combined(&output);
         let log = self.root.join("vms").join(name).join("vm-launch.log");
+        // Diagnostic log only: a failed write must not replace the truthful
+        // start result the caller is about to receive.
         let _ = std::fs::write(&log, &text);
         if output.status.success() {
             Ok(())
@@ -203,7 +205,8 @@ impl CtlClient {
         let vm_dir = self.root.join("vms").join(&config.name);
         let ctl_dir = ctl_vm_dir(&self.root, &config.name);
         // Removing the directory is not enough: reims-ctl keeps a registry
-        // entry. Drop it first, ignoring "not found" on the first registration.
+        // entry. Drop it first; "not found" is the normal first-registration
+        // answer, so the exit code carries no information here.
         let _ = self.output(&["delete", &config.name, "--yes"]);
         if ctl_dir.exists() {
             std::fs::remove_dir_all(&ctl_dir).map_err(AppError::io)?;
@@ -297,7 +300,7 @@ impl CtlClient {
         command
             .current_dir(root)
             .args(["create", name, "--ipsw", "latest", "--start"])
-            .env("REIMS_CTL_UTIL", util)
+            .env(crate::constants::CTL_UTIL_ENV, util)
             .env("XDG_DATA_HOME", root.join("reims-ctl-data"));
         command
     }
@@ -349,12 +352,15 @@ pub(crate) fn ctl_vm_dir(root: &Path, name: &str) -> PathBuf {
 /// to run without a system-wide install.
 pub(crate) fn prepare_ctl_command(command: &mut Command, root: &Path, engine_id: &str) {
     set_portable_env(command, root);
-    command.env("REIMS_CTL_UTIL", tool(root, engine_id, Tool::ReimsUtil));
+    command.env(
+        crate::constants::CTL_UTIL_ENV,
+        tool(root, engine_id, Tool::ReimsUtil),
+    );
     let qemu = tool(root, engine_id, Tool::Qemu);
     // reims-ctl otherwise looks for its own qemu/current install under its
     // data dir; our portable bundle keeps QEMU beside the tool.
-    command.env("REIMS_CTL_QEMU", &qemu);
-    command.env("REIMS_CTL__QEMU", &qemu);
+    command.env(crate::constants::CTL_QEMU_ENV, &qemu);
+    command.env(crate::constants::CTL_QEMU_COMPAT_ENV, &qemu);
     command.env("XDG_DATA_HOME", root.join("reims-ctl"));
 }
 

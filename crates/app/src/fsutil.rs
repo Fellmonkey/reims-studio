@@ -18,6 +18,8 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> 
         file.sync_all()?;
     }
     if let Err(error) = std::fs::rename(&temporary, path) {
+        // Best effort: the temporary file is abandoned and must not mask the
+        // rename failure that is returned below.
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }

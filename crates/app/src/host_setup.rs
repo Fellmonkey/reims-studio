@@ -8,6 +8,8 @@ use std::process::Command;
 
 use reims_core::contracts::HostOs;
 
+use crate::host_facts;
+
 /// One host-side fix, computed from the current machine state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostFix {
@@ -33,6 +35,7 @@ pub(crate) fn no_console_window(command: &mut Command) {
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     #[cfg(not(windows))]
+    // The parameter only matters for the Windows console flag above.
     let _ = command;
 }
 
@@ -131,10 +134,7 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
     }
 
     let (want, raise) = map_count_target(memory_mib);
-    let maps = std::fs::read_to_string("/proc/sys/vm/max_map_count")
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let maps = host_facts::read_trim_parse::<u64>("/proc/sys/vm/max_map_count").unwrap_or(0);
     if maps < want {
         out.push(HostFix {
             code: "vm.max_map_count",
@@ -150,10 +150,7 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
         });
     }
 
-    let min_ttl = std::fs::read_to_string(MIN_TTL_FILE)
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let min_ttl = host_facts::read_trim_parse::<u64>(MIN_TTL_FILE).unwrap_or(0);
     if min_ttl > 0 {
         out.push(HostFix {
             code: "lru_gen min_ttl_ms",
@@ -212,6 +209,7 @@ pub fn group_name(meta: &std::fs::Metadata) -> Option<String> {
     }
     #[cfg(not(unix))]
     {
+        // No gid is exposed on this host, and callers treat `None` as unknown.
         let _ = meta;
         None
     }
@@ -219,6 +217,11 @@ pub fn group_name(meta: &std::fs::Metadata) -> Option<String> {
 
 /// Restarts the host after a fix that needs it. Windows asks for elevation
 /// again: a restart must never happen silently.
+///
+/// # Errors
+///
+/// Returns the elevated command's failure text when the privilege prompt is
+/// dismissed or the restart cannot be scheduled.
 pub fn restart_host(os: HostOs) -> Result<(), String> {
     let command = if os == HostOs::Windows {
         String::from(
@@ -239,6 +242,11 @@ pub fn restart_host(os: HostOs) -> Result<(), String> {
 }
 
 /// Runs one fix, asking the desktop's privilege helper for elevation.
+///
+/// # Errors
+///
+/// Returns the failure text when the helper cannot start, the user cancels the
+/// prompt, or the command exits unsuccessfully.
 pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
     if fix.done {
         return Ok(String::from("Already applied."));

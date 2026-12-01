@@ -5,6 +5,7 @@
 
 use iced::widget::{column, row, text};
 use iced::{Length, Theme};
+use reims_platform::preflight::{Finding, Level};
 use shadcn_iced::button as si_button;
 use shadcn_iced::prelude::{dialog, input};
 
@@ -36,15 +37,6 @@ pub fn kv<'a>(theme: &Theme, label: &'static str, value: impl Into<String>) -> U
     row![t::muted(theme, label), t::body(theme, value)]
         .spacing(tokens::GAP_LG)
         .into()
-}
-
-/// A vertical list of [`kv`] lines.
-pub fn kv_rows<'a>(theme: &Theme, rows: &[(&'static str, String)]) -> Ui<'a> {
-    let lines: Vec<Ui<'a>> = rows
-        .iter()
-        .map(|(label, value)| kv(theme, label, value.clone()))
-        .collect();
-    column(lines).spacing(tokens::GAP_SM).into()
 }
 
 /// Primary actions followed by secondary ones, wrapping instead of overflowing.
@@ -122,6 +114,51 @@ pub fn modal<'a>(
 /// A shell command shown in the fixed-width code style of the installer step.
 pub fn code_block<'a>(command: impl Into<String>) -> Ui<'a> {
     text(command.into()).size(12.0).into()
+}
+
+/// One finding: its code badge, message and, when present, its fix action.
+///
+/// The action sits under the text so a long message never squeezes a button
+/// into an unreadable width.
+pub fn finding_row<'a>(
+    theme: &Theme,
+    code: &str,
+    level: Level,
+    message: impl Into<String>,
+    action: Option<Ui<'a>>,
+) -> Ui<'a> {
+    let header: Ui<'a> = row![
+        t::badge(code, t::tone_for(level)),
+        t::body(theme, message.into())
+    ]
+    .spacing(tokens::GAP_MD)
+    .into();
+    let mut items: Vec<Ui<'a>> = vec![header];
+    if let Some(action) = action {
+        items.push(action);
+    }
+    column(items).spacing(tokens::GAP_XS).into()
+}
+
+/// Every finding as a [`finding_row`], with an optional action per entry.
+pub fn finding_list<'a>(
+    theme: &Theme,
+    findings: &[Finding],
+    action: impl Fn(&Finding) -> Option<Ui<'a>>,
+) -> Ui<'a> {
+    let rows: Vec<Ui<'a>> = findings
+        .iter()
+        .map(|finding| {
+            finding_row(
+                theme,
+                finding.code,
+                finding.level,
+                finding.message.clone(),
+                action(finding),
+            )
+        })
+        .collect();
+    column(rows).spacing(tokens::GAP_SM).into()
 }
 
 #[cfg(test)]

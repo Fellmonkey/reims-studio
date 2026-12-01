@@ -8,6 +8,7 @@
 #![allow(clippy::expect_used)]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use reims_core::contracts::{
@@ -77,7 +78,7 @@ fn render(command: &CommandSpec) -> String {
     }
     text.push_str("env:\n");
     for (key, value) in &command.env {
-        text.push_str(&format!("  {key}={value}\n"));
+        let _ = writeln!(text, "  {key}={value}");
     }
     text
 }

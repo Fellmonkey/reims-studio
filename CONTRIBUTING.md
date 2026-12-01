@@ -6,23 +6,33 @@ Reims Studio is a portable launcher and diagnostic center for `reims-vgpu`. The 
 
 - Rust stable via `rustup`, with `rustfmt` and `clippy`.
 - Windows: MSVC Build Tools and Windows SDK. Linux: `build-essential` and `pkg-config`.
-- `cargo-nextest`, `cargo-deny`, `cargo-audit`.
+- `cargo-nextest` and `cargo-deny`, for example through `taiki-e/install-action` or `cargo install --locked cargo-nextest cargo-deny`. `cargo-audit` is no longer used: dependency policy has one source, `deny.toml`.
 
 ## Quick start
 
+The gate list has one source: [`.github/actions/rust-gates`](.github/actions/rust-gates/action.yml). CI and the release workflow call it; this section is a convenience copy. If the two disagree, the action wins.
+
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo nextest run --workspace --profile ci --locked
 cargo test --workspace --doc --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 cargo deny check
-cargo audit --deny warnings
+cargo metadata --locked --no-deps --format-version 1 > /dev/null
+cargo package --list --workspace --locked > /dev/null
 ```
 
-PowerShell uses `$env:RUSTDOCFLAGS = "-D warnings"; cargo doc ...`. `--locked` is mandatory.
+PowerShell uses `$env:RUSTDOCFLAGS = "-D warnings"; cargo doc ...`. `--locked` is mandatory everywhere so a gate cannot quietly rewrite `Cargo.lock`.
 
-These are exactly the commands in `.github/actions/rust-gates`, which `ci.yml` and the release workflow call. CI also runs a Windows job with `cargo fmt --check`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` so `cfg(windows)` code is compiled and tested.
+What CI adds on top (see `.github/workflows/ci.yml`):
+
+- a Windows job that compiles and tests `cfg(windows)` code and builds the release binary;
+- an MSRV job that checks the workspace with the version in `Cargo.toml` (`rust-version`);
+- a scripts job: `bash -n`, ShellCheck (errors), `actionlint`, `yamllint -c .github/yamllint.yml .github`, `python -m compileall`, `python -m unittest discover -s scripts/tests -v`, and the Python-to-Rust contract test once it exists;
+- `.github/workflows/nightly.yml`, which runs the ignored GPU, network and binary tests with the `nightly` nextest profile.
+
+Changed shell scripts, workflows or Python are covered by the scripts job, so run the equivalent commands locally: `shellcheck --severity=error scripts/ci/*.sh`, `actionlint`, `yamllint -c .github/yamllint.yml .github`, `python -m unittest discover -s scripts/tests -v`.
 
 ## Headless checks
 
@@ -33,14 +43,18 @@ REIMS_PORTABLE_DIR=/path/to/ReimsStudio cargo run -p reims-studio -- --check
 REIMS_PORTABLE_DIR=/path/to/ReimsStudio cargo run -p reims-studio -- --e2e
 ```
 
-`--check` validates the selected engine, manifest, OVMF pair and the rendered QEMU command. `--e2e` additionally re-hashes the engine archive. Without `REIMS_PORTABLE_DIR` the current directory is used. `crates/app/tests/e2e.rs` builds a fixture folder and asserts both modes, including a corrupted-archive failure.
+`--check` validates the selected engine, manifest, OVMF pair and the rendered QEMU command. `--e2e` additionally re-hashes the engine archive. Without `REIMS_PORTABLE_DIR` the current directory is used. `crates/app/tests/e2e.rs` builds a fixture folder and asserts both modes, including a corrupted-archive failure; `scripts/e2e_harness.py` runs the same flow against a built binary and is used by the release workflow.
+
+## Working on the engine
+
+The engine factory is separate from the launcher and never builds on a user machine. Read [docs/ENGINE.md](docs/ENGINE.md) before touching `.github/workflows/build-engines.yml` or `scripts/ci/**`: it documents the repository variables (`VGPU_REF`, `QEMU_REF`, `QEMU_REF_WINDOWS`), channel and tag naming, the patch queue, the ephemeral upstream mutations and `build-state.json`.
 
 ## Core rules
 
 - Do not add `reims-vgpu`, `metal2vulkan` or `reims-util` as Cargo dependencies.
 - Do not edit upstream engines. New flags go into `EngineAdapter` and `manifest.abi_version`; new crash signatures go into the catalog (currently the test fixture `crates/core/tests/fixtures/signatures.json`, which is not released).
-- Update public docs with user-facing changes. Development rules stay internal.
-- Unit tests use fixtures. No network CDN in unit tests.
+- Update public docs with user-facing changes, and add a `CHANGELOG.md` entry under `Unreleased` for any behaviour a user can observe.
+- Unit tests use fixtures. No network CDN in unit tests; network and GPU tests are marked ignored and run by the nightly workflow.
 
 ## Pull requests
 
@@ -49,18 +63,18 @@ REIMS_PORTABLE_DIR=/path/to/ReimsStudio cargo run -p reims-studio -- --e2e
 - Anything larger than a small fix needs an agreed issue first.
 - Commits are signed and verified. GitHub shows `Verified`. Unsigned commits are not accepted.
 - An AI agent is not a contributor. A person is the author and owns the change. AI tools may be used, but the description must state whether they were used, which parts they wrote, and why.
-- Every bug fix adds a named regression check that fails without the fix and passes with it. Name it in `tests/regressions.tsv` with the issue or pull request and one line on what broke. Removing a name from that file is an error.
-- Structural changes in hot paths are measured before and after with `cargo bench` and criterion baselines. Determinism alone does not justify a rewrite.
+- Every bug fix adds a named regression check that fails without the fix and passes with it. The check is a test function named `regression_<area>_<number>` matching its row in `tests/regressions.tsv`, for example the row `local/003` maps to `regression_local_003`. Add the row with one line on what broke and the issue or pull request that reports it. Removing a name from that file is an error.
+- Structural changes in hot paths include a before and after measurement on the same host: `cargo test --release`, a timing loop, or a profiling trace. The workspace has no criterion benches and you do not need to add one; a measurement that can be repeated is enough.
 - A bug report without a reproduction on a real machine may be closed. Include exact commands, a minimal `vm.toml`, and captured output.
 
 ## Review checklist
 
 - [ ] One change, title in the required form.
 - [ ] Commits are signed and verified.
-- [ ] All seven commands in Quick start pass.
-- [ ] Public docs match the delivered behavior.
+- [ ] The gates in `.github/actions/rust-gates` pass, plus the Windows, MSRV and scripts jobs.
+- [ ] Public docs match the delivered behavior and `CHANGELOG.md` is updated.
 - [ ] AI tool use is disclosed in the description.
-- [ ] Bug fixes include a named regression check.
-- [ ] Hot-path changes include before and after benchmarks.
+- [ ] Bug fixes include a named regression check present in `tests/regressions.tsv`.
+- [ ] Hot-path changes include a repeatable before and after measurement.
 
-By submitting a contribution you agree to the [Contributor License Agreement](CLA.md). Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
+By submitting a contribution you agree to the [Contributor License Agreement](CLA.md). Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). Security issues go through [SECURITY.md](SECURITY.md), never a public pull request.

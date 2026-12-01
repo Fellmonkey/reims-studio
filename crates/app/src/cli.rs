@@ -7,8 +7,8 @@ use std::fmt;
 use std::path::Path;
 
 use reims_core::contracts::{
-    EngineIndex, EngineManifest, HostOs, Settings as StudioSettings, Validate, VmConfig, load_json,
-    load_toml,
+    Channel, EngineIndex, EngineManifest, HostOs, Settings as StudioSettings, Validate, VmConfig,
+    load_json, load_toml,
 };
 use reims_engine_mgr::{check_ovmf_pair, engine_dir, select_release, verify_archive, vm_dir};
 use reims_platform::adapter::{EngineAdapter, VmSpec};
@@ -21,7 +21,7 @@ pub struct CheckReport {
     /// Declared ABI version.
     pub abi_version: u32,
     /// Engine channel from `settings.toml`.
-    pub channel: String,
+    pub channel: Channel,
     /// Rendered QEMU binary path.
     pub program: String,
     /// Number of rendered QEMU arguments.
@@ -130,7 +130,7 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     Ok(CheckReport {
         engine_id: spec.engine_id,
         abi_version: adapter.abi_version(),
-        channel: settings.channel.to_string(),
+        channel: settings.channel,
         program: command.program,
         argument_count: command.args.len(),
         working_dir: command.working_dir,

@@ -4,6 +4,12 @@ description: >-
   workspace quality gates. Checkout stays in the calling workflow so this action
   never decides which ref or credentials are used.
 
+# This file is the single source of the gate list. CONTRIBUTING.md and
+# .github/PULL_REQUEST_TEMPLATE.md point here instead of repeating commands.
+#
+# Action refs are pinned to commit SHAs with the human-readable tag in a
+# trailing comment; .github/dependabot.yml keeps the pins current.
+
 inputs:
   target:
     description: Extra rustup target to install (for example a release triple).
@@ -25,7 +31,7 @@ runs:
   steps:
     - name: Install Rust toolchain
       if: inputs.target == ''
-      uses: actions-rust-lang/setup-rust-toolchain@v2
+      uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
       with:
         # Caching is owned by the explicit Swatinem/rust-cache step below.
         cache: false
@@ -33,24 +39,26 @@ runs:
 
     - name: Install Rust toolchain with target
       if: inputs.target != ''
-      uses: actions-rust-lang/setup-rust-toolchain@v2
+      uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
       with:
         cache: false
         components: ${{ inputs.components }}
         target: ${{ inputs.target }}
 
     - name: Cache Cargo
-      uses: Swatinem/rust-cache@v2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         # Keep the release target and the default host target in separate caches.
         key: ${{ inputs.target || 'host' }}
 
     - name: Install gate tools
       if: inputs.gates == 'true'
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
       with:
         # Prebuilt binaries instead of `cargo install`: no compile on every run.
-        tool: cargo-nextest,cargo-deny,cargo-audit
+        # Versions are pinned so a tool release cannot change the gate result.
+        # cargo-deny is the only advisory source; cargo audit is not installed.
+        tool: cargo-nextest@0.9.152,cargo-deny@0.22.2
 
     - name: Format and lints
       if: inputs.gates == 'true'
@@ -58,7 +66,7 @@ runs:
       run: |
         set -euo pipefail
         cargo fmt --all -- --check
-        cargo clippy --workspace --all-targets --all-features -- -D warnings
+        cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
     - name: Tests and docs
       if: inputs.gates == 'true'
@@ -72,12 +80,15 @@ runs:
     - name: Dependency policy
       if: inputs.gates == 'true'
       shell: bash
-      run: |
-        set -euo pipefail
-        cargo deny check
-        cargo audit --deny warnings
+      # `cargo deny check` (deny.toml) is the single advisory and license source
+      # for the workspace. `cargo audit` and `.cargo/audit.toml` are retired so
+      # the two ignore lists cannot diverge again.
+      run: set -euo pipefail && cargo deny check
 
-    - name: Package list
+    - name: Manifest and package sanity
       if: inputs.gates == 'true'
       shell: bash
-      run: set -euo pipefail && cargo package --list --workspace --locked
+      run: |
+        set -euo pipefail
+        cargo metadata --locked --no-deps --format-version 1 > /dev/null
+        cargo package --list --workspace --locked > /dev/null

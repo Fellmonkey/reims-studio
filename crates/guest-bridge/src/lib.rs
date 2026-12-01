@@ -28,6 +28,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
+use reims_core::contracts::is_safe_name;
+
 /// Address of the host in the SLIRP network.
 pub const SLIRP_GATEWAY: &str = "10.222.0.2";
 /// Maximum accepted request body.
@@ -79,23 +81,14 @@ struct State {
     clipboard: Mutex<String>,
 }
 
-fn is_safe_name(name: &str) -> bool {
-    // Keep in sync with `reims_core::contracts::is_safe_name`; the bridge
-    // cannot depend on the contracts crate, so the policy is mirrored here.
-    !name.is_empty()
-        && name.len() <= 255
-        && name != "."
-        && name != ".."
-        && !name.starts_with('.')
-        && !name
-            .chars()
-            .any(|character| matches!(character, '/' | '\\' | '\0') || character.is_control())
-}
-
 fn find_headers(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
+/// Returns the value of header `name`, case-insensitively.
+///
+/// Both the bearer token and `Content-Length` are read through this helper so
+/// the header grammar lives in one place.
 fn header_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
     header
         .lines()
@@ -564,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_names_mirror_the_contract_policy() {
+    fn safe_names_come_from_the_contract_policy() {
         let longest = "a".repeat(255);
         let too_long = "a".repeat(256);
         for name in ["a", "note.txt", "ВМ-1", longest.as_str()] {

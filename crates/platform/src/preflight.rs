@@ -695,7 +695,7 @@ fn map_count_check(input: &PreflightInput) -> Finding {
 }
 
 /// MGLRU's thrashing guard is never a blocker: VMs run with it, but it can
-/// kill QEMU with RAM still free (upstream's runtime::min_ttl_note).
+/// kill QEMU with RAM still free (upstream's `runtime::min_ttl_note`).
 fn min_ttl_check(ms: Option<u64>) -> Finding {
     match ms {
         Some(0) => Finding::new(

@@ -1,6 +1,6 @@
 //! Validation of the OVMF pair that `reims-util` writes for a VM.
 //!
-//! OpenCore images and OVMF files themselves are produced by the bundled
+//! `OpenCore` images and OVMF files themselves are produced by the bundled
 //! `reims-util`; this crate only checks that the two firmware files form a
 //! usable pair before the launcher attaches them.
 

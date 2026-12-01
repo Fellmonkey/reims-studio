@@ -6,14 +6,20 @@ Reims Studio v1.0 publishes a launcher, engine bundles and a JSON engine index. 
 
 | Artifact | Description |
 |---|---|
-| `reims-studio-windows-x64` | Windows x64 launcher, MSVC, UTF-8 and `longPathAware`, `asInvoker` (published without an `.exe` suffix today) |
-| `reims-studio-linux-x64` | Linux x64 launcher, Ubuntu 22.04 glibc baseline |
-| `VkLayer_reims_gpu_select.dll` / `.so` + `.json` | Static Vulkan layer for identical GPU IDs |
+| `reims-studio-windows-x64.exe` | Windows x64 launcher, MSVC, UTF-8 and `longPathAware`, `asInvoker`, published as an executable file |
+| `reims-studio-linux-x64.tar.gz` | Linux x64 launcher with the executable bit preserved, the layer `.so` and its JSON, and `LICENSE`/`NOTICE` |
+| `VkLayer_reims_gpu_select.dll` + `.json` | Static Vulkan layer for identical GPU IDs (Windows, loose files) |
 | `SHA256SUMS-windows-x64`, `SHA256SUMS-linux-x64` | Per-platform checksums, one file per matrix leg |
+| `SHA256SUMS` | All per-platform checksums merged by the single publish job |
 | Engine archives | Per OS, channel and pinned revision (`win64-<channel>-<revision>.tar.zst`, `linux64-...`); SHA256 in `index.json` |
 | `index.json` | Available engines, checksums, supported macOS range |
 | `build-state.json` | Last built upstream revisions per channel |
 | Guest assets | OVMF, option ROM, OpenCore template, guest kexts (inside the engine bundle) |
+
+Every launcher asset carries build provenance attested by
+`actions/attest-build-provenance`; verify one with
+`gh attestation verify <file> -R Fellmonkey/reims-studio`. `LICENSE` and
+`NOTICE` travel with both platform artifacts.
 
 `signatures.json` is a three-entry test fixture in `crates/core/tests/fixtures`; it is not a release artifact. A production crash-signature dictionary is planned.
 
@@ -38,7 +44,7 @@ Telemetry shows host and VM RAM usage and the present mode. GPU VRAM and shader 
 
 The log reader shows 72 lines in one text block with deduplication, pause, a page slider and copy buttons. No scrolling widget is used. Logs stay in memory.
 
-Crash decoding (`CrashDecoder` in `reims-core`) and a one-click report export are planned; the debug panel currently offers copy buttons only. Snapshots are internal `qemu-img` snapshots of `disk.qcow2`, not copies of OpenCore, OVMF variables or configuration.
+Crash decoding and a one-click report export are planned; the debug panel currently offers copy buttons only. `SignatureCatalog` in `reims-core` describes the artifact format, but the launcher ships no release catalog and no decoder. Snapshots are internal `qemu-img` snapshots of `disk.qcow2`, not copies of OpenCore, OVMF variables or configuration.
 
 ## Known limitations
 
@@ -48,7 +54,7 @@ Crash decoding (`CrashDecoder` in `reims-core`) and a one-click report export ar
 - Kernel versions are not probed; AMD GPUs need `/dev/udmabuf` writable by the `kvm` group.
 - The GPU selection layer is ignored when the launcher runs elevated.
 - GPU driver bugs are tracked upstream, not fixed in the launcher.
-- The `patched` channel applies `patches/*.patch`, but the repository ships no patches yet.
+- The `patched` channel applies `patches/*.patch`; the repository ships no patches yet, and the build fails while `patches/` is empty.
 
 ## Acceptance criteria
 

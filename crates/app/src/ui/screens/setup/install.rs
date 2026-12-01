@@ -108,7 +108,8 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 "To enable clipboard sync, once macOS boots, in Terminal:"
             ),
             widgets::code_block(format!(
-                "curl -fsS http://10.222.0.2:{}/bootstrap | sh",
+                "curl -fsS http://{}:{}/bootstrap | sh",
+                crate::constants::SLIRP_GATEWAY,
                 studio.bridge_port
             )),
         ]

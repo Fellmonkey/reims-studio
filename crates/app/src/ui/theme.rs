@@ -189,6 +189,27 @@ pub fn secondary<'a>(label: &'static str, message: crate::Message) -> Ui<'a> {
         .into()
 }
 
+/// Returns a secondary button that can be visibly disabled.
+pub fn secondary_enabled<'a>(label: &'static str, message: Option<crate::Message>) -> Ui<'a> {
+    si_button::button(label)
+        .variant(si_button::Variant::Secondary)
+        .on_press_maybe(message.clone())
+        .disabled(message.is_none())
+        .into()
+}
+
+/// Returns a toggle button highlighted while `selected`.
+pub fn choice<'a>(label: &'static str, message: crate::Message, selected: bool) -> Ui<'a> {
+    si_button::button(label)
+        .variant(if selected {
+            si_button::Variant::Secondary
+        } else {
+            si_button::Variant::Ghost
+        })
+        .on_press(message)
+        .into()
+}
+
 /// Returns a badge for a semantic tone.
 pub fn badge<'a>(value: impl Into<String>, tone: Tone) -> Ui<'a> {
     let variant = match tone {
@@ -265,11 +286,20 @@ pub fn progress<'a>(fraction: f32) -> Ui<'a> {
 
 /// Returns a byte progress bar.
 pub fn bytes<'a>(downloaded: u64, total: u64) -> Ui<'a> {
-    progress(if total == 0 {
+    progress(ratio(downloaded, total))
+}
+
+/// `done / total` as a 0..=1 fraction, `0.0` when the total is unknown.
+///
+/// A progress bar resolves about a thousand positions, so the precision lost
+/// when a byte counter above 2^24 is narrowed to `f32` is not visible.
+#[allow(clippy::cast_precision_loss, reason = "progress bar resolution")]
+fn ratio(done: u64, total: u64) -> f32 {
+    if total == 0 {
         0.0
     } else {
-        downloaded as f32 / total as f32
-    })
+        done as f32 / total as f32
+    }
 }
 
 /// Returns a tooltip-wrapped element, used for icon-only navigation.
@@ -284,7 +314,7 @@ pub fn hint<'a>(content: impl Into<Ui<'a>>, label: &'static str, theme: &Theme) 
 
 /// Step progress bar for the setup flow.
 pub fn steps<'a>(current: usize, total: usize) -> Ui<'a> {
-    progress(current as f32 / total as f32)
+    progress(ratio(current as u64, total as u64))
 }
 
 #[cfg(test)]
@@ -309,5 +339,16 @@ mod tests {
         assert_eq!(Notice::with_tone(Tone::Success, "a"), Notice::success("a"));
         assert_eq!(Notice::with_tone(Tone::Warning, "a"), Notice::warning("a"));
         assert_eq!(Notice::with_tone(Tone::Error, "a"), Notice::error("a"));
+    }
+
+    #[test]
+    fn progress_fractions_are_clamped_and_guard_a_zero_total() {
+        assert_eq!(ratio(0, 0), 0.0);
+        assert_eq!(ratio(5, 0), 0.0);
+        assert_eq!(ratio(0, 4), 0.0);
+        assert_eq!(ratio(4, 4), 1.0);
+        assert!((ratio(1, 3) - 1.0 / 3.0).abs() < f32::EPSILON);
+        // `progress` clamps the bar itself; the fraction can overshoot.
+        assert!((ratio(5, 4) - 1.25).abs() < f32::EPSILON);
     }
 }

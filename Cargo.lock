@@ -1238,16 +1238,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
-name = "fs2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
-dependencies = [
- "libc",
- "winapi",
-]
-
-[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3426,15 +3416,13 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 name = "reims-core"
 version = "0.1.0"
 dependencies = [
- "fs2",
  "proptest",
  "regex",
+ "reims-testkit",
  "serde",
  "serde_json",
- "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
- "tokio",
  "toml 1.2.3+spec-1.1.0",
 ]
 
@@ -3454,6 +3442,7 @@ dependencies = [
 name = "reims-guest-bridge"
 version = "0.1.0"
 dependencies = [
+ "reims-core",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3463,12 +3452,9 @@ dependencies = [
 name = "reims-platform"
 version = "0.1.0"
 dependencies = [
- "libc",
  "reims-core",
  "sysinfo",
- "tempfile",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -3490,6 +3476,17 @@ dependencies = [
  "ureq",
  "windows-sys 0.61.2",
  "winres",
+]
+
+[[package]]
+name = "reims-testkit"
+version = "0.1.0"
+dependencies = [
+ "reims-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]

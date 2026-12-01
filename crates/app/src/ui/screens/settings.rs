@@ -10,17 +10,22 @@ use crate::ui::widgets::{self, field};
 use crate::ui::{Ui, format, tokens};
 use crate::{Channel, Field, Message, Studio, catalog};
 
+/// Engine channels in tab order; the tab index is an index into this list.
+const CHANNELS: [Channel; 3] = [Channel::Master, Channel::Development, Channel::Patched];
+/// Tab labels, in the same order as [`CHANNELS`].
+const CHANNEL_LABELS: [&str; CHANNELS.len()] = ["master", "development", "patched"];
+
+/// Maps a tab index back to its channel.
+fn channel_at(index: usize) -> Channel {
+    CHANNELS.get(index).copied().unwrap_or(Channel::Patched)
+}
+
 /// Renders the settings screen.
 pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
-    const CHANNELS: [&str; 3] = ["master", "development", "patched"];
     let channel_tabs = widgets::enum_tabs(
-        &CHANNELS,
+        &CHANNEL_LABELS,
         studio.channel,
-        |index| match index {
-            0 => Channel::Master,
-            1 => Channel::Development,
-            _ => Channel::Patched,
-        },
+        channel_at,
         Message::Channel,
     );
 
@@ -32,9 +37,11 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
 
     let mut fix_items: Vec<Ui<'a>> = Vec::new();
     if studio.host_fixes.is_empty() {
-        fix_items.push(t::muted(
-            theme,
+        fix_items.push(t::empty_state(
+            "Nothing to tune",
             "Run host checks in setup to see available fixes.",
+            "Re-run checks",
+            Message::RunDoctor,
         ));
     }
     for (index, fix) in studio.host_fixes.iter().enumerate() {
@@ -77,8 +84,16 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
             column![
                 t::muted(theme, "Dark and light use the same shadcn tokens."),
                 iced::widget::row![
-                    t::secondary("Dark", Message::SetTheme(Mode::Dark)),
-                    t::secondary("Light", Message::SetTheme(Mode::Light)),
+                    t::choice(
+                        "Dark",
+                        Message::SetTheme(Mode::Dark),
+                        studio.mode == Mode::Dark,
+                    ),
+                    t::choice(
+                        "Light",
+                        Message::SetTheme(Mode::Light),
+                        studio.mode == Mode::Light,
+                    ),
                 ]
                 .spacing(tokens::GAP_SM),
             ]
@@ -107,12 +122,18 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
             "Ports and saves",
             "settings.toml",
             column![
-                field("Bridge port", &studio.bridge_port, "8080", |value| {
-                    Message::Edit(Field::BridgePort, value)
-                }),
-                field("QMP port", &studio.qmp_port, "4444", |value| {
-                    Message::Edit(Field::QmpPort, value)
-                }),
+                field(
+                    "Bridge port",
+                    &studio.bridge_port,
+                    crate::constants::DEFAULT_BRIDGE_PORT,
+                    |value| Message::Edit(Field::BridgePort, value),
+                ),
+                field(
+                    "QMP port",
+                    &studio.qmp_port,
+                    crate::constants::DEFAULT_QMP_PORT,
+                    |value| Message::Edit(Field::QmpPort, value),
+                ),
                 field(
                     "Vulkan GPU",
                     &studio.gpu_select,
@@ -136,21 +157,14 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
             "Re-run from here",
             match &studio.preflight {
                 Some(report) => {
-                    let mut items: Vec<Ui<'a>> = Vec::new();
-                    for finding in &report.findings {
-                        let tone = t::tone_for(finding.level);
-                        items.push(
-                            iced::widget::row![
-                                t::badge(finding.code, tone),
-                                t::body(theme, finding.message.clone())
-                            ]
-                            .spacing(tokens::GAP_SM)
-                            .into(),
-                        );
-                    }
-                    t::scroll_box(column(items).spacing(tokens::GAP_XS))
+                    t::scroll_box(widgets::finding_list(theme, &report.findings, |_| None))
                 }
-                None => t::muted(theme, "No report yet. Press Re-run checks."),
+                None => t::empty_state(
+                    "No report yet.",
+                    "Press Re-run checks to probe this PC.",
+                    "Re-run checks",
+                    Message::RunDoctor,
+                ),
             },
         ),
         t::card_headed(
@@ -163,4 +177,19 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
     .spacing(tokens::GAP_LG)
     .height(Length::Fill)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_tabs_have_one_source_of_truth() {
+        for (index, channel) in CHANNELS.iter().enumerate() {
+            assert_eq!(CHANNEL_LABELS[index], channel.to_string(), "{channel:?}");
+            assert_eq!(channel_at(index), *channel, "tab {index}");
+        }
+        // A stale index can only come from the widget, never from the contract.
+        assert_eq!(channel_at(CHANNELS.len()), Channel::Patched);
+    }
 }

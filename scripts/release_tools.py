@@ -18,6 +18,7 @@ loop and the two independent ``<prefix>-<channel>-<sha>`` engine id builders.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import logging
@@ -25,7 +26,9 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
@@ -44,6 +47,12 @@ CHANNELS: tuple[str, ...] = ("master", "development", "patched")
 
 #: Engine id prefix -> ``HostOs`` value used by the launcher contracts.
 OS_PREFIXES: dict[str, str] = {"win64": "windows", "linux64": "linux"}
+
+#: Release-wide engine constants shared by every script (D-9).
+ENGINE_META_FILE = "engine-meta.toml"
+
+#: Environment variable that points at an alternative ``engine-meta.toml``.
+ENGINE_META_ENV = "REIMS_ENGINE_META"
 
 _PREFIX_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
@@ -88,14 +97,20 @@ def configure_logging(level: int = logging.INFO) -> None:
 def run(main: Callable[[], int | None]) -> NoReturn:
     """Executes ``main`` and terminates the process with a well-defined code.
 
-    ``ReleaseError`` is reported as a single log line instead of a traceback;
-    any other exception keeps its traceback so unexpected bugs stay visible.
+    ``ReleaseError`` is reported as a single log line instead of a traceback.
+    Operating-system and value errors (unreadable input, malformed data) also
+    map to :data:`EXIT_ERROR` so every script keeps the same exit-code contract
+    (PY-23). Any other exception keeps its traceback so unexpected bugs stay
+    visible.
     """
     try:
         code = main()
     except ReleaseError as error:
         LOGGER.error("%s", error)
         raise SystemExit(error.code) from None
+    except (OSError, ValueError) as error:
+        LOGGER.error("%s: %s", type(error).__name__, error)
+        raise SystemExit(EXIT_ERROR) from None
     raise SystemExit(EXIT_OK if code is None else code)
 
 
@@ -157,6 +172,86 @@ def atomic_write_json(path: str | os.PathLike[str], payload: Any) -> Path:
             except OSError:
                 pass
     return target
+
+
+def atomic_write_text(path: str | os.PathLike[str], text: str) -> Path:
+    """Writes ``text`` to ``path`` atomically (PY-06, PY-13).
+
+    The content is written to a temporary file next to the destination and moved
+    into place with :func:`os.replace`, so a crash never leaves a truncated
+    report or changelog behind.
+
+    Raises:
+        ReleaseError: if the destination cannot be written.
+    """
+    target = Path(path)
+    temporary: str | None = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(
+            dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        os.replace(temporary, target)
+        temporary = None
+    except OSError as error:
+        raise ReleaseError(f"cannot write {target}: {error}") from error
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+    return target
+
+
+def engine_meta_path() -> Path:
+    """Returns the path of the release-wide ``engine-meta.toml``.
+
+    ``REIMS_ENGINE_META`` overrides the lookup (tests, out-of-tree runs);
+    otherwise the file lives at the repository root.
+
+    Raises:
+        ReleaseError: when the file does not exist.
+    """
+    override = os.environ.get(ENGINE_META_ENV)
+    path = Path(override).resolve() if override else repo_root() / ENGINE_META_FILE
+    if not path.is_file():
+        raise ReleaseError(f"{path} is missing; it holds abi_version/supported_macos_range")
+    return path
+
+
+def load_engine_meta(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Loads and validates the shared engine constants (D-9).
+
+    Args:
+        path: Explicit file; defaults to :func:`engine_meta_path`.
+
+    Returns:
+        ``{"abi_version": int, "supported_macos_range": str}``.
+
+    Raises:
+        ReleaseError: when the file is missing, unparsable or inconsistent.
+    """
+    source = Path(path).resolve() if path is not None else engine_meta_path()
+    try:
+        with source.open("rb") as handle:
+            meta = tomllib.load(handle)
+    except OSError as error:
+        raise ReleaseError(f"cannot read {source}: {error}") from error
+    except tomllib.TOMLDecodeError as error:
+        raise ReleaseError(f"{source} is not valid TOML: {error}") from error
+    schema = meta.get("schema_version", 1)
+    if schema != 1:
+        raise ReleaseError(f"{source}: unsupported schema_version {schema!r}")
+    abi_version = meta.get("abi_version")
+    if not isinstance(abi_version, int) or isinstance(abi_version, bool) or abi_version < 1:
+        raise ReleaseError(f"{source}: abi_version must be a positive integer")
+    supported = meta.get("supported_macos_range")
+    if not isinstance(supported, str) or not supported.strip():
+        raise ReleaseError(f"{source}: supported_macos_range must be a non-empty string")
+    return {"abi_version": abi_version, "supported_macos_range": supported}
 
 
 def require_env(name: str) -> str:
@@ -308,14 +403,36 @@ def _native_path(raw: str) -> str:
     return raw
 
 
-def main() -> int:
-    """Prints the helpers and the resolved repository root (smoke test)."""
+def main(argv: list[str] | None = None) -> int:
+    """Prints the helpers and the shared engine constants (smoke test).
+
+    ``release_tools.py meta --key abi_version`` prints a single value so shell
+    scripts can consume ``engine-meta.toml`` without their own TOML parser.
+    """
     configure_logging()
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] == ["meta"]:
+        parser = argparse.ArgumentParser(prog="release_tools.py meta")
+        parser.add_argument(
+            "--key",
+            required=True,
+            choices=("abi_version", "supported_macos_range"),
+        )
+        parser.add_argument("--file", type=Path, help="alternative engine-meta.toml")
+        parsed = parser.parse_args(arguments[1:])
+        meta = load_engine_meta(parsed.file)
+        print(meta[parsed.key])
+        return EXIT_OK
+    if arguments:
+        raise ReleaseError(f"unknown arguments: {' '.join(arguments)}", EXIT_USAGE)
     root = repo_root()
     print("release_tools: shared helpers for the release scripts")
     print(f"repository root: {root}")
     print("channels: " + ", ".join(CHANNELS))
     print("engine prefixes: " + ", ".join(f"{key}->{value}" for key, value in OS_PREFIXES.items()))
+    meta = load_engine_meta()
+    print(f"abi_version: {meta['abi_version']}")
+    print(f"supported_macos_range: {meta['supported_macos_range']}")
     return EXIT_OK
 
 

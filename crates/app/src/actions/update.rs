@@ -15,13 +15,13 @@ use crate::ui::load::Job;
 use crate::ui::theme::{Notice, Tone};
 use crate::ui::toast::Kind as ToastKind;
 use crate::{
-    ActionKind, ActionResult, HostOs, InstallerState, LOG_LINES, Message, SetupStep, Stage, Studio,
-    TICKS_TO_CLEAR_SENTINEL, VmConfig, apply_catalog, apply_doctor_fix, apply_edit, apply_fix_task,
+    ActionKind, ActionResult, HostOs, InstallerState, LOG_LINES, Message, Modal, SetupStep, Stage,
+    Studio, TICKS_TO_CLEAR_SENTINEL, apply_catalog, apply_doctor_fix, apply_edit, apply_fix_task,
     apply_host_settings, apply_post_install, can_continue, catalog, create_vm, engine_is_installed,
-    finish_action, finish_doctor, host_setup, launch_vm, load_toml, load_vm_config, open_url,
-    prepare_installer_task, progress_detail, provision_vm, register_vm_with_ctl, render_command,
-    run_doctor, save_settings, selected, setup_succeeded, snapshot_vm, start_install, stop_bridge,
-    tool, vm_create_job, vm_is_running,
+    finish_action, finish_doctor, host_setup, launch_vm, load_vm_config, open_url,
+    prepare_installer_task, progress_detail, provision_vm, read_vm_config, register_vm_with_ctl,
+    render_command, run_doctor, save_settings, selected, setup_succeeded, snapshot_vm,
+    start_install, stop_bridge, tool, vm_create_job, vm_is_running,
 };
 
 /// Which handler owns a message.
@@ -125,6 +125,7 @@ fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SetTheme(mode) => {
+            studio.mode = mode;
             studio.ui_theme = crate::ui::theme_for(mode);
             match crate::ui::save_theme(&studio.portable_root, mode) {
                 Ok(()) => studio.status = Notice::success("Appearance saved."),
@@ -152,8 +153,9 @@ fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             let flag = studio.portable_root.join("setup_done.flag");
             if let Some(parent) = flag.parent()
                 && std::fs::create_dir_all(parent).is_ok()
+                && let Err(error) = std::fs::write(&flag, b"done")
             {
-                let _ = std::fs::write(&flag, b"done");
+                studio.push_log(format!("setup_done.flag not written: {error}"));
             }
             studio.stage = Stage::Dashboard;
             studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
@@ -162,7 +164,12 @@ fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::RerunSetup => {
-            let _ = std::fs::remove_file(studio.portable_root.join("setup_done.flag"));
+            let flag = studio.portable_root.join("setup_done.flag");
+            if let Err(error) = std::fs::remove_file(&flag)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                studio.push_log(format!("setup_done.flag not removed: {error}"));
+            }
             studio.stage = Stage::Setup(SetupStep::Welcome);
             Task::none()
         }
@@ -203,8 +210,10 @@ fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
 fn on_tick(studio: &mut Studio) -> Task<Message> {
     studio.ticks += 1;
     if studio.ticks == TICKS_TO_CLEAR_SENTINEL {
-        let _ = std::fs::remove_file(&studio.sentinel);
-        studio.push_log("ui_booting.flag cleared after 3s");
+        match std::fs::remove_file(&studio.sentinel) {
+            Ok(()) => studio.push_log("ui_booting.flag cleared after 3s"),
+            Err(error) => studio.push_log(format!("ui_booting.flag not cleared: {error}")),
+        }
     }
     if studio.installing {
         studio.install_progress = studio.install_counter.load(Ordering::Relaxed);
@@ -247,18 +256,11 @@ fn on_setup_next(studio: &mut Studio) -> Task<Message> {
         return Task::none();
     }
     let mut task = Task::none();
-    let next = match step {
-        SetupStep::Welcome => {
-            task = run_doctor(studio);
-            SetupStep::Doctor
-        }
-        SetupStep::Doctor => SetupStep::Engine,
-        SetupStep::Engine => SetupStep::MacOs,
-        SetupStep::MacOs => SetupStep::Vm,
+    match step {
+        SetupStep::Welcome => task = run_doctor(studio),
         SetupStep::Vm if studio.vm_created => {
-            studio.install_guide = true;
+            studio.modal = Some(Modal::InstallGuide);
             task = prepare_installer_task(studio);
-            SetupStep::Install
         }
         SetupStep::Vm => {
             // OpenCore generation and thin disk creation can take seconds;
@@ -290,10 +292,12 @@ fn on_setup_next(studio: &mut Studio) -> Task<Message> {
                 Message::VmCreated,
             );
         }
-        SetupStep::Install => SetupStep::Summary,
         SetupStep::Summary => return update(studio, Message::FinishSetup),
-    };
-    studio.stage = Stage::Setup(next);
+        SetupStep::Doctor | SetupStep::Engine | SetupStep::MacOs | SetupStep::Install => {}
+    }
+    if let Some(next) = step.next() {
+        studio.stage = Stage::Setup(next);
+    }
     task
 }
 
@@ -357,11 +361,22 @@ fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::ApplyDoctorFix(code) => apply_doctor_fix(studio, &code),
         Message::ShowFixHelp(code) => {
-            studio.fix_help = Some(help_for(code));
+            let under_guide = matches!(studio.modal, Some(Modal::InstallGuide));
+            studio.modal = Some(Modal::FixHelp {
+                help: help_for(code),
+                under_guide,
+            });
             Task::none()
         }
         Message::CloseFixHelp => {
-            studio.fix_help = None;
+            studio.modal = match studio.modal {
+                // The Recovery checklist is mandatory: restore it when the
+                // explanation was opened on top of it.
+                Some(Modal::FixHelp {
+                    under_guide: true, ..
+                }) => Some(Modal::InstallGuide),
+                _ => None,
+            };
             Task::none()
         }
         Message::RestartHost => {
@@ -440,12 +455,7 @@ fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message> {
                 studio.status = Notice::error("Select an engine first.");
                 return Task::none();
             };
-            let vm_path = studio
-                .portable_root
-                .join("vms")
-                .join(&studio.vm_name)
-                .join("vm.toml");
-            let config: VmConfig = match load_toml(&vm_path) {
+            let config = match read_vm_config(&studio.portable_root, &studio.vm_name) {
                 Ok(config) => config,
                 Err(error) => {
                     studio.status = Notice::error(format!("No VM to update: {error}"));
@@ -507,7 +517,16 @@ fn on_install(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::RetryInstaller => {
             let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
             for name in ["installer.img", "installer.img.part"] {
-                let _ = std::fs::remove_file(vm_dir.join(name));
+                let path = vm_dir.join(name);
+                // A stale image would make the retry look like a no-op, so a
+                // failed removal is reported instead of ignored.
+                if let Err(error) = std::fs::remove_file(&path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    studio.status =
+                        Notice::error(format!("Could not remove the old installer: {error}"));
+                    return Task::none();
+                }
             }
             studio.vm_launched = false;
             studio.vm_launch_error = None;
@@ -522,12 +541,7 @@ fn on_install(studio: &mut Studio, message: Message) -> Task<Message> {
             match result {
                 Ok(()) => {
                     studio.installer = InstallerState::Ready;
-                    let vm_path = studio
-                        .portable_root
-                        .join("vms")
-                        .join(&studio.vm_name)
-                        .join("vm.toml");
-                    let registered = match load_toml::<VmConfig>(&vm_path) {
+                    let registered = match read_vm_config(&studio.portable_root, &studio.vm_name) {
                         Ok(config) => {
                             register_vm_with_ctl(studio, &config).map_err(|error| error.to_string())
                         }
@@ -663,7 +677,9 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::CloseInstallGuide => {
-            studio.install_guide = false;
+            if matches!(studio.modal, Some(Modal::InstallGuide)) {
+                studio.modal = None;
+            }
             Task::none()
         }
         Message::BuildCommand => {

@@ -1,6 +1,8 @@
 //! Internal flow tests that need the launcher state.
 
 use super::*;
+use crate::ui::screens::dashboard;
+use crate::ui::screens::setup::doctor;
 use crate::ui::screens::setup::forward_label;
 use crate::ui::theme::Tone;
 
@@ -369,7 +371,17 @@ fn theme_choice_is_persisted_and_restored() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     let _ = update(&mut studio, Message::SetTheme(Mode::Light));
+    assert_eq!(studio.mode, Mode::Light);
     assert_eq!(ui::load_theme(directory.path()), Mode::Light);
+    assert_eq!(studio.ui_theme, ui::theme_for(Mode::Light));
+}
+
+#[test]
+fn saved_theme_is_restored_at_boot() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    ui::save_theme(directory.path(), Mode::Light).expect("save theme");
+    let studio = boot_with_root(directory.path());
+    assert_eq!(studio.mode, Mode::Light);
     assert_eq!(studio.ui_theme, ui::theme_for(Mode::Light));
 }
 
@@ -508,10 +520,10 @@ fn vm_step_writes_vm_and_token() {
     assert!(studio.post_install_applied);
     let _ = update(&mut studio, Message::SetupNext);
     assert_eq!(studio.stage, Stage::Setup(SetupStep::Install));
-    assert!(studio.install_guide);
+    assert!(matches!(studio.modal, Some(Modal::InstallGuide)));
     let config: VmConfig =
         reims_core::contracts::load_toml(&vm_dir.join("vm.toml")).expect("vm config");
-    assert_eq!(config.scan_policy, 983_299);
+    assert_eq!(config.scan_policy, crate::constants::SCAN_POLICY);
 }
 
 #[test]
@@ -522,6 +534,156 @@ fn settings_reject_an_invalid_port() {
     let _ = update(&mut studio, Message::SaveSettings);
     assert_eq!(studio.status.tone, Tone::Error);
     assert!(!directory.path().join("settings.toml").exists());
+}
+
+#[test]
+fn animation_frames_follow_the_toast_store() {
+    let mut store = crate::ui::toast::Store::default();
+    assert!(!animation_frames_needed(&store));
+    let id = store.busy("Downloading", None);
+    assert!(animation_frames_needed(&store));
+    store.dismiss(id);
+    assert!(!animation_frames_needed(&store));
+    // A finished action keeps a toast on screen but stops the 60 fps stream.
+    store.push("Saved", None, crate::ui::toast::Kind::Success);
+    assert!(!animation_frames_needed(&store));
+}
+
+#[test]
+fn help_opened_from_the_install_guide_returns_to_it() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.modal = Some(Modal::InstallGuide);
+    let _ = update(&mut studio, Message::ShowFixHelp("virtualization"));
+    assert!(matches!(
+        studio.modal,
+        Some(Modal::FixHelp {
+            under_guide: true,
+            ..
+        })
+    ));
+    let _ = update(&mut studio, Message::CloseFixHelp);
+    assert!(matches!(studio.modal, Some(Modal::InstallGuide)));
+
+    // Help opened on its own closes to no overlay at all.
+    let _ = update(&mut studio, Message::CloseInstallGuide);
+    assert!(studio.modal.is_none());
+    let _ = update(&mut studio, Message::ShowFixHelp("whpx"));
+    let _ = update(&mut studio, Message::CloseFixHelp);
+    assert!(studio.modal.is_none());
+}
+
+#[test]
+fn setup_steps_round_trip_between_previous_and_next() {
+    for step in SetupStep::ALL {
+        if let Some(next) = step.next() {
+            assert_eq!(next.previous(), Some(step), "{step:?} -> {next:?}");
+        }
+        if let Some(previous) = step.previous() {
+            assert_eq!(previous.next(), Some(step), "{step:?} <- {previous:?}");
+        }
+    }
+    assert_eq!(SetupStep::Summary.next(), None);
+}
+
+#[test]
+fn dashboard_enables_only_the_actions_its_state_allows() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let stopped = dashboard::actions(&studio);
+    assert!(stopped.start && stopped.snapshot);
+    assert!(!stopped.stop && !stopped.status && !stopped.eject);
+
+    studio.vm_launched = true;
+    let running = dashboard::actions(&studio);
+    assert!(!running.start && !running.snapshot);
+    assert!(running.stop && running.status);
+
+    studio.vm_config = Some(VmConfig::new(crate::DEFAULT_VM));
+    assert!(dashboard::actions(&studio).eject);
+    studio.vm_config.as_mut().unwrap().installer_attached = false;
+    assert!(!dashboard::actions(&studio).eject);
+}
+
+#[test]
+fn port_validation_names_the_offending_field() {
+    assert_eq!(
+        Ports::parse("not-a-port", "4444")
+            .expect_err("bridge port must fail")
+            .to_string(),
+        "bridge port must be a number"
+    );
+    assert_eq!(
+        Ports::parse("8080", "not-a-port")
+            .expect_err("QMP port must fail")
+            .to_string(),
+        "QMP port must be a number"
+    );
+    assert_eq!(
+        Ports::parse("8080", "4444").expect("valid ports"),
+        Ports {
+            bridge: 8080,
+            qmp: 4444
+        }
+    );
+}
+
+#[test]
+fn vm_form_validation_messages_name_the_field() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.ram = String::from("abc");
+    assert!(
+        vm_config(&studio)
+            .expect_err("RAM must fail")
+            .to_string()
+            .contains("invalid RAM")
+    );
+    studio.ram = DEFAULT_RAM_MIB.to_string();
+    studio.resolution = String::from("wide");
+    assert!(
+        vm_config(&studio)
+            .expect_err("resolution must fail")
+            .to_string()
+            .contains("resolution must be WIDTHxHEIGHT")
+    );
+}
+
+#[test]
+fn one_edit_never_touches_another_field() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.ram = String::from("16384");
+    apply_edit(&mut studio, Field::VmName, String::from("other"));
+    assert_eq!(studio.vm_name, "other");
+    assert_eq!(studio.ram, "16384");
+    assert_eq!(studio.vcpus, "4");
+    assert_eq!(studio.bridge_port, "8080");
+}
+
+#[test]
+fn the_acknowledgement_checkbox_follows_the_report_signature() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.preflight = Some(PreflightReport {
+        findings: vec![Finding {
+            code: "advisory",
+            level: Level::Warning,
+            message: String::from("advisory finding"),
+        }],
+        disable_video_decode: false,
+        allow_wgpu: false,
+        gpu_selection: reims_platform::preflight::GpuSelection::Default,
+    });
+    let report = studio.preflight.clone().expect("report");
+    assert!(!doctor::acknowledged(&studio, &report));
+    let signature = warning_signature(&report).expect("signature");
+    studio.warning_signature = Some(signature);
+    assert!(doctor::acknowledged(&studio, &report));
+    // A new report with different findings unchecks the box again.
+    let mut changed = report;
+    changed.findings[0].message = String::from("different finding");
+    assert!(!doctor::acknowledged(&studio, &changed));
 }
 
 fn write_index(root: &std::path::Path) {

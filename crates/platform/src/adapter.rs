@@ -13,6 +13,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use reims_core::contracts::{
     ContractError, EngineManifest, GraphicsMode, HiDpi, HostOs, Validate, VmConfig,
@@ -341,7 +342,9 @@ fn graphics_device(spec: &VmSpec, engine: &str) -> String {
         device.push_str(",hidpi=2x");
     }
     if spec.disable_video_decode {
-        device.push_str(&format!(",{}", spec.manifest.video_prop_name));
+        // Appending into the same buffer avoids a throwaway allocation;
+        // writing to a `String` cannot fail.
+        let _ = write!(device, ",{}", spec.manifest.video_prop_name);
     }
     device
 }

@@ -7,6 +7,47 @@ use crate::ui::theme as t;
 use crate::ui::{Ui, format, tokens, widgets};
 use crate::{Message, Page, Studio, catalog, selected};
 
+/// Which VM actions the dashboard can offer right now.
+///
+/// Start and Stop are mutually exclusive, and actions that need a running or
+/// stopped VM are disabled rather than left to fail after a click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Actions {
+    /// QEMU is not running yet.
+    pub start: bool,
+    /// QEMU is running.
+    pub stop: bool,
+    /// The QMP socket answers only for a running VM.
+    pub status: bool,
+    /// `qemu-img snapshot` needs a stopped VM.
+    pub snapshot: bool,
+    /// The cached `vm.toml` still attaches an installer.
+    pub eject: bool,
+}
+
+/// Computes the enabled dashboard actions from the cached state.
+pub(crate) fn actions(studio: &Studio) -> Actions {
+    Actions {
+        start: !studio.vm_launched,
+        stop: studio.vm_launched,
+        status: studio.vm_launched,
+        snapshot: !studio.vm_launched,
+        eject: studio
+            .vm_config
+            .as_ref()
+            .is_some_and(|config| config.installer_attached),
+    }
+}
+
+/// Log slider position; log pages stay far below 2^24, where `f32` is exact.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "log page counts stay below 2^24"
+)]
+fn page_position(page: usize) -> f32 {
+    page as f32
+}
+
 /// Renders the compact dashboard.
 pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
     let engine =
@@ -14,8 +55,10 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
     let log_page = studio
         .log_page
         .min(studio.logs.len().saturating_sub(crate::LOG_LINES));
+    let last_page = studio.logs.len().saturating_sub(crate::LOG_LINES);
     let (verdict, verdict_tone) = format::verdict(studio.preflight.as_ref());
     let (installer_text, installer_tone) = format::badge_for(&studio.installer);
+    let enabled = actions(studio);
     column![
         t::card_headed(
             "Active setup",
@@ -30,12 +73,18 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
                     t::secondary("Change engine", Message::Stage(Page::Settings)),
                     t::secondary("Open release page", Message::OpenRelease),
                     t::secondary("Render QEMU command", Message::BuildCommand),
-                    t::secondary("Eject installer", Message::EjectInstaller),
+                    t::secondary_enabled(
+                        "Eject installer",
+                        enabled.eject.then_some(Message::EjectInstaller)
+                    ),
                     t::secondary("Prepare installer", Message::PrepareInstaller),
-                    t::primary("Start VM", Message::StartVm),
-                    t::secondary("Stop VM", Message::StopVm),
-                    t::secondary("VM status", Message::VmStatus),
-                    t::secondary("Snapshot", Message::SnapshotVm),
+                    t::primary_enabled("Start VM", enabled.start.then_some(Message::StartVm)),
+                    t::secondary_enabled("Stop VM", enabled.stop.then_some(Message::StopVm)),
+                    t::secondary_enabled("VM status", enabled.status.then_some(Message::VmStatus)),
+                    t::secondary_enabled(
+                        "Snapshot",
+                        enabled.snapshot.then_some(Message::SnapshotVm)
+                    ),
                     t::secondary("Re-run checks", Message::RunDoctor),
                 ]
                 .spacing(tokens::GAP_SM)
@@ -103,8 +152,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
             column![
                 t::scroll_box(text(studio.logs.page(log_page, crate::LOG_LINES)).size(12.0)),
                 slider(
-                    0.0..=studio.logs.len().saturating_sub(crate::LOG_LINES) as f32,
-                    log_page as f32,
+                    0.0..=page_position(last_page),
+                    page_position(log_page),
                     Message::LogPage,
                 ),
                 widgets::action_bar(
@@ -114,12 +163,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
                             if studio.paused { "Resume" } else { "Pause" },
                             Message::Pause
                         ),
-                        t::secondary(
-                            "Latest",
-                            Message::LogPage(
-                                studio.logs.len().saturating_sub(crate::LOG_LINES) as f32
-                            )
-                        ),
+                        t::secondary("Latest", Message::LogPage(page_position(last_page))),
                         t::secondary("Copy page", Message::CopyLogs),
                     ],
                 ),

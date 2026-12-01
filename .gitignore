@@ -25,6 +25,12 @@ ui_booting.flag
 /engines/
 /vms/
 /cache/
+/settings.toml
+.env
+
+# --- Python ---
+__pycache__/
+*.pyc
 
 # --- Editors / OS ---
 .vscode/

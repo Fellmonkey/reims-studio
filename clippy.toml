@@ -1,4 +1,5 @@
-# Clippy не должен предлагать API новее MSRV.
+# Clippy must not suggest APIs newer than the MSRV. Keep this value equal to
+# `rust-version` in Cargo.toml; the MSRV CI job checks the workspace with it.
 msrv = "1.95"
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true

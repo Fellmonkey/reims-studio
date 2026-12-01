@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
 
 use iced::{Size, Subscription, Task, Theme};
 
@@ -46,6 +45,7 @@ mod actions;
 mod catalog;
 mod cli;
 mod console;
+mod constants;
 mod error;
 mod fsutil;
 mod gpu_probe;
@@ -117,7 +117,7 @@ fn headless(mode: &str, check: cli::Mode) -> iced::Result {
 }
 
 fn portable_root() -> PathBuf {
-    std::env::var_os("REIMS_PORTABLE_DIR")
+    std::env::var_os(constants::PORTABLE_DIR_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
@@ -207,6 +207,22 @@ impl SetupStep {
             Self::Vm => Some(Self::MacOs),
             Self::Install => Some(Self::Vm),
             Self::Summary => Some(Self::Install),
+        }
+    }
+
+    /// The following step in the fixed wizard order.
+    ///
+    /// Whether the user may actually advance is decided by
+    /// [`can_continue`] and by the work each step still needs.
+    fn next(self) -> Option<Self> {
+        match self {
+            Self::Welcome => Some(Self::Doctor),
+            Self::Doctor => Some(Self::Engine),
+            Self::Engine => Some(Self::MacOs),
+            Self::MacOs => Some(Self::Vm),
+            Self::Vm => Some(Self::Install),
+            Self::Install => Some(Self::Summary),
+            Self::Summary => None,
         }
     }
 }
@@ -365,8 +381,8 @@ struct Studio {
     post_install_applied: bool,
     /// The VM exists; the user still has to perform the Recovery steps.
     vm_created: bool,
-    /// Show the mandatory Recovery checklist when entering the install step.
-    install_guide: bool,
+    /// At most one blocking overlay, so its precedence is never implicit.
+    modal: Option<Modal>,
     vm_launched: bool,
     vm_launch_error: Option<String>,
     /// Last QMP status reply for the running VM.
@@ -396,8 +412,6 @@ struct Studio {
     /// Host fixes probed once by Doctor, never during rendering.
     host_fixes: Vec<host_setup::HostFix>,
     whpx_pending_reboot: bool,
-    /// Modal explanation currently open.
-    fix_help: Option<&'static HelpEntry>,
     /// An elevated fix is running off the UI thread.
     fix_busy: bool,
     installed_engine_id: Option<String>,
@@ -416,8 +430,28 @@ struct Studio {
     host_available_mib: Option<u64>,
     /// Cached `vm.toml` so rendering never touches the disk.
     vm_config: Option<VmConfig>,
+    /// Appearance chosen in Settings and persisted in `ui_settings.toml`.
+    mode: Mode,
     /// Current shadcn theme, cloned into iced's theme closure.
     ui_theme: Theme,
+}
+
+/// The single blocking overlay the launcher can show.
+///
+/// One slot makes precedence explicit instead of a combination of flags: a
+/// Doctor explanation opened from the Recovery checklist replaces it, and
+/// closing that explanation restores the checklist unchanged.
+#[derive(Debug, Clone, Copy)]
+enum Modal {
+    /// Mandatory Recovery checklist opened when the install step starts.
+    InstallGuide,
+    /// A Doctor finding's "How to fix this" explanation.
+    FixHelp {
+        /// Entry being rendered.
+        help: &'static HelpEntry,
+        /// Whether [`Modal::InstallGuide`] was open underneath.
+        under_guide: bool,
+    },
 }
 
 /// One editable field of the settings form.
@@ -593,6 +627,8 @@ fn bootstrap_settings(root: &Path) -> (StudioSettings, Option<Notice>) {
             Ok(settings) => return (settings, None),
             Err(_) => {
                 let backup = root.join("settings.toml.bak");
+                // Best effort: even when the backup cannot be kept, the file is
+                // recreated below, so the warning text stays truthful enough.
                 let _ = std::fs::rename(&path, &backup);
                 let settings = StudioSettings::for_host(HostOs::current());
                 if let Ok(content) = toml::to_string(&settings)
@@ -659,6 +695,8 @@ fn boot_from(
     if let Some(parent) = sentinel.parent()
         && std::fs::create_dir_all(parent).is_ok()
     {
+        // Diagnostic marker only: the timer clears it, and a failed write just
+        // means there is nothing to clear.
         let _ = std::fs::write(&sentinel, b"booting");
     }
     let setup_done = portable_root.join("setup_done.flag").exists();
@@ -708,7 +746,8 @@ fn boot_from(
             .then(|| engines[index].engine_id.clone())
     });
     let status = settings_notice.unwrap_or(status);
-    let ui_theme = ui::theme_for(ui::load_theme(&portable_root));
+    let mode = ui::load_theme(&portable_root);
+    let ui_theme = ui::theme_for(mode);
     let vm_config = load_vm_config(&portable_root, DEFAULT_VM);
     (
         Studio {
@@ -738,7 +777,7 @@ fn boot_from(
             qmp_port: settings.qmp_port.to_string(),
             post_install_applied: false,
             vm_created: false,
-            install_guide: false,
+            modal: None,
             vm_launched: false,
             vm_launch_error: None,
             vm_status: None,
@@ -758,7 +797,6 @@ fn boot_from(
             gpu_probe_ok: false,
             host_fixes: Vec::new(),
             whpx_pending_reboot: false,
-            fix_help: None,
             fix_busy: false,
             installed_engine_id,
             installing: false,
@@ -774,6 +812,7 @@ fn boot_from(
             paused: false,
             host_available_mib: None,
             vm_config,
+            mode,
             ui_theme,
         },
         Task::none(),
@@ -947,9 +986,9 @@ fn diagnose(root: &Path, ram: &str) -> Diagnosis {
         && !facts.udmabuf_accessible
         && let Some(group) = &facts.udmabuf_group
     {
-        finding
-            .message
-            .push_str(&format!(" It belongs to group {group}."));
+        finding.message.push_str(" It belongs to group ");
+        finding.message.push_str(group);
+        finding.message.push('.');
     }
     report.findings.push(Finding {
         code: "engine",
@@ -1179,7 +1218,7 @@ fn vm_is_running(studio: &Studio) -> bool {
     };
     std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(400),
+        constants::VM_STATUS_TIMEOUT,
     )
     .is_ok()
 }
@@ -1401,19 +1440,35 @@ impl Studio {
     }
 }
 
+/// The two local TCP ports the launcher parses from the settings form.
+///
+/// Only the numeric form lives here; the form keeps the raw strings so a typo
+/// stays visible in its field instead of being replaced by a default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ports {
+    bridge: u16,
+    qmp: u16,
+}
+
+impl Ports {
+    /// Parses both fields, keeping the messages shown next to the form.
+    fn parse(bridge: &str, qmp: &str) -> AppResult<Self> {
+        let bridge = bridge
+            .parse::<u16>()
+            .map_err(|_| AppError::Invalid(String::from("bridge port must be a number")))?;
+        let qmp = qmp
+            .parse::<u16>()
+            .map_err(|_| AppError::Invalid(String::from("QMP port must be a number")))?;
+        Ok(Self { bridge, qmp })
+    }
+}
+
 fn save_settings(studio: &Studio) -> AppResult<()> {
-    let bridge_port = studio
-        .bridge_port
-        .parse::<u16>()
-        .map_err(|_| AppError::Invalid(String::from("bridge port must be a number")))?;
-    let qmp_port = studio
-        .qmp_port
-        .parse::<u16>()
-        .map_err(|_| AppError::Invalid(String::from("QMP port must be a number")))?;
+    let ports = Ports::parse(&studio.bridge_port, &studio.qmp_port)?;
     let mut settings = StudioSettings::for_host(HostOs::current());
     settings.channel = studio.channel;
-    settings.bridge_port = bridge_port;
-    settings.qmp_port = qmp_port;
+    settings.bridge_port = ports.bridge;
+    settings.qmp_port = ports.qmp;
     settings.gpu_select = studio.gpu_select.trim().to_owned();
     settings.validate()?;
     let text = toml::to_string(&settings)?;
@@ -1437,21 +1492,43 @@ pub(crate) fn bundle_ovmf_code(bundle: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Path of a VM's contract file.
+fn vm_toml(root: &Path, name: &str) -> PathBuf {
+    root.join("vms").join(name).join("vm.toml")
+}
+
+/// Reads a VM contract from disk; boot, save and the catalog actions all go
+/// through this one conversion.
+fn read_vm_config(root: &Path, name: &str) -> AppResult<VmConfig> {
+    Ok(load_toml(&vm_toml(root, name))?)
+}
+
 /// Reads `vms/<name>/vm.toml` for the inspector, or `None` when absent.
 fn load_vm_config(root: &Path, name: &str) -> Option<VmConfig> {
-    load_toml(&root.join("vms").join(name).join("vm.toml")).ok()
+    read_vm_config(root, name).ok()
+}
+
+/// Whether the toast store currently wants ~60 fps redraws.
+///
+/// Kept separate from [`subscription`] so the rule is testable without an iced
+/// runtime: animation frames are only useful while a spinner is on screen.
+fn animation_frames_needed(store: &Store) -> bool {
+    store.needs_animation()
 }
 
 fn subscription(studio: &Studio) -> Subscription<Message> {
-    // A loading toast spins at ~60 fps. The tick stays always on so the toast
-    // canvas never keeps stale pixels between actions; reading the flag here
-    // keeps that cadence tied to what the store actually shows.
-    let _spinner = studio.toasts.needs_animation();
-    Subscription::batch([
-        iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick),
-        // ~60 fps: the toast's canvas spinner follows these full redraws.
-        iced::time::every(Duration::from_millis(16)).map(|_| Message::AnimationTick),
-    ])
+    // The 250 ms tick drives toast expiry and live progress, so it always runs.
+    let tick = iced::time::every(constants::TICK).map(|_| Message::Tick);
+    // ~60 fps: the toast's canvas spinner follows these full redraws, so the
+    // stream only exists while a toast actually animates.
+    if animation_frames_needed(&studio.toasts) {
+        Subscription::batch([
+            tick,
+            iced::time::every(constants::ANIMATION_TICK).map(|_| Message::AnimationTick),
+        ])
+    } else {
+        tick
+    }
 }
 
 /// Captures the UI state a VM creation needs before moving to a worker task.
@@ -1539,13 +1616,13 @@ fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult
     let plist = GUEST_AGENT_PLIST
         .replace("REPLACE_WITH_GENERATED_TOKEN", token.trim())
         .replace(
-            "<string>8080</string>",
-            &format!("<string>{}</string>", bridge_port),
+            &format!("<string>{}</string>", constants::DEFAULT_BRIDGE_PORT),
+            &format!("<string>{bridge_port}</string>"),
         );
     let install = format!(
         "#!/bin/sh\n\
          set -eu\n\
-         base=http://10.222.0.2:{}\n\
+         base=http://{}:{}\n\
          token={}\n\
          mkdir -p \"$HOME/Library/LaunchAgents\" /usr/local/bin\n\
          curl -fsS -H \"Authorization: Bearer $token\" \"$base/files/clip-agent.sh\" -o /usr/local/bin/reims-clip-agent.sh\n\
@@ -1554,6 +1631,7 @@ fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult
          launchctl unload \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\" 2>/dev/null || true\n\
          launchctl load \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
          echo 'Reims clipboard agent installed.'\n",
+        constants::SLIRP_GATEWAY,
         bridge_port,
         token.trim()
     );
@@ -1617,8 +1695,14 @@ fn start_bridge(studio: &mut Studio) {
 
 fn stop_bridge(studio: &mut Studio) {
     if let Some(mut child) = studio.bridge_child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+        // The bridge has no state worth keeping: killing an already-exited
+        // child is the expected outcome when the guest stopped it first.
+        if let Err(error) = child.kill() {
+            studio.push_log(format!("guest bridge kill skipped: {error}"));
+        }
+        if let Err(error) = child.wait() {
+            studio.push_log(format!("guest bridge exit not collected: {error}"));
+        }
         studio.push_log("guest bridge service stopped");
     }
 }
@@ -1674,7 +1758,7 @@ fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> AppResult<()
         let output = Command::new(&img)
             .args(["create", "-f", "qcow2"])
             .arg(&disk)
-            .arg("128G")
+            .arg(constants::SYSTEM_DISK_SIZE)
             .output()
             .map_err(|error| AppError::Task(format!("cannot create system disk: {error}")))?;
         if !output.status.success() {
@@ -1747,21 +1831,21 @@ fn apply_post_install(studio: &mut Studio) -> AppResult<()> {
     set_vm_settings(studio, Some(false))?;
     if studio.installer_kind == InstallerKind::Offline {
         // The offline install starts with the network off; bring it back once
-        // the installer is out, as upstream's `eject` guidance says.
-        let _ = CtlClient::for_studio(studio)
+        // the installer is out, as upstream's `eject` guidance says. The eject
+        // itself has already succeeded, so a failure here is logged only.
+        let network = CtlClient::for_studio(studio)
             .and_then(|client| client.run(&["set", &studio.vm_name, "--network", "true"]));
+        if let Err(error) = network {
+            studio.push_log(format!("guest network not restored: {error}"));
+        }
     }
     Ok(())
 }
 
 fn set_vm_settings(studio: &mut Studio, installer_attached: Option<bool>) -> AppResult<()> {
-    let path = studio
-        .portable_root
-        .join("vms")
-        .join(&studio.vm_name)
-        .join("vm.toml");
-    let mut config: VmConfig = load_toml(&path)?;
-    config.scan_policy = 983_299;
+    let path = vm_toml(&studio.portable_root, &studio.vm_name);
+    let mut config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
+    config.scan_policy = constants::SCAN_POLICY;
     if let Some(value) = installer_attached {
         config.installer_attached = value;
     }

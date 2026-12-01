@@ -29,9 +29,9 @@ Engines are immutable bundles published on GitHub Releases. Each bundle has a `m
 | `development` | Windows | Latest WHPX and iGPU fixes |
 | `patched` | opt-in | Reviewed local patches |
 
-`patched` means the engine build applies every `patches/*.patch` to the pinned upstream checkout with `git apply --check` first. The directory must exist and contain at least one patch; the repository currently ships no patches, so the channel produces the same engine as `master` and is not yet usable.
+`patched` means the engine build applies every `patches/*.patch` to the pinned upstream checkout with `git apply --check` first. The directory must exist and contain at least one patch; the build fails otherwise, so an unpatched engine is never published under the `patched` name. The repository currently ships no patches and the channel is not yet usable (see [ENGINE.md](ENGINE.md)).
 
-The channel is stored in `settings.toml` and survives restarts. The launcher downloads `index.json` from the `engines-master` release today and then filters engines by host and channel; per-channel index URLs are planned. Updates download to `.part` files, verify SHA256, then replace the active engine folder.
+The channel is stored in `settings.toml` and survives restarts. Each channel has its own release tag (`engines-<channel>`), so the launcher downloads `index.json` from `engines-<channel>` for the selected channel and then filters engines by host and channel. Updates download to `.part` files, verify SHA256, then replace the active engine folder.
 
 ## Portable layout
 
@@ -50,7 +50,7 @@ ReimsStudio/
 │   └── shaders/default/
 ├── installers/                     downloaded macOS installers
 └── vms/<name>/
-    ├── vm.lock, vm.toml, smbios.toml
+    ├── vm.toml, smbios.toml
     ├── disk.qcow2, OpenCore.qcow2, OVMF_VARS.fd
     └── OVMF_CODE.fd (optional local copy)
 ```
@@ -65,7 +65,7 @@ The VM uses `q35`, `max-ram-below-4g=1G`, UTC RTC with host clock, `threads=1`, 
 
 Safe Mode (`vmware-svga`, 1080p maximum) isolates boot-chain faults. `lavapipe` isolates GPU-driver faults. The guest frame buffer is released with the engine process; the launcher does not capture or grab keyboard input.
 
-Process lifetime uses a Windows Job Object with `KILL_ON_JOB_CLOSE` or a Linux process group with `killpg`. QMP shutdown runs before forced termination.
+VM processes are owned by `reims-ctl` from the engine bundle. The launcher starts, stops and inspects a VM through that CLI and does not keep a QMP client or a process supervisor of its own.
 
 The guest bridge is an authenticated HTTP portal on the SLIRP gateway `10.222.0.2` for file transfer and clipboard sync.
 
@@ -86,7 +86,7 @@ Telemetry currently reports host and VM RAM usage and the present mode. GPU VRAM
 
 Snapshots call `qemu-img snapshot -c` on `disk.qcow2`; they are internal disk snapshots, not copies of OpenCore, OVMF variables or the configuration. Compaction of QCOW2 images is not implemented in the launcher: Pre-Flight only warns that `exFAT` needs it.
 
-Crash signatures: `reims_core::crash::CrashDecoder` parses a signature catalog, but the launcher does not ship a release catalog or export a report yet. `signatures.json` in `crates/core/tests/fixtures` is a three-entry test fixture and is no longer published with engine releases. The decoder is planned for the debug panel.
+Crash signatures: `SignatureCatalog` in `reims_core::contracts` describes a signature catalog, but the launcher does not ship a release catalog and has no decoder or report export yet. `signatures.json` in `crates/core/tests/fixtures` is a three-entry test fixture and is not published with engine releases.
 
 ## UI layer
 
