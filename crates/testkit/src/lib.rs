@@ -265,7 +265,7 @@ pub fn manifest() -> EngineManifest {
         source_revision: "abc123".to_owned(),
         qemu_revision: "def456".to_owned(),
         rom_filename: "ReimsGraphics.rom".to_owned(),
-        video_prop_name: "video-disable".to_owned(),
+        video_prop_name: Some("video-disable".to_owned()),
         ovmf_code_size: 2_097_152,
         supported_macos_range: "26.4+".to_owned(),
         va_driver_name: Some("nvidia".to_owned()),

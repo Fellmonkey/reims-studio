@@ -33,11 +33,31 @@ pub fn load(path: &Path) -> Result<Vec<EngineRelease>, String> {
 ///
 /// Returns a network, size or contract error; callers fall back to [`load`].
 pub fn fetch(root: &Path, channel: Channel) -> Result<Vec<EngineRelease>, String> {
-    let index_url = index_url(channel);
-    let raw = crate::http::get_with_retry(&index_url, crate::constants::INDEX_TIMEOUT)?;
+    let url = index_url(channel);
+    let raw = match crate::http::get_with_retry(&url, crate::constants::INDEX_TIMEOUT) {
+        Ok(raw) => raw,
+        Err(error) => match master_fallback(channel, &error) {
+            Some(fallback) => {
+                crate::http::get_with_retry(&fallback, crate::constants::INDEX_TIMEOUT).map_err(
+                    |fallback_error| {
+                        format!(
+                            "{channel} catalog unavailable ({error}); {fallback} also failed: {fallback_error}"
+                        )
+                    },
+                )?
+            }
+            None => return Err(format!("{url}: {error}")),
+        },
+    };
     let index = parse_index(&raw)?;
     cache(root, raw.as_bytes())?;
     host_engines(index)
+}
+
+/// Only `engines-master` is published today. A 404 from another channel means
+/// its release was never created, not that the network is down; retry master.
+fn master_fallback(channel: Channel, error: &str) -> Option<String> {
+    (channel != Channel::Master && error.contains("404")).then(|| index_url(Channel::Master))
 }
 
 /// Rejects an implausibly large body before parsing the release index contract.
@@ -122,7 +142,11 @@ fn copy_body(
     }
 }
 
-/// Filters an index to the current host and sorts newest revision first.
+/// Filters an index to the current host and sorts newest build first.
+///
+/// `built_at` is a UTC timestamp and sorts chronologically; older indexes may
+/// lack it, so fall back to ``` engine_id (which sorted correctly when every id
+/// was the same shape).
 fn host_engines(index: EngineIndex) -> Result<Vec<EngineRelease>, String> {
     index.validate().map_err(|error| error.to_string())?;
     let host = HostOs::current();
@@ -131,7 +155,10 @@ fn host_engines(index: EngineIndex) -> Result<Vec<EngineRelease>, String> {
         .into_iter()
         .filter(|engine| engine.os == host)
         .collect();
-    engines.sort_by(|left, right| right.engine_id.cmp(&left.engine_id));
+    engines.sort_by(|left, right| match (&right.built_at, &left.built_at) {
+        (Some(a), Some(b)) => a.cmp(b),
+        _ => right.engine_id.cmp(&left.engine_id),
+    });
     Ok(engines)
 }
 
@@ -254,6 +281,22 @@ mod tests {
             Some(String::from("One big change.\nMore detail."))
         );
         assert_eq!(parse_changelog(raw).len(), 1);
+    }
+
+    #[test]
+    fn unpublished_channels_fall_back_to_master_index() {
+        let not_found = "download failed: http status: 404";
+        for channel in [Channel::Development, Channel::Patched] {
+            assert_eq!(
+                master_fallback(channel, not_found),
+                Some(String::from(
+                    "https://github.com/Fellmonkey/reims-studio/releases/download/engines-master/index.json"
+                )),
+                "{channel}"
+            );
+        }
+        assert!(master_fallback(Channel::Master, not_found).is_none());
+        assert!(master_fallback(Channel::Development, "download failed: dns error").is_none());
     }
 
     #[test]

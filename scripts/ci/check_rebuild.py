@@ -151,6 +151,11 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="resolved engine source SHA to record as this build's revision",
     )
+    parser.add_argument(
+        "--build-id",
+        default="",
+        help="UTC build stamp (YYYYMMDDTHHMMSSZ) recorded in the state",
+    )
     parser.add_argument("--force", action="store_true", help="rebuild even if nothing changed")
     parser.add_argument(
         "--dry-run",
@@ -181,6 +186,7 @@ def main() -> int:
         {
             "schema_version": SCHEMA_VERSION,
             "revision": args.revision or args.vgpu_ref,
+            "build_id": args.build_id,
             "sources": current,
         },
     )

@@ -26,7 +26,7 @@ Every launcher asset carries build provenance attested by
 ## First-run flow
 
 1. Start the launcher. The UI runs on `tiny-skia`; `ui_booting.flag` is removed after three seconds.
-2. Select the engine channel in `settings.toml`. Windows uses `development`, Linux uses `master`.
+2. Select the engine channel in `settings.toml`. Both hosts default to `master`, the only published release; other channels fall back to it when their release is absent.
 3. Run Doctor: virtualization, filesystem, memory, GPU and display depth, with inline fixes.
 4. Create a VM. A thin 128 GiB disk goes directly on NVMe. RAM, vCPU count, resolution, HiDPI, MAC and USB IDs live in `vm.toml`.
 5. Attach the macOS installer, boot with `ScanPolicy=983811`, then follow the mandatory Recovery checklist and the Post-Install steps.

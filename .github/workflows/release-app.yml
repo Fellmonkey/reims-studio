@@ -206,7 +206,7 @@ jobs:
           persist-credentials: false
 
       - name: Collect the built assets
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: dist
@@ -242,7 +242,7 @@ jobs:
       # Build provenance for every uploaded asset; `gh attestation verify`
       # checks it later. The id-token permission is used only by this step.
       - name: Attest the release artifacts
-        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/*"
 

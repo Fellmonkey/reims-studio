@@ -18,10 +18,13 @@ fn has_windows_prefix(path: &Path) -> bool {
 }
 
 fn validate_entry_path(path: &Path) -> Result<(), EngineError> {
+    // The archive producer (`find . -type f` in pack.sh) writes entry names
+    // with a leading `./` and a `"."` directory entry. `CurDir` is harmless,
+    // so only `..`, absolute paths and prefixes are unsafe.
     let has_normal_component = path
         .components()
         .any(|component| matches!(component, Component::Normal(_)));
-    let unsafe_path = !has_normal_component
+    let unsafe_path = !has_normal_component && path != Path::new(".")
         || has_windows_prefix(path)
         || path.components().any(|component| {
             matches!(
@@ -33,6 +36,24 @@ fn validate_entry_path(path: &Path) -> Result<(), EngineError> {
         return Err(EngineError::UnsafePath(path.display().to_string()));
     }
     Ok(())
+}
+
+/// Strips a harmless leading `./` so `tar` unpacks into `destination` cleanly.
+fn strip_curdir(path: &Path) -> std::borrow::Cow<'_, Path> {
+    match path.components().next() {
+        Some(Component::CurDir) => {
+            let mut stripped = path.components().skip(1).collect::<Vec<_>>();
+            while let Some(Component::CurDir) = stripped.first() {
+                stripped.remove(0);
+            }
+            if stripped.is_empty() {
+                std::borrow::Cow::Borrowed(Path::new("."))
+            } else {
+                std::borrow::Cow::Owned(stripped.iter().collect())
+            }
+        }
+        _ => std::borrow::Cow::Borrowed(path),
+    }
 }
 
 fn validate_entry_type(path: &Path, entry_type: EntryType) -> Result<(), EngineError> {
@@ -76,9 +97,23 @@ pub fn unpack_tar_zst(archive: &Path, destination: &Path) -> Result<(), EngineEr
             .map_err(|source| EngineError::InvalidArchive(source.to_string()))?;
         validate_entry_path(&path)?;
         validate_entry_type(&path, entry.header().entry_type())?;
-        entry
-            .unpack_in(destination)
-            .map_err(|source| EngineError::io(destination, source))?;
+        // The producer's `"."` directory entry has nothing to extract.
+        if path == Path::new(".") {
+            continue;
+        }
+        let relative = strip_curdir(&path);
+        let target = destination.join(&relative);
+        if entry.header().entry_type().is_dir() {
+            std::fs::create_dir_all(&target).map_err(|source| EngineError::io(&target, source))?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| EngineError::io(parent, source))?;
+        }
+        let mut output =
+            std::fs::File::create(&target).map_err(|source| EngineError::io(&target, source))?;
+        std::io::copy(&mut entry, &mut output)
+            .map_err(|source| EngineError::io(&target, source))?;
     }
     Ok(())
 }
@@ -143,6 +178,45 @@ mod tests {
     }
 
     #[test]
+    fn extracts_the_produced_archive_with_curdir_prefixes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = dir.path().join("produced.tar.zst");
+        with_tar(&archive, |tar| {
+            let mut dot = tar::Header::new_gnu();
+            dot.set_entry_type(EntryType::Directory);
+            dot.set_size(0);
+            dot.set_mode(0o755);
+            tar.append_data(&mut dot, ".", &[][..]).expect("append dot");
+            let mut dir_header = tar::Header::new_gnu();
+            dir_header.set_entry_type(EntryType::Directory);
+            dir_header.set_size(0);
+            dir_header.set_mode(0o755);
+            tar.append_data(&mut dir_header, "./firmware", &[][..])
+                .expect("append firmware dir");
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, "./firmware/OVMF_CODE.fd", b"data".as_slice())
+                .expect("append file");
+        })
+        .expect("archive");
+
+        let destination = dir.path().join("engines");
+        unpack_tar_zst(&archive, &destination).expect("unpack");
+        assert_eq!(
+            std::fs::read(destination.join("firmware/OVMF_CODE.fd")).expect("content"),
+            b"data"
+        );
+        assert_eq!(
+            std::fs::read_dir(&destination)
+                .expect("destination")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn rejects_path_traversal() {
         let dir = tempfile::tempdir().expect("temp dir");
         let archive = dir.path().join("evil.tar.zst");
@@ -203,7 +277,9 @@ mod tests {
 
     #[test]
     fn rejects_absolute_and_prefixed_paths() {
-        for name in ["/etc/x", "C:\\x", "", "."] {
+        // "." is allowed as the producer's root-directory marker; the other
+        // shapes must be rejected.
+        for name in ["/etc/x", "C:\\x", ""] {
             let dir = tempfile::tempdir().expect("temp dir");
             let archive = dir.path().join("unsafe.tar.zst");
             with_tar(&archive, |tar| {

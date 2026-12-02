@@ -372,11 +372,10 @@ pub enum Channel {
 
 impl Channel {
     /// Returns the default channel for a host.
-    pub fn for_host(os: HostOs) -> Self {
-        match os {
-            HostOs::Windows => Self::Development,
-            HostOs::Linux => Self::Master,
-        }
+    ///
+    /// Only `engines-master` is published today, so every host defaults to it.
+    pub fn for_host(_os: HostOs) -> Self {
+        Self::Master
     }
 }
 
@@ -426,8 +425,10 @@ pub struct EngineManifest {
     pub qemu_revision: String,
     /// Option ROM filename inside `firmware/`, discovered by CI.
     pub rom_filename: String,
-    /// Name of the video-disable device property, discovered by CI.
-    pub video_prop_name: String,
+    /// Name of the video-disable device property, discovered by CI. `None`
+    /// when the engine has no such property (newer upstream revisions removed
+    /// the video-disabling switch entirely).
+    pub video_prop_name: Option<String>,
     /// Size of `OVMF_CODE.fd`, used for the OVMF pair check.
     pub ovmf_code_size: u64,
     /// macOS versions supported by this bundle.
@@ -457,11 +458,9 @@ impl Validate for EngineManifest {
             "rom_filename",
             ROM_FILENAME_REASON,
         )?;
-        ContractError::require(
-            !self.video_prop_name.is_empty(),
-            "video_prop_name",
-            "must not be empty",
-        )?;
+        if let Some(prop) = &self.video_prop_name {
+            ContractError::require(!prop.is_empty(), "video_prop_name", "must not be empty")?;
+        }
         ContractError::require(
             self.ovmf_code_size != 0,
             "ovmf_code_size",
@@ -999,10 +998,7 @@ mod tests {
 
     #[test]
     fn settings_defaults_follow_the_host() {
-        assert_eq!(
-            Settings::for_host(HostOs::Windows).channel,
-            Channel::Development
-        );
+        assert_eq!(Settings::for_host(HostOs::Windows).channel, Channel::Master);
         assert_eq!(Settings::for_host(HostOs::Linux).channel, Channel::Master);
     }
 
@@ -1380,7 +1376,7 @@ mod tests {
             source_revision: String::from("abc"),
             qemu_revision: String::from("def"),
             rom_filename: String::from("ReimsGraphics.rom"),
-            video_prop_name: String::from("disable-video"),
+            video_prop_name: Some(String::from("disable-video")),
             ovmf_code_size: 2_097_152,
             supported_macos_range: String::from("26.4+"),
             va_driver_name: None,

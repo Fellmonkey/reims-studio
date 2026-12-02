@@ -341,10 +341,12 @@ fn graphics_device(spec: &VmSpec, engine: &str) -> String {
     if spec.vm.hidpi == HiDpi::TwoX {
         device.push_str(",hidpi=2x");
     }
-    if spec.disable_video_decode {
+    if spec.disable_video_decode
+        && let Some(prop) = &spec.manifest.video_prop_name
+    {
         // Appending into the same buffer avoids a throwaway allocation;
         // writing to a `String` cannot fail.
-        let _ = write!(device, ",{}", spec.manifest.video_prop_name);
+        let _ = write!(device, ",{prop}");
     }
     device
 }
@@ -441,7 +443,7 @@ mod tests {
             source_revision: String::from("abc"),
             qemu_revision: String::from("def"),
             rom_filename: String::from("Custom.rom"),
-            video_prop_name: String::from("custom-video-disable"),
+            video_prop_name: Some(String::from("custom-video-disable")),
             ovmf_code_size: 2_097_152,
             supported_macos_range: String::from("26.4+"),
             va_driver_name: Some(String::from("nvidia")),

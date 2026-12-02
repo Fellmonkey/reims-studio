@@ -526,6 +526,96 @@ fn vm_step_writes_vm_and_token() {
     assert_eq!(config.scan_policy, crate::constants::SCAN_POLICY);
 }
 
+/// Full first-run walk with a real unpacked engine bundle: Welcome -> Doctor
+/// (real host probes) -> engine selection -> macOS -> create the VM.
+///
+/// Needs a portable root prepared for the current host:
+///
+/// ```text
+/// <root>/
+///   settings.toml            channel = "master"
+///   index.json                release index (host engine entries)
+///   engines/<engine_id>/      unpacked engine archive
+///     manifest.json
+///     bin/                    qemu-img, qemu-system-x86_64, reims-ctl
+///     firmware/               OpenCore.qcow2, OVMF_CODE.fd, OVMF_VARS.fd
+/// ```
+///
+/// Runs only when `REIMS_E2E_PORTABLE_ROOT` points at such a root.
+#[test]
+#[ignore = "needs a real unpacked engine bundle in REIMS_E2E_PORTABLE_ROOT"]
+fn real_engine_setup_to_vm() {
+    let Some(root) = std::env::var_os("REIMS_E2E_PORTABLE_ROOT") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    assert!(root.join("settings.toml").exists(), "settings.toml missing");
+    let mut studio = boot_with_root(&root);
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Welcome));
+
+    // Welcome -> Doctor. The real app runs the probe on a task; drive it
+    // synchronously here.
+    let _ = update(&mut studio, Message::SetupNext);
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Doctor));
+    diagnose_into(&mut studio);
+    let report = studio.preflight.as_ref().expect("doctor ran");
+    assert!(
+        !report.has_blocker(),
+        "Doctor must not block a healthy host: {}",
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.level == Level::Blocker)
+            .map(|finding| finding.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    if let Some(signature) = warning_signature(report) {
+        studio.warning_signature = Some(signature);
+    }
+    let _ = update(&mut studio, Message::SetupNext);
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Engine));
+
+    // Engine: pick the first installed host engine for the channel.
+    let engines = catalog::load(&studio.portable_root.join("index.json")).expect("index");
+    let expected_id = engines
+        .iter()
+        .find(|engine| {
+            engine.channel == studio.channel && engine_is_installed(&studio.portable_root, engine)
+        })
+        .map(|engine| engine.engine_id.clone())
+        .expect("installed host engine in index");
+    studio.engines = engines;
+    studio.selected_engine = Some(0);
+    assert!(
+        studio.installed_engine_id.is_some(),
+        "engine not installed in the root"
+    );
+    let id = studio.installed_engine_id.clone().unwrap();
+    assert_eq!(id, expected_id);
+    assert!(engine_ready(&studio), "selected engine is not ready");
+    let _ = update(&mut studio, Message::SetupNext);
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::MacOs));
+
+    // macOS version default is supported by the engine manifest.
+    let _ = update(&mut studio, Message::SetupNext);
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Vm));
+
+    // Vm -> create the VM with the real bundle (firmware + qemu-img).
+    let _ = update(&mut studio, Message::SetupNext);
+    let job = vm_create_job(&studio).expect("vm job");
+    let config = create_vm(&job).expect("vm created");
+    let _ = update(&mut studio, Message::VmCreated(Ok(config)));
+    let vm_dir = studio.portable_root.join("vms/macos-tahoe");
+    assert!(vm_dir.join("vm.toml").exists(), "vm.toml written");
+    assert!(vm_dir.join("bridge.token").exists(), "bridge.token written");
+    assert!(vm_dir.join("disk.qcow2").exists(), "disk.qcow2 created");
+    assert!(studio.vm_created);
+    let _ = update(&mut studio, Message::SetupNext);
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Install));
+    assert!(matches!(studio.modal, Some(Modal::InstallGuide)));
+}
+
 #[test]
 fn settings_reject_an_invalid_port() {
     let directory = tempfile::tempdir().expect("temp dir");
@@ -958,7 +1048,7 @@ fn facts_fixture() -> host_facts::Facts {
         cpu_vendor: reims_core::prelude::CpuVendor::Intel,
         elevated: true,
         whpx: WhpxState::PendingReboot,
-        virtualization_enabled: true,
+        virtualization_enabled: Some(true),
         color_depth: 32,
         kernel_release: Some(String::from("7.2.0-debug+")),
         kvm_accessible: true,
@@ -1000,7 +1090,7 @@ fn diagnose_builds_preflight_input_from_facts() {
     assert_eq!(input.host.os, os);
     assert_eq!(input.host.filesystem, "NTFS");
     assert_eq!(input.host.available_memory_mib, 12_288);
-    assert!(input.host.virtualization_enabled);
+    assert_eq!(input.host.virtualization_enabled, Some(true));
     assert_eq!(input.host.whpx, WhpxState::PendingReboot);
     assert_eq!(input.host.color_depth, 32);
     assert!(input.host.elevated);

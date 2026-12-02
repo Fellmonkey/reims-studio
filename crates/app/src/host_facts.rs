@@ -34,8 +34,9 @@ pub struct Facts {
     pub elevated: bool,
     /// Windows Hypervisor Platform state (meaningless on other hosts).
     pub whpx: WhpxState,
-    /// Whether virtualization is on in the firmware.
-    pub virtualization_enabled: bool,
+    /// Whether virtualization is on in the firmware. `None` when no probe
+    /// could tell; Doctor shows a warning instead of inventing a blocker.
+    pub virtualization_enabled: Option<bool>,
     /// Color depth of the host screen, in bits per pixel.
     pub color_depth: u32,
     /// Kernel release on Linux.
@@ -103,11 +104,14 @@ pub fn collect(root: &Path) -> Facts {
         cpu_vendor,
         elevated: win.as_ref().map_or_else(elevated, |f| f.elevated),
         virtualization_enabled: if linux {
-            kvm
+            Some(kvm)
         } else if windows {
-            !matches!(whpx, WhpxState::Disabled | WhpxState::NoHypervisor)
+            // Never infer firmware state from WHPX: the Windows feature can be
+            // off while VT-x or SVM is on, and some firmware reports the flag
+            // as off even when a hypervisor is running.
+            win.as_ref().and_then(|facts| facts.virtualization_enabled)
         } else {
-            true
+            Some(true)
         },
         whpx,
         kernel_release: std::fs::read_to_string("/proc/sys/kernel/osrelease").ok(),
@@ -156,6 +160,7 @@ struct WinFacts {
     filesystem: String,
     color_depth: u32,
     cpu_vendor: CpuVendor,
+    virtualization_enabled: Option<bool>,
     whpx: WhpxState,
     sound_output: bool,
     sound_input: bool,
@@ -172,14 +177,17 @@ fn windows_facts_script(drive: char) -> String {
          if(-not $f){{$f='NTFS'}}; \
          $d=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBitsPerPixel; \
          if(-not $d){{$d=32}}; \
-         $m=(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1).Manufacturer; \
+         $cpu=(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1); \
+         $m=$cpu.Manufacturer; \
+         $fw=$cpu.VirtualizationFirmwareEnabled; \
+         $vm=$cpu.VMMonitorModeExtensions; \
+         $hp=(Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).HypervisorPresent; \
          $s=(Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform'\" -ErrorAction SilentlyContinue).InstallState; \
-         $fw=(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1).VirtualizationFirmwareEnabled; \
          $svc=(Get-Service HvHost -ErrorAction SilentlyContinue).Status; \
          $sc=(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Measure-Object).Count; \
          $i=[Environment]::UserInteractive; \
          $e=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
-         Write-Output ($f,$d,$m,$s,$fw,$svc,$sc,$i,$e -join '|')"
+         Write-Output ($f,$d,$m,$s,$fw,$vm,$hp,$svc,$sc,$i,$e -join '|')"
     )
 }
 
@@ -195,23 +203,60 @@ fn windows_facts(root: &Path) -> Option<WinFacts> {
     parse_windows_facts(&output)
 }
 
-/// Parses the nine pipe-separated fields printed by the Windows probe.
+/// Reads one WMI boolean. A missing or null property stays unknown.
+fn wmi_bool(field: &str) -> Option<bool> {
+    match field.trim() {
+        "True" => Some(true),
+        "False" => Some(false),
+        _ => None,
+    }
+}
+
+/// Decides firmware virtualization from three independent signals.
+///
+/// `VirtualizationFirmwareEnabled` is the direct answer, but some firmware
+/// reports it as false while hypervisor-based features work. A running
+/// hypervisor is therefore proof enough. When the flag is false yet the CPU
+/// still advertises VM extensions, the reading is contradictory: report an
+/// unknown fact and let Doctor warn instead of telling the user to change a
+/// BIOS setting that is already correct.
+fn windows_virtualization(
+    firmware: Option<bool>,
+    supported: Option<bool>,
+    hypervisor_present: bool,
+) -> Option<bool> {
+    if hypervisor_present || firmware == Some(true) {
+        Some(true)
+    } else if firmware == Some(false) && supported == Some(false) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parses the eleven pipe-separated fields printed by the Windows probe.
 fn parse_windows_facts(output: &str) -> Option<WinFacts> {
     let parts: Vec<&str> = output.split('|').collect();
-    if parts.len() < 9 {
+    if parts.len() < 11 {
         return None;
     }
+    let firmware = wmi_bool(parts[4]);
+    let supported = wmi_bool(parts[5]);
+    let hypervisor_present = wmi_bool(parts[6]) == Some(true);
+    let virtualization = windows_virtualization(firmware, supported, hypervisor_present);
     let state = parts[3].trim();
+    // The WHPX feature and firmware virtualization are separate facts. A
+    // disabled feature must not be read as "VT-x is off in the firmware".
     let whpx = if state != "1" {
         WhpxState::Disabled
-    } else if parts[4].trim() != "True" {
+    } else if virtualization == Some(false) {
         WhpxState::NoHypervisor
-    } else if parts[5].trim() == "Running" {
+    } else if parts[7].trim() == "Running" {
         WhpxState::Active
     } else {
         WhpxState::PendingReboot
     };
-    let devices = parts[6].trim().parse::<usize>().unwrap_or(0);
+    let devices = parts[8].trim().parse::<usize>().unwrap_or(0);
     Some(WinFacts {
         filesystem: parts[0].to_owned(),
         color_depth: parts[1].trim().parse().unwrap_or(32),
@@ -220,11 +265,12 @@ fn parse_windows_facts(output: &str) -> Option<WinFacts> {
         } else {
             CpuVendor::Amd
         },
+        virtualization_enabled: virtualization,
         whpx,
         sound_output: devices > 0,
         sound_input: devices > 0,
-        desktop_session: parts[7].trim() == "True",
-        elevated: parts[8].trim() == "True",
+        desktop_session: parts[9].trim() == "True",
+        elevated: parts[10].trim() == "True",
     })
 }
 
@@ -451,15 +497,20 @@ mod tests {
         assert!(script.contains("Win32_LogicalDisk"), "{script}");
         assert!(script.contains("DeviceID='C:'"), "{script}");
         assert!(!script.contains("Get-Volume"), "{script}");
+        assert!(script.contains("VirtualizationFirmwareEnabled"), "{script}");
+        assert!(script.contains("VMMonitorModeExtensions"), "{script}");
+        assert!(script.contains("HypervisorPresent"), "{script}");
     }
 
     #[test]
     fn windows_facts_parses_a_powershell_line() {
-        let facts = parse_windows_facts("NTFS|32|GenuineIntel|1|True|Running|2|True|True")
-            .expect("fixture");
+        let facts =
+            parse_windows_facts("NTFS|32|GenuineIntel|1|True|True|False|Running|2|True|True|extra")
+                .expect("fixture");
         assert_eq!(facts.filesystem, "NTFS");
         assert_eq!(facts.color_depth, 32);
         assert_eq!(facts.cpu_vendor, CpuVendor::Intel);
+        assert_eq!(facts.virtualization_enabled, Some(true));
         assert_eq!(facts.whpx, WhpxState::Active);
         assert!(facts.sound_output);
         assert!(facts.sound_input);
@@ -472,27 +523,59 @@ mod tests {
         assert!(parse_windows_facts("NTFS|32").is_none());
     }
 
+    /// The firmware flag lies on some machines. Do not turn its false reading
+    /// into a BIOS blocker when the CPU or a running hypervisor says otherwise.
+    #[test]
+    fn windows_virtualization_reads_independent_signals() {
+        let cases = [
+            (Some(true), Some(true), false, Some(true)),
+            (Some(true), None, false, Some(true)),
+            (None, Some(true), true, Some(true)),
+            (Some(false), Some(true), true, Some(true)),
+            (Some(false), Some(true), false, None),
+            (None, Some(true), false, None),
+            (Some(false), Some(false), false, Some(false)),
+            (None, None, false, None),
+        ];
+        for (firmware, supported, hypervisor, expected) in cases {
+            assert_eq!(
+                windows_virtualization(firmware, supported, hypervisor),
+                expected,
+                "firmware={firmware:?} supported={supported:?} hypervisor={hypervisor}"
+            );
+        }
+    }
+
+    #[test]
+    fn firmware_flag_false_with_hypervisor_is_not_no_hypervisor() {
+        let facts =
+            parse_windows_facts("NTFS|32|GenuineIntel|1|False|True|True|Running|2|True|True")
+                .expect("fixture");
+        assert_eq!(facts.virtualization_enabled, Some(true));
+        assert_eq!(facts.whpx, WhpxState::Active);
+    }
+
     #[test]
     fn windows_facts_state_matrix() {
         let cases = [
             (
-                "NTFS|32|GenuineIntel|1|True|Running|2|True|True",
+                "NTFS|32|GenuineIntel|1|True|True|False|Running|2|True|True",
                 Some((WhpxState::Active, CpuVendor::Intel)),
             ),
             (
-                "NTFS|32|GenuineIntel|0|True|Running|0|False|False",
+                "NTFS|32|GenuineIntel|0|True|True|False|Running|0|False|False",
                 Some((WhpxState::Disabled, CpuVendor::Intel)),
             ),
             (
-                "NTFS|32|AuthenticAMD|1|False|Running|1|True|False",
+                "NTFS|32|AuthenticAMD|1|False|False|False|Running|1|True|False",
                 Some((WhpxState::NoHypervisor, CpuVendor::Amd)),
             ),
             (
-                "NTFS|32|AuthenticAMD|1|True|Stopped|1|True|True",
+                "NTFS|32|AuthenticAMD|1|True|True|False|Stopped|1|True|True",
                 Some((WhpxState::PendingReboot, CpuVendor::Amd)),
             ),
             (
-                "NTFS|32|Garbage Vendor|1|True|Running|1|True|True",
+                "NTFS|32|Garbage Vendor|1|True|True|False|Running|1|True|True",
                 Some((WhpxState::Active, CpuVendor::Amd)),
             ),
             ("NTFS|32|GenuineIntel|1|True|Running|1", None),
@@ -509,9 +592,10 @@ mod tests {
                 _ => panic!("{line}: unexpected parse result"),
             }
         }
-        let facts =
-            parse_windows_facts("exfat|bogus|GenuineIntel|1|True|Running|bogus|maybe|True\n")
-                .expect("extra fields and garbage numbers still parse");
+        let facts = parse_windows_facts(
+            "exfat|bogus|GenuineIntel|1|True|True|False|Running|bogus|maybe|True\n",
+        )
+        .expect("extra fields and garbage numbers still parse");
         assert_eq!(facts.color_depth, 32);
         assert!(!facts.sound_output);
         assert!(!facts.sound_input);

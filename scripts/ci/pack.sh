@@ -8,12 +8,14 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
 cd "$(repo_root)"
 
-require_env CHANNEL GITHUB_SHA ENGINE_PREFIX
+require_env CHANNEL ENGINE_BUILD_ID ENGINE_PREFIX
 
 cd upstream/reims-vgpu
-id="$(engine_id "$ENGINE_PREFIX" "$CHANNEL" "$GITHUB_SHA")"
+id="$(engine_id "$ENGINE_PREFIX" "$CHANNEL" "$ENGINE_BUILD_ID")"
 # Reproducible archive: sorted entries, fixed mtime/owner, numeric ids (SH-05).
-(cd bundle && find . -type f -print | LC_ALL=C sort \
+# `-print0`/`sort -z` keep the NUL-separated list intact; `tar --null`
+# then reads one name per NUL instead of a single joined path.
+(cd bundle && find . -type f -print0 | LC_ALL=C sort -z \
   | tar --null --no-recursion -T - \
       --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner \
       --format=gnu -cf -) | zstd -T0 -19 -q > "$id.tar.zst"

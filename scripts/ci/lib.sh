@@ -53,11 +53,15 @@ python_bin() {
   die "Python 3.11+ with the tomllib module is required (tried python3, python)"
 }
 
-# engine_id PREFIX CHANNEL SHA - prints `<prefix>-<channel>-<sha>`.
-# Keeps archive names and manifest engine ids on one format (SH-07).
+# engine_id PREFIX CHANNEL BUILD_ID - prints `<prefix>-<channel>-<build-id>`.
+# BUILD_ID is a compact UTC timestamp (20261202T180000Z) so archive names are
+# readable and sort chronologically (SH-07).
 engine_id() {
   if [[ $# -ne 3 ]]; then
-    die "engine_id requires <prefix> <channel> <sha>"
+    die "engine_id requires <prefix> <channel> <build-id>"
+  fi
+  if [[ ! "$3" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
+    die "engine build id must be YYYYMMDDTHHMMSSZ, got '$3'"
   fi
   printf '%s-%s-%s\n' "$1" "$2" "$3"
 }

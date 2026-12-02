@@ -62,7 +62,11 @@ REIMS_UTIL_REPO = "https://github.com/steelbrain/reims-util.git"
 ENGINE_META_ENV = "REIMS_ENGINE_META"
 
 _PREFIX_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
+# UTC build ids are compact ISO timestamps: 20261202T180000Z. They sort
+# chronologically, so a later build is always newer than an earlier one.
+_BUILD_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
+# Archives published before timestamp ids used a git SHA; keep reading them.
+_LEGACY_REVISION_RE = re.compile(r"^[0-9a-f]{7,64}$")
 _HEREDOC_DELIMITER = "RELEASE_TOOLS_EOF"
 
 
@@ -80,20 +84,25 @@ class ReleaseError(Exception):
 
 
 class EngineId(NamedTuple):
-    """Parsed ``<prefix>-<channel>-<sha>`` engine identifier."""
+    """Parsed ``<prefix>-<channel>-<build-id>`` engine identifier."""
 
     prefix: str
     channel: str
-    sha: str
+    build: str
 
     @property
     def os_name(self) -> str:
         """Returns the launcher ``HostOs`` string for the id prefix."""
         return OS_PREFIXES[self.prefix]
 
+    @property
+    def is_timestamp(self) -> bool:
+        """Whether the id carries a readable UTC build time."""
+        return bool(_BUILD_ID_RE.match(self.build))
+
     def __str__(self) -> str:
-        """Returns the canonical ``<prefix>-<channel>-<sha>`` form."""
-        return f"{self.prefix}-{self.channel}-{self.sha}"
+        """Returns the canonical ``<prefix>-<channel>-<build-id>`` form."""
+        return f"{self.prefix}-{self.channel}-{self.build}"
 
 
 def configure_logging(level: int = logging.INFO) -> None:
@@ -273,12 +282,13 @@ def require_env(name: str) -> str:
     return value
 
 
-def engine_id(prefix: str, channel: str, sha: str) -> str:
-    """Builds the canonical ``<prefix>-<channel>-<sha>`` engine identifier.
+def engine_id(prefix: str, channel: str, build_id: str) -> str:
+    """Builds the canonical ``<prefix>-<channel>-<build-id>`` engine identifier.
 
-    This is the single source of truth shared by ``generate-manifest.sh``,
-    ``pack.sh`` and ``make_index.py``; the archive name, ``manifest.engine_id``
-    and index entries therefore cannot drift apart.
+    The build id is a UTC timestamp such as ``20261202T180000Z``. This is the
+    single source of truth shared by ``generate-manifest.sh``, ``pack.sh`` and
+    ``make_index.py``; the archive name, ``manifest.engine_id`` and index
+    entries therefore cannot drift apart.
 
     Raises:
         ReleaseError: on an empty or malformed component.
@@ -290,17 +300,19 @@ def engine_id(prefix: str, channel: str, sha: str) -> str:
             f"invalid channel {channel!r}; expected one of {', '.join(CHANNELS)}",
             EXIT_USAGE,
         )
-    if not _SHA_RE.match(sha):
-        raise ReleaseError(f"invalid engine revision: {sha!r}", EXIT_USAGE)
-    return f"{prefix}-{channel}-{sha}"
+    if not _BUILD_ID_RE.match(build_id):
+        raise ReleaseError(f"invalid engine build id: {build_id!r}", EXIT_USAGE)
+    return f"{prefix}-{channel}-{build_id}"
 
 
 def parse_engine_id(value: str) -> EngineId:
-    """Splits ``<prefix>-<channel>-<sha>`` into an :class:`EngineId`.
+    """Splits ``<prefix>-<channel>-<build-id>`` into an :class:`EngineId`.
 
-    The prefix must be known (see :data:`OS_PREFIXES`) and the channel must be
-    one of :data:`CHANNELS`; anything else is rejected instead of being
-    silently labelled ``linux``/``master``.
+    Timestamp ids are preferred. Legacy SHA ids from earlier releases stay
+    readable so their archives remain in a cumulative index. The prefix must
+    be known (see :data:`OS_PREFIXES`) and the channel one of
+    :data:`CHANNELS`; anything else is rejected instead of being silently
+    labelled ``linux``/``master``.
 
     Raises:
         ReleaseError: when ``value`` is not a well-formed engine identifier.
@@ -308,7 +320,7 @@ def parse_engine_id(value: str) -> EngineId:
     parts = value.split("-")
     if len(parts) != 3:
         raise ReleaseError(f"not an engine id: {value!r}")
-    prefix, channel, sha = parts
+    prefix, channel, build = parts
     if prefix not in OS_PREFIXES:
         raise ReleaseError(
             f"unknown engine prefix {prefix!r} in {value!r}; "
@@ -319,9 +331,9 @@ def parse_engine_id(value: str) -> EngineId:
             f"unknown channel {channel!r} in {value!r}; "
             f"expected one of {', '.join(CHANNELS)}"
         )
-    if not _SHA_RE.match(sha):
-        raise ReleaseError(f"invalid engine revision {sha!r} in {value!r}")
-    return EngineId(prefix=prefix, channel=channel, sha=sha)
+    if not (_BUILD_ID_RE.match(build) or _LEGACY_REVISION_RE.match(build)):
+        raise ReleaseError(f"invalid engine build id {build!r} in {value!r}")
+    return EngineId(prefix=prefix, channel=channel, build=build)
 
 
 def github_output(key: str, value: str) -> bool:

@@ -128,44 +128,63 @@ class AtomicWriteJsonTests(TempDirTestCase):
         self.assertEqual([entry.name for entry in self.tmp.iterdir()], ["index.json"])
 
 
+BUILD_ID = "20261202T180000Z"
+LEGACY_SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
 class EngineIdTests(unittest.TestCase):
     def test_builds_canonical_form(self) -> None:
-        self.assertEqual(rt.engine_id("win64", "development", SHA), f"win64-development-{SHA}")
-        self.assertEqual(rt.engine_id("linux64", "patched", SHA), f"linux64-patched-{SHA}")
+        self.assertEqual(
+            rt.engine_id("win64", "development", BUILD_ID),
+            f"win64-development-{BUILD_ID}",
+        )
+        self.assertEqual(
+            rt.engine_id("linux64", "patched", BUILD_ID),
+            f"linux64-patched-{BUILD_ID}",
+        )
 
     def test_rejects_bad_components(self) -> None:
-        for prefix, channel, sha in (
-            ("Win64", "master", SHA),
-            ("", "master", SHA),
-            ("win64", "beta", SHA),
-            ("win64", "master", "not-a-sha"),
+        for prefix, channel, build in (
+            ("Win64", "master", BUILD_ID),
+            ("", "master", BUILD_ID),
+            ("win64", "beta", BUILD_ID),
+            ("win64", "master", "not-a-timestamp"),
             ("win64", "master", "abc"),
-            ("win64", "master", SHA.upper()),
+            ("win64", "master", "20261202T180000"),  # missing Z
+            ("win64", "master", "20261202T180000x"),
+            ("win64", "master", "2026-12-02T18:00:00Z"),
         ):
-            with self.subTest(prefix=prefix, channel=channel, sha=sha):
+            with self.subTest(prefix=prefix, channel=channel, build=build):
                 with self.assertRaises(rt.ReleaseError) as caught:
-                    rt.engine_id(prefix, channel, sha)
+                    rt.engine_id(prefix, channel, build)
                 self.assertEqual(caught.exception.code, rt.EXIT_USAGE)
 
-    def test_parse_roundtrip(self) -> None:
+    def test_parse_roundtrip_timestamp(self) -> None:
         for prefix in rt.OS_PREFIXES:
             for channel in rt.CHANNELS:
-                parsed = rt.parse_engine_id(f"{prefix}-{channel}-{SHA}")
+                parsed = rt.parse_engine_id(f"{prefix}-{channel}-{BUILD_ID}")
                 self.assertEqual(parsed.prefix, prefix)
                 self.assertEqual(parsed.channel, channel)
-                self.assertEqual(parsed.sha, SHA)
+                self.assertEqual(parsed.build, BUILD_ID)
+                self.assertTrue(parsed.is_timestamp)
                 self.assertEqual(parsed.os_name, rt.OS_PREFIXES[prefix])
-                self.assertEqual(str(parsed), f"{prefix}-{channel}-{SHA}")
+                self.assertEqual(str(parsed), f"{prefix}-{channel}-{BUILD_ID}")
                 self.assertEqual(str(rt.parse_engine_id(str(parsed))), str(parsed))
+
+    def test_parse_accepts_legacy_sha(self) -> None:
+        parsed = rt.parse_engine_id(f"win64-development-{LEGACY_SHA}")
+        self.assertEqual(parsed.build, LEGACY_SHA)
+        self.assertFalse(parsed.is_timestamp)
+        self.assertEqual(str(parsed), f"win64-development-{LEGACY_SHA}")
 
     def test_parse_rejects_unknown_shapes(self) -> None:
         for value in (
             "win64-development",
-            f"mac64-master-{SHA}",
-            f"win64-beta-{SHA}",
-            f"win64-master-{SHA}-extra",
+            f"mac64-master-{BUILD_ID}",
+            f"win64-beta-{BUILD_ID}",
+            f"win64-master-{BUILD_ID}-extra",
             f"win64-master-{'g' * 40}",
-            f"linux64-development-{SHA}.tar.zst",
+            f"linux64-development-{BUILD_ID}.tar.zst",
         ):
             with self.subTest(value=value):
                 with self.assertRaises(rt.ReleaseError):
@@ -268,8 +287,8 @@ class MakeIndexCliTests(TempDirTestCase):
 
     def test_builds_expected_index(self) -> None:
         assets = self._assets(
-            f"win64-development-{SHA}.tar.zst",
-            f"linux64-patched-{SHA}.tar.zst",
+            f"win64-development-{BUILD_ID}.tar.zst",
+            f"linux64-patched-{BUILD_ID}.tar.zst",
         )
         output = self.tmp / "index.json"
         result = run_script(
@@ -285,8 +304,8 @@ class MakeIndexCliTests(TempDirTestCase):
         index = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(index["schema_version"], 1)
         engines = {engine["engine_id"]: engine for engine in index["engines"]}
-        self.assertEqual(set(engines), {f"win64-development-{SHA}", f"linux64-patched-{SHA}"})
-        windows = engines[f"win64-development-{SHA}"]
+        self.assertEqual(set(engines), {f"win64-development-{BUILD_ID}", f"linux64-patched-{BUILD_ID}"})
+        windows = engines[f"win64-development-{BUILD_ID}"]
         self.assertEqual(windows["os"], "windows")
         self.assertEqual(windows["channel"], "development")
         self.assertEqual(windows["abi_version"], 1)
@@ -295,14 +314,14 @@ class MakeIndexCliTests(TempDirTestCase):
             windows["archive_sha256"], hashlib.sha256(b"engine archive").hexdigest()
         )
         self.assertEqual(
-            windows["url"], f"https://example.test/rel/win64-development-{SHA}.tar.zst"
+            windows["url"], f"https://example.test/rel/win64-development-{BUILD_ID}.tar.zst"
         )
-        self.assertEqual(engines[f"linux64-patched-{SHA}"]["os"], "linux")
-        self.assertEqual(engines[f"linux64-patched-{SHA}"]["channel"], "patched")
+        self.assertEqual(engines[f"linux64-patched-{BUILD_ID}"]["os"], "linux")
+        self.assertEqual(engines[f"linux64-patched-{BUILD_ID}"]["channel"], "patched")
 
     def test_skips_unknown_archives(self) -> None:
         assets = self._assets(
-            f"win64-development-{SHA}.tar.zst",
+            f"win64-development-{BUILD_ID}.tar.zst",
             "unexpected.tar.zst",
             "notes.txt",
         )
@@ -316,7 +335,7 @@ class MakeIndexCliTests(TempDirTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("skipping unexpected.tar.zst", result.stderr)
         index = json.loads(output.read_text(encoding="utf-8"))
-        self.assertEqual([engine["engine_id"] for engine in index["engines"]], [f"win64-development-{SHA}"])
+        self.assertEqual([engine["engine_id"] for engine in index["engines"]], [f"win64-development-{BUILD_ID}"])
 
     def test_empty_assets_fail(self) -> None:
         assets = self.tmp / "assets"
@@ -338,7 +357,7 @@ class MakeIndexCliTests(TempDirTestCase):
 
 class BuildIndexTests(TempDirTestCase):
     def test_rejects_duplicate_engine_ids(self) -> None:
-        name = f"win64-development-{SHA}.tar.zst"
+        name = f"win64-development-{BUILD_ID}.tar.zst"
         paths: list[Path] = []
         for directory in ("a", "b"):
             archive = self.tmp / directory / name
@@ -361,6 +380,135 @@ class BuildIndexTests(TempDirTestCase):
         )
         with self.assertRaises(rt.ReleaseError):
             make_index.build_index(args, None)
+
+
+class MergePreviousTests(TempDirTestCase):
+    def _index(self, *build_ids: str) -> Path:
+        path = self.tmp / f"index-{build_ids[0]}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "engines": [
+                        {
+                            "engine_id": f"win64-master-{build_id}",
+                            "os": "windows",
+                            "channel": "master",
+                            "abi_version": 1,
+                            "archive_sha256": "a" * 64,
+                            "archive_size": 1,
+                            "url": f"https://example.test/{build_id}.tar.zst",
+                            "supported_macos_range": "26.4+",
+                        }
+                        for build_id in build_ids
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    def test_new_build_is_added_to_previous_index(self) -> None:
+        older = self._index("20261201T120000Z")
+        index = {
+            "schema_version": 1,
+            "engines": [
+                {
+                    "engine_id": "win64-master-20261202T180000Z",
+                    "os": "windows",
+                    "channel": "master",
+                    "abi_version": 1,
+                    "archive_sha256": "b" * 64,
+                    "archive_size": 1,
+                    "url": "https://example.test/new.tar.zst",
+                    "supported_macos_range": "26.4+",
+                }
+            ],
+        }
+        merged = make_index.merge_previous(index, older)
+        ids = [entry["engine_id"] for entry in merged["engines"]]
+        self.assertEqual(
+            ids,
+            ["win64-master-20261202T180000Z", "win64-master-20261201T120000Z"],
+        )
+
+    def test_missing_previous_index_is_a_noop(self) -> None:
+        index = {"schema_version": 1, "engines": []}
+        self.assertIs(make_index.merge_previous(index, None), index)
+
+    def test_duplicate_previous_entry_fails(self) -> None:
+        older = self._index("20261202T180000Z")
+        index = {
+            "schema_version": 1,
+            "engines": [
+                {
+                    "engine_id": "win64-master-20261202T180000Z",
+                    "os": "windows",
+                    "channel": "master",
+                    "abi_version": 1,
+                    "archive_sha256": "b" * 64,
+                    "archive_size": 1,
+                    "url": "https://example.test/new.tar.zst",
+                    "supported_macos_range": "26.4+",
+                }
+            ],
+        }
+        with self.assertRaises(rt.ReleaseError):
+            make_index.merge_previous(index, older)
+
+    def test_malformed_previous_index_fails(self) -> None:
+        bad = self.tmp / "index-bad.json"
+        bad.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(rt.ReleaseError):
+            make_index.merge_previous({"schema_version": 1, "engines": []}, bad)
+
+
+class ReleaseNotesTests(TempDirTestCase):
+    def _changelog(self, build_id: str, generated: str) -> Path:
+        path = self.tmp / "changelogs" / f"CHANGELOG-{build_id}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            f"# Engine changelog\nGenerated: {generated}\n"
+            f"Range: abc123456789..def456789abc\n\n"
+            f"## abc123456789 · 2026-12-02T10:00:00Z\n### Subj A\nBody A\n\n"
+            f"## def456789abc · 2026-12-02T11:00:00Z\n### Subj B\nBody B\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def test_aggregates_newest_build_first(self) -> None:
+        import make_release_notes
+
+        self._changelog("20261201T120000Z", "2026-12-01T12:00:00Z")
+        self._changelog("20261202T180000Z", "2026-12-02T18:00:00Z")
+        output = self.tmp / "RELEASE_NOTES.md"
+        result = run_script(
+            "make_release_notes.py",
+            "--changelogs", str(self.tmp / "changelogs"),
+            "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = output.read_text(encoding="utf-8")
+        lines = [line for line in text.splitlines() if line.startswith("- ")]
+        self.assertEqual(len(lines), 2)
+        self.assertLess(
+            text.index("2026-12-02T18:00:00Z"),
+            text.index("2026-12-01T12:00:00Z"),
+        )
+        self.assertIn("build `20261202T180000Z`", lines[0])
+        self.assertIn("(2 engine commits, abc123456789..def456789abc)", lines[0])
+        # Timeline is one line per build and never includes commit bodies.
+        self.assertNotIn("### ", text)
+        self.assertNotIn("Subj", text)
+
+    def test_missing_changelogs_fail(self) -> None:
+        result = run_script(
+            "make_release_notes.py",
+            "--changelogs", str(self.tmp / "empty"),
+            "--output", str(self.tmp / "notes.md"),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no per-build changelogs", result.stderr)
 
 
 class MakeManifestCliTests(TempDirTestCase):
@@ -414,6 +562,29 @@ class MakeManifestCliTests(TempDirTestCase):
         )
         self.assertNotIn("manifest.json", manifest["files"])
 
+    def test_manifest_allows_missing_video_prop(self) -> None:
+        # Newer engines have no video-disable property; the manifest must
+        # serialize it as null and still validate against the Rust contract.
+        bundle = self._bundle()
+        output = self.tmp / "manifest.json"
+        result = run_script(
+            "make_manifest.py",
+            "--bundle", str(bundle),
+            "--output", str(output),
+            "--engine-id", f"win64-development-{SHA}",
+            "--os", "windows",
+            "--channel", "development",
+            "--abi-version", "1",
+            "--source-revision", SHA,
+            "--qemu-revision", "qemu-ref",
+            "--rom-filename", "ReimsGraphics.rom",
+            "--ovmf-size", "4",
+            "--supported-macos-range", "26.4+",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(output.read_text(encoding="utf-8"))
+        self.assertIsNone(manifest["video_prop_name"])
+
     def test_rejects_unsafe_kext_paths(self) -> None:
         bundle = self._bundle()
         set_toml = self.tmp / "set.toml"
@@ -460,6 +631,7 @@ class CheckRebuildCliTests(TempDirTestCase):
             "--local", str(local),
             "--vgpu-ref", SHA,
             "--revision", SHA,
+            "--build-id", BUILD_ID,
             "--qemu-ref", "qemu-ref",
             "--qemu-ref-windows", "qemu-ref-win",
             "--channel", "development",
@@ -475,6 +647,7 @@ class CheckRebuildCliTests(TempDirTestCase):
         state = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(state["schema_version"], 1)
         self.assertEqual(state["revision"], SHA)
+        self.assertEqual(state["build_id"], BUILD_ID)
         self.assertEqual(state["sources"]["upstream/Makefile"], rt.sha256_file(upstream / "Makefile"))
         self.assertEqual(state["sources"]["local/scripts/make_index.py"], "absent")
         self.assertEqual(github_output.read_text(encoding="utf-8"), "rebuild=true\n")
@@ -539,9 +712,12 @@ class ShellLibraryTests(TempDirTestCase):
         self.assertEqual(result.stdout, "yes")
 
     def test_engine_id(self) -> None:
-        result = self._bash(f'engine_id win64 development {SHA}')
+        result = self._bash(f"engine_id win64 development {BUILD_ID}")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), f"win64-development-{SHA}")
+        self.assertEqual(result.stdout.strip(), f"win64-development-{BUILD_ID}")
+        bad = self._bash(f"engine_id win64 development {SHA}")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("build id", bad.stderr)
 
     def test_python_bin_supports_tomllib(self) -> None:
         result = self._bash("python_bin")
@@ -575,7 +751,7 @@ class ShellLibraryTests(TempDirTestCase):
 
     def test_engine_scripts_require_env_from_any_directory(self) -> None:
         environment = dict(os.environ)
-        for name in ("CHANNEL", "GITHUB_SHA", "ENGINE_PREFIX", "OS_NAME", "QEMU_REF", "VIDEO_PROP", "REIMS_REPO_ROOT"):
+        for name in ("CHANNEL", "ENGINE_BUILD_ID", "ENGINE_PREFIX", "OS_NAME", "QEMU_REF", "VIDEO_PROP", "REIMS_REPO_ROOT"):
             environment.pop(name, None)
         for script, variable in (
             ("generate-manifest.sh", "CHANNEL"),

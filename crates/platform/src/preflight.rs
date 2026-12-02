@@ -14,7 +14,7 @@
 //!         os: HostOs::Windows,
 //!         filesystem: String::from("NTFS"),
 //!         available_memory_mib: 16_384,
-//!         virtualization_enabled: true,
+//!         virtualization_enabled: Some(true),
 //!         whpx: WhpxState::Active,
 //!         color_depth: 32,
 //!         elevated: false,
@@ -144,8 +144,10 @@ pub struct HostInput {
     pub filesystem: String,
     /// Available RAM in MiB, from [`available_memory_mib`] or an injected value.
     pub available_memory_mib: u64,
-    /// Whether virtualization is enabled in BIOS or UEFI.
-    pub virtualization_enabled: bool,
+    /// Whether virtualization is enabled in BIOS or UEFI. `None` means the
+    /// probe could not tell, which is a warning rather than a false blocker:
+    /// some firmware reports the flag as off even while VT-x or SVM works.
+    pub virtualization_enabled: Option<bool>,
     /// WHPX capability state on Windows.
     pub whpx: WhpxState,
     /// Host color depth in bits per pixel.
@@ -224,7 +226,8 @@ pub struct AudioInput {
 pub struct PreflightReport {
     /// Findings in check order.
     pub findings: Vec<Finding>,
-    /// Whether the video-decode property from `manifest.json` must be set.
+    /// Legacy video-decode escape hatch from `manifest.json`. No check sets
+    /// it now that the issue it worked around (reims-vgpu #142) is closed.
     pub disable_video_decode: bool,
     /// Whether the UI may switch from `tiny-skia` to `wgpu`.
     pub allow_wgpu: bool,
@@ -307,7 +310,6 @@ const POLICY_RULES: &[Rule] = &[
     audio_rule,
     desktop_rule,
     gpu_rule,
-    intel_rule,
     wayland_rule,
     amd_debug_rule,
 ];
@@ -399,19 +401,20 @@ fn memory_rule(input: &PreflightInput, context: &mut CheckContext) {
 }
 
 fn virtualization_rule(input: &PreflightInput, context: &mut CheckContext) {
-    if input.host.virtualization_enabled {
-        context.push(Finding::new(
-            "virtualization",
-            Level::Ok,
-            "Virtualization is enabled.",
-        ));
-    } else {
-        context.push(Finding::new(
+    let finding = match input.host.virtualization_enabled {
+        Some(true) => Finding::new("virtualization", Level::Ok, "Virtualization is enabled."),
+        Some(false) => Finding::new(
             "virtualization",
             Level::Blocker,
             "Enable VT-x or SVM in BIOS or UEFI.",
-        ));
-    }
+        ),
+        None => Finding::new(
+            "virtualization",
+            Level::Warning,
+            "Firmware virtualization could not be confirmed; check VT-x or SVM in BIOS or UEFI.",
+        ),
+    };
+    context.push(finding);
 }
 
 fn whpx_rule(input: &PreflightInput, context: &mut CheckContext) {
@@ -524,17 +527,6 @@ fn gpu_rule(input: &PreflightInput, context: &mut CheckContext) {
     }
 }
 
-fn intel_rule(input: &PreflightInput, context: &mut CheckContext) {
-    if input.host.cpu_vendor == CpuVendor::Intel {
-        context.disable_video_decode = true;
-        context.push(Finding::new(
-            "intel_uhd",
-            Level::Warning,
-            "Hardware video decoding is disabled with the manifest property (issue #142).",
-        ));
-    }
-}
-
 fn wayland_rule(input: &PreflightInput, context: &mut CheckContext) {
     if input.gpu.wayland_nvidia {
         context.push(Finding::new(
@@ -582,10 +574,14 @@ fn memory_check(available_mib: u64) -> Finding {
     if available_mib >= 4096 {
         Finding::new("memory", Level::Ok, "Enough memory is available.")
     } else {
+        // Low RAM degrades the guest, but it does not make a VM impossible:
+        // keep the finding advisory so the user can acknowledge and proceed.
         Finding::new(
             "memory",
-            Level::Blocker,
-            "At least 4096 MiB of available memory is required.",
+            Level::Warning,
+            format!(
+                "Only {available_mib} MiB available; below 4096 MiB the guest may run out of memory."
+            ),
         )
     }
 }
@@ -838,7 +834,7 @@ mod tests {
                 os,
                 filesystem: String::from("NTFS"),
                 available_memory_mib: 16_384,
-                virtualization_enabled: true,
+                virtualization_enabled: Some(true),
                 whpx: WhpxState::Active,
                 color_depth: 32,
                 elevated: false,
@@ -949,10 +945,14 @@ mod tests {
     }
 
     #[test]
-    fn intel_requires_the_manifest_video_property() {
+    /// reims-vgpu #142 was closed as completed: the old apple-gfx decoder path
+    /// it described no longer exists. Keep decoding on for Intel hosts too.
+    fn intel_host_keeps_hardware_video_decoding() {
         let mut input = input(HostOs::Windows);
         input.host.cpu_vendor = CpuVendor::Intel;
-        assert!(PreflightDoctor.check(&input).disable_video_decode);
+        let report = PreflightDoctor.check(&input);
+        assert!(!report.disable_video_decode);
+        assert!(!codes(&report).contains(&"intel_uhd"));
     }
 
     #[test]
@@ -1110,17 +1110,27 @@ mod tests {
     }
 
     #[test]
-    fn low_memory_and_disabled_virtualization_block() {
+    fn low_memory_warns_but_disabled_virtualization_blocks() {
         let mut input = input(HostOs::Windows);
         input.host.available_memory_mib = 4095;
         let report = PreflightDoctor.check(&input);
-        assert_eq!(report.counts().0, 1);
-        input.host.virtualization_enabled = false;
+        assert!(!report.has_blocker());
+        assert_eq!(level_of(&report, "memory"), Some(Level::Warning));
+        input.host.virtualization_enabled = Some(false);
         let report = PreflightDoctor.check(&input);
-        assert_eq!(report.counts().0, 2);
-        for code in ["memory", "virtualization"] {
-            assert_eq!(level_of(&report, code), Some(Level::Blocker), "{code}");
-        }
+        assert_eq!(report.counts().0, 1);
+        assert_eq!(level_of(&report, "memory"), Some(Level::Warning));
+        assert_eq!(level_of(&report, "virtualization"), Some(Level::Blocker));
+    }
+
+    /// A firmware probe that returns nothing is not evidence that VT-x is off.
+    #[test]
+    fn unconfirmed_virtualization_warns_without_blocking() {
+        let mut input = input(HostOs::Windows);
+        input.host.virtualization_enabled = None;
+        let report = PreflightDoctor.check(&input);
+        assert!(!report.has_blocker());
+        assert_eq!(level_of(&report, "virtualization"), Some(Level::Warning));
     }
 
     #[test]
@@ -1153,7 +1163,7 @@ mod tests {
                 os: HostOs::Linux,
                 filesystem: String::from("NTFS"),
                 available_memory_mib: 16_384,
-                virtualization_enabled: true,
+                virtualization_enabled: Some(true),
                 whpx: WhpxState::Active,
                 color_depth: 32,
                 elevated: false,
@@ -1288,11 +1298,11 @@ mod tests {
         input.gpu.wayland_nvidia = true;
         input.linux.amd_debug_kernel = true;
         let report = PreflightDoctor.check(&input);
-        assert!(report.disable_video_decode);
+        assert!(!report.disable_video_decode);
         let codes = codes(&report);
         assert_eq!(
-            &codes[codes.len() - 3..],
-            ["intel_uhd", "wayland_nvidia", "amd_debug_kernel"]
+            &codes[codes.len() - 2..],
+            ["wayland_nvidia", "amd_debug_kernel"]
         );
     }
 }

@@ -7,11 +7,15 @@
 The changelog is published once, as a ``CHANGELOG.md`` asset next to the index,
 instead of being copied into every engine entry (PY-07/PY-20). Pass
 ``--changelog-mode embed`` to restore the per-entry copy.
+
+``--previous-index`` merges an earlier index into the new one. A release is a
+growing catalog: every build adds its engines instead of removing older ones.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import shutil
 from pathlib import Path
@@ -59,6 +63,11 @@ def parse_args() -> argparse.Namespace:
         help="commit summaries published as the CHANGELOG.md asset",
     )
     parser.add_argument(
+        "--previous-index",
+        type=Path,
+        help="earlier index.json to merge, so new builds are added instead of replacing the catalog",
+    )
+    parser.add_argument(
         "--changelog-mode",
         choices=("reference", "embed"),
         default="reference",
@@ -90,6 +99,8 @@ def validate(args: argparse.Namespace) -> None:
         raise ReleaseError("--supported-macos-range must not be empty", EXIT_USAGE)
     if not args.assets.is_dir():
         raise ReleaseError(f"asset directory not found: {args.assets}")
+    if args.previous_index is not None and not args.previous_index.is_file():
+        raise ReleaseError(f"previous index not found: {args.previous_index}")
 
 
 def publish_changelog(args: argparse.Namespace) -> str | None:
@@ -158,12 +169,40 @@ def build_index(args: argparse.Namespace, changelog: str | None) -> dict[str, An
     return {"schema_version": 1, "engines": engines}
 
 
+def merge_previous(index: dict[str, Any], previous: Path | None) -> dict[str, Any]:
+    """Adds entries from an earlier index and sorts newest build first.
+
+    A build with the same engine id replaces the older entry. A malformed
+    previous index fails the publish step instead of silently dropping builds.
+    """
+    if previous is None:
+        return index
+    try:
+        old = json.loads(previous.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ReleaseError(f"cannot read previous index {previous}: {error}") from error
+    if old.get("schema_version") != 1 or not isinstance(old.get("engines"), list):
+        raise ReleaseError(f"unsupported previous index: {previous}")
+    known = {entry["engine_id"] for entry in index["engines"]}
+    for entry in old["engines"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("engine_id"), str):
+            raise ReleaseError(f"invalid engine entry in {previous}")
+        engine_id = entry["engine_id"]
+        if engine_id in known:
+            raise ReleaseError(f"duplicate engine id in previous index: {engine_id}")
+        known.add(engine_id)
+        index["engines"].append(entry)
+    # Compact UTC build ids sort chronologically, so this is newest first.
+    index["engines"].sort(key=lambda entry: entry["engine_id"], reverse=True)
+    return index
+
+
 def main() -> int:
     args = parse_args()
     resolve_meta(args)
     validate(args)
     changelog = publish_changelog(args)
-    index = build_index(args, changelog)
+    index = merge_previous(build_index(args, changelog), args.previous_index)
     if not index["engines"]:
         raise ReleaseError(f"no engine archives found in {args.assets}")
     atomic_write_json(args.output, index)

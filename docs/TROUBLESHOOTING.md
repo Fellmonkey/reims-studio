@@ -7,9 +7,14 @@ The first setup step is **Doctor**. It reports every host finding with a level (
 | Finding | Fix |
 |---|---|
 | Virtualization off or `Pending Reboot` | Enable VT-x/AMD-V (or Windows Hypervisor Platform), reboot, re-run Doctor |
+| Virtualization "could not be confirmed" | The firmware flag could not be read; check VT-x/AMD-V in BIOS, then re-run Doctor. If hypervisor features already work, this warning is safe to acknowledge |
+| Less than 4 GiB available memory | Advisory only: close other apps before starting the VM; the guest can still run with less RAM |
+| Catalog refresh `http status: 404` | Only `engines-master` is published; set `channel = "master"` in `settings.toml`. The launcher also retries master when an unpublished channel returns 404 |
 | `/dev/kvm` or `/dev/udmabuf` not accessible | Add your user to the `kvm` group, reload the session |
 | No `vulkaninfo` | Optional: install the Vulkan SDK so Doctor can list GPUs |
 | `wgpu` unavailable | Use a 24-bit desktop; 16-bit RDP keeps `tiny-skia` but disables `wgpu` |
+
+On Windows the firmware flag, the CPU's virtualization extensions and a running hypervisor are three separate readings. Some firmware reports the flag as off even when VT-x/SVM works, and a disabled Windows Hypervisor Platform does not mean virtualization is off in BIOS. Doctor only blocks when the host proves virtualization is unavailable; otherwise it warns and lets you acknowledge the finding.
 
 Toasts in the corner summarize the last action; they are not a log. The full record is the debug panel's log block.
 

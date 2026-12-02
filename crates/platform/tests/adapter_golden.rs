@@ -29,7 +29,7 @@ fn manifest(os: HostOs) -> EngineManifest {
         source_revision: String::from("abc"),
         qemu_revision: String::from("def"),
         rom_filename: String::from("ReimsGraphics.rom"),
-        video_prop_name: String::from("disable-video"),
+        video_prop_name: Some(String::from("disable-video")),
         ovmf_code_size: 2_097_152,
         supported_macos_range: String::from("26.4+"),
         va_driver_name: Some(String::from("nvidia")),

@@ -59,7 +59,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--source-revision", required=True)
     parser.add_argument("--qemu-revision", required=True)
     parser.add_argument("--rom-filename", required=True)
-    parser.add_argument("--video-prop-name", required=True)
+    parser.add_argument(
+        "--video-prop-name",
+        help="video-disable device property, when the engine has one",
+    )
     parser.add_argument("--ovmf-size", required=True, type=int)
     parser.add_argument(
         "--supported-macos-range",

@@ -35,17 +35,23 @@ cp "target/dist-vulkan/bin/$helper_name" "$root/bundle/bin/"
 cp firmware/prebuilt/*.rom "$root/bundle/firmware/"
 cp -r guest/prebuilt/. "$root/bundle/firmware/guest/"
 
-# OVMF must be a real file: the manifest stores its size and the launcher
-# refuses a mismatched OVMF code/vars pair (SH-04).
+# OVMF is optional in the bundle: newer upstream revisions generate it on
+# first VM creation via reims-util (edk2-ovmf). When a prebuilt copy exists,
+# ship it and record its size for the manifest; otherwise the manifest uses
+# the standard 4 MiB edk2-ovmf size and the launcher's OVMF-pair check is
+# skipped (bundle_ovmf_code returns None).
 for candidate in firmware/prebuilt/OVMF_CODE.fd firmware/OVMF_CODE.fd \
   firmware/prebuilt/OVMF_CODE.secboot.fd; do
   if [[ -f "$candidate" ]]; then
     cp "$candidate" "$root/bundle/firmware/OVMF_CODE.fd"
+    if [[ -f "$root/bundle/firmware/OVMF_VARS.fd" ]]; then
+      : # pair already present
+    elif [[ -f firmware/prebuilt/OVMF_VARS.fd ]]; then
+      cp firmware/prebuilt/OVMF_VARS.fd "$root/bundle/firmware/OVMF_VARS.fd"
+    fi
     break
   fi
 done
-[[ -f "$root/bundle/firmware/OVMF_CODE.fd" ]] || \
-  die "OVMF_CODE.fd is missing from firmware/; refusing to publish a bundle without it"
 
 # QEMU looks up kvmvapic.bin / efi-virtio.rom in its data directory. A plain
 # ninja build leaves those in build/qemu/pc-bios; reims-ctl is started with
@@ -125,12 +131,9 @@ props="$("$qemu" -device reims-graphics-pci,help | sed -n 's/^[[:space:]]*\([A-Z
 # The launcher disables host video decode through this property. Only the two
 # upstream spellings are accepted; falling back to the first unrelated
 # property would publish a manifest that names a random switch (SH-03).
+# Newer upstream revisions removed the switch entirely: an empty video_prop
+# is valid and means the engine always decodes.
 candidates="$(printf '%s\n' "$props" | grep -Ei '^(disable[-_]?video|video[-_]?disable)$' || true)"
-if [ -z "$candidates" ]; then
-  echo "::error::reims-graphics-pci has no video-disable property; found:" >&2
-  printf '%s\n' "$props" >&2
-  exit 1
-fi
 prop="$(printf '%s\n' "$candidates" | head -n1)"
 
 outputs="$GITHUB_OUTPUT"

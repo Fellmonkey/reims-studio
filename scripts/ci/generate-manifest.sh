@@ -8,7 +8,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
 cd "$(repo_root)"
 
-require_env CHANNEL GITHUB_SHA OS_NAME QEMU_REF ENGINE_PREFIX VIDEO_PROP
+require_env CHANNEL ENGINE_BUILD_ID OS_NAME QEMU_REF ENGINE_PREFIX
 py="$(python_bin)"
 abi_version="$(engine_meta abi_version)"
 macos_range="$(engine_meta supported_macos_range)"
@@ -22,24 +22,28 @@ test -n "$rom" || die "no .rom file in $bundle/firmware"
 if [ -f "$bundle/firmware/OVMF_CODE.fd" ]; then
   ovmf="$(stat -c %s "$bundle/firmware/OVMF_CODE.fd")"
 else
-  die "$bundle/firmware/OVMF_CODE.fd is missing; the OVMF pair check would fail"
+  # Standard edk2-ovmf 4 MiB code image; reims-util writes it on first VM
+  # creation when the bundle ships no prebuilt OVMF.
+  ovmf="${OVMF_CODE_SIZE:-4194304}"
 fi
 
 args=(
   --bundle "$bundle"
   --output "$bundle/manifest.json"
-  --engine-id "$(engine_id "$ENGINE_PREFIX" "$CHANNEL" "$GITHUB_SHA")"
+  --engine-id "$(engine_id "$ENGINE_PREFIX" "$CHANNEL" "$ENGINE_BUILD_ID")"
   --os "$OS_NAME"
   --channel "$CHANNEL"
   --abi-version "$abi_version"
   --source-revision "$source_revision"
   --qemu-revision "$QEMU_REF"
   --rom-filename "$rom"
-  --video-prop-name "$VIDEO_PROP"
   --ovmf-size "$ovmf"
   --supported-macos-range "$macos_range"
   --set-toml upstream/reims-vgpu/guest/prebuilt/set.toml
 )
+if [ -n "${VIDEO_PROP:-}" ]; then
+  args+=(--video-prop-name "$VIDEO_PROP")
+fi
 if [ -n "${VA_DRIVER:-}" ]; then
   args+=(--va-driver-name "$VA_DRIVER" --va-drivers-relpath vaapi)
 fi

@@ -21,17 +21,17 @@ The process boundary isolates the launcher from upstream changes.
 
 ## Engines and channels
 
-Engines are immutable bundles published on GitHub Releases. Each bundle has a `manifest.json` with checksums, source revisions, ROM filename, video-disable property, VA-API driver, supported macOS range and an ABI version. The launcher reads this manifest instead of hardcoding names.
+Engines are immutable bundles published on GitHub Releases. Each bundle has a `manifest.json` with checksums, source revisions, ROM filename, an optional video-disable property, VA-API driver, supported macOS range and an ABI version. The launcher reads this manifest instead of hardcoding names.
 
 | Channel | Default on | Purpose |
 |---|---|---|
-| `master` | Linux | Stable upstream revision |
-| `development` | Windows | Latest WHPX and iGPU fixes |
+| `master` | Windows and Linux | Stable upstream revision |
+| `development` | opt-in | Latest WHPX and iGPU fixes |
 | `patched` | opt-in | Reviewed local patches |
 
 `patched` means the engine build applies every `patches/*.patch` to the pinned upstream checkout with `git apply --check` first. The directory must exist and contain at least one patch; the build fails otherwise, so an unpatched engine is never published under the `patched` name. The repository currently ships no patches and the channel is not yet usable (see [ENGINE.md](ENGINE.md)).
 
-The channel is stored in `settings.toml` and survives restarts. Each channel has its own release tag (`engines-<channel>`), so the launcher downloads `index.json` from `engines-<channel>` for the selected channel and then filters engines by host and channel. Updates download to `.part` files, verify SHA256, then replace the active engine folder.
+The channel is stored in `settings.toml` and survives restarts. Each channel has its own release tag (`engines-<channel>`), so the launcher downloads `index.json` from `engines-<channel>` for the selected channel and then filters engines by host and channel. A release keeps every build: `index.json` accumulates entries, archive names carry the UTC build stamp (`win64-master-20261202T180000Z`), and each build publishes its own `CHANGELOG-<build-id>.md`. Updates download to `.part` files, verify SHA256, then replace the active engine folder.
 
 ## Portable layout
 
@@ -40,7 +40,7 @@ ReimsStudio/
 ├── reims-studio.exe | reims-studio
 ├── settings.toml, ui_settings.toml
 ├── ui_booting.flag (exists only while the UI starts), setup_done.flag
-├── engines/<engine_id>/            e.g. win64-development-<sha>
+├── engines/<engine_id>/            e.g. win64-master-20261202T180000Z
 │   ├── manifest.json
 │   ├── bin/
 │   ├── vaapi/

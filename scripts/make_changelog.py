@@ -137,7 +137,13 @@ def commits(repo: str, previous: str, current: str, limit: int) -> list[dict[str
     return result[:limit]
 
 
-def render(repo: str, previous: str, current: str, entries: list[dict[str, str]]) -> str:
+def render(
+    repo: str,
+    previous: str,
+    current: str,
+    entries: list[dict[str, str]],
+    build_id: str = "",
+) -> str:
     """Formats commits into launcher-friendly Markdown.
 
     Only real commits start with ``## ``: the launcher treats every such line as
@@ -149,6 +155,7 @@ def render(repo: str, previous: str, current: str, entries: list[dict[str, str]]
     lines = [
         "# Engine changelog",
         f"Generated: {generated}",
+        *([f"Build: {build_id}"] if build_id else []),
         f"Range: {previous or 'initial'}..{current}",
         f"Repository: {repo}",
         "",
@@ -173,6 +180,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--to", dest="current", default="", help="current engine revision")
     parser.add_argument("--output", required=True, type=Path, help="changelog path (written atomically)")
     parser.add_argument("--source-file", type=Path, help="use a prepared changelog instead of querying GitHub")
+    parser.add_argument("--build-id", default="", help="UTC build id written into the changelog header")
     parser.add_argument("--limit", type=int, default=30)
     return parser.parse_args()
 
@@ -205,7 +213,10 @@ def main() -> int:
     require_gh()
     repo = normalize_repo(args.repo)
     entries = commits(repo, args.previous, args.current, args.limit)
-    atomic_write_text(args.output, render(repo, args.previous, args.current, entries))
+    atomic_write_text(
+        args.output,
+        render(repo, args.previous, args.current, entries, args.build_id),
+    )
     LOGGER.info("wrote %d commit(s) to %s", len(entries), args.output)
     return 0
 

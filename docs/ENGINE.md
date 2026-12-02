@@ -32,9 +32,13 @@ pins the launcher toolchain and is unrelated to the engine build.
 
 | Channel | Default host | Release tag | Purpose |
 |---|---|---|---|
-| `master` | Linux | `engines-master` | Stable upstream revision |
-| `development` | Windows | `engines-development` | Latest WHPX and iGPU fixes |
+| `master` | Windows and Linux | `engines-master` | Stable upstream revision |
+| `development` | opt-in | `engines-development` | Latest WHPX and iGPU fixes |
 | `patched` | opt-in | `engines-patched` | Pinned upstream plus `patches/*.patch` |
+
+Only `engines-master` is published at the moment. The launcher falls back to
+its `index.json` when another channel returns 404, so selecting an unpublished
+channel cannot produce a catalog error.
 
 - A manual run takes the channel from the `channel` input.
 - A tag push takes it from the tag name: pushing `engines/development` builds
@@ -52,8 +56,10 @@ pins the launcher toolchain and is unrelated to the engine build.
 | Windows | `windows-latest` | `win64` | MSYS2 CLANG64 toolchain, MSVC `reims-ctl`, `.exe` binaries |
 | Linux | `ubuntu-22.04` | `linux64` | system `gcc`/`clang`, GNU binutils `nm`, glibc 2.35 baseline |
 
-Both legs produce `<prefix>-<channel>-<sha>.tar.zst` with a `manifest.json`
-inside. The launcher only ever sees these bundles.
+Both legs produce `<prefix>-<channel>-<build-id>.tar.zst` with a `manifest.json`
+inside. The build id is the UTC stamp of the run (`20261202T180000Z`), so
+archive names are readable and sort chronologically. The launcher only ever
+sees these bundles.
 
 ## Triggers
 
@@ -78,13 +84,25 @@ manual run to get the same compare-only behaviour.
 4. `make qemu` builds the system emulator; `ninja` adds `qemu-img`.
 5. `collect-bundle.sh` assembles `upstream/reims-vgpu/bundle/` (`bin/`,
    `firmware/`, `vaapi/`, `share/qemu/`), asserts that the built QEMU advertises
-   the engine devices, and reports the video property and VA-API driver.
+   the engine devices, and reports the optional video-disable property and the
+   VA-API driver. Newer upstream engines have no video-disable property; the
+   manifest then stores `video_prop_name: null`.
+   Prebuilt OVMF is optional: newer upstream builds generate it on first VM
+   creation via `reims-util` (edk2-ovmf), and the manifest then records the
+   standard 4 MiB size.
 6. `build-layer.sh` compiles `VkLayer_reims_gpu_select`, `generate-manifest.sh`
    writes `bundle/manifest.json`, `pack.sh` writes the archive.
 7. `publish-index` downloads both archives, builds `index.json` with
    `scripts/make_index.py` and `CHANGELOG.md` with `scripts/make_changelog.py`,
    then uploads archives, `index.json`, `CHANGELOG.md` and `build-state.json` to
-   `engines-<channel>`. Assets from older revisions are deleted.
+   `engines-<channel>`.
+8. A release is cumulative. Each build adds its archives and one
+   `CHANGELOG-<build-id>.md` asset; older builds stay downloadable and the
+   index keeps them. Only `index.json`, `build-state.json`, the current
+   `CHANGELOG.md` and the aggregated `RELEASE_NOTES.md` are replaced.
+   `scripts/make_release_notes.py` builds a one-line-per-build timeline (build
+   time, build id, commit count, range) for the GitHub release notes; the full
+   per-build changelogs stay in their release assets for the launcher.
 
 Only `publish-index` has `contents: write`. Both compile jobs run upstream code
 with a read-only token.
@@ -121,6 +139,8 @@ records the inputs of the last build:
 
 - `revision` — resolved `reims-vgpu` HEAD commit;
 - `channel` — the channel that produced the state;
+- `build_id` — UTC stamp of the build, also used in the archive name and the
+  per-build changelog asset;
 - `sources` — SHA-256 fingerprints of the watched upstream trees
   (`Makefile`, `xtask/src`, `guest/prebuilt`, `firmware/prebuilt`, …) and of the
   local build scripts;
@@ -141,9 +161,9 @@ export VGPU_REPO=https://github.com/steelbrain/reims-vgpu.git
 export QEMU_REPO=https://github.com/steelbrain/qemu-reims-vgpu.git
 export VGPU_REF=<sha> QEMU_REF=<sha>
 export CHANNEL=master ENGINE_PREFIX=linux64 OS_NAME=linux
-export GITHUB_SHA="$(git rev-parse HEAD)"
+export ENGINE_BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 export GITHUB_OUTPUT="$(mktemp)"
-export VIDEO_PROP=video-disable        # from collect-bundle's output
+export VIDEO_PROP=video-disable        # optional, from collect-bundle's output
 export BINARY_SUFFIX=""                # ".exe" on Windows, empty on Linux
 export QEMU_REF_WINDOWS=<sha>
 

@@ -48,6 +48,32 @@ All notable changes to Reims Studio are recorded here. The format follows
 - Version strings are normalized once per release, so tag pushes (`v1.2.3`) and
   manual dispatches (`1.2.3`) behave identically.
 
+### Fixed
+
+- Doctor no longer infers firmware virtualization from the Windows Hypervisor
+  Platform feature. It reads the firmware flag, the CPU's VM extensions and a
+  running hypervisor separately, so a PC with VT-x/SVM enabled is not told to
+  change its BIOS settings. An unreadable flag is a warning, not a blocker.
+- Less than 4096 MiB of available memory is an advisory warning instead of a
+  startup blocker.
+- Removed the `intel_uhd` Doctor warning and the automatic video-decode disable.
+  Upstream reims-vgpu #142 is closed as completed: the affected apple-gfx
+  decoder path no longer exists, so decoding stays enabled on Intel hosts.
+- Catalog refresh no longer 404s on the default Windows configuration. Both
+  hosts default to `master`, and a 404 from an unpublished channel retries the
+  published `engines-master/index.json`. Fetch errors now name the URL.
+- Engine releases are cumulative. Each build adds its archives and a
+  `CHANGELOG-<build-id>.md` asset; `index.json` keeps earlier builds instead of
+  replacing them. Engine ids use a readable UTC stamp (`win64-master-20261202T180000Z`)
+  instead of a commit hash, and `scripts/make_release_notes.py` aggregates every
+  per-build changelog into the GitHub release notes so the commit range from the
+  previous build is always visible.
+- The engine build state records `build_id`, and the changed `engine_id` format
+  is covered by Python and Rust contract tests.
+- Added an ignored end-to-end test that walks the setup wizard from Welcome to
+  VM creation against a real unpacked engine bundle
+  (`REIMS_E2E_PORTABLE_ROOT`).
+
 ## [1.0.0] - 2026-11
 
 ### Added

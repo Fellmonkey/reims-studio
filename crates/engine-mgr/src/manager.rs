@@ -214,7 +214,7 @@ mod tests {
             source_revision: String::from("a"),
             qemu_revision: String::from("b"),
             rom_filename: String::from("Test.rom"),
-            video_prop_name: String::from("video-disable"),
+            video_prop_name: Some(String::from("video-disable")),
             ovmf_code_size: 1,
             supported_macos_range: String::from("26.4+"),
             va_driver_name: None,
