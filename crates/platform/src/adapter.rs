@@ -196,9 +196,7 @@ impl EngineAdapter {
             "kvm"
         }));
         args.push(String::from("-cpu"));
-        args.push(String::from(
-            "Skylake-Client-noTSX-IBRS,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check",
-        ));
+        args.push(cpu_arg(spec.os));
         args.push(String::from("-global"));
         args.push(String::from(
             "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
@@ -318,6 +316,20 @@ fn machine_arg(os: HostOs, graphics: GraphicsMode) -> String {
         value.push_str(",dump-guest-core=off");
     }
     value
+}
+
+/// The `-cpu` argument. Linux uses the pinned Skylake model with KVM
+/// features; Windows (WHPX) uses `max` because the Hyper-V hypervisor refuses
+/// CPUID features its partition does not expose (observed as `whpx_init_vcpu
+/// failed: Invalid argument` with hr=80070057).
+fn cpu_arg(os: HostOs) -> String {
+    if os == HostOs::Windows {
+        String::from("max")
+    } else {
+        String::from(
+            "Skylake-Client-noTSX-IBRS,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check",
+        )
+    }
 }
 
 fn memory_backend(spec: &VmSpec, vcpus: &str, ram: &str) -> String {

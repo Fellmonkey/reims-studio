@@ -890,6 +890,7 @@ fn preflight_input(
             filesystem: facts.filesystem.clone(),
             available_memory_mib,
             virtualization_enabled: facts.virtualization_enabled,
+            hyperv_hypervisor_enabled: facts.hyperv_hypervisor_enabled,
             whpx: facts.whpx,
             color_depth: facts.color_depth,
             elevated: facts.elevated,
@@ -928,6 +929,8 @@ fn preflight_input(
             old_vulkan_loader: facts.old_vulkan_loader || gpu.old_loader,
             vulkan_loader: facts.vulkan_loader || gpu.answered,
             vulkan_probed: gpu.answered || facts.vulkan_probed,
+            vulkan_ge_13: facts.vulkan_ge_13,
+            vulkan_min_version: facts.vulkan_min_version,
         },
         gpu: GpuInput {
             nvidia_gpu: nvidia,

@@ -15,6 +15,7 @@
 //!         filesystem: String::from("NTFS"),
 //!         available_memory_mib: 16_384,
 //!         virtualization_enabled: Some(true),
+//!         hyperv_hypervisor_enabled: true,
 //!         whpx: WhpxState::Active,
 //!         color_depth: 32,
 //!         elevated: false,
@@ -38,6 +39,8 @@
 //!         old_vulkan_loader: false,
 //!         vulkan_loader: true,
 //!         vulkan_probed: true,
+//!         vulkan_ge_13: Some(true),
+//!         vulkan_min_version: Some((1, 3, 0)),
 //!     },
 //!     gpu: GpuInput {
 //!         nvidia_gpu: false,
@@ -148,6 +151,10 @@ pub struct HostInput {
     /// probe could not tell, which is a warning rather than a false blocker:
     /// some firmware reports the flag as off even while VT-x or SVM works.
     pub virtualization_enabled: Option<bool>,
+    /// Whether the `Microsoft-Hyper-V-Hypervisor` feature is enabled. WHPX
+    /// cannot create virtual processors without it, even when the
+    /// HypervisorPlatform feature is on.
+    pub hyperv_hypervisor_enabled: bool,
     /// WHPX capability state on Windows.
     pub whpx: WhpxState,
     /// Host color depth in bits per pixel.
@@ -197,6 +204,11 @@ pub struct VulkanInput {
     pub vulkan_loader: bool,
     /// Whether the GPU list was actually probed (`vulkaninfo` available).
     pub vulkan_probed: bool,
+    /// Whether every visible GPU offers Vulkan >= 1.3, the version
+    /// reims-vgpu requires. `None` when it could not be read.
+    pub vulkan_ge_13: Option<bool>,
+    /// The lowest Vulkan API version among the visible GPUs, when known.
+    pub vulkan_min_version: Option<(u32, u32, u32)>,
 }
 
 /// GPU and memory facts behind the map-count advisory and the Wayland warning.
@@ -294,7 +306,7 @@ type Rule = fn(&PreflightInput, &mut CheckContext);
 const COMMON_RULES: &[Rule] = &[host_rule, filesystem_rule, memory_rule, virtualization_rule];
 
 /// Rules that only Windows runs.
-const WINDOWS_RULES: &[Rule] = &[whpx_rule];
+const WINDOWS_RULES: &[Rule] = &[whpx_rule, hyperv_hypervisor_rule];
 
 /// Rules that only Linux runs: the kernel and its device nodes.
 const LINUX_RULES: &[Rule] = &[kernel_rule, kvm_rule, udmabuf_rule];
@@ -421,6 +433,20 @@ fn whpx_rule(input: &PreflightInput, context: &mut CheckContext) {
     context.push(whpx_check(input.host.whpx));
 }
 
+/// WHPX runs on the Windows Hyper-V hypervisor itself. When the
+/// `Microsoft-Hyper-V-Hypervisor` feature is off, QEMU's WHPX backend fails to
+/// create virtual processors (`whpx_init_vcpu failed: Invalid argument`) even
+/// though the HypervisorPlatform feature looks enabled.
+fn hyperv_hypervisor_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if input.host.whpx != WhpxState::Disabled && !input.host.hyperv_hypervisor_enabled {
+        context.push(Finding::new(
+            "hyperv_hypervisor",
+            Level::Blocker,
+            "Enable the Microsoft Hyper-V Hypervisor feature and reboot (dism /online /enable-feature /featurename:Microsoft-Hyper-V-Hypervisor /all).",
+        ));
+    }
+}
+
 fn color_depth_rule(input: &PreflightInput, context: &mut CheckContext) {
     let (depth_finding, wgpu_finding) = color_depth_findings(input.host.color_depth);
     context.push(depth_finding);
@@ -497,6 +523,34 @@ fn vulkan_rule(input: &PreflightInput, context: &mut CheckContext) {
             Level::Ok,
             format!("{} Vulkan GPU(s) found.", input.vulkan.gpu_count),
         ));
+        match input.vulkan.vulkan_ge_13 {
+            Some(true) => context.push(Finding::new(
+                "vulkan_ge_13",
+                Level::Ok,
+                "Vulkan 1.3 or newer: reims-vgpu is usable.",
+            )),
+            Some(false) => {
+                let version = input
+                    .vulkan
+                    .vulkan_min_version
+                    .map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"))
+                    .unwrap_or_else(|| String::from("an unknown version"));
+                context.push(Finding::new(
+                    "vulkan_ge_13",
+                    Level::Warning,
+                    format!(
+                        "The GPU offers Vulkan {version}, below the 1.3 reims-vgpu \
+                         requires; the VM falls back to VMware SVGA. Update the GPU \
+                         driver (e.g. Intel Graphics DCH) if the hardware supports it."
+                    ),
+                ));
+            }
+            None => context.push(Finding::new(
+                "vulkan_ge_13",
+                Level::Warning,
+                "The GPUs' Vulkan version could not be read; reims-vgpu may be unusable.",
+            )),
+        }
     }
 }
 
@@ -835,6 +889,7 @@ mod tests {
                 filesystem: String::from("NTFS"),
                 available_memory_mib: 16_384,
                 virtualization_enabled: Some(true),
+                hyperv_hypervisor_enabled: true,
                 whpx: WhpxState::Active,
                 color_depth: 32,
                 elevated: false,
@@ -858,6 +913,8 @@ mod tests {
                 old_vulkan_loader: false,
                 vulkan_loader: true,
                 vulkan_probed: true,
+                vulkan_ge_13: Some(true),
+                vulkan_min_version: Some((1, 3, 0)),
             },
             gpu: GpuInput {
                 nvidia_gpu: false,
@@ -1013,6 +1070,23 @@ mod tests {
         assert_eq!(level_of(&report, "whpx"), Some(Level::Blocker));
     }
 
+    /// WHPX needs the Hyper-V hypervisor feature itself; HypervisorPlatform
+    /// alone is not enough (QEMU fails to create virtual processors).
+    #[test]
+    fn whpx_without_hyperv_hypervisor_blocks() {
+        let mut host = input(HostOs::Windows);
+        host.host.hyperv_hypervisor_enabled = false;
+        let report = PreflightDoctor.check(&host);
+        assert!(report.has_blocker());
+        assert_eq!(level_of(&report, "hyperv_hypervisor"), Some(Level::Blocker));
+        // A disabled WHPX feature does not need the hypervisor present.
+        let mut disabled = input(HostOs::Windows);
+        disabled.host.whpx = WhpxState::Disabled;
+        disabled.host.hyperv_hypervisor_enabled = false;
+        let report = PreflightDoctor.check(&disabled);
+        assert_eq!(level_of(&report, "hyperv_hypervisor"), None);
+    }
+
     #[test]
     fn counts_agree_with_the_findings() {
         let mut input = input(HostOs::Windows);
@@ -1164,6 +1238,7 @@ mod tests {
                 filesystem: String::from("NTFS"),
                 available_memory_mib: 16_384,
                 virtualization_enabled: Some(true),
+                hyperv_hypervisor_enabled: true,
                 whpx: WhpxState::Active,
                 color_depth: 32,
                 elevated: false,
@@ -1187,6 +1262,8 @@ mod tests {
                 old_vulkan_loader: false,
                 vulkan_loader: true,
                 vulkan_probed: true,
+                vulkan_ge_13: Some(true),
+                vulkan_min_version: Some((1, 3, 0)),
             },
             gpu: GpuInput {
                 nvidia_gpu: false,
@@ -1263,6 +1340,7 @@ mod tests {
                 "whpx",
                 "color_depth",
                 "vulkan",
+                "vulkan_ge_13",
                 "audio",
                 "desktop",
                 "gpu",
@@ -1280,6 +1358,7 @@ mod tests {
                 "udmabuf",
                 "color_depth",
                 "vulkan",
+                "vulkan_ge_13",
                 "vm.max_map_count",
                 "lru_gen min_ttl_ms",
                 "usb",
@@ -1304,5 +1383,37 @@ mod tests {
             &codes[codes.len() - 2..],
             ["wayland_nvidia", "amd_debug_kernel"]
         );
+    }
+
+    /// A GPU below Vulkan 1.3 warns (reims-vgpu unusable) but never blocks:
+    /// the VM still boots on VMware SVGA.
+    #[test]
+    fn vulkan_below_1_3_warns_not_blocks() {
+        let mut input = input(HostOs::Windows);
+        input.vulkan.vulkan_ge_13 = Some(false);
+        input.vulkan.vulkan_min_version = Some((1, 2, 154));
+        let report = PreflightDoctor.check(&input);
+        assert!(!report.has_blocker());
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == "vulkan_ge_13")
+            .expect("vulkan_ge_13 finding is missing");
+        assert_eq!(finding.level, Level::Warning);
+        assert!(finding.message.contains("1.2.154"), "{}", finding.message);
+        assert!(finding.message.contains("1.3"), "{}", finding.message);
+    }
+
+    /// The first surface of the feature: 1.3 is a green check.
+    #[test]
+    fn vulkan_1_3_is_ok() {
+        let input = input(HostOs::Windows);
+        let report = PreflightDoctor.check(&input);
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == "vulkan_ge_13")
+            .expect("vulkan_ge_13 finding is missing");
+        assert_eq!(finding.level, Level::Ok);
     }
 }

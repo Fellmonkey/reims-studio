@@ -32,7 +32,7 @@ pins the launcher toolchain and is unrelated to the engine build.
 
 | Channel | Default host | Release tag | Purpose |
 |---|---|---|---|
-| `master` | Windows and Linux | `engines-master` | Stable upstream revision |
+| `master` | Windows and Linux | `engines-master` | Pinned upstream revision |
 | `development` | opt-in | `engines-development` | Latest WHPX and iGPU fixes |
 | `patched` | opt-in | `engines-patched` | Pinned upstream plus `patches/*.patch` |
 
@@ -109,10 +109,16 @@ with a read-only token.
 
 ## The patch queue
 
-`patched` applies every `patches/*.patch` to the throwaway upstream checkout
-with `git apply --check` first. The guard fails the run when `patches/` is
-missing or empty, so an unpatched engine can no longer be published as
-`patched`. Both platforms run the same step.
+Every channel applies every `patches/*.patch` to the throwaway upstream checkout
+with `git apply --check` first. Application is idempotent: a patch whose changes
+are already present in the pinned checkout is skipped, so a future upstream
+merge of the same fixes is a no-op instead of a conflict. The guard still fails
+a `patched` run when `patches/` is missing or empty, so an unpatched engine can
+no longer be published as `patched`. Both platforms run the same step.
+
+The Windows WHPX fixes (throwaway-partition TSC probe, `WHvResetPartition`
+guard) came from upstream `steelbrain/reims-vgpu-rebase-2` and are pinned via
+`QEMU_REF_WINDOWS`; the queue is currently empty.
 
 ## Upstream mutations in CI
 
@@ -190,7 +196,7 @@ planned (D-12); until then the block above is the source.
   comparison step fails loudly until it does.
 - Version constants and the nightly bump (`NIGHTLY`) are edited by hand. They
   are outside dependabot's reach.
-- The patch queue has no patches: `patched` currently fails by design until a
-  reviewed patch set is added.
+- The `patched` channel exists for a future review gate and fails by design
+  while the queue is empty.
 - `scripts/ci/check_rebuild.py` should watch `engine-meta.toml`; it does not
   yet, so a change to that file alone does not trigger a rebuild.

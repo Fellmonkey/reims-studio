@@ -37,6 +37,9 @@ pub struct Facts {
     /// Whether virtualization is on in the firmware. `None` when no probe
     /// could tell; Doctor shows a warning instead of inventing a blocker.
     pub virtualization_enabled: Option<bool>,
+    /// Whether the `Microsoft-Hyper-V-Hypervisor` feature is enabled (the
+    /// hypervisor WHPX runs on). Meaningless on other hosts.
+    pub hyperv_hypervisor_enabled: bool,
     /// Color depth of the host screen, in bits per pixel.
     pub color_depth: u32,
     /// Kernel release on Linux.
@@ -59,6 +62,11 @@ pub struct Facts {
     pub identical_gpu_ids: bool,
     /// Loader older than 1.3.207, which cannot select devices itself.
     pub old_vulkan_loader: bool,
+    /// Whether every visible Vulkan device offers at least 1.3, the version
+    /// reims-vgpu requires. `None` when nothing could be probed.
+    pub vulkan_ge_13: Option<bool>,
+    /// The lowest Vulkan API version among the visible devices, when known.
+    pub vulkan_min_version: Option<(u32, u32, u32)>,
     /// An NVIDIA device is present (the `vm.max_map_count` note applies).
     pub nvidia: bool,
     /// Output and recording devices.
@@ -95,6 +103,19 @@ pub fn collect(root: &Path) -> Facts {
     let cpu_vendor = win
         .as_ref()
         .map_or_else(cpu_vendor_from_proc, |facts| facts.cpu_vendor);
+    let vulkan_versions = if !direct.versions.is_empty() {
+        direct.versions.clone()
+    } else {
+        vulkan.versions.clone()
+    };
+    let vulkan_ge_13 = if direct.probed || vulkan.probed {
+        (!vulkan_versions.is_empty())
+            .then(|| vulkan_versions.iter().all(|version| *version >= (1, 3, 0)))
+    } else {
+        None
+    };
+    let vulkan_min_version = (!vulkan_versions.is_empty())
+        .then(|| vulkan_versions.iter().copied().min().unwrap_or((0, 0, 0)));
     Facts {
         filesystem: win.as_ref().map_or_else(
             || linux_filesystem.unwrap_or_else(|| String::from("unknown")),
@@ -113,6 +134,9 @@ pub fn collect(root: &Path) -> Facts {
         } else {
             Some(true)
         },
+        hyperv_hypervisor_enabled: win
+            .as_ref()
+            .is_some_and(|facts| facts.hyperv_hypervisor_enabled),
         whpx,
         kernel_release: std::fs::read_to_string("/proc/sys/kernel/osrelease").ok(),
         kvm_accessible: kvm,
@@ -134,6 +158,8 @@ pub fn collect(root: &Path) -> Facts {
         },
         identical_gpu_ids: vulkan.identical_ids,
         old_vulkan_loader: vulkan.old_loader,
+        vulkan_ge_13,
+        vulkan_min_version,
         nvidia: vulkan
             .devices
             .iter()
@@ -161,6 +187,10 @@ struct WinFacts {
     color_depth: u32,
     cpu_vendor: CpuVendor,
     virtualization_enabled: Option<bool>,
+    /// `Microsoft-Hyper-V-Hypervisor` optional feature; the hypervisor that
+    /// WHPX itself runs on. Disabled means QEMU's WHPX backend cannot create
+    /// virtual processors even when HypervisorPlatform is enabled.
+    hyperv_hypervisor_enabled: bool,
     whpx: WhpxState,
     sound_output: bool,
     sound_input: bool,
@@ -183,11 +213,12 @@ fn windows_facts_script(drive: char) -> String {
          $vm=$cpu.VMMonitorModeExtensions; \
          $hp=(Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).HypervisorPresent; \
          $s=(Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform'\" -ErrorAction SilentlyContinue).InstallState; \
+         $hv=(Get-CimInstance Win32_OptionalFeature -Filter \"Name='Microsoft-Hyper-V-Hypervisor'\" -ErrorAction SilentlyContinue).InstallState; \
          $svc=(Get-Service HvHost -ErrorAction SilentlyContinue).Status; \
          $sc=(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Measure-Object).Count; \
          $i=[Environment]::UserInteractive; \
          $e=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
-         Write-Output ($f,$d,$m,$s,$fw,$vm,$hp,$svc,$sc,$i,$e -join '|')"
+         Write-Output ($f,$d,$m,$s,$hv,$fw,$vm,$hp,$svc,$sc,$i,$e -join '|')"
     )
 }
 
@@ -234,15 +265,15 @@ fn windows_virtualization(
     }
 }
 
-/// Parses the eleven pipe-separated fields printed by the Windows probe.
+/// Parses the twelve pipe-separated fields printed by the Windows probe.
 fn parse_windows_facts(output: &str) -> Option<WinFacts> {
     let parts: Vec<&str> = output.split('|').collect();
-    if parts.len() < 11 {
+    if parts.len() < 12 {
         return None;
     }
-    let firmware = wmi_bool(parts[4]);
-    let supported = wmi_bool(parts[5]);
-    let hypervisor_present = wmi_bool(parts[6]) == Some(true);
+    let firmware = wmi_bool(parts[5]);
+    let supported = wmi_bool(parts[6]);
+    let hypervisor_present = wmi_bool(parts[7]) == Some(true);
     let virtualization = windows_virtualization(firmware, supported, hypervisor_present);
     let state = parts[3].trim();
     // The WHPX feature and firmware virtualization are separate facts. A
@@ -251,12 +282,12 @@ fn parse_windows_facts(output: &str) -> Option<WinFacts> {
         WhpxState::Disabled
     } else if virtualization == Some(false) {
         WhpxState::NoHypervisor
-    } else if parts[7].trim() == "Running" {
+    } else if parts[8].trim() == "Running" {
         WhpxState::Active
     } else {
         WhpxState::PendingReboot
     };
-    let devices = parts[8].trim().parse::<usize>().unwrap_or(0);
+    let devices = parts[9].trim().parse::<usize>().unwrap_or(0);
     Some(WinFacts {
         filesystem: parts[0].to_owned(),
         color_depth: parts[1].trim().parse().unwrap_or(32),
@@ -266,11 +297,12 @@ fn parse_windows_facts(output: &str) -> Option<WinFacts> {
             CpuVendor::Amd
         },
         virtualization_enabled: virtualization,
+        hyperv_hypervisor_enabled: parts[4].trim() == "1",
         whpx,
         sound_output: devices > 0,
         sound_input: devices > 0,
-        desktop_session: parts[9].trim() == "True",
-        elevated: parts[10].trim() == "True",
+        desktop_session: parts[10].trim() == "True",
+        elevated: parts[11].trim() == "True",
     })
 }
 
@@ -319,6 +351,9 @@ struct DirectVulkan {
     /// real rather than "we could not ask".
     probed: bool,
     count: usize,
+    /// The Vulkan API version each visible physical device offers, in the
+    /// order the loader enumerated them.
+    versions: Vec<(u32, u32, u32)>,
 }
 
 /// Whether the platform Vulkan loader is present where drivers install it.
@@ -356,10 +391,20 @@ fn direct_vulkan_probe() -> DirectVulkan {
         // enumeration is a genuine "no GPU", not an unknown.
         let devices = instance.enumerate_physical_devices();
         let probed = devices.is_ok();
+        let devices = devices.unwrap_or_default();
+        let versions = devices
+            .iter()
+            .map(|device| {
+                let version = instance.get_physical_device_properties(*device).api_version;
+                // VK_API_VERSION_*: major = 22 bits, minor = 10 bits, patch = 12 bits.
+                (version >> 22, (version >> 12) & 0x3FF, version & 0xFFF)
+            })
+            .collect();
         DirectVulkan {
             loader: true,
             probed,
-            count: devices.map(|list| list.len()).unwrap_or(0),
+            count: devices.len(),
+            versions,
         }
     }
 }
@@ -371,6 +416,9 @@ struct Vulkan {
     devices: Vec<String>,
     identical_ids: bool,
     old_loader: bool,
+    /// The Vulkan API version each visible device offers, as reported by
+    /// `vulkaninfo --summary`.
+    versions: Vec<(u32, u32, u32)>,
 }
 
 fn vulkan_probe() -> Vulkan {
@@ -414,6 +462,22 @@ fn parse_vulkaninfo(output: &str) -> Vulkan {
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or(0);
             result.old_loader = (major, minor, patch) < (1, 3, 207);
+        }
+        if let Some(version) = line.strip_prefix("apiVersion = ") {
+            let mut parts = version.trim().split('.');
+            let major = parts
+                .next()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            let minor = parts
+                .next()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            let patch = parts
+                .next()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            result.versions.push((major, minor, patch));
         }
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -504,13 +568,15 @@ mod tests {
 
     #[test]
     fn windows_facts_parses_a_powershell_line() {
-        let facts =
-            parse_windows_facts("NTFS|32|GenuineIntel|1|True|True|False|Running|2|True|True|extra")
-                .expect("fixture");
+        let facts = parse_windows_facts(
+            "NTFS|32|GenuineIntel|1|1|True|True|False|Running|2|True|True|extra",
+        )
+        .expect("fixture");
         assert_eq!(facts.filesystem, "NTFS");
         assert_eq!(facts.color_depth, 32);
         assert_eq!(facts.cpu_vendor, CpuVendor::Intel);
         assert_eq!(facts.virtualization_enabled, Some(true));
+        assert!(facts.hyperv_hypervisor_enabled);
         assert_eq!(facts.whpx, WhpxState::Active);
         assert!(facts.sound_output);
         assert!(facts.sound_input);
@@ -549,9 +615,10 @@ mod tests {
     #[test]
     fn firmware_flag_false_with_hypervisor_is_not_no_hypervisor() {
         let facts =
-            parse_windows_facts("NTFS|32|GenuineIntel|1|False|True|True|Running|2|True|True")
+            parse_windows_facts("NTFS|32|GenuineIntel|1|1|False|True|True|Running|2|True|True")
                 .expect("fixture");
         assert_eq!(facts.virtualization_enabled, Some(true));
+        assert!(facts.hyperv_hypervisor_enabled);
         assert_eq!(facts.whpx, WhpxState::Active);
     }
 
@@ -559,23 +626,23 @@ mod tests {
     fn windows_facts_state_matrix() {
         let cases = [
             (
-                "NTFS|32|GenuineIntel|1|True|True|False|Running|2|True|True",
+                "NTFS|32|GenuineIntel|1|1|True|True|False|Running|2|True|True",
                 Some((WhpxState::Active, CpuVendor::Intel)),
             ),
             (
-                "NTFS|32|GenuineIntel|0|True|True|False|Running|0|False|False",
+                "NTFS|32|GenuineIntel|0|1|True|True|False|Running|0|False|False",
                 Some((WhpxState::Disabled, CpuVendor::Intel)),
             ),
             (
-                "NTFS|32|AuthenticAMD|1|False|False|False|Running|1|True|False",
+                "NTFS|32|AuthenticAMD|1|0|False|False|False|Running|1|True|False",
                 Some((WhpxState::NoHypervisor, CpuVendor::Amd)),
             ),
             (
-                "NTFS|32|AuthenticAMD|1|True|True|False|Stopped|1|True|True",
+                "NTFS|32|AuthenticAMD|1|1|True|True|False|Stopped|1|True|True",
                 Some((WhpxState::PendingReboot, CpuVendor::Amd)),
             ),
             (
-                "NTFS|32|Garbage Vendor|1|True|True|False|Running|1|True|True",
+                "NTFS|32|Garbage Vendor|1|1|True|True|False|Running|1|True|True",
                 Some((WhpxState::Active, CpuVendor::Amd)),
             ),
             ("NTFS|32|GenuineIntel|1|True|Running|1", None),
@@ -593,7 +660,7 @@ mod tests {
             }
         }
         let facts = parse_windows_facts(
-            "exfat|bogus|GenuineIntel|1|True|True|False|Running|bogus|maybe|True\n",
+            "exfat|bogus|GenuineIntel|1|0|True|True|False|Running|bogus|maybe|True\n",
         )
         .expect("extra fields and garbage numbers still parse");
         assert_eq!(facts.color_depth, 32);

@@ -14,7 +14,7 @@ args:
   -accel
   whpx
   -cpu
-  Skylake-Client-noTSX-IBRS,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check
+  max
   -global
   ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off
   -global

@@ -56,12 +56,16 @@ concurrency:
 env:
   VGPU_REPO: https://github.com/steelbrain/reims-vgpu.git
   QEMU_REPO: https://github.com/steelbrain/qemu-reims-vgpu.git
-  VGPU_REF: ${{ vars.VGPU_REF || '3731afd9b13416a24f74ec27a90b3913aef2dcc0' }}
+  # VGPU_REF is pinned to a current upstream head that carries the
+  # headless_modes field the pinned Windows QEMU (rebase-2) compiles against.
+  VGPU_REF: ${{ vars.VGPU_REF || 'b9e3791c24bf6fa6030c0642f25250c06c90061f' }}
   # Upstream has no `reims-graphics` branch; the QEMU changes live on
   # `steelbrain/reims-vgpu`. Pin that branch's commit for reproducibility.
   QEMU_REF: ${{ vars.QEMU_REF || '1f6f4ea455370bd8f26cebf3de8304bb1fefb945' }}
-  # Only the rebase-2 branch enables reims-vgpu on Windows hosts.
-  QEMU_REF_WINDOWS: ${{ vars.QEMU_REF_WINDOWS || 'b057a987feb64adf641921082fffaf7611373182' }}
+  # Only the rebase-2 branch enables reims-vgpu on Windows hosts; its head
+  # carries the Win10 WHPX fixes (throwaway-partition TSC probe, WHvResetPartition
+  # guard, coroutine-fiber commit, Win32 I/O fixes).
+  QEMU_REF_WINDOWS: ${{ vars.QEMU_REF_WINDOWS || '445170b5c6f8a75815e6b42a18b4ec5657a71fb2' }}
   # One place for the engine toolchain; the Windows triple is appended where it
   # is needed. Bump both this value and rust-toolchain.toml deliberately.
   NIGHTLY: nightly-2026-11-03
@@ -240,23 +244,34 @@ jobs:
           Get-ChildItem 'C:\msys64\var\cache\pacman\pkg' -Filter '*.pkg.tar.zst' -ErrorAction SilentlyContinue |
             Remove-Item -Force -ErrorAction SilentlyContinue
 
-      # `patched` is only meaningful when the patch queue exists. A missing or
-      # empty patches/ directory fails the run instead of publishing an
-      # unpatched engine under the `patched` name (CI-11).
+      # The patch queue applies to every channel so Win10/WHPX fixes ship in
+      # master builds too. Application is idempotent: a patch whose changes are
+      # already present in the pinned checkout is skipped instead of failing, so
+      # a future upstream merge of these fixes removes the conflict (CI-11).
       - name: Apply the patch queue
-        if: env.CHANNEL == 'patched'
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
           patches=(patches/*.patch)
           if [ "${#patches[@]}" -eq 0 ]; then
-            echo "::error::channel 'patched' requires at least one patches/*.patch file"
-            exit 1
+            if [ "$CHANNEL" = "patched" ]; then
+              echo "::error::channel 'patched' requires at least one patches/*.patch file"
+              exit 1
+            fi
+            echo "No patches to apply."
+            exit 0
           fi
           for patch in "${patches[@]}"; do
-            git -C upstream/reims-vgpu apply --check "../../$patch"
-            git -C upstream/reims-vgpu apply "../../$patch"
+            if git -C upstream/reims-vgpu apply --check "../../$patch" 2>/dev/null; then
+              git -C upstream/reims-vgpu apply "../../$patch"
+              echo "applied $patch"
+            elif git -C upstream/reims-vgpu apply --reverse --check "../../$patch" 2>/dev/null; then
+              echo "already applied, skipping $patch"
+            else
+              echo "::error::patch $patch does not apply cleanly"
+              exit 1
+            fi
           done
 
       - name: Build QEMU and the engine tools
@@ -391,22 +406,32 @@ jobs:
             -c rustfmt -c clippy --no-self-update
           rustup default "$NIGHTLY"
 
-      # Same patch-queue contract as Windows (CI-11): this used to be a no-op
-      # echo step, so a `patched` Linux engine was silently identical to master.
+      # Same patch-queue contract as Windows (CI-11): applied on every channel,
+      # idempotently, so a future upstream merge of the fixes is a no-op.
       - name: Apply the patch queue
-        if: env.CHANNEL == 'patched'
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
           patches=(patches/*.patch)
           if [ "${#patches[@]}" -eq 0 ]; then
-            echo "::error::channel 'patched' requires at least one patches/*.patch file"
-            exit 1
+            if [ "$CHANNEL" = "patched" ]; then
+              echo "::error::channel 'patched' requires at least one patches/*.patch file"
+              exit 1
+            fi
+            echo "No patches to apply."
+            exit 0
           fi
           for patch in "${patches[@]}"; do
-            git -C upstream/reims-vgpu apply --check "../../$patch"
-            git -C upstream/reims-vgpu apply "../../$patch"
+            if git -C upstream/reims-vgpu apply --check "../../$patch" 2>/dev/null; then
+              git -C upstream/reims-vgpu apply "../../$patch"
+              echo "applied $patch"
+            elif git -C upstream/reims-vgpu apply --reverse --check "../../$patch" 2>/dev/null; then
+              echo "already applied, skipping $patch"
+            else
+              echo "::error::patch $patch does not apply cleanly"
+              exit 1
+            fi
           done
 
       - name: Install Python 3.12 for QEMU's meson
