@@ -1,53 +1,232 @@
-//! Settings screen: theme, engine, ports and setup controls.
+//! Settings screen: appearance, host health, engine summary, ports and upkeep.
+//!
+//! Engine browsing moved to its own page and the Doctor card is explicit: it
+//! shows when the background check last ran, what it found and one primary
+//! button to run it again. Maintenance actions live at the bottom instead of
+//! competing with the primary controls.
 
-use iced::widget::column;
+use std::time::Instant;
+
+use iced::widget::{column, row};
 use iced::{Length, Theme};
 use shadcn_iced::Mode;
 
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::widgets::{self, field};
+use crate::ui::widgets::field;
 use crate::ui::{Ui, format, tokens};
-use crate::{Channel, Field, Message, Studio, catalog};
-
-/// Engine channels in tab order; the tab index is an index into this list.
-const CHANNELS: [Channel; 3] = [Channel::Master, Channel::Development, Channel::Patched];
-/// Tab labels, in the same order as [`CHANNELS`].
-const CHANNEL_LABELS: [&str; CHANNELS.len()] = ["master", "development", "patched"];
-
-/// Maps a tab index back to its channel.
-fn channel_at(index: usize) -> Channel {
-    CHANNELS.get(index).copied().unwrap_or(Channel::Patched)
-}
+use crate::{Field, Message, Stage, Studio, catalog, selected};
+use reims_platform::Level;
 
 /// Renders the settings screen.
-pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
-    let channel_tabs = widgets::enum_tabs(
-        &CHANNEL_LABELS,
-        studio.channel,
-        channel_at,
-        Message::Channel,
-    );
+pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    t::scroll_box(
+        column![
+            appearance(studio, theme),
+            engine_summary(studio, theme),
+            host_checks(studio, theme),
+            host_tuning(studio, theme),
+            ports(studio, theme),
+            maintenance(studio, theme),
+        ]
+        .spacing(tokens::GAP_LG)
+        .width(Length::Fill),
+    )
+}
 
-    let engine_items = widgets::choice_list(
-        studio.engines.iter().map(catalog::line),
-        studio.selected_engine,
-        Message::SelectEngine,
-    );
+/// Theme choice with icons instead of two text buttons.
+fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let current = match studio.mode {
+        Mode::Light => "Light",
+        Mode::Dark => "Dark",
+    };
+    t::card_headed(
+        "Preferences",
+        "Appearance",
+        "ui_settings.toml",
+        column![
+            t::muted(
+                theme,
+                "Dark and light use the same shadcn tokens, so the layout never shifts."
+            ),
+            row![
+                t::icon_choice(
+                    "sun",
+                    "Light theme",
+                    studio.mode == Mode::Light,
+                    Message::SetTheme(Mode::Light),
+                ),
+                t::icon_choice(
+                    "moon",
+                    "Dark theme",
+                    studio.mode == Mode::Dark,
+                    Message::SetTheme(Mode::Dark),
+                ),
+                t::muted(theme, format!("Currently {current}.")),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center),
+        ]
+        .spacing(tokens::GAP_MD)
+        .into(),
+    )
+}
 
+/// One line about the active build; the full browser lives on the Engine page.
+fn engine_summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let line =
+        selected(studio).map_or_else(|| String::from("No engine selected yet."), catalog::line);
+    let active = selected(studio).is_some_and(|engine| {
+        crate::engine_is_installed(&studio.portable_root, engine)
+            && studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str())
+    });
+    t::card_headed(
+        "Engine",
+        "Active build",
+        "Browse and install on the Engine page",
+        column![
+            t::body(theme, line),
+            row![
+                if active {
+                    t::badge("Ready for the VM", Tone::Success)
+                } else {
+                    t::badge("Not installed", Tone::Warning)
+                },
+                t::secondary("Manage engines", Message::Stage(Stage::Engine)),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap(),
+        ]
+        .spacing(tokens::GAP_SM)
+        .into(),
+    )
+}
+
+/// Explicit Doctor card: status, last run, counts and one primary action.
+fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let (verdict, verdict_tone) = if studio.doctor_busy {
+        (String::from("Checking this PC…"), Tone::Warning)
+    } else {
+        format::verdict(studio.preflight.as_ref())
+    };
+    let counts = studio.preflight.as_ref().map_or_else(
+        || String::from("No report yet."),
+        |report| {
+            let (blockers, warnings, passed) = report.counts();
+            format!("{blockers} blockers · {warnings} warnings · {passed} passed")
+        },
+    );
+    let findings: Ui<'a> = match &studio.preflight {
+        Some(report) => {
+            let actions = |finding: &reims_platform::Finding| -> Option<Ui<'a>> {
+                let automatic = studio
+                    .host_fixes
+                    .iter()
+                    .find(|fix| fix.code == finding.code && !fix.done);
+                if let Some(fix) = automatic {
+                    Some(
+                        shadcn_iced::button::button(format!("Apply fix: {}", fix.title))
+                            .variant(shadcn_iced::button::Variant::Secondary)
+                            .on_press(Message::ApplyDoctorFix(finding.code.to_string()))
+                            .into(),
+                    )
+                } else if finding.level != Level::Ok {
+                    Some(t::secondary(
+                        "How to fix this",
+                        Message::ShowFixHelp(finding.code),
+                    ))
+                } else {
+                    None
+                }
+            };
+            t::scroll_box(crate::ui::doctor::panel(theme, report, &actions))
+        }
+        None if studio.doctor_busy => t::muted(
+            theme,
+            "Host probes run in the background; the window stays usable.",
+        ),
+        None => t::muted(
+            theme,
+            "Host probes run in the background and report here when they finish.",
+        ),
+    };
+    t::card_headed(
+        "Diagnostics",
+        "Host checks",
+        "Runs automatically on every launch",
+        column![
+            row![
+                t::badge(verdict, verdict_tone),
+                t::muted(theme, format!("Last run: {}", ago(studio.doctor_ran_at))),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap(),
+            t::muted(theme, counts),
+            row![
+                t::primary_enabled(
+                    if studio.doctor_busy {
+                        "Checking…"
+                    } else {
+                        "Run host checks"
+                    },
+                    (!studio.doctor_busy).then_some(Message::RunDoctor),
+                ),
+                t::muted(
+                    theme,
+                    "Blockers are always enforced; warnings are advisory."
+                ),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap(),
+            findings,
+        ]
+        .spacing(tokens::GAP_MD)
+        .into(),
+    )
+}
+
+/// Elevated host fixes probed by the last Doctor run.
+fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let mut fix_items: Vec<Ui<'a>> = Vec::new();
     if studio.host_fixes.is_empty() {
-        fix_items.push(t::empty_state(
-            "Nothing to tune",
-            "Run host checks in setup to see available fixes.",
-            "Re-run checks",
-            Message::RunDoctor,
+        fix_items.push(t::muted(
+            theme,
+            "No host tweaks were proposed by the last check.",
         ));
+    }
+    // "Fix all possible" applies every quick fix (no restart needed) in one
+    // queue. It only shows when more than one is pending: a single fix has
+    // its own button, and restart-required changes stay manual.
+    let quick_pending = studio
+        .host_fixes
+        .iter()
+        .filter(|fix| !fix.done && !fix.restart)
+        .count();
+    if quick_pending > 1 {
+        fix_items.push(
+            row![
+                t::primary_enabled(
+                    "Fix all possible",
+                    (!studio.fix_busy).then_some(Message::ApplyAllFixes),
+                ),
+                t::muted(
+                    theme,
+                    "Applies each quick fix in turn; your OS asks for administrator rights per step.",
+                ),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap()
+            .into(),
+        );
     }
     for (index, fix) in studio.host_fixes.iter().enumerate() {
         fix_items.push(
             column![
-                iced::widget::row![
+                row![
                     t::body(theme, fix.title.clone()),
                     t::badge(
                         if fix.done {
@@ -75,121 +254,130 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
             .into(),
         );
     }
+    t::card_headed(
+        "Host tuning",
+        "Optional system changes",
+        "Elevation required",
+        column(fix_items).spacing(tokens::GAP_MD).into(),
+    )
+}
 
-    column![
-        t::card_headed(
-            "Preferences",
-            "Appearance",
-            "Theme",
-            column![
-                t::muted(theme, "Dark and light use the same shadcn tokens."),
-                iced::widget::row![
-                    t::choice(
-                        "Dark",
-                        Message::SetTheme(Mode::Dark),
-                        studio.mode == Mode::Dark,
-                    ),
-                    t::choice(
-                        "Light",
-                        Message::SetTheme(Mode::Light),
-                        studio.mode == Mode::Light,
-                    ),
-                ]
-                .spacing(tokens::GAP_SM),
+/// Ports, GPU selection and the rendered command: the advanced form.
+fn ports<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    t::card_headed(
+        "Advanced",
+        "Ports and GPU",
+        "settings.toml",
+        column![
+            field(
+                "Bridge port",
+                &studio.bridge_port,
+                crate::constants::DEFAULT_BRIDGE_PORT,
+                |value| Message::Edit(Field::BridgePort, value),
+            ),
+            field(
+                "QMP port",
+                &studio.qmp_port,
+                crate::constants::DEFAULT_QMP_PORT,
+                |value| Message::Edit(Field::QmpPort, value),
+            ),
+            field(
+                "Vulkan GPU",
+                &studio.gpu_select,
+                "10de:2204 (blank = host default)",
+                |value| Message::Edit(Field::GpuSelect, value),
+            ),
+            t::muted(
+                theme,
+                "Change ports only when another program already owns the default.",
+            ),
+            row![
+                t::primary("Save settings", Message::SaveSettings),
+                t::secondary("Render QEMU command", Message::BuildCommand),
             ]
             .spacing(tokens::GAP_MD)
-            .into(),
+            .wrap(),
+        ]
+        .spacing(tokens::GAP_MD)
+        .into(),
+    )
+}
+
+/// Rare actions, kept together and away from the primary controls.
+fn maintenance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let mut actions = vec![
+        t::secondary("Rerun setup", Message::RerunSetup),
+        t::secondary(
+            "Open portable folder",
+            Message::OpenPath(studio.portable_root.display().to_string()),
         ),
-        t::card_headed(
-            "Engine",
-            "Active build",
-            "GitHub release",
-            column![
-                channel_tabs,
-                engine_items,
-                iced::widget::row![
-                    t::secondary("Refresh from GitHub", Message::RefreshCatalog),
-                    t::secondary("Open release page", Message::OpenRelease),
-                    t::secondary("Use for VM", Message::ApplyEngine),
-                ]
-                .spacing(tokens::GAP_MD),
-            ]
-            .spacing(tokens::GAP_MD)
-            .into(),
-        ),
-        t::card_headed(
-            "Advanced",
-            "Ports and saves",
-            "settings.toml",
-            column![
-                field(
-                    "Bridge port",
-                    &studio.bridge_port,
-                    crate::constants::DEFAULT_BRIDGE_PORT,
-                    |value| Message::Edit(Field::BridgePort, value),
-                ),
-                field(
-                    "QMP port",
-                    &studio.qmp_port,
-                    crate::constants::DEFAULT_QMP_PORT,
-                    |value| Message::Edit(Field::QmpPort, value),
-                ),
-                field(
-                    "Vulkan GPU",
-                    &studio.gpu_select,
-                    "10de:2204 (blank = host default)",
-                    |value| Message::Edit(Field::GpuSelect, value),
-                ),
-                iced::widget::row![
-                    t::primary("Save settings", Message::SaveSettings),
-                    t::secondary("Re-run checks", Message::RunDoctor),
-                    t::secondary("Rerun setup", Message::RerunSetup),
-                    t::secondary("Create arm64 VM", Message::CreateArmVm),
-                ]
-                .spacing(tokens::GAP_MD),
-            ]
-            .spacing(tokens::GAP_MD)
-            .into(),
-        ),
-        t::card_headed(
-            "Diagnostics",
-            "Host checks",
-            "Re-run from here",
-            match &studio.preflight {
-                Some(report) => {
-                    t::scroll_box(widgets::finding_list(theme, &report.findings, |_| None))
-                }
-                None => t::empty_state(
-                    "No report yet.",
-                    "Press Re-run checks to probe this PC.",
-                    "Re-run checks",
-                    Message::RunDoctor,
-                ),
-            },
-        ),
-        t::card_headed(
-            "Host tuning",
-            "Upstream host setup",
-            "Elevation required",
-            column(fix_items).spacing(tokens::GAP_MD).into(),
-        ),
-    ]
-    .spacing(tokens::GAP_LG)
-    .height(Length::Fill)
-    .into()
+    ];
+    if cfg!(target_os = "linux") {
+        actions.push(t::secondary("Create arm64 VM", Message::CreateArmVm));
+    }
+    t::card_headed(
+        "Maintenance",
+        "Setup and folders",
+        "Rarely needed",
+        column![
+            t::muted(
+                theme,
+                "Rerunning setup walks through the wizard again without deleting the VM."
+            ),
+            row(actions).spacing(tokens::GAP_SM).wrap(),
+        ]
+        .spacing(tokens::GAP_MD)
+        .into(),
+    )
+}
+
+/// Human-readable age of the last completed Doctor run.
+fn ago(instant: Option<Instant>) -> String {
+    let Some(instant) = instant else {
+        return String::from("not run yet");
+    };
+    let seconds = instant.elapsed().as_secs();
+    if seconds < 60 {
+        String::from("just now")
+    } else if seconds < 3600 {
+        format!("{} min ago", seconds / 60)
+    } else {
+        format!("{} h ago", seconds / 3600)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reims_platform::Level;
 
     #[test]
-    fn channel_tabs_have_one_source_of_truth() {
-        for (index, channel) in CHANNELS.iter().enumerate() {
-            assert_eq!(CHANNEL_LABELS[index], channel.to_string(), "{channel:?}");
-            assert_eq!(channel_at(index), *channel, "tab {index}");
-        }
-        // A stale index can only come from the widget, never from the contract.
-        assert_eq!(channel_at(CHANNELS.len()), Channel::Patched);
+    fn ages_are_readable_and_never_negative() {
+        assert_eq!(ago(None), "not run yet");
+        assert_eq!(ago(Some(Instant::now())), "just now");
+        assert_eq!(
+            ago(Some(Instant::now() - std::time::Duration::from_secs(125))),
+            "2 min ago"
+        );
+        assert_eq!(
+            ago(Some(Instant::now() - std::time::Duration::from_secs(7_300))),
+            "2 h ago"
+        );
+    }
+
+    #[test]
+    fn finding_levels_are_counted_once() {
+        let report = reims_platform::PreflightReport {
+            findings: vec![reims_platform::Finding {
+                code: "gpu",
+                level: Level::Warning,
+                message: String::from("warning"),
+            }],
+            disable_video_decode: false,
+            allow_wgpu: true,
+            gpu_selection: reims_platform::GpuSelection::Default,
+        };
+        let (blockers, warnings, passed) = report.counts();
+        assert_eq!((blockers, warnings, passed), (0, 1, 0));
     }
 }

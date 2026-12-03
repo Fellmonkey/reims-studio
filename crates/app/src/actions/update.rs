@@ -37,6 +37,8 @@ enum Domain {
     Install,
     /// VM lifecycle, snapshots and `reims-ctl` replies.
     Vm,
+    /// Cached host samples and screen captures.
+    Telemetry,
     /// Settings form and its persistence.
     Form,
 }
@@ -49,6 +51,7 @@ pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
         Domain::Catalog => on_catalog(studio, message),
         Domain::Install => on_install(studio, message),
         Domain::Vm => on_vm(studio, message),
+        Domain::Telemetry => on_telemetry(studio, message),
         Domain::Form => on_form(studio, message),
     }
 }
@@ -67,6 +70,9 @@ fn domain(message: &Message) -> Domain {
         | Message::RerunSetup
         | Message::OpenDoc(_)
         | Message::CopyLogs
+        | Message::CopyText(_)
+        | Message::OpenPath(_)
+        | Message::ToggleLogs
         | Message::LogPage(_)
         | Message::Pause
         | Message::Exit => Domain::Shell,
@@ -76,6 +82,7 @@ fn domain(message: &Message) -> Domain {
         | Message::ApplyHostFix(_)
         | Message::FixApplied { .. }
         | Message::ApplyDoctorFix(_)
+        | Message::ApplyAllFixes
         | Message::ShowFixHelp(_)
         | Message::CloseFixHelp
         | Message::RestartHost => Domain::Doctor,
@@ -104,6 +111,10 @@ fn domain(message: &Message) -> Domain {
         | Message::VmCommandDone { .. }
         | Message::CreateArmVm
         | Message::CloseInstallGuide => Domain::Vm,
+        Message::MetricsFetched(_)
+        | Message::VmMetricsFetched(_)
+        | Message::ScreenCaptured(_)
+        | Message::VmTuningDone(_) => Domain::Telemetry,
         Message::Edit(_, _) | Message::SaveSettings => Domain::Form,
     }
 }
@@ -185,6 +196,23 @@ fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::CopyLogs => clipboard::write(studio.logs.page(studio.log_page, LOG_LINES)),
+        Message::CopyText(value) => {
+            studio.status = Notice::success("Copied to the clipboard.");
+            clipboard::write(value)
+        }
+        Message::OpenPath(path) => {
+            match crate::open_url(&path) {
+                Ok(()) => studio.status = Notice::success(format!("Opened {path}")),
+                Err(error) => {
+                    studio.status = Notice::error(format!("Could not open {path}: {error}"));
+                }
+            }
+            Task::none()
+        }
+        Message::ToggleLogs => {
+            studio.show_logs = !studio.show_logs;
+            Task::none()
+        }
         Message::LogPage(value) => {
             studio.log_page = value as usize;
             Task::none()
@@ -241,7 +269,95 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
             );
         }
     }
-    Task::none()
+    let mut tasks: Vec<Task<Message>> = Vec::new();
+    // Two seconds between host samples: sysinfo enumerates disks and CPUs, so
+    // running it on every 250 ms tick would make the launcher do real work on
+    // the UI cadence.
+    if studio.ticks.is_multiple_of(8) && !studio.metrics_busy {
+        studio.metrics_busy = true;
+        let root = studio.portable_root.clone();
+        let disk = root.join("vms").join(&studio.vm_name).join("disk.qcow2");
+        tasks.push(Task::perform(
+            async move {
+                match tokio::task::spawn_blocking(move || {
+                    reims_platform::sample(&root, Some(&disk))
+                })
+                .await
+                {
+                    Ok(metrics) => metrics,
+                    Err(error) => {
+                        // A worker panic is reported, not silently turned into
+                        // a zero-valued host meter.
+                        let mut metrics = reims_platform::HostMetrics {
+                            total_memory_mib: 0,
+                            available_memory_mib: 0,
+                            logical_cpus: 0,
+                            physical_cpus: None,
+                            cpu_usage_percent: 0,
+                            volume_total_bytes: 0,
+                            volume_free_bytes: 0,
+                            volume_mount: String::new(),
+                            tracked_file_bytes: 0,
+                        };
+                        metrics.volume_mount = format!("sample failed: {error}");
+                        metrics
+                    }
+                }
+            },
+            Message::MetricsFetched,
+        ));
+    }
+    if studio.stage == Stage::Dashboard && studio.vm_launched {
+        // QMP is the only liveness signal the launcher has: a crashed QEMU
+        // leaves `vm_launched` stale until the user notices a frozen preview.
+        if studio.ticks.is_multiple_of(8) && !vm_is_running(studio) {
+            stop_bridge(studio);
+            studio.vm_launched = false;
+            studio.vm_started_at = None;
+            studio.vm_status = None;
+            studio.vm_metrics = None;
+            studio.notify(
+                Tone::Error,
+                String::from("QEMU stopped unexpectedly; the preview keeps the last frame."),
+            );
+            studio.push_log("QEMU no longer answers on QMP");
+        } else if studio.ticks.is_multiple_of(12)
+            && !studio.screen_busy
+            && let Ok(port) = studio.qmp_port.trim().parse::<u16>()
+        {
+            studio.screen_busy = true;
+            let target = studio.portable_root.join("preview.ppm");
+            tasks.push(Task::perform(
+                async move {
+                    match tokio::task::spawn_blocking(move || crate::screen::capture(port, &target))
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => Err(format!("screen task failed: {error}")),
+                    }
+                },
+                Message::ScreenCaptured,
+            ));
+        }
+    }
+    // Live QEMU-process sample: the dashboard's guest segments switch from
+    // reserved values to what the guest actually uses once it runs.
+    if studio.stage == Stage::Dashboard
+        && studio.vm_launched
+        && studio.ticks.is_multiple_of(8)
+        && !studio.vm_procs_busy
+    {
+        studio.vm_procs_busy = true;
+        tasks.push(Task::perform(
+            async move {
+                tokio::task::spawn_blocking(reims_platform::sample_vm)
+                    .await
+                    .unwrap_or(None)
+            },
+            Message::VmMetricsFetched,
+        ));
+    }
+    Task::batch(tasks)
 }
 
 /// Advance in the wizard, creating the VM on a worker thread when needed.
@@ -304,9 +420,28 @@ fn on_setup_next(studio: &mut Studio) -> Task<Message> {
 /// Host checks, fixes and their help.
 fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
-        Message::RunDoctor => run_doctor(studio),
+        Message::RunDoctor => {
+            if studio.doctor_busy {
+                return Task::none();
+            }
+            // Fresh checks are not re-run: the Doctor runs on launch and after
+            // each applied fix, so opening the page again must not probe the
+            // host a second time while nothing changed.
+            if let Some(ran_at) = studio.doctor_ran_at
+                && ran_at.elapsed().as_secs() < DOCTOR_FRESH_SECS
+                && studio.preflight.is_some()
+            {
+                studio.status = Notice::info("Host checks are fresh; no need to re-run.");
+                return Task::none();
+            }
+            run_doctor(studio)
+        }
         Message::DoctorFinished(result) => {
             finish_doctor(studio, result);
+            // "Fix all" queue: keep applying quick fixes while any remain.
+            if studio.fix_all_pending {
+                return apply_next_quick_fix(studio);
+            }
             Task::none()
         }
         Message::AckWarnings(value) => {
@@ -322,6 +457,27 @@ fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.fix_busy = true;
             studio.status = Notice::info(format!("Applying {}...", fix.title));
             apply_fix_task(fix)
+        }
+        Message::ApplyAllFixes => {
+            if studio.fix_busy {
+                return Task::none();
+            }
+            let quick_count = studio
+                .host_fixes
+                .iter()
+                .filter(|fix| !fix.done && !fix.restart)
+                .count();
+            if quick_count == 0 {
+                let has_restart = studio.host_fixes.iter().any(|fix| !fix.done && fix.restart);
+                studio.status = Notice::info(if has_restart {
+                    "All quick fixes are applied; restart-required changes stay manual."
+                } else {
+                    "No quick fixes are pending."
+                });
+                return Task::none();
+            }
+            studio.fix_all_pending = true;
+            apply_next_quick_fix(studio)
         }
         Message::FixApplied {
             label,
@@ -339,6 +495,9 @@ fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> {
                     ));
                     studio.push_log(format!("host fix applied: {label}"));
                     if restart {
+                        // A restart-required fix ends the quick-fix queue: the
+                        // remaining changes need the reboot first.
+                        studio.fix_all_pending = false;
                         studio.restart_pending = true;
                         studio.restart_confirm = false;
                         studio
@@ -349,7 +508,12 @@ fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> {
                         fix.done = true;
                     }
                 }
-                Err(error) => studio.status = Notice::error(error),
+                Err(error) => {
+                    // A cancelled/dismissed prompt stops the queue: retrying
+                    // every remaining fix automatically would spam UAC.
+                    studio.fix_all_pending = false;
+                    studio.status = Notice::error(error);
+                }
             }
             // A successful fix changes host facts; re-run Doctor so the
             // blocker actually clears instead of requiring a manual click.
@@ -399,6 +563,31 @@ fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         _ => Task::none(),
     }
+}
+
+/// How long a completed Doctor run is treated as "fresh": opening the page or
+/// pressing Run again inside this window does not re-probe the host.
+const DOCTOR_FRESH_SECS: u64 = 10;
+
+/// Applies the next pending quick fix (non-restart) in the "Fix all" queue.
+/// When the queue is empty it clears the flag and reports success.
+fn apply_next_quick_fix(studio: &mut Studio) -> Task<Message> {
+    let Some(fix) = studio
+        .host_fixes
+        .iter()
+        .find(|fix| !fix.done && !fix.restart)
+        .cloned()
+    else {
+        studio.fix_all_pending = false;
+        studio.status = Notice::success("All quick fixes applied.");
+        return Task::none();
+    };
+    studio.fix_busy = true;
+    studio.status = Notice::info(format!(
+        "Applying {} — your OS will ask for administrator rights.",
+        fix.title
+    ));
+    apply_fix_task(fix)
 }
 
 /// Engine catalog, channel and release links.
@@ -529,6 +718,7 @@ fn on_install(studio: &mut Studio, message: Message) -> Task<Message> {
                 }
             }
             studio.vm_launched = false;
+            studio.vm_started_at = None;
             studio.vm_launch_error = None;
             prepare_installer_task(studio)
         }
@@ -700,6 +890,9 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     .retitle(toast, "VM did not start", Some(error)),
                 None => studio.toasts.retitle(toast, "VM started", None),
             };
+            if studio.vm_launch_error.is_none() {
+                return vm_tuning_task(studio);
+            }
             Task::none()
         }
         Message::StopVm => on_stop_vm(studio),
@@ -709,6 +902,28 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::CreateArmVm => on_create_arm_vm(studio),
         _ => Task::none(),
     }
+}
+
+/// Applies host-side CPU tuning to the freshly started QEMU process: safe
+/// affinity (P-cores when there is headroom, P+E otherwise), EcoQoS opt-out
+/// and memory priority 5. Runs off the UI thread; failures land in the log.
+fn vm_tuning_task(studio: &Studio) -> Task<Message> {
+    let vcpus = studio.vcpus.trim().parse::<usize>().unwrap_or(1);
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let Some(pid) = reims_platform::find_qemu_pid() else {
+                    return Err(String::from(
+                        "QEMU process not found yet; host tuning skipped",
+                    ));
+                };
+                reims_platform::tune_qemu_process(pid, vcpus)
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("tuning task failed: {error}")))
+        },
+        Message::VmTuningDone,
+    )
 }
 
 /// `reims-ctl stop` on a worker thread.
@@ -821,7 +1036,9 @@ fn on_vm_command_done(
             if kind == CtlReplyKind::Stop {
                 stop_bridge(studio);
                 studio.vm_launched = false;
+                studio.vm_started_at = None;
                 studio.vm_status = None;
+                studio.vm_metrics = None;
             }
             studio.notify(Tone::Success, format!("{}: {reply}", kind.success_label()));
         }
@@ -873,6 +1090,41 @@ fn on_create_arm_vm(studio: &mut Studio) -> Task<Message> {
 }
 
 /// Settings form edits and persistence.
+/// Cached telemetry: host samples and read-only screen captures.
+fn on_telemetry(studio: &mut Studio, message: Message) -> Task<Message> {
+    match message {
+        Message::MetricsFetched(metrics) => {
+            studio.metrics_busy = false;
+            studio.host_metrics = Some(metrics);
+            Task::none()
+        }
+        Message::VmMetricsFetched(metrics) => {
+            studio.vm_procs_busy = false;
+            studio.vm_metrics = metrics;
+            Task::none()
+        }
+        Message::VmTuningDone(result) => {
+            match result {
+                Ok(text) => studio.push_log(&text),
+                Err(error) => studio.push_log(format!("host tuning failed: {error}")),
+            }
+            Task::none()
+        }
+        Message::ScreenCaptured(Ok(frame)) => {
+            studio.screen_busy = false;
+            studio.screen_error = None;
+            studio.preview = Some(frame);
+            Task::none()
+        }
+        Message::ScreenCaptured(Err(error)) => {
+            studio.screen_busy = false;
+            studio.screen_error = Some(error);
+            Task::none()
+        }
+        _ => Task::none(),
+    }
+}
+
 fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
         Message::Edit(field, value) => {
@@ -1113,6 +1365,18 @@ mod reducer {
             Message::RerunSetup,
             Message::RunDoctor,
             Message::DoctorFinished(Err(String::from("x"))),
+            Message::MetricsFetched(reims_platform::HostMetrics {
+                total_memory_mib: 16_384,
+                available_memory_mib: 8_192,
+                logical_cpus: 8,
+                physical_cpus: Some(4),
+                cpu_usage_percent: 20,
+                volume_total_bytes: 1_000,
+                volume_free_bytes: 400,
+                volume_mount: String::from("/"),
+                tracked_file_bytes: 100,
+            }),
+            Message::VmMetricsFetched(None),
             Message::AckWarnings(false),
             Message::CatalogFetched(Err(String::from("x"))),
             Message::RefreshCatalog,
@@ -1134,6 +1398,7 @@ mod reducer {
                 restart: false,
             },
             Message::ApplyDoctorFix(String::from("virtualization")),
+            Message::ApplyAllFixes,
             Message::ShowFixHelp("virtualization"),
             Message::CloseFixHelp,
             Message::CloseInstallGuide,
@@ -1141,6 +1406,8 @@ mod reducer {
             Message::RestartHost,
             Message::StopVm,
             Message::VmStatus,
+            Message::ScreenCaptured(Err(String::from("no QMP"))),
+            Message::VmTuningDone(Err(String::from("x"))),
             Message::SnapshotVm,
             Message::VmCommandDone {
                 kind: CtlReplyKind::Status,
@@ -1159,6 +1426,9 @@ mod reducer {
             Message::StartVm,
             Message::SaveSettings,
             Message::CopyLogs,
+            Message::CopyText(String::from("copy")),
+            Message::OpenPath(String::from("C:\\")),
+            Message::ToggleLogs,
             Message::LogPage(0.0),
             Message::Pause,
             Message::Exit,
@@ -1180,6 +1450,9 @@ mod reducer {
             | Message::RerunSetup
             | Message::OpenDoc(_)
             | Message::CopyLogs
+            | Message::CopyText(_)
+            | Message::OpenPath(_)
+            | Message::ToggleLogs
             | Message::LogPage(_)
             | Message::Pause
             | Message::Exit => Domain::Shell,
@@ -1189,6 +1462,7 @@ mod reducer {
             | Message::ApplyHostFix(_)
             | Message::FixApplied { .. }
             | Message::ApplyDoctorFix(_)
+            | Message::ApplyAllFixes
             | Message::ShowFixHelp(_)
             | Message::CloseFixHelp
             | Message::RestartHost => Domain::Doctor,
@@ -1217,6 +1491,10 @@ mod reducer {
             | Message::VmCommandDone { .. }
             | Message::CreateArmVm
             | Message::CloseInstallGuide => Domain::Vm,
+            Message::MetricsFetched(_)
+            | Message::VmMetricsFetched(_)
+            | Message::ScreenCaptured(_)
+            | Message::VmTuningDone(_) => Domain::Telemetry,
             Message::Edit(_, _) | Message::SaveSettings => Domain::Form,
         }
     }
@@ -1237,6 +1515,7 @@ mod reducer {
             Domain::Catalog,
             Domain::Install,
             Domain::Vm,
+            Domain::Telemetry,
             Domain::Form,
         ] {
             assert!(

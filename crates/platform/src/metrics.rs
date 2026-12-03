@@ -1,0 +1,241 @@
+//! Point-in-time host resource facts for the dashboard.
+//!
+//! The Doctor reports whether a host *can* run a VM; this module reports what
+//! the host is doing *now*, so the launcher can draw resource meters without
+//! inventing numbers. Every sample is best-effort: an unavailable probe leaves
+//! its field at zero and the UI hides the corresponding meter instead of
+//! showing a misleading empty bar.
+
+use std::path::{Path, PathBuf};
+
+use sysinfo::{Disks, ProcessesToUpdate, System};
+
+/// One sample of the host's memory, CPU and storage.
+///
+/// All fields are plain values so they can cross the iced message channel and
+/// be compared in tests without a renderer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostMetrics {
+    /// Physical memory installed, in MiB.
+    pub total_memory_mib: u64,
+    /// Memory the OS reports as available right now, in MiB.
+    pub available_memory_mib: u64,
+    /// Logical processors visible to this process.
+    pub logical_cpus: usize,
+    /// Physical cores, when the platform can report them.
+    pub physical_cpus: Option<usize>,
+    /// Total CPU load across all logical processors, 0..=100.
+    pub cpu_usage_percent: u32,
+    /// Capacity of the volume that contains the portable folder, in bytes.
+    pub volume_total_bytes: u64,
+    /// Free space on that volume, in bytes.
+    pub volume_free_bytes: u64,
+    /// Mount point of the volume, for the meter caption.
+    pub volume_mount: String,
+    /// Size of one tracked file (the VM disk) at sample time, in bytes.
+    pub tracked_file_bytes: u64,
+}
+
+/// A volume candidate used by [`pick_volume`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Volume {
+    mount: PathBuf,
+    total: u64,
+    free: u64,
+}
+
+/// Samples the host once. Intended for a worker thread: `sysinfo` may enumerate
+/// disks and processors, which is too slow for a render call.
+pub fn sample(root: &Path, tracked_file: Option<&Path>) -> HostMetrics {
+    let tracked_file_bytes = tracked_file
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map_or(0, |metadata| metadata.len());
+    let mut system = match System::new_all() {
+        Ok(system) => system,
+        Err(_) => return empty(tracked_file_bytes),
+    };
+    system.refresh_cpu_usage();
+    let total_memory_mib = system.total_memory() / (1024 * 1024);
+    let available_memory_mib = system.available_memory() / (1024 * 1024);
+    let logical_cpus = system.cpus().len();
+    let physical_cpus = System::physical_core_count().ok();
+    let cpu_usage_percent = (system.global_cpu_usage().round() as i64).clamp(0, 100) as u32;
+    let (volume_total_bytes, volume_free_bytes, volume_mount) = Disks::new_with_refreshed_list()
+        .ok()
+        .and_then(|disks| {
+            let candidates: Vec<Volume> = disks
+                .iter()
+                .map(|disk| Volume {
+                    mount: disk.mount_point().to_path_buf(),
+                    total: disk.total_space(),
+                    free: disk.available_space(),
+                })
+                .collect();
+            pick_volume(&candidates, root).map(|volume| {
+                (
+                    volume.total,
+                    volume.free,
+                    volume.mount.to_string_lossy().into_owned(),
+                )
+            })
+        })
+        .unwrap_or_default();
+    HostMetrics {
+        total_memory_mib,
+        available_memory_mib,
+        logical_cpus,
+        physical_cpus,
+        cpu_usage_percent,
+        volume_total_bytes,
+        volume_free_bytes,
+        volume_mount,
+        tracked_file_bytes,
+    }
+}
+
+/// A sample that says "not measured" instead of inventing host facts.
+fn empty(tracked_file_bytes: u64) -> HostMetrics {
+    HostMetrics {
+        total_memory_mib: 0,
+        available_memory_mib: 0,
+        logical_cpus: 0,
+        physical_cpus: None,
+        cpu_usage_percent: 0,
+        volume_total_bytes: 0,
+        volume_free_bytes: 0,
+        volume_mount: String::new(),
+        tracked_file_bytes,
+    }
+}
+
+/// Picks the longest mount point containing `root`.
+///
+/// The longest match wins: `/home` is more specific than `/`, and a nested
+/// mount is the one whose free space actually limits the portable folder.
+fn pick_volume<'a>(volumes: &'a [Volume], root: &Path) -> Option<&'a Volume> {
+    let target = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let matching = volumes
+        .iter()
+        .filter(|volume| contains_path(volume.mount.as_path(), &target))
+        .max_by_key(|volume| volume.mount.components().count());
+    // A volume list that does not include the portable folder's mount point
+    // still deserves a usable meter (e.g. a single-system-drive Windows host).
+    matching.or_else(|| volumes.iter().max_by_key(|volume| volume.total))
+}
+
+/// Windows canonicalization prefixes paths with `\\?\`; `sysinfo` reports plain
+/// drive roots. Compare normalized strings there and real path components on
+/// other hosts.
+fn contains_path(mount: &Path, target: &Path) -> bool {
+    if cfg!(windows) {
+        let normalize = |path: &Path| {
+            let text = path.to_string_lossy().replace("\\\\?\\UNC\\", "\\\\");
+            text.replace("\\\\?\\", "").to_ascii_lowercase()
+        };
+        let mount = normalize(mount);
+        let target = normalize(target);
+        let root = mount.trim_end_matches(['\\', '/']);
+        target == root
+            || target.starts_with(&format!("{root}\\"))
+            || target.starts_with(&format!("{root}/"))
+    } else {
+        target.starts_with(mount)
+    }
+}
+
+/// Live sample of the VM's QEMU process, taken off the UI thread.
+///
+/// Unlike the host sample this reflects what the guest is *actually* using:
+/// the dashboard's guest segment switches from the reserved vm.toml values to
+/// these numbers once the VM runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VmMetrics {
+    /// Process id of the QEMU process.
+    pub pid: u32,
+    /// CPU usage as percent of one logical core. A guest using all of eight
+    /// cores reports about 800.
+    pub cpu_usage_percent: f32,
+    /// Resident set size of the QEMU process, in MiB.
+    pub rss_mib: u64,
+}
+
+/// Finds the running QEMU process for the VM, by name.
+///
+/// The launcher never owns QEMU (`reims-ctl` does), so there is no handle to
+/// wait on; matching the well-known process name is the only portable signal.
+pub fn find_qemu_pid() -> Option<u32> {
+    let mut system = System::new_all().ok()?;
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    qemu_process(&system).map(|process| process.pid().as_u32())
+}
+
+/// Samples the running QEMU process, if any.
+pub fn sample_vm() -> Option<VmMetrics> {
+    let mut system = System::new_all().ok()?;
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    let process = qemu_process(&system)?;
+    Some(VmMetrics {
+        pid: process.pid().as_u32(),
+        cpu_usage_percent: process.cpu_usage(),
+        rss_mib: process.memory() / (1024 * 1024),
+    })
+}
+
+fn qemu_process(system: &System) -> Option<&sysinfo::Process> {
+    system.processes().values().find(|process| {
+        let name = process.name().to_string_lossy();
+        name.contains("qemu-system") || name.contains("qemu")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn volume(mount: &str) -> Volume {
+        Volume {
+            mount: PathBuf::from(mount),
+            total: 1_000,
+            free: 400,
+        }
+    }
+
+    #[test]
+    fn the_most_specific_mount_containing_the_root_wins() {
+        let volumes = [volume("/"), volume("/home"), volume("/other")];
+        let picked = pick_volume(&volumes, Path::new("/home/user/reims"));
+        assert_eq!(picked.map(|v| v.mount.as_path()), Some(Path::new("/home")));
+    }
+
+    #[test]
+    fn an_unrelated_root_falls_back_to_the_largest_volume() {
+        let mut small = volume("/mnt/small");
+        small.total = 100;
+        let mut large = volume("/mnt/large");
+        large.total = 2_000;
+        let volumes = [small, large];
+        let picked = pick_volume(&volumes, Path::new("/home/user"));
+        assert_eq!(
+            picked.map(|v| v.mount.as_path()),
+            Some(Path::new("/mnt/large"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_paths_match_drive_mounts() {
+        assert!(contains_path(
+            Path::new("C:\\"),
+            Path::new("\\\\?\\C:\\Users\\reims")
+        ));
+        assert!(!contains_path(
+            Path::new("D:\\"),
+            Path::new("\\\\?\\C:\\Users\\reims")
+        ));
+    }
+
+    #[test]
+    fn an_empty_disk_list_yields_no_volume() {
+        assert!(pick_volume(&[], Path::new("/")).is_none());
+    }
+}

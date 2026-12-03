@@ -75,14 +75,18 @@ The guest bridge is an authenticated HTTP portal on the SLIRP gateway `10.222.0.
 
 ## Diagnostics and safety
 
-- **Doctor** is the first setup step. It runs `reims_platform::preflight` plus real host probes from `host_facts.rs` (one PowerShell/WMI call on Windows, `/proc` and `/dev` probes on Linux) and offers inline fixes from `host_setup.rs`. Findings are re-run on demand; a stale result is not reused.
+- **Doctor** is the first setup step and also runs in the background on every launch once setup is done. It runs `reims_platform::preflight` plus real host probes from `host_facts.rs` (one PowerShell/WMI call on Windows, `/proc` and `/dev` probes on Linux) and offers inline fixes from `host_setup.rs`. Findings are re-run on demand; a stale result is not reused. The run never blocks navigation: Settings shows the last run, its verdict and a **Run host checks** button.
 - **Toasts** are animated, locally themed notifications owned by `ui/toast.rs`. They are non-blocking; the log buffer remains the durable record.
 - **Recovery checklist** is mandatory. After the VM disk is created the install step shows the Recovery steps and the wizard stays there until the user acknowledges them.
 - **Headless checks** validate a portable folder without a display: `--check` verifies engine selection, manifest, OVMF pair and the rendered QEMU command; `--e2e` additionally re-hashes the engine archive. They are used by the e2e tests and release automation.
 
-The debug panel works over TCP QMP and unbuffered `stderr` and provides shutdown, reset, kill, screendump, USB hotplug, Safe Mode, GPU isolation and verbose boot. The log reader shows 72 deduplicated lines in one text block with pause and copy buttons; logs live in memory only and nothing is written to disk.
+The debug panel works over TCP QMP and unbuffered `stderr` and provides shutdown, reset, kill, screendump, USB hotplug, Safe Mode, GPU isolation and verbose boot. The log reader shows 72 deduplicated lines in a text block with pause and copy buttons; logs live in memory only and nothing is written to disk.
 
-Telemetry currently reports host and VM RAM usage and the present mode. GPU VRAM and shader counts are planned, not delivered.
+After setup the shell has four labelled pages — **Virtual machine**, **Engine**, **Settings** and **About** — with Exit at the bottom of the rail. Rerunning the wizard is a Settings action, not a navigation entry. Icon-only controls use shadcn-iced tooltips (`bg-foreground`/`text-background`) so captions follow the active theme; theme switching uses sun/moon icon buttons.
+
+The dashboard puts the live VM preview and resource meters on the left, and the machine, guest tools, inspector and collapsed launcher log on the right. Guest tools expose the shared folder, the guest bridge URL and a one-line bootstrap command for clipboard sync; the log opens only when asked for.
+
+The dashboard samples host RAM, CPU load and the portable folder's volume every two seconds in `platform::metrics` and draws them as multi-state bars (guest reservation, rest of system, free). Its VM preview is a read-only QMP `screendump` polled every three seconds while QEMU runs; the last frame stays visible when the VM stops. GPU VRAM and shader counts are planned, not delivered.
 
 Snapshots call `qemu-img snapshot -c` on `disk.qcow2`; they are internal disk snapshots, not copies of OpenCore, OVMF variables or the configuration. Compaction of QCOW2 images is not implemented in the launcher: Pre-Flight only warns that `exFAT` needs it.
 
@@ -96,7 +100,7 @@ Stateful `Component` is deprecated in iced 0.14, so the launcher does not build 
 
 - Every screen is a pure function `fn(&Studio, &Theme) -> Element<'_, Message, Theme>`; there is no per-screen state and no `update` inside the UI.
 - All mutable state lives in `Studio`. `update` maps `Message` to a new state plus a `Task<Message>`, which keeps the reducer testable without a window.
-- Reuse comes from plain functions in `ui/widgets.rs` (for example `field`) and `ui/theme.rs` (`card`, `badge`, `muted`, `primary`, `meter`, tokens), not from custom widget types. `ui/toast.rs` is the one local widget wrapper, needed because the stock toast fades text forever under tiny-skia damage tracking.
+- Reuse comes from plain functions in `ui/widgets.rs` (for example `field`), `ui/theme.rs` (`card`, `badge`, `muted`, `primary`, icon actions, tokens) and `ui/telemetry.rs` (resource meters), not from custom widget types. `ui/toast.rs` is the one local widget wrapper, needed because the stock toast fades text forever under tiny-skia damage tracking.
 - Colors and spacing come from the shadcn tokens in `ui/theme.rs` so light and dark modes share one layout.
 
 ## Host requirements

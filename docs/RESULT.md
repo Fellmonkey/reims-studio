@@ -27,7 +27,7 @@ Every launcher asset carries build provenance attested by
 
 1. Start the launcher. The UI runs on `tiny-skia`; `ui_booting.flag` is removed after three seconds.
 2. Select the engine channel in `settings.toml`. Both hosts default to `master`, the only published release; other channels fall back to it when their release is absent.
-3. Run Doctor: virtualization, filesystem, memory, GPU and display depth, with inline fixes.
+3. Doctor runs automatically in the background on every start; the setup wizard still shows it as a step with inline fixes. Settings keeps a visible result card and a **Run host checks** button.
 4. Create a VM. A thin 128 GiB disk goes directly on NVMe. RAM, vCPU count, resolution, HiDPI, MAC and USB IDs live in `vm.toml`.
 5. Attach the macOS installer, boot with `ScanPolicy=983811`, then follow the mandatory Recovery checklist and the Post-Install steps.
 
@@ -40,9 +40,9 @@ Every launcher asset carries build provenance attested by
 
 The debug panel works over TCP QMP and unbuffered `stderr`. It provides shutdown, reset, kill, screendump, USB hotplug, Safe Mode, GPU isolation and verbose boot.
 
-Telemetry shows host and VM RAM usage and the present mode. GPU VRAM and shader counts are planned, not delivered.
+The dashboard shows a live VM preview from QMP screendump and three multi-state meters: RAM (guest reserved, system, available), CPU (guest vCPUs, busy, idle) and storage (VM disk, other files, free). GPU VRAM and shader counts are planned, not delivered.
 
-The log reader shows 72 lines in one text block with deduplication, pause, a page slider and copy buttons. No scrolling widget is used. Logs stay in memory.
+Guest tools on the dashboard open the shared folder, copy the bridge path and copy a bootstrap command that installs the clipboard agent in the guest. The log reader shows 72 lines with deduplication, pause, a page slider and copy buttons, collapsed by default. No scrolling widget is used inside the log itself; the page scrolls as a whole. Logs stay in memory.
 
 Crash decoding and a one-click report export are planned; the debug panel currently offers copy buttons only. `SignatureCatalog` in `reims-core` describes the artifact format, but the launcher ships no release catalog and no decoder. Snapshots are internal `qemu-img` snapshots of `disk.qcow2`, not copies of OpenCore, OVMF variables or configuration.
 

@@ -22,6 +22,8 @@
 //!         cpu_vendor: CpuVendor::Intel,
 //!         desktop_session: true,
 //!         windowed_vms: 0,
+//!         hybrid_cpu: None,
+//!         whpx_reset_partition: None,
 //!     },
 //!     linux: LinuxInput {
 //!         kernel_release: None,
@@ -59,6 +61,8 @@
 
 use reims_core::contracts::{CpuVendor, HostOs};
 use sysinfo::System;
+
+use crate::cpu::CpuTopology;
 
 /// Severity of one Pre-Flight finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -167,6 +171,12 @@ pub struct HostInput {
     pub desktop_session: bool,
     /// Number of configured VMs that would open a reims-vgpu window.
     pub windowed_vms: usize,
+    /// Hybrid CPU topology when already probed; `None` falls back to a live
+    /// probe so the Doctor still reports hybrid hosts without app changes.
+    pub hybrid_cpu: Option<CpuTopology>,
+    /// Whether `WinHvPlatform.dll` exports `WHvResetPartition`. `None` probes
+    /// live; Windows 10 builds without it need the cold-reboot workaround.
+    pub whpx_reset_partition: Option<bool>,
 }
 
 /// Linux-only facts. Windows probes leave every field empty, so the only one
@@ -303,10 +313,16 @@ impl CheckContext {
 type Rule = fn(&PreflightInput, &mut CheckContext);
 
 /// Rules every host runs before its OS-specific block.
-const COMMON_RULES: &[Rule] = &[host_rule, filesystem_rule, memory_rule, virtualization_rule];
+const COMMON_RULES: &[Rule] = &[
+    host_rule,
+    filesystem_rule,
+    memory_rule,
+    virtualization_rule,
+    hybrid_cpu_rule,
+];
 
 /// Rules that only Windows runs.
-const WINDOWS_RULES: &[Rule] = &[whpx_rule, hyperv_hypervisor_rule];
+const WINDOWS_RULES: &[Rule] = &[whpx_rule, hyperv_hypervisor_rule, whpx_reset_rule];
 
 /// Rules that only Linux runs: the kernel and its device nodes.
 const LINUX_RULES: &[Rule] = &[kernel_rule, kvm_rule, udmabuf_rule];
@@ -429,6 +445,31 @@ fn virtualization_rule(input: &PreflightInput, context: &mut CheckContext) {
     context.push(finding);
 }
 
+/// Hybrid Intel hosts get an advisory note: the launcher pins the QEMU
+/// process to the safe cores, so the Doctor only reports the topology.
+fn hybrid_cpu_rule(input: &PreflightInput, context: &mut CheckContext) {
+    let topology = match &input.host.hybrid_cpu {
+        Some(topology) => topology.clone(),
+        None => CpuTopology::probe(),
+    };
+    if !topology.has_hybrid {
+        return;
+    }
+    let tiers = if topology.lpe_cores > 0 {
+        format!(
+            "{}P+{}E+{}LP-E",
+            topology.p_cores, topology.e_cores, topology.lpe_cores
+        )
+    } else {
+        format!("{}P+{}E", topology.p_cores, topology.e_cores)
+    };
+    context.push(Finding::new(
+        "cpu_hybrid",
+        Level::Ok,
+        format!("Hybrid CPU ({tiers}): the launcher pins the QEMU process to the safe cores."),
+    ));
+}
+
 fn whpx_rule(input: &PreflightInput, context: &mut CheckContext) {
     context.push(whpx_check(input.host.whpx));
 }
@@ -445,6 +486,48 @@ fn hyperv_hypervisor_rule(input: &PreflightInput, context: &mut CheckContext) {
             "Enable the Microsoft Hyper-V Hypervisor feature and reboot (dism /online /enable-feature /featurename:Microsoft-Hyper-V-Hypervisor /all).",
         ));
     }
+}
+
+/// Windows 10 builds whose `WinHvPlatform.dll` lacks `WHvResetPartition`
+/// (e.g. 19045) cannot warm-reboot inside the guest: QEMU exits with
+/// `-no-reboot` and the VM must be cold-restarted. Upstream guards the call,
+/// but the workaround is worth knowing about before the first reboot.
+fn whpx_reset_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if input.host.os != HostOs::Windows {
+        return;
+    }
+    let has_reset = match input.host.whpx_reset_partition {
+        Some(value) => value,
+        None => probe_whpx_reset_partition(),
+    };
+    if !has_reset {
+        context.push(Finding::new(
+            "whpx_reset",
+            Level::Warning,
+            "This Windows build lacks WHvResetPartition: rebooting macOS restarts the whole VM (cold-reboot workaround).",
+        ));
+    }
+}
+
+/// Probes whether `WinHvPlatform.dll` exports `WHvResetPartition`. Falls back
+/// to "present" when the library cannot be loaded (WHPX is not installed, so
+/// there is nothing to warn about).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn probe_whpx_reset_partition() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    unsafe {
+        let module = LoadLibraryW(windows_sys::core::w!("WinHvPlatform.dll"));
+        if module.is_null() {
+            return true;
+        }
+        GetProcAddress(module, windows_sys::core::s!("WHvResetPartition")).is_some()
+    }
+}
+
+#[cfg(not(windows))]
+fn probe_whpx_reset_partition() -> bool {
+    true
 }
 
 fn color_depth_rule(input: &PreflightInput, context: &mut CheckContext) {
@@ -896,6 +979,8 @@ mod tests {
                 cpu_vendor: CpuVendor::Amd,
                 desktop_session: true,
                 windowed_vms: 0,
+                hybrid_cpu: Some(CpuTopology::homogeneous_fallback()),
+                whpx_reset_partition: Some(true),
             },
             linux: LinuxInput {
                 kernel_release: Some(String::from("7.2.0-generic")),
@@ -1087,6 +1172,58 @@ mod tests {
         assert_eq!(level_of(&report, "hyperv_hypervisor"), None);
     }
 
+    /// A hybrid host gets an advisory note; the pinning itself happens at VM
+    /// start, so the Doctor never blocks on it.
+    #[test]
+    fn hybrid_cpu_is_reported_as_advisory() {
+        let mut input = input(HostOs::Windows);
+        input.host.hybrid_cpu = Some(CpuTopology {
+            logical_cpus: 16,
+            p_cores: 6,
+            e_cores: 8,
+            lpe_cores: 2,
+            has_hybrid: true,
+            p_mask: Some(0x3F),
+            non_lpe_mask: Some(0x3FFF),
+        });
+        let report = PreflightDoctor.check(&input);
+        assert_eq!(level_of(&report, "cpu_hybrid"), Some(Level::Ok));
+        assert!(!report.has_blocker());
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == "cpu_hybrid")
+            .expect("hybrid finding");
+        assert!(finding.message.contains("6P+8E+2LP-E"));
+    }
+
+    #[test]
+    fn homogeneous_hosts_get_no_hybrid_note() {
+        let report = PreflightDoctor.check(&input(HostOs::Windows));
+        assert_eq!(level_of(&report, "cpu_hybrid"), None);
+    }
+
+    /// Windows 10 builds without WHvResetPartition need the cold-reboot
+    /// workaround; Linux has no such knob.
+    #[test]
+    fn missing_whpx_reset_warns_on_windows_only() {
+        let mut windows = input(HostOs::Windows);
+        windows.host.whpx_reset_partition = Some(false);
+        let report = PreflightDoctor.check(&windows);
+        assert_eq!(level_of(&report, "whpx_reset"), Some(Level::Warning));
+        assert!(!report.has_blocker());
+
+        let linux = input(HostOs::Linux);
+        let report = PreflightDoctor.check(&linux);
+        assert_eq!(level_of(&report, "whpx_reset"), None);
+    }
+
+    #[test]
+    fn present_whpx_reset_is_silent() {
+        let report = PreflightDoctor.check(&input(HostOs::Windows));
+        assert_eq!(level_of(&report, "whpx_reset"), None);
+    }
+
     #[test]
     fn counts_agree_with_the_findings() {
         let mut input = input(HostOs::Windows);
@@ -1245,6 +1382,8 @@ mod tests {
                 cpu_vendor: CpuVendor::Amd,
                 desktop_session: true,
                 windowed_vms: 0,
+                hybrid_cpu: Some(CpuTopology::homogeneous_fallback()),
+                whpx_reset_partition: Some(true),
             },
             linux: LinuxInput {
                 kernel_release: Some(String::from("7.2.0-generic")),

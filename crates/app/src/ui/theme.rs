@@ -17,9 +17,12 @@
 //! without reducing the total code. Spacing and size numbers live in
 //! [`crate::ui::tokens`].
 
-use iced::widget::{container, text, tooltip};
-use iced::{Background, Length, Theme};
-use shadcn_iced::button as si_button;
+use iced::widget::{container, text};
+use iced::{Background, Border, Length, Theme};
+use shadcn_iced::button::{self as si_button, Size as ButtonSize};
+use shadcn_iced::prelude::Icon;
+use shadcn_iced::primitive::Side;
+use shadcn_iced::tooltip::tooltip;
 use shadcn_iced::{
     badge as si_badge, card as si_card, empty as si_empty, progress as si_progress, scroll_area,
     separator, tokens,
@@ -189,25 +192,42 @@ pub fn secondary<'a>(label: &'static str, message: crate::Message) -> Ui<'a> {
         .into()
 }
 
-/// Returns a secondary button that can be visibly disabled.
-pub fn secondary_enabled<'a>(label: &'static str, message: Option<crate::Message>) -> Ui<'a> {
-    si_button::button(label)
-        .variant(si_button::Variant::Secondary)
+/// Returns a labelled primary button with a Lucide icon.
+pub fn primary_icon<'a>(
+    label: &'static str,
+    name: &'static str,
+    message: Option<crate::Message>,
+) -> Ui<'a> {
+    let button = si_button::button(label);
+    let button = match Icon::from_name(name) {
+        Some(icon) => button.icon(icon),
+        None => button,
+    };
+    button
         .on_press_maybe(message.clone())
         .disabled(message.is_none())
         .into()
 }
 
-/// Returns a toggle button highlighted while `selected`.
-pub fn choice<'a>(label: &'static str, message: crate::Message, selected: bool) -> Ui<'a> {
-    si_button::button(label)
-        .variant(if selected {
-            si_button::Variant::Secondary
-        } else {
-            si_button::Variant::Ghost
-        })
-        .on_press(message)
-        .into()
+/// Returns a square secondary icon button with a tooltip.
+///
+/// Icon-only controls carry their label in the tooltip, so a compact action
+/// bar stays readable without repeating the same words as text buttons.
+pub fn icon_action<'a>(
+    name: &'static str,
+    label: &'static str,
+    message: Option<crate::Message>,
+) -> Ui<'a> {
+    let glyph: Ui<'a> = match Icon::from_name(name) {
+        Some(icon) => icon.sized(16).into(),
+        None => text(label).size(11.0).into(),
+    };
+    let button = si_button::Button::new(glyph)
+        .size(ButtonSize::Icon)
+        .variant(si_button::Variant::Secondary)
+        .on_press_maybe(message.clone())
+        .disabled(message.is_none());
+    hint(button, label)
 }
 
 /// Returns a badge for a semantic tone.
@@ -302,14 +322,63 @@ fn ratio(done: u64, total: u64) -> f32 {
     }
 }
 
-/// Returns a tooltip-wrapped element, used for icon-only navigation.
-pub fn hint<'a>(content: impl Into<Ui<'a>>, label: &'static str, theme: &Theme) -> Ui<'a> {
-    let caption = text(label)
-        .size(12.0)
-        .color(tokens(theme).palette.primary_foreground);
-    tooltip(content, caption, tooltip::Position::Right)
-        .gap(tokens::GAP_2XS)
-        .into()
+/// Returns a tooltip-wrapped element, used for icon-only controls.
+///
+/// The bubble comes from shadcn-iced (`bg-foreground text-background`), so the
+/// caption cannot drift away from the theme the way a hand-coloured iced
+/// tooltip did.
+pub fn hint<'a>(content: impl Into<Ui<'a>>, label: &'static str) -> Ui<'a> {
+    hint_side(content, label, Side::Top)
+}
+
+/// Returns a tooltip-wrapped element shown on a chosen side.
+pub fn hint_side<'a>(content: impl Into<Ui<'a>>, label: &'static str, side: Side) -> Ui<'a> {
+    tooltip(content, label).side(side).offset(6.0).into()
+}
+
+/// Returns a square icon button that stays highlighted while `selected`.
+pub fn icon_choice<'a>(
+    name: &'static str,
+    label: &'static str,
+    selected: bool,
+    message: crate::Message,
+) -> Ui<'a> {
+    let glyph: Ui<'a> = match Icon::from_name(name) {
+        Some(icon) => icon.sized(16).into(),
+        None => text(label).size(11.0).into(),
+    };
+    let button = si_button::Button::new(glyph)
+        .size(ButtonSize::Icon)
+        .variant(if selected {
+            si_button::Variant::Secondary
+        } else {
+            si_button::Variant::Ghost
+        })
+        .on_press(message);
+    hint(button, label)
+}
+
+/// Returns a monospaced command block on the muted surface.
+pub fn code<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
+    let palette = tokens(theme).palette;
+    container(
+        text(value.into())
+            .size(12.0)
+            .font(iced::Font::MONOSPACE)
+            .width(Length::Fill),
+    )
+    .padding(8)
+    .width(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.muted)),
+        border: Border {
+            color: palette.border,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
 }
 
 /// Step progress bar for the setup flow.

@@ -1,10 +1,12 @@
 //! The launcher UI, built on shadcn-iced components and tokens.
 
+pub mod doctor;
 pub mod format;
 pub mod help;
 pub mod load;
 pub mod screens;
 pub mod shell;
+pub mod telemetry;
 pub mod theme;
 pub mod toast;
 pub mod tokens;
@@ -71,7 +73,9 @@ pub fn view(studio: &Studio) -> Ui<'_> {
     let content = match studio.stage {
         Page::Setup(step) => screens::setup::view(studio, theme, step),
         Page::Dashboard => shell::frame(studio, theme, screens::dashboard::view(studio, theme)),
+        Page::Engine => shell::frame(studio, theme, screens::engine::view(studio, theme)),
         Page::Settings => shell::frame(studio, theme, screens::settings::view(studio, theme)),
+        Page::About => shell::frame(studio, theme, screens::about::view(studio, theme)),
     };
     let page: Ui<'_> = container(content)
         .padding(tokens::PAGE_PADDING)

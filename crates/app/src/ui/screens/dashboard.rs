@@ -1,11 +1,38 @@
-//! Post-setup home screen.
+//! Post-setup VM home screen.
+//!
+//! The layout follows one rule: one primary action for the current VM state,
+//! small icon actions for the rare cases, and everything else as information.
+//! The preview is a real QMP screen dump when QEMU is running, kept as the last
+//! frame when it is not, inside the monitor art bundled with the launcher.
+//!
+//! Below the machine cards sits the part the competitor got right: the guest
+//! tools. The shared folder, the clipboard bootstrap command and the bridge
+//! address are one click away, while the launcher log is collapsed until it is
+//! actually needed for troubleshooting.
 
-use iced::widget::{column, row, slider, text};
-use iced::{Length, Theme};
+use std::time::Instant;
+
+use iced::widget::{Image, Stack, Svg, column, container, row, slider, text};
+use iced::{Background, Length, Padding, Theme};
+use shadcn_iced::tokens;
 
 use crate::ui::theme as t;
-use crate::ui::{Ui, format, tokens, widgets};
-use crate::{Message, Page, Studio, catalog, selected};
+use crate::ui::{Ui, format, telemetry, tokens, widgets};
+use crate::{Message, Studio, catalog, selected};
+
+/// Monitor art used as the bezel around the live frame.
+const MONITOR: &[u8] = include_bytes!("../../../assets/monitor.svg");
+/// Rendered size of the square monitor art.
+const MONITOR_SIZE: f32 = 344.0;
+/// Screen rectangle inside the art's 1024x1024 viewBox.
+///
+/// The viewBox starts at (-29.667, -122); the display itself is
+/// (33.667, 33.667, 847, 480.333). Keeping the numbers here means the overlay
+/// cannot drift away from the SVG when the card is resized.
+const SCREEN_X: f32 = (33.667 + 29.667) / 1024.0;
+const SCREEN_Y: f32 = (33.667 + 122.0) / 1024.0;
+const SCREEN_W: f32 = 847.0 / 1024.0;
+const SCREEN_H: f32 = 480.333 / 1024.0;
 
 /// Which VM actions the dashboard can offer right now.
 ///
@@ -48,107 +75,275 @@ fn page_position(page: usize) -> f32 {
     page as f32
 }
 
-/// Renders the compact dashboard.
-pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
+/// Human-readable uptime, clamped to whole minutes after the first hour.
+fn uptime(since: Instant) -> String {
+    let seconds = since.elapsed().as_secs();
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {}m", seconds / 3600, (seconds / 60) % 60)
+    }
+}
+
+/// Renders the VM home screen.
+pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let engine =
         selected(studio).map_or_else(|| String::from("No engine selected."), catalog::line);
-    let log_page = studio
-        .log_page
-        .min(studio.logs.len().saturating_sub(crate::LOG_LINES));
-    let last_page = studio.logs.len().saturating_sub(crate::LOG_LINES);
     let (verdict, verdict_tone) = format::verdict(studio.preflight.as_ref());
     let (installer_text, installer_tone) = format::badge_for(&studio.installer);
     let enabled = actions(studio);
-    column![
-        t::card_headed(
-            "Active setup",
-            "Current engine",
-            "Portable",
+    let (state, state_tone) = if let Some(error) = &studio.vm_launch_error {
+        (format!("failed: {error}"), t::Tone::Error)
+    } else if studio.vm_launched {
+        (String::from("running"), t::Tone::Success)
+    } else {
+        (String::from("stopped"), t::Tone::Info)
+    };
+    row![
+        column![
+            preview_card(studio, theme, enabled),
+            telemetry::card(studio, theme),
+        ]
+        .spacing(tokens::GAP_MD)
+        .width(Length::Fixed(404.0)),
+        t::scroll_box(
             column![
-                t::badge(verdict, verdict_tone),
-                t::body(theme, engine),
-                t::muted(theme, format!("Channel: {}", studio.channel)),
-                t::badge(installer_text, installer_tone),
-                row![
-                    t::secondary("Change engine", Message::Stage(Page::Settings)),
-                    t::secondary("Open release page", Message::OpenRelease),
-                    t::secondary("Render QEMU command", Message::BuildCommand),
-                    t::secondary_enabled(
-                        "Eject installer",
-                        enabled.eject.then_some(Message::EjectInstaller)
-                    ),
-                    t::secondary("Prepare installer", Message::PrepareInstaller),
-                    t::primary_enabled("Start VM", enabled.start.then_some(Message::StartVm)),
-                    t::secondary_enabled("Stop VM", enabled.stop.then_some(Message::StopVm)),
-                    t::secondary_enabled("VM status", enabled.status.then_some(Message::VmStatus)),
-                    t::secondary_enabled(
-                        "Snapshot",
-                        enabled.snapshot.then_some(Message::SnapshotVm)
-                    ),
-                    t::secondary("Re-run checks", Message::RunDoctor),
-                ]
-                .spacing(tokens::GAP_SM)
-                .wrap(),
-                if let Some(status) = &studio.vm_status {
-                    t::muted(theme, format!("QMP status: {status}"))
-                } else {
-                    t::muted(theme, "QMP status not queried yet.")
-                },
+                t::card_headed(
+                    "Machine",
+                    "macOS guest",
+                    "vm.toml",
+                    column![
+                        row![
+                            text(&studio.vm_name).size(20.0),
+                            t::badge(state, state_tone),
+                        ]
+                        .spacing(tokens::GAP_MD)
+                        .align_y(iced::Alignment::Center),
+                        t::muted(
+                            theme,
+                            match studio.vm_started_at {
+                                Some(started) if studio.vm_launched => {
+                                    format!("Uptime {}", uptime(started))
+                                }
+                                _ => String::from("Start the VM to see its live screen."),
+                            },
+                        ),
+                        t::muted(
+                            theme,
+                            format!(
+                                "{} MiB RAM · {} vCPUs · {} · {}",
+                                studio.ram, studio.vcpus, studio.resolution, engine
+                            ),
+                        ),
+                        row![
+                            t::badge(verdict, verdict_tone),
+                            t::badge(installer_text, installer_tone),
+                        ]
+                        .spacing(tokens::GAP_XS)
+                        .wrap(),
+                        row![
+                            t::primary_icon(
+                                if enabled.stop { "Stop" } else { "Start VM" },
+                                if enabled.stop { "square" } else { "play" },
+                                if enabled.stop {
+                                    Some(Message::StopVm)
+                                } else if enabled.start {
+                                    Some(Message::StartVm)
+                                } else {
+                                    None
+                                },
+                            ),
+                            t::icon_action(
+                                "camera",
+                                "Snapshot (VM must be stopped)",
+                                enabled.snapshot.then_some(Message::SnapshotVm),
+                            ),
+                            t::icon_action(
+                                "refresh-cw",
+                                "Refresh QMP status",
+                                enabled.status.then_some(Message::VmStatus),
+                            ),
+                            t::icon_action(
+                                "hard-drive-download",
+                                "Eject installer",
+                                enabled.eject.then_some(Message::EjectInstaller),
+                            ),
+                            t::icon_action(
+                                "download",
+                                "Prepare macOS installer",
+                                (!studio.installer.ready() && enabled.snapshot)
+                                    .then_some(Message::PrepareInstaller),
+                            ),
+                        ]
+                        .spacing(tokens::GAP_XS)
+                        .wrap(),
+                    ]
+                    .spacing(tokens::GAP_SM)
+                    .into(),
+                ),
+                guest_tools(studio, theme),
+                inspector_card(studio, theme),
+                log_card(studio, theme),
             ]
             .spacing(tokens::GAP_MD)
-            .into(),
+            .width(Length::Fill),
         ),
-        t::card_headed(
-            "Inspector",
-            "VM configuration",
-            "vm.toml",
-            column![
+    ]
+    .spacing(tokens::GAP_LG)
+    .height(Length::Fill)
+    .into()
+}
+
+/// Shared folder, clipboard bootstrap and bridge address: the tools a user
+/// actually reaches for while macOS is running.
+fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let share = studio.portable_root.join("share").display().to_string();
+    let bridge_port = studio.bridge_port.trim();
+    let bridge_url = format!("http://{}:{bridge_port}", crate::constants::SLIRP_GATEWAY);
+    let bootstrap = format!("curl -fsS {bridge_url}/bootstrap | sh");
+    let (bridge_state, bridge_tone) = if studio.vm_launched {
+        ("Bridge running", t::Tone::Success)
+    } else {
+        ("Starts with the VM", t::Tone::Info)
+    };
+    t::card_headed(
+        "Guest tools",
+        "Files and clipboard",
+        "reims-guest-bridge",
+        column![
+            row![
+                t::badge(bridge_state, bridge_tone),
                 t::muted(
                     theme,
-                    format!(
-                        "{} · {} MiB · {} vCPUs · {}",
-                        studio.vm_name, studio.ram, studio.vcpus, studio.resolution
-                    )
-                ),
-                t::muted(
-                    theme,
-                    studio.vm_config.as_ref().map_or_else(
-                        || String::from("No vm.toml found."),
-                        |config| format!(
-                            "Graphics: {:?} · disk: {:?} · installer: {}",
-                            config.graphics,
-                            config.disk_bus,
-                            if config.installer_attached {
-                                "attached"
-                            } else {
-                                "ejected"
-                            }
-                        ),
-                    )
+                    "Clipboard sync and file transfer over the guest's private network."
                 ),
             ]
             .spacing(tokens::GAP_XS)
-            .into(),
-        ),
-        t::card_headed(
-            "Telemetry",
-            "Memory",
-            "Last host check",
+            .wrap(),
+            widgets::kv(theme, "Shared folder", share.clone()),
+            row![
+                t::secondary("Open folder", Message::OpenPath(share.clone())),
+                t::secondary("Copy path", Message::CopyText(share)),
+            ]
+            .spacing(tokens::GAP_SM)
+            .wrap(),
+            widgets::kv(theme, "Guest URL", bridge_url),
             t::muted(
                 theme,
-                match studio.host_available_mib {
-                    Some(mib) => format!(
-                        "VM {} MiB planned · host {mib} MiB available to VMs",
-                        studio.ram
-                    ),
-                    None => String::from("Run host checks to measure available memory."),
-                },
+                "Run once in the guest Terminal to install the clipboard agent:"
             ),
-        ),
-        t::card_headed(
-            "Diagnostics",
-            "Launcher log",
-            "Live",
+            t::code(theme, bootstrap.clone()),
+            row![
+                t::secondary("Copy command", Message::CopyText(bootstrap)),
+                t::secondary(
+                    "Open guest agent",
+                    Message::OpenPath(
+                        studio
+                            .portable_root
+                            .join("share")
+                            .join("install.sh")
+                            .display()
+                            .to_string()
+                    )
+                ),
+            ]
+            .spacing(tokens::GAP_SM)
+            .wrap(),
+        ]
+        .spacing(tokens::GAP_SM)
+        .into(),
+    )
+}
+
+/// Session details that are cheap to show and expensive to dig out by hand.
+fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    t::card_headed(
+        "Inspector",
+        "Session details",
+        "vm.toml",
+        column![
+            widgets::kv(
+                theme,
+                "Graphics",
+                studio.vm_config.as_ref().map_or_else(
+                    || String::from("no vm.toml found"),
+                    |config| format!("{:?}", config.graphics),
+                ),
+            ),
+            widgets::kv(
+                theme,
+                "Disk",
+                studio.vm_config.as_ref().map_or_else(
+                    || String::from("unknown"),
+                    |config| format!("{:?}", config.disk_bus),
+                ),
+            ),
+            widgets::kv(
+                theme,
+                "CPU",
+                studio.host_metrics.as_ref().map_or_else(
+                    || String::from("not sampled yet"),
+                    |metrics| {
+                        format!(
+                            "{} logical / {} physical",
+                            metrics.logical_cpus,
+                            metrics.physical_cpus.unwrap_or(0)
+                        )
+                    },
+                ),
+            ),
+            widgets::kv(
+                theme,
+                "QMP",
+                studio.vm_status.clone().unwrap_or_else(|| {
+                    if studio.vm_launched {
+                        String::from("no reply yet")
+                    } else {
+                        String::from("not queried")
+                    }
+                }),
+            ),
+        ]
+        .spacing(tokens::GAP_XS)
+        .into(),
+    )
+}
+
+/// The launcher log is a troubleshooting tool, not home-screen content: it
+/// stays collapsed to one line until the user asks for the full buffer.
+fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let toggle = t::icon_action(
+        if studio.show_logs {
+            "chevron-up"
+        } else {
+            "chevron-down"
+        },
+        if studio.show_logs {
+            "Hide launcher log"
+        } else {
+            "Show launcher log"
+        },
+        Some(Message::ToggleLogs),
+    );
+    let summary = if studio.logs.is_empty() {
+        String::from("No entries yet.")
+    } else {
+        studio.logs.page(studio.logs.len() - 1, 1)
+    };
+    let header: Ui<'a> = row![
+        container(t::muted(theme, summary)).width(Length::Fill),
+        toggle,
+    ]
+    .spacing(tokens::GAP_SM)
+    .align_y(iced::Alignment::Center)
+    .into();
+    let mut items: Vec<Ui<'a>> = vec![header];
+    if studio.show_logs {
+        let last_page = studio.logs.len().saturating_sub(crate::LOG_LINES);
+        let log_page = studio.log_page.min(last_page);
+        items.push(
             column![
                 t::scroll_box(text(studio.logs.page(log_page, crate::LOG_LINES)).size(12.0)),
                 slider(
@@ -170,9 +365,99 @@ pub fn view<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_SM)
             .into(),
-        ),
-    ]
-    .spacing(tokens::GAP_LG)
-    .height(Length::Fill)
-    .into()
+        );
+    }
+    t::card("Launcher log", column(items).spacing(tokens::GAP_SM).into())
+}
+
+/// Monitor art with the live screen layered inside its display rectangle.
+fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> Ui<'a> {
+    let screen: Ui<'_> = match &studio.preview {
+        Some(frame) => Image::new(frame.handle.clone())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+        None => container(
+            column![
+                t::icon_action(
+                    "monitor-off",
+                    "VM is stopped",
+                    enabled.start.then_some(Message::StartVm),
+                ),
+                t::muted(theme, "No live frame yet"),
+            ]
+            .spacing(tokens::GAP_XS)
+            .align_x(iced::Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(iced::Alignment::Center)
+        .align_y(iced::Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(tokens(theme).palette.background)),
+            ..container::Style::default()
+        })
+        .into(),
+    };
+    let screen_width = MONITOR_SIZE * SCREEN_W;
+    let screen_height = MONITOR_SIZE * SCREEN_H;
+    let bezel = container(
+        Svg::new(iced::widget::svg::Handle::from_memory(MONITOR))
+            .width(MONITOR_SIZE)
+            .height(MONITOR_SIZE),
+    )
+    .width(MONITOR_SIZE)
+    .height(MONITOR_SIZE);
+    let overlay = container(container(screen).width(screen_width).height(screen_height))
+        .width(MONITOR_SIZE)
+        .height(MONITOR_SIZE)
+        .padding(Padding {
+            left: MONITOR_SIZE * SCREEN_X,
+            top: MONITOR_SIZE * SCREEN_Y,
+            ..Padding::ZERO
+        });
+    let caption = if let Some(error) = &studio.screen_error {
+        t::muted(theme, format!("Preview unavailable: {error}"))
+    } else if studio.vm_launched {
+        t::muted(theme, "Live preview · QMP screendump")
+    } else {
+        t::muted(theme, "Last frame · starts with the VM")
+    };
+    t::card(
+        "Live preview",
+        column![
+            container(
+                Stack::with_children([bezel.into(), overlay.into()])
+                    .width(MONITOR_SIZE)
+                    .height(MONITOR_SIZE),
+            )
+            .width(Length::Fill)
+            .align_x(iced::Alignment::Center),
+            caption,
+        ]
+        .spacing(tokens::GAP_XS)
+        .into(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uptime_has_readable_units() {
+        let now = Instant::now();
+        assert_eq!(uptime(now), "0s");
+        assert_eq!(uptime(now - std::time::Duration::from_secs(75)), "1m 15s");
+        assert_eq!(uptime(now - std::time::Duration::from_secs(3725)), "1h 2m");
+    }
+
+    #[test]
+    fn the_screen_overlay_stays_inside_the_monitor_art() {
+        let width = MONITOR_SIZE * SCREEN_W;
+        let height = MONITOR_SIZE * SCREEN_H;
+        assert!(MONITOR_SIZE * SCREEN_X + width <= MONITOR_SIZE);
+        assert!(MONITOR_SIZE * SCREEN_Y + height <= MONITOR_SIZE);
+        assert!(width > 200.0 && height > 100.0);
+    }
 }

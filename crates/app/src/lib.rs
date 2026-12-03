@@ -27,8 +27,8 @@ use reims_core::prelude::{
 };
 use reims_engine_mgr::{DEFAULT_VM, Tool, tool};
 use reims_platform::{
-    AudioInput, Finding, GpuInput, HostInput, Level, LinuxInput, PreflightDoctor, PreflightInput,
-    PreflightReport, VulkanInput, WhpxState, available_memory_mib,
+    AudioInput, Finding, GpuInput, HostInput, HostMetrics, Level, LinuxInput, PreflightDoctor,
+    PreflightInput, PreflightReport, VulkanInput, WhpxState, available_memory_mib,
 };
 use shadcn_iced::prelude::{ApplicationExt, Mode};
 
@@ -51,6 +51,7 @@ mod host_facts;
 mod host_setup;
 mod http;
 mod output;
+mod screen;
 mod ui;
 
 pub use crate::ui::toast::{Kind, Toast};
@@ -387,6 +388,14 @@ struct Studio {
     vm_launch_error: Option<String>,
     /// Last QMP status reply for the running VM.
     vm_status: Option<String>,
+    /// Wall-clock time of the last successful VM start, for the uptime label.
+    vm_started_at: Option<std::time::Instant>,
+    /// Last QMP screen dump, kept while stopped so the preview stays useful.
+    preview: Option<screen::Frame>,
+    /// Whether a screen capture is already running.
+    screen_busy: bool,
+    /// Why the last screen capture failed, shown as a quiet hint.
+    screen_error: Option<String>,
     /// State of the automatic macOS installer download and conversion.
     installer: InstallerState,
     installer_kind: InstallerKind,
@@ -414,6 +423,9 @@ struct Studio {
     whpx_pending_reboot: bool,
     /// An elevated fix is running off the UI thread.
     fix_busy: bool,
+    /// Whether "Fix all" is applying the queue of quick fixes; cleared when the
+    /// queue is empty or a restart-required fix stops it.
+    fix_all_pending: bool,
     installed_engine_id: Option<String>,
     installing: bool,
     install_failed: bool,
@@ -428,6 +440,20 @@ struct Studio {
     paused: bool,
     /// Host memory available to VMs, measured by the last Doctor run.
     host_available_mib: Option<u64>,
+    /// Periodic host sample behind the dashboard resource meters.
+    host_metrics: Option<HostMetrics>,
+    /// Whether a host sample is already running.
+    metrics_busy: bool,
+    /// Live sample of the VM's QEMU process (real usage while running).
+    vm_metrics: Option<reims_platform::VmMetrics>,
+    /// Whether a VM process sample is already running.
+    vm_procs_busy: bool,
+    /// Time of the last completed Doctor run, for the Settings card.
+    doctor_ran_at: Option<std::time::Instant>,
+    /// Whether the background host check is running right now.
+    doctor_busy: bool,
+    /// The launcher log starts collapsed: guest tools own the home screen.
+    show_logs: bool,
     /// Cached `vm.toml` so rendering never touches the disk.
     vm_config: Option<VmConfig>,
     /// Appearance chosen in Settings and persisted in `ui_settings.toml`.
@@ -520,6 +546,12 @@ enum Message {
     RerunSetup,
     /// Run host checks.
     RunDoctor,
+    /// Result of the periodic host resource sample.
+    MetricsFetched(HostMetrics),
+    /// Result of the periodic VM process sample.
+    VmMetricsFetched(Option<reims_platform::VmMetrics>),
+    /// Result of applying CPU affinity / EcoQoS / memory priority to QEMU.
+    VmTuningDone(Result<String, String>),
     /// Result of the background host checks.
     DoctorFinished(Result<Diagnosis, String>),
     /// Acknowledge advisory findings.
@@ -560,6 +592,8 @@ enum Message {
     },
     /// Apply the fix attached to a Doctor finding, right where it is shown.
     ApplyDoctorFix(String),
+    /// Apply every remaining quick fix (non-restart) in one queue.
+    ApplyAllFixes,
     /// Open the step-by-step explanation for a finding.
     ShowFixHelp(&'static str),
     /// Close the explanation modal.
@@ -574,6 +608,8 @@ enum Message {
     StopVm,
     /// Ask QMP for the VM's current state (reims-ctl status).
     VmStatus,
+    /// Result of a QMP screen dump for the live preview.
+    ScreenCaptured(Result<screen::Frame, String>),
     /// Take a disk snapshot of the stopped VM (reims-ctl snapshot).
     SnapshotVm,
     /// Result of a QMP or snapshot command.
@@ -608,6 +644,12 @@ enum Message {
     SaveSettings,
     /// Copy the visible log page to the clipboard.
     CopyLogs,
+    /// Copy any guest-tool command or path to the clipboard.
+    CopyText(String),
+    /// Open a local file or folder in the host's file manager.
+    OpenPath(String),
+    /// Show or hide the collapsible launcher log on the dashboard.
+    ToggleLogs,
     /// Move the log page slider.
     LogPage(f32),
     /// Pause or resume log updates.
@@ -672,7 +714,15 @@ fn bootstrap_settings(root: &Path) -> (StudioSettings, Option<Notice>) {
 fn boot() -> (Studio, Task<Message>) {
     let root = portable_root();
     let (settings, notice) = bootstrap_settings(&root);
-    boot_from(root, settings, notice)
+    let (mut studio, task) = boot_from(root, settings, notice);
+    // Host checks run on every launch, off the UI thread. The window opens
+    // immediately; the settings card reports progress and the result.
+    let doctor = if studio.stage == Stage::Dashboard {
+        run_doctor(&mut studio)
+    } else {
+        Task::none()
+    };
+    (studio, Task::batch([task, doctor]))
 }
 
 /// Builds initial state from explicit inputs so tests never write to the repo.
@@ -771,6 +821,10 @@ fn boot_from(
             vm_launched: false,
             vm_launch_error: None,
             vm_status: None,
+            vm_started_at: None,
+            preview: None,
+            screen_busy: false,
+            screen_error: None,
             installer: InstallerState::Idle,
             installer_kind: InstallerKind::Online,
             installer_source: String::new(),
@@ -788,6 +842,7 @@ fn boot_from(
             host_fixes: Vec::new(),
             whpx_pending_reboot: false,
             fix_busy: false,
+            fix_all_pending: false,
             installed_engine_id,
             installing: false,
             install_failed: false,
@@ -801,6 +856,13 @@ fn boot_from(
             log_page: 0,
             paused: false,
             host_available_mib: None,
+            host_metrics: None,
+            metrics_busy: false,
+            vm_metrics: None,
+            vm_procs_busy: false,
+            doctor_ran_at: None,
+            doctor_busy: false,
+            show_logs: false,
             vm_config,
             mode,
             ui_theme,
@@ -813,7 +875,7 @@ fn boot_from(
 /// Windows, vulkaninfo on Linux) can take seconds and must not freeze the UI.
 fn run_doctor(studio: &mut Studio) -> Task<Message> {
     studio.pending_action = Some(Job::start(ActionKind::Doctor));
-    studio.preflight = None;
+    studio.doctor_busy = true;
     studio.warning_signature = None;
     studio.status = Notice::info("Checking this PC...");
     studio.toasts.busy(
@@ -841,9 +903,11 @@ fn diagnose_into(studio: &mut Studio) {
 }
 
 fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, String>) {
+    studio.doctor_busy = false;
     match result {
         Ok(diagnosis) => {
             studio.warning_signature = None;
+            studio.doctor_ran_at = Some(std::time::Instant::now());
             studio.preflight = Some(diagnosis.report);
             studio.gpus = diagnosis.gpus;
             studio.auto_gpu = diagnosis.auto_gpu;
@@ -897,6 +961,8 @@ fn preflight_input(
             cpu_vendor: facts.cpu_vendor,
             desktop_session: facts.desktop_session,
             windowed_vms,
+            hybrid_cpu: None,
+            whpx_reset_partition: None,
         },
         linux: LinuxInput {
             kernel_release: facts.kernel_release.clone(),
@@ -1874,6 +1940,7 @@ fn launch_vm(studio: &mut Studio) -> u64 {
     let outcome = match start_vm(studio) {
         Ok(()) => {
             studio.vm_launched = true;
+            studio.vm_started_at = Some(std::time::Instant::now());
             studio.vm_launch_error = None;
             studio.status = Notice::success("QEMU is running with the macOS installer attached.");
             studio.push_log("QEMU started with installer attached");

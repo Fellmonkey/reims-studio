@@ -5,7 +5,7 @@
 
 use iced::widget::{column, row, text};
 use iced::{Length, Theme};
-use reims_platform::{Finding, Level};
+use reims_platform::Level;
 use shadcn_iced::button as si_button;
 use shadcn_iced::prelude::{dialog, input};
 
@@ -138,27 +138,6 @@ pub fn finding_row<'a>(
         items.push(action);
     }
     column(items).spacing(tokens::GAP_XS).into()
-}
-
-/// Every finding as a [`finding_row`], with an optional action per entry.
-pub fn finding_list<'a>(
-    theme: &Theme,
-    findings: &[Finding],
-    action: impl Fn(&Finding) -> Option<Ui<'a>>,
-) -> Ui<'a> {
-    let rows: Vec<Ui<'a>> = findings
-        .iter()
-        .map(|finding| {
-            finding_row(
-                theme,
-                finding.code,
-                finding.level,
-                finding.message.clone(),
-                action(finding),
-            )
-        })
-        .collect();
-    column(rows).spacing(tokens::GAP_SM).into()
 }
 
 #[cfg(test)]

@@ -1,0 +1,262 @@
+//! Read-only VM screen preview over QMP.
+//!
+//! The launcher still does not own the VM lifecycle: `reims-ctl` starts and
+//! stops QEMU. This module only asks QEMU for a `screendump` and turns the PPM
+//! reply into an iced image handle. A failed capture leaves the last frame on
+//! screen instead of replacing the UI with an error.
+
+use std::fmt;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::time::Duration;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Screen dumps are shown in a small preview; downsampling keeps the per-tick
+/// copy under a megabyte and avoids repainting a 1920x1080 buffer.
+const MAX_FRAME_WIDTH: u32 = 640;
+
+/// One captured frame, ready for `iced::widget::image`.
+#[derive(Clone)]
+pub(crate) struct Frame {
+    /// Decoded RGBA pixels in an iced handle.
+    pub handle: iced::widget::image::Handle,
+    /// Width of the decoded frame.
+    pub width: u32,
+    /// Height of the decoded frame.
+    pub height: u32,
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Frame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Captures one frame from the VM's QMP port into `target`.
+///
+/// # Errors
+///
+/// Returns the connection, protocol or decode failure. All I/O has a timeout,
+/// so a busy QEMU can never block the UI thread.
+pub(crate) fn capture(port: u16, target: &Path) -> Result<Frame, String> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
+        .map_err(|error| format!("QMP is not answering: {error}"))?;
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .map_err(|error| format!("cannot set QMP timeout: {error}"))?;
+    stream
+        .set_write_timeout(Some(IO_TIMEOUT))
+        .map_err(|error| format!("cannot set QMP timeout: {error}"))?;
+    let mut reader = BufReader::new(stream);
+    // The greeting and any asynchronous events are skipped; we only wait for
+    // the reply to the command we just sent.
+    read_reply(&mut reader)?;
+    send(
+        &mut reader,
+        &serde_json::json!({ "execute": "qmp_capabilities" }),
+    )?;
+    expect_success(read_reply(&mut reader)?)?;
+    send(
+        &mut reader,
+        &serde_json::json!({
+            "execute": "screendump",
+            "arguments": { "filename": target.to_string_lossy() },
+        }),
+    )?;
+    expect_success(read_reply(&mut reader)?)?;
+    let bytes = std::fs::read(target).map_err(|error| format!("no screen dump: {error}"))?;
+    let frame = decode_ppm(&bytes, MAX_FRAME_WIDTH)?;
+    // The dump is a throwaway transport file; leaving stale PPMs in the
+    // portable folder would only confuse a later run.
+    let _ = std::fs::remove_file(target);
+    Ok(Frame {
+        handle: iced::widget::image::Handle::from_rgba(frame.width, frame.height, frame.pixels),
+        width: frame.width,
+        height: frame.height,
+    })
+}
+
+/// Writes one QMP command as a newline-delimited JSON object.
+fn send(reader: &mut BufReader<TcpStream>, command: &serde_json::Value) -> Result<(), String> {
+    let mut line = serde_json::to_string(command).map_err(|error| error.to_string())?;
+    line.push('\n');
+    reader
+        .get_mut()
+        .write_all(line.as_bytes())
+        .and_then(|()| reader.get_mut().flush())
+        .map_err(|error| format!("QMP write failed: {error}"))
+}
+
+/// Reads lines until a command reply arrives.
+fn read_reply(reader: &mut BufReader<TcpStream>) -> Result<serde_json::Value, String> {
+    loop {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("QMP read failed: {error}"))?;
+        if read == 0 {
+            return Err(String::from("QEMU closed the QMP connection"));
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&line).map_err(|error| format!("bad QMP reply: {error}"))?;
+        if value.get("return").is_some() || value.get("error").is_some() {
+            return Ok(value);
+        }
+    }
+}
+
+/// Turns a QMP error reply into the launcher's error text.
+fn expect_success(reply: serde_json::Value) -> Result<(), String> {
+    match reply.get("error") {
+        Some(error) => Err(format!("QMP rejected the command: {error}")),
+        None => Ok(()),
+    }
+}
+
+/// Decoded PPM pixels before they become an iced handle.
+#[derive(Debug, PartialEq, Eq)]
+struct RgbaFrame {
+    /// Width after downsampling.
+    width: u32,
+    /// Height after downsampling.
+    height: u32,
+    /// RGBA pixels, four bytes per pixel.
+    pixels: Vec<u8>,
+}
+
+/// Reads a binary P6 PPM and converts it to RGBA, never exceeding `max_width`.
+///
+/// QEMU writes a plain P6 header with an optional comment; anything else is
+/// rejected instead of being displayed as a corrupt frame.
+fn decode_ppm(input: &[u8], max_width: u32) -> Result<RgbaFrame, String> {
+    let mut cursor = 0usize;
+    let magic = header_token(input, &mut cursor)?;
+    if magic != b"P6" {
+        return Err(format!("unsupported screen dump format: {}", show(magic)));
+    }
+    let width = parse_header_number(header_token(input, &mut cursor)?)?;
+    let height = parse_header_number(header_token(input, &mut cursor)?)?;
+    let max_value = parse_header_number(header_token(input, &mut cursor)?)?;
+    if width == 0 || height == 0 || max_value != 255 {
+        return Err(String::from("invalid screen dump header"));
+    }
+    // The header token reader stops on the separator byte. PPM allows one
+    // whitespace byte between the header and the binary raster; tolerate the
+    // two-byte CRLF spelling as well.
+    if input.get(cursor) == Some(&b'\r') && input.get(cursor + 1) == Some(&b'\n') {
+        cursor += 2;
+    } else {
+        cursor += 1;
+    }
+    let needed = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| String::from("screen dump is too large"))?;
+    let raster = input
+        .get(cursor..cursor + needed)
+        .ok_or_else(|| String::from("truncated screen dump"))?;
+    let scale = (width / max_width).max(1);
+    let out_width = width / scale;
+    let out_height = height / scale;
+    let mut pixels = Vec::with_capacity((out_width * out_height * 4) as usize);
+    for y in 0..out_height {
+        for x in 0..out_width {
+            let source = (((y * scale * width) + (x * scale)) * 3) as usize;
+            pixels.extend_from_slice(&raster[source..source + 3]);
+            pixels.push(255);
+        }
+    }
+    Ok(RgbaFrame {
+        width: out_width,
+        height: out_height,
+        pixels,
+    })
+}
+
+/// Reads one whitespace-delimited header token, skipping PPM comments.
+fn header_token<'a>(input: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], String> {
+    loop {
+        while input.get(*cursor).is_some_and(u8::is_ascii_whitespace) {
+            *cursor += 1;
+        }
+        if input.get(*cursor) == Some(&b'#') {
+            while input.get(*cursor).is_some_and(|byte| *byte != b'\n') {
+                *cursor += 1;
+            }
+            continue;
+        }
+        let start = *cursor;
+        while input
+            .get(*cursor)
+            .is_some_and(|byte| !byte.is_ascii_whitespace())
+        {
+            *cursor += 1;
+        }
+        if start == *cursor {
+            return Err(String::from("truncated screen dump header"));
+        }
+        return Ok(&input[start..*cursor]);
+    }
+}
+
+fn parse_header_number(token: &[u8]) -> Result<u32, String> {
+    let text = std::str::from_utf8(token).map_err(|_| String::from("bad screen dump header"))?;
+    text.parse::<u32>()
+        .map_err(|_| format!("bad screen dump number: {text}"))
+}
+
+fn show(token: &[u8]) -> String {
+    String::from_utf8_lossy(token).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_a_tiny_ppm_to_rgba() {
+        let input = b"P6\n2 1\n255\n\x01\x02\x03\x04\x05\x06";
+        let frame = decode_ppm(input, 640).expect("frame");
+        assert_eq!(frame.width, 2);
+        assert_eq!(frame.height, 1);
+        assert_eq!(frame.pixels, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn comments_and_single_digit_max_value_are_accepted() {
+        let input = b"P6\n# generated by QEMU\n1 2\n255\n\x0a\x0b\x0c\x0d\x0e\x0f";
+        let frame = decode_ppm(input, 640).expect("frame");
+        assert_eq!((frame.width, frame.height), (1, 2));
+        assert_eq!(frame.pixels, vec![10, 11, 12, 255, 13, 14, 15, 255]);
+    }
+
+    #[test]
+    fn downsampling_uses_nearest_neighbour() {
+        let raster: Vec<u8> = (0..16).flat_map(|value| [value, value, value]).collect();
+        let mut input = b"P6\n4 4\n255\n".to_vec();
+        input.extend_from_slice(&raster);
+        let frame = decode_ppm(&input, 2).expect("frame");
+        assert_eq!((frame.width, frame.height), (2, 2));
+        assert_eq!(&frame.pixels[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&frame.pixels[4..8], &[2, 2, 2, 255]);
+        assert_eq!(&frame.pixels[8..12], &[8, 8, 8, 255]);
+    }
+
+    #[test]
+    fn rejects_bad_headers_and_truncated_rasters() {
+        assert!(decode_ppm(b"P3\n1 1\n255\n1", 640).is_err());
+        assert!(decode_ppm(b"P6\n0 1\n255\n", 640).is_err());
+        assert!(decode_ppm(b"P6\n1 1\n15\n\x01", 640).is_err());
+        assert!(decode_ppm(b"P6\n2 2\n255\n\x01\x02\x03", 640).is_err());
+    }
+}

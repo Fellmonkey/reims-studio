@@ -2,7 +2,7 @@
 
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::{Ui, format, tokens, widgets};
+use crate::ui::{Ui, format, tokens};
 use crate::{Message, Studio, warning_signature};
 use iced::Theme;
 use iced::widget::{checkbox, column, row};
@@ -54,7 +54,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .spacing(tokens::GAP_SM)
                 .into(),
             ];
-            items.push(widgets::finding_list(theme, &report.findings, |finding| {
+            let actions = |finding: &reims_platform::Finding| -> Option<Ui<'a>> {
                 let automatic = studio
                     .host_fixes
                     .iter()
@@ -74,7 +74,8 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 } else {
                     None
                 }
-            }));
+            };
+            items.push(crate::ui::doctor::panel(theme, report, &actions));
             if studio.restart_pending || studio.whpx_pending_reboot {
                 items.push(
                     shadcn_iced::button::button(if studio.restart_confirm {

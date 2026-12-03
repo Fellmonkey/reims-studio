@@ -26,8 +26,8 @@ pub const GAP_LG: f32 = 12.0;
 /// Gap between the navigation rail and the content column.
 pub const GAP_XL: f32 = 16.0;
 
-/// Width of the post-setup icon rail.
-pub const RAIL_W: f32 = 56.0;
+/// Width of the post-setup labelled navigation rail.
+pub const RAIL_W: f32 = 176.0;
 
 /// Width of the wizard's step sidebar.
 pub const SIDEBAR_W: f32 = 220.0;

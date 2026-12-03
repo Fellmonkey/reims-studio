@@ -696,6 +696,36 @@ fn dashboard_enables_only_the_actions_its_state_allows() {
 }
 
 #[test]
+fn telemetry_replies_reach_the_dashboard_state() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let metrics = HostMetrics {
+        total_memory_mib: 16_384,
+        available_memory_mib: 8_192,
+        logical_cpus: 8,
+        physical_cpus: Some(4),
+        cpu_usage_percent: 25,
+        volume_total_bytes: 500_000,
+        volume_free_bytes: 200_000,
+        volume_mount: String::from("C:\\"),
+        tracked_file_bytes: 10_000,
+    };
+    studio.metrics_busy = true;
+    let _ = update(&mut studio, Message::MetricsFetched(metrics.clone()));
+    assert!(!studio.metrics_busy);
+    assert_eq!(studio.host_metrics, Some(metrics));
+    assert_eq!(crate::ui::telemetry::meters(&studio).len(), 3);
+
+    studio.screen_busy = true;
+    let _ = update(
+        &mut studio,
+        Message::ScreenCaptured(Err(String::from("no QMP"))),
+    );
+    assert!(!studio.screen_busy);
+    assert_eq!(studio.screen_error.as_deref(), Some("no QMP"));
+}
+
+#[test]
 fn port_validation_names_the_offending_field() {
     assert_eq!(
         Ports::parse("not-a-port", "4444")

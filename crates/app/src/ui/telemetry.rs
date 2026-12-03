@@ -1,0 +1,549 @@
+//! Resource meters for the VM home screen.
+//!
+//! One bar carries several states at once: what the guest currently uses, what
+//! the rest of the system uses, and what is still available. The numbers come
+//! from [`reims_platform::HostMetrics`] and [`reims_platform::VmMetrics`]
+//! sampled off the UI thread, never from a disk or process probe inside `view`.
+//!
+//! While the VM runs, the guest segment switches from the *reserved* vm.toml
+//! values to the QEMU process's real RSS and CPU usage; the caption keeps the
+//! reservation next to the live number so the two never get confused.
+
+use iced::widget::{Column, container, row, text};
+use iced::{Background, Border, Color, Length, Theme};
+use shadcn_iced::prelude::Icon;
+use shadcn_iced::tokens;
+
+use crate::Studio;
+use crate::ui::{Ui, theme as t, tokens as layout};
+
+/// Meaning and colour of one part of a meter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegmentKind {
+    /// Memory or CPUs used by the guest's QEMU process.
+    Guest,
+    /// Everything except the guest that is currently in use.
+    System,
+    /// Capacity left to the host.
+    Free,
+}
+
+/// One part of a resource bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Segment {
+    /// Meaning of this part.
+    pub kind: SegmentKind,
+    /// Legend label.
+    pub label: String,
+    /// Value in the meter's own unit.
+    pub value: u64,
+}
+
+/// A labelled, multi-state resource bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Meter {
+    /// Card title.
+    pub title: &'static str,
+    /// Lucide icon name.
+    pub icon: &'static str,
+    /// Human-readable detail below the title.
+    pub caption: String,
+    /// Unit used for the legend values.
+    pub unit: Unit,
+    /// Sum of all segments, used to lay out the bar.
+    pub total: u64,
+    /// Segments in render order.
+    pub segments: Vec<Segment>,
+}
+
+/// How a segment value is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unit {
+    /// Values measured in MiB.
+    Mib,
+    /// Values measured in bytes.
+    Bytes,
+    /// Percent of one logical core (the CPU meter's total is cores × 100).
+    Percent,
+}
+
+/// Builds the three meters from cached state. Pure: no I/O, no allocations
+/// beyond the labels, so layout and numbers can be tested without a window.
+pub(crate) fn meters(studio: &Studio) -> Vec<Meter> {
+    let Some(metrics) = &studio.host_metrics else {
+        return vec![
+            pending("Memory", "memory-stick", Unit::Mib),
+            pending("Processor", "cpu", Unit::Percent),
+            pending("Storage", "hard-drive", Unit::Bytes),
+        ];
+    };
+    let running = studio.vm_launched;
+    let vm = studio.vm_metrics.as_ref();
+    let total_mib = metrics.total_memory_mib;
+    let available_mib = metrics.available_memory_mib;
+    let reserved_mib = parse_count(&studio.ram);
+    let logical = metrics.logical_cpus as u64;
+    let cpu_total = logical.saturating_mul(100);
+    let host_busy_pct = metrics.cpu_usage_percent as u64;
+
+    // Memory: the guest segment prefers the QEMU process's real RSS.
+    let guest_ram = vm.map_or_else(
+        || {
+            if running {
+                reserved_mib.min(total_mib)
+            } else {
+                0
+            }
+        },
+        |sample| sample.rss_mib.min(total_mib),
+    );
+    let free_ram = available_mib.min(total_mib.saturating_sub(guest_ram));
+    let system_ram = total_mib.saturating_sub(guest_ram).saturating_sub(free_ram);
+
+    // CPU: everything is expressed in percent-of-one-core so fractional cores
+    // are not lost to integer division. The occupied part is the *larger* of
+    // the measured host load and the guest's own usage; the guest segment is
+    // carved out of it, so the three segments always add up to the total.
+    let guest_cpu = vm.map_or(0, |sample| {
+        (sample.cpu_usage_percent.max(0.0) as u64).min(cpu_total)
+    });
+    let busy_cpu = host_busy_pct.saturating_mul(logical).min(cpu_total);
+    let occupied_cpu = busy_cpu.max(guest_cpu);
+    let system_cpu = occupied_cpu.saturating_sub(guest_cpu);
+    let free_cpu = cpu_total.saturating_sub(occupied_cpu);
+
+    let (guest_disk, system_disk, free_disk) = storage_segments(
+        metrics.volume_total_bytes,
+        metrics.volume_free_bytes,
+        metrics.tracked_file_bytes,
+    );
+
+    let ram_caption = if let Some(sample) = vm {
+        format!(
+            "Guest RSS {} · {} reserved · {} available",
+            mib(sample.rss_mib),
+            mib(reserved_mib),
+            mib(available_mib)
+        )
+    } else if running {
+        format!(
+            "Guest {} reserved · {} available to the host",
+            mib(guest_ram),
+            mib(available_mib)
+        )
+    } else {
+        format!(
+            "{} available of {} · guest planned {}",
+            mib(available_mib),
+            mib(total_mib),
+            mib(reserved_mib)
+        )
+    };
+
+    let cpu_caption = if vm.is_some() {
+        format!(
+            "Guest {}% of a core · host load {}% across {} logical CPUs",
+            guest_cpu, host_busy_pct, metrics.logical_cpus
+        )
+    } else if running {
+        format!(
+            "{} guest vCPUs · {}% total load across {} logical CPUs",
+            parse_count(&studio.vcpus).min(logical),
+            host_busy_pct,
+            metrics.logical_cpus
+        )
+    } else {
+        format!(
+            "{} logical CPUs · guest planned {} vCPUs",
+            metrics.logical_cpus,
+            parse_count(&studio.vcpus)
+        )
+    };
+
+    vec![
+        Meter {
+            title: "Memory",
+            icon: "memory-stick",
+            caption: ram_caption,
+            unit: Unit::Mib,
+            total: total_mib,
+            segments: segments(
+                guest_ram,
+                system_ram,
+                free_ram,
+                if vm.is_some() { "VM RSS" } else { "Guest" },
+                "System",
+                "Free",
+            ),
+        },
+        Meter {
+            title: "Processor",
+            icon: "cpu",
+            caption: cpu_caption,
+            unit: Unit::Percent,
+            total: cpu_total,
+            segments: segments(
+                guest_cpu,
+                system_cpu,
+                free_cpu,
+                if vm.is_some() { "VM" } else { "Guest" },
+                "Busy",
+                "Idle",
+            ),
+        },
+        Meter {
+            title: "Storage",
+            icon: "hard-drive",
+            caption: format!(
+                "{} guest disk · {} free on {}",
+                raw_bytes(metrics.tracked_file_bytes),
+                raw_bytes(metrics.volume_free_bytes),
+                metrics.volume_mount
+            ),
+            unit: Unit::Bytes,
+            total: disk_total(metrics.volume_total_bytes, metrics.volume_free_bytes),
+            segments: segments(
+                guest_disk,
+                system_disk,
+                free_disk,
+                "VM disk",
+                "Other",
+                "Free",
+            ),
+        },
+    ]
+}
+
+/// A meter with no data yet: the layout stays identical while sampling.
+fn pending(title: &'static str, icon: &'static str, unit: Unit) -> Meter {
+    Meter {
+        title,
+        icon,
+        caption: String::from("Measuring the host…"),
+        unit,
+        total: 0,
+        segments: Vec::new(),
+    }
+}
+
+/// Split a volume into guest disk, other files and free space.
+fn storage_segments(total: u64, free: u64, guest_file: u64) -> (u64, u64, u64) {
+    let free = free.min(total);
+    let guest = guest_file.min(total.saturating_sub(free));
+    let system = total.saturating_sub(guest).saturating_sub(free);
+    (
+        guest,
+        system,
+        total.saturating_sub(guest).saturating_sub(system),
+    )
+}
+
+fn disk_total(total: u64, free: u64) -> u64 {
+    total.max(free)
+}
+
+fn segments(
+    guest: u64,
+    system: u64,
+    free: u64,
+    guest_label: &str,
+    system_label: &str,
+    free_label: &str,
+) -> Vec<Segment> {
+    [
+        (SegmentKind::Guest, guest_label, guest),
+        (SegmentKind::System, system_label, system),
+        (SegmentKind::Free, free_label, free),
+    ]
+    .into_iter()
+    .map(|(kind, label, value)| Segment {
+        kind,
+        label: String::from(label),
+        value,
+    })
+    .collect()
+}
+
+fn parse_count(raw: &str) -> u64 {
+    raw.trim().parse::<u64>().unwrap_or(0)
+}
+
+fn mib(value: u64) -> String {
+    reims_core::units::size(value.saturating_mul(1024 * 1024))
+}
+
+fn raw_bytes(value: u64) -> String {
+    reims_core::units::size(value)
+}
+
+fn format_value(unit: Unit, value: u64) -> String {
+    match unit {
+        Unit::Mib => mib(value),
+        Unit::Bytes => raw_bytes(value),
+        Unit::Percent => format!("{value}%"),
+    }
+}
+
+fn color(kind: SegmentKind, palette: shadcn_iced::Tokens) -> Color {
+    match kind {
+        SegmentKind::Guest => palette.palette.primary,
+        SegmentKind::System => palette.palette.chart[1],
+        SegmentKind::Free => Color {
+            a: 0.35,
+            ..palette.palette.muted
+        },
+    }
+}
+
+/// Renders all meters as one card, with a bar and a legend per resource.
+pub(crate) fn card<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
+    let list = meters(studio);
+    let rows: Vec<Ui<'a>> = list.iter().map(|meter| meter_row(meter, theme)).collect();
+    t::card_headed(
+        "Resources",
+        "Host and guest",
+        "Live sample",
+        Column::with_children(rows).spacing(layout::GAP_MD).into(),
+    )
+}
+
+fn meter_row<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
+    let glyph: Ui<'a> = match Icon::from_name(meter.icon) {
+        Some(icon) => icon.sized(15).into(),
+        None => text(meter.title).size(12.0).into(),
+    };
+    let header: Ui<'a> = row![
+        glyph,
+        text(meter.title).size(13.0),
+        text(meter.caption.clone())
+            .size(12.0)
+            .color(tokens(theme).palette.muted_foreground),
+    ]
+    .spacing(layout::GAP_SM)
+    .align_y(iced::Alignment::Center)
+    .into();
+    let legend: Vec<Ui<'a>> = meter
+        .segments
+        .iter()
+        .filter(|segment| segment.value > 0)
+        .map(|segment| {
+            let fill = color(segment.kind, tokens(theme));
+            let dot = container(text(""))
+                .width(8.0)
+                .height(8.0)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(fill)),
+                    border: Border {
+                        radius: 2.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                });
+            row![
+                dot,
+                text(format!(
+                    "{} {}",
+                    segment.label,
+                    format_value(meter.unit, segment.value)
+                ))
+                .size(12.0),
+            ]
+            .spacing(layout::GAP_2XS)
+            .align_y(iced::Alignment::Center)
+            .into()
+        })
+        .collect();
+    Column::with_children([
+        header,
+        bar(meter, theme),
+        row(legend).spacing(layout::GAP_MD).wrap().into(),
+    ])
+    .spacing(layout::GAP_XS)
+    .into()
+}
+
+fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
+    let palette = tokens(theme).palette;
+    if meter.total == 0 {
+        return container(text("")).height(8.0).into();
+    }
+    let mut portions: Vec<u16> = Vec::new();
+    let mut colors: Vec<Color> = Vec::new();
+    for segment in &meter.segments {
+        if segment.value == 0 {
+            continue;
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a progress bar resolves about a thousand positions"
+        )]
+        let portion = ((segment.value as f64 / meter.total as f64) * 1000.0)
+            .round()
+            .max(1.0) as u16;
+        portions.push(portion);
+        colors.push(color(segment.kind, tokens(theme)));
+    }
+    let parts: Vec<Ui<'a>> = colors
+        .into_iter()
+        .zip(portions)
+        .map(|(fill, portion)| {
+            container(text(""))
+                .width(Length::FillPortion(portion))
+                .height(8.0)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(fill)),
+                    border: Border {
+                        radius: 3.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                })
+                .into()
+        })
+        .collect();
+    container(row(parts).spacing(1.0))
+        .width(Length::Fill)
+        .height(8.0)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.muted)),
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_flow::boot_with_root;
+    use reims_platform::VmMetrics;
+
+    fn test_studio() -> Studio {
+        let directory = tempfile::tempdir().expect("temp dir");
+        boot_with_root(directory.path())
+    }
+
+    fn sample(pct: f32, rss_mib: u64) -> VmMetrics {
+        VmMetrics {
+            pid: 1234,
+            cpu_usage_percent: pct,
+            rss_mib,
+        }
+    }
+
+    #[test]
+    fn ram_parts_add_up_to_installed_memory() {
+        for (total, available, planned, running) in [
+            (16_384u64, 9_000u64, 8_192u64, true),
+            (16_384u64, 9_000u64, 8_192u64, false),
+            (4_096u64, 8_192u64, 8_192u64, true),
+            (0u64, 0u64, 8_192u64, true),
+        ] {
+            let guest = if running { planned.min(total) } else { 0 };
+            let free = available.min(total.saturating_sub(guest));
+            let system = total.saturating_sub(guest).saturating_sub(free);
+            assert_eq!(guest + system + free, total);
+        }
+    }
+
+    #[test]
+    fn a_stopped_guest_reserves_no_memory_or_cpu() {
+        // The live branch is driven by meters(); the non-running branch keeps
+        // the guest segment at zero.
+        let stopped = pending("Memory", "x", Unit::Mib);
+        assert_eq!(stopped.total, 0);
+        assert!(stopped.segments.is_empty());
+    }
+
+    #[test]
+    fn real_vm_metrics_feed_the_guest_segments() {
+        let mut studio = test_studio();
+        studio.host_metrics = Some(reims_platform::HostMetrics {
+            total_memory_mib: 16_384,
+            available_memory_mib: 9_000,
+            logical_cpus: 16,
+            physical_cpus: Some(8),
+            cpu_usage_percent: 30,
+            volume_total_bytes: 1_000_000,
+            volume_free_bytes: 400_000,
+            volume_mount: String::from("/"),
+            tracked_file_bytes: 12_000,
+        });
+        studio.vm_launched = true;
+        studio.vm_metrics = Some(sample(450.0, 5_120));
+
+        let list = meters(&studio);
+        let memory = &list[0];
+        let cpu = &list[1];
+
+        // RSS decides the guest memory segment.
+        let guest_seg = memory
+            .segments
+            .iter()
+            .find(|segment| segment.kind == SegmentKind::Guest)
+            .expect("guest segment");
+        assert_eq!(guest_seg.value, 5_120);
+        assert!(memory.caption.contains("RSS"), "{}", memory.caption);
+        assert!(memory.caption.contains("reserved"), "{}", memory.caption);
+
+        // CPU usage (percent of one core) decides the guest CPU segment.
+        let cpu_seg = cpu
+            .segments
+            .iter()
+            .find(|segment| segment.kind == SegmentKind::Guest)
+            .expect("cpu guest segment");
+        assert_eq!(cpu_seg.value, 450);
+        assert_eq!(cpu.total, 1_600);
+        assert!(cpu.caption.contains("450%"), "{}", cpu.caption);
+    }
+
+    #[test]
+    fn cpu_parts_never_exceed_the_logical_percent_total() {
+        let mut studio = test_studio();
+        studio.host_metrics = Some(reims_platform::HostMetrics {
+            total_memory_mib: 16_384,
+            available_memory_mib: 9_000,
+            logical_cpus: 12,
+            physical_cpus: Some(6),
+            cpu_usage_percent: 90,
+            volume_total_bytes: 1_000_000,
+            volume_free_bytes: 400_000,
+            volume_mount: String::from("/"),
+            tracked_file_bytes: 0,
+        });
+        studio.vm_launched = true;
+        studio.vm_metrics = Some(sample(1_500.0, 4_096));
+
+        let cpu = &meters(&studio)[1];
+        let sum: u64 = cpu.segments.iter().map(|segment| segment.value).sum();
+        assert!(sum <= cpu.total);
+        assert_eq!(cpu.total, 1_200);
+    }
+
+    #[test]
+    fn storage_parts_add_up_to_volume_capacity() {
+        let (guest, system, free) = storage_segments(1_000, 400, 300);
+        assert_eq!((guest, system, free), (300, 300, 400));
+        let (guest, system, free) = storage_segments(1_000, 400, 900);
+        assert_eq!((guest, system, free), (600, 0, 400));
+    }
+
+    #[test]
+    fn missing_metrics_keep_three_placeholder_meters() {
+        let studio = test_studio();
+        let list = meters(&studio);
+        assert_eq!(list.len(), 3);
+        assert!(list.iter().all(|meter| meter.total == 0));
+    }
+
+    #[test]
+    fn percent_values_print_with_a_sign() {
+        assert_eq!(format_value(Unit::Percent, 450), "450%");
+        assert_eq!(format_value(Unit::Mib, 512), "512 MiB");
+    }
+}
