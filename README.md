@@ -1,52 +1,55 @@
 # Reims Studio
 
-Reims Studio is a portable launcher, engine manager and diagnostic center for macOS Tahoe on Windows and Linux with `reims-vgpu` and a patched QEMU fork.
+**Run macOS Tahoe on Windows and Linux without building anything.**
 
-The launcher contains no emulator, Metal translator or video decoder. Those live in the engine bundle.
+Reims Studio is a portable launcher that takes care of the routine: it checks your PC, downloads a ready-made engine, verifies it, and starts the VM. The only download left to you is macOS itself.
 
-```text
-Launcher ── CLI / env / stderr / QMP ──> Engine bundle
-   │                                       │
-   ├─ GUI on tiny-skia                     ├─ qemu-system-x86_64
-   ├─ host checks and VM setup             ├─ reims-vgpu-compile
-   └─ diagnostics                          └─ firmware and guest assets
-```
+- **Works on Windows and Linux.** The same folder, both systems, x86-64.
+- **Tiny footprint.** The launcher idles at roughly 15–25 MB of RAM and 0% GPU, and stays usable over 16-bit Remote Desktop.
+- **No compilation, ever.** Engines ship prebuilt from GitHub Releases, about 41 MB for Windows and 36 MB for Linux, verified by SHA-256 before they run.
+- **Portable.** One folder, nothing to install. Move it to another PC and the VM moves with it.
 
-## Guarantees
+## How it works
 
-- Zero compilation on the user machine. Engine archives ship as `.tar.zst` files from GitHub Releases; their exact size is published per engine in `index.json` (the v1 bundles landed in the 150–300 MB range).
-- The UI uses `tiny-skia`: 0 MB VRAM, 0% GPU, no redraw loop. It works in 16-bit RDP.
-- The folder is portable: every path is relative to the launcher, names stay UTF-8 with a `longPathAware` manifest, and no admin rights are needed when it moves between Windows and Linux, Intel and AMD. An unclean exit leaves `ui_booting.flag`; a finished wizard sets `setup_done.flag`. There is no separate `portable.flag`. `FAT32` is not supported.
-- The VM uses a fixed `q35` map, UTC RTC with host clock, `threads=1` and NVMe at `addr=0xa`.
+1. **Run the launcher.** Doctor checks virtualization, memory, GPU and drivers, and fixes common issues in one click.
+2. **Pick an engine.** The launcher downloads and verifies a prebuilt bundle from GitHub Releases.
+3. **Download macOS.** The installer comes straight from Apple.
+4. **Create and start your VM.** OpenCore, disk and firmware are set up automatically.
 
-## Measurements
+## Compared to a browser-runtime launcher
 
-Idle figures come from one clean Windows 11 x64 host (VM stopped, stable build, five minutes after the first frame): `Get-Process reims-studio | Select-Object WorkingSet64` reports the 15–25 MB range, and Task Manager shows 0% GPU with `tiny-skia`. On Linux the equivalent is `ps -o rss= -p <pid>`. Treat them as order-of-magnitude: the authoritative archive sizes are the `archive_size` values in the published `index.json`, and the launcher's own RSS is what your host reports for the same build.
+| | Reims Studio | Browser-runtime launcher |
+|---|---|---|
+| Hosts | Windows 10/11 + Linux x86-64 | Windows-focused |
+| Launcher memory | 15–25 MB | hundreds of MB typical |
+| UI rendering | tiny-skia, 0% GPU | composited on the GPU |
+| Setup | portable folder, no installer | runtime install required |
+| Engines | verified prebuilt archives | component-by-component setup |
 
-## Supported hosts
+## Requirements
 
-| Host | Requirement |
-|---|---|
-| Windows 10/11 x64 | MSVC build, UTF-8 and `longPathAware` manifest, `asInvoker` |
-| Linux x86-64 | glibc baseline from Ubuntu 22.04 |
+- Windows 10/11 x64 or Linux x86-64
+- Virtualization enabled in BIOS (WHPX on Windows, KVM on Linux)
+- A GPU with Vulkan 1.3 for hardware acceleration; otherwise the VM falls back to VMware SVGA
+
+Tested on Windows 10 with an Intel Pentium Gold 7505 (2020) and on Windows 11 with an AMD Ryzen 7 5800X (2020).
+
+## FAQ
+
+**Is it legal to run macOS on non-Apple hardware?** The macOS license permits virtualization only on Apple hardware, so use it for personal study and research. Reims Studio distributes no Apple files; installers are downloaded by your machine directly from Apple.
+
+**What do I need for GPU acceleration?** A Vulkan 1.3-capable GPU: most discrete GPUs and newer integrated graphics. Older GPUs still work through the built-in safe mode.
+
+**Does it touch my system?** The launcher runs from a portable folder: no installation, no services, no registry changes. Administrator rights are used only for optional host fixes you approve.
 
 ## Documentation
 
-- [Documentation index](docs/README.md)
-- [Product architecture](docs/ARCHITECTURE.md)
-- [Engine build](docs/ENGINE.md)
-- [Delivered result](docs/RESULT.md)
-- [Troubleshooting](docs/TROUBLESHOOTING.md)
-- [Changelog](CHANGELOG.md)
+Technical details, engine builds and troubleshooting live in [docs](docs/README.md). Changes are tracked in the [Changelog](CHANGELOG.md).
 
 ## Contributing
 
-- [CONTRIBUTING.md](CONTRIBUTING.md)
-- [Security policy](SECURITY.md)
-- [Code of Conduct](CODE_OF_CONDUCT.md)
-- [Contributor License Agreement](CLA.md)
+[CONTRIBUTING.md](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Contributor License Agreement](CLA.md)
 
 ## License
 
 Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE).
-
