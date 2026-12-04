@@ -66,7 +66,11 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 let mut accordion = shadcn_iced::accordion::accordion();
                 for entry in entries {
                     accordion = accordion.item(
-                        format!("{} · {}", entry.sha, entry.date),
+                        format!(
+                            "{} · {}",
+                            catalog::short_sha(&entry.sha),
+                            catalog::human_date(&entry.date)
+                        ),
                         column![text(entry.subject).size(13.0), text(entry.body).size(12.0)]
                             .spacing(tokens::GAP_XS),
                     );
@@ -84,18 +88,46 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         format::bytes(engine.archive_size)
                     )
                 ),
-                t::muted(
-                    theme,
-                    format!(
-                        "Built {} · source {} · QEMU {}",
-                        engine.built_at.as_deref().unwrap_or("unknown"),
-                        engine.source_revision.as_deref().unwrap_or("unknown"),
-                        engine.qemu_revision.as_deref().unwrap_or("unknown")
-                    )
-                ),
-                format::maybe(summary_view),
-                t::muted(theme, "Commit history"),
-                changelog_view,
+                row![
+                    column![
+                        format::maybe(
+                            engine.built_at.as_deref().map(|built| {
+                                widgets::kv(theme, "Built", catalog::human_date(built))
+                            })
+                        ),
+                        format::maybe(
+                            engine.source_revision.as_deref().map(|revision| {
+                                copy_kv(
+                                    theme,
+                                    "Source commit",
+                                    catalog::short_sha(revision),
+                                    revision.to_owned(),
+                                )
+                            })
+                        ),
+                        format::maybe(
+                            engine.qemu_revision.as_deref().map(|revision| {
+                                copy_kv(
+                                    theme,
+                                    "QEMU commit",
+                                    catalog::short_sha(revision),
+                                    revision.to_owned(),
+                                )
+                            })
+                        ),
+                        format::maybe(summary_view),
+                    ]
+                    .spacing(tokens::GAP_SM)
+                    .width(Length::FillPortion(2)),
+                    column![
+                        t::muted(theme, "Commit history"),
+                        changelog_view,
+                    ]
+                    .spacing(tokens::GAP_XS)
+                    .width(Length::FillPortion(3)),
+                ]
+                .spacing(tokens::GAP_LG)
+                .height(Length::Fill),
                 row![
                     install_control,
                     t::secondary("Copy download URL", Message::CopyEngineUrl),
@@ -131,4 +163,19 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .spacing(tokens::GAP_LG)
         .into(),
     )
+}
+
+/// A metadata row with a copy button next to its muted label.
+fn copy_kv<'a>(
+    theme: &'a Theme,
+    label: &'static str,
+    value: String,
+    copy_value: String,
+) -> Ui<'a> {
+    row![
+        widgets::kv(theme, label, value),
+        t::secondary("Copy", Message::CopyText(copy_value)),
+    ]
+    .spacing(tokens::GAP_SM)
+    .into()
 }

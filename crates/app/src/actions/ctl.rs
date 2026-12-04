@@ -13,7 +13,7 @@ use reims_engine_mgr::{Tool, engine_dir, tool};
 
 use crate::error::{AppError, AppResult};
 use crate::output::{combined, stderr, stdout};
-use crate::{InstallerKind, Studio, bundle_ovmf_code};
+use crate::{Studio, bundle_ovmf_code};
 
 /// Which `reims-ctl` reply a background result belongs to.
 ///
@@ -201,7 +201,12 @@ impl CtlClient {
     ///
     /// Returns the first failing step: registry cleanup, firmware copy,
     /// `reims-ctl create` or the follow-up `reims-ctl set` for the ROM path.
-    pub(crate) fn register(&self, config: &VmConfig, studio: &Studio) -> AppResult<()> {
+    pub(crate) fn register(
+        &self,
+        config: &VmConfig,
+        offline: bool,
+        gpu_select: &str,
+    ) -> AppResult<()> {
         self.ensure_bin()?;
         let vm_dir = self.root.join("vms").join(&config.name);
         let ctl_dir = ctl_vm_dir(&self.root, &config.name);
@@ -248,7 +253,7 @@ impl CtlClient {
                 "--audio",
                 "true",
                 "--network",
-                if studio.installer_kind == InstallerKind::Offline {
+                if offline {
                     // Upstream: an offline installer must not fetch a second
                     // copy of the release while it installs.
                     "false"
@@ -256,8 +261,8 @@ impl CtlClient {
                     "true"
                 },
             ]);
-        if !studio.gpu_select.trim().is_empty() {
-            command.arg("--gpu").arg(studio.gpu_select.trim());
+        if !gpu_select.trim().is_empty() {
+            command.arg("--gpu").arg(gpu_select.trim());
         }
         let output = command
             .output()

@@ -47,7 +47,7 @@ The VM disk can be rolled back with a snapshot. A snapshot covers `disk.qcow2` o
 
 ## Recovery checklist will not go away
 
-After the VM disk is created the wizard shows the mandatory Recovery steps (erase the largest `QEMU HARDDISK Media` as APFS, then reinstall macOS). The wizard stays on that step until you acknowledge it; this is intentional, not a stuck button.
+After the VM is created the wizard shows the mandatory Recovery steps on the same Configure step (erase the largest `QEMU HARDDISK Media` as APFS, then reinstall macOS). The wizard stays there until you press **Continue to macOS installer**; this is intentional, not a stuck button.
 
 ## Missing DLL or GLIBC error
 

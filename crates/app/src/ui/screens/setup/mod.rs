@@ -4,13 +4,11 @@
 //! the dispatch to one section module per [`SetupStep`]. Every section lives in
 //! its own file and only renders its card.
 
+pub(crate) mod configure;
 pub(crate) mod doctor;
 mod engine;
 mod install;
-mod macos;
 mod rail;
-mod summary;
-mod vm;
 mod welcome;
 
 use crate::ui::theme as t;
@@ -27,11 +25,10 @@ pub(crate) const RECOVERY_NOTE: &str = "The locked 2.5 GB macOS Base System is t
 pub(crate) fn forward_label(step: SetupStep, vm_created: bool) -> &'static str {
     match step {
         SetupStep::Welcome => "Run checks",
-        SetupStep::Doctor | SetupStep::Engine | SetupStep::MacOs => "Continue",
-        SetupStep::Vm if vm_created => "Continue to macOS installer",
-        SetupStep::Vm => "Create VM and continue",
-        SetupStep::Install => "Review summary",
-        SetupStep::Summary => "Open dashboard",
+        SetupStep::Doctor | SetupStep::Engine => "Continue",
+        SetupStep::Configure if vm_created => "Continue to macOS installer",
+        SetupStep::Configure => "Create VM and continue",
+        SetupStep::Install => "Open dashboard",
     }
 }
 
@@ -60,10 +57,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
         SetupStep::Welcome => welcome::view(studio, theme),
         SetupStep::Doctor => doctor::view(studio, theme),
         SetupStep::Engine => engine::view(studio, theme),
-        SetupStep::MacOs => macos::view(studio, theme),
-        SetupStep::Vm => vm::view(studio, theme),
+        SetupStep::Configure => configure::view(studio, theme),
         SetupStep::Install => install::view(studio, theme),
-        SetupStep::Summary => summary::view(studio, theme),
     };
 
     let body = container(body).width(Length::Fill).height(Length::Fill);
@@ -73,8 +68,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
     if step.previous().is_some() {
         controls.push(t::secondary("Back", Message::SetupBack));
     }
-    if step == SetupStep::Summary {
-        controls.push(t::primary("Open dashboard", Message::FinishSetup));
+    if step == SetupStep::Install {
+        controls.push(t::primary_enabled("Open dashboard", allowed.then_some(Message::FinishSetup)));
         controls.push(t::secondary("Settings", Message::Stage(Page::Settings)));
     } else {
         controls.push(t::primary_enabled(
@@ -122,21 +117,19 @@ mod tests {
             (SetupStep::Welcome, "Run checks"),
             (SetupStep::Doctor, "Continue"),
             (SetupStep::Engine, "Continue"),
-            (SetupStep::MacOs, "Continue"),
-            (SetupStep::Vm, "Create VM and continue"),
-            (SetupStep::Install, "Review summary"),
-            (SetupStep::Summary, "Open dashboard"),
+            (SetupStep::Configure, "Create VM and continue"),
+            (SetupStep::Install, "Open dashboard"),
         ];
         for (step, label) in cases {
             assert_eq!(forward_label(step, false), label, "{step:?}");
         }
         assert_eq!(
-            forward_label(SetupStep::Vm, true),
+            forward_label(SetupStep::Configure, true),
             "Continue to macOS installer"
         );
-        // Only the VM step reacts to an existing VM; the others are stable.
+        // Only the Configure step reacts to an existing VM; the others are stable.
         for (step, label) in cases {
-            if step != SetupStep::Vm {
+            if step != SetupStep::Configure {
                 assert_eq!(forward_label(step, true), label, "{step:?}");
             }
         }

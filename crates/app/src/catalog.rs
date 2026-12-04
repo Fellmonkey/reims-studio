@@ -162,15 +162,55 @@ fn host_engines(index: EngineIndex) -> Result<Vec<EngineRelease>, String> {
     Ok(engines)
 }
 
+/// Human label for the current host OS, shown in engine picker lines.
+fn host_os_label() -> &'static str {
+    match HostOs::current() {
+        HostOs::Windows => "Windows x64",
+        HostOs::Linux => "Linux x64",
+    }
+}
+
 /// Returns the compact one-line label used by the engine picker.
 pub fn line(engine: &EngineRelease) -> String {
     format!(
-        "{}  ·  {}  ·  {}  ·  macOS {}",
+        "{}  ·  {}  ·  {}  ·  {}  ·  macOS {}",
         engine.engine_id,
+        host_os_label(),
         engine.channel,
         size(engine.archive_size),
         engine.supported_macos_range
     )
+}
+
+/// Formats an ISO-8601 timestamp into a short human date: `2026-11-27T...`
+/// becomes `27 Nov 2026`. Unparseable input is returned unchanged.
+pub fn human_date(iso: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let date = iso.split('T').next().unwrap_or(iso);
+    let mut parts = date.split('-');
+    let year = parts.next().unwrap_or("");
+    let month = parts.next().unwrap_or("");
+    let day = parts.next().unwrap_or("");
+    match month.parse::<usize>() {
+        Ok(index) if (1..=12).contains(&index) => {
+            format!("{} {} {}", day, MONTHS[index - 1], year)
+        }
+        _ => date.to_owned(),
+    }
+}
+
+/// Shortens a commit SHA for display: the first eight characters plus an
+/// ellipsis, matching the compact copy chips of the engine detail card.
+pub fn short_sha(sha: &str) -> String {
+    let count = sha.chars().count();
+    if count <= 8 {
+        sha.to_owned()
+    } else {
+        let head: String = sha.chars().take(8).collect();
+        format!("{head}…")
+    }
 }
 
 /// One commit entry parsed from the generated changelog Markdown.

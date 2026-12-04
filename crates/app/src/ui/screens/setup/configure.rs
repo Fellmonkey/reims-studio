@@ -1,0 +1,328 @@
+//! Configure step: macOS version, installer source and VM sizing.
+//!
+//! The recommended values come from the last Doctor run: the RAM slider is
+//! bounded by the host's free memory and the vCPU slider by its logical
+//! processors. When Doctor has not run yet (or a probe failed), conservative
+//! defaults stand in so the step still works.
+
+use crate::ui::theme as t;
+use crate::ui::widgets::field;
+use crate::ui::{Ui, format, tokens, widgets};
+use crate::{Field, InstallerKind, Message, Studio, catalog, selected};
+use iced::widget::{column, row, slider, text};
+use iced::{Length, Theme};
+use reims_core::prelude::EngineRelease;
+
+/// Minimum guest RAM, in MiB; below this macOS refuses to feel usable.
+const MIN_RAM_MIB: u64 = 2048;
+/// Headroom kept for the host when the RAM slider hits its maximum.
+const RAM_HEADROOM_MIB: u64 = 2048;
+/// Recommended guest RAM: macOS stays comfortable at 8 GiB with headroom.
+const RECOMMENDED_RAM_MIB: u64 = 8 * 1024;
+/// Share of the available memory recommended when the host has under 8 GiB.
+const LOW_MEMORY_NUMERATOR: u64 = 3;
+const LOW_MEMORY_DENOMINATOR: u64 = 4;
+/// Standard vCPU recommendation cap, in physical cores.
+const RECOMMENDED_VCPUS_CAP: usize = 8;
+/// Fallback logical processors when no Doctor probe ran yet.
+const FALLBACK_LOGICAL_CPUS: usize = 4;
+/// Fallback physical cores when no Doctor probe ran yet.
+const FALLBACK_PHYSICAL_CPUS: usize = 2;
+/// Fallback free host memory when no Doctor probe ran yet.
+const FALLBACK_AVAILABLE_MIB: u64 = 16 * 1024;
+
+/// Standard guest resolutions, newest first in display order.
+const RESOLUTIONS: [&str; 5] = [
+    "3840x2160",
+    "2560x1440",
+    "1920x1080",
+    "1366x768",
+    "1280x720",
+];
+
+const DEFAULT_RESOLUTION: &str = "1920x1080";
+
+/// Renders the guest configuration card.
+pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let engine = selected(studio);
+    let macos_select = macos_select(studio, engine, theme);
+    let installer_tabs = widgets::enum_tabs(
+        &["Online", "Offline", "Custom image"],
+        studio.installer_kind,
+        |index| match index {
+            0 => InstallerKind::Online,
+            1 => InstallerKind::Offline,
+            _ => InstallerKind::Custom,
+        },
+        Message::InstallerKind,
+    );
+    let ram = ram_slider(studio, theme);
+    let cpus = cpu_slider(studio, theme);
+    let resolution = resolution_picker(studio, theme);
+
+    let mut body = column![
+        field("Name", &studio.vm_name, "vm name", |value| {
+            Message::Edit(Field::VmName, value)
+        }),
+        t::body(theme, "Which macOS version will you install?"),
+        macos_select,
+        t::body(theme, "Installer source"),
+        installer_tabs,
+        t::muted(
+            theme,
+            match studio.installer_kind {
+                InstallerKind::Online => String::from(
+                    "Downloads Apple's recovery image (~1 GB). The newest macOS release is downloaded during installation.",
+                ),
+                InstallerKind::Offline => format!(
+                    "Downloads the FULL installer for macOS {} (13-20 GB) so the VM installs without a network. The image stays in the portable folder.",
+                    studio.macos_version
+                ),
+                InstallerKind::Custom => String::from(
+                    "Uses an image you already have. Nothing is downloaded: give a DMG or raw image path below.",
+                ),
+            }
+        ),
+        format::maybe((studio.installer_kind == InstallerKind::Custom).then(|| {
+            field(
+                "Image path",
+                &studio.installer_source,
+                "C:\\path\\to\\installer.dmg",
+                |value| Message::Edit(Field::InstallerSource, value),
+            )
+        })),
+        t::divider(),
+        ram,
+        cpus,
+        resolution,
+    ]
+    .spacing(tokens::GAP_MD);
+
+    if studio.vm_created {
+        body = body
+            .push(t::body(theme, "VM created. What to do in macOS Recovery:"))
+            .push(t::body(theme, super::RECOVERY_STEPS))
+            .push(t::muted(theme, super::RECOVERY_NOTE));
+    }
+    t::card_headed("Guest", "Configure the VM", "Defaults work", body.into())
+}
+
+/// macOS version select whose options come from the selected engine.
+fn macos_select<'a>(
+    studio: &'a Studio,
+    engine: Option<&EngineRelease>,
+    theme: &'a Theme,
+) -> Ui<'a> {
+    let mut select = shadcn_iced::select::select(
+        Some(studio.macos_version.clone()),
+        |value| Message::Edit(Field::MacVersion, value),
+    )
+    .placeholder("Select macOS version")
+    .label("Version");
+    let mut added = 0;
+    for version in ["26.4", "26.5", "27.0", "27.1", "27.2"] {
+        if engine.is_none_or(|engine| catalog::supports_macos(engine, version)) {
+            select = select.option(String::from(version), format!("macOS {version}"));
+            added += 1;
+        }
+    }
+    // An engine without any listed match still needs at least one supported
+    // option; fall back to its advertised minimum.
+    if added == 0 && let Some(engine) = engine {
+        let base = engine.supported_macos_range.trim().trim_end_matches('+');
+        if !base.is_empty() {
+            select = select.option(String::from(base), format!("macOS {base}"));
+        }
+    }
+    column![select, t::muted(theme, "Versions are limited to what the selected engine supports.")]
+        .spacing(tokens::GAP_XS)
+        .into()
+}
+
+/// RAM slider from 2 GiB up to the host's free memory minus headroom.
+fn ram_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let available = studio
+        .host_available_mib
+        .unwrap_or(FALLBACK_AVAILABLE_MIB);
+    let max = (available.saturating_sub(RAM_HEADROOM_MIB)).max(MIN_RAM_MIB);
+    // 8 GiB is plenty for macOS; below that, recommend 3/4 of the free memory.
+    let recommended = if available >= RECOMMENDED_RAM_MIB {
+        RECOMMENDED_RAM_MIB
+    } else {
+        (available * LOW_MEMORY_NUMERATOR / LOW_MEMORY_DENOMINATOR).max(MIN_RAM_MIB)
+    };
+    let recommended = recommended.clamp(MIN_RAM_MIB, max);
+    let current = studio.ram.trim().parse::<u64>().unwrap_or(MIN_RAM_MIB).clamp(MIN_RAM_MIB, max);
+
+    #[allow(clippy::cast_precision_loss, reason = "slider range")]
+    let range = MIN_RAM_MIB as f32..=max as f32;
+    #[allow(clippy::cast_precision_loss, reason = "slider value")]
+    let value = current as f32;
+    let control: Ui<'a> = slider(range, value, |value| {
+        Message::Edit(Field::Ram, format!("{}", value.round() as u64))
+    })
+    .step(512.0_f32)
+    .width(Length::Fill)
+    .into();
+
+    slider_block(
+        theme,
+        "RAM",
+        format!("{} GiB", human_gib(current)),
+        control,
+        format!(
+            "Free host memory ≈ {} GiB · recommended {} GiB",
+            human_gib(available),
+            human_gib(recommended)
+        ),
+        current == recommended,
+    )
+}
+
+/// vCPU slider from 1 up to the host's logical processors.
+fn cpu_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let logical = if studio.cpu_logical > 0 {
+        studio.cpu_logical
+    } else {
+        FALLBACK_LOGICAL_CPUS
+    };
+    let physical = if studio.cpu_physical > 0 {
+        studio.cpu_physical
+    } else {
+        FALLBACK_PHYSICAL_CPUS
+    };
+    let recommended_cpus = physical.clamp(1, RECOMMENDED_VCPUS_CAP);
+    let current = studio.vcpus.trim().parse::<u32>().unwrap_or(1).clamp(1, logical as u32);
+
+    #[allow(clippy::cast_precision_loss, reason = "slider range")]
+    let range = 1.0..=logical as f32;
+    #[allow(clippy::cast_precision_loss, reason = "slider value")]
+    let value = current as f32;
+    let control: Ui<'a> = slider(range, value, |value| {
+        Message::Edit(Field::Vcpus, format!("{}", value.round() as u32))
+    })
+    .step(1.0_f32)
+    .width(Length::Fill)
+    .into();
+
+    slider_block(
+        theme,
+        "vCPUs",
+        current.to_string(),
+        control,
+        format!(
+            "Host: {logical} logical / {physical} physical · recommended {recommended_cpus}"
+        ),
+        current as usize == recommended_cpus,
+    )
+}
+
+/// Resolution dropdown; a non-standard value reveals the custom text field.
+fn resolution_picker<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let native = studio.screen_native.map(|(w, h)| format!("{w}x{h}"));
+    let recommended = native.as_deref().unwrap_or(DEFAULT_RESOLUTION);
+    let mut select = shadcn_iced::select::select(
+        Some(studio.resolution.clone()),
+        |value| Message::Edit(Field::Resolution, value),
+    )
+    .placeholder("Select resolution")
+    .label("Resolution");
+    for width in RESOLUTIONS {
+        let label = if width == recommended {
+            format!("{width} (recommended)")
+        } else {
+            width.to_owned()
+        };
+        select = select.option(String::from(width), label);
+    }
+    let is_standard = RESOLUTIONS.contains(&studio.resolution.as_str());
+    let mut items: Vec<Ui<'a>> = vec![select.into()];
+    if !is_standard {
+        items.push(field(
+            "Custom",
+            &studio.resolution,
+            "1920x1080",
+            |value| Message::Edit(Field::Resolution, value),
+        ));
+    }
+    items.push(t::muted(
+        theme,
+        match &native {
+            Some(native) => format!("Your screen is {native}; it is marked as recommended."),
+            None => "1920x1080 is the recommended default.".to_owned(),
+        },
+    ));
+    column(items).spacing(tokens::GAP_XS).into()
+}
+
+/// A labelled slider with its current value and a hint line.
+fn slider_block<'a>(
+    theme: &'a Theme,
+    label: &'static str,
+    value: String,
+    control: Ui<'a>,
+    hint: String,
+    recommended: bool,
+) -> Ui<'a> {
+    let value_row = row![
+        text(label).size(13.0).width(Length::Fixed(tokens::LABEL_W)),
+        text(value).size(13.0),
+        if recommended {
+            t::badge("Recommended", t::Tone::Success)
+        } else {
+            widgets::placeholder()
+        },
+    ]
+    .spacing(tokens::GAP_SM)
+    .align_y(iced::Alignment::Center);
+    column![value_row, control, t::muted(theme, hint)]
+        .spacing(tokens::GAP_XS)
+        .into()
+}
+
+/// MiB rounded to a readable GiB number.
+fn human_gib(mib: u64) -> u64 {
+    mib / 1024
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ram_slider_math_stays_within_bounds() {
+        // 8 GiB free: max = 6 GiB, recommended = 8 GiB clamped to max.
+        // 16/32 GiB free: recommended capped at 8 GiB.
+        // Under 8 GiB free: recommend 3/4 of available (floor at 2 GiB).
+        for (available, expected_max, expected_rec) in [
+            (8 * 1024u64, 6 * 1024, 6 * 1024),
+            (10 * 1024, 8 * 1024, 8 * 1024),
+            (16 * 1024, 14 * 1024, 8 * 1024),
+            (32 * 1024, 30 * 1024, 8 * 1024),
+            (4 * 1024, 2 * 1024, 2 * 1024),
+            (0, 2 * 1024, 2 * 1024),
+        ] {
+            let max = available.saturating_sub(RAM_HEADROOM_MIB).max(MIN_RAM_MIB);
+            let base = if available >= RECOMMENDED_RAM_MIB {
+                RECOMMENDED_RAM_MIB
+            } else {
+                available * LOW_MEMORY_NUMERATOR / LOW_MEMORY_DENOMINATOR
+            };
+            let recommended = base.clamp(MIN_RAM_MIB, max);
+            assert_eq!(max, expected_max, "available={available}");
+            assert_eq!(recommended, expected_rec, "available={available}");
+        }
+    }
+
+    #[test]
+    fn vcpu_recommendation_is_capped() {
+        let cap = RECOMMENDED_VCPUS_CAP;
+        assert_eq!(16usize.min(cap), 8);
+        assert_eq!(4usize.min(cap), 4);
+    }
+
+    #[test]
+    fn default_resolution_is_a_standard_one() {
+        assert!(RESOLUTIONS.contains(&DEFAULT_RESOLUTION));
+    }
+}

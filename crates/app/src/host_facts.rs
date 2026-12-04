@@ -42,6 +42,12 @@ pub struct Facts {
     pub hyperv_hypervisor_enabled: bool,
     /// Color depth of the host screen, in bits per pixel.
     pub color_depth: u32,
+    /// Native desktop resolution, when a probe could read it.
+    pub screen_resolution: Option<(u32, u32)>,
+    /// Logical processors (threads) the VM sizing step can hand out.
+    pub logical_cpus: usize,
+    /// Physical CPU cores, the recommended vCPU count for the guest.
+    pub physical_cpus: usize,
     /// Kernel release on Linux.
     pub kernel_release: Option<String>,
     /// Whether this user can open `/dev/kvm` read-write.
@@ -103,6 +109,15 @@ pub fn collect(root: &Path) -> Facts {
     let cpu_vendor = win
         .as_ref()
         .map_or_else(cpu_vendor_from_proc, |facts| facts.cpu_vendor);
+    let screen_resolution = match win.as_ref() {
+        Some(facts) => facts.screen_resolution,
+        None if linux => linux_screen_resolution(),
+        None => None,
+    };
+    let (logical_cpus, physical_cpus) = match win.as_ref() {
+        Some(facts) => (facts.logical_cpus, facts.physical_cpus),
+        None => linux_cpu_counts(),
+    };
     let vulkan_versions = if !direct.versions.is_empty() {
         direct.versions.clone()
     } else {
@@ -122,6 +137,9 @@ pub fn collect(root: &Path) -> Facts {
             |f| f.filesystem.clone(),
         ),
         color_depth: win.as_ref().map_or(32, |f| f.color_depth),
+        screen_resolution,
+        logical_cpus,
+        physical_cpus,
         cpu_vendor,
         elevated: win.as_ref().map_or_else(elevated, |f| f.elevated),
         virtualization_enabled: if linux {
@@ -185,6 +203,9 @@ fn openable(path: &str) -> bool {
 struct WinFacts {
     filesystem: String,
     color_depth: u32,
+    screen_resolution: Option<(u32, u32)>,
+    logical_cpus: usize,
+    physical_cpus: usize,
     cpu_vendor: CpuVendor,
     virtualization_enabled: Option<bool>,
     /// `Microsoft-Hyper-V-Hypervisor` optional feature; the hypervisor that
@@ -207,10 +228,14 @@ fn windows_facts_script(drive: char) -> String {
          if(-not $f){{$f='NTFS'}}; \
          $d=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBitsPerPixel; \
          if(-not $d){{$d=32}}; \
+         $rw=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentHorizontalResolution; \
+         $rh=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentVerticalResolution; \
          $cpu=(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1); \
          $m=$cpu.Manufacturer; \
          $fw=$cpu.VirtualizationFirmwareEnabled; \
          $vm=$cpu.VMMonitorModeExtensions; \
+         $lc=$cpu.NumberOfLogicalProcessors; \
+         $cc=$cpu.NumberOfOfCores; \
          $hp=(Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).HypervisorPresent; \
          $s=(Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform'\" -ErrorAction SilentlyContinue).InstallState; \
          $hv=(Get-CimInstance Win32_OptionalFeature -Filter \"Name='Microsoft-Hyper-V-Hypervisor'\" -ErrorAction SilentlyContinue).InstallState; \
@@ -218,7 +243,7 @@ fn windows_facts_script(drive: char) -> String {
          $sc=(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Measure-Object).Count; \
          $i=[Environment]::UserInteractive; \
          $e=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
-         Write-Output ($f,$d,$m,$s,$hv,$fw,$vm,$hp,$svc,$sc,$i,$e -join '|')"
+         Write-Output ($f,$d,$rw,$rh,$m,$s,$hv,$fw,$vm,$hp,$svc,$sc,$i,$e,$lc,$cc -join '|')"
     )
 }
 
@@ -265,44 +290,54 @@ fn windows_virtualization(
     }
 }
 
-/// Parses the twelve pipe-separated fields printed by the Windows probe.
+/// Parses the sixteen pipe-separated fields printed by the Windows probe.
 fn parse_windows_facts(output: &str) -> Option<WinFacts> {
     let parts: Vec<&str> = output.split('|').collect();
-    if parts.len() < 12 {
+    if parts.len() < 16 {
         return None;
     }
-    let firmware = wmi_bool(parts[5]);
-    let supported = wmi_bool(parts[6]);
-    let hypervisor_present = wmi_bool(parts[7]) == Some(true);
+    let firmware = wmi_bool(parts[7]);
+    let supported = wmi_bool(parts[8]);
+    let hypervisor_present = wmi_bool(parts[9]) == Some(true);
     let virtualization = windows_virtualization(firmware, supported, hypervisor_present);
-    let state = parts[3].trim();
+    let state = parts[5].trim();
     // The WHPX feature and firmware virtualization are separate facts. A
     // disabled feature must not be read as "VT-x is off in the firmware".
     let whpx = if state != "1" {
         WhpxState::Disabled
     } else if virtualization == Some(false) {
         WhpxState::NoHypervisor
-    } else if parts[8].trim() == "Running" {
+    } else if parts[10].trim() == "Running" {
         WhpxState::Active
     } else {
         WhpxState::PendingReboot
     };
-    let devices = parts[9].trim().parse::<usize>().unwrap_or(0);
+    let devices = parts[11].trim().parse::<usize>().unwrap_or(0);
+    let logical = parts[14].trim().parse::<usize>().unwrap_or(0);
+    let physical = parts[15].trim().parse::<usize>().unwrap_or(0);
+    let width = parts[2].trim().parse::<u32>().ok();
+    let height = parts[3].trim().parse::<u32>().ok();
     Some(WinFacts {
         filesystem: parts[0].to_owned(),
         color_depth: parts[1].trim().parse().unwrap_or(32),
-        cpu_vendor: if parts[2].contains("Intel") {
+        screen_resolution: match (width, height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+            _ => None,
+        },
+        logical_cpus: logical,
+        physical_cpus: if physical == 0 { logical } else { physical },
+        cpu_vendor: if parts[4].contains("Intel") {
             CpuVendor::Intel
         } else {
             CpuVendor::Amd
         },
         virtualization_enabled: virtualization,
-        hyperv_hypervisor_enabled: parts[4].trim() == "1",
+        hyperv_hypervisor_enabled: parts[6].trim() == "1",
         whpx,
         sound_output: devices > 0,
         sound_input: devices > 0,
-        desktop_session: parts[10].trim() == "True",
-        elevated: parts[11].trim() == "True",
+        desktop_session: parts[12].trim() == "True",
+        elevated: parts[13].trim() == "True",
     })
 }
 
@@ -337,6 +372,56 @@ fn cpu_vendor_from_proc() -> CpuVendor {
     } else {
         CpuVendor::Amd
     }
+}
+
+/// Counts logical processors and physical cores from `/proc/cpuinfo`.
+///
+/// Physical cores are the distinct `physical id` values; when the field is
+/// absent (some virtualized and ARM hosts) the physical count falls back to
+/// the logical count so the recommendation stays conservative.
+fn linux_cpu_counts() -> (usize, usize) {
+    let info = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let mut logical = 0usize;
+    let mut physical = std::collections::BTreeSet::new();
+    for line in info.lines() {
+        let line = line.trim();
+        if line.starts_with("processor") {
+            logical += 1;
+        } else if let Some(value) = line.strip_prefix("physical id")
+            && let Some(value) = value.split(':').nth(1)
+        {
+            physical.insert(value.trim().to_owned());
+        }
+    }
+    if physical.is_empty() {
+        (logical, logical)
+    } else {
+        (logical, physical.len())
+    }
+}
+
+/// Reads the current desktop resolution from `xrandr --query`, when the tool
+/// is installed. Missing output means the resolution stays unknown and the
+/// Configure step falls back to its 1920x1080 recommendation.
+fn linux_screen_resolution() -> Option<(u32, u32)> {
+    let output = run("xrandr", &["--query"])?;
+    parse_xrandr_current(&output)
+}
+
+/// Parses the `current W x H` marker from `xrandr --query` output.
+fn parse_xrandr_current(output: &str) -> Option<(u32, u32)> {
+    for line in output.lines() {
+        let rest = line.split("current").nth(1)?;
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() >= 3 {
+            let width = parts[0].parse::<u32>().ok()?;
+            let height = parts[2].trim_end_matches(',').parse::<u32>().ok()?;
+            if width > 0 && height > 0 {
+                return Some((width, height));
+            }
+        }
+    }
+    None
 }
 
 fn elevated() -> bool {
@@ -564,16 +649,23 @@ mod tests {
         assert!(script.contains("VirtualizationFirmwareEnabled"), "{script}");
         assert!(script.contains("VMMonitorModeExtensions"), "{script}");
         assert!(script.contains("HypervisorPresent"), "{script}");
+        assert!(script.contains("NumberOfLogicalProcessors"), "{script}");
+        assert!(script.contains("NumberOfOfCores"), "{script}");
+        assert!(script.contains("CurrentHorizontalResolution"), "{script}");
+        assert!(script.contains("CurrentVerticalResolution"), "{script}");
     }
 
     #[test]
     fn windows_facts_parses_a_powershell_line() {
         let facts = parse_windows_facts(
-            "NTFS|32|GenuineIntel|1|1|True|True|False|Running|2|True|True|extra",
+            "NTFS|32|1920|1080|GenuineIntel|1|1|True|True|False|Running|2|True|True|8|4",
         )
         .expect("fixture");
         assert_eq!(facts.filesystem, "NTFS");
         assert_eq!(facts.color_depth, 32);
+        assert_eq!(facts.screen_resolution, Some((1920, 1080)));
+        assert_eq!(facts.logical_cpus, 8);
+        assert_eq!(facts.physical_cpus, 4);
         assert_eq!(facts.cpu_vendor, CpuVendor::Intel);
         assert_eq!(facts.virtualization_enabled, Some(true));
         assert!(facts.hyperv_hypervisor_enabled);
@@ -615,7 +707,7 @@ mod tests {
     #[test]
     fn firmware_flag_false_with_hypervisor_is_not_no_hypervisor() {
         let facts =
-            parse_windows_facts("NTFS|32|GenuineIntel|1|1|False|True|True|Running|2|True|True")
+            parse_windows_facts("NTFS|32|1920|1080|GenuineIntel|1|1|False|True|True|Running|2|True|True|8|4")
                 .expect("fixture");
         assert_eq!(facts.virtualization_enabled, Some(true));
         assert!(facts.hyperv_hypervisor_enabled);
@@ -626,23 +718,23 @@ mod tests {
     fn windows_facts_state_matrix() {
         let cases = [
             (
-                "NTFS|32|GenuineIntel|1|1|True|True|False|Running|2|True|True",
+                "NTFS|32|1280|720|GenuineIntel|1|1|True|True|False|Running|2|True|True|4|2",
                 Some((WhpxState::Active, CpuVendor::Intel)),
             ),
             (
-                "NTFS|32|GenuineIntel|0|1|True|True|False|Running|0|False|False",
+                "NTFS|32|1280|720|GenuineIntel|0|1|True|True|False|Running|0|False|False|4|2",
                 Some((WhpxState::Disabled, CpuVendor::Intel)),
             ),
             (
-                "NTFS|32|AuthenticAMD|1|0|False|False|False|Running|1|True|False",
+                "NTFS|32|1280|720|AuthenticAMD|1|0|False|False|False|Running|1|True|False|4|2",
                 Some((WhpxState::NoHypervisor, CpuVendor::Amd)),
             ),
             (
-                "NTFS|32|AuthenticAMD|1|1|True|True|False|Stopped|1|True|True",
+                "NTFS|32|1280|720|AuthenticAMD|1|1|True|True|False|Stopped|1|True|True|4|2",
                 Some((WhpxState::PendingReboot, CpuVendor::Amd)),
             ),
             (
-                "NTFS|32|Garbage Vendor|1|1|True|True|False|Running|1|True|True",
+                "NTFS|32|1280|720|Garbage Vendor|1|1|True|True|False|Running|1|True|True|4|2",
                 Some((WhpxState::Active, CpuVendor::Amd)),
             ),
             ("NTFS|32|GenuineIntel|1|True|Running|1", None),
@@ -660,10 +752,13 @@ mod tests {
             }
         }
         let facts = parse_windows_facts(
-            "exfat|bogus|GenuineIntel|1|0|True|True|False|Running|bogus|maybe|True\n",
+            "exfat|bogus|notnum|notnum|GenuineIntel|1|0|True|True|False|Running|bogus|maybe|True|0|0\n",
         )
         .expect("extra fields and garbage numbers still parse");
         assert_eq!(facts.color_depth, 32);
+        assert_eq!(facts.screen_resolution, None);
+        assert_eq!(facts.logical_cpus, 0);
+        assert_eq!(facts.physical_cpus, 0);
         assert!(!facts.sound_output);
         assert!(!facts.sound_input);
         assert!(!facts.desktop_session);
@@ -756,5 +851,16 @@ GPU1:
         let facts = collect(Path::new("."));
         assert!(!facts.filesystem.is_empty());
         assert!(facts.gpu_count < 1_000);
+    }
+
+    #[test]
+    fn xrandr_current_line_parses_resolution() {
+        let sample = "Screen 0: minimum 320 x 200, current 2560 x 1440, maximum 7680 x 4320\n";
+        assert_eq!(parse_xrandr_current(sample), Some((2560, 1440)));
+        let trailing_comma = "Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 7680 x 4320\n";
+        assert_eq!(parse_xrandr_current(trailing_comma), Some((1920, 1080)));
+        assert_eq!(parse_xrandr_current("no current line here"), None);
+        assert_eq!(parse_xrandr_current("current garbage x y"), None);
+        assert_eq!(parse_xrandr_current(""), None);
     }
 }

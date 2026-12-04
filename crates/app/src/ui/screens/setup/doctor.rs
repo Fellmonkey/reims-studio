@@ -5,7 +5,7 @@ use crate::ui::theme::Tone;
 use crate::ui::{Ui, format, tokens};
 use crate::{Message, Studio, warning_signature};
 use iced::Theme;
-use iced::widget::{checkbox, column, row};
+use iced::widget::{checkbox, column, container, row};
 use reims_platform::{Level, PreflightReport};
 
 /// Whether the user accepted the advisory findings currently on screen.
@@ -89,12 +89,34 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 );
             }
             if warning_signature(report).is_some() {
-                items.push(
-                    checkbox(acknowledged(studio, report))
-                        .label("I understand the advisory findings")
-                        .on_toggle(Message::AckWarnings)
-                        .into(),
-                );
+                let checked = acknowledged(studio, report);
+                let confirm = container(
+                    column![
+                        t::body(theme, "Advisory findings need your confirmation to continue."),
+                        checkbox(checked)
+                            .label("I understand the advisory findings")
+                            .on_toggle(Message::AckWarnings),
+                    ]
+                    .spacing(tokens::GAP_XS),
+                )
+                .padding(10)
+                .width(iced::Length::Fill)
+                .style(move |_| {
+                    let palette = shadcn_iced::tokens(theme).palette;
+                    iced::widget::container::Style {
+                        border: iced::Border {
+                            color: if checked {
+                                palette.primary
+                            } else {
+                                palette.destructive
+                            },
+                            width: 1.0,
+                            radius: 8.0.into(),
+                        },
+                        ..iced::widget::container::Style::default()
+                    }
+                });
+                items.push(confirm.into());
             }
             items.push(t::muted(
                 theme,

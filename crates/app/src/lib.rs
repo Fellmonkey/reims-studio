@@ -37,7 +37,6 @@ use ui::theme::{Notice, Tone};
 const TICKS_TO_CLEAR_SENTINEL: u64 = 12;
 const LOG_LINES: usize = 72;
 const DEFAULT_RAM_MIB: u64 = 8192;
-const POST_INSTALL_COMMAND: &str = "defaults write \"/Volumes/<Disk>/Library/Preferences/.GlobalPreferences\" METAL_ERROR_MODE -int 5";
 
 mod actions;
 mod catalog;
@@ -155,36 +154,28 @@ enum SetupStep {
     Doctor,
     /// Pick a published engine build.
     Engine,
-    /// Pick the macOS version to install.
-    MacOs,
-    /// Name and size the VM.
-    Vm,
-    /// Installation checklist.
+    /// macOS version, installer source and VM sizing.
+    Configure,
+    /// Installation status and launch.
     Install,
-    /// Final recap.
-    Summary,
 }
 
 impl SetupStep {
     /// All steps in order.
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 5] = [
         Self::Welcome,
         Self::Doctor,
         Self::Engine,
-        Self::MacOs,
-        Self::Vm,
+        Self::Configure,
         Self::Install,
-        Self::Summary,
     ];
     /// Short titles shown above the progress bar.
-    const TITLES: [&'static str; 7] = [
+    const TITLES: [&'static str; 5] = [
         "Welcome",
         "Check this PC",
         "Choose an engine",
-        "macOS version",
-        "Virtual machine",
+        "Configure guest",
         "Install macOS",
-        "Done",
     ];
 
     fn index(self) -> usize {
@@ -192,10 +183,8 @@ impl SetupStep {
             Self::Welcome => 0,
             Self::Doctor => 1,
             Self::Engine => 2,
-            Self::MacOs => 3,
-            Self::Vm => 4,
-            Self::Install => 5,
-            Self::Summary => 6,
+            Self::Configure => 3,
+            Self::Install => 4,
         }
     }
 
@@ -204,10 +193,8 @@ impl SetupStep {
             Self::Welcome => None,
             Self::Doctor => Some(Self::Welcome),
             Self::Engine => Some(Self::Doctor),
-            Self::MacOs => Some(Self::Engine),
-            Self::Vm => Some(Self::MacOs),
-            Self::Install => Some(Self::Vm),
-            Self::Summary => Some(Self::Install),
+            Self::Configure => Some(Self::Engine),
+            Self::Install => Some(Self::Configure),
         }
     }
 
@@ -219,11 +206,9 @@ impl SetupStep {
         match self {
             Self::Welcome => Some(Self::Doctor),
             Self::Doctor => Some(Self::Engine),
-            Self::Engine => Some(Self::MacOs),
-            Self::MacOs => Some(Self::Vm),
-            Self::Vm => Some(Self::Install),
-            Self::Install => Some(Self::Summary),
-            Self::Summary => None,
+            Self::Engine => Some(Self::Configure),
+            Self::Configure => Some(Self::Install),
+            Self::Install => None,
         }
     }
 }
@@ -290,6 +275,9 @@ struct Diagnosis {
     fixes: Vec<host_setup::HostFix>,
     whpx_pending_reboot: bool,
     available_memory_mib: u64,
+    logical_cpus: usize,
+    physical_cpus: usize,
+    screen_resolution: Option<(u32, u32)>,
 }
 
 /// Where the macOS installer image comes from.
@@ -440,6 +428,12 @@ struct Studio {
     paused: bool,
     /// Host memory available to VMs, measured by the last Doctor run.
     host_available_mib: Option<u64>,
+    /// Logical processors (threads), from the last Doctor run.
+    cpu_logical: usize,
+    /// Physical CPU cores, from the last Doctor run.
+    cpu_physical: usize,
+    /// Native desktop resolution, when the last Doctor run could read it.
+    screen_native: Option<(u32, u32)>,
     /// Periodic host sample behind the dashboard resource meters.
     host_metrics: Option<HostMetrics>,
     /// Whether a host sample is already running.
@@ -464,19 +458,13 @@ struct Studio {
 
 /// The single blocking overlay the launcher can show.
 ///
-/// One slot makes precedence explicit instead of a combination of flags: a
-/// Doctor explanation opened from the Recovery checklist replaces it, and
-/// closing that explanation restores the checklist unchanged.
+/// One slot makes precedence explicit instead of a combination of flags.
 #[derive(Debug, Clone, Copy)]
 enum Modal {
-    /// Mandatory Recovery checklist opened when the install step starts.
-    InstallGuide,
     /// A Doctor finding's "How to fix this" explanation.
     FixHelp {
         /// Entry being rendered.
         help: &'static HelpEntry,
-        /// Whether [`Modal::InstallGuide`] was open underneath.
-        under_guide: bool,
     },
 }
 
@@ -578,8 +566,11 @@ enum Message {
     InstallerKind(InstallerKind),
     /// Result of the automatic installer preparation.
     InstallerPrepared(Result<(), String>),
-    /// Result of creating the VM on a background task.
-    VmCreated(Result<VmConfig, String>),
+    /// Result of creating the VM on a background task: the config and the
+    /// host-side OpenCore settings error, when that follow-up write failed.
+    VmCreated(Result<(VmConfig, Option<String>), String>),
+    /// Result of registering and starting the VM on a background task.
+    VmStarted(Result<VmConfig, String>),
     /// Detach the macOS installer after installation.
     EjectInstaller,
     /// Apply one elevated host-side fix from the Doctor advice.
@@ -598,8 +589,6 @@ enum Message {
     ShowFixHelp(&'static str),
     /// Close the explanation modal.
     CloseFixHelp,
-    /// Acknowledge the mandatory Recovery checklist.
-    CloseInstallGuide,
     /// Open an official instruction page in the browser.
     OpenDoc(String),
     /// Restart the PC, with a second click as confirmation.
@@ -856,6 +845,9 @@ fn boot_from(
             log_page: 0,
             paused: false,
             host_available_mib: None,
+            cpu_logical: 0,
+            cpu_physical: 0,
+            screen_native: None,
             host_metrics: None,
             metrics_busy: false,
             vm_metrics: None,
@@ -876,7 +868,6 @@ fn boot_from(
 fn run_doctor(studio: &mut Studio) -> Task<Message> {
     studio.pending_action = Some(Job::start(ActionKind::Doctor));
     studio.doctor_busy = true;
-    studio.warning_signature = None;
     studio.status = Notice::info("Checking this PC...");
     studio.toasts.busy(
         "Checking this PC",
@@ -906,7 +897,17 @@ fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, String>) {
     studio.doctor_busy = false;
     match result {
         Ok(diagnosis) => {
-            studio.warning_signature = None;
+            // Keep the advisory acknowledgment when the findings did not
+            // change; a different set must be acknowledged again.
+            let signature = warning_signature(&diagnosis.report);
+            studio.warning_signature = match signature {
+                Some(signature)
+                    if studio.warning_signature.as_deref() == Some(signature.as_str()) =>
+                {
+                    studio.warning_signature.clone()
+                }
+                _ => None,
+            };
             studio.doctor_ran_at = Some(std::time::Instant::now());
             studio.preflight = Some(diagnosis.report);
             studio.gpus = diagnosis.gpus;
@@ -915,6 +916,9 @@ fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, String>) {
             studio.host_fixes = diagnosis.fixes;
             studio.whpx_pending_reboot = diagnosis.whpx_pending_reboot;
             studio.host_available_mib = Some(diagnosis.available_memory_mib);
+            studio.cpu_logical = diagnosis.logical_cpus;
+            studio.cpu_physical = diagnosis.physical_cpus;
+            studio.screen_native = diagnosis.screen_resolution;
             studio
                 .logs
                 .push("Pre-Flight checks completed with host probes");
@@ -1142,13 +1146,67 @@ fn diagnose(root: &Path, ram: &str) -> Diagnosis {
         fixes,
         whpx_pending_reboot: facts.whpx == WhpxState::PendingReboot,
         available_memory_mib,
+        logical_cpus: facts.logical_cpus,
+        physical_cpus: facts.physical_cpus,
+        screen_resolution: facts.screen_resolution,
     }
 }
 
-/// Registers our already-provisioned disk/OpenCore/installer in reims-ctl so
-/// that the bundled tool owns the authoritative QEMU command and lifecycle.
-fn register_vm_with_ctl(studio: &Studio, config: &VmConfig) -> AppResult<()> {
-    CtlClient::for_studio(studio)?.register(config, studio)
+/// Inputs needed to register and start the VM on a worker thread.
+#[derive(Debug, Clone)]
+struct VmStartJob {
+    root: PathBuf,
+    name: String,
+    engine_id: String,
+    installer_kind: InstallerKind,
+    gpu_select: String,
+    /// Register the VM in reims-ctl before starting it; a VM started from the
+    /// dashboard is already registered.
+    register: bool,
+}
+
+/// Registers the VM in reims-ctl and starts QEMU, off the UI thread.
+///
+/// Registration runs `reims-ctl` subprocesses and the launch spawns QEMU, so
+/// both must never run inside an `update` tick on the UI thread.
+fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
+    let client = CtlClient::at(&job.root, &job.engine_id);
+    let config = read_vm_config(&job.root, &job.name).map_err(|error| error.to_string())?;
+    if job.register {
+        client
+            .register(
+                &config,
+                job.installer_kind == InstallerKind::Offline,
+                &job.gpu_select,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    client.start(&job.name).map_err(|error| error.to_string())?;
+    Ok(config)
+}
+
+/// Starts the VM lifecycle on a background task; the window stays responsive.
+fn start_vm_task(studio: &Studio, register: bool) -> Task<Message> {
+    let job = VmStartJob {
+        root: studio.portable_root.clone(),
+        name: studio.vm_name.clone(),
+        engine_id: studio
+            .installed_engine_id
+            .clone()
+            .unwrap_or_default(),
+        installer_kind: studio.installer_kind,
+        gpu_select: studio.gpu_select.clone(),
+        register,
+    };
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || start_vm_sync(&job)).await {
+                Ok(result) => result,
+                Err(error) => Err(format!("VM start task failed: {error}")),
+            }
+        },
+        Message::VmStarted,
+    )
 }
 
 /// Number of configured VMs whose graphics would open a reims-vgpu window.
@@ -1399,31 +1457,25 @@ fn can_continue(studio: &Studio, step: SetupStep) -> (bool, &'static str) {
                 (false, "Download and install the selected engine first.")
             }
         }
-        SetupStep::MacOs => {
-            let version = studio.macos_version.trim();
-            if !version.is_empty()
-                && selected(studio).is_some_and(|engine| catalog::supports_macos(engine, version))
-            {
+        SetupStep::Configure => {
+            if studio.vm_created {
                 (true, "")
-            } else {
-                (
-                    false,
-                    "Choose a macOS version supported by the selected engine.",
-                )
-            }
-        }
-        SetupStep::Vm => {
-            if studio
+            } else if studio
                 .pending_action
                 .as_ref()
                 .is_some_and(|job| job.kind == ActionKind::Vm)
             {
                 (false, "Creating the VM...")
             } else {
-                (
-                    vm_config(studio).is_ok(),
-                    "Fix the VM settings before continuing.",
-                )
+                let version = studio.macos_version.trim();
+                let version_ok = !version.is_empty()
+                    && selected(studio)
+                        .is_some_and(|engine| catalog::supports_macos(engine, version));
+                if version_ok && vm_config(studio).is_ok() {
+                    (true, "")
+                } else {
+                    (false, "Finish the guest settings before continuing.")
+                }
             }
         }
         SetupStep::Install => {
@@ -1447,7 +1499,6 @@ fn can_continue(studio: &Studio, step: SetupStep) -> (bool, &'static str) {
                 (true, "")
             }
         }
-        SetupStep::Summary => (true, ""),
     }
 }
 
@@ -1649,6 +1700,16 @@ fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
     Ok(config)
 }
 
+/// Applies the host-side OpenCore settings right after VM creation, off the
+/// UI thread. This is the same write [`set_vm_settings`] performs, without
+/// needing the app state, so a failure here never fails the VM creation.
+fn apply_host_settings_sync(root: &Path, name: &str) -> Result<(), String> {
+    let mut config = read_vm_config(root, name).map_err(|error| error.to_string())?;
+    config.scan_policy = constants::SCAN_POLICY;
+    config.validate().map_err(|error| error.to_string())?;
+    fsutil::write_toml(&vm_toml(root, name), &config).map_err(|error| error.to_string())
+}
+
 /// Guest kexts in the order `set.toml` declares them, which is OpenCore's
 /// Kernel > Add order. Falls back to alphabetical order for older bundles.
 fn kexts_in_order(guest: &Path) -> AppResult<Vec<PathBuf>> {
@@ -1739,7 +1800,7 @@ fn bridge_binary() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
-fn start_bridge(studio: &mut Studio) {
+pub(crate) fn start_bridge(studio: &mut Studio) {
     let Some(binary) = bridge_binary() else {
         studio
             .logs
@@ -1899,11 +1960,6 @@ fn apply_doctor_fix(studio: &mut Studio, code: &str) -> Task<Message> {
     Task::none()
 }
 
-/// Writes the host-side OpenCore settings without changing the attached installer.
-fn apply_host_settings(studio: &mut Studio) -> AppResult<()> {
-    set_vm_settings(studio, None)
-}
-
 /// Ejects the installer after macOS has been installed (upstream `reims-ctl eject`).
 fn apply_post_install(studio: &mut Studio) -> AppResult<()> {
     set_vm_settings(studio, Some(false))?;
@@ -1931,30 +1987,6 @@ fn set_vm_settings(studio: &mut Studio, installer_attached: Option<bool>) -> App
     fsutil::write_toml(&path, &config)?;
     studio.vm_config = Some(config);
     Ok(())
-}
-
-/// Starts QEMU and records a truthful result instead of just requesting a
-/// launch. Returns the completion toast so callers can retitle its result.
-fn launch_vm(studio: &mut Studio) -> u64 {
-    studio.pending_action = Some(Job::start(ActionKind::Launch));
-    let outcome = match start_vm(studio) {
-        Ok(()) => {
-            studio.vm_launched = true;
-            studio.vm_started_at = Some(std::time::Instant::now());
-            studio.vm_launch_error = None;
-            studio.status = Notice::success("QEMU is running with the macOS installer attached.");
-            studio.push_log("QEMU started with installer attached");
-            start_bridge(studio);
-            ActionResult::Succeeded
-        }
-        Err(error) => {
-            studio.vm_launched = false;
-            studio.vm_launch_error = Some(error.to_string());
-            studio.status = Notice::error(studio.vm_launch_error.clone().unwrap_or_default());
-            ActionResult::Failed
-        }
-    };
-    finish_action(studio, ActionKind::Launch, outcome)
 }
 
 /// Maps the wizard's macOS version to a `reims-util online-installer` version.
@@ -2210,11 +2242,6 @@ fn is_udif_dmg(path: &Path) -> Result<bool, String> {
 /// Builds the full QEMU invocation, including the environment, for the current VM.
 fn render_command(studio: &Studio) -> AppResult<String> {
     CtlClient::for_studio(studio)?.run(&["command", &studio.vm_name])
-}
-
-/// Starts the emulator for the configured VM.
-fn start_vm(studio: &Studio) -> AppResult<()> {
-    CtlClient::for_studio(studio)?.start(&studio.vm_name)
 }
 
 #[cfg(test)]

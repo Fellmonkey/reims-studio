@@ -90,9 +90,21 @@ fn registers_vm_with_bundled_reims_ctl() {
     studio.installed_engine_id = Some(String::from(id));
     studio.vm_name = String::from("macos-tahoe");
     let config = vm_config(&studio).expect("valid config");
-    register_vm_with_ctl(&studio, &config).expect("register VM");
-    register_vm_with_ctl(&studio, &config).expect("re-register VM");
     let client = CtlClient::for_studio(&studio).expect("ctl client");
+    client
+        .register(
+            &config,
+            studio.installer_kind == InstallerKind::Offline,
+            &studio.gpu_select,
+        )
+        .expect("register VM");
+    client
+        .register(
+            &config,
+            studio.installer_kind == InstallerKind::Offline,
+            &studio.gpu_select,
+        )
+        .expect("re-register VM");
     let config_text = std::fs::read_to_string(
         crate::actions::ctl::ctl_vm_dir(root, "macos-tahoe").join("vm.toml"),
     )
@@ -257,7 +269,7 @@ fn setup_navigation_is_present_on_every_step() {
         );
     }
     assert_eq!(
-        forward_label(SetupStep::Vm, true),
+        forward_label(SetupStep::Configure, true),
         "Continue to macOS installer"
     );
     studio.stage = Stage::Setup(SetupStep::Engine);
@@ -324,19 +336,19 @@ fn catalog_falls_back_to_the_cached_index() {
 }
 
 #[test]
-fn vm_step_rejects_invalid_form_values() {
+fn configure_step_rejects_invalid_form_values() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     studio.ram = String::from("abc");
-    assert!(!can_continue(&studio, SetupStep::Vm).0);
+    assert!(vm_config(&studio).is_err());
     studio.ram = DEFAULT_RAM_MIB.to_string();
     studio.vcpus = String::from("0");
-    assert!(!can_continue(&studio, SetupStep::Vm).0);
+    assert!(vm_config(&studio).is_err());
     studio.vcpus = String::from("4");
     studio.resolution = String::from("wide");
-    assert!(!can_continue(&studio, SetupStep::Vm).0);
+    assert!(vm_config(&studio).is_err());
     studio.resolution = String::from("1920x1080");
-    assert!(can_continue(&studio, SetupStep::Vm).0);
+    assert!(vm_config(&studio).is_ok());
 }
 
 #[test]
@@ -488,7 +500,7 @@ fn setup_requires_a_selected_engine() {
         },
     );
     let _ = update(&mut studio, Message::SetupNext);
-    assert_eq!(studio.stage, Stage::Setup(SetupStep::MacOs));
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Configure));
 }
 
 #[test]
@@ -502,25 +514,27 @@ fn vm_step_writes_vm_and_token() {
     };
     write_manifest(directory.path(), id);
     studio.installed_engine_id = Some(String::from(id));
-    studio.stage = Stage::Setup(SetupStep::Vm);
+    studio.stage = Stage::Setup(SetupStep::Configure);
     let _ = update(&mut studio, Message::SetupNext);
     // The real app finishes this on a worker task; drive it synchronously
     // here so the test does not need a iced runtime.
     let job = vm_create_job(&studio).expect("vm job");
     let config = create_vm(&job).expect("vm created");
-    let _ = update(&mut studio, Message::VmCreated(Ok(config)));
+    // The real app runs this follow-up write off the UI thread after creation.
+    crate::apply_host_settings_sync(directory.path(), &config.name).expect("host settings");
+    let _ = update(&mut studio, Message::VmCreated(Ok((config, None))));
     let vm_dir = directory.path().join("vms/macos-tahoe");
     assert!(vm_dir.join("vm.toml").exists());
     assert_eq!(
         std::fs::read_to_string(vm_dir.join("bridge.token")).expect("token"),
         studio.bridge_token
     );
-    assert_eq!(studio.stage, Stage::Setup(SetupStep::Vm));
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Configure));
     assert!(studio.vm_created);
     assert!(studio.post_install_applied);
     let _ = update(&mut studio, Message::SetupNext);
     assert_eq!(studio.stage, Stage::Setup(SetupStep::Install));
-    assert!(matches!(studio.modal, Some(Modal::InstallGuide)));
+    assert!(studio.modal.is_none());
     let config: VmConfig =
         reims_core::contracts::load_toml(&vm_dir.join("vm.toml")).expect("vm config");
     assert_eq!(config.scan_policy, crate::constants::SCAN_POLICY);
@@ -595,17 +609,19 @@ fn real_engine_setup_to_vm() {
     assert_eq!(id, expected_id);
     assert!(engine_ready(&studio), "selected engine is not ready");
     let _ = update(&mut studio, Message::SetupNext);
-    assert_eq!(studio.stage, Stage::Setup(SetupStep::MacOs));
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Configure));
 
     // macOS version default is supported by the engine manifest.
     let _ = update(&mut studio, Message::SetupNext);
-    assert_eq!(studio.stage, Stage::Setup(SetupStep::Vm));
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Configure));
 
-    // Vm -> create the VM with the real bundle (firmware + qemu-img).
+    // Configure -> create the VM with the real bundle (firmware + qemu-img).
     let _ = update(&mut studio, Message::SetupNext);
     let job = vm_create_job(&studio).expect("vm job");
     let config = create_vm(&job).expect("vm created");
-    let _ = update(&mut studio, Message::VmCreated(Ok(config)));
+    // The real app runs this follow-up write off the UI thread after creation.
+    crate::apply_host_settings_sync(&studio.portable_root, &config.name).expect("host settings");
+    let _ = update(&mut studio, Message::VmCreated(Ok((config, None))));
     let vm_dir = studio.portable_root.join("vms/macos-tahoe");
     assert!(vm_dir.join("vm.toml").exists(), "vm.toml written");
     assert!(vm_dir.join("bridge.token").exists(), "bridge.token written");
@@ -613,7 +629,7 @@ fn real_engine_setup_to_vm() {
     assert!(studio.vm_created);
     let _ = update(&mut studio, Message::SetupNext);
     assert_eq!(studio.stage, Stage::Setup(SetupStep::Install));
-    assert!(matches!(studio.modal, Some(Modal::InstallGuide)));
+    assert!(studio.modal.is_none());
 }
 
 #[test]
@@ -640,25 +656,11 @@ fn animation_frames_follow_the_toast_store() {
 }
 
 #[test]
-fn help_opened_from_the_install_guide_returns_to_it() {
+fn help_opened_from_doctor_closes_cleanly() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.modal = Some(Modal::InstallGuide);
     let _ = update(&mut studio, Message::ShowFixHelp("virtualization"));
-    assert!(matches!(
-        studio.modal,
-        Some(Modal::FixHelp {
-            under_guide: true,
-            ..
-        })
-    ));
-    let _ = update(&mut studio, Message::CloseFixHelp);
-    assert!(matches!(studio.modal, Some(Modal::InstallGuide)));
-
-    // Help opened on its own closes to no overlay at all.
-    let _ = update(&mut studio, Message::CloseInstallGuide);
-    assert!(studio.modal.is_none());
-    let _ = update(&mut studio, Message::ShowFixHelp("whpx"));
+    assert!(matches!(studio.modal, Some(Modal::FixHelp { help: _ })));
     let _ = update(&mut studio, Message::CloseFixHelp);
     assert!(studio.modal.is_none());
 }
@@ -673,7 +675,7 @@ fn setup_steps_round_trip_between_previous_and_next() {
             assert_eq!(previous.next(), Some(step), "{step:?} <- {previous:?}");
         }
     }
-    assert_eq!(SetupStep::Summary.next(), None);
+    assert_eq!(SetupStep::Install.next(), None);
 }
 
 #[test]
@@ -857,15 +859,16 @@ fn can_continue_matrix() {
     fn engine_installed(studio: &mut Studio) {
         install_selected_engine(studio);
     }
-    fn macos_unsupported(studio: &mut Studio) {
-        install_selected_engine(studio);
+    fn engine_and_unsupported(studio: &mut Studio) {
+        engine_installed(studio);
         studio.macos_version = String::from("26.3");
     }
-    fn macos_blank(studio: &mut Studio) {
-        install_selected_engine(studio);
+    fn engine_and_blank(studio: &mut Studio) {
+        engine_installed(studio);
         studio.macos_version = String::from("  ");
     }
-    fn vm_invalid(studio: &mut Studio) {
+    fn engine_and_invalid_vm(studio: &mut Studio) {
+        engine_installed(studio);
         studio.vcpus = String::from("0");
     }
     fn installer_downloading(studio: &mut Studio) {
@@ -956,48 +959,39 @@ fn can_continue_matrix() {
             reason: "",
         },
         ContinueCase {
-            name: "macos needs an engine",
-            step: SetupStep::MacOs,
+            name: "configure needs an engine",
+            step: SetupStep::Configure,
             setup: |_| {},
             allowed: false,
-            reason: "Choose a macOS version supported by the selected engine.",
+            reason: "Finish the guest settings before continuing.",
         },
         ContinueCase {
-            name: "macos must be supported",
-            step: SetupStep::MacOs,
-            setup: macos_unsupported,
-            allowed: false,
-            reason: "Choose a macOS version supported by the selected engine.",
-        },
-        ContinueCase {
-            name: "blank macos version is rejected",
-            step: SetupStep::MacOs,
-            setup: macos_blank,
-            allowed: false,
-            reason: "Choose a macOS version supported by the selected engine.",
-        },
-        ContinueCase {
-            name: "supported macos version is allowed",
-            step: SetupStep::MacOs,
+            name: "configure with installed engine is allowed",
+            step: SetupStep::Configure,
             setup: engine_installed,
             allowed: true,
             reason: "",
         },
         ContinueCase {
-            name: "valid vm form is allowed",
-            step: SetupStep::Vm,
-            setup: |_| {},
-            allowed: true,
-            // The Vm arm always carries its hint; callers read it only when
-            // the step is not allowed.
-            reason: "Fix the VM settings before continuing.",
+            name: "configure rejects an unsupported macOS version",
+            step: SetupStep::Configure,
+            setup: engine_and_unsupported,
+            allowed: false,
+            reason: "Finish the guest settings before continuing.",
         },
         ContinueCase {
-            name: "invalid vm form is rejected",
-            step: SetupStep::Vm,
-            setup: vm_invalid,
+            name: "configure rejects a blank macOS version",
+            step: SetupStep::Configure,
+            setup: engine_and_blank,
             allowed: false,
-            reason: "Fix the VM settings before continuing.",
+            reason: "Finish the guest settings before continuing.",
+        },
+        ContinueCase {
+            name: "configure rejects an invalid form",
+            step: SetupStep::Configure,
+            setup: engine_and_invalid_vm,
+            allowed: false,
+            reason: "Finish the guest settings before continuing.",
         },
         ContinueCase {
             name: "installer download blocks install",
@@ -1041,13 +1035,6 @@ fn can_continue_matrix() {
             allowed: true,
             reason: "",
         },
-        ContinueCase {
-            name: "summary is always allowed",
-            step: SetupStep::Summary,
-            setup: |_| {},
-            allowed: true,
-            reason: "",
-        },
     ];
     for step in SetupStep::ALL {
         assert!(
@@ -1081,6 +1068,9 @@ fn facts_fixture() -> host_facts::Facts {
         virtualization_enabled: Some(true),
         hyperv_hypervisor_enabled: true,
         color_depth: 32,
+        screen_resolution: Some((1920, 1080)),
+        logical_cpus: 8,
+        physical_cpus: 4,
         kernel_release: Some(String::from("7.2.0-debug+")),
         kvm_accessible: true,
         udmabuf_accessible: false,

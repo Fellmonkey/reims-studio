@@ -7,8 +7,6 @@ use crate::{Message, Studio};
 use iced::Theme;
 use iced::widget::column;
 
-use super::{RECOVERY_NOTE, RECOVERY_STEPS};
-
 /// Renders the install checklist card.
 pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let host_state = if studio.post_install_applied {
@@ -81,20 +79,6 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                             .then(|| t::secondary("Start VM", Message::StartVm))
                     }),
             ),
-            t::body(theme, RECOVERY_STEPS),
-            t::muted(theme, RECOVERY_NOTE),
-            t::muted(
-                theme,
-                match studio.installer_kind {
-                    crate::InstallerKind::Offline => "For the offline image, run this in Recovery Terminal instead of Reinstall macOS:",
-                    _ => "Inside the guest's macOS Recovery Terminal, if needed:",
-                }
-            ),
-            widgets::code_block(if studio.installer_kind == crate::InstallerKind::Offline {
-                "sh /Volumes/Installer/install-macos.sh"
-            } else {
-                crate::POST_INSTALL_COMMAND
-            }),
             format::maybe(
                 (studio.installer_kind == crate::InstallerKind::Offline).then(|| {
                     t::muted(

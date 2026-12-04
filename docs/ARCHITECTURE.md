@@ -77,7 +77,7 @@ The guest bridge is an authenticated HTTP portal on the SLIRP gateway `10.222.0.
 
 - **Doctor** is the first setup step and also runs in the background on every launch once setup is done. It runs `reims_platform::preflight` plus real host probes from `host_facts.rs` (one PowerShell/WMI call on Windows, `/proc` and `/dev` probes on Linux) and offers inline fixes from `host_setup.rs`. Findings are re-run on demand; a stale result is not reused. The run never blocks navigation: Settings shows the last run, its verdict and a **Run host checks** button.
 - **Toasts** are animated, locally themed notifications owned by `ui/toast.rs`. They are non-blocking; the log buffer remains the durable record.
-- **Recovery checklist** is mandatory. After the VM disk is created the install step shows the Recovery steps and the wizard stays there until the user acknowledges them.
+- **Recovery checklist** is shown once, on the Configure step, right after the VM is created: erase the largest `QEMU HARDDISK Media` as APFS before reinstalling macOS. The wizard stays on Configure until the user presses **Continue to macOS installer**, so the steps are visible before the installer download starts.
 - **Headless checks** validate a portable folder without a display: `--check` verifies engine selection, manifest, OVMF pair and the rendered QEMU command; `--e2e` additionally re-hashes the engine archive. They are used by the e2e tests and release automation.
 
 The debug panel works over TCP QMP and unbuffered `stderr` and provides shutdown, reset, kill, screendump, USB hotplug, Safe Mode, GPU isolation and verbose boot. The log reader shows 72 deduplicated lines in a text block with pause and copy buttons; logs live in memory only and nothing is written to disk.

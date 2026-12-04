@@ -87,34 +87,9 @@ pub fn view(studio: &Studio) -> Ui<'_> {
     // whose combination decides what is visible.
     let modal: Ui<'_> = match studio.modal {
         None => page,
-        Some(Modal::InstallGuide) => install_guide(page),
-        Some(Modal::FixHelp { help, .. }) => fix_help(page, help),
+        Some(Modal::FixHelp { help }) => fix_help(page, help),
     };
     toast::toaster(modal, &studio.toasts, Message::DismissToast, theme)
-}
-
-/// The mandatory Recovery checklist shown when the install step opens.
-fn install_guide<'a>(page: Ui<'a>) -> Ui<'a> {
-    let body: Ui<'a> = column![
-        text(screens::setup::RECOVERY_STEPS).size(14.0),
-        text(screens::setup::RECOVERY_NOTE).size(13.0),
-    ]
-    .spacing(tokens::GAP_MD)
-    .into();
-    let footer: Vec<Ui<'a>> = vec![
-        si_button::button("Got it")
-            .variant(si_button::Variant::Outline)
-            .on_press(Message::CloseInstallGuide)
-            .into(),
-    ];
-    widgets::modal(
-        page,
-        "Install macOS in the VM",
-        "The VM boots into macOS Recovery. Do this before choosing Reinstall macOS:",
-        body,
-        footer,
-        Message::CloseInstallGuide,
-    )
 }
 
 /// A Doctor finding's step-by-step explanation.

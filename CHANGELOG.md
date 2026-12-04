@@ -50,9 +50,31 @@ All notable changes to Reims Studio are recorded here. The format follows
   publishing an unpatched engine.
 - Version strings are normalized once per release, so tag pushes (`v1.2.3`) and
   manual dispatches (`1.2.3`) behave identically.
+- The setup wizard is five steps instead of seven: macOS version, installer
+  source and VM sizing are one Configure step; the Summary step is removed and
+  **Open dashboard** moved to Install, enabled only once the VM actually runs.
+- Welcome is now a product hero (logo + pitch) instead of a summary of the
+  sidebar steps. Engine details show human-readable build dates and short,
+  copyable commit SHAs.
+- The Recovery checklist modal was removed; the checklist lives only on the
+  Configure step after VM creation.
+- Doctor’s advisory confirmation renders as a highlighted row, and the
+  acknowledgement survives re-running checks when the findings did not change.
+- VM sizing on Configure is guided by real host facts: a RAM slider bounded by
+  free memory (recommended = 8 GiB, or 3/4 of available when under 8 GiB,
+  floor 2 GiB), a vCPU slider up to the host's logical processors (recommended
+  = physical cores capped at 8), and a resolution dropdown whose recommended
+  entry is the native screen resolution when probed (Windows WMI, Linux
+  `xrandr`).
 
 ### Fixed
 
+- The UI no longer appears frozen while the VM is registered and started after
+  installer preparation: registration, QEMU launch and bridge startup run off
+  the UI thread (also for the dashboard Start button), and the host OpenCore
+  settings apply inside the VM creation task.
+- Doctor no longer forgets the advisory acknowledgement every time checks are
+  re-run with identical findings.
 - Doctor no longer infers firmware virtualization from the Windows Hypervisor
   Platform feature. It reads the firmware flag, the CPU's VM extensions and a
   running hypervisor separately, so a PC with VT-x/SVM enabled is not told to

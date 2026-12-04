@@ -17,11 +17,11 @@ use crate::ui::toast::Kind as ToastKind;
 use crate::{
     ActionKind, ActionResult, HostOs, InstallerState, LOG_LINES, Message, Modal, SetupStep, Stage,
     Studio, TICKS_TO_CLEAR_SENTINEL, apply_catalog, apply_doctor_fix, apply_edit, apply_fix_task,
-    apply_host_settings, apply_post_install, can_continue, catalog, create_vm, engine_is_installed,
-    finish_action, finish_doctor, host_setup, launch_vm, load_vm_config, open_url,
-    prepare_installer_task, progress_detail, provision_vm, read_vm_config, register_vm_with_ctl,
-    render_command, run_doctor, save_settings, selected, setup_succeeded, snapshot_vm,
-    start_install, stop_bridge, tool, vm_create_job, vm_is_running,
+    apply_host_settings_sync, apply_post_install, can_continue, catalog, create_vm,
+    engine_is_installed, finish_action, finish_doctor, host_setup, load_vm_config, open_url,
+    prepare_installer_task, progress_detail, provision_vm, read_vm_config, render_command,
+    run_doctor, save_settings, selected, setup_succeeded, snapshot_vm, start_bridge,
+    start_install, start_vm_task, stop_bridge, tool, vm_create_job, vm_is_running,
 };
 
 /// Which handler owns a message.
@@ -102,6 +102,7 @@ fn domain(message: &Message) -> Domain {
         | Message::CancelInstall
         | Message::EngineInstalled { .. } => Domain::Install,
         Message::VmCreated(_)
+        | Message::VmStarted(_)
         | Message::EjectInstaller
         | Message::BuildCommand
         | Message::StartVm
@@ -109,8 +110,7 @@ fn domain(message: &Message) -> Domain {
         | Message::VmStatus
         | Message::SnapshotVm
         | Message::VmCommandDone { .. }
-        | Message::CreateArmVm
-        | Message::CloseInstallGuide => Domain::Vm,
+        | Message::CreateArmVm => Domain::Vm,
         Message::MetricsFetched(_)
         | Message::VmMetricsFetched(_)
         | Message::ScreenCaptured(_)
@@ -374,11 +374,10 @@ fn on_setup_next(studio: &mut Studio) -> Task<Message> {
     let mut task = Task::none();
     match step {
         SetupStep::Welcome => task = run_doctor(studio),
-        SetupStep::Vm if studio.vm_created => {
-            studio.modal = Some(Modal::InstallGuide);
+        SetupStep::Configure if studio.vm_created => {
             task = prepare_installer_task(studio);
         }
-        SetupStep::Vm => {
+        SetupStep::Configure => {
             // OpenCore generation and thin disk creation can take seconds;
             // show a spinner and do them off the UI thread so the window never
             // looks frozen on "Create VM".
@@ -400,16 +399,21 @@ fn on_setup_next(studio: &mut Studio) -> Task<Message> {
             );
             return Task::perform(
                 async move {
-                    match tokio::task::spawn_blocking(move || create_vm(&job)).await {
-                        Ok(result) => result.map_err(|error| error.to_string()),
+                    match tokio::task::spawn_blocking(move || {
+                        let config = create_vm(&job).map_err(|error| error.to_string())?;
+                        let host_settings = apply_host_settings_sync(&job.root, &job.name).err();
+                        Ok((config, host_settings))
+                    })
+                    .await
+                    {
+                        Ok(result) => result,
                         Err(error) => Err(format!("VM creation task failed: {error}")),
                     }
                 },
                 Message::VmCreated,
             );
         }
-        SetupStep::Summary => return update(studio, Message::FinishSetup),
-        SetupStep::Doctor | SetupStep::Engine | SetupStep::MacOs | SetupStep::Install => {}
+        SetupStep::Doctor | SetupStep::Engine | SetupStep::Install => {}
     }
     if let Some(next) = step.next() {
         studio.stage = Stage::Setup(next);
@@ -525,22 +529,13 @@ fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::ApplyDoctorFix(code) => apply_doctor_fix(studio, &code),
         Message::ShowFixHelp(code) => {
-            let under_guide = matches!(studio.modal, Some(Modal::InstallGuide));
             studio.modal = Some(Modal::FixHelp {
                 help: help_for(code),
-                under_guide,
             });
             Task::none()
         }
         Message::CloseFixHelp => {
-            studio.modal = match studio.modal {
-                // The Recovery checklist is mandatory: restore it when the
-                // explanation was opened on top of it.
-                Some(Modal::FixHelp {
-                    under_guide: true, ..
-                }) => Some(Modal::InstallGuide),
-                _ => None,
-            };
+            studio.modal = None;
             Task::none()
         }
         Message::RestartHost => {
@@ -731,26 +726,14 @@ fn on_install(studio: &mut Studio, message: Message) -> Task<Message> {
             match result {
                 Ok(()) => {
                     studio.installer = InstallerState::Ready;
-                    let registered = match read_vm_config(&studio.portable_root, &studio.vm_name) {
-                        Ok(config) => {
-                            register_vm_with_ctl(studio, &config).map_err(|error| error.to_string())
-                        }
-                        Err(error) => Err(error.to_string()),
-                    };
-                    match registered {
-                        Ok(()) => {
-                            studio.status =
-                                Notice::success("VM registered in reims-ctl; starting it...");
-                            studio.push_log("VM registered in reims-ctl");
-                        }
-                        Err(error) => {
-                            studio.status = Notice::error(error.clone());
-                            studio
-                                .toasts
-                                .push("VM setup failed", Some(error), ToastKind::Error);
-                            return Task::none();
-                        }
-                    }
+                    studio.pending_action = Some(Job::start(ActionKind::Launch));
+                    studio.status =
+                        Notice::info("VM registered in reims-ctl; starting it...");
+                    studio.toasts.busy(
+                        "Starting VM",
+                        Some(String::from("Registering and launching QEMU")),
+                    );
+                    start_vm_task(studio, true)
                 }
                 Err(error) => {
                     studio.installer = InstallerState::Failed(error.clone());
@@ -761,17 +744,9 @@ fn on_install(studio: &mut Studio, message: Message) -> Task<Message> {
                     studio
                         .logs
                         .push(format!("installer preparation failed: {error}"));
-                    return Task::none();
+                    Task::none()
                 }
             }
-            let toast = launch_vm(studio);
-            match studio.vm_launch_error.clone() {
-                Some(error) => studio
-                    .toasts
-                    .retitle(toast, "VM did not start", Some(error)),
-                None => studio.toasts.retitle(toast, "VM started", None),
-            };
-            Task::none()
         }
         Message::InstallEngine | Message::RetryInstall => start_install(studio),
         Message::CancelInstall => {
@@ -819,18 +794,18 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.toasts.clear_busy();
             let toast = finish_action(studio, ActionKind::Vm, ActionResult::of(&result));
             match result {
-                Ok(config) => {
+                Ok((config, host_settings_error)) => {
                     studio.vm_config = Some(config.clone());
                     studio.push_log(format!(
                         "VM {} saved: {} MiB, {} vCPUs",
                         config.name, config.ram_mib, config.vcpus
                     ));
-                    match apply_host_settings(studio) {
-                        Ok(()) => {
+                    match host_settings_error {
+                        None => {
                             studio.post_install_applied = true;
                             studio.push_log("host OpenCore settings applied automatically");
                         }
-                        Err(error) => {
+                        Some(error) => {
                             studio.push_log(format!("host OpenCore settings failed: {error}"));
                         }
                     }
@@ -842,7 +817,7 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                             config.name, config.ram_mib, config.vcpus
                         )),
                     );
-                    // Stay on step 5 so the Recovery checklist is visible
+                    // Stay on step Configure so the Recovery checklist is visible
                     // before the installer starts downloading.
                     studio.vm_created = true;
                     Task::none()
@@ -866,12 +841,6 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::CloseInstallGuide => {
-            if matches!(studio.modal, Some(Modal::InstallGuide)) {
-                studio.modal = None;
-            }
-            Task::none()
-        }
         Message::BuildCommand => {
             match render_command(studio) {
                 Ok(command) => {
@@ -883,17 +852,44 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::StartVm => {
-            let toast = launch_vm(studio);
-            match studio.vm_launch_error.clone() {
-                Some(error) => studio
-                    .toasts
-                    .retitle(toast, "VM did not start", Some(error)),
-                None => studio.toasts.retitle(toast, "VM started", None),
-            };
-            if studio.vm_launch_error.is_none() {
-                return vm_tuning_task(studio);
+            if studio
+                .pending_action
+                .as_ref()
+                .is_some_and(|job| job.kind == ActionKind::Launch)
+            {
+                return Task::none();
             }
-            Task::none()
+            studio.pending_action = Some(Job::start(ActionKind::Launch));
+            studio.toasts.busy(
+                "Starting VM",
+                Some(String::from("Registering and launching QEMU")),
+            );
+            start_vm_task(studio, false)
+        }
+        Message::VmStarted(result) => {
+            studio.toasts.clear_busy();
+            let toast = finish_action(studio, ActionKind::Launch, ActionResult::of(&result));
+            match result {
+                Ok(config) => {
+                    studio.vm_config = Some(config.clone());
+                    studio.vm_launched = true;
+                    studio.vm_started_at = Some(std::time::Instant::now());
+                    studio.vm_launch_error = None;
+                    studio.status =
+                        Notice::success("QEMU is running with the macOS installer attached.");
+                    studio.push_log("QEMU started with installer attached");
+                    start_bridge(studio);
+                    studio.toasts.retitle(toast, "VM started", None);
+                    vm_tuning_task(studio)
+                }
+                Err(error) => {
+                    studio.vm_launched = false;
+                    studio.vm_launch_error = Some(error.clone());
+                    studio.status = Notice::error(format!("VM did not start: {error}"));
+                    studio.toasts.retitle(toast, "VM did not start", Some(error));
+                    Task::none()
+                }
+            }
         }
         Message::StopVm => on_stop_vm(studio),
         Message::VmStatus => on_vm_status(studio),
@@ -1215,6 +1211,9 @@ mod reducer {
             fixes: Vec::new(),
             whpx_pending_reboot: true,
             available_memory_mib: 6144,
+            logical_cpus: 8,
+            physical_cpus: 4,
+            screen_resolution: Some((1920, 1080)),
         };
         let _ = update(&mut studio, Message::DoctorFinished(Ok(diagnosis)));
 
@@ -1390,6 +1389,7 @@ mod reducer {
             Message::InstallerKind(InstallerKind::Offline),
             Message::InstallerPrepared(Err(String::from("x"))),
             Message::VmCreated(Err(String::from("x"))),
+            Message::VmStarted(Err(String::from("x"))),
             Message::EjectInstaller,
             Message::ApplyHostFix(0),
             Message::FixApplied {
@@ -1401,7 +1401,6 @@ mod reducer {
             Message::ApplyAllFixes,
             Message::ShowFixHelp("virtualization"),
             Message::CloseFixHelp,
-            Message::CloseInstallGuide,
             Message::OpenDoc(String::from("https://example.invalid")),
             Message::RestartHost,
             Message::StopVm,
@@ -1482,6 +1481,7 @@ mod reducer {
             | Message::CancelInstall
             | Message::EngineInstalled { .. } => Domain::Install,
             Message::VmCreated(_)
+            | Message::VmStarted(_)
             | Message::EjectInstaller
             | Message::BuildCommand
             | Message::StartVm
@@ -1489,8 +1489,7 @@ mod reducer {
             | Message::VmStatus
             | Message::SnapshotVm
             | Message::VmCommandDone { .. }
-            | Message::CreateArmVm
-            | Message::CloseInstallGuide => Domain::Vm,
+            | Message::CreateArmVm => Domain::Vm,
             Message::MetricsFetched(_)
             | Message::VmMetricsFetched(_)
             | Message::ScreenCaptured(_)
