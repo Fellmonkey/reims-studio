@@ -31,6 +31,9 @@ All notable changes to Reims Studio are recorded here. The format follows
 - MSRV, script, workflow and Python gates in CI, and a smoke test that runs the
   published launcher against a generated portable folder.
 - Build provenance attestations for release assets.
+- `docs/UI_STYLE.md`: the UI contract (stack, tokens, typography, layout
+  rules, components, verification). `CONTRIBUTING.md` now requires UI changes
+  to follow it and to attach dark/light screenshots.
 
 ### Changed
 

@@ -103,6 +103,10 @@ Stateful `Component` is deprecated in iced 0.14, so the launcher does not build 
 - Reuse comes from plain functions in `ui/widgets.rs` (for example `field`), `ui/theme.rs` (`card`, `badge`, `muted`, `primary`, icon actions, tokens) and `ui/telemetry.rs` (resource meters), not from custom widget types. `ui/toast.rs` is the one local widget wrapper, needed because the stock toast fades text forever under tiny-skia damage tracking.
 - Colors and spacing come from the shadcn tokens in `ui/theme.rs` so light and dark modes share one layout.
 
+The complete UI contract — stack, tokens, typography, layout rules, component
+inventory and verification expectations — is [UI_STYLE.md](UI_STYLE.md). A UI
+change that contradicts it must update the document in the same pull request.
+
 ## Host requirements
 
 | Windows | Linux |
