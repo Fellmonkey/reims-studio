@@ -34,6 +34,10 @@ All notable changes to Reims Studio are recorded here. The format follows
 - `docs/UI_STYLE.md`: the UI contract (stack, tokens, typography, layout
   rules, components, verification). `CONTRIBUTING.md` now requires UI changes
   to follow it and to attach dark/light screenshots.
+- Branding: the Windows launcher embeds `reims-studio.ico` (link-time
+  resource), both platforms set the window/taskbar icon at runtime from the
+  bundled PNG, and the Linux release archive ships a `reims-studio.desktop`
+  entry with PNG/SVG icons for app menus.
 
 ### Changed
 

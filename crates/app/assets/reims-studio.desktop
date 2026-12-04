@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Reims Studio
+GenericName=macOS VM launcher
+Comment=Run macOS Tahoe on Windows and Linux without building anything
+# Portable launcher: adjust Exec to the absolute path of the binary, or place
+# reims-studio on PATH, then install via e.g.:
+#   xdg-desktop-menu install --novendor reims-studio.desktop
+Exec=reims-studio %U
+Icon=reims-studio
+Terminal=false
+Categories=Utility;System;Emulator;
+StartupNotify=true

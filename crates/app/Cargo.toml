@@ -26,9 +26,12 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 
 [dev-dependencies]
 tempfile.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+resvg = "0.45.1"
+usvg = "0.45.1"
 
 [target.'cfg(windows)'.build-dependencies]
-winres = "0.1.12"
+embed-resource = "2.5.0"
 
 [lints]
 workspace = true

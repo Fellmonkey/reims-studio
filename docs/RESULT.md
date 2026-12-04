@@ -7,7 +7,7 @@ Reims Studio v1.0 publishes a launcher, engine bundles and a JSON engine index. 
 | Artifact | Description |
 |---|---|
 | `reims-studio-windows-x64.exe` | Windows x64 launcher, MSVC, UTF-8 and `longPathAware`, `asInvoker`, published as an executable file |
-| `reims-studio-linux-x64.tar.gz` | Linux x64 launcher with the executable bit preserved, the layer `.so` and its JSON, and `LICENSE`/`NOTICE` |
+| `reims-studio-linux-x64.tar.gz` | Linux x64 launcher with the executable bit preserved, the layer `.so` and its JSON, the `reims-studio.desktop` desktop entry, branded icons under `icons/`, and `LICENSE`/`NOTICE` |
 | `VkLayer_reims_gpu_select.dll` + `.json` | Static Vulkan layer for identical GPU IDs (Windows, loose files) |
 | `SHA256SUMS-windows-x64`, `SHA256SUMS-linux-x64` | Per-platform checksums, one file per matrix leg |
 | `SHA256SUMS` | All per-platform checksums merged by the single publish job |

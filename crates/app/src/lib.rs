@@ -136,10 +136,25 @@ fn launch_gui() -> iced::Result {
 }
 
 fn window_settings() -> iced::window::Settings {
-    iced::window::Settings {
+    let mut settings = iced::window::Settings {
         size: Size::new(1120.0, 760.0),
         ..iced::window::Settings::default()
+    };
+    if let Ok(icon) = app_icon() {
+        settings.icon = Some(icon);
     }
+    settings
+}
+
+/// The brand icon for the window, decoded from the embedded PNG.
+///
+/// The icon is applied at runtime instead of link-time resources, so the same
+/// binary carries it on every platform without touching `rc.exe`. 256 pixels is
+/// the ceiling worth embedding: Windows scales it down for the title bar and
+/// the taskbar, and a bigger source only costs memory once decoded.
+fn app_icon() -> Result<iced::window::Icon, String> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/reims-studio.png");
+    iced::window::icon::from_file_data(ICON_PNG, None).map_err(|error| format!("{error:?}"))
 }
 
 /// Top-level screen, owned by the UI shell so rendering and navigation agree.

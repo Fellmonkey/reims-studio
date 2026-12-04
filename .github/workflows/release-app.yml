@@ -139,7 +139,8 @@ jobs:
           cp LICENSE NOTICE dist/
 
       # The Linux launcher ships as a tar.gz so the executable bit survives the
-      # download; a bare binary loses it.
+      # download; a bare binary loses it. The archive also carries the desktop
+      # entry and icons so Linux desktops show the brand in app menus.
       - name: Package the Linux build
         if: matrix.suffix == 'linux-x64'
         shell: bash
@@ -148,6 +149,10 @@ jobs:
           staging="$(mktemp -d)"
           cp dist/* "$staging/"
           chmod +x "$staging/reims-studio-linux-x64"
+          cp crates/app/assets/reims-studio.desktop "$staging/"
+          mkdir -p "$staging/icons"
+          cp crates/app/assets/reims-studio.png "$staging/icons/reims-studio.png"
+          cp crates/app/assets/reims-studio.svg "$staging/icons/reims-studio.svg"
           tar -czf "dist/reims-studio-linux-x64.tar.gz" -C "$staging" .
           rm -rf "$staging"
           # The archive is the deliverable; the loose files stay only for checksums.

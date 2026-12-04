@@ -1,5 +1,9 @@
 # Reims Studio
 
+<p align="center">
+  <img src="crates/app/assets/reims-banner.svg" alt="Reims Studio banner" width="100%">
+</p>
+
 **Run macOS Tahoe on Windows and Linux without building anything.**
 
 Reims Studio is a portable launcher that takes care of the routine: it checks your PC, downloads a ready-made engine, verifies it, and starts the VM. The only download left to you is macOS itself.
