@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use sysinfo::{Disks, ProcessesToUpdate, System};
+use sysinfo::{Disks, Pid, ProcessesToUpdate, System};
 
 /// One sample of the host's memory, CPU and storage.
 ///
@@ -169,6 +169,21 @@ pub fn find_qemu_pid() -> Option<u32> {
     qemu_process(&system).map(|process| process.pid().as_u32())
 }
 
+/// Whether the given pid is still a live QEMU process.
+///
+/// `reims-ctl` writes the pid it spawned into the VM's `qemu.pid`, which is the
+/// launcher's VM-specific liveness signal. The name check keeps a recycled pid
+/// belonging to an unrelated process from looking like a live guest.
+pub fn qemu_process_is_alive(pid: u32) -> bool {
+    let Ok(mut system) = System::new() else {
+        return false;
+    };
+    system.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
+    system
+        .process(Pid::from_u32(pid))
+        .is_some_and(|process| is_qemu_name(&process.name().to_string_lossy()))
+}
+
 /// Samples the running QEMU process, if any.
 pub fn sample_vm() -> Option<VmMetrics> {
     let mut system = System::new_all().ok()?;
@@ -182,10 +197,15 @@ pub fn sample_vm() -> Option<VmMetrics> {
 }
 
 fn qemu_process(system: &System) -> Option<&sysinfo::Process> {
-    system.processes().values().find(|process| {
-        let name = process.name().to_string_lossy();
-        name.contains("qemu-system") || name.contains("qemu")
-    })
+    system
+        .processes()
+        .values()
+        .find(|process| is_qemu_name(&process.name().to_string_lossy()))
+}
+
+/// QEMU's process names all carry `qemu`; a pidfile can outlive its process.
+fn is_qemu_name(name: &str) -> bool {
+    name.contains("qemu-system") || name.contains("qemu")
 }
 
 #[cfg(test)]

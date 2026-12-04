@@ -706,9 +706,10 @@ mod tests {
 
     #[test]
     fn firmware_flag_false_with_hypervisor_is_not_no_hypervisor() {
-        let facts =
-            parse_windows_facts("NTFS|32|1920|1080|GenuineIntel|1|1|False|True|True|Running|2|True|True|8|4")
-                .expect("fixture");
+        let facts = parse_windows_facts(
+            "NTFS|32|1920|1080|GenuineIntel|1|1|False|True|True|Running|2|True|True|8|4",
+        )
+        .expect("fixture");
         assert_eq!(facts.virtualization_enabled, Some(true));
         assert!(facts.hyperv_hypervisor_enabled);
         assert_eq!(facts.whpx, WhpxState::Active);
@@ -857,7 +858,8 @@ GPU1:
     fn xrandr_current_line_parses_resolution() {
         let sample = "Screen 0: minimum 320 x 200, current 2560 x 1440, maximum 7680 x 4320\n";
         assert_eq!(parse_xrandr_current(sample), Some((2560, 1440)));
-        let trailing_comma = "Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 7680 x 4320\n";
+        let trailing_comma =
+            "Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 7680 x 4320\n";
         assert_eq!(parse_xrandr_current(trailing_comma), Some((1920, 1080)));
         assert_eq!(parse_xrandr_current("no current line here"), None);
         assert_eq!(parse_xrandr_current("current garbage x y"), None);

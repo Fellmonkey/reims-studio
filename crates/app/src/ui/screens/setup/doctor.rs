@@ -92,7 +92,10 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 let checked = acknowledged(studio, report);
                 let confirm = container(
                     column![
-                        t::body(theme, "Advisory findings need your confirmation to continue."),
+                        t::body(
+                            theme,
+                            "Advisory findings need your confirmation to continue."
+                        ),
                         checkbox(checked)
                             .label("I understand the advisory findings")
                             .on_toggle(Message::AckWarnings),

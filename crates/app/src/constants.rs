@@ -43,6 +43,14 @@ pub(crate) const ANIMATION_TICK: Duration = Duration::from_millis(16);
 /// How long a QMP port probe may take before QEMU counts as stopped.
 pub(crate) const VM_STATUS_TIMEOUT: Duration = Duration::from_millis(400);
 
+/// Grace period after a start before a missed liveness probe may stop the VM.
+/// `reims-ctl` writes `qemu.pid` just before QEMU is ready, so a short grace
+/// covers a slow spawn without hiding a crash for long.
+pub(crate) const VM_LIVENESS_GRACE: Duration = Duration::from_secs(2);
+
+/// Missed probes needed before the dashboard reports the VM as stopped.
+pub(crate) const VM_LIVENESS_MISSES_TO_STOP: u8 = 2;
+
 /// Release index download timeout.
 pub(crate) const INDEX_TIMEOUT: Duration = Duration::from_secs(15);
 

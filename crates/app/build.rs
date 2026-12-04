@@ -3,7 +3,12 @@
 //! `rc.exe` resource pipeline, staging the files in `OUT_DIR` (a space-free
 //! path) because `rc.exe` misbehaves with spaces.
 
-#![expect(clippy::expect_used, reason = "build scripts fail loudly")]
+// The resource embedding below is Windows-only. Declaring the expectation
+// unconditionally makes Linux CI fail with `unfulfilled_lint_expectations`.
+#![cfg_attr(
+    windows,
+    expect(clippy::expect_used, reason = "build scripts fail loudly")
+)]
 
 fn main() {
     #[cfg(windows)]

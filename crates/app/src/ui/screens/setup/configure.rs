@@ -113,10 +113,9 @@ fn macos_select<'a>(
     engine: Option<&EngineRelease>,
     theme: &'a Theme,
 ) -> Ui<'a> {
-    let mut select = shadcn_iced::select::select(
-        Some(studio.macos_version.clone()),
-        |value| Message::Edit(Field::MacVersion, value),
-    )
+    let mut select = shadcn_iced::select::select(Some(studio.macos_version.clone()), |value| {
+        Message::Edit(Field::MacVersion, value)
+    })
     .placeholder("Select macOS version")
     .label("Version");
     let mut added = 0;
@@ -128,22 +127,28 @@ fn macos_select<'a>(
     }
     // An engine without any listed match still needs at least one supported
     // option; fall back to its advertised minimum.
-    if added == 0 && let Some(engine) = engine {
+    if added == 0
+        && let Some(engine) = engine
+    {
         let base = engine.supported_macos_range.trim().trim_end_matches('+');
         if !base.is_empty() {
             select = select.option(String::from(base), format!("macOS {base}"));
         }
     }
-    column![select, t::muted(theme, "Versions are limited to what the selected engine supports.")]
-        .spacing(tokens::GAP_XS)
-        .into()
+    column![
+        select,
+        t::muted(
+            theme,
+            "Versions are limited to what the selected engine supports."
+        )
+    ]
+    .spacing(tokens::GAP_XS)
+    .into()
 }
 
 /// RAM slider from 2 GiB up to the host's free memory minus headroom.
 fn ram_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let available = studio
-        .host_available_mib
-        .unwrap_or(FALLBACK_AVAILABLE_MIB);
+    let available = studio.host_available_mib.unwrap_or(FALLBACK_AVAILABLE_MIB);
     let max = (available.saturating_sub(RAM_HEADROOM_MIB)).max(MIN_RAM_MIB);
     // 8 GiB is plenty for macOS; below that, recommend 3/4 of the free memory.
     let recommended = if available >= RECOMMENDED_RAM_MIB {
@@ -152,7 +157,12 @@ fn ram_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         (available * LOW_MEMORY_NUMERATOR / LOW_MEMORY_DENOMINATOR).max(MIN_RAM_MIB)
     };
     let recommended = recommended.clamp(MIN_RAM_MIB, max);
-    let current = studio.ram.trim().parse::<u64>().unwrap_or(MIN_RAM_MIB).clamp(MIN_RAM_MIB, max);
+    let current = studio
+        .ram
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(MIN_RAM_MIB)
+        .clamp(MIN_RAM_MIB, max);
 
     #[allow(clippy::cast_precision_loss, reason = "slider range")]
     let range = MIN_RAM_MIB as f32..=max as f32;
@@ -192,7 +202,12 @@ fn cpu_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         FALLBACK_PHYSICAL_CPUS
     };
     let recommended_cpus = physical.clamp(1, RECOMMENDED_VCPUS_CAP);
-    let current = studio.vcpus.trim().parse::<u32>().unwrap_or(1).clamp(1, logical as u32);
+    let current = studio
+        .vcpus
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(1)
+        .clamp(1, logical as u32);
 
     #[allow(clippy::cast_precision_loss, reason = "slider range")]
     let range = 1.0..=logical as f32;
@@ -210,9 +225,7 @@ fn cpu_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         "vCPUs",
         current.to_string(),
         control,
-        format!(
-            "Host: {logical} logical / {physical} physical · recommended {recommended_cpus}"
-        ),
+        format!("Host: {logical} logical / {physical} physical · recommended {recommended_cpus}"),
         current as usize == recommended_cpus,
     )
 }
@@ -221,10 +234,9 @@ fn cpu_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 fn resolution_picker<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let native = studio.screen_native.map(|(w, h)| format!("{w}x{h}"));
     let recommended = native.as_deref().unwrap_or(DEFAULT_RESOLUTION);
-    let mut select = shadcn_iced::select::select(
-        Some(studio.resolution.clone()),
-        |value| Message::Edit(Field::Resolution, value),
-    )
+    let mut select = shadcn_iced::select::select(Some(studio.resolution.clone()), |value| {
+        Message::Edit(Field::Resolution, value)
+    })
     .placeholder("Select resolution")
     .label("Resolution");
     for width in RESOLUTIONS {
@@ -238,12 +250,9 @@ fn resolution_picker<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let is_standard = RESOLUTIONS.contains(&studio.resolution.as_str());
     let mut items: Vec<Ui<'a>> = vec![select.into()];
     if !is_standard {
-        items.push(field(
-            "Custom",
-            &studio.resolution,
-            "1920x1080",
-            |value| Message::Edit(Field::Resolution, value),
-        ));
+        items.push(field("Custom", &studio.resolution, "1920x1080", |value| {
+            Message::Edit(Field::Resolution, value)
+        }));
     }
     items.push(t::muted(
         theme,

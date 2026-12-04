@@ -69,7 +69,10 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
         controls.push(t::secondary("Back", Message::SetupBack));
     }
     if step == SetupStep::Install {
-        controls.push(t::primary_enabled("Open dashboard", allowed.then_some(Message::FinishSetup)));
+        controls.push(t::primary_enabled(
+            "Open dashboard",
+            allowed.then_some(Message::FinishSetup),
+        ));
         controls.push(t::secondary("Settings", Message::Stage(Page::Settings)));
     } else {
         controls.push(t::primary_enabled(

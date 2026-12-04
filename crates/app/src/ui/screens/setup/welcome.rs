@@ -29,12 +29,8 @@ pub(super) fn view<'a>(_studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     .spacing(tokens::GAP_MD)
     .align_x(iced::Alignment::Center);
 
-    container(
-        column![body]
-            .spacing(tokens::GAP_LG)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    container(column![body].spacing(tokens::GAP_LG).height(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }

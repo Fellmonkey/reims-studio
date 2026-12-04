@@ -90,41 +90,32 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 ),
                 row![
                     column![
-                        format::maybe(
-                            engine.built_at.as_deref().map(|built| {
-                                widgets::kv(theme, "Built", catalog::human_date(built))
-                            })
-                        ),
-                        format::maybe(
-                            engine.source_revision.as_deref().map(|revision| {
-                                copy_kv(
-                                    theme,
-                                    "Source commit",
-                                    catalog::short_sha(revision),
-                                    revision.to_owned(),
-                                )
-                            })
-                        ),
-                        format::maybe(
-                            engine.qemu_revision.as_deref().map(|revision| {
-                                copy_kv(
-                                    theme,
-                                    "QEMU commit",
-                                    catalog::short_sha(revision),
-                                    revision.to_owned(),
-                                )
-                            })
-                        ),
+                        format::maybe(engine.built_at.as_deref().map(|built| {
+                            widgets::kv(theme, "Built", catalog::human_date(built))
+                        })),
+                        format::maybe(engine.source_revision.as_deref().map(|revision| {
+                            copy_kv(
+                                theme,
+                                "Source commit",
+                                catalog::short_sha(revision),
+                                revision.to_owned(),
+                            )
+                        })),
+                        format::maybe(engine.qemu_revision.as_deref().map(|revision| {
+                            copy_kv(
+                                theme,
+                                "QEMU commit",
+                                catalog::short_sha(revision),
+                                revision.to_owned(),
+                            )
+                        })),
                         format::maybe(summary_view),
                     ]
                     .spacing(tokens::GAP_SM)
                     .width(Length::FillPortion(2)),
-                    column![
-                        t::muted(theme, "Commit history"),
-                        changelog_view,
-                    ]
-                    .spacing(tokens::GAP_XS)
-                    .width(Length::FillPortion(3)),
+                    column![t::muted(theme, "Commit history"), changelog_view,]
+                        .spacing(tokens::GAP_XS)
+                        .width(Length::FillPortion(3)),
                 ]
                 .spacing(tokens::GAP_LG)
                 .height(Length::Fill),
@@ -166,12 +157,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 }
 
 /// A metadata row with a copy button next to its muted label.
-fn copy_kv<'a>(
-    theme: &'a Theme,
-    label: &'static str,
-    value: String,
-    copy_value: String,
-) -> Ui<'a> {
+fn copy_kv<'a>(theme: &'a Theme, label: &'static str, value: String, copy_value: String) -> Ui<'a> {
     row![
         widgets::kv(theme, label, value),
         t::secondary("Copy", Message::CopyText(copy_value)),

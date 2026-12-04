@@ -1,3 +1,4 @@
 local/001	rotation created an extra .3 file outside the retention window	rotation_keeps_the_configured_number_of_files
 local/002	The launcher reimplemented the QMP client and vm.lock beside reims-ctl and drifted from its protocol	launcher_does_not_reimplement_the_vm_lifecycle
 local/003	Get-Volume made the Windows host probe and Doctor wait about 15 seconds	windows_facts_script_uses_the_fast_disk_query
+local/004	The dashboard reported a stopped VM while QEMU was still running because it probed a TCP QMP port reims-ctl never opens	a_live_qemu_keeps_the_running_badge_for_the_whole_session

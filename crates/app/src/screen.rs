@@ -4,12 +4,21 @@
 //! stops QEMU. This module only asks QEMU for a `screendump` and turns the PPM
 //! reply into an iced image handle. A failed capture leaves the last frame on
 //! screen instead of replacing the UI with an error.
+//!
+//! `reims-ctl` gives QEMU a Unix-domain QMP socket even on Windows, so the
+//! socket is tried first and the TCP port from `settings.toml` is only a
+//! fallback for engines that still publish QMP over TCP.
 
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use uds_windows::UnixStream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -38,26 +47,87 @@ impl fmt::Debug for Frame {
     }
 }
 
-/// Captures one frame from the VM's QMP port into `target`.
+/// One QMP connection: the Unix socket used by `reims-ctl`, or legacy TCP.
+enum QmpStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl QmpStream {
+    /// Opens the `reims-ctl` socket first; only then tries the configured port.
+    fn open(socket: Option<&Path>, port: u16) -> Result<Self, String> {
+        if let Some(path) = socket
+            && let Ok(stream) = UnixStream::connect(path)
+        {
+            return Self::with_timeouts(Self::Unix(stream));
+        }
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
+            .map_err(|error| format!("QMP is not answering: {error}"))?;
+        Self::with_timeouts(Self::Tcp(stream))
+    }
+
+    fn with_timeouts(stream: Self) -> Result<Self, String> {
+        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        Ok(stream)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), String> {
+        let result = match self {
+            Self::Unix(stream) => stream.set_read_timeout(timeout),
+            Self::Tcp(stream) => stream.set_read_timeout(timeout),
+        };
+        result.map_err(|error| format!("cannot set QMP timeout: {error}"))
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), String> {
+        let result = match self {
+            Self::Unix(stream) => stream.set_write_timeout(timeout),
+            Self::Tcp(stream) => stream.set_write_timeout(timeout),
+        };
+        result.map_err(|error| format!("cannot set QMP timeout: {error}"))
+    }
+}
+
+impl Read for QmpStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Unix(stream) => stream.read(buffer),
+            Self::Tcp(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for QmpStream {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Unix(stream) => stream.write(buffer),
+            Self::Tcp(stream) => stream.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Unix(stream) => stream.flush(),
+            Self::Tcp(stream) => stream.flush(),
+        }
+    }
+}
+
+/// Captures one frame from the VM's QMP endpoint into `target`.
 ///
 /// # Errors
 ///
 /// Returns the connection, protocol or decode failure. All I/O has a timeout,
 /// so a busy QEMU can never block the UI thread.
-pub(crate) fn capture(port: u16, target: &Path) -> Result<Frame, String> {
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
-        .map_err(|error| format!("QMP is not answering: {error}"))?;
-    stream
-        .set_read_timeout(Some(IO_TIMEOUT))
-        .map_err(|error| format!("cannot set QMP timeout: {error}"))?;
-    stream
-        .set_write_timeout(Some(IO_TIMEOUT))
-        .map_err(|error| format!("cannot set QMP timeout: {error}"))?;
+pub(crate) fn capture(socket: Option<&Path>, port: u16, target: &Path) -> Result<Frame, String> {
+    let stream = QmpStream::open(socket, port)?;
     let mut reader = BufReader::new(stream);
-    // The greeting and any asynchronous events are skipped; we only wait for
-    // the reply to the command we just sent.
-    read_reply(&mut reader)?;
+    // QEMU greets with one `{"QMP":...}` line. Reading a reply here would
+    // block forever: no command has been sent yet. Asynchronous events sent
+    // after that are skipped by `read_reply` while it waits for our reply.
+    read_greeting(&mut reader)?;
     send(
         &mut reader,
         &serde_json::json!({ "execute": "qmp_capabilities" }),
@@ -84,7 +154,7 @@ pub(crate) fn capture(port: u16, target: &Path) -> Result<Frame, String> {
 }
 
 /// Writes one QMP command as a newline-delimited JSON object.
-fn send(reader: &mut BufReader<TcpStream>, command: &serde_json::Value) -> Result<(), String> {
+fn send(reader: &mut BufReader<QmpStream>, command: &serde_json::Value) -> Result<(), String> {
     let mut line = serde_json::to_string(command).map_err(|error| error.to_string())?;
     line.push('\n');
     reader
@@ -94,8 +164,29 @@ fn send(reader: &mut BufReader<TcpStream>, command: &serde_json::Value) -> Resul
         .map_err(|error| format!("QMP write failed: {error}"))
 }
 
+/// Reads QEMU's one-line QMP greeting.
+fn read_greeting(reader: &mut BufReader<QmpStream>) -> Result<(), String> {
+    loop {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("QMP read failed: {error}"))?;
+        if read == 0 {
+            return Err(String::from("QEMU closed the QMP connection"));
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        return if line.contains("\"QMP\"") {
+            Ok(())
+        } else {
+            Err(format!("unexpected QMP greeting: {}", line.trim()))
+        };
+    }
+}
+
 /// Reads lines until a command reply arrives.
-fn read_reply(reader: &mut BufReader<TcpStream>) -> Result<serde_json::Value, String> {
+fn read_reply(reader: &mut BufReader<QmpStream>) -> Result<serde_json::Value, String> {
     loop {
         let mut line = String::new();
         let read = reader
@@ -258,5 +349,74 @@ mod tests {
         assert!(decode_ppm(b"P6\n0 1\n255\n", 640).is_err());
         assert!(decode_ppm(b"P6\n1 1\n15\n\x01", 640).is_err());
         assert!(decode_ppm(b"P6\n2 2\n255\n\x01\x02\x03", 640).is_err());
+    }
+
+    /// Minimal QMP peer: greeting, capabilities, one screendump reply.
+    fn serve_qmp<S: Read + Write>(stream: S, target: &Path) {
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":10}}}}\n")
+            .expect("greeting");
+        reader.get_mut().flush().expect("flush greeting");
+        for expected in ["qmp_capabilities", "screendump"] {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read command");
+            let request: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("valid QMP command");
+            assert_eq!(request["execute"], expected);
+            if expected == "screendump" {
+                std::fs::write(target, b"P6\n1 1\n255\n\x01\x02\x03").expect("write dump");
+            }
+            reader
+                .get_mut()
+                .write_all(b"{\"return\":{}}\n")
+                .expect("reply");
+            reader.get_mut().flush().expect("flush reply");
+        }
+    }
+
+    #[test]
+    fn captures_a_frame_over_a_legacy_tcp_qmp_port() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let target = directory.path().join("tcp.ppm");
+        let server_target = target.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("tcp listener");
+        let port = listener.local_addr().expect("address").port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            serve_qmp(stream, &server_target);
+        });
+        let frame = capture(None, port, &target).expect("captured frame");
+        server.join().expect("server thread");
+        assert_eq!((frame.width, frame.height), (1, 1));
+        assert!(!target.exists(), "the throwaway PPM must be removed");
+    }
+
+    #[cfg(unix)]
+    fn bind_qmp_socket(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+        std::os::unix::net::UnixListener::bind(path)
+    }
+
+    #[cfg(windows)]
+    fn bind_qmp_socket(path: &Path) -> std::io::Result<uds_windows::UnixListener> {
+        uds_windows::UnixListener::bind(path)
+    }
+
+    #[test]
+    fn captures_a_frame_over_the_reims_ctl_unix_socket() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let socket_path = directory.path().join("qmp.sock");
+        let target = directory.path().join("unix.ppm");
+        let server_target = target.clone();
+        let listener = bind_qmp_socket(&socket_path).expect("unix listener");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            serve_qmp(stream, &server_target);
+        });
+        let frame = capture(Some(&socket_path), 1, &target).expect("captured frame");
+        server.join().expect("server thread");
+        assert_eq!((frame.width, frame.height), (1, 1));
+        assert!(!target.exists(), "the throwaway PPM must be removed");
     }
 }

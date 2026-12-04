@@ -23,6 +23,9 @@ ash = { version = "0.38", default-features = false, features = ["loaded"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+# `reims-ctl` gives QEMU a Unix-domain socket on Windows too; std has no
+# AF_UNIX stream there, so use the same shim zbus already links into this app.
+uds_windows = "1.2.1"
 
 [dev-dependencies]
 tempfile.workspace = true

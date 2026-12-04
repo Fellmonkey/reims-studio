@@ -100,10 +100,14 @@ fn scale_box(source: &image::RgbaImage, size: u32) -> Vec<u8> {
     let mut out = vec![0u8; (size * size * 4) as usize];
     for y in 0..size {
         let y0 = y * source_height / size;
-        let y1 = ((y + 1) * source_height / size).max(y0 + 1).min(source_height);
+        let y1 = ((y + 1) * source_height / size)
+            .max(y0 + 1)
+            .min(source_height);
         for x in 0..size {
             let x0 = x * source_width / size;
-            let x1 = ((x + 1) * source_width / size).max(x0 + 1).min(source_width);
+            let x1 = ((x + 1) * source_width / size)
+                .max(x0 + 1)
+                .min(source_width);
             let mut sum = [0u32; 4];
             let mut count = 0u32;
             for sy in y0..y1 {
@@ -138,10 +142,15 @@ fn dib_entry(rgba: &[u8], size: u32) -> Vec<u8> {
         // DIB rows are stored bottom-up.
         for x in 0..size {
             let index = ((y * size + x) * 4) as usize;
-            xor.extend_from_slice(&[rgba[index + 2], rgba[index + 1], rgba[index], rgba[index + 3]]);
+            xor.extend_from_slice(&[
+                rgba[index + 2],
+                rgba[index + 1],
+                rgba[index],
+                rgba[index + 3],
+            ]);
         }
     }
-    let mask_stride = ((size as usize + 31) / 32) * 4;
+    let mask_stride = (size as usize).div_ceil(32) * 4;
 
     let mut out = Vec::with_capacity(40 + xor.len() + mask_stride * size as usize);
     out.extend_from_slice(&40u32.to_le_bytes()); // biSize

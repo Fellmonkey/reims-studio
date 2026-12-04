@@ -20,8 +20,8 @@ use crate::{
     apply_host_settings_sync, apply_post_install, can_continue, catalog, create_vm,
     engine_is_installed, finish_action, finish_doctor, host_setup, load_vm_config, open_url,
     prepare_installer_task, progress_detail, provision_vm, read_vm_config, render_command,
-    run_doctor, save_settings, selected, setup_succeeded, snapshot_vm, start_bridge,
-    start_install, start_vm_task, stop_bridge, tool, vm_create_job, vm_is_running,
+    run_doctor, save_settings, selected, setup_succeeded, snapshot_vm, start_bridge, start_install,
+    start_vm_task, stop_bridge, tool, vm_create_job, vm_is_running, vm_qmp_socket,
 };
 
 /// Which handler owns a message.
@@ -308,29 +308,51 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
         ));
     }
     if studio.stage == Stage::Dashboard && studio.vm_launched {
-        // QMP is the only liveness signal the launcher has: a crashed QEMU
-        // leaves `vm_launched` stale until the user notices a frozen preview.
-        if studio.ticks.is_multiple_of(8) && !vm_is_running(studio) {
-            stop_bridge(studio);
-            studio.vm_launched = false;
-            studio.vm_started_at = None;
-            studio.vm_status = None;
-            studio.vm_metrics = None;
-            studio.notify(
-                Tone::Error,
-                String::from("QEMU stopped unexpectedly; the preview keeps the last frame."),
-            );
-            studio.push_log("QEMU no longer answers on QMP");
-        } else if studio.ticks.is_multiple_of(12)
+        // `reims-ctl` owns QEMU and does not publish a TCP QMP port: its
+        // `qemu.pid` and Unix socket are the authoritative liveness signals.
+        // Count consecutive misses so one short-lived probe failure cannot
+        // turn a running VM into a "stopped" badge while QEMU is still alive.
+        if studio.ticks.is_multiple_of(8) {
+            if vm_is_running(studio) {
+                studio.vm_liveness_misses = 0;
+            } else {
+                let past_grace = studio
+                    .vm_started_at
+                    .is_none_or(|started| started.elapsed() >= crate::constants::VM_LIVENESS_GRACE);
+                if past_grace {
+                    studio.vm_liveness_misses = studio.vm_liveness_misses.saturating_add(1);
+                }
+                if studio.vm_liveness_misses >= crate::constants::VM_LIVENESS_MISSES_TO_STOP {
+                    stop_bridge(studio);
+                    studio.vm_launched = false;
+                    studio.vm_started_at = None;
+                    studio.vm_liveness_misses = 0;
+                    studio.vm_status = None;
+                    studio.vm_metrics = None;
+                    studio.notify(
+                        Tone::Error,
+                        String::from(
+                            "QEMU stopped unexpectedly; the preview keeps the last frame.",
+                        ),
+                    );
+                    studio.push_log("QEMU process is gone; the VM is no longer running");
+                }
+            }
+        }
+        if studio.vm_launched
+            && studio.ticks.is_multiple_of(12)
             && !studio.screen_busy
             && let Ok(port) = studio.qmp_port.trim().parse::<u16>()
         {
             studio.screen_busy = true;
+            let socket = vm_qmp_socket(studio);
             let target = studio.portable_root.join("preview.ppm");
             tasks.push(Task::perform(
                 async move {
-                    match tokio::task::spawn_blocking(move || crate::screen::capture(port, &target))
-                        .await
+                    match tokio::task::spawn_blocking(move || {
+                        crate::screen::capture(Some(&socket), port, &target)
+                    })
+                    .await
                     {
                         Ok(result) => result,
                         Err(error) => Err(format!("screen task failed: {error}")),
@@ -714,6 +736,7 @@ fn on_install(studio: &mut Studio, message: Message) -> Task<Message> {
             }
             studio.vm_launched = false;
             studio.vm_started_at = None;
+            studio.vm_liveness_misses = 0;
             studio.vm_launch_error = None;
             prepare_installer_task(studio)
         }
@@ -727,8 +750,7 @@ fn on_install(studio: &mut Studio, message: Message) -> Task<Message> {
                 Ok(()) => {
                     studio.installer = InstallerState::Ready;
                     studio.pending_action = Some(Job::start(ActionKind::Launch));
-                    studio.status =
-                        Notice::info("VM registered in reims-ctl; starting it...");
+                    studio.status = Notice::info("VM registered in reims-ctl; starting it...");
                     studio.toasts.busy(
                         "Starting VM",
                         Some(String::from("Registering and launching QEMU")),
@@ -874,6 +896,7 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     studio.vm_config = Some(config.clone());
                     studio.vm_launched = true;
                     studio.vm_started_at = Some(std::time::Instant::now());
+                    studio.vm_liveness_misses = 0;
                     studio.vm_launch_error = None;
                     studio.status =
                         Notice::success("QEMU is running with the macOS installer attached.");
@@ -884,9 +907,12 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                 }
                 Err(error) => {
                     studio.vm_launched = false;
+                    studio.vm_liveness_misses = 0;
                     studio.vm_launch_error = Some(error.clone());
                     studio.status = Notice::error(format!("VM did not start: {error}"));
-                    studio.toasts.retitle(toast, "VM did not start", Some(error));
+                    studio
+                        .toasts
+                        .retitle(toast, "VM did not start", Some(error));
                     Task::none()
                 }
             }
@@ -1033,6 +1059,7 @@ fn on_vm_command_done(
                 stop_bridge(studio);
                 studio.vm_launched = false;
                 studio.vm_started_at = None;
+                studio.vm_liveness_misses = 0;
                 studio.vm_status = None;
                 studio.vm_metrics = None;
             }

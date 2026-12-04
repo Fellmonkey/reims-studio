@@ -12,6 +12,9 @@ pub mod toast;
 pub mod tokens;
 pub mod widgets;
 
+#[cfg(test)]
+mod liveness_tests;
+
 use iced::widget::{column, container, row, text};
 use iced::{Element, Length, Theme};
 use shadcn_iced::button as si_button;

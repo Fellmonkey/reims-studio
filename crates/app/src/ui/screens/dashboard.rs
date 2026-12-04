@@ -66,6 +66,18 @@ pub(crate) fn actions(studio: &Studio) -> Actions {
     }
 }
 
+/// Status badge shown next to the VM name. Kept pure so UI tests can assert
+/// the exact text the dashboard renders after each state change.
+pub(crate) fn state(studio: &Studio) -> (String, t::Tone) {
+    if let Some(error) = &studio.vm_launch_error {
+        (format!("failed: {error}"), t::Tone::Error)
+    } else if studio.vm_launched {
+        (String::from("running"), t::Tone::Success)
+    } else {
+        (String::from("stopped"), t::Tone::Info)
+    }
+}
+
 /// Log slider position; log pages stay far below 2^24, where `f32` is exact.
 #[allow(
     clippy::cast_precision_loss,
@@ -94,13 +106,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let (verdict, verdict_tone) = format::verdict(studio.preflight.as_ref());
     let (installer_text, installer_tone) = format::badge_for(&studio.installer);
     let enabled = actions(studio);
-    let (state, state_tone) = if let Some(error) = &studio.vm_launch_error {
-        (format!("failed: {error}"), t::Tone::Error)
-    } else if studio.vm_launched {
-        (String::from("running"), t::Tone::Success)
-    } else {
-        (String::from("stopped"), t::Tone::Info)
-    };
+    let (state, state_tone) = state(studio);
     row![
         column![
             preview_card(studio, theme, enabled),

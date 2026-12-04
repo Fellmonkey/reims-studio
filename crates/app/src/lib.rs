@@ -393,6 +393,12 @@ struct Studio {
     vm_status: Option<String>,
     /// Wall-clock time of the last successful VM start, for the uptime label.
     vm_started_at: Option<std::time::Instant>,
+    /// Consecutive liveness checks that found no QEMU process. A single missed
+    /// probe must never flip the badge while the guest is actually running.
+    vm_liveness_misses: u8,
+    /// Test seam: forces the liveness probe without spawning a real guest.
+    #[cfg(test)]
+    vm_liveness_override: Option<bool>,
     /// Last QMP screen dump, kept while stopped so the preview stays useful.
     preview: Option<screen::Frame>,
     /// Whether a screen capture is already running.
@@ -826,6 +832,9 @@ fn boot_from(
             vm_launch_error: None,
             vm_status: None,
             vm_started_at: None,
+            vm_liveness_misses: 0,
+            #[cfg(test)]
+            vm_liveness_override: None,
             preview: None,
             screen_busy: false,
             screen_error: None,
@@ -1205,10 +1214,7 @@ fn start_vm_task(studio: &Studio, register: bool) -> Task<Message> {
     let job = VmStartJob {
         root: studio.portable_root.clone(),
         name: studio.vm_name.clone(),
-        engine_id: studio
-            .installed_engine_id
-            .clone()
-            .unwrap_or_default(),
+        engine_id: studio.installed_engine_id.clone().unwrap_or_default(),
         installer_kind: studio.installer_kind,
         gpu_select: studio.gpu_select.clone(),
         register,
@@ -1363,11 +1369,28 @@ fn engine_ready(studio: &Studio) -> bool {
         })
 }
 
-/// Whether QEMU is answering on this VM's QMP port. Replacing a running
-/// engine's binaries underneath it would corrupt the session, as upstream's
-/// `reims-ctl update` also refuses to do.
+/// Whether this VM's QEMU process is still alive.
+///
+/// `reims-ctl` owns the VM and does not expose a TCP QMP port: it starts QEMU
+/// with `-qmp unix:<vm dir>/qmp.sock,...` and records the spawned pid in
+/// `<vm dir>/qemu.pid`. The pidfile is the VM-specific liveness signal; the
+/// legacy TCP probe stays as a fallback for engines that still publish QMP on
+/// the port from `settings.toml`. Replacing a running engine's binaries
+/// underneath it would corrupt the session, as upstream's `reims-ctl update`
+/// also refuses to do.
 fn vm_is_running(studio: &Studio) -> bool {
-    let Ok(port) = studio.qmp_port.parse::<u16>() else {
+    #[cfg(test)]
+    if let Some(result) = studio.vm_liveness_override {
+        return result;
+    }
+    let vm_dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
+    if let Ok(raw) = std::fs::read_to_string(vm_dir.join("qemu.pid"))
+        && let Ok(pid) = raw.trim().parse::<u32>()
+        && reims_platform::qemu_process_is_alive(pid)
+    {
+        return true;
+    }
+    let Ok(port) = studio.qmp_port.trim().parse::<u16>() else {
         return false;
     };
     std::net::TcpStream::connect_timeout(
@@ -1375,6 +1398,11 @@ fn vm_is_running(studio: &Studio) -> bool {
         constants::VM_STATUS_TIMEOUT,
     )
     .is_ok()
+}
+
+/// Path of the QMP socket `reims-ctl` gives this VM's QEMU process.
+fn vm_qmp_socket(studio: &Studio) -> PathBuf {
+    crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name).join("qmp.sock")
 }
 
 fn snapshot_vm(img: &Path, disk: &Path, tag: &str) -> AppResult<String> {
