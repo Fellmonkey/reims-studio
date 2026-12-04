@@ -2994,9 +2994,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -3810,8 +3810,7 @@ dependencies = [
 [[package]]
 name = "shadcn-iced"
 version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96b6047bc7a92107fea0d79d9b05b1fd199c97c7d6856f13db02e238088c0835"
+source = "git+https://github.com/r4ai/shadcn-iced?rev=fab3dfe5383c4992558b08b28f689fd42c994807#fab3dfe5383c4992558b08b28f689fd42c994807"
 dependencies = [
  "iced",
  "shadcn_iced_core",
@@ -3820,8 +3819,7 @@ dependencies = [
 [[package]]
 name = "shadcn_iced_core"
 version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32fca16231c837ac6e3f9e666c1930de45b826a0fe8ed3b74b3da34a972f8f79"
+source = "git+https://github.com/r4ai/shadcn-iced?rev=fab3dfe5383c4992558b08b28f689fd42c994807#fab3dfe5383c4992558b08b28f689fd42c994807"
 dependencies = [
  "iced",
 ]

@@ -9,7 +9,8 @@ repository.workspace = true
 
 [dependencies]
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "canvas", "tokio", "thread-pool", "linux-theme-detection", "x11", "wayland", "advanced", "svg", "image"] }
-shadcn-iced = "0.3.1"
+# Pinned to the unreleased upstream fix commit until 0.3.2 is published.
+shadcn-iced = { git = "https://github.com/r4ai/shadcn-iced", rev = "fab3dfe5383c4992558b08b28f689fd42c994807", version = "0.3.1" }
 reims-core = { version = "0.1.0", path = "../core" }
 reims-platform = { version = "0.1.0", path = "../platform" }
 reims-engine-mgr = { version = "0.1.0", path = "../engine-mgr" }

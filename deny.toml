@@ -25,3 +25,6 @@ allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "ISC", 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# shadcn-iced is pinned to an unreleased upstream fix (see crates/app/Cargo.toml).
+required-git-spec = "rev"
+allow-git = ["https://github.com/r4ai/shadcn-iced"]
