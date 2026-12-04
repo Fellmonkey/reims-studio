@@ -33,3 +33,13 @@ complexity = "warn"
 perf = "warn"
 unwrap_used = "warn"
 expect_used = "warn"
+
+# Release profile tuned for binary size (launcher GUI, not perf-critical).
+# LTO + a single codegen unit let the linker drop dead code (e.g. the unused
+# wgpu backend and image codecs) instead of pulling in whole crates.
+[profile.release]
+opt-level = "z"          # optimize for size
+lto = "fat"             # cross-crate inlining + dead-code elimination
+codegen-units = 1       # program-wide optimization within a crate
+panic = "abort"         # drop panic-unwind machinery (.pdata section)
+strip = true            # do not emit symbols / PDB for the binary
