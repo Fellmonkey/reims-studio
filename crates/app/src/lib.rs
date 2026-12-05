@@ -894,9 +894,11 @@ fn boot_from(
                 .iter()
                 .position(|engine| engine.channel == settings.channel)
         });
-    let installed_engine_id = selected_engine.and_then(|index| {
-        engine_is_installed(&portable_root, &engines[index])
-            .then(|| engines[index].engine_id.clone())
+    let installed_engine_id = recorded_engine_id(&portable_root, DEFAULT_VM).or_else(|| {
+        selected_engine.and_then(|index| {
+            engine_is_installed(&portable_root, &engines[index])
+                .then(|| engines[index].engine_id.clone())
+        })
     });
     let status = settings_notice.unwrap_or(status);
     let mode = ui::load_theme(&portable_root);
@@ -1370,7 +1372,11 @@ fn start_vm_task(studio: &Studio, register: bool) -> Task<Message> {
     let job = VmStartJob {
         root: studio.portable_root.clone(),
         name: studio.vm_name.clone(),
-        engine_id: studio.installed_engine_id.clone().unwrap_or_default(),
+        engine_id: studio
+            .installed_engine_id
+            .clone()
+            .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
+            .unwrap_or_default(),
         installer_kind: studio.installer_kind,
         gpu_select: studio.gpu_select.clone(),
         register,
@@ -1384,6 +1390,23 @@ fn start_vm_task(studio: &Studio, register: bool) -> Task<Message> {
         },
         Message::VmStarted,
     )
+}
+
+/// The engine a VM is recorded to use, from its `engine.id` file.
+///
+/// The catalog alone is not authoritative: a VM switched to a development
+/// build has no entry in the master-channel catalog loaded at startup, and
+/// forgetting its engine made every Start fail with an empty engine id.
+/// The recorded id counts only while its bundle is present on disk.
+fn recorded_engine_id(root: &Path, vm_name: &str) -> Option<String> {
+    let dir = reims_engine_mgr::vm_dir(root, vm_name);
+    let recorded = std::fs::read_to_string(dir.join("engine.id")).ok()?;
+    let engine_id = recorded.trim().to_owned();
+    if engine_id.is_empty() {
+        return None;
+    }
+    let manifest = reims_engine_mgr::engine_dir(root, &engine_id).join("manifest.json");
+    manifest.is_file().then_some(engine_id)
 }
 
 /// Whether an engine bundle advertises live migration in its manifest.
@@ -2671,6 +2694,32 @@ mod provision_tests {
         assert!(
             root.join("vms").join("freshvm").join("disk.qcow2").exists(),
             "a fresh VM still gets a system disk"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recorded_engine_id_reads_the_vm_record_when_the_bundle_exists() {
+        let root =
+            std::env::temp_dir().join(format!("reims-recorded-engine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(recorded_engine_id(&root, "vm1"), None, "no vm dir yet");
+
+        let vm_dir = root.join("vms").join("vm1");
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        std::fs::write(vm_dir.join("engine.id"), "win64-development-test\n").expect("engine.id");
+        assert_eq!(
+            recorded_engine_id(&root, "vm1"),
+            None,
+            "a recorded id without its bundle on disk does not count"
+        );
+
+        let bundle = root.join("engines").join("win64-development-test");
+        std::fs::create_dir_all(&bundle).expect("bundle dir");
+        std::fs::write(bundle.join("manifest.json"), "{}").expect("manifest");
+        assert_eq!(
+            recorded_engine_id(&root, "vm1").as_deref(),
+            Some("win64-development-test")
         );
         let _ = std::fs::remove_dir_all(&root);
     }

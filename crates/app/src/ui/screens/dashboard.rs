@@ -144,7 +144,10 @@ pub(crate) fn snapshot_age_label(created_unix: i64, now_unix: i64) -> String {
 /// Renders the VM home screen.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let engine_line = selected(studio).map_or_else(
-        || String::from("No engine selected — open the Engines page."),
+        || match studio.installed_engine_id.as_deref() {
+            Some(id) => format!("{id} (recorded for this VM)"),
+            None => String::from("No engine selected — open the Engines page."),
+        },
         |engine| format!("{} · {} channel", engine.engine_id, engine.channel),
     );
     let (verdict, verdict_tone) = format::verdict(studio.preflight.as_ref());

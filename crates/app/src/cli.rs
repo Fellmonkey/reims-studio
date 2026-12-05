@@ -72,47 +72,74 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     let index: EngineIndex =
         load_json(&portable_root.join("index.json")).map_err(|error| error.to_string())?;
     index.validate().map_err(|error| error.to_string())?;
-    let release = select_release(&index, HostOs::current(), settings.channel).ok_or_else(|| {
-        format!(
+
+    // The VM's recorded engine is authoritative: the single cached index.json
+    // only holds the last-refreshed channel, so selecting from it by the
+    // settings channel fails after a channel refresh or an engine switch.
+    let recorded = crate::recorded_engine_id(portable_root, reims_engine_mgr::DEFAULT_VM);
+    let release = match &recorded {
+        Some(engine_id) => index
+            .engines
+            .iter()
+            .find(|release| &release.engine_id == engine_id),
+        None => select_release(&index, HostOs::current(), settings.channel),
+    };
+    let Some(engine_id) = recorded.or_else(|| release.map(|r| r.engine_id.clone())) else {
+        return Err(format!(
             "no {} engine for {} in index.json",
             settings.channel,
             HostOs::current()
-        )
-    })?;
+        ));
+    };
 
-    let bundle = engine_dir(portable_root, &release.engine_id);
+    let bundle = engine_dir(portable_root, &engine_id);
     let manifest: EngineManifest =
         load_json(&bundle.join("manifest.json")).map_err(|error| error.to_string())?;
     manifest.validate().map_err(|error| error.to_string())?;
-    if manifest.abi_version != release.abi_version {
-        return Err(String::from("manifest and index disagree on abi_version"));
-    }
-    if manifest.engine_id != release.engine_id {
+    if manifest.os != HostOs::current() {
         return Err(format!(
-            "manifest engine_id {} != index {}",
-            manifest.engine_id, release.engine_id
+            "engine {} targets {} but this host is {}",
+            manifest.engine_id,
+            manifest.os,
+            HostOs::current()
         ));
     }
-    if manifest.os != release.os {
-        return Err(format!(
-            "manifest os {} != index {}",
-            manifest.os, release.os
-        ));
-    }
-    if manifest.channel != release.channel {
-        return Err(format!(
-            "manifest channel {} != index {}",
-            manifest.channel, release.channel
-        ));
-    }
-    if manifest.supported_macos_range != release.supported_macos_range {
-        return Err(format!(
-            "manifest macOS range {} != index {}",
-            manifest.supported_macos_range, release.supported_macos_range
-        ));
+    if let Some(release) = release {
+        if manifest.abi_version != release.abi_version {
+            return Err(String::from("manifest and index disagree on abi_version"));
+        }
+        if manifest.engine_id != release.engine_id {
+            return Err(format!(
+                "manifest engine_id {} != index {}",
+                manifest.engine_id, release.engine_id
+            ));
+        }
+        if manifest.os != release.os {
+            return Err(format!(
+                "manifest os {} != index {}",
+                manifest.os, release.os
+            ));
+        }
+        if manifest.channel != release.channel {
+            return Err(format!(
+                "manifest channel {} != index {}",
+                manifest.channel, release.channel
+            ));
+        }
+        if manifest.supported_macos_range != release.supported_macos_range {
+            return Err(format!(
+                "manifest macOS range {} != index {}",
+                manifest.supported_macos_range, release.supported_macos_range
+            ));
+        }
     }
 
     if mode.requires_archive() {
+        let Some(release) = release else {
+            return Err(String::from(
+                "install check needs the engine entry from index.json",
+            ));
+        };
         let archive = portable_root
             .join("cache")
             .join(format!("{}.tar.zst", release.engine_id));
@@ -134,6 +161,7 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     };
     vm.validate().map_err(|error| error.to_string())?;
 
+    let channel = manifest.channel;
     let adapter = EngineAdapter::for_manifest(&manifest).map_err(|error| error.to_string())?;
     let installer_image = vm.installer_attached.then(|| String::from("installer.img"));
     let spec = VmSpec {
@@ -154,7 +182,7 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     Ok(CheckReport {
         engine_id: spec.engine_id,
         abi_version: adapter.abi_version(),
-        channel: settings.channel,
+        channel,
         program: command.program,
         argument_count: command.args.len(),
         working_dir: command.working_dir,
@@ -165,6 +193,79 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reims_core::prelude::EngineRelease;
+
+    #[test]
+    fn check_prefers_the_recorded_engine_over_the_settings_channel() {
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let mut settings = StudioSettings::for_host(HostOs::Windows);
+        settings.channel = Channel::Master;
+        crate::fsutil::write_toml(&root.join("settings.toml"), &settings).expect("settings");
+
+        // The cached index only carries the last-refreshed (development)
+        // channel, while settings still ask for master.
+        let index = EngineIndex {
+            schema_version: 1,
+            engines: vec![EngineRelease {
+                engine_id: String::from("win64-development-test"),
+                os: HostOs::Windows,
+                channel: Channel::Development,
+                abi_version: 1,
+                archive_sha256: "0".repeat(64),
+                archive_size: 1,
+                url: String::from("https://example.invalid/engine.tar.zst"),
+                supported_macos_range: String::from("26.4+"),
+                changelog: None,
+                built_at: None,
+                source_revision: None,
+                qemu_revision: None,
+            }],
+        };
+        std::fs::write(
+            root.join("index.json"),
+            serde_json::to_string(&index).expect("index json"),
+        )
+        .expect("index");
+
+        let bundle = root.join("engines").join("win64-development-test");
+        std::fs::create_dir_all(&bundle).expect("bundle dir");
+        let manifest = EngineManifest {
+            schema_version: reims_core::contracts::MANIFEST_SCHEMA_VERSION,
+            abi_version: 1,
+            engine_id: String::from("win64-development-test"),
+            os: HostOs::Windows,
+            channel: Channel::Development,
+            source_revision: String::from("abc"),
+            qemu_revision: String::from("def"),
+            rom_filename: String::from("ReimsGraphics.rom"),
+            video_prop_name: None,
+            ovmf_code_size: 4_194_304,
+            supported_macos_range: String::from("26.4+"),
+            va_driver_name: None,
+            va_drivers_relpath: None,
+            files: BTreeMap::new(),
+            guest_kexts: Vec::new(),
+            capabilities: Vec::new(),
+        };
+        std::fs::write(
+            bundle.join("manifest.json"),
+            serde_json::to_string(&manifest).expect("manifest json"),
+        )
+        .expect("manifest");
+
+        let vm_dir = root.join("vms").join("macos-tahoe");
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        std::fs::write(vm_dir.join("engine.id"), "win64-development-test").expect("engine.id");
+        crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &VmConfig::new("macos-tahoe"))
+            .expect("vm.toml");
+
+        let report = check(root, Mode::Check).expect("check uses the recorded engine");
+        assert_eq!(report.engine_id, "win64-development-test");
+        assert_eq!(report.channel, Channel::Development);
+    }
 
     #[test]
     fn check_report_display_is_stable() {
