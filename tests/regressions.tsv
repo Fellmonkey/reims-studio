@@ -19,3 +19,5 @@ local/018	A suspend snapshot could resume into a changed VM configuration	sealed
 local/019	A suspended VM still offered a fresh start and disk changes	a_suspended_vm_offers_resume_and_discard_only
 local/020	Suspend rejected snapshot-mode installer overlays (json: images) instead of following them to the backing file	attached_media_skips_json_snapshot_overlays
 local/021	Suspend needs a vm-suspend capable engine; older builds block migration in the graphics device	fake_qmp_suspend_seals_a_snapshot
+local/022	The shared folder had no WebDAV listing, so the guest could not browse host files	dav_propfind_lists_the_share_root
+local/023	Dropped files overwrote each other in the shared folder	dropped_files_land_in_the_incoming_folder

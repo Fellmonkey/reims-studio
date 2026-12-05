@@ -7,6 +7,37 @@ use crate::ui::screens::setup::forward_label;
 use crate::ui::theme::Tone;
 
 #[test]
+fn dropped_files_land_in_the_incoming_folder() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let source = directory.path().join("note.txt");
+    std::fs::write(&source, b"hello drop").expect("source file");
+    let share = directory.path().join("share");
+    let summary = crate::copy_dropped_file(&source, &share).expect("copy drop");
+    assert!(summary.contains("1 file"), "{summary}");
+    let incoming = share.join("incoming");
+    let copied = std::fs::read_dir(&incoming)
+        .expect("incoming")
+        .next()
+        .expect("one copied file")
+        .expect("entry")
+        .path();
+    assert_eq!(std::fs::read(&copied).expect("copied"), b"hello drop");
+    assert!(
+        copied
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .contains("note.txt")
+    );
+
+    // A second drop of the same name never overwrites the first copy.
+    let _ = crate::copy_dropped_file(&source, &share).expect("second copy");
+    let count = std::fs::read_dir(&incoming).expect("incoming").count();
+    assert_eq!(count, 2);
+    assert!(crate::copy_dropped_file(&directory.path().join("missing.txt"), &share).is_err());
+}
+
+#[test]
 fn a_suspended_vm_offers_resume_and_discard_only() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
@@ -212,7 +243,8 @@ fn guest_scripts_use_the_qemu_default_gateway() {
     let install = std::fs::read_to_string(share.join("install.sh")).expect("install.sh");
     let agent = std::fs::read_to_string(share.join("clip-agent.sh")).expect("clip-agent.sh");
     assert!(install.contains("http://10.0.2.2:8080"));
-    assert!(agent.contains("http://10.0.2.2:"));
+    assert!(agent.contains(":-10.0.2.2}"));
+    assert!(agent.contains("/dav\""));
     assert!(!install.contains("10.222.0.2"));
     assert!(!agent.contains("10.222.0.2"));
     assert!(!agent.contains("REPLACE_WITH_SLIRP_GATEWAY"));

@@ -352,8 +352,15 @@ fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) ->
 /// actually reaches for while macOS is running.
 fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let share = studio.portable_root.join("share").display().to_string();
+    let incoming = studio
+        .portable_root
+        .join("share")
+        .join("incoming")
+        .display()
+        .to_string();
     let bridge_port = studio.bridge_port.trim();
     let bridge_url = format!("http://{}:{bridge_port}", crate::constants::SLIRP_GATEWAY);
+    let dav_url = format!("{bridge_url}/dav");
     let bootstrap = format!("curl -fsS {bridge_url}/bootstrap | sh");
     let (bridge_state, bridge_tone) = if studio.vm_launched && studio.bridge_healthy {
         ("Bridge running", t::Tone::Success)
@@ -384,6 +391,17 @@ fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .spacing(tokens::GAP_SM)
             .wrap(),
             widgets::kv(theme, "Guest URL", bridge_url),
+            widgets::kv(theme, "Shared folder (WebDAV)", dav_url.clone()),
+            t::muted(
+                theme,
+                "Drop files onto this window to send them to the guest's ReimsShare/incoming folder. The folder mounts itself in macOS after the agent below is installed.",
+            ),
+            row![
+                t::secondary("Copy WebDAV path", Message::CopyText(dav_url)),
+                t::secondary("Open incoming", Message::OpenPath(incoming)),
+            ]
+            .spacing(tokens::GAP_SM)
+            .wrap(),
             t::muted(
                 theme,
                 "Run once in the guest Terminal to install the clipboard agent:"

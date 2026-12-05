@@ -134,7 +134,9 @@ fn domain(message: &Message) -> Domain {
         | Message::HostClipboardRead(_)
         | Message::ClipboardPosted(_)
         | Message::GuestClipboardRead(_)
-        | Message::ClipboardWritten => Domain::Bridge,
+        | Message::ClipboardWritten
+        | Message::FileDropped(_)
+        | Message::FilesDropped(_) => Domain::Bridge,
         Message::MetricsFetched(_)
         | Message::VmMetricsFetched(_)
         | Message::ScreenCaptured(_)
@@ -1206,6 +1208,31 @@ fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> {
             clipboard::write::<()>(text).map(|_| Message::ClipboardWritten)
         }
         Message::ClipboardWritten => Task::none(),
+        Message::FileDropped(path) => {
+            let share = studio.portable_root.join("share");
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || crate::copy_dropped_file(&path, &share))
+                        .await
+                        .unwrap_or_else(|error| Err(format!("drop task failed: {error}")))
+                },
+                Message::FilesDropped,
+            )
+        }
+        Message::FilesDropped(result) => {
+            match result {
+                Ok(summary) => {
+                    studio.status = Notice::success(summary.clone());
+                    studio.push_log(summary);
+                }
+                Err(error) => {
+                    studio.status =
+                        Notice::error(format!("Could not copy the dropped file: {error}"));
+                    studio.push_log(format!("drop copy failed: {error}"));
+                }
+            }
+            Task::none()
+        }
         _ => Task::none(),
     }
 }
@@ -1958,6 +1985,8 @@ mod reducer {
             Message::ClipboardPosted(Ok(())),
             Message::GuestClipboardRead(Ok(String::from("text"))),
             Message::ClipboardWritten,
+            Message::FileDropped(std::path::PathBuf::from("C:/dropped.txt")),
+            Message::FilesDropped(Ok(String::from("copied"))),
             Message::VmTuningDone(Err(String::from("x"))),
             Message::SnapshotVm,
             Message::ListSnapshots,
@@ -2079,7 +2108,9 @@ mod reducer {
             | Message::HostClipboardRead(_)
             | Message::ClipboardPosted(_)
             | Message::GuestClipboardRead(_)
-            | Message::ClipboardWritten => Domain::Bridge,
+            | Message::ClipboardWritten
+            | Message::FileDropped(_)
+            | Message::FilesDropped(_) => Domain::Bridge,
             Message::MetricsFetched(_)
             | Message::VmMetricsFetched(_)
             | Message::ScreenCaptured(_)

@@ -67,7 +67,7 @@ Safe Mode (`vmware-svga`, 1080p maximum) isolates boot-chain faults. `lavapipe` 
 
 VM processes are owned by `reims-ctl` from the engine bundle. The launcher starts, stops and inspects a VM through that CLI and does not keep a QMP client or a process supervisor of its own.
 
-The guest bridge is an authenticated HTTP portal on loopback, reachable from the guest through the SLIRP gateway `10.0.2.2`. It runs inside the launcher process and serves file transfer and bidirectional clipboard sync: the host clipboard is polled and pushed to the bridge, and bridge updates are written back to the host clipboard. The dashboard badge reports a loopback health probe, not merely VM state.
+The guest bridge is an authenticated HTTP portal on loopback, reachable from the guest through the SLIRP gateway `10.0.2.2`. It runs inside the launcher process and serves file transfer and bidirectional clipboard sync: the host clipboard is polled and pushed to the bridge, and bridge updates are written back to the host clipboard. The dashboard badge reports a loopback health probe, not merely VM state. The same portal serves the shared folder over WebDAV (`/dav`, PROPFIND/GET/PUT/MKCOL/DELETE with the bridge token as Bearer or Basic credential) which the guest agent mounts at `~/ReimsShare`; files dropped onto the launcher window are copied into `share/incoming` and appear there. WebDAV uploads stream to a temporary file and are renamed into place, capped at 2 GiB.
 
 ### GPU selection
 

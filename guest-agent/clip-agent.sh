@@ -12,7 +12,12 @@ port="${REIMS_BRIDGE_PORT:-8080}"
 # or exhausting the guest bridge (SH-15).
 max_bytes="${REIMS_CLIPBOARD_MAX_BYTES:-1048576}"
 curl_timeouts=(--connect-timeout 3 --max-time 10 --retry 2 --retry-delay 1)
-url="http://REPLACE_WITH_SLIRP_GATEWAY:${port}"
+host="${REIMS_BRIDGE_HOST:-REPLACE_WITH_SLIRP_GATEWAY}"
+url="http://${host}:${port}"
+# The shared folder mounts over WebDAV so Finder can browse host drops; the
+# bridge token travels as the Basic username, which mount_webdav presents.
+dav_url="http://${token}@${host}:${port}/dav"
+share_mount="$HOME/ReimsShare"
 
 pbpaste_safe() {
   pbpaste 2>/dev/null || true
@@ -21,8 +26,18 @@ pbpaste_safe() {
 # Seed with the current clipboard so loading the agent does not immediately
 # upload it to the host (SH-16).
 last="$(pbpaste_safe)"
+mount_ticks=0
 
 while true; do
+  # Keep the shared folder mounted; retry rarely so a missing bridge does not
+  # spin. Failures are silent on purpose: clipboard relay keeps working.
+  mount_ticks=$((mount_ticks + 1))
+  if (( mount_ticks % 60 == 1 )); then
+    mkdir -p "$share_mount"
+    if ! mount | grep -q "on ${share_mount} "; then
+      mount_webdav "$dav_url" "$share_mount" >/dev/null 2>&1 || true
+    fi
+  fi
   remote="$(curl -fsS "${curl_timeouts[@]}" \
     -H "Authorization: Bearer ${token}" \
     "${url}/clipboard" 2>/dev/null || true)"

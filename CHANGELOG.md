@@ -31,6 +31,9 @@ All notable changes to Reims Studio are recorded here. The format follows
 - A running VM can be suspended to disk and resumed later from the exact
   saved state. The dashboard shows a suspended badge with resume and discard
   actions, and blocks fresh starts and disk changes until then.
+- Files dropped onto the launcher window are copied into the shared folder's
+  `incoming` directory, and the guest agent mounts the folder over WebDAV at
+  `~/ReimsShare` so macOS can browse and edit host files in Finder.
 
 ## [0.1.1] - 2026-12-05
 

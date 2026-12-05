@@ -657,6 +657,10 @@ enum Message {
     GuestClipboardRead(Result<String, String>),
     /// The guest clipboard text was written to the host clipboard.
     ClipboardWritten,
+    /// A file was dropped onto the launcher window.
+    FileDropped(PathBuf),
+    /// Result of copying a dropped file into the shared folder.
+    FilesDropped(Result<String, String>),
     /// Take a disk snapshot of the stopped VM (`qemu-img snapshot -c`).
     SnapshotVm,
     /// List the disk snapshots of the stopped VM.
@@ -1894,15 +1898,21 @@ fn animation_frames_needed(store: &Store) -> bool {
 fn subscription(studio: &Studio) -> Subscription<Message> {
     // The 250 ms tick drives toast expiry and live progress, so it always runs.
     let tick = iced::time::every(constants::TICK).map(|_| Message::Tick);
+    // Files dropped on the window land in the guest's shared folder.
+    let drops = iced::window::events().filter_map(|(_id, event)| match event {
+        iced::window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
+        _ => None,
+    });
     // ~60 fps: the toast's canvas spinner follows these full redraws, so the
     // stream only exists while a toast actually animates.
     if animation_frames_needed(&studio.toasts) {
         Subscription::batch([
             tick,
+            drops,
             iced::time::every(constants::ANIMATION_TICK).map(|_| Message::AnimationTick),
         ])
     } else {
-        tick
+        Subscription::batch([tick, drops])
     }
 }
 
@@ -2036,6 +2046,62 @@ fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult
 /// be packaged next to the launcher. Reims-Go uses the same in-process model:
 /// the guest only needs an HTTP endpoint on loopback, so a child process adds
 /// a packaging failure mode without adding isolation.
+/// Copies one dropped file or folder into `<share>/incoming`, timestamped so
+/// repeated drops of the same name never overwrite each other.
+///
+/// # Errors
+///
+/// Returns a human-readable reason when the source is missing or cannot be
+/// copied.
+pub(crate) fn copy_dropped_file(source: &Path, share_dir: &Path) -> Result<String, String> {
+    if !source.exists() {
+        return Err(format!("{} no longer exists", source.display()));
+    }
+    let incoming = share_dir.join("incoming");
+    std::fs::create_dir_all(&incoming)
+        .map_err(|error| format!("cannot create the incoming folder: {error}"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let file_name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("dropped"));
+    let mut destination = incoming.join(format!("{stamp}-{file_name}"));
+    let mut collision = 2;
+    while destination.exists() {
+        destination = incoming.join(format!("{stamp}-{collision}-{file_name}"));
+        collision += 1;
+    }
+    let count = copy_recursive(source, &destination)?;
+    Ok(match count {
+        1 => String::from("1 file copied to ReimsShare/incoming"),
+        _ => format!("{count} files copied to ReimsShare/incoming"),
+    })
+}
+
+fn copy_recursive(source: &Path, destination: &Path) -> Result<u64, String> {
+    let metadata = std::fs::metadata(source)
+        .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
+    if metadata.is_dir() {
+        std::fs::create_dir_all(destination)
+            .map_err(|error| format!("cannot create {}: {error}", destination.display()))?;
+        let mut count = 0;
+        let entries = std::fs::read_dir(source)
+            .map_err(|error| format!("cannot list {}: {error}", source.display()))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| format!("cannot list the dropped folder: {error}"))?;
+            count += copy_recursive(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+        Ok(count)
+    } else {
+        std::fs::copy(source, destination)
+            .map(|_| 1)
+            .map_err(|error| format!("cannot copy {}: {error}", source.display()))
+    }
+}
+
 pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     if studio.bridge_stop.is_some() {
         return Task::none();
