@@ -664,17 +664,36 @@ fn theme_choice_is_persisted_and_restored() {
     let mut studio = boot_with_root(directory.path());
     let _ = update(&mut studio, Message::SetTheme(Mode::Light));
     assert_eq!(studio.mode, Mode::Light);
-    assert_eq!(ui::load_theme(directory.path()), Mode::Light);
-    assert_eq!(studio.ui_theme, ui::theme_for(Mode::Light));
+    assert_eq!(ui::load_ui_prefs(directory.path()).mode, Mode::Light);
+    assert_eq!(
+        studio.ui_theme,
+        ui::theme_for(&ui::UiPrefs {
+            mode: Mode::Light,
+            ..ui::UiPrefs::default()
+        })
+    );
 }
 
 #[test]
 fn saved_theme_is_restored_at_boot() {
     let directory = tempfile::tempdir().expect("temp dir");
-    ui::save_theme(directory.path(), Mode::Light).expect("save theme");
+    ui::save_ui_prefs(
+        directory.path(),
+        &ui::UiPrefs {
+            mode: Mode::Light,
+            ..ui::UiPrefs::default()
+        },
+    )
+    .expect("save theme");
     let studio = boot_with_root(directory.path());
     assert_eq!(studio.mode, Mode::Light);
-    assert_eq!(studio.ui_theme, ui::theme_for(Mode::Light));
+    assert_eq!(
+        studio.ui_theme,
+        ui::theme_for(&ui::UiPrefs {
+            mode: Mode::Light,
+            ..ui::UiPrefs::default()
+        })
+    );
 }
 
 #[test]

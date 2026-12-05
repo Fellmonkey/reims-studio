@@ -63,6 +63,39 @@ pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
     }
 }
 
+/// Rebuilds the theme from the studio's appearance fields and persists it.
+fn apply_ui_prefs(studio: &mut Studio) {
+    let prefs = crate::ui::UiPrefs {
+        mode: studio.mode,
+        base: studio.ui_base,
+        accent: studio.ui_accent,
+        radius: studio.ui_radius,
+    };
+    studio.ui_theme = crate::ui::theme_for(&prefs);
+    match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
+        Ok(()) => studio.status = Notice::success("Appearance saved."),
+        Err(error) => {
+            studio.status = Notice::error(format!("Appearance not saved: {error}"));
+        }
+    }
+}
+
+/// The accent after `current` in cycle order (none, then every preset).
+fn next_accent(current: Option<shadcn_iced::theme::Accent>) -> Option<shadcn_iced::theme::Accent> {
+    let all = shadcn_iced::theme::Accent::ALL;
+    let position = |accent: Option<shadcn_iced::theme::Accent>| -> usize {
+        match accent {
+            None => 0,
+            Some(accent) => all
+                .iter()
+                .position(|candidate| *candidate == accent)
+                .map_or(0, |index| index + 1),
+        }
+    };
+    let next = (position(current) + 1) % (all.len() + 1);
+    if next == 0 { None } else { Some(all[next - 1]) }
+}
+
 /// Exhaustive routing table: a new message cannot be forgotten here.
 fn domain(message: &Message) -> Domain {
     match message {
@@ -71,6 +104,9 @@ fn domain(message: &Message) -> Domain {
         | Message::DismissToast(_)
         | Message::Stage(_)
         | Message::SetTheme(_)
+        | Message::SetUiBase(_)
+        | Message::CycleUiAccent
+        | Message::SetUiRadius(_)
         | Message::SetupNext
         | Message::SetupBack
         | Message::FinishSetup
@@ -174,13 +210,22 @@ fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::SetTheme(mode) => {
             studio.mode = mode;
-            studio.ui_theme = crate::ui::theme_for(mode);
-            match crate::ui::save_theme(&studio.portable_root, mode) {
-                Ok(()) => studio.status = Notice::success("Appearance saved."),
-                Err(error) => {
-                    studio.status = Notice::error(format!("Appearance not saved: {error}"));
-                }
-            }
+            apply_ui_prefs(studio);
+            Task::none()
+        }
+        Message::SetUiBase(base) => {
+            studio.ui_base = base;
+            apply_ui_prefs(studio);
+            Task::none()
+        }
+        Message::CycleUiAccent => {
+            studio.ui_accent = next_accent(studio.ui_accent);
+            apply_ui_prefs(studio);
+            Task::none()
+        }
+        Message::SetUiRadius(radius) => {
+            studio.ui_radius = radius;
+            apply_ui_prefs(studio);
             Task::none()
         }
         Message::SetupNext => on_setup_next(studio),
@@ -1978,11 +2023,36 @@ mod reducer {
         let mut studio = boot_with_root(directory.path());
         let _ = update(&mut studio, Message::SetTheme(Mode::Light));
         assert_eq!(studio.mode, Mode::Light);
-        assert_eq!(crate::ui::load_theme(directory.path()), Mode::Light);
+        assert_eq!(crate::ui::load_ui_prefs(directory.path()).mode, Mode::Light);
         let raw = std::fs::read_to_string(directory.path().join("ui_settings.toml"))
             .expect("ui_settings.toml");
-        assert_eq!(raw, "theme = \"light\"\n");
+        assert_eq!(
+            raw,
+            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\n"
+        );
         assert_eq!(studio.status.tone, Tone::Success);
+
+        let _ = update(
+            &mut studio,
+            Message::SetUiBase(shadcn_iced::theme::BaseColor::Mauve),
+        );
+        assert_eq!(studio.ui_base, shadcn_iced::theme::BaseColor::Mauve);
+        let prefs = crate::ui::load_ui_prefs(directory.path());
+        assert_eq!(prefs.base, shadcn_iced::theme::BaseColor::Mauve);
+        assert_eq!(prefs.mode, Mode::Light);
+
+        let _ = update(&mut studio, Message::CycleUiAccent);
+        assert_ne!(studio.ui_accent, Some(shadcn_iced::theme::Accent::Blue));
+
+        let _ = update(
+            &mut studio,
+            Message::SetUiRadius(shadcn_iced::theme::Radius::Large),
+        );
+        assert_eq!(studio.ui_radius, shadcn_iced::theme::Radius::Large);
+        assert_eq!(
+            crate::ui::load_ui_prefs(directory.path()).radius,
+            shadcn_iced::theme::Radius::Large
+        );
     }
 
     /// Every `Message` variant, once, for the routing table below.
@@ -1993,6 +2063,9 @@ mod reducer {
             Message::DismissToast(1),
             Message::Stage(Stage::Dashboard),
             Message::SetTheme(Mode::Dark),
+            Message::SetUiBase(shadcn_iced::theme::BaseColor::Zinc),
+            Message::CycleUiAccent,
+            Message::SetUiRadius(shadcn_iced::theme::Radius::Default),
             Message::SetupNext,
             Message::SetupBack,
             Message::FinishSetup,
@@ -2116,6 +2189,9 @@ mod reducer {
             | Message::DismissToast(_)
             | Message::Stage(_)
             | Message::SetTheme(_)
+            | Message::SetUiBase(_)
+            | Message::CycleUiAccent
+            | Message::SetUiRadius(_)
             | Message::SetupNext
             | Message::SetupBack
             | Message::FinishSetup

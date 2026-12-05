@@ -156,7 +156,10 @@ pub fn card_headed<'a>(
     } else {
         card.description(meta)
     };
-    card.header_border(true)
+    // No header border: with one, si_card adds a full spacing of padding
+    // under the header on top of the content's own top padding, which
+    // reads as a large empty band under every card title.
+    card.header_border(false)
         .content(body)
         .width(Length::Fill)
         .into()

@@ -31,6 +31,7 @@ use reims_platform::{
     PreflightInput, PreflightReport, VulkanInput, WhpxState, available_memory_mib,
 };
 use shadcn_iced::prelude::{ApplicationExt, Mode};
+use shadcn_iced::theme::{Accent, BaseColor, Radius};
 
 use ui::theme::{Notice, Tone};
 
@@ -511,6 +512,12 @@ struct Studio {
     mode: Mode,
     /// Current shadcn theme, cloned into iced's theme closure.
     ui_theme: Theme,
+    /// Base color preset chosen in Settings.
+    ui_base: BaseColor,
+    /// Accent preset chosen in Settings; `None` follows the base color.
+    ui_accent: Option<Accent>,
+    /// Corner radius preset chosen in Settings.
+    ui_radius: Radius,
 }
 
 /// The single blocking overlay the launcher can show.
@@ -593,6 +600,12 @@ enum Message {
     Stage(Stage),
     /// Switch between dark and light appearance.
     SetTheme(Mode),
+    /// Switch the base color preset.
+    SetUiBase(BaseColor),
+    /// Cycle to the next accent preset (wrapping through none).
+    CycleUiAccent,
+    /// Switch the corner radius preset.
+    SetUiRadius(Radius),
     /// Advance in the setup flow.
     SetupNext,
     /// Go back one setup step.
@@ -844,7 +857,14 @@ fn boot() -> (Studio, Task<Message>) {
     } else {
         Task::none()
     };
-    (studio, Task::batch([task, doctor, snapshots]))
+    // An adopted VM (launcher restarted mid-run) gets its guest bridge back
+    // immediately instead of waiting for the next manual start.
+    let bridge = if studio.vm_launched {
+        start_bridge(&mut studio)
+    } else {
+        Task::none()
+    };
+    (studio, Task::batch([task, doctor, snapshots, bridge]))
 }
 
 /// Builds initial state from explicit inputs so tests never write to the repo.
@@ -910,8 +930,9 @@ fn boot_from(
         })
     });
     let status = settings_notice.unwrap_or(status);
-    let mode = ui::load_theme(&portable_root);
-    let ui_theme = ui::theme_for(mode);
+    let prefs = ui::load_ui_prefs(&portable_root);
+    let mode = prefs.mode;
+    let ui_theme = ui::theme_for(&prefs);
     let vm_config = load_vm_config(&portable_root, DEFAULT_VM);
     // An installer already attached to the VM is ready on boot. Deriving the
     // badge from the stored VM state instead of leaving it Idle keeps the
@@ -931,23 +952,31 @@ fn boot_from(
     // still counts as present so it can be discarded explicitly instead of
     // being silently ignored by a fresh start.
     let ctl_dir = crate::actions::ctl::ctl_vm_dir(&portable_root, DEFAULT_VM);
-    let suspended = suspend::read_suspend_info(&ctl_dir).or_else(|| {
-        suspend::has_suspend_state(&ctl_dir).then(|| suspend::SuspendInfo {
-            schema_version: 0,
-            vm_name: String::from(DEFAULT_VM),
-            ram_mib: 0,
-            vcpus: 0,
-            resolution: String::new(),
-            graphics: String::new(),
-            disk_bus: String::new(),
-            config_hash: String::new(),
-            engine_id: String::new(),
-            qemu_revision: String::new(),
-            media: Vec::new(),
-            created_at_unix: 0,
-            vmstate_size: 0,
+    // A QEMU that outlived the launcher (closed mid-run, crash) is adopted:
+    // the pidfile plus the OS process creation time restore the running
+    // state and the real uptime instead of claiming the VM is stopped.
+    let adopted_started_at = adopted_vm_started_at(&ctl_dir);
+    let suspended = if adopted_started_at.is_some() {
+        None
+    } else {
+        suspend::read_suspend_info(&ctl_dir).or_else(|| {
+            suspend::has_suspend_state(&ctl_dir).then(|| suspend::SuspendInfo {
+                schema_version: 0,
+                vm_name: String::from(DEFAULT_VM),
+                ram_mib: 0,
+                vcpus: 0,
+                resolution: String::new(),
+                graphics: String::new(),
+                disk_bus: String::new(),
+                config_hash: String::new(),
+                engine_id: String::new(),
+                qemu_revision: String::new(),
+                media: Vec::new(),
+                created_at_unix: 0,
+                vmstate_size: 0,
+            })
         })
-    });
+    };
     (
         Studio {
             portable_root,
@@ -977,10 +1006,10 @@ fn boot_from(
             post_install_applied: false,
             vm_created: false,
             modal: None,
-            vm_launched: false,
+            vm_launched: adopted_started_at.is_some(),
             vm_launch_error: None,
             vm_status: None,
-            vm_started_at: None,
+            vm_started_at: adopted_started_at,
             vm_liveness_misses: 0,
             #[cfg(test)]
             vm_liveness_override: None,
@@ -1047,6 +1076,9 @@ fn boot_from(
             vm_config,
             mode,
             ui_theme,
+            ui_base: prefs.base,
+            ui_accent: prefs.accent,
+            ui_radius: prefs.radius,
         },
         Task::none(),
     )
@@ -1407,6 +1439,25 @@ fn start_vm_task(studio: &Studio, register: bool) -> Task<Message> {
         },
         Message::VmStarted,
     )
+}
+
+/// When a still-running QEMU from a previous launcher session started, for
+/// adoption at boot: the pidfile names the process and the OS reports its
+/// creation time, restoring real uptime instead of claiming "just started".
+fn adopted_vm_started_at(ctl_dir: &Path) -> Option<std::time::Instant> {
+    let pid: u32 = std::fs::read_to_string(ctl_dir.join("qemu.pid"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    if !reims_platform::qemu_process_is_alive(pid) {
+        return None;
+    }
+    let started = reims_platform::process_created_at(pid)
+        .and_then(|created| std::time::SystemTime::now().duration_since(created).ok())
+        .and_then(|elapsed| std::time::Instant::now().checked_sub(elapsed))
+        .unwrap_or_else(std::time::Instant::now);
+    Some(started)
 }
 
 /// The engine a VM is recorded to use, from its `engine.id` file.
@@ -2805,6 +2856,21 @@ mod provision_tests {
             "an existing share path is left untouched"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adoption_requires_a_live_qemu_pid() {
+        let root = std::env::temp_dir().join(format!("reims-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        assert_eq!(adopted_vm_started_at(&root), None, "no pidfile");
+
+        std::fs::write(root.join("qemu.pid"), "4294967295").expect("pidfile");
+        assert_eq!(adopted_vm_started_at(&root), None, "dead pid");
+
+        std::fs::write(root.join("qemu.pid"), "not-a-pid").expect("pidfile");
+        assert_eq!(adopted_vm_started_at(&root), None, "garbage pidfile");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

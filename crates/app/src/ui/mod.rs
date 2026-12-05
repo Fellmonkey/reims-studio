@@ -26,55 +26,122 @@ use crate::{Message, Modal, Studio};
 /// One rendered element of this app, so signatures name the renderer once.
 pub(crate) type Ui<'a> = Element<'a, Message, Theme>;
 
-#[derive(serde::Deserialize)]
-struct UiPreferences {
-    theme: Option<String>,
+/// Persisted appearance choices: mode, base color, accent and radius.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiPrefs {
+    /// Dark or light.
+    pub mode: Mode,
+    /// shadcn base color (zinc, neutral, stone, ...).
+    pub base: shadcn_iced::theme::BaseColor,
+    /// Accent color for primary actions, or `None` for the base color.
+    pub accent: Option<shadcn_iced::theme::Accent>,
+    /// Corner radius preset.
+    pub radius: shadcn_iced::theme::Radius,
 }
 
-/// Reads the persisted appearance preference; missing files default to dark.
-pub fn load_theme(root: &std::path::Path) -> Mode {
-    let raw = std::fs::read_to_string(root.join("ui_settings.toml")).unwrap_or_default();
-    match toml::from_str::<UiPreferences>(&raw)
-        .ok()
-        .and_then(|preferences| preferences.theme)
-        .as_deref()
-    {
-        Some("light") => Mode::Light,
-        _ => Mode::Dark,
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Dark,
+            base: shadcn_iced::theme::BaseColor::Zinc,
+            accent: Some(shadcn_iced::theme::Accent::Blue),
+            radius: shadcn_iced::theme::Radius::Default,
+        }
     }
 }
 
-/// Persists the appearance preference outside the launcher's core contracts.
+#[derive(serde::Deserialize)]
+struct UiPreferences {
+    theme: Option<String>,
+    base: Option<String>,
+    accent: Option<String>,
+    radius: Option<String>,
+}
+
+/// Reads the persisted appearance preferences; missing or unknown values
+/// fall back to the defaults (dark zinc with a blue accent).
+pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
+    let raw = std::fs::read_to_string(root.join("ui_settings.toml")).unwrap_or_default();
+    let stored = toml::from_str::<UiPreferences>(&raw).unwrap_or(UiPreferences {
+        theme: None,
+        base: None,
+        accent: None,
+        radius: None,
+    });
+    let mode = match stored.theme.as_deref() {
+        Some("light") => Mode::Light,
+        _ => Mode::Dark,
+    };
+    let base = stored
+        .base
+        .as_deref()
+        .and_then(|name| {
+            shadcn_iced::theme::BaseColor::ALL
+                .iter()
+                .find(|base| base.name() == name)
+                .copied()
+        })
+        .unwrap_or(shadcn_iced::theme::BaseColor::Zinc);
+    let accent = match stored.accent.as_deref() {
+        Some("none") => None,
+        Some(name) => shadcn_iced::theme::Accent::ALL
+            .iter()
+            .find(|accent| accent.name() == name)
+            .copied()
+            .or(Some(shadcn_iced::theme::Accent::Blue)),
+        None => Some(shadcn_iced::theme::Accent::Blue),
+    };
+    let radius = stored
+        .radius
+        .as_deref()
+        .and_then(|name| {
+            shadcn_iced::theme::Radius::ALL
+                .iter()
+                .find(|radius| radius.to_string().eq_ignore_ascii_case(name))
+                .copied()
+        })
+        .unwrap_or_default();
+    UiPrefs {
+        mode,
+        base,
+        accent,
+        radius,
+    }
+}
+
+/// Persists the appearance preferences outside the launcher's core contracts.
 ///
 /// # Errors
 ///
 /// Returns the I/O failure text when `ui_settings.toml` cannot be replaced;
 /// the caller shows it in the status line and keeps the current theme.
-pub fn save_theme(root: &std::path::Path, mode: Mode) -> Result<(), String> {
-    let value = match mode {
+pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), String> {
+    let mode = match prefs.mode {
         Mode::Light => "light",
         Mode::Dark => "dark",
     };
+    let accent = prefs.accent.map_or("none", |accent| accent.name());
     crate::fsutil::write_atomic(
         &root.join("ui_settings.toml"),
-        format!("theme = \"{value}\"\n").as_bytes(),
+        format!(
+            "theme = \"{mode}\"\nbase = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\n",
+            prefs.base.name(),
+            prefs.radius.to_string().to_lowercase()
+        )
+        .as_bytes(),
     )
     .map_err(|error| error.to_string())
 }
 
-/// Builds the iced theme from the chosen shadcn preset.
+/// Builds the iced theme from the chosen appearance preferences.
 ///
-/// The blue accent gives primary actions and links a real colour instead of
-/// the monochrome zinc primary.
-pub fn theme_for(mode: Mode) -> Theme {
-    match mode {
-        Mode::Light => shadcn_iced::theme::zinc(Mode::Light)
-            .accent(shadcn_iced::theme::Accent::Blue)
-            .build(),
-        Mode::Dark => shadcn_iced::theme::zinc(Mode::Dark)
-            .accent(shadcn_iced::theme::Accent::Blue)
-            .build(),
-    }
+/// The blue accent (by default) gives primary actions and links a real
+/// colour instead of the monochrome base primary.
+pub fn theme_for(prefs: &UiPrefs) -> Theme {
+    shadcn_iced::theme::Config::new(prefs.base, prefs.mode)
+        .accent_maybe(prefs.accent)
+        .radius_preset(prefs.radius)
+        .build()
 }
 
 /// Renders the whole window.
@@ -155,34 +222,44 @@ mod tests {
     #[test]
     fn load_theme_defaults_to_dark() {
         let directory = tempfile::tempdir().expect("temp dir");
-        assert_eq!(load_theme(directory.path()), Mode::Dark);
+        assert_eq!(load_ui_prefs(directory.path()), UiPrefs::default());
 
         let settings = directory.path().join("ui_settings.toml");
         std::fs::write(&settings, "theme = \"sepia\"\n").expect("write fixture");
-        assert_eq!(load_theme(directory.path()), Mode::Dark);
+        assert_eq!(load_ui_prefs(directory.path()).mode, Mode::Dark);
 
         std::fs::write(&settings, "this is not toml [").expect("write fixture");
-        assert_eq!(load_theme(directory.path()), Mode::Dark);
+        assert_eq!(load_ui_prefs(directory.path()), UiPrefs::default());
     }
 
     #[test]
     fn theme_round_trips_through_ui_settings_toml() {
         let directory = tempfile::tempdir().expect("temp dir");
-        save_theme(directory.path(), Mode::Light).expect("save theme");
+        let light = UiPrefs {
+            mode: Mode::Light,
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &light).expect("save prefs");
         assert_eq!(
             std::fs::read_to_string(directory.path().join("ui_settings.toml")).expect("read"),
-            "theme = \"light\"\n"
+            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\n"
         );
-        assert_eq!(load_theme(directory.path()), Mode::Light);
+        assert_eq!(load_ui_prefs(directory.path()), light);
 
-        save_theme(directory.path(), Mode::Dark).expect("save theme");
-        assert_eq!(load_theme(directory.path()), Mode::Dark);
+        let custom = UiPrefs {
+            mode: Mode::Dark,
+            base: shadcn_iced::theme::BaseColor::Mauve,
+            accent: None,
+            radius: shadcn_iced::theme::Radius::Large,
+        };
+        save_ui_prefs(directory.path(), &custom).expect("save prefs");
+        assert_eq!(load_ui_prefs(directory.path()), custom);
 
         std::fs::write(
             directory.path().join("ui_settings.toml"),
             "theme = \"light\"\nlast_page = \"dashboard\"\n",
         )
         .expect("write fixture");
-        assert_eq!(load_theme(directory.path()), Mode::Light);
+        assert_eq!(load_ui_prefs(directory.path()).mode, Mode::Light);
     }
 }

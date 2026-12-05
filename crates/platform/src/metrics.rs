@@ -201,6 +201,23 @@ pub fn qemu_process_is_alive(pid: u32) -> bool {
         .is_some_and(|process| is_qemu_name(&process.name().to_string_lossy()))
 }
 
+/// When the given pid's process was created, when the platform reports it.
+///
+/// Lets the launcher adopt a QEMU process that outlived it (launcher closed
+/// mid-run) and restore the VM's real start time instead of "just now".
+pub fn process_created_at(pid: u32) -> Option<std::time::SystemTime> {
+    let Ok(mut system) = System::new() else {
+        return None;
+    };
+    system.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
+    let process = system.process(Pid::from_u32(pid))?;
+    let seconds = process.start_time();
+    if seconds == 0 {
+        return None;
+    }
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+}
+
 /// Samples the running QEMU process, if any.
 pub fn sample_vm() -> Option<VmMetrics> {
     let mut system = System::new_all().ok()?;
@@ -274,5 +291,12 @@ mod tests {
     #[test]
     fn an_empty_disk_list_yields_no_volume() {
         assert!(pick_volume(&[], Path::new("/")).is_none());
+    }
+
+    #[test]
+    fn own_process_has_a_creation_time_in_the_past() {
+        let created = process_created_at(std::process::id()).expect("own pid creation time");
+        assert!(created <= std::time::SystemTime::now());
+        assert!(process_created_at(u32::MAX).is_none());
     }
 }

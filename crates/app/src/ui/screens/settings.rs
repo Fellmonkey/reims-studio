@@ -13,10 +13,11 @@ use shadcn_iced::Mode;
 
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::widgets::field;
+use crate::ui::widgets::{enum_tabs, field};
 use crate::ui::{Ui, format, tokens};
 use crate::{Field, Message, Stage, Studio, catalog, selected};
 use reims_platform::Level;
+use shadcn_iced::theme::{BaseColor, Radius};
 
 /// Renders the settings screen.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
@@ -66,10 +67,57 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center),
+            column![
+                t::muted(theme, "Base color"),
+                enum_tabs(&BASE_LABELS, studio.ui_base, base_at, Message::SetUiBase,),
+            ]
+            .spacing(tokens::GAP_XS),
+            row![
+                t::muted(
+                    theme,
+                    format!(
+                        "Accent: {}",
+                        studio
+                            .ui_accent
+                            .map_or_else(|| String::from("none"), |accent| accent.to_string())
+                    ),
+                ),
+                t::secondary("Cycle accent", Message::CycleUiAccent),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center),
+            column![
+                t::muted(theme, "Corner radius"),
+                enum_tabs(
+                    &RADIUS_LABELS,
+                    studio.ui_radius,
+                    radius_at,
+                    Message::SetUiRadius,
+                ),
+            ]
+            .spacing(tokens::GAP_XS),
         ]
         .spacing(tokens::GAP_MD)
         .into(),
     )
+}
+
+/// Base color tab labels, in [`BaseColor::ALL`] order.
+const BASE_LABELS: [&str; BaseColor::ALL.len()] = [
+    "Neutral", "Stone", "Zinc", "Mauve", "Olive", "Mist", "Taupe",
+];
+
+/// Maps a base-color tab index back to its value.
+fn base_at(index: usize) -> BaseColor {
+    BaseColor::ALL.get(index).copied().unwrap_or_default()
+}
+
+/// Corner radius tab labels, in [`Radius::ALL`] order.
+const RADIUS_LABELS: [&str; Radius::ALL.len()] = ["Default", "None", "Small", "Medium", "Large"];
+
+/// Maps a radius tab index back to its value.
+fn radius_at(index: usize) -> Radius {
+    Radius::ALL.get(index).copied().unwrap_or_default()
 }
 
 /// One line about the active build; the full browser lives on the Engine page.

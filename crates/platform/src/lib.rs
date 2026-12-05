@@ -41,7 +41,8 @@ pub mod preflight;
 pub use adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
 pub use cpu::{AffinityMode, AffinityPlan, CpuTopology, tune_qemu_process};
 pub use metrics::{
-    HostMetrics, VmMetrics, find_qemu_pid, free_bytes_at, qemu_process_is_alive, sample, sample_vm,
+    HostMetrics, VmMetrics, find_qemu_pid, free_bytes_at, process_created_at,
+    qemu_process_is_alive, sample, sample_vm,
 };
 pub use preflight::{
     AudioInput, Finding, GpuInput, GpuSelection, HostInput, Level, LinuxInput, PreflightDoctor,
