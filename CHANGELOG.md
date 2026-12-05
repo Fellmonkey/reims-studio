@@ -25,6 +25,9 @@ All notable changes to Reims Studio are recorded here. The format follows
 - Disk snapshots can be listed, restored and deleted from the dashboard
   Snapshots card, newest first. Create, restore and delete run through
   `qemu-img snapshot` on the stopped VM and refresh the list afterwards.
+- The stopped VM's disk can be compacted from the Snapshots card. The rewrite
+  preserves qcow2 options, verifies the new image, and refuses linked overlays,
+  images with snapshots, and volumes with too little free space.
 
 ## [0.1.1] - 2026-12-05
 

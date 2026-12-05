@@ -13,3 +13,5 @@ local/012	The HTTPS-only release client rejected the local HTTP bridge, so clipb
 local/013	Clipboard sync read the reims-ctl token copy and got HTTP 401 from the bridge	bridge_credentials_use_the_portable_vm_token
 local/014	Snapshots could be created but never listed, restored or deleted	snapshot_restore_and_delete_use_the_apply_and_delete_flags
 local/015	The snapshot list was not newest-first and a failed operation left the busy flag set	snapshot_reply_updates_the_list_newest_first
+local/016	Compaction dropped the source qcow2 creation options when rewriting the image	compact_args_preserve_the_source_options
+local/017	Compaction could destroy snapshots or overlays and overflow a full volume	compaction_refuses_overlays_snapshots_and_low_space

@@ -119,6 +119,8 @@ fn domain(message: &Message) -> Domain {
         | Message::RestoreSnapshot(_)
         | Message::DeleteSnapshot(_)
         | Message::SnapshotFinished { .. }
+        | Message::CompactDisk
+        | Message::CompactFinished(_)
         | Message::VmCommandDone { .. }
         | Message::CreateArmVm => Domain::Vm,
         Message::BridgeExited(_)
@@ -979,6 +981,30 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::RestoreSnapshot(name) => on_snapshot_op(studio, SnapshotOp::Restore, name),
         Message::DeleteSnapshot(name) => on_snapshot_op(studio, SnapshotOp::Delete, name),
+        Message::CompactDisk => on_compact_disk(studio),
+        Message::CompactFinished(result) => {
+            studio.snapshot_busy = false;
+            studio.toasts.clear_busy();
+            match result {
+                Ok(compacted) => {
+                    let text = format!(
+                        "Disk compacted: {} reclaimed ({} -> {})",
+                        crate::ui::format::bytes(compacted.reclaimed_bytes),
+                        crate::ui::format::bytes(compacted.before_bytes),
+                        crate::ui::format::bytes(compacted.after_bytes),
+                    );
+                    studio.status = Notice::success(text.clone());
+                    studio.push_log(text);
+                    list_snapshots_task(studio)
+                }
+                Err(error) => {
+                    let text = format!("Disk compaction failed: {error}");
+                    studio.status = Notice::error(text.clone());
+                    studio.push_log(text);
+                    Task::none()
+                }
+            }
+        }
         Message::SnapshotFinished { op, name, result } => {
             studio.snapshot_busy = false;
             studio.toasts.clear_busy();
@@ -1267,6 +1293,36 @@ fn on_snapshot_op(studio: &mut Studio, op: SnapshotOp, name: String) -> Task<Mes
             name: reply_name.clone(),
             result,
         },
+    )
+}
+
+/// Compacts the stopped VM's disk on a worker thread.
+fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
+    if vm_is_running(studio) {
+        studio.status = Notice::error("Stop the VM before compacting its disk.");
+        return Task::none();
+    }
+    if studio.snapshot_busy {
+        return Task::none();
+    }
+    let Some((img, disk)) = snapshot_paths(studio) else {
+        studio.status = Notice::error("No engine selected for disk compaction.");
+        return Task::none();
+    };
+    studio.snapshot_busy = true;
+    studio.toasts.busy(
+        "Compacting disk",
+        Some(String::from("Rebuilding disk.qcow2 without deleted blocks")),
+    );
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || crate::disk::compact_disk(&img, &disk)).await
+            {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => Err(format!("compaction task failed: {error}")),
+            }
+        },
+        Message::CompactFinished,
     )
 }
 
@@ -1713,6 +1769,12 @@ mod reducer {
                 name: String::from("studio-1"),
                 result: Ok(String::new()),
             },
+            Message::CompactDisk,
+            Message::CompactFinished(Ok(crate::disk::CompactResult {
+                before_bytes: 10,
+                after_bytes: 8,
+                reclaimed_bytes: 2,
+            })),
             Message::VmCommandDone {
                 kind: CtlReplyKind::Status,
                 result: Ok(String::new()),
@@ -1798,6 +1860,8 @@ mod reducer {
             | Message::RestoreSnapshot(_)
             | Message::DeleteSnapshot(_)
             | Message::SnapshotFinished { .. }
+            | Message::CompactDisk
+            | Message::CompactFinished(_)
             | Message::VmCommandDone { .. }
             | Message::CreateArmVm => Domain::Vm,
             Message::BridgeExited(_)

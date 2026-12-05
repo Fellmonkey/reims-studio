@@ -260,12 +260,23 @@ fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) ->
             }
         }
     }
+    let has_snapshots = matches!(&studio.snapshots, Load::Ready(list) if !list.is_empty());
+    if has_snapshots {
+        items.push(t::muted(
+            theme,
+            "Delete the snapshots above to compact the disk.",
+        ));
+    }
+    let compactable = enabled.snapshot
+        && !busy
+        && matches!(&studio.snapshots, Load::Ready(list) if list.is_empty());
     items.push(
         row![
             t::secondary_enabled(
                 "Take snapshot",
                 (enabled.snapshot && !busy).then_some(Message::SnapshotVm),
             ),
+            t::secondary_enabled("Compact disk", compactable.then_some(Message::CompactDisk),),
             t::secondary_enabled("Refresh list", (!busy).then_some(Message::ListSnapshots),),
         ]
         .spacing(tokens::GAP_SM)

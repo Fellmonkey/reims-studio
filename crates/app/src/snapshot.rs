@@ -178,7 +178,7 @@ pub(crate) fn snapshot_command(img: &Path, disk: &Path, op: SnapshotOp, tag: &st
     command
 }
 
-fn ensure_tools(img: &Path, disk: &Path) -> AppResult<()> {
+pub(crate) fn ensure_tools(img: &Path, disk: &Path) -> AppResult<()> {
     if !img.is_file() {
         return Err(AppError::Invalid(String::from(
             "engine bundle has no qemu-img binary",

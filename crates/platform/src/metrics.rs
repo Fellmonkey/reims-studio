@@ -93,6 +93,23 @@ pub fn sample(root: &Path, tracked_file: Option<&Path>) -> HostMetrics {
     }
 }
 
+/// Free bytes on the volume that contains `root`, when it can be measured.
+///
+/// Compaction needs this before it writes a second copy of the disk; the
+/// caller treats `None` as "unknown" and proceeds with the other guards.
+pub fn free_bytes_at(root: &Path) -> Option<u64> {
+    let disks = Disks::new_with_refreshed_list().ok()?;
+    let candidates: Vec<Volume> = disks
+        .iter()
+        .map(|disk| Volume {
+            mount: disk.mount_point().to_path_buf(),
+            total: disk.total_space(),
+            free: disk.available_space(),
+        })
+        .collect();
+    pick_volume(&candidates, root).map(|volume| volume.free)
+}
+
 /// A sample that says "not measured" instead of inventing host facts.
 fn empty(tracked_file_bytes: u64) -> HostMetrics {
     HostMetrics {

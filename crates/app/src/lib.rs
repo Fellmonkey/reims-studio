@@ -43,6 +43,7 @@ mod catalog;
 mod cli;
 mod console;
 mod constants;
+mod disk;
 mod error;
 mod fsutil;
 mod gpu_probe;
@@ -666,6 +667,10 @@ enum Message {
         /// One-line summary on success, the tool failure otherwise.
         result: Result<String, String>,
     },
+    /// Compact the stopped VM's disk, returning freed host space.
+    CompactDisk,
+    /// Result of a disk compaction.
+    CompactFinished(Result<disk::CompactResult, String>),
     /// Result of a QMP or snapshot command.
     VmCommandDone {
         /// Which command produced the reply.
