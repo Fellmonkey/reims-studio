@@ -18,7 +18,7 @@ use shadcn_iced::tokens;
 
 use crate::ui::theme as t;
 use crate::ui::{Ui, format, telemetry, tokens, widgets};
-use crate::{Message, Studio, catalog, selected};
+use crate::{Message, Studio, selected};
 
 /// Monitor art used as the bezel around the live frame.
 const MONITOR: &[u8] = include_bytes!("../../../assets/monitor.svg");
@@ -143,8 +143,10 @@ pub(crate) fn snapshot_age_label(created_unix: i64, now_unix: i64) -> String {
 
 /// Renders the VM home screen.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let engine =
-        selected(studio).map_or_else(|| String::from("No engine selected."), catalog::line);
+    let engine_line = selected(studio).map_or_else(
+        || String::from("No engine selected — open the Engines page."),
+        |engine| format!("{} · {} channel", engine.engine_id, engine.channel),
+    );
     let (verdict, verdict_tone) = format::verdict(studio.preflight.as_ref());
     let (installer_text, installer_tone) = format::badge_for(&studio.installer);
     let enabled = actions(studio);
@@ -197,12 +199,18 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                                 _ => String::from("Start the VM to see its live screen."),
                             },
                         ),
-                        t::muted(
+                        widgets::kv(theme, "RAM", format!("{} MiB", studio.ram)),
+                        widgets::kv(theme, "vCPUs", studio.vcpus.to_string()),
+                        widgets::kv(theme, "Display", studio.resolution.clone()),
+                        widgets::kv(theme, "Engine", engine_line),
+                        widgets::kv(
                             theme,
-                            format!(
-                                "{} MiB RAM · {} vCPUs · {} · {}",
-                                studio.ram, studio.vcpus, studio.resolution, engine
-                            ),
+                            "Suspend / resume",
+                            if studio.suspend_supported {
+                                String::from("supported by this engine build")
+                            } else {
+                                String::from("needs a vm-suspend capable engine (Engines page)")
+                            },
                         ),
                         row![
                             t::badge(verdict, verdict_tone),
