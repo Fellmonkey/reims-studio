@@ -10,8 +10,9 @@ use reims_engine_mgr::{Tool, engine_dir};
 
 use crate::actions::ctl::{CtlClient, CtlReplyKind};
 use crate::error::AppError;
+use crate::snapshot::{SnapshotOp, list_snapshots, run_snapshot_op, validate_snapshot_name};
 use crate::ui::help::help_for;
-use crate::ui::load::Job;
+use crate::ui::load::{Job, Load};
 use crate::ui::theme::{Notice, Tone};
 use crate::ui::toast::Kind as ToastKind;
 use crate::{
@@ -21,8 +22,8 @@ use crate::{
     engine_is_installed, finish_action, finish_doctor, guest_clipboard_task, host_setup,
     load_vm_config, open_url, post_clipboard, prepare_installer_task, progress_detail,
     provision_vm, read_vm_config, render_command, run_doctor, save_settings, selected,
-    setup_succeeded, snapshot_vm, start_bridge, start_install, start_vm_task, stop_bridge, tool,
-    vm_create_job, vm_is_running, vm_qmp_socket,
+    setup_succeeded, start_bridge, start_install, start_vm_task, stop_bridge, tool, vm_create_job,
+    vm_is_running, vm_qmp_socket,
 };
 
 /// Which handler owns a message.
@@ -113,6 +114,11 @@ fn domain(message: &Message) -> Domain {
         | Message::StopVm
         | Message::VmStatus
         | Message::SnapshotVm
+        | Message::ListSnapshots
+        | Message::SnapshotsListed(_)
+        | Message::RestoreSnapshot(_)
+        | Message::DeleteSnapshot(_)
+        | Message::SnapshotFinished { .. }
         | Message::VmCommandDone { .. }
         | Message::CreateArmVm => Domain::Vm,
         Message::BridgeExited(_)
@@ -139,11 +145,16 @@ fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::Stage(stage) => {
-            if matches!(stage, Stage::Dashboard) {
+            let dashboard = matches!(stage, Stage::Dashboard);
+            if dashboard {
                 studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
             }
             studio.stage = stage;
-            Task::none()
+            if dashboard {
+                list_snapshots_task(studio)
+            } else {
+                Task::none()
+            }
         }
         Message::SetTheme(mode) => {
             studio.mode = mode;
@@ -952,6 +963,40 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::StopVm => on_stop_vm(studio),
         Message::VmStatus => on_vm_status(studio),
         Message::SnapshotVm => on_snapshot_vm(studio),
+        Message::ListSnapshots => list_snapshots_task(studio),
+        Message::SnapshotsListed(result) => {
+            match result {
+                Ok(mut snapshots) => {
+                    snapshots.reverse();
+                    studio.snapshots = Load::Ready(snapshots);
+                }
+                Err(error) => {
+                    studio.push_log(format!("snapshot list failed: {error}"));
+                    studio.snapshots = Load::Failed(error);
+                }
+            }
+            Task::none()
+        }
+        Message::RestoreSnapshot(name) => on_snapshot_op(studio, SnapshotOp::Restore, name),
+        Message::DeleteSnapshot(name) => on_snapshot_op(studio, SnapshotOp::Delete, name),
+        Message::SnapshotFinished { op, name, result } => {
+            studio.snapshot_busy = false;
+            studio.toasts.clear_busy();
+            match result {
+                Ok(summary) => {
+                    studio.status = Notice::success(summary.clone());
+                    studio.push_log(summary);
+                    list_snapshots_task(studio)
+                }
+                Err(error) => {
+                    let text = format!("Snapshot {} failed: {error}", op.verb());
+                    studio.status = Notice::error(text.clone());
+                    studio.push_log(text);
+                    let _ = name;
+                    Task::none()
+                }
+            }
+        }
         Message::VmCommandDone { kind, result } => on_vm_command_done(studio, kind, result),
         Message::CreateArmVm => on_create_arm_vm(studio),
         _ => Task::none(),
@@ -1137,26 +1182,45 @@ fn on_vm_status(studio: &mut Studio) -> Task<Message> {
     )
 }
 
-/// `qemu-img snapshot` for the stopped VM, on a worker thread.
-fn on_snapshot_vm(studio: &mut Studio) -> Task<Message> {
-    if vm_is_running(studio) {
-        studio.status = Notice::error("Stop the VM before taking a snapshot.");
-        return Task::none();
-    }
-    let Some(engine_id) = studio
+/// Resolves the bundled `qemu-img` and the VM disk for snapshot work.
+fn snapshot_paths(studio: &Studio) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let engine_id = studio
         .installed_engine_id
         .clone()
-        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
-    else {
-        studio.status = Notice::error("No engine selected for the snapshot.");
-        return Task::none();
-    };
+        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))?;
     let img = tool(&studio.portable_root, &engine_id, Tool::QemuImg);
     let disk = studio
         .portable_root
         .join("vms")
         .join(&studio.vm_name)
         .join("disk.qcow2");
+    Some((img, disk))
+}
+
+/// Lists disk snapshots on a worker thread; also used for the boot-time load.
+pub(crate) fn list_snapshots_task(studio: &mut Studio) -> Task<Message> {
+    if studio.snapshot_busy || studio.snapshots.is_busy() {
+        return Task::none();
+    }
+    studio.snapshots = Load::loading();
+    let Some((img, disk)) = snapshot_paths(studio) else {
+        let error = String::from("No engine selected for snapshots.");
+        studio.snapshots = Load::Failed(error.clone());
+        return Task::perform(async move { Err(error) }, Message::SnapshotsListed);
+    };
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || list_snapshots(&img, &disk)).await {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => Err(format!("snapshot list task failed: {error}")),
+            }
+        },
+        Message::SnapshotsListed,
+    )
+}
+
+/// Creates a timestamped snapshot of the stopped VM.
+fn on_snapshot_vm(studio: &mut Studio) -> Task<Message> {
     let tag = format!(
         "studio-{}",
         std::time::SystemTime::now()
@@ -1164,16 +1228,44 @@ fn on_snapshot_vm(studio: &mut Studio) -> Task<Message> {
             .unwrap_or_default()
             .as_secs()
     );
+    on_snapshot_op(studio, SnapshotOp::Create, tag)
+}
+
+/// Runs one snapshot operation for the stopped VM, on a worker thread.
+fn on_snapshot_op(studio: &mut Studio, op: SnapshotOp, name: String) -> Task<Message> {
+    if vm_is_running(studio) {
+        studio.status = Notice::error("Stop the VM before changing snapshots.");
+        return Task::none();
+    }
+    if studio.snapshot_busy {
+        return Task::none();
+    }
+    let name = match validate_snapshot_name(&name) {
+        Ok(name) => name,
+        Err(error) => {
+            studio.status = Notice::error(error);
+            return Task::none();
+        }
+    };
+    let Some((img, disk)) = snapshot_paths(studio) else {
+        studio.status = Notice::error("No engine selected for snapshots.");
+        return Task::none();
+    };
+    studio.snapshot_busy = true;
+    studio.toasts.busy(op.working(), Some(name.clone()));
+    let reply_name = name.clone();
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || snapshot_vm(&img, &disk, &tag)).await {
-                Ok(result) => result,
-                Err(error) => Err(AppError::Task(format!("snapshot task failed: {error}"))),
+            match tokio::task::spawn_blocking(move || run_snapshot_op(&img, &disk, op, &name)).await
+            {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => Err(format!("snapshot task failed: {error}")),
             }
         },
-        |result| Message::VmCommandDone {
-            kind: CtlReplyKind::Snapshot,
-            result: result.map_err(|error| error.to_string()),
+        move |result| Message::SnapshotFinished {
+            op,
+            name: reply_name.clone(),
+            result,
         },
     )
 }
@@ -1612,6 +1704,15 @@ mod reducer {
             Message::ClipboardWritten,
             Message::VmTuningDone(Err(String::from("x"))),
             Message::SnapshotVm,
+            Message::ListSnapshots,
+            Message::SnapshotsListed(Ok(Vec::new())),
+            Message::RestoreSnapshot(String::from("studio-1")),
+            Message::DeleteSnapshot(String::from("studio-1")),
+            Message::SnapshotFinished {
+                op: SnapshotOp::Create,
+                name: String::from("studio-1"),
+                result: Ok(String::new()),
+            },
             Message::VmCommandDone {
                 kind: CtlReplyKind::Status,
                 result: Ok(String::new()),
@@ -1692,6 +1793,11 @@ mod reducer {
             | Message::StopVm
             | Message::VmStatus
             | Message::SnapshotVm
+            | Message::ListSnapshots
+            | Message::SnapshotsListed(_)
+            | Message::RestoreSnapshot(_)
+            | Message::DeleteSnapshot(_)
+            | Message::SnapshotFinished { .. }
             | Message::VmCommandDone { .. }
             | Message::CreateArmVm => Domain::Vm,
             Message::BridgeExited(_)

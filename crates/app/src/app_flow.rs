@@ -7,10 +7,52 @@ use crate::ui::screens::setup::forward_label;
 use crate::ui::theme::Tone;
 
 #[test]
+fn snapshot_reply_updates_the_list_newest_first() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.snapshot_busy = true;
+    let _ = update(
+        &mut studio,
+        Message::SnapshotsListed(Ok(vec![
+            crate::snapshot::SnapshotInfo {
+                id: String::from("1"),
+                name: String::from("studio-old"),
+                created_label: String::new(),
+                vm_state_bytes: 0,
+            },
+            crate::snapshot::SnapshotInfo {
+                id: String::from("2"),
+                name: String::from("studio-new"),
+                created_label: String::new(),
+                vm_state_bytes: 0,
+            },
+        ])),
+    );
+    let loaded = studio.snapshots.ready().expect("loaded list");
+    assert_eq!(loaded[0].name, "studio-new");
+
+    let _ = update(
+        &mut studio,
+        Message::SnapshotFinished {
+            op: crate::snapshot::SnapshotOp::Delete,
+            name: String::from("studio-old"),
+            result: Err(String::from("locked")),
+        },
+    );
+    assert!(!studio.snapshot_busy);
+    assert!(studio.status.text.contains("failed"));
+}
+
+#[test]
 fn snapshot_command_passes_the_tag_with_the_create_flag() {
     let image = Path::new("C:/engine/bin/qemu-img.exe");
     let disk = Path::new("C:/vms/mac/disk.qcow2");
-    let command = snapshot_command(image, disk, "studio-1234");
+    let command = crate::snapshot::snapshot_command(
+        image,
+        disk,
+        crate::snapshot::SnapshotOp::Create,
+        "studio-1234",
+    );
     let arguments: Vec<String> = command
         .get_args()
         .map(|argument| argument.to_string_lossy().into_owned())

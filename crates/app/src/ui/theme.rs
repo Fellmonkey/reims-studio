@@ -192,6 +192,15 @@ pub fn secondary<'a>(label: &'static str, message: crate::Message) -> Ui<'a> {
         .into()
 }
 
+/// Returns a secondary button that can be visibly disabled.
+pub fn secondary_enabled<'a>(label: &'static str, message: Option<crate::Message>) -> Ui<'a> {
+    si_button::button(label)
+        .variant(si_button::Variant::Secondary)
+        .on_press_maybe(message.clone())
+        .disabled(message.is_none())
+        .into()
+}
+
 /// Returns a labelled primary button with a Lucide icon.
 pub fn primary_icon<'a>(
     label: &'static str,

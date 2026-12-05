@@ -25,8 +25,6 @@ pub(crate) enum CtlReplyKind {
     Stop,
     /// `reims-ctl show`.
     Status,
-    /// `qemu-img snapshot` for the stopped VM.
-    Snapshot,
     /// `reims-ctl create --ipsw` for an arm64 guest.
     ArmCreate,
 }
@@ -37,7 +35,6 @@ impl CtlReplyKind {
         match self {
             Self::Stop => "VM stop",
             Self::Status => "VM status",
-            Self::Snapshot => "VM snapshot",
             Self::ArmCreate => "arm64 VM",
         }
     }
@@ -48,7 +45,6 @@ impl CtlReplyKind {
         match self {
             Self::Stop => "VM stopped",
             Self::Status => "VM status",
-            Self::Snapshot => "VM snapshot",
             Self::ArmCreate => "arm64 VM",
         }
     }
@@ -459,8 +455,6 @@ mod tests {
         assert_eq!(CtlReplyKind::Stop.success_label(), "VM stopped");
         assert_eq!(CtlReplyKind::Stop.label(), "VM stop");
         assert_eq!(CtlReplyKind::Status.label(), "VM status");
-        assert_eq!(CtlReplyKind::Snapshot.label(), "VM snapshot");
-        assert_eq!(CtlReplyKind::Snapshot.success_label(), "VM snapshot");
         assert_eq!(CtlReplyKind::ArmCreate.label(), "arm64 VM");
     }
 }

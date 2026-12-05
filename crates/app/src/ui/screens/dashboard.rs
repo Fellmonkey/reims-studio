@@ -189,6 +189,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     .spacing(tokens::GAP_SM)
                     .into(),
                 ),
+                snapshots_card(studio, theme, enabled),
                 guest_tools(studio, theme),
                 inspector_card(studio, theme),
                 log_card(studio, theme),
@@ -200,6 +201,83 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     .spacing(tokens::GAP_LG)
     .height(Length::Fill)
     .into()
+}
+
+/// Disk restore points of the stopped VM: take one before a risky change,
+/// roll the disk back to it, or delete it when it is no longer needed.
+///
+/// Restore and delete are disabled while the VM runs because `qemu-img` needs
+/// exclusive access to the image; the buttons say so instead of failing late.
+fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> Ui<'a> {
+    use crate::ui::load::Load;
+
+    let busy = studio.snapshot_busy;
+    let mut items: Vec<Ui<'a>> = vec![t::muted(
+        theme,
+        "Restore replaces the current disk state. Snapshots cover disk.qcow2 only.",
+    )];
+    match &studio.snapshots {
+        Load::Idle => items.push(t::empty_state(
+            "Snapshots not loaded",
+            "Refresh to list the restore points of this VM.",
+            "Refresh list",
+            Message::ListSnapshots,
+        )),
+        Load::Loading { .. } => items.push(t::muted(theme, "Loading snapshots…")),
+        Load::Failed(error) => items.push(t::muted(
+            theme,
+            format!("Could not list snapshots: {error}"),
+        )),
+        Load::Ready(snapshots) if snapshots.is_empty() => {
+            items.push(t::muted(theme, "No snapshots yet."));
+        }
+        Load::Ready(snapshots) => {
+            for snapshot in snapshots {
+                let name = snapshot.name.clone();
+                let when = if snapshot.created_label.is_empty() {
+                    String::from("disk only")
+                } else {
+                    snapshot.created_label.clone()
+                };
+                let can_change = enabled.snapshot && !busy;
+                items.push(
+                    row![
+                        container(column![t::body(theme, name.clone()), t::muted(theme, when),])
+                            .width(Length::Fill),
+                        t::secondary_enabled(
+                            "Restore",
+                            can_change.then(|| Message::RestoreSnapshot(name.clone())),
+                        ),
+                        t::secondary_enabled(
+                            "Delete",
+                            can_change.then(|| Message::DeleteSnapshot(name.clone())),
+                        ),
+                    ]
+                    .spacing(tokens::GAP_SM)
+                    .align_y(iced::Alignment::Center)
+                    .into(),
+                );
+            }
+        }
+    }
+    items.push(
+        row![
+            t::secondary_enabled(
+                "Take snapshot",
+                (enabled.snapshot && !busy).then_some(Message::SnapshotVm),
+            ),
+            t::secondary_enabled("Refresh list", (!busy).then_some(Message::ListSnapshots),),
+        ]
+        .spacing(tokens::GAP_SM)
+        .wrap()
+        .into(),
+    );
+    t::card_headed(
+        "Snapshots",
+        "Restore points",
+        "qemu-img",
+        column(items).spacing(tokens::GAP_SM).into(),
+    )
 }
 
 /// Shared folder, clipboard bootstrap and bridge address: the tools a user

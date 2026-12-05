@@ -51,6 +51,7 @@ mod host_setup;
 mod http;
 mod output;
 mod screen;
+mod snapshot;
 mod ui;
 
 pub use crate::ui::toast::{Kind, Toast};
@@ -399,6 +400,10 @@ struct Studio {
     /// Test seam: forces the liveness probe without spawning a real guest.
     #[cfg(test)]
     vm_liveness_override: Option<bool>,
+    /// Internal disk snapshots of the stopped VM, newest first once loaded.
+    snapshots: Load<Vec<snapshot::SnapshotInfo>>,
+    /// A create/restore/delete operation is running.
+    snapshot_busy: bool,
     /// Last QMP screen dump, kept while stopped so the preview stays useful.
     preview: Option<screen::Frame>,
     /// Whether a screen capture is already running.
@@ -642,8 +647,25 @@ enum Message {
     GuestClipboardRead(Result<String, String>),
     /// The guest clipboard text was written to the host clipboard.
     ClipboardWritten,
-    /// Take a disk snapshot of the stopped VM (reims-ctl snapshot).
+    /// Take a disk snapshot of the stopped VM (`qemu-img snapshot -c`).
     SnapshotVm,
+    /// List the disk snapshots of the stopped VM.
+    ListSnapshots,
+    /// Result of listing disk snapshots.
+    SnapshotsListed(Result<Vec<snapshot::SnapshotInfo>, String>),
+    /// Roll the disk back to the named snapshot (`qemu-img snapshot -a`).
+    RestoreSnapshot(String),
+    /// Delete the named snapshot (`qemu-img snapshot -d`).
+    DeleteSnapshot(String),
+    /// Result of a snapshot create/restore/delete operation.
+    SnapshotFinished {
+        /// Which operation finished.
+        op: snapshot::SnapshotOp,
+        /// Snapshot tag the operation named.
+        name: String,
+        /// One-line summary on success, the tool failure otherwise.
+        result: Result<String, String>,
+    },
     /// Result of a QMP or snapshot command.
     VmCommandDone {
         /// Which command produced the reply.
@@ -754,7 +776,12 @@ fn boot() -> (Studio, Task<Message>) {
     } else {
         Task::none()
     };
-    (studio, Task::batch([task, doctor]))
+    let snapshots = if studio.stage == Stage::Dashboard {
+        crate::actions::list_snapshots_task(&mut studio)
+    } else {
+        Task::none()
+    };
+    (studio, Task::batch([task, doctor, snapshots]))
 }
 
 /// Builds initial state from explicit inputs so tests never write to the repo.
@@ -868,6 +895,8 @@ fn boot_from(
             vm_liveness_misses: 0,
             #[cfg(test)]
             vm_liveness_override: None,
+            snapshots: Load::Idle,
+            snapshot_busy: false,
             preview: None,
             screen_busy: false,
             screen_error: None,
@@ -1441,41 +1470,6 @@ fn vm_is_running(studio: &Studio) -> bool {
 /// Path of the QMP socket `reims-ctl` gives this VM's QEMU process.
 fn vm_qmp_socket(studio: &Studio) -> PathBuf {
     crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name).join("qmp.sock")
-}
-
-/// Builds the `qemu-img snapshot` command for a stopped VM.
-///
-/// `qemu-img snapshot` is a subcommand dispatcher: the tag is the value of
-/// `-c`, not a positional argument. Passing the tag positionally makes qemu-img
-/// answer "Expecting one image file name" and never creates a snapshot.
-fn snapshot_command(img: &Path, disk: &Path, tag: &str) -> Command {
-    let mut command = Command::new(img);
-    command
-        .args(["snapshot", "-c", tag, "-f", "qcow2"])
-        .arg(disk);
-    command
-}
-
-fn snapshot_vm(img: &Path, disk: &Path, tag: &str) -> AppResult<String> {
-    if !img.is_file() {
-        return Err(AppError::Invalid(String::from(
-            "engine bundle has no qemu-img binary",
-        )));
-    }
-    if !disk.is_file() {
-        return Err(AppError::Invalid(String::from("the VM has no disk.qcow2")));
-    }
-    let output = snapshot_command(img, disk, tag)
-        .output()
-        .map_err(|error| AppError::Task(format!("cannot run qemu-img: {error}")))?;
-    if output.status.success() {
-        Ok(format!("snapshot {tag} created"))
-    } else {
-        Err(AppError::Task(format!(
-            "qemu-img snapshot failed: {}",
-            output::stderr(&output)
-        )))
-    }
 }
 
 /// Stable signature of all non-passing Doctor findings.

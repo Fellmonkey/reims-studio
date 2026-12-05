@@ -11,3 +11,5 @@ local/010	An installer attached to an existing VM still showed "Installer not pr
 local/011	Clipboard values echoed back from the bridge could be written to the host clipboard again	clipboard_sync_tracks_both_directions_without_echo
 local/012	The HTTPS-only release client rejected the local HTTP bridge, so clipboard sync never started	loopback_bridge_client_allows_http
 local/013	Clipboard sync read the reims-ctl token copy and got HTTP 401 from the bridge	bridge_credentials_use_the_portable_vm_token
+local/014	Snapshots could be created but never listed, restored or deleted	snapshot_restore_and_delete_use_the_apply_and_delete_flags
+local/015	The snapshot list was not newest-first and a failed operation left the busy flag set	snapshot_reply_updates_the_list_newest_first

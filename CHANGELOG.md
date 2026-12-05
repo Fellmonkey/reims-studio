@@ -20,6 +20,12 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Disk snapshots can be listed, restored and deleted from the dashboard
+  Snapshots card, newest first. Create, restore and delete run through
+  `qemu-img snapshot` on the stopped VM and refresh the list afterwards.
+
 ## [0.1.1] - 2026-12-05
 
 ### Added
