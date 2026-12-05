@@ -51,12 +51,14 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     t::scroll_box(
         column![
             summary(studio, theme),
+            // Natural height: the outer scroll_box owns scrolling. A Fill
+            // height here clipped the detail card (and its actions) at the
+            // viewport edge once the summary strip took vertical room.
             row![
                 column![builds].width(Length::Fixed(380.0)),
                 column![detail].width(Length::Fill),
             ]
-            .spacing(tokens::GAP_LG)
-            .height(Length::Fill),
+            .spacing(tokens::GAP_LG),
         ]
         .spacing(tokens::GAP_LG)
         .width(Length::Fill),
@@ -280,8 +282,13 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .spacing(tokens::GAP_XS)
         .into()
     });
+    // Fixed height, like the summary above: a Fill-height scroll area inside
+    // this column collapses the card's measured height and clips the rows
+    // above it (the actions were unreachable).
     let changelog_view: Ui<'a> = if entries.is_empty() {
-        t::scroll_box(text(changelog).size(12.0).width(Length::Fill))
+        container(text(changelog).size(12.0).width(Length::Fill))
+            .height(tokens::LOG_VIEW_H)
+            .into()
     } else {
         let mut accordion = shadcn_iced::accordion::accordion();
         for entry in entries {
@@ -291,7 +298,9 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     .spacing(tokens::GAP_XS),
             );
         }
-        t::scroll_box(accordion)
+        container(t::scroll_box(accordion))
+            .height(tokens::LOG_VIEW_H)
+            .into()
     };
 
     t::card_headed(
