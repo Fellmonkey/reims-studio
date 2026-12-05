@@ -1456,19 +1456,32 @@ fn suspend_expectation(studio: &Studio) -> suspend::SuspendExpectation {
     }
 }
 
-/// Reads the `extra_args` string of a `reims-ctl` VM configuration.
+/// Reads the `extra_args` of a `reims-ctl` VM configuration as one
+/// shell-split string.
+///
+/// Current `reims-ctl` writes an array (`["-L", "D:/portable macOS/..."]`);
+/// older records used a plain string. Reading only the string form silently
+/// dropped the `-L` firmware path on resume, and QEMU then exited failing
+/// to find its ROM files.
 fn read_extra_args(config_path: &Path) -> String {
     let Ok(text) = std::fs::read_to_string(config_path) else {
         return String::new();
     };
-    let Ok(value) = text.parse::<toml::Value>() else {
+    let Ok(value) = text.parse::<toml::Table>() else {
         return String::new();
     };
-    value
-        .get("extra_args")
-        .and_then(toml::Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
+    match value.get("extra_args") {
+        Some(toml::Value::String(args)) => args.clone(),
+        Some(toml::Value::Array(items)) => {
+            let tokens: Vec<String> = items
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
+            suspend::join_args(&tokens)
+        }
+        _ => String::new(),
+    }
 }
 
 /// Inputs needed to resume a suspended VM on a worker thread.
@@ -2701,6 +2714,31 @@ mod provision_tests {
             "a fresh VM still gets a system disk"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extra_args_are_read_from_both_array_and_string_records() {
+        let dir = std::env::temp_dir().join(format!("reims-extra-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("vm.toml");
+
+        std::fs::write(
+            &path,
+            "extra_args = [\"-L\", \"D:/portable macOS/engines/e1/share/qemu\"]\n",
+        )
+        .expect("toml");
+        assert_eq!(
+            read_extra_args(&path),
+            "-L \"D:/portable macOS/engines/e1/share/qemu\"",
+            "array form keeps the quoted -L path a resume needs"
+        );
+
+        std::fs::write(&path, "extra_args = \"-L /somewhere\"\n").expect("toml");
+        assert_eq!(read_extra_args(&path), "-L /somewhere");
+
+        assert_eq!(read_extra_args(&dir.join("missing.toml")), String::new());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

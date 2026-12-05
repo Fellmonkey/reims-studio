@@ -32,3 +32,4 @@ local/031	Moving the portable folder left reims-ctl registration pointing at the
 local/032	A VM on a non-catalog engine build was forgotten at startup, so Start failed with an empty engine id	recorded_engine_id_reads_the_vm_record_when_the_bundle_exists
 local/033	--check selected the engine from the single-channel cached index and failed after a channel refresh	check_prefers_the_recorded_engine_over_the_settings_channel
 local/034	Ejecting the installer left reims-ctl attaching it anyway, so the VM kept booting into Recovery instead of the installed system	registration_is_stale_after_a_portable_move_or_engine_switch
+local/035	Resume dropped the -L firmware path (extra_args read as string, stored as array) and QEMU exited missing ROM files	extra_args_are_read_from_both_array_and_string_records

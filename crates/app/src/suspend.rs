@@ -231,7 +231,7 @@ pub(crate) fn split_args(input: &str) -> Vec<String> {
     tokens
 }
 
-fn join_args(tokens: &[String]) -> String {
+pub(crate) fn join_args(tokens: &[String]) -> String {
     tokens
         .iter()
         .map(|token| {
