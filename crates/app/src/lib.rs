@@ -932,6 +932,8 @@ fn boot_from(
             graphics: String::new(),
             disk_bus: String::new(),
             config_hash: String::new(),
+            engine_id: String::new(),
+            qemu_revision: String::new(),
             media: Vec::new(),
             created_at_unix: 0,
             vmstate_size: 0,
@@ -1438,6 +1440,18 @@ fn engine_supports_suspend(root: &Path, engine_id: &str) -> bool {
 
 /// Hardware fingerprint of the current VM for suspend sealing and validation.
 fn suspend_expectation(studio: &Studio) -> suspend::SuspendExpectation {
+    let (engine_id, qemu_revision) = studio
+        .installed_engine_id
+        .as_deref()
+        .map(|id| {
+            let manifest_path =
+                reims_engine_mgr::engine_dir(&studio.portable_root, id).join("manifest.json");
+            let revision = load_json::<EngineManifest>(&manifest_path)
+                .map(|manifest| manifest.qemu_revision)
+                .unwrap_or_default();
+            (id.to_owned(), revision)
+        })
+        .unwrap_or_default();
     suspend::SuspendExpectation {
         vm_name: studio.vm_name.clone(),
         ram_mib: studio.ram.trim().parse().unwrap_or(0),
@@ -1451,8 +1465,22 @@ fn suspend_expectation(studio: &Studio) -> suspend::SuspendExpectation {
             || String::from("unknown"),
             |config| format!("{:?}", config.disk_bus),
         ),
-        config_path: crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name)
-            .join("vm.toml"),
+        engine_id,
+        qemu_revision,
+    }
+}
+
+/// Ensures an extra-args string carries the `-L` firmware share path,
+/// restoring it when a previous round-trip dropped it.
+fn with_share_path(args: &str, bios: &Path) -> String {
+    if args.contains("share/qemu") {
+        return args.to_owned();
+    }
+    let quoted = format!("-L \"{}\"", bios.to_string_lossy().replace('\\', "/"));
+    if args.is_empty() {
+        quoted
+    } else {
+        format!("{quoted} {args}")
     }
 }
 
@@ -1510,7 +1538,17 @@ fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
     let client = CtlClient::at(&job.root, &job.engine_id);
     let dir = crate::actions::ctl::ctl_vm_dir(&job.root, &job.name);
     let (state, media) = suspend::validate_suspend(&dir, &job.expected)?;
-    let original_args = read_extra_args(&dir.join("vm.toml"));
+    let mut original_args = read_extra_args(&dir.join("vm.toml"));
+    // A registration that lost its `-L` firmware path (an earlier resume
+    // round-trip used to drop it) would exit QEMU failing to find ROM
+    // files; restore it here so the incoming start can find them. The
+    // repaired string is also what gets restored after the start.
+    let bios = reims_engine_mgr::engine_dir(&job.root, &job.engine_id)
+        .join("share")
+        .join("qemu");
+    if bios.is_dir() {
+        original_args = with_share_path(&original_args, &bios);
+    }
     let incoming_args = suspend::merge_incoming_defer(&original_args);
     client
         .set_extra_args(&job.name, &incoming_args)
@@ -2738,6 +2776,24 @@ mod provision_tests {
         assert_eq!(read_extra_args(&path), "-L /somewhere");
 
         assert_eq!(read_extra_args(&dir.join("missing.toml")), String::new());
+
+        let bios = Path::new("D:/portable macOS/engines/e1/share/qemu");
+        assert_eq!(
+            with_share_path("", bios),
+            "-L \"D:/portable macOS/engines/e1/share/qemu\""
+        );
+        assert_eq!(
+            with_share_path("-incoming defer", bios),
+            "-L \"D:/portable macOS/engines/e1/share/qemu\" -incoming defer"
+        );
+        assert_eq!(
+            with_share_path(
+                "-L \"D:/portable macOS/engines/e1/share/qemu\" -incoming defer",
+                bios
+            ),
+            "-L \"D:/portable macOS/engines/e1/share/qemu\" -incoming defer",
+            "an existing share path is left untouched"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

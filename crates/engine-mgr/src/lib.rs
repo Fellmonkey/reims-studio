@@ -13,7 +13,7 @@ mod opencore;
 mod paths;
 mod unpack;
 
-pub use manager::{EngineError, select_release, sha256_file, verify_archive};
+pub use manager::{EngineError, select_release, sha256_bytes, sha256_file, verify_archive};
 pub use opencore::check_ovmf_pair;
 pub use paths::{DEFAULT_VM, Tool, engine_dir, tool, vm_dir};
 pub use unpack::unpack_tar_zst;

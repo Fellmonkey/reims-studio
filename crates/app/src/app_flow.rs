@@ -50,6 +50,8 @@ fn a_suspended_vm_offers_resume_and_discard_only() {
         graphics: String::from("Reims"),
         disk_bus: String::from("Nvme"),
         config_hash: String::from("hash"),
+        engine_id: String::new(),
+        qemu_revision: String::new(),
         media: vec![String::from("C:/vm/disk.qcow2")],
         created_at_unix: 1_700_000_000,
         vmstate_size: 42,

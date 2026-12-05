@@ -503,9 +503,19 @@ pub(crate) fn ctl_registration_stale(
         .to_lowercase();
     let ctl_attaches_installer =
         normalized.contains("installer =") || normalized.contains("installer.img");
+    // A resume round-trip that only set `-incoming defer` once wiped the
+    // `-L` firmware path from the registration; QEMU then exits failing to
+    // find its ROM files. A bundle with a share dir needs it registered.
+    let share = root
+        .join("engines")
+        .join(engine_id)
+        .join("share")
+        .join("qemu");
+    let missing_share = share.is_dir() && !normalized.contains("share/qemu");
     !normalized.contains(&disk)
         || !normalized.contains(&engine)
         || ctl_attaches_installer != installer_attached
+        || missing_share
 }
 
 /// Exports the portable environment and the QEMU/utility paths reims-ctl needs
@@ -578,6 +588,21 @@ mod tests {
         assert!(
             ctl_registration_stale(&root, "vm1", "win64-other-engine", false),
             "an engine switch makes the registration stale"
+        );
+
+        let share = root.join("engines").join(engine).join("share").join("qemu");
+        std::fs::create_dir_all(&share).expect("share dir");
+        std::fs::write(
+            dir.join("vm.toml"),
+            format!(
+                "disk = '{}'\n",
+                disk.display().to_string().replace('\\', "/")
+            ),
+        )
+        .expect("vm.toml without share");
+        assert!(
+            ctl_registration_stale(&root, "vm1", engine, false),
+            "a registration that lost its -L share path is stale"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

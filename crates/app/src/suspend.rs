@@ -54,8 +54,18 @@ pub(crate) struct SuspendInfo {
     pub graphics: String,
     /// Disk controller label at suspend time.
     pub disk_bus: String,
-    /// SHA-256 of the `reims-ctl` VM configuration at suspend time.
+    /// Hash of the semantic hardware fingerprint at suspend time. The field
+    /// name predates the semantic fingerprint; sealing no longer hashes the
+    /// raw `reims-ctl` configuration file, which changes on every
+    /// `reims-ctl set` round-trip (extra args, regenerated MAC) and made
+    /// previously sealed snapshots unresumable.
     pub config_hash: String,
+    /// Engine bundle that produced the snapshot, when known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub engine_id: String,
+    /// QEMU revision of that bundle, when known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub qemu_revision: String,
     /// Attached media paths the snapshot was taken with, sorted.
     pub media: Vec<String>,
     /// Creation time as Unix seconds.
@@ -79,8 +89,10 @@ pub(crate) struct SuspendExpectation {
     pub graphics: String,
     /// Disk controller label.
     pub disk_bus: String,
-    /// Path of the `reims-ctl` VM configuration to hash.
-    pub config_path: PathBuf,
+    /// Engine bundle the VM runs on.
+    pub engine_id: String,
+    /// QEMU revision of that bundle.
+    pub qemu_revision: String,
 }
 
 fn state_path(dir: &Path) -> PathBuf {
@@ -570,8 +582,19 @@ fn seal_suspend(
         .map_err(|error| format!("cannot sync the suspend snapshot: {error}"))?;
     drop(file);
 
-    let config_hash = reims_engine_mgr::sha256_file(&expected.config_path)
-        .map_err(|error| format!("cannot hash the VM configuration: {error}"))?;
+    let fingerprint = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        expected.vm_name,
+        expected.ram_mib,
+        expected.vcpus,
+        expected.resolution,
+        expected.graphics,
+        expected.disk_bus,
+        expected.engine_id,
+        expected.qemu_revision,
+        media.join(","),
+    );
+    let config_hash = reims_engine_mgr::sha256_bytes(fingerprint.as_bytes());
     let created_at_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs().min(i64::MAX as u64) as i64);
@@ -584,6 +607,8 @@ fn seal_suspend(
         graphics: expected.graphics.clone(),
         disk_bus: expected.disk_bus.clone(),
         config_hash,
+        engine_id: expected.engine_id.clone(),
+        qemu_revision: expected.qemu_revision.clone(),
         media: media.to_vec(),
         created_at_unix,
         vmstate_size: meta.len(),
@@ -764,6 +789,11 @@ pub(crate) fn quit_vm(socket: &Path) -> Result<(), String> {
     }
 }
 
+/// Shortens a build identifier for mismatch messages.
+fn short_id(id: &str) -> String {
+    id.chars().take(12).collect()
+}
+
 /// Validates a sealed snapshot against the current hardware fingerprint.
 ///
 /// Returns the state file to load and the media it was sealed with.
@@ -818,10 +848,31 @@ pub(crate) fn validate_suspend(
             info.disk_bus, expected.disk_bus
         ));
     }
-    match reims_engine_mgr::sha256_file(&expected.config_path) {
-        Ok(hash) if hash == info.config_hash => {}
-        Ok(_) => diffs.push(String::from("VM configuration changed")),
-        Err(error) => diffs.push(format!("VM configuration unreadable: {error}")),
+    // The raw reims-ctl configuration file is deliberately not hashed: it
+    // changes on every `reims-ctl set` round-trip (extra args are rewritten
+    // around a resume, the MAC is regenerated on re-register), which made
+    // sealed snapshots unresumable after any such touch. The semantic
+    // fields above plus the producing engine/QEMU revisions are the
+    // compatibility boundary; older records without them skip these checks.
+    if !info.engine_id.is_empty()
+        && !expected.engine_id.is_empty()
+        && info.engine_id != expected.engine_id
+    {
+        diffs.push(format!(
+            "engine build ({} -> {})",
+            short_id(&info.engine_id),
+            short_id(&expected.engine_id)
+        ));
+    }
+    if !info.qemu_revision.is_empty()
+        && !expected.qemu_revision.is_empty()
+        && info.qemu_revision != expected.qemu_revision
+    {
+        diffs.push(format!(
+            "QEMU build ({} -> {})",
+            short_id(&info.qemu_revision),
+            short_id(&expected.qemu_revision)
+        ));
     }
     if !diffs.is_empty() {
         return Err(format!(
@@ -836,7 +887,7 @@ pub(crate) fn validate_suspend(
 mod tests {
     use super::*;
 
-    fn expectation(dir: &Path) -> SuspendExpectation {
+    fn expectation(_dir: &Path) -> SuspendExpectation {
         SuspendExpectation {
             vm_name: String::from("macos-tahoe"),
             ram_mib: 8192,
@@ -844,7 +895,8 @@ mod tests {
             resolution: String::from("1920x1080"),
             graphics: String::from("Reims"),
             disk_bus: String::from("Nvme"),
-            config_path: dir.join("vm.toml"),
+            engine_id: String::from("win64-test-engine"),
+            qemu_revision: String::from("0123456789abcdef0123456789abcdef01234567"),
         }
     }
 
@@ -936,7 +988,6 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let dir = directory.path();
         let expected = expectation(dir);
-        std::fs::write(&expected.config_path, "original").expect("config");
         let tmp_state = sibling(&state_path(dir), "tmp");
         std::fs::write(&tmp_state, b"vmstate-bytes").expect("state tmp");
         let info = seal_suspend(dir, &tmp_state, &["C:/vm/disk.qcow2".to_owned()], &expected)
@@ -947,8 +998,15 @@ mod tests {
         assert_eq!(media, ["C:/vm/disk.qcow2"]);
         assert!(read_suspend_info(dir).is_some());
 
-        std::fs::write(&expected.config_path, "changed").expect("config");
-        assert!(validate_suspend(dir, &expected).is_err());
+        let mut changed = expected.clone();
+        changed.ram_mib = 4096;
+        let error = validate_suspend(dir, &changed).expect_err("ram change must be rejected");
+        assert!(error.contains("RAM"), "{error}");
+
+        let mut changed = expected.clone();
+        changed.engine_id = String::from("win64-other-engine");
+        let error = validate_suspend(dir, &changed).expect_err("engine change must be rejected");
+        assert!(error.contains("engine build"), "{error}");
     }
 
     #[test]
@@ -1033,7 +1091,6 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let dir = directory.path();
         let expected = expectation(dir);
-        std::fs::write(&expected.config_path, "config").expect("config");
         let disk = dir.join("disk.qcow2");
         std::fs::write(&disk, b"disk").expect("disk");
         let socket = dir.join("qmp.sock");

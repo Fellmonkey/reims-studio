@@ -76,6 +76,11 @@ fn hex_encode(bytes: &[u8]) -> String {
     encoded
 }
 
+/// Computes the lowercase SHA256 digest of in-memory bytes.
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    hex_encode(&Sha256::digest(bytes))
+}
+
 /// Computes the lowercase SHA256 digest of a file.
 ///
 /// # Errors
