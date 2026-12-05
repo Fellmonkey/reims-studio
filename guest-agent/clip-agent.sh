@@ -12,7 +12,7 @@ port="${REIMS_BRIDGE_PORT:-8080}"
 # or exhausting the guest bridge (SH-15).
 max_bytes="${REIMS_CLIPBOARD_MAX_BYTES:-1048576}"
 curl_timeouts=(--connect-timeout 3 --max-time 10 --retry 2 --retry-delay 1)
-url="http://10.222.0.2:${port}"
+url="http://REPLACE_WITH_SLIRP_GATEWAY:${port}"
 
 pbpaste_safe() {
   pbpaste 2>/dev/null || true

@@ -35,6 +35,9 @@ pub(crate) struct Frame {
     pub width: u32,
     /// Height of the decoded frame.
     pub height: u32,
+    /// Whether the dump contained no visible content. Such a frame must not
+    /// replace the last good preview during a guest shutdown.
+    pub blank: bool,
 }
 
 impl fmt::Debug for Frame {
@@ -143,6 +146,7 @@ pub(crate) fn capture(socket: Option<&Path>, port: u16, target: &Path) -> Result
     expect_success(read_reply(&mut reader)?)?;
     let bytes = std::fs::read(target).map_err(|error| format!("no screen dump: {error}"))?;
     let frame = decode_ppm(&bytes, MAX_FRAME_WIDTH)?;
+    let blank = frame.is_blank();
     // The dump is a throwaway transport file; leaving stale PPMs in the
     // portable folder would only confuse a later run.
     let _ = std::fs::remove_file(target);
@@ -150,6 +154,7 @@ pub(crate) fn capture(socket: Option<&Path>, port: u16, target: &Path) -> Result
         handle: iced::widget::image::Handle::from_rgba(frame.width, frame.height, frame.pixels),
         width: frame.width,
         height: frame.height,
+        blank,
     })
 }
 
@@ -223,6 +228,23 @@ struct RgbaFrame {
     height: u32,
     /// RGBA pixels, four bytes per pixel.
     pixels: Vec<u8>,
+}
+
+impl RgbaFrame {
+    /// Samples the raster and reports a screen with no visible content.
+    ///
+    /// QEMU can answer `screendump` with an all-black frame while the guest is
+    /// shutting down. That frame is a transport artefact, not a new preview.
+    fn is_blank(&self) -> bool {
+        const SAMPLE: usize = 16 * 4;
+        self.pixels.as_chunks::<SAMPLE>().0.iter().all(|sample| {
+            sample
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[0] <= 12 && pixel[1] <= 12 && pixel[2] <= 12)
+        })
+    }
 }
 
 /// Reads a binary P6 PPM and converts it to RGBA, never exceeding `max_width`.

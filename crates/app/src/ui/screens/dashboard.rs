@@ -209,8 +209,10 @@ fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let bridge_port = studio.bridge_port.trim();
     let bridge_url = format!("http://{}:{bridge_port}", crate::constants::SLIRP_GATEWAY);
     let bootstrap = format!("curl -fsS {bridge_url}/bootstrap | sh");
-    let (bridge_state, bridge_tone) = if studio.vm_launched {
+    let (bridge_state, bridge_tone) = if studio.vm_launched && studio.bridge_healthy {
         ("Bridge running", t::Tone::Success)
+    } else if studio.vm_launched {
+        ("Bridge unreachable", t::Tone::Warning)
     } else {
         ("Starts with the VM", t::Tone::Info)
     };
@@ -422,10 +424,14 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
             top: MONITOR_SIZE * SCREEN_Y,
             ..Padding::ZERO
         });
-    let caption = if let Some(error) = &studio.screen_error {
+    let caption = if studio.vm_launched
+        && let Some(error) = &studio.screen_error
+    {
         t::muted(theme, format!("Preview unavailable: {error}"))
     } else if studio.vm_launched {
         t::muted(theme, "Live preview · QMP screendump")
+    } else if studio.preview.is_some() {
+        t::muted(theme, "Last frame · kept while the VM is stopped")
     } else {
         t::muted(theme, "Last frame · starts with the VM")
     };

@@ -583,7 +583,7 @@ pub struct Settings {
     pub schema_version: u32,
     /// Selected engine channel.
     pub channel: Channel,
-    /// TCP port of the guest bridge on `10.222.0.2`.
+    /// TCP port of the guest bridge on `10.0.2.2`.
     pub bridge_port: u16,
     /// TCP port of the local QMP socket.
     pub qmp_port: u16,

@@ -1,6 +1,6 @@
 //! Host-side bridge process. The launcher starts it as a child when a VM
 //! boots, so a guest agent can reach the clipboard and file portal at
-//! `http://10.222.0.2:<port>` with its bearer token.
+//! `http://10.0.2.2:<port>` with its bearer token.
 
 use std::path::PathBuf;
 

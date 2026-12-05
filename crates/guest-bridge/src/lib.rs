@@ -1,7 +1,7 @@
 //! Authenticated HTTP portal and clipboard sync for the guest.
 //!
-//! QEMU user networking exposes the host as `10.222.0.2`; the guest agent
-//! connects to `http://10.222.0.2:<bridge_port>` with a bearer token. The
+//! QEMU user networking exposes the host as `10.0.2.2`; the guest agent
+//! connects to `http://10.0.2.2:<bridge_port>` with a bearer token. The
 //! bridge itself binds to loopback only and uses no `guestfwd`.
 //!
 //! # Quick start
@@ -31,7 +31,7 @@ use tokio::time::timeout;
 use reims_core::contracts::is_safe_name;
 
 /// Address of the host in the SLIRP network.
-pub const SLIRP_GATEWAY: &str = "10.222.0.2";
+pub const SLIRP_GATEWAY: &str = "10.0.2.2";
 /// Maximum accepted request body.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum accepted header size.
@@ -56,7 +56,7 @@ pub enum BridgeError {
 /// Configuration of one bridge instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeConfig {
-    /// TCP port on loopback, reachable from the guest via `10.222.0.2`.
+    /// TCP port on loopback, reachable from the guest via `10.0.2.2`.
     pub port: u16,
     /// Bearer token shared with the guest agent.
     pub token: String,

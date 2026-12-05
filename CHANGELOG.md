@@ -20,8 +20,14 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-05
+
 ### Added
 
+- The guest bridge runs inside the launcher process, so clipboard sync and the
+  file portal no longer depend on a separate binary beside the launcher. The
+  dashboard badge reports a loopback health probe, and the host clipboard is
+  synchronised in both directions with the guest agent.
 - `docs/ENGINE.md`: how the engine factory is triggered, the required
   repository variables, channel and tag naming, local reproduction and the
   `build-state.json` contract.
@@ -73,6 +79,21 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ### Fixed
 
+- Snapshots pass the tag with `qemu-img snapshot -c`. The old command omitted
+  the flag and qemu-img answered "Expecting one image file name".
+- OVMF validation no longer requires `OVMF_CODE.fd` and `OVMF_VARS.fd` to have
+  equal sizes. The firmware volume and the variable store have different sizes
+  by design; only missing or empty files are rejected now.
+- Guest tools use `10.0.2.2`, the gateway of QEMU's user network. The old
+  `10.222.0.2` address was unreachable from the guest.
+- Clipboard sync uses the bearer token from the portable VM folder. The old
+  lookup read `reims-ctl`'s token copy, so every bridge request returned 401.
+- A blank screen dump during guest shutdown no longer replaces the last good
+  preview, and stopping the VM no longer shows a QMP error as a preview failure.
+- An installer already attached to the VM shows as ready on launch instead of
+  "Installer not prepared".
+- The UI smoke script captures the launcher window with `PrintWindow` instead
+  of copying the screen, so an overlapping window can no longer make it pass.
 - The UI no longer appears frozen while the VM is registered and started after
   installer preparation: registration, QEMU launch and bridge startup run off
   the UI thread (also for the dashboard Start button), and the host OpenCore

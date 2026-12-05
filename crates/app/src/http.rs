@@ -15,6 +15,18 @@ pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
         .into()
 }
 
+/// Builds the client for the in-process guest bridge on loopback.
+///
+/// Release downloads are HTTPS-only; the bridge is a local HTTP service and
+/// must not inherit that policy.
+pub(crate) fn loopback_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .https_only(false)
+        .build()
+        .into()
+}
+
 /// Fetches `url` as UTF-8 text, retrying transient failures.
 ///
 /// # Errors

@@ -7,7 +7,7 @@ Reims Studio (host)
 ├── Launcher / GUI          — setup, VM wizard, engine channels, debug panel
 ├── Platform adapter        — host checks, process control, VM command generation
 ├── Engine manager          — downloads, verifies, unpacks and updates engines
-├── Guest bridge            — file portal and clipboard sync on 10.222.0.2
+├── Guest bridge            — file portal and clipboard sync on 10.0.2.2
 └── Optional GPU layer      — only for identical GPU IDs or old loaders
         ↕ CLI / env / stderr / QMP
 Engine bundle (CI-built, pinned)
@@ -61,13 +61,13 @@ Host probe results are described by the `host_profiles/<fingerprint>.toml` contr
 
 ## Runtime model
 
-The VM uses `q35`, `max-ram-below-4g=1G`, UTC RTC with host clock, `threads=1`, paired OVMF firmware, `ide.0` for OpenCore, `ide.1` for the installer and NVMe at `addr=0xa` for the system disk.
+The VM uses `q35`, `max-ram-below-4g=1G`, UTC RTC with host clock, `threads=1`, non-empty OVMF code and variable-store files, `ide.0` for OpenCore, `ide.1` for the installer and NVMe at `addr=0xa` for the system disk.
 
 Safe Mode (`vmware-svga`, 1080p maximum) isolates boot-chain faults. `lavapipe` isolates GPU-driver faults. The guest frame buffer is released with the engine process; the launcher does not capture or grab keyboard input.
 
 VM processes are owned by `reims-ctl` from the engine bundle. The launcher starts, stops and inspects a VM through that CLI and does not keep a QMP client or a process supervisor of its own.
 
-The guest bridge is an authenticated HTTP portal on the SLIRP gateway `10.222.0.2` for file transfer and clipboard sync.
+The guest bridge is an authenticated HTTP portal on loopback, reachable from the guest through the SLIRP gateway `10.0.2.2`. It runs inside the launcher process and serves file transfer and bidirectional clipboard sync: the host clipboard is polled and pushed to the bridge, and bridge updates are written back to the host clipboard. The dashboard badge reports a loopback health probe, not merely VM state.
 
 ### GPU selection
 

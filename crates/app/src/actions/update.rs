@@ -18,10 +18,11 @@ use crate::{
     ActionKind, ActionResult, HostOs, InstallerState, LOG_LINES, Message, Modal, SetupStep, Stage,
     Studio, TICKS_TO_CLEAR_SENTINEL, apply_catalog, apply_doctor_fix, apply_edit, apply_fix_task,
     apply_host_settings_sync, apply_post_install, can_continue, catalog, create_vm,
-    engine_is_installed, finish_action, finish_doctor, host_setup, load_vm_config, open_url,
-    prepare_installer_task, progress_detail, provision_vm, read_vm_config, render_command,
-    run_doctor, save_settings, selected, setup_succeeded, snapshot_vm, start_bridge, start_install,
-    start_vm_task, stop_bridge, tool, vm_create_job, vm_is_running, vm_qmp_socket,
+    engine_is_installed, finish_action, finish_doctor, guest_clipboard_task, host_setup,
+    load_vm_config, open_url, post_clipboard, prepare_installer_task, progress_detail,
+    provision_vm, read_vm_config, render_command, run_doctor, save_settings, selected,
+    setup_succeeded, snapshot_vm, start_bridge, start_install, start_vm_task, stop_bridge, tool,
+    vm_create_job, vm_is_running, vm_qmp_socket,
 };
 
 /// Which handler owns a message.
@@ -37,6 +38,8 @@ enum Domain {
     Install,
     /// VM lifecycle, snapshots and `reims-ctl` replies.
     Vm,
+    /// Guest bridge lifecycle and bidirectional clipboard sync.
+    Bridge,
     /// Cached host samples and screen captures.
     Telemetry,
     /// Settings form and its persistence.
@@ -51,6 +54,7 @@ pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
         Domain::Catalog => on_catalog(studio, message),
         Domain::Install => on_install(studio, message),
         Domain::Vm => on_vm(studio, message),
+        Domain::Bridge => on_bridge(studio, message),
         Domain::Telemetry => on_telemetry(studio, message),
         Domain::Form => on_form(studio, message),
     }
@@ -111,6 +115,12 @@ fn domain(message: &Message) -> Domain {
         | Message::SnapshotVm
         | Message::VmCommandDone { .. }
         | Message::CreateArmVm => Domain::Vm,
+        Message::BridgeExited(_)
+        | Message::BridgeHealth(_)
+        | Message::HostClipboardRead(_)
+        | Message::ClipboardPosted(_)
+        | Message::GuestClipboardRead(_)
+        | Message::ClipboardWritten => Domain::Bridge,
         Message::MetricsFetched(_)
         | Message::VmMetricsFetched(_)
         | Message::ScreenCaptured(_)
@@ -307,6 +317,27 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
             Message::MetricsFetched,
         ));
     }
+    // The bridge is in-process, but its badge reports a real probe and the
+    // clipboard loop only runs while it answers on loopback.
+    if studio.bridge_stop.is_some()
+        && !studio.bridge_health_pending
+        && studio.ticks.is_multiple_of(8)
+    {
+        studio.bridge_health_pending = true;
+        if let Ok(port) = studio.bridge_port.trim().parse::<u16>() {
+            tasks.push(bridge_health_task(port));
+        } else {
+            studio.bridge_health_pending = false;
+        }
+    }
+    if studio.vm_launched
+        && studio.bridge_healthy
+        && !studio.clipboard_pending
+        && studio.ticks.is_multiple_of(4)
+    {
+        studio.clipboard_pending = true;
+        tasks.push(clipboard::read().map(Message::HostClipboardRead));
+    }
     if studio.stage == Stage::Dashboard && studio.vm_launched {
         // `reims-ctl` owns QEMU and does not publish a TCP QMP port: its
         // `qemu.pid` and Unix socket are the authoritative liveness signals.
@@ -329,6 +360,7 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
                     studio.vm_liveness_misses = 0;
                     studio.vm_status = None;
                     studio.vm_metrics = None;
+                    studio.screen_error = None;
                     studio.notify(
                         Tone::Error,
                         String::from(
@@ -901,9 +933,9 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     studio.status =
                         Notice::success("QEMU is running with the macOS installer attached.");
                     studio.push_log("QEMU started with installer attached");
-                    start_bridge(studio);
+                    let bridge = start_bridge(studio);
                     studio.toasts.retitle(toast, "VM started", None);
-                    vm_tuning_task(studio)
+                    Task::batch([bridge, vm_tuning_task(studio)])
                 }
                 Err(error) => {
                     studio.vm_launched = false;
@@ -922,6 +954,121 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::SnapshotVm => on_snapshot_vm(studio),
         Message::VmCommandDone { kind, result } => on_vm_command_done(studio, kind, result),
         Message::CreateArmVm => on_create_arm_vm(studio),
+        _ => Task::none(),
+    }
+}
+
+/// Credentials of the in-process bridge for the current VM.
+fn bridge_credentials(studio: &Studio) -> Option<(u16, String)> {
+    let port = studio.bridge_port.trim().parse::<u16>().ok()?;
+    // Must be the same file `start_bridge` reads. reims-ctl keeps its own copy
+    // of the VM config under `reims-ctl/vms`, but the bridge token lives in the
+    // portable VM folder; reading the wrong copy produced a 401 on every sync.
+    let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
+        .unwrap_or_else(|_| studio.bridge_token.clone());
+    Some((port, token.trim().to_owned()))
+}
+
+/// One loopback health probe; a closed port means the bridge is not serving.
+fn bridge_health_task(port: u16) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                    std::time::Duration::from_millis(400),
+                )
+                .is_ok()
+            })
+            .await
+            .unwrap_or(false)
+        },
+        Message::BridgeHealth,
+    )
+}
+
+/// Guest bridge lifecycle and clipboard sync in both directions.
+///
+/// A tick drives one read at a time, so a value that was just pushed cannot be
+/// pulled back and written to the clipboard again. This is the same loop-guard
+/// the guest agent uses with its `last` value.
+fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> {
+    match message {
+        Message::BridgeExited(Ok(())) => {
+            studio.bridge_stop = None;
+            studio.bridge_healthy = false;
+            studio.clipboard_pending = false;
+            studio.push_log("guest bridge service stopped");
+            Task::none()
+        }
+        Message::BridgeExited(Err(error)) => {
+            studio.bridge_stop = None;
+            studio.bridge_healthy = false;
+            studio.clipboard_pending = false;
+            studio.status = Notice::warning(format!("Guest bridge failed: {error}"));
+            studio.push_log(format!("guest bridge failed: {error}"));
+            Task::none()
+        }
+        Message::BridgeHealth(healthy) => {
+            studio.bridge_health_pending = false;
+            studio.bridge_healthy = healthy;
+            Task::none()
+        }
+        Message::HostClipboardRead(text) => {
+            let Some((port, token)) = bridge_credentials(studio) else {
+                studio.clipboard_pending = false;
+                return Task::none();
+            };
+            let changed = text.as_deref().is_some_and(|value| {
+                !value.is_empty()
+                    && value != studio.clipboard_local
+                    && value != studio.clipboard_remote
+            });
+            if let Some(value) = text.filter(|_| changed) {
+                studio.clipboard_local = value.clone();
+                studio.clipboard_remote = value.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || post_clipboard(port, &token, &value))
+                            .await
+                            .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
+                    },
+                    Message::ClipboardPosted,
+                )
+            } else {
+                guest_clipboard_task(port, token)
+            }
+        }
+        Message::ClipboardPosted(result) => {
+            match result {
+                Ok(()) => studio.push_log("host clipboard pushed to the guest"),
+                Err(error) => studio.push_log(format!("clipboard push failed: {error}")),
+            }
+            let Some((port, token)) = bridge_credentials(studio) else {
+                studio.clipboard_pending = false;
+                return Task::none();
+            };
+            guest_clipboard_task(port, token)
+        }
+        Message::GuestClipboardRead(result) => {
+            studio.clipboard_pending = false;
+            let Ok(text) = result else {
+                return Task::none();
+            };
+            if text.is_empty() || text == studio.clipboard_remote || text == studio.clipboard_local
+            {
+                return Task::none();
+            }
+            studio.push_log(format!(
+                "applied {} clipboard bytes from the guest",
+                text.len()
+            ));
+            studio.clipboard_remote = text.clone();
+            studio.clipboard_local = text.clone();
+            clipboard::write::<()>(text).map(|_| Message::ClipboardWritten)
+        }
+        Message::ClipboardWritten => Task::none(),
         _ => Task::none(),
     }
 }
@@ -1062,6 +1209,9 @@ fn on_vm_command_done(
                 studio.vm_liveness_misses = 0;
                 studio.vm_status = None;
                 studio.vm_metrics = None;
+                // The last frame stays visible; a QMP error from the shutdown
+                // is not a preview failure and must not be shown as one.
+                studio.screen_error = None;
             }
             studio.notify(Tone::Success, format!("{}: {reply}", kind.success_label()));
         }
@@ -1136,7 +1286,11 @@ fn on_telemetry(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::ScreenCaptured(Ok(frame)) => {
             studio.screen_busy = false;
             studio.screen_error = None;
-            studio.preview = Some(frame);
+            if frame.blank {
+                studio.push_log("screen dump was blank; the last preview frame is kept");
+            } else {
+                studio.preview = Some(frame);
+            }
             Task::none()
         }
         Message::ScreenCaptured(Err(error)) => {
@@ -1190,6 +1344,23 @@ mod reducer {
         fsutil, load_toml,
     };
     use shadcn_iced::prelude::Mode;
+
+    #[test]
+    fn bridge_credentials_use_the_portable_vm_token() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let vm_dir = directory.path().join("vms").join(&studio.vm_name);
+        std::fs::create_dir_all(&vm_dir).expect("create vm dir");
+        std::fs::write(vm_dir.join("bridge.token"), "portable-token").expect("token");
+        // A stale reims-ctl copy must not win: the bridge is started with the
+        // token from the portable VM folder.
+        let ctl_dir = crate::actions::ctl::ctl_vm_dir(directory.path(), &studio.vm_name);
+        std::fs::create_dir_all(&ctl_dir).expect("create ctl dir");
+        std::fs::write(ctl_dir.join("bridge.token"), "ctl-token").expect("ctl token");
+        studio.bridge_token = String::from("generated-token");
+        let (_, token) = bridge_credentials(&studio).expect("credentials");
+        assert_eq!(token, "portable-token");
+    }
 
     #[test]
     fn cancel_install_sets_flag() {
@@ -1433,6 +1604,12 @@ mod reducer {
             Message::StopVm,
             Message::VmStatus,
             Message::ScreenCaptured(Err(String::from("no QMP"))),
+            Message::BridgeExited(Ok(())),
+            Message::BridgeHealth(true),
+            Message::HostClipboardRead(Some(String::from("text"))),
+            Message::ClipboardPosted(Ok(())),
+            Message::GuestClipboardRead(Ok(String::from("text"))),
+            Message::ClipboardWritten,
             Message::VmTuningDone(Err(String::from("x"))),
             Message::SnapshotVm,
             Message::VmCommandDone {
@@ -1517,6 +1694,12 @@ mod reducer {
             | Message::SnapshotVm
             | Message::VmCommandDone { .. }
             | Message::CreateArmVm => Domain::Vm,
+            Message::BridgeExited(_)
+            | Message::BridgeHealth(_)
+            | Message::HostClipboardRead(_)
+            | Message::ClipboardPosted(_)
+            | Message::GuestClipboardRead(_)
+            | Message::ClipboardWritten => Domain::Bridge,
             Message::MetricsFetched(_)
             | Message::VmMetricsFetched(_)
             | Message::ScreenCaptured(_)

@@ -7,6 +7,153 @@ use crate::ui::screens::setup::forward_label;
 use crate::ui::theme::Tone;
 
 #[test]
+fn snapshot_command_passes_the_tag_with_the_create_flag() {
+    let image = Path::new("C:/engine/bin/qemu-img.exe");
+    let disk = Path::new("C:/vms/mac/disk.qcow2");
+    let command = snapshot_command(image, disk, "studio-1234");
+    let arguments: Vec<String> = command
+        .get_args()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        arguments,
+        [
+            "snapshot",
+            "-c",
+            "studio-1234",
+            "-f",
+            "qcow2",
+            &disk.to_string_lossy(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn loopback_bridge_client_allows_http() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let port = listener.local_addr().expect("address").port();
+    let config = reims_guest_bridge::BridgeConfig::new(port, "token", directory.path());
+    let server = tokio::spawn(reims_guest_bridge::serve_on(listener, config));
+    let url = format!("http://127.0.0.1:{port}/health");
+    let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
+    // ureq is blocking: move it off the single-threaded test runtime so the
+    // server task can answer while the request waits.
+    let body = tokio::task::spawn_blocking(move || {
+        let mut response = agent.get(&url).call().expect("loopback health request");
+        response.body_mut().read_to_string().expect("body")
+    })
+    .await
+    .expect("request task");
+    assert_eq!(body, "ok");
+    server.abort();
+}
+
+#[test]
+fn clipboard_sync_tracks_both_directions_without_echo() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.clipboard_local = String::from("old");
+    studio.clipboard_remote = String::from("old");
+
+    let _ = update(
+        &mut studio,
+        Message::HostClipboardRead(Some(String::from("fresh"))),
+    );
+    assert_eq!(studio.clipboard_local, "fresh");
+    assert_eq!(studio.clipboard_remote, "fresh");
+
+    studio.clipboard_pending = true;
+    let _ = update(
+        &mut studio,
+        Message::GuestClipboardRead(Ok(String::from("fresh"))),
+    );
+    assert!(!studio.clipboard_pending);
+    assert_eq!(studio.clipboard_remote, "fresh");
+}
+
+#[test]
+fn guest_bridge_runs_in_process_and_reports_health() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.bridge_port = String::from("18081");
+    // The old implementation looked for reims-guest-bridge.exe beside the
+    // launcher and silently did nothing when it was absent.
+    let _task = start_bridge(&mut studio);
+    assert!(studio.bridge_stop.is_some());
+    assert!(studio.bridge_healthy);
+    stop_bridge(&mut studio);
+    assert!(studio.bridge_stop.is_none());
+    assert!(!studio.bridge_healthy);
+}
+
+#[test]
+fn an_attached_installer_is_ready_at_boot() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut config = VmConfig::new(String::from("macos-tahoe"));
+    config.installer_attached = true;
+    let path = directory.path().join("vms/macos-tahoe/vm.toml");
+    std::fs::create_dir_all(path.parent().expect("vm dir")).expect("create vm dir");
+    std::fs::write(&path, toml::to_string(&config).expect("serialize")).expect("write vm.toml");
+    assert!(boot_with_root(directory.path()).installer.ready());
+
+    config.installer_attached = false;
+    std::fs::write(&path, toml::to_string(&config).expect("serialize")).expect("write vm.toml");
+    assert!(!boot_with_root(directory.path()).installer.ready());
+}
+
+#[test]
+fn a_blank_screen_dump_never_replaces_the_last_preview() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let good = crate::screen::Frame {
+        handle: iced::widget::image::Handle::from_rgba(1, 1, vec![255, 0, 0, 255]),
+        width: 1,
+        height: 1,
+        blank: false,
+    };
+    let _ = update(&mut studio, Message::ScreenCaptured(Ok(good)));
+    assert!(studio.preview.is_some());
+
+    let blank = crate::screen::Frame {
+        handle: iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+        width: 1,
+        height: 1,
+        blank: true,
+    };
+    let _ = update(&mut studio, Message::ScreenCaptured(Ok(blank)));
+    assert!(!studio.preview.as_ref().expect("last frame").blank);
+
+    studio.vm_launched = true;
+    studio.screen_error = Some(String::from("QMP is not answering"));
+    let _ = update(
+        &mut studio,
+        Message::VmCommandDone {
+            kind: crate::actions::ctl::CtlReplyKind::Stop,
+            result: Ok(String::from("stopped")),
+        },
+    );
+    assert!(studio.screen_error.is_none());
+    assert!(studio.preview.is_some());
+}
+
+#[test]
+fn guest_scripts_use_the_qemu_default_gateway() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    prepare_guest_agent(directory.path(), "token-123", "8080").expect("prepare guest agent");
+    let share = directory.path().join("share");
+    let install = std::fs::read_to_string(share.join("install.sh")).expect("install.sh");
+    let agent = std::fs::read_to_string(share.join("clip-agent.sh")).expect("clip-agent.sh");
+    assert!(install.contains("http://10.0.2.2:8080"));
+    assert!(agent.contains("http://10.0.2.2:"));
+    assert!(!install.contains("10.222.0.2"));
+    assert!(!agent.contains("10.222.0.2"));
+    assert!(!agent.contains("REPLACE_WITH_SLIRP_GATEWAY"));
+}
+
+#[test]
 fn portable_env_sets_home_for_bundled_tools() {
     let root = Path::new("C:/ReimsStudio");
     let mut command = Command::new("reims-util");

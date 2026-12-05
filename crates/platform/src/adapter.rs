@@ -23,7 +23,7 @@ use thiserror::Error;
 /// Highest ABI version understood by this adapter.
 pub const LATEST_ABI: u32 = 1;
 
-const SLIRP_NETWORK: &str = "net=10.222.0.0/24,host=10.222.0.2";
+const SLIRP_NETWORK: &str = "net=10.0.2.0/24,host=10.0.2.2";
 const APPLE_SMC_OSK: &str = "ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc";
 const ENGINE_LOG: &str = "warn,reims_vgpu_core::device::lifecycle=info";
 
@@ -531,7 +531,7 @@ mod tests {
         assert!(has_arg(&command, "nvme,addr=0xa"));
         assert!(has_arg(&command, "Custom.rom"));
         assert!(has_arg(&command, "addr=0x4,netdev=net0,ctrl_vq=off"));
-        assert!(has_arg(&command, "host=10.222.0.2"));
+        assert!(has_arg(&command, "host=10.0.2.2"));
         assert!(has_arg(
             &command,
             "addr=0x5,conditional-intr-mapping=on,p2=7,p3=7"

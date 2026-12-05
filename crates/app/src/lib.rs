@@ -413,8 +413,18 @@ struct Studio {
     installer_total: Arc<AtomicU64>,
     installer_progress: u64,
     installer_total_value: u64,
-    /// Host-side guest bridge process, started with the VM.
-    bridge_child: Option<std::process::Child>,
+    /// Sender that stops the in-process guest bridge with the VM.
+    bridge_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Whether the bridge answered its last loopback health probe.
+    bridge_healthy: bool,
+    /// One health probe at a time.
+    bridge_health_pending: bool,
+    /// Last host clipboard text pushed to the bridge.
+    clipboard_local: String,
+    /// Last bridge clipboard text pulled to the host.
+    clipboard_remote: String,
+    /// One clipboard read at a time; prevents a read/write feedback loop.
+    clipboard_pending: bool,
     /// A fix that succeeded needs a restart; the user must confirm it.
     restart_pending: bool,
     /// Second click on Restart PC, so a restart is never a single accident.
@@ -620,6 +630,18 @@ enum Message {
     VmStatus,
     /// Result of a QMP screen dump for the live preview.
     ScreenCaptured(Result<screen::Frame, String>),
+    /// The in-process guest bridge stopped, cleanly or with an error.
+    BridgeExited(Result<(), String>),
+    /// Result of a loopback health probe of the guest bridge.
+    BridgeHealth(bool),
+    /// Current host clipboard text, read for the host-to-guest direction.
+    HostClipboardRead(Option<String>),
+    /// Result of pushing host clipboard text to the bridge.
+    ClipboardPosted(Result<(), String>),
+    /// Current bridge clipboard text, read for the guest-to-host direction.
+    GuestClipboardRead(Result<String, String>),
+    /// The guest clipboard text was written to the host clipboard.
+    ClipboardWritten,
     /// Take a disk snapshot of the stopped VM (reims-ctl snapshot).
     SnapshotVm,
     /// Result of a QMP or snapshot command.
@@ -799,6 +821,17 @@ fn boot_from(
     let mode = ui::load_theme(&portable_root);
     let ui_theme = ui::theme_for(mode);
     let vm_config = load_vm_config(&portable_root, DEFAULT_VM);
+    // An installer already attached to the VM is ready on boot. Deriving the
+    // badge from the stored VM state instead of leaving it Idle keeps the
+    // dashboard honest for an existing, prepared machine.
+    let installer = if vm_config
+        .as_ref()
+        .is_some_and(|config| config.installer_attached)
+    {
+        InstallerState::Ready
+    } else {
+        InstallerState::Idle
+    };
     (
         Studio {
             portable_root,
@@ -838,14 +871,19 @@ fn boot_from(
             preview: None,
             screen_busy: false,
             screen_error: None,
-            installer: InstallerState::Idle,
+            installer,
             installer_kind: InstallerKind::Online,
             installer_source: String::new(),
             installer_done: Arc::new(AtomicU64::new(0)),
             installer_total: Arc::new(AtomicU64::new(0)),
             installer_progress: 0,
             installer_total_value: 0,
-            bridge_child: None,
+            bridge_stop: None,
+            bridge_healthy: false,
+            bridge_health_pending: false,
+            clipboard_local: String::new(),
+            clipboard_remote: String::new(),
+            clipboard_pending: false,
             restart_pending: false,
             restart_confirm: false,
             gpu_select: settings.gpu_select.clone(),
@@ -1405,6 +1443,19 @@ fn vm_qmp_socket(studio: &Studio) -> PathBuf {
     crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name).join("qmp.sock")
 }
 
+/// Builds the `qemu-img snapshot` command for a stopped VM.
+///
+/// `qemu-img snapshot` is a subcommand dispatcher: the tag is the value of
+/// `-c`, not a positional argument. Passing the tag positionally makes qemu-img
+/// answer "Expecting one image file name" and never creates a snapshot.
+fn snapshot_command(img: &Path, disk: &Path, tag: &str) -> Command {
+    let mut command = Command::new(img);
+    command
+        .args(["snapshot", "-c", tag, "-f", "qcow2"])
+        .arg(disk);
+    command
+}
+
 fn snapshot_vm(img: &Path, disk: &Path, tag: &str) -> AppResult<String> {
     if !img.is_file() {
         return Err(AppError::Invalid(String::from(
@@ -1414,10 +1465,7 @@ fn snapshot_vm(img: &Path, disk: &Path, tag: &str) -> AppResult<String> {
     if !disk.is_file() {
         return Err(AppError::Invalid(String::from("the VM has no disk.qcow2")));
     }
-    let output = Command::new(img)
-        .args(["snapshot", "-f", "qcow2"])
-        .arg(disk)
-        .arg(tag)
+    let output = snapshot_command(img, disk, tag)
         .output()
         .map_err(|error| AppError::Task(format!("cannot run qemu-img: {error}")))?;
     if output.status.success() {
@@ -1795,6 +1843,7 @@ const GUEST_AGENT_SCRIPT: &str = include_str!("../../../guest-agent/clip-agent.s
 fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult<()> {
     let share = root.join("share");
     std::fs::create_dir_all(&share).map_err(AppError::io)?;
+    let agent = GUEST_AGENT_SCRIPT.replace("REPLACE_WITH_SLIRP_GATEWAY", constants::SLIRP_GATEWAY);
     let plist = GUEST_AGENT_PLIST
         .replace("REPLACE_WITH_GENERATED_TOKEN", token.trim())
         .replace(
@@ -1819,7 +1868,7 @@ fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult
     );
     for (name, content) in [
         ("reims-clip-agent.plist", plist.as_str()),
-        ("clip-agent.sh", GUEST_AGENT_SCRIPT),
+        ("clip-agent.sh", agent.as_str()),
         ("install.sh", install.as_str()),
     ] {
         std::fs::write(share.join(name), content).map_err(AppError::io)?;
@@ -1827,66 +1876,90 @@ fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult
     Ok(())
 }
 
-fn bridge_binary() -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        "reims-guest-bridge.exe"
-    } else {
-        "reims-guest-bridge"
-    };
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    let candidates = [
-        dir.join(name),
-        dir.parent()?.join(name),
-        dir.parent()?.join("debug").join(name),
-    ];
-    candidates.into_iter().find(|path| path.is_file())
-}
-
-pub(crate) fn start_bridge(studio: &mut Studio) {
-    let Some(binary) = bridge_binary() else {
-        studio
-            .logs
-            .push("guest bridge binary not found next to launcher");
-        return;
+/// Starts the guest bridge inside the launcher process.
+///
+/// The bridge is a library in this workspace, not a separate binary that must
+/// be packaged next to the launcher. Reims-Go uses the same in-process model:
+/// the guest only needs an HTTP endpoint on loopback, so a child process adds
+/// a packaging failure mode without adding isolation.
+pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
+    if studio.bridge_stop.is_some() {
+        return Task::none();
+    }
+    let Ok(port) = studio.bridge_port.trim().parse::<u16>() else {
+        studio.push_log("guest bridge not started: bridge port is invalid");
+        return Task::none();
     };
     let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
     let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
         .unwrap_or_else(|_| studio.bridge_token.clone());
-    let mut command = Command::new(binary);
-    command
-        .args([
-            "--port",
-            &studio.bridge_port,
-            "--token",
-            token.trim(),
-            "--share",
-        ])
-        .arg(studio.portable_root.join("share"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    host_setup::no_console_window(&mut command);
-    match command.spawn() {
-        Ok(child) => {
-            studio.bridge_child = Some(child);
-            studio.push_log("guest bridge service started");
-        }
-        Err(error) => studio.push_log(format!("guest bridge failed: {error}")),
-    }
+    let config = reims_guest_bridge::BridgeConfig::new(
+        port,
+        token.trim(),
+        studio.portable_root.join("share"),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    studio.bridge_stop = Some(stop);
+    studio.bridge_healthy = true;
+    studio.push_log("guest bridge service started in the launcher process");
+    Task::perform(
+        async move {
+            let server = reims_guest_bridge::serve(config);
+            tokio::select! {
+                result = server => result.map_err(|error| error.to_string()),
+                // The receiver is dropped when the VM stops; the server then
+                // exits and the task reports a clean shutdown.
+                _ = stopped => Ok(()),
+            }
+        },
+        Message::BridgeExited,
+    )
 }
 
 fn stop_bridge(studio: &mut Studio) {
-    if let Some(mut child) = studio.bridge_child.take() {
-        // The bridge has no state worth keeping: killing an already-exited
-        // child is the expected outcome when the guest stopped it first.
-        if let Err(error) = child.kill() {
-            studio.push_log(format!("guest bridge kill skipped: {error}"));
-        }
-        if let Err(error) = child.wait() {
-            studio.push_log(format!("guest bridge exit not collected: {error}"));
-        }
-        studio.push_log("guest bridge service stopped");
+    if let Some(stop) = studio.bridge_stop.take() {
+        // The receiver may already be gone when the server failed to bind.
+        // Its exit is reported through BridgeExited either way.
+        let _ = stop.send(());
+        studio.bridge_healthy = false;
+        studio.clipboard_pending = false;
     }
+}
+
+/// Pushes host clipboard text to the guest through the loopback bridge.
+fn post_clipboard(port: u16, token: &str, text: &str) -> Result<(), String> {
+    let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
+    let url = format!("http://127.0.0.1:{port}/clipboard");
+    agent
+        .post(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .send(text.to_owned())
+        .map(|_| ())
+        .map_err(|error| format!("bridge clipboard write failed: {error}"))
+}
+
+/// Reads the current guest clipboard text through the loopback bridge.
+fn guest_clipboard_task(port: u16, token: String) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
+                let url = format!("http://127.0.0.1:{port}/clipboard");
+                let mut response = agent
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .call()
+                    .map_err(|error| format!("bridge clipboard read failed: {error}"))?;
+                response
+                    .body_mut()
+                    .read_to_string()
+                    .map_err(|error| format!("bridge clipboard body failed: {error}"))
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
+        },
+        Message::GuestClipboardRead,
+    )
 }
 
 /// Uses the bundled reims-util to create OpenCore/OVMF for the VM, then the

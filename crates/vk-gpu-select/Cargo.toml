@@ -1,6 +1,6 @@
 [package]
 name = "vk-gpu-select"
-version = "0.1.0"
+version = "0.1.1"
 description = "Fallback Vulkan layer that selects a GPU by VID:DID for Reims Studio"
 edition.workspace = true
 rust-version.workspace = true

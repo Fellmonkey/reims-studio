@@ -8,23 +8,28 @@ use std::path::Path;
 
 use crate::manager::EngineError;
 
-/// Checks that the writable OVMF variables file matches the code file.
+/// Checks that both OVMF firmware files of a VM are present and usable.
+///
+/// `OVMF_CODE` is the executable firmware volume and `OVMF_VARS` is the
+/// writable variable store. They are different artifacts and have different
+/// sizes by design: a real pair from `reims-util` is 3,653,632 and 540,672
+/// bytes. Comparing their sizes for equality rejects every correctly built VM.
 ///
 /// # Errors
 ///
 /// Returns [`EngineError::InvalidArchive`] when either file is missing or
-/// their sizes differ.
+/// empty.
 pub fn check_ovmf_pair(code: &Path, variables: &Path) -> Result<(), EngineError> {
-    let code_size = std::fs::metadata(code)
-        .map_err(|source| EngineError::io(code, source))?
-        .len();
-    let vars_size = std::fs::metadata(variables)
-        .map_err(|source| EngineError::io(variables, source))?
-        .len();
-    if code_size == 0 || code_size != vars_size {
-        return Err(EngineError::InvalidArchive(String::from(
-            "OVMF_CODE and OVMF_VARS sizes do not match",
-        )));
+    for file in [code, variables] {
+        let size = std::fs::metadata(file)
+            .map_err(|source| EngineError::io(file, source))?
+            .len();
+        if size == 0 {
+            return Err(EngineError::InvalidArchive(format!(
+                "OVMF firmware file is empty: {}",
+                file.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -34,14 +39,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_an_empty_or_mismatched_pair() {
+    fn rejects_an_empty_or_missing_firmware_file() {
         let directory = tempfile::tempdir().expect("temp dir");
         let code = directory.path().join("OVMF_CODE.fd");
         let vars = directory.path().join("OVMF_VARS.fd");
         std::fs::write(&code, vec![0u8; 16]).expect("code");
         std::fs::write(&vars, vec![0u8; 8]).expect("vars");
+        check_ovmf_pair(&code, &vars).expect("a smaller variable store is normal");
+        std::fs::write(&vars, b"").expect("empty vars");
         assert!(check_ovmf_pair(&code, &vars).is_err());
-        std::fs::write(&vars, vec![0u8; 16]).expect("vars");
-        check_ovmf_pair(&code, &vars).expect("matching pair");
+        std::fs::remove_file(&code).expect("remove code");
+        assert!(check_ovmf_pair(&code, &vars).is_err());
+    }
+
+    #[test]
+    fn a_real_code_and_variable_store_pair_is_accepted() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let code = directory.path().join("OVMF_CODE.fd");
+        let vars = directory.path().join("OVMF_VARS.fd");
+        // Sizes of the pair that `reims-util` writes for macos-tahoe. The old
+        // size-equality check rejected this valid pair.
+        std::fs::write(&code, vec![0u8; 3_653_632]).expect("code");
+        std::fs::write(&vars, vec![0u8; 540_672]).expect("vars");
+        check_ovmf_pair(&code, &vars).expect("a real firmware pair must validate");
     }
 }

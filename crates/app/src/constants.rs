@@ -20,7 +20,10 @@ pub(crate) const CTL_QEMU_ENV: &str = "REIMS_CTL_QEMU";
 pub(crate) const CTL_QEMU_COMPAT_ENV: &str = "REIMS_CTL__QEMU";
 
 /// Address QEMU user networking gives the host, as seen from the guest.
-pub(crate) const SLIRP_GATEWAY: &str = "10.222.0.2";
+///
+/// Verified against the bundled QEMU with `info network`: `net=10.0.2.0`,
+/// so the guest reaches the host bridge at `10.0.2.2`.
+pub(crate) const SLIRP_GATEWAY: &str = "10.0.2.2";
 
 /// Default guest bridge port, mirrored in the bundled guest LaunchAgent.
 pub(crate) const DEFAULT_BRIDGE_PORT: &str = "8080";

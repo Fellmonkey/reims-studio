@@ -40,7 +40,7 @@ args:
   -device
   virtio-net-pci,addr=0x4,netdev=net0,ctrl_vq=off,mac=52:54:00:11:22:33,romfile=
   -netdev
-  user,id=net0,net=10.222.0.0/24,host=10.222.0.2
+  user,id=net0,net=10.0.2.0/24,host=10.0.2.2
   -device
   qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7
   -device
