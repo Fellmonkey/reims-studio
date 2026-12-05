@@ -441,6 +441,10 @@ pub struct EngineManifest {
     pub files: BTreeMap<String, String>,
     /// Kext paths from `guest/prebuilt/set.toml`, discovered by CI.
     pub guest_kexts: Vec<String>,
+    /// Optional capabilities this build advertises, for example `vm-suspend`
+    /// for live migration. Absent in older manifests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl Validate for EngineManifest {
@@ -489,6 +493,16 @@ impl Validate for EngineManifest {
                 is_safe_relative_path(kext),
                 "guest_kexts",
                 format!("unsafe path: {kext}"),
+            )?;
+        }
+        for capability in &self.capabilities {
+            ContractError::require(
+                !capability.is_empty()
+                    && capability
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "capabilities",
+                format!("unsafe capability name: {capability}"),
             )?;
         }
         Ok(())
@@ -1383,7 +1397,23 @@ mod tests {
             va_drivers_relpath: None,
             files: BTreeMap::new(),
             guest_kexts: Vec::new(),
+            capabilities: Vec::new(),
         }
+    }
+
+    #[test]
+    fn manifest_capabilities_are_optional_and_validated() {
+        let mut manifest = fixture_manifest();
+        manifest.validate().expect("no capabilities is valid");
+        manifest.capabilities = vec![String::from("vm-suspend")];
+        manifest.validate().expect("vm-suspend is valid");
+        let raw = serde_json::to_string(&manifest).expect("serialize");
+        assert!(raw.contains("\"vm-suspend\""), "{raw}");
+        let parsed: EngineManifest = serde_json::from_str(&raw).expect("parse");
+        assert_eq!(parsed.capabilities, vec![String::from("vm-suspend")]);
+
+        manifest.capabilities = vec![String::from("Not A Capability!")];
+        assert!(manifest.validate().is_err());
     }
 
     proptest! {

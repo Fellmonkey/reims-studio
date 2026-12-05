@@ -25,3 +25,5 @@ local/024	Snapshot dates rendered as raw epoch seconds	snapshot_dates_are_format
 local/025	Snapshot ages were not human-readable	snapshot_age_labels_are_human_readable
 local/026	Restore and delete ran immediately without confirmation	snapshot_confirmation_gates_restore_and_delete
 local/027	Compaction gave no live progress on multi-gigabyte disks	compact_progress_parses_qemu_img_percent
+local/028	Engines could not advertise vm-suspend, so suspend stayed unavailable in every build	manifest_capabilities_are_optional_and_validated
+local/029	Suspend media resolution doubled Windows path prefixes on Linux hosts	media_path_absoluteness_is_host_independent

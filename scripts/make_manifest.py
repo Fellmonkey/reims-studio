@@ -73,6 +73,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--set-toml", type=Path)
     parser.add_argument("--va-driver-name")
     parser.add_argument("--va-drivers-relpath")
+    parser.add_argument(
+        "--capability",
+        action="append",
+        default=[],
+        help="advertised capability, repeatable (for example vm-suspend)",
+    )
     return parser.parse_args()
 
 
@@ -114,6 +120,8 @@ def main() -> int:
         "files": files,
         "guest_kexts": kexts,
     }
+    if args.capability:
+        manifest["capabilities"] = sorted(set(args.capability))
     atomic_write_json(args.output, manifest)
     return 0
 

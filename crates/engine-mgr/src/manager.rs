@@ -221,6 +221,7 @@ mod tests {
             va_drivers_relpath: None,
             files: BTreeMap::new(),
             guest_kexts: Vec::new(),
+            capabilities: Vec::new(),
         };
         manifest.validate().expect("valid manifest");
     }

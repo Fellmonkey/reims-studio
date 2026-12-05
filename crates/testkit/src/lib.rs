@@ -275,6 +275,7 @@ pub fn manifest() -> EngineManifest {
             "ReimsGraphics.kext/Contents/Info.plist".to_owned(),
             "RgfxGate.kext/Contents/Info.plist".to_owned(),
         ],
+        capabilities: Vec::new(),
     }
 }
 

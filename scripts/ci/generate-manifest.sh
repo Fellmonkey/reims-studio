@@ -47,5 +47,10 @@ fi
 if [ -n "${VA_DRIVER:-}" ]; then
   args+=(--va-driver-name "$VA_DRIVER" --va-drivers-relpath vaapi)
 fi
+# Space-separated advertised capabilities (for example "vm-suspend"); empty
+# keeps the manifest byte-identical to builds that advertise nothing.
+for capability in ${ENGINE_CAPABILITIES:-}; do
+  args+=(--capability "$capability")
+done
 
 "$py" scripts/make_manifest.py "${args[@]}"
