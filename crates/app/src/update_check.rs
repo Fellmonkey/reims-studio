@@ -185,10 +185,13 @@ pub(crate) fn asset_name_for_os(os: &str) -> Option<&'static str> {
 }
 
 /// Checksum asset file name published for a `std::env::consts::OS` value.
+/// Releases ship one merged `SHA256SUMS` for every platform (it has been
+/// published alongside the per-leg files since v0.1.0, and the per-leg files
+/// are no longer uploaded), so both OSes look up the same asset and select
+/// their own line from it with [`parse_checksum`].
 pub(crate) fn checksum_name_for_os(os: &str) -> Option<&'static str> {
     match os {
-        "windows" => Some("SHA256SUMS-windows-x64"),
-        "linux" => Some("SHA256SUMS-linux-x64"),
+        "windows" | "linux" => Some("SHA256SUMS"),
         _ => None,
     }
 }
@@ -375,6 +378,7 @@ pub(crate) fn staged_path(current_exe: &Path) -> PathBuf {
 }
 
 /// Single-quotes a path for PowerShell (`'@'` doubling escapes a quote).
+#[cfg(any(windows, test))]
 fn ps_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
 }
@@ -387,6 +391,7 @@ fn sh_quote(path: &Path) -> String {
 
 /// PowerShell helper run after the launcher exits: wait for `pid`, move the
 /// staged executable over the current one, relaunch it, delete itself.
+#[cfg(any(windows, test))]
 pub(crate) fn windows_install_script(pid: u32, staged: &Path, current_exe: &Path) -> String {
     let parent = current_exe.parent().unwrap_or_else(|| Path::new("."));
     format!(
@@ -733,9 +738,7 @@ mod tests {
             asset_name: String::from("reims-studio-windows-x64.exe"),
             asset_url: String::from("https://example.invalid/reims-studio-windows-x64.exe"),
             asset_size: 42,
-            checksum_url: Some(String::from(
-                "https://example.invalid/SHA256SUMS-windows-x64",
-            )),
+            checksum_url: Some(String::from("https://example.invalid/SHA256SUMS")),
         }
     }
 
@@ -754,13 +757,8 @@ mod tests {
                     "size": 43
                 },
                 {
-                    "name": "SHA256SUMS-windows-x64",
-                    "browser_download_url": "https://example.invalid/SHA256SUMS-windows-x64",
-                    "size": 200
-                },
-                {
-                    "name": "SHA256SUMS-linux-x64",
-                    "browser_download_url": "https://example.invalid/SHA256SUMS-linux-x64",
+                    "name": "SHA256SUMS",
+                    "browser_download_url": "https://example.invalid/SHA256SUMS",
                     "size": 200
                 },
                 {
@@ -828,11 +826,10 @@ mod tests {
             Some("reims-studio-linux-x64.tar.gz")
         );
         assert_eq!(asset_name_for_os("macos"), None);
-        assert_eq!(
-            checksum_name_for_os("windows"),
-            Some("SHA256SUMS-windows-x64")
-        );
-        assert_eq!(checksum_name_for_os("linux"), Some("SHA256SUMS-linux-x64"));
+        // One merged SHA256SUMS for every platform; each OS selects its own
+        // line from it by asset name (see parse_checksum tests).
+        assert_eq!(checksum_name_for_os("windows"), Some("SHA256SUMS"));
+        assert_eq!(checksum_name_for_os("linux"), Some("SHA256SUMS"));
         assert_eq!(checksum_name_for_os("macos"), None);
 
         let windows = candidate_from_release(&release("v0.2.0"), "windows", "0.1.1")
@@ -842,13 +839,17 @@ mod tests {
         assert_eq!(windows.asset_size, 42);
         assert_eq!(
             windows.checksum_url.as_deref(),
-            Some("https://example.invalid/SHA256SUMS-windows-x64")
+            Some("https://example.invalid/SHA256SUMS")
         );
 
         let linux =
             candidate_from_release(&release("v0.2.0"), "linux", "0.1.1").expect("linux candidate");
         assert_eq!(linux.asset_name, "reims-studio-linux-x64.tar.gz");
         assert_eq!(linux.asset_size, 43);
+        assert_eq!(
+            linux.checksum_url.as_deref(),
+            Some("https://example.invalid/SHA256SUMS")
+        );
 
         assert!(candidate_from_release(&release("v0.2.0"), "macos", "0.1.1").is_none());
         assert!(candidate_from_release(&release("v0.1.1"), "windows", "0.1.1").is_none());
@@ -871,7 +872,7 @@ mod tests {
         no_sums["assets"]
             .as_array_mut()
             .expect("assets")
-            .retain(|asset| asset["name"] != "SHA256SUMS-windows-x64");
+            .retain(|asset| asset["name"] != "SHA256SUMS");
         let candidate = candidate_from_release(&no_sums, "windows", "0.1.1")
             .expect("candidate without checksums");
         assert_eq!(candidate.checksum_url, None);

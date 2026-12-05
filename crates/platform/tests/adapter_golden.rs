@@ -177,6 +177,13 @@ fn command_snapshot_matrix() {
 #[test]
 #[ignore = "regenerates the golden snapshots"]
 fn bless() {
+    // Regenerating rewrites the checked-in golden files. It must never run
+    // just because a runner asked for every ignored test, so require an
+    // explicit opt-in; CI compares the snapshots instead of rewriting them.
+    if std::env::var_os("REIMS_BLESS_GOLDEN").is_none() {
+        eprintln!("skipping: set REIMS_BLESS_GOLDEN=1 to regenerate the golden snapshots");
+        return;
+    }
     std::fs::create_dir_all(fixture_dir()).expect("fixture dir");
     for case in CASES {
         let path = fixture_dir().join(format!("{}.txt", case.name));

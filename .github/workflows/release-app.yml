@@ -108,6 +108,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
       - name: Install Rust toolchain
         uses: ./.github/actions/rust-gates
         with:
@@ -125,9 +129,12 @@ jobs:
           suffix="${{ matrix.suffix }}"
           if [ "$suffix" = "windows-x64" ]; then binary="$binary.exe"; fi
           cp "$binary" "dist/reims-studio-$suffix"
+          # The release page carries exactly one launcher file per platform
+          # plus SHA256SUMS; everything else is either internal to the Linux
+          # tarball (layer, license texts) or travels inside the engine
+          # bundle (the GPU-selection layer, which the launcher loads from
+          # the engine's bin/), so no loose side files are staged here.
           if [ "$suffix" = "windows-x64" ]; then
-            cp "target/${{ matrix.target }}/release/vk_gpu_select.dll" dist/VkLayer_reims_gpu_select.dll
-            cp crates/vk-gpu-select/VkLayer_reims_gpu_select.json dist/
             # Windows publishes the launcher as an executable file, not a bare
             # extensionless blob, so a downloaded asset can be started.
             mv "dist/reims-studio-$suffix" "dist/reims-studio-$suffix.exe"
@@ -135,8 +142,6 @@ jobs:
             cp "target/${{ matrix.target }}/release/libvk_gpu_select.so" dist/VkLayer_reims_gpu_select.so
             cp crates/vk-gpu-select/VkLayer_reims_gpu_select_linux.json dist/VkLayer_reims_gpu_select.json
           fi
-          # Apache-2.0 section 4: ship the license and notice with the binaries.
-          cp LICENSE NOTICE dist/
 
       # The Linux launcher ships as a tar.gz so the executable bit survives the
       # download; a bare binary loses it. The archive also carries the desktop
@@ -150,6 +155,9 @@ jobs:
           cp dist/* "$staging/"
           chmod +x "$staging/reims-studio-linux-x64"
           cp crates/app/assets/reims-studio.desktop "$staging/"
+          # Apache-2.0 section 4: the license and notice travel inside the
+          # archive, not as loose assets on the release page.
+          cp LICENSE NOTICE "$staging/"
           mkdir -p "$staging/icons"
           cp crates/app/assets/reims-studio.png "$staging/icons/reims-studio.png"
           cp crates/app/assets/reims-studio.svg "$staging/icons/reims-studio.svg"
@@ -158,6 +166,21 @@ jobs:
           # The archive is the deliverable; the loose files stay only for checksums.
           find dist -maxdepth 1 -type f \
             ! -name 'reims-studio-linux-x64.tar.gz' ! -name 'SHA256SUMS-*' -delete
+
+      # Same smoke on both OSes: Windows runs the loose .exe, Linux runs the
+      # binary extracted from the shipped tar.gz, so the archive itself (not
+      # just the build tree) is what gets verified.
+      - name: Smoke test the built launcher (extracted archive)
+        if: matrix.suffix == 'linux-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke_dir="$(mktemp -d)"
+          tar -xzf dist/reims-studio-linux-x64.tar.gz -C "$smoke_dir"
+          python scripts/e2e_harness.py \
+            --launcher "$smoke_dir/reims-studio-linux-x64" \
+            --root "$RUNNER_TEMP/reims-release-e2e" \
+            --wait 0
 
       - name: Smoke test the built launcher
         if: matrix.suffix == 'windows-x64'
@@ -179,6 +202,31 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum -- * > "SHA256SUMS-${{ matrix.suffix }}"
+
+      # The leg owes the publish job one fragment (smoke result, shipped
+      # files); the publish job merges both legs into BUILD_REPORT.
+      # `pass` is accurate by construction: this step only runs after the
+      # smoke step above succeeded.
+      - name: Record the leg in a report fragment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/make_build_report.py \
+            --kind leg-fragment \
+            --dist dist \
+            --suffix "${{ matrix.suffix }}" \
+            --smoke-test pass \
+            --output "build-report-${{ matrix.suffix }}.json"
+
+      # Named build-report-*, not release-* : the publish job collects assets
+      # with the release-* pattern, and a fragment landing in dist/ would
+      # fail the build report's checksum coverage check.
+      - name: Upload the report fragment
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: build-report-${{ matrix.suffix }}
+          path: build-report-${{ matrix.suffix }}.json
+          if-no-files-found: error
 
       - name: Upload the release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -210,6 +258,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
       - name: Collect the built assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -217,14 +269,28 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Collect the report fragments
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-report-*
+          path: fragments
+          merge-multiple: true
+
+      # One merged SHA256SUMS is the only checksum asset on the release page;
+      # the per-leg files were merge inputs and are deleted before upload.
       - name: Merge the checksums
         shell: bash
         run: |
           set -euo pipefail
-          cat dist/SHA256SUMS-* > dist/SHA256SUMS
+          cat dist/SHA256SUMS-windows-x64 dist/SHA256SUMS-linux-x64 > dist/SHA256SUMS
+          rm -f dist/SHA256SUMS-windows-x64 dist/SHA256SUMS-linux-x64
           cat dist/SHA256SUMS
 
-      - name: Generate the changelog
+      # The previous tag and the commit subjects since it: the notes/report
+      # script groups these subjects by their Area: prefix (direct commits
+      # and merged PRs alike) and links the changelog below the list.
+      - name: Compute the changelog range
+        id: changelog
         shell: bash
         run: |
           set -euo pipefail
@@ -234,15 +300,67 @@ jobs:
           fi
           previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$target" 2>/dev/null || true)"
           if [ -n "$previous" ]; then
-            git log --no-merges --pretty='- %s' "${previous}..HEAD" > CHANGELOG.tmp
+            git log --no-merges --pretty='%s' "${previous}..HEAD" > COMMITS.tmp
           else
             echo "::warning::no previous v* tag found; listing the last 20 commits"
-            git log --no-merges --pretty='- %s' -20 > CHANGELOG.tmp
+            git log --no-merges --pretty='%s' -20 > COMMITS.tmp
           fi
-          if [ ! -s CHANGELOG.tmp ]; then
-            echo "::error::the generated changelog is empty"
-            exit 1
-          fi
+          printf 'previous_tag=%s\n' "$previous" >> "$GITHUB_OUTPUT"
+
+      # Release notes body: what changed (new features, fixes) with PR/issue
+      # references linked, plus links to the changelog, the compare view
+      # and the previous release. Used for both create and edit below, so a
+      # rerun refreshes the notes instead of leaving the first version.
+      - name: Generate the release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/make_build_report.py \
+            --kind release-notes \
+            --commits-file COMMITS.tmp \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --previous-tag "${{ steps.changelog.outputs.previous_tag }}" \
+            --commit "$GITHUB_SHA" \
+            --output RELEASE_NOTES.tmp
+          cat RELEASE_NOTES.tmp
+
+      # The build report is a CI artifact, not a release asset: the release
+      # page stays exactly the two platform files plus SHA256SUMS. The report
+      # is the same changes/links as the release notes, nothing else.
+      # Verification still happens here (checksums recomputed against the
+      # merged SHA256SUMS, so a corrupted collect step fails the release;
+      # smoke results and gates recorded) — it just lives in the JSON report
+      # and the workflow outcome, not in the human-readable text.
+      - name: Generate the build report
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/make_build_report.py \
+            --kind release-report \
+            --dist dist \
+            --fragments fragments \
+            --commits-file COMMITS.tmp \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --previous-tag "${{ steps.changelog.outputs.previous_tag }}" \
+            --gates-result "${{ needs.verify.result }}" \
+            --commit "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --built-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --output-json BUILD_REPORT.json \
+            --output-md BUILD_REPORT.md
+          cat BUILD_REPORT.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the build report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: build-report
+          path: |
+            BUILD_REPORT.json
+            BUILD_REPORT.md
+          if-no-files-found: error
 
       # Build provenance for every uploaded asset; `gh attestation verify`
       # checks it later. The id-token permission is used only by this step.
@@ -260,5 +378,6 @@ jobs:
         run: |
           set -euo pipefail
           gh release view "$TAG" >/dev/null 2>&1 || \
-            gh release create "$TAG" --title "Reims Studio $TAG" --notes-file CHANGELOG.tmp
+            gh release create "$TAG" --title "Reims Studio $TAG" --notes-file RELEASE_NOTES.tmp
+          gh release edit "$TAG" --notes-file RELEASE_NOTES.tmp
           gh release upload "$TAG" dist/* --clobber

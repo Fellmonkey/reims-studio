@@ -8,9 +8,12 @@ Reims Studio v1.0 publishes a launcher, engine bundles and a JSON engine index. 
 |---|---|
 | `reims-studio-windows-x64.exe` | Windows x64 launcher, MSVC, UTF-8 and `longPathAware`, `asInvoker`, published as an executable file |
 | `reims-studio-linux-x64.tar.gz` | Linux x64 launcher with the executable bit preserved, the layer `.so` and its JSON, the `reims-studio.desktop` desktop entry, branded icons under `icons/`, and `LICENSE`/`NOTICE` |
-| `VkLayer_reims_gpu_select.dll` + `.json` | Static Vulkan layer for identical GPU IDs (Windows, loose files) |
-| `SHA256SUMS-windows-x64`, `SHA256SUMS-linux-x64` | Per-platform checksums, one file per matrix leg |
-| `SHA256SUMS` | All per-platform checksums merged by the single publish job |
+| `SHA256SUMS` | Checksums of both platform files, merged by the single publish job (the only checksum asset; the autoupdater verifies against it) |
+
+The GPU-selection layer (`VkLayer_reims_gpu_select`) is not a loose release
+asset: the launcher points `VK_ADD_LAYER_PATH` at the engine bundle's `bin/`,
+which carries its own copy, and the Linux tarball also packs the layer
+inside the archive.
 | Engine archives | Per OS, channel and pinned revision (`win64-<channel>-<revision>.tar.zst`, `linux64-...`); SHA256 in `index.json` |
 | `index.json` | Available engines, checksums, supported macOS range |
 | `build-state.json` | Last built upstream revisions per channel |
@@ -19,7 +22,8 @@ Reims Studio v1.0 publishes a launcher, engine bundles and a JSON engine index. 
 Every launcher asset carries build provenance attested by
 `actions/attest-build-provenance`; verify one with
 `gh attestation verify <file> -R Fellmonkey/reims-studio`. `LICENSE` and
-`NOTICE` travel with both platform artifacts.
+`NOTICE` travel inside the Linux tarball; the Windows launcher is a single
+`.exe` asset.
 
 `signatures.json` is a three-entry test fixture in `crates/core/tests/fixtures`; it is not a release artifact. A production crash-signature dictionary is planned.
 

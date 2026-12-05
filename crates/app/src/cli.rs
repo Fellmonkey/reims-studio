@@ -201,7 +201,17 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
-        let mut settings = StudioSettings::for_host(HostOs::Windows);
+        // The fixture engine must target this host: check() rejects a
+        // manifest for another OS, so a hardcoded win64 bundle could only
+        // ever pass on Windows (and hid on Linux behind the clippy failure).
+        let host = HostOs::current();
+        let prefix = if host == HostOs::Windows {
+            "win64"
+        } else {
+            "linux64"
+        };
+        let engine_id = format!("{prefix}-development-test");
+        let mut settings = StudioSettings::for_host(host);
         settings.channel = Channel::Master;
         crate::fsutil::write_toml(&root.join("settings.toml"), &settings).expect("settings");
 
@@ -210,8 +220,8 @@ mod tests {
         let index = EngineIndex {
             schema_version: 1,
             engines: vec![EngineRelease {
-                engine_id: String::from("win64-development-test"),
-                os: HostOs::Windows,
+                engine_id: engine_id.clone(),
+                os: host,
                 channel: Channel::Development,
                 abi_version: 1,
                 archive_sha256: "0".repeat(64),
@@ -230,13 +240,13 @@ mod tests {
         )
         .expect("index");
 
-        let bundle = root.join("engines").join("win64-development-test");
+        let bundle = root.join("engines").join(&engine_id);
         std::fs::create_dir_all(&bundle).expect("bundle dir");
         let manifest = EngineManifest {
             schema_version: reims_core::contracts::MANIFEST_SCHEMA_VERSION,
             abi_version: 1,
-            engine_id: String::from("win64-development-test"),
-            os: HostOs::Windows,
+            engine_id: engine_id.clone(),
+            os: host,
             channel: Channel::Development,
             source_revision: String::from("abc"),
             qemu_revision: String::from("def"),
@@ -258,12 +268,12 @@ mod tests {
 
         let vm_dir = root.join("vms").join("macos-tahoe");
         std::fs::create_dir_all(&vm_dir).expect("vm dir");
-        std::fs::write(vm_dir.join("engine.id"), "win64-development-test").expect("engine.id");
+        std::fs::write(vm_dir.join("engine.id"), &engine_id).expect("engine.id");
         crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &VmConfig::new("macos-tahoe"))
             .expect("vm.toml");
 
         let report = check(root, Mode::Check).expect("check uses the recorded engine");
-        assert_eq!(report.engine_id, "win64-development-test");
+        assert_eq!(report.engine_id, engine_id);
         assert_eq!(report.channel, Channel::Development);
     }
 

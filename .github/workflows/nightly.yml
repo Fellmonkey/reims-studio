@@ -4,9 +4,16 @@ name: Nightly
 # a built launcher binary. They are too slow or too host-dependent for a pull
 # request, but they must run regularly so they do not rot.
 #
-# The nextest profile `nightly` lives in .config/nextest.toml (a longer timeout
-# and retries for hardware-dependent cases). That file is owned by the testkit
-# work; this workflow only references the profile name.
+# The nextest profile `nightly` lives in .config/nextest.toml (a longer timeout,
+# no retries, and a JUnit report at target/nextest/nightly/junit.xml). Tests
+# whose prerequisite only a developer machine has (a local reims-ctl, an
+# installed engine bundle, a Vulkan loader) skip themselves when it is absent
+# and assert for real when it is present, so a runner without that hardware
+# stays informative instead of permanently red.
+#
+# Each leg uploads a report fragment; the `report` job merges them into
+# BUILD_REPORT.json/.md (scripts/make_build_report.py), shows it in the run
+# summary and keeps it as a workflow artifact for 30 days.
 
 on:
   schedule:
@@ -34,13 +41,106 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # gates: "false" skips the gate list itself, but this job still needs
+      # cargo-nextest; install-tools keeps the pinned version in rust-gates
+      # as the single source instead of repeating it here.
       - uses: ./.github/actions/rust-gates
         with:
           gates: "false"
+          install-tools: "true"
 
       - name: GPU, network and binary tests
+        id: tests
+        continue-on-error: true
         shell: bash
-        # `--run-ignored all` also runs tests marked ignored by default. A host
-        # without the required hardware reports the test as failed, which is the
-        # signal we want from a nightly run.
+        # `--run-ignored all` also runs tests marked ignored by default. The
+        # JUnit file is written even when tests fail, so the report steps
+        # below run either way; the final step re-fails the leg.
         run: cargo nextest run --workspace --profile nightly --run-ignored all --locked
+
+      - name: Summarize the leg into a report fragment
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/make_build_report.py \
+            --kind nightly-fragment \
+            --os "${{ runner.os }}" \
+            --conclusion "${{ steps.tests.outcome }}" \
+            --junit target/nextest/nightly/junit.xml \
+            --output "nightly-fragment-${{ runner.os }}.json"
+
+      - name: Upload the report fragment
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nightly-report-${{ runner.os }}
+          path: nightly-fragment-${{ runner.os }}.json
+          if-no-files-found: error
+
+      - name: Fail the leg if the ignored tests failed
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          if [ "${{ steps.tests.outcome }}" != "success" ]; then
+            echo "::error::ignored tests did not pass (outcome: ${{ steps.tests.outcome }})"
+            exit 1
+          fi
+
+  report:
+    name: Nightly build report
+    needs: ignored
+    if: ${{ always() && needs.ignored.result != 'cancelled' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Collect the leg fragments
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-report-*
+          path: fragments
+          merge-multiple: true
+
+      - name: Merge the nightly build report
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/make_build_report.py \
+            --kind nightly-report \
+            --fragments fragments \
+            --output-json BUILD_REPORT.json \
+            --output-md BUILD_REPORT.md
+          cat BUILD_REPORT.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the nightly build report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nightly-build-report
+          path: |
+            BUILD_REPORT.json
+            BUILD_REPORT.md
+          retention-days: 30
+          if-no-files-found: warn
+
+      # The legs already failed the workflow; this keeps the summary job red
+      # too when a leg failed, instead of reporting success over a bad night.
+      - name: Fail if any leg failed
+        if: ${{ always() && steps.merge.outputs.result == 'failure' }}
+        shell: bash
+        run: |
+          echo "::error::one or more nightly legs failed; see BUILD_REPORT.md"
+          exit 1

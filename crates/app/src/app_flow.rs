@@ -309,13 +309,25 @@ fn portable_env_sets_home_for_bundled_tools() {
 #[ignore = "needs a locally installed engine bundle"]
 fn bundled_reims_util_creates_firmware_without_an_msys2_shell() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/engines");
-    let engine = std::fs::read_dir(&root)
-        .expect("engine dir")
-        .flatten()
-        .find(|entry| entry.path().join("bin/reims-util.exe").is_file())
-        .expect("installed engine with reims-util");
-    let bundle = engine.path();
-    let util = bundle.join("bin/reims-util.exe");
+    // The bundled helper is `reims-util.exe` on Windows and `reims-util` on
+    // Linux; accept either so the nightly test is host-independent. A host
+    // without a locally installed engine bundle skips instead of failing.
+    let installed = std::fs::read_dir(&root).ok().and_then(|entries| {
+        entries.flatten().find_map(|entry| {
+            ["reims-util.exe", "reims-util"]
+                .into_iter()
+                .map(|name| entry.path().join("bin").join(name))
+                .find(|util| util.is_file())
+                .map(|util| (entry.path(), util))
+        })
+    });
+    let Some((_bundle, util)) = installed else {
+        eprintln!(
+            "skipping: no installed engine bundle under {}",
+            root.display()
+        );
+        return;
+    };
     let directory = tempfile::tempdir().expect("temp dir");
     let vm = directory.path();
     let mut command = Command::new(&util);
@@ -337,8 +349,14 @@ fn bundled_reims_util_creates_firmware_without_an_msys2_shell() {
 #[test]
 #[ignore = "needs locally built reims-ctl and reims-util"]
 fn registers_vm_with_bundled_reims_ctl() {
-    let ctl_path = std::env::var_os("REIMS_TEST_CTL").expect("REIMS_TEST_CTL");
-    let util_path = std::env::var_os("REIMS_TEST_UTIL").expect("REIMS_TEST_UTIL");
+    // Skip, do not fail, when the nightly host has no locally built tools.
+    let (Some(ctl_path), Some(util_path)) = (
+        std::env::var_os("REIMS_TEST_CTL"),
+        std::env::var_os("REIMS_TEST_UTIL"),
+    ) else {
+        eprintln!("skipping: REIMS_TEST_CTL/REIMS_TEST_UTIL are not set");
+        return;
+    };
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();
     let id = "win64-master-test";

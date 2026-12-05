@@ -222,7 +222,12 @@ mod tests {
     #[test]
     #[ignore = "needs a local reims-ctl binary and a Vulkan driver"]
     fn probe_finds_a_gpu_with_a_real_reims_ctl() {
-        let path = std::env::var_os("REIMS_TEST_CTL").expect("set REIMS_TEST_CTL");
+        // Skip, do not fail, when the nightly host has no local reims-ctl:
+        // the prerequisite is a developer machine, not a CI runner default.
+        let Some(path) = std::env::var_os("REIMS_TEST_CTL") else {
+            eprintln!("skipping: REIMS_TEST_CTL is not set");
+            return;
+        };
         let found = probe(Some(Path::new(&path)));
         assert!(found.answered, "the probe did not answer");
         assert!(!found.gpus.is_empty(), "no GPU found");

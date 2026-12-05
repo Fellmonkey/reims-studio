@@ -1,15 +1,27 @@
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 2 }
 
+# The junit path is relative to target/nextest/<profile>/, so both profiles
+# below write target/nextest/<profile>/junit.xml. The nightly workflow turns
+# that file into its build report; the ci file is kept for local inspection.
 [profile.ci]
 retries = { backoff = "fixed", count = 1, delay = "5s" }
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 2 }
 
+[profile.ci.junit]
+path = "junit.xml"
+
 # Nightly job: runs the `#[ignore]`d GPU, network and real-binary guards too.
 # CI invokes: cargo nextest run --workspace --profile nightly --run-ignored all
 # Retries stay at zero so a flaky real-host probe is reported, not hidden.
+# Ignored tests skip themselves when a prerequisite only a developer machine
+# has (a local reims-ctl, an installed engine bundle, a Vulkan loader) is
+# absent; with the prerequisite present the assertions run for real.
 [profile.nightly]
 retries = 0
 fail-fast = false
 slow-timeout = { period = "300s", terminate-after = 1 }
+
+[profile.nightly.junit]
+path = "junit.xml"

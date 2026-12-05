@@ -54,3 +54,4 @@ local/053	The tray icon asset did not render to a usable 32px bitmap	tray_icon_r
 local/054	The minimize-to-tray preference was not persisted, or toggling it reset other preferences	set_tray_minimize_persists_the_preference
 local/055	Closing the window quit the launcher even with minimize-to-tray on	window_close_minimizes_to_tray_only_when_enabled
 local/056	ui_settings.toml files predating the tray preference defaulted it wrong	tray_minimize_defaults_on_and_round_trips
+local/057	The Windows updater helpers were dead code in the Linux build and failed CI with -D warnings	windows_script_waits_moves_relaunches_and_self_deletes

@@ -54,26 +54,13 @@ jobs:
         with:
           persist-credentials: false
 
-      # Toolchain and cache only: the full gate list already runs on Linux.
-      # This job exists so `cfg(windows)` code (build.rs manifests, PowerShell
-      # host probes, the clip-agent setup) is compiled and tested.
+      # The full gate list, identical to the Linux gates job above: one
+      # composite action means a gate added there runs on both OSes, and
+      # `cfg(windows)` code (build.rs manifests, PowerShell host probes, the
+      # tray, the clip-agent setup) is linted, tested and documented with the
+      # same strictness as the Linux side. The workspace defines no features
+      # of its own, so `--all-features` in the gate list is a no-op here too.
       - uses: ./.github/actions/rust-gates
-        with:
-          gates: "false"
-
-      - name: Format
-        shell: bash
-        run: cargo fmt --all -- --check
-
-      # No `--all-features` here: that would pull Linux-only features into a
-      # Windows build. The all-features lint runs in the Linux gate.
-      - name: Lints
-        shell: bash
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Tests
-        shell: bash
-        run: cargo test --workspace --locked
 
       # The Windows release binary is published, so it must link and run here
       # and not only in the release workflow.
@@ -82,9 +69,16 @@ jobs:
         run: cargo build --release --locked -p reims-studio -p vk-gpu-select
 
   msrv:
-    name: Minimum supported Rust version
-    runs-on: ubuntu-22.04
+    # Both OSes: a post-MSRV std API used only in `cfg(windows)` code would
+    # pass a Linux-only MSRV check (and the stable Windows job) while still
+    # breaking the published Windows binary for MSRV users.
+    name: Minimum supported Rust version (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -102,7 +96,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: msrv
+          key: msrv-${{ matrix.os }}
 
       - name: Check the workspace with the MSRV
         shell: bash

@@ -2407,9 +2407,7 @@ mod reducer {
             asset_name: String::from("reims-studio-windows-x64.exe"),
             asset_url: String::from("https://example.invalid/update.exe"),
             asset_size: 42,
-            checksum_url: Some(String::from(
-                "https://example.invalid/SHA256SUMS-windows-x64",
-            )),
+            checksum_url: Some(String::from("https://example.invalid/SHA256SUMS")),
         }
     }
 
