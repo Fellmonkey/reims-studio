@@ -8,8 +8,10 @@
 //! image, is verified with `qemu-img check`, and is swapped in with a backup
 //! rename so a failed swap rolls the original back into place.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{AppError, AppResult};
 use crate::output;
@@ -253,6 +255,25 @@ fn sibling(disk: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(format!("{}.{}", disk.to_string_lossy(), suffix))
 }
 
+/// Extracts the last percentage from `qemu-img convert -p` output as permille.
+///
+/// qemu-img writes updates like `(1024/2048) 50.00%` separated by carriage
+/// returns; the last percentage in the accumulated output is the freshest.
+fn progress_permille(text: &str) -> Option<u64> {
+    let end = text.rfind('%')?;
+    let before = &text[..end];
+    let start =
+        before.rfind(|character: char| !(character.is_ascii_digit() || character == '.'))? + 1;
+    let number = &before[start..];
+    let (whole, fraction) = match number.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction),
+        None => (number, ""),
+    };
+    let whole: u64 = whole.parse().ok()?;
+    let tenths: u64 = fraction.chars().next()?.to_digit(10)? as u64;
+    Some((whole.saturating_mul(10) + tenths).min(1000))
+}
+
 /// Rewrites `disk` without its freed clusters and steps the original aside
 /// only after the new image passes `qemu-img check`.
 ///
@@ -260,7 +281,11 @@ fn sibling(disk: &Path, suffix: &str) -> PathBuf {
 ///
 /// Returns the refusal reason, or the `qemu-img` failure. A failed swap rolls
 /// the backup rename back, so the original disk is never left missing.
-pub(crate) fn compact_disk(img: &Path, disk: &Path) -> AppResult<CompactResult> {
+pub(crate) fn compact_disk(
+    img: &Path,
+    disk: &Path,
+    progress: &AtomicU64,
+) -> AppResult<CompactResult> {
     ensure_tools(img, disk)?;
     let before = run_info(img, disk)?;
     let free = reims_platform::free_bytes_at(
@@ -276,17 +301,57 @@ pub(crate) fn compact_disk(img: &Path, disk: &Path) -> AppResult<CompactResult> 
     let _ = std::fs::remove_file(&bak);
 
     let mut convert = Command::new(img);
-    convert.args(build_compact_args(disk, &tmp, &before.options));
-    let output = convert
-        .output()
+    convert
+        .args(build_compact_args(disk, &tmp, &before.options))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = convert
+        .spawn()
         .map_err(|error| AppError::Task(format!("cannot run qemu-img convert: {error}")))?;
-    if !output.status.success() {
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::Task(String::from("qemu-img convert gave no stdout pipe")))?;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(permille) = progress_permille(&String::from_utf8_lossy(&buffer)) {
+                    progress.store(permille, Ordering::Relaxed);
+                }
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = std::fs::remove_file(&tmp);
+                return Err(AppError::Task(format!(
+                    "qemu-img convert output failed: {error}"
+                )));
+            }
+        }
+    }
+    let mut stderr_text = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_text);
+    }
+    let status = child
+        .wait()
+        .map_err(|error| AppError::Task(format!("qemu-img convert failed: {error}")))?;
+    if !status.success() {
         let _ = std::fs::remove_file(&tmp);
+        let detail = stderr_text.trim();
         return Err(AppError::Task(format!(
             "qemu-img convert (compact) failed: {}",
-            output::detail(&output)
+            if detail.is_empty() {
+                format!("exit status {status}")
+            } else {
+                detail.to_owned()
+            }
         )));
     }
+    progress.store(1000, Ordering::Relaxed);
 
     let mut check = Command::new(img);
     let checked = check
@@ -338,8 +403,10 @@ mod tests {
                 .map(|index| SnapshotInfo {
                     id: index.to_string(),
                     name: format!("studio-{index}"),
+                    created_at_unix: 0,
                     created_label: String::new(),
                     vm_state_bytes: 0,
+                    icount: 0,
                 })
                 .collect(),
             options: Qcow2CreateOptions {
@@ -351,6 +418,15 @@ mod tests {
                 compression_type: String::from("zlib"),
             },
         }
+    }
+
+    #[test]
+    fn compact_progress_parses_qemu_img_percent() {
+        assert_eq!(progress_permille("(1/2048) 0.05%"), Some(0));
+        assert_eq!(progress_permille("(1024/2048) 50.00%"), Some(500));
+        assert_eq!(progress_permille("(2048/2048) 100.00%"), Some(1000));
+        assert_eq!(progress_permille("no progress yet"), None);
+        assert_eq!(progress_permille("10.00%\r(2048/2048) 99.90%"), Some(999));
     }
 
     #[test]

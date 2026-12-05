@@ -119,6 +119,9 @@ fn domain(message: &Message) -> Domain {
         | Message::SnapshotsListed(_)
         | Message::RestoreSnapshot(_)
         | Message::DeleteSnapshot(_)
+        | Message::AskRestoreSnapshot(_)
+        | Message::AskDeleteSnapshot(_)
+        | Message::CancelSnapshotConfirm
         | Message::SnapshotFinished { .. }
         | Message::SuspendVm
         | Message::SuspendFinished(_)
@@ -304,6 +307,12 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
         && let Some(id) = studio.toasts.busy_id()
     {
         let percent = studio.suspend_progress.load(Ordering::Relaxed) / 10;
+        studio.toasts.describe(id, format!("{percent}%"));
+    }
+    if studio.compacting
+        && let Some(id) = studio.toasts.busy_id()
+    {
+        let percent = studio.compact_progress.load(Ordering::Relaxed) / 10;
         studio.toasts.describe(id, format!("{percent}%"));
     }
     let mut tasks: Vec<Task<Message>> = Vec::new();
@@ -986,15 +995,27 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::ListSnapshots => list_snapshots_task(studio),
         Message::SnapshotsListed(result) => {
             match result {
-                Ok(mut snapshots) => {
-                    snapshots.reverse();
-                    studio.snapshots = Load::Ready(snapshots);
+                Ok(mut list) => {
+                    list.snapshots.reverse();
+                    studio.snapshots = Load::Ready(list);
                 }
                 Err(error) => {
                     studio.push_log(format!("snapshot list failed: {error}"));
                     studio.snapshots = Load::Failed(error);
                 }
             }
+            Task::none()
+        }
+        Message::AskRestoreSnapshot(name) => {
+            studio.snapshot_confirm = Some(crate::SnapshotConfirm::Restore(name));
+            Task::none()
+        }
+        Message::AskDeleteSnapshot(name) => {
+            studio.snapshot_confirm = Some(crate::SnapshotConfirm::Delete(name));
+            Task::none()
+        }
+        Message::CancelSnapshotConfirm => {
+            studio.snapshot_confirm = None;
             Task::none()
         }
         Message::RestoreSnapshot(name) => on_snapshot_op(studio, SnapshotOp::Restore, name),
@@ -1052,6 +1073,7 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::CompactDisk => on_compact_disk(studio),
         Message::CompactFinished(result) => {
             studio.snapshot_busy = false;
+            studio.compacting = false;
             studio.toasts.clear_busy();
             match result {
                 Ok(compacted) => {
@@ -1075,9 +1097,13 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::SnapshotFinished { op, name, result } => {
             studio.snapshot_busy = false;
+            studio.snapshot_confirm = None;
             studio.toasts.clear_busy();
             match result {
                 Ok(summary) => {
+                    if op == SnapshotOp::Create {
+                        studio.snapshot_name.clear();
+                    }
                     studio.status = Notice::success(summary.clone());
                     studio.push_log(summary);
                     list_snapshots_task(studio)
@@ -1340,13 +1366,18 @@ pub(crate) fn list_snapshots_task(studio: &mut Studio) -> Task<Message> {
 
 /// Creates a timestamped snapshot of the stopped VM.
 fn on_snapshot_vm(studio: &mut Studio) -> Task<Message> {
-    let tag = format!(
-        "studio-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-    );
+    let draft = studio.snapshot_name.trim();
+    let tag = if draft.is_empty() {
+        format!(
+            "studio-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        )
+    } else {
+        draft.to_owned()
+    };
     on_snapshot_op(studio, SnapshotOp::Create, tag)
 }
 
@@ -1376,6 +1407,7 @@ fn on_snapshot_op(studio: &mut Studio, op: SnapshotOp, name: String) -> Task<Mes
         return Task::none();
     };
     studio.snapshot_busy = true;
+    studio.snapshot_confirm = None;
     studio.toasts.busy(op.working(), Some(name.clone()));
     let reply_name = name.clone();
     Task::perform(
@@ -1537,13 +1569,19 @@ fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
         return Task::none();
     };
     studio.snapshot_busy = true;
+    studio.compacting = true;
+    studio.compact_progress.store(0, Ordering::Relaxed);
+    let progress = studio.compact_progress.clone();
     studio.toasts.busy(
         "Compacting disk",
         Some(String::from("Rebuilding disk.qcow2 without deleted blocks")),
     );
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || crate::disk::compact_disk(&img, &disk)).await
+            match tokio::task::spawn_blocking(move || {
+                crate::disk::compact_disk(&img, &disk, &progress)
+            })
+            .await
             {
                 Ok(result) => result.map_err(|error| error.to_string()),
                 Err(error) => Err(format!("compaction task failed: {error}")),
@@ -1990,9 +2028,17 @@ mod reducer {
             Message::VmTuningDone(Err(String::from("x"))),
             Message::SnapshotVm,
             Message::ListSnapshots,
-            Message::SnapshotsListed(Ok(Vec::new())),
+            Message::SnapshotsListed(Ok(crate::snapshot::SnapshotList {
+                snapshots: Vec::new(),
+                disk_actual_bytes: 0,
+                disk_virtual_bytes: 0,
+                format: String::from("qcow2"),
+            })),
             Message::RestoreSnapshot(String::from("studio-1")),
             Message::DeleteSnapshot(String::from("studio-1")),
+            Message::AskRestoreSnapshot(String::from("studio-1")),
+            Message::AskDeleteSnapshot(String::from("studio-1")),
+            Message::CancelSnapshotConfirm,
             Message::SnapshotFinished {
                 op: SnapshotOp::Create,
                 name: String::from("studio-1"),
@@ -2093,6 +2139,9 @@ mod reducer {
             | Message::SnapshotsListed(_)
             | Message::RestoreSnapshot(_)
             | Message::DeleteSnapshot(_)
+            | Message::AskRestoreSnapshot(_)
+            | Message::AskDeleteSnapshot(_)
+            | Message::CancelSnapshotConfirm
             | Message::SnapshotFinished { .. }
             | Message::CompactDisk
             | Message::CompactFinished(_)

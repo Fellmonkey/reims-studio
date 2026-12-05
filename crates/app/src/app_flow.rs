@@ -61,29 +61,63 @@ fn a_suspended_vm_offers_resume_and_discard_only() {
 }
 
 #[test]
+fn snapshot_confirmation_gates_restore_and_delete() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let _ = update(
+        &mut studio,
+        Message::AskRestoreSnapshot(String::from("studio-1")),
+    );
+    assert_eq!(
+        studio.snapshot_confirm,
+        Some(crate::SnapshotConfirm::Restore(String::from("studio-1")))
+    );
+    let _ = update(&mut studio, Message::CancelSnapshotConfirm);
+    assert!(studio.snapshot_confirm.is_none());
+    let _ = update(
+        &mut studio,
+        Message::AskDeleteSnapshot(String::from("studio-2")),
+    );
+    assert_eq!(
+        studio.snapshot_confirm,
+        Some(crate::SnapshotConfirm::Delete(String::from("studio-2")))
+    );
+}
+
+#[test]
 fn snapshot_reply_updates_the_list_newest_first() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     studio.snapshot_busy = true;
     let _ = update(
         &mut studio,
-        Message::SnapshotsListed(Ok(vec![
-            crate::snapshot::SnapshotInfo {
-                id: String::from("1"),
-                name: String::from("studio-old"),
-                created_label: String::new(),
-                vm_state_bytes: 0,
-            },
-            crate::snapshot::SnapshotInfo {
-                id: String::from("2"),
-                name: String::from("studio-new"),
-                created_label: String::new(),
-                vm_state_bytes: 0,
-            },
-        ])),
+        Message::SnapshotsListed(Ok(crate::snapshot::SnapshotList {
+            snapshots: vec![
+                crate::snapshot::SnapshotInfo {
+                    id: String::from("1"),
+                    name: String::from("studio-old"),
+                    created_at_unix: 1_700_000_000,
+                    created_label: String::from("2023-11-14 22:13:20"),
+                    vm_state_bytes: 0,
+                    icount: 0,
+                },
+                crate::snapshot::SnapshotInfo {
+                    id: String::from("2"),
+                    name: String::from("studio-new"),
+                    created_at_unix: 1_700_100_000,
+                    created_label: String::from("2023-11-16 03:33:20"),
+                    vm_state_bytes: 0,
+                    icount: 0,
+                },
+            ],
+            disk_actual_bytes: 40_000_000_000,
+            disk_virtual_bytes: 137_438_953_472,
+            format: String::from("qcow2"),
+        })),
     );
     let loaded = studio.snapshots.ready().expect("loaded list");
-    assert_eq!(loaded[0].name, "studio-new");
+    assert_eq!(loaded.snapshots[0].name, "studio-new");
+    assert_eq!(loaded.disk_actual_bytes, 40_000_000_000);
 
     let _ = update(
         &mut studio,

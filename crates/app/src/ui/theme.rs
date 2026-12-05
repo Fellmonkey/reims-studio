@@ -25,7 +25,7 @@ use shadcn_iced::primitive::Side;
 use shadcn_iced::tooltip::tooltip;
 use shadcn_iced::{
     alert as si_alert, badge as si_badge, card as si_card, empty as si_empty,
-    progress as si_progress, scroll_area, separator, tokens,
+    progress as si_progress, scroll_area, separator, skeleton as si_skeleton, tokens,
 };
 
 use reims_platform::Level;
@@ -250,6 +250,24 @@ pub fn callout<'a>(
         alert = alert.icon(icon);
     }
     alert.description(description.into()).into()
+}
+
+/// Returns a destructive callout for a blocked or failed state.
+pub fn callout_destructive<'a>(
+    title: impl Into<String>,
+    description: impl Into<String>,
+    icon_name: &'static str,
+) -> Ui<'a> {
+    let mut alert = si_alert::alert(title.into()).variant(si_alert::Variant::Destructive);
+    if let Some(icon) = Icon::from_name(icon_name) {
+        alert = alert.icon(icon);
+    }
+    alert.description(description.into()).into()
+}
+
+/// Returns a full-width pulsing placeholder block for a loading row.
+pub fn skeleton_block<'a>(height: f32) -> Ui<'a> {
+    si_skeleton::skeleton(Length::Fill, height).into()
 }
 
 /// Returns a badge for a semantic tone.

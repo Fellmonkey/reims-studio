@@ -403,7 +403,11 @@ struct Studio {
     #[cfg(test)]
     vm_liveness_override: Option<bool>,
     /// Internal disk snapshots of the stopped VM, newest first once loaded.
-    snapshots: Load<Vec<snapshot::SnapshotInfo>>,
+    snapshots: Load<snapshot::SnapshotList>,
+    /// Optional user-chosen name for the next snapshot.
+    snapshot_name: String,
+    /// Restore/delete awaiting confirmation in the dashboard dialog.
+    snapshot_confirm: Option<SnapshotConfirm>,
     /// A create/restore/delete operation is running.
     snapshot_busy: bool,
     /// Sealed live state of a suspended VM, when one waits to be resumed.
@@ -414,6 +418,10 @@ struct Studio {
     suspend_progress: Arc<AtomicU64>,
     /// Whether the selected engine advertises live migration (`vm-suspend`).
     suspend_supported: bool,
+    /// A disk compaction is running.
+    compacting: bool,
+    /// Compaction progress in permille, polled into the busy toast by ticks.
+    compact_progress: Arc<AtomicU64>,
     /// Last QMP screen dump, kept while stopped so the preview stays useful.
     preview: Option<screen::Frame>,
     /// Whether a screen capture is already running.
@@ -514,6 +522,15 @@ enum Modal {
     },
 }
 
+/// A snapshot operation waiting for confirmation in the dashboard dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SnapshotConfirm {
+    /// Roll the disk back to this snapshot.
+    Restore(String),
+    /// Delete this snapshot.
+    Delete(String),
+}
+
 /// One editable field of the settings form.
 ///
 /// Every text widget reports `Message::Edit(field, value)`, so validation and
@@ -538,6 +555,8 @@ enum Field {
     GpuSelect,
     /// Path of a user-supplied installer image.
     InstallerSource,
+    /// Optional name for the next disk snapshot.
+    SnapshotName,
 }
 
 /// Applies one form edit to the field it belongs to.
@@ -555,6 +574,7 @@ fn apply_edit(studio: &mut Studio, field: Field, value: String) {
         Field::QmpPort => studio.qmp_port = value,
         Field::GpuSelect => studio.gpu_select = value,
         Field::InstallerSource => studio.installer_source = value,
+        Field::SnapshotName => studio.snapshot_name = value,
     }
 }
 /// Messages produced by widgets and subscriptions.
@@ -666,7 +686,13 @@ enum Message {
     /// List the disk snapshots of the stopped VM.
     ListSnapshots,
     /// Result of listing disk snapshots.
-    SnapshotsListed(Result<Vec<snapshot::SnapshotInfo>, String>),
+    SnapshotsListed(Result<snapshot::SnapshotList, String>),
+    /// Ask to confirm restoring the named snapshot.
+    AskRestoreSnapshot(String),
+    /// Ask to confirm deleting the named snapshot.
+    AskDeleteSnapshot(String),
+    /// Dismiss the snapshot confirmation dialog.
+    CancelSnapshotConfirm,
     /// Roll the disk back to the named snapshot (`qemu-img snapshot -a`).
     RestoreSnapshot(String),
     /// Delete the named snapshot (`qemu-img snapshot -d`).
@@ -946,11 +972,15 @@ fn boot_from(
             #[cfg(test)]
             vm_liveness_override: None,
             snapshots: Load::Idle,
+            snapshot_name: String::new(),
+            snapshot_confirm: None,
             snapshot_busy: false,
             suspended,
             suspend_busy: false,
             suspend_progress: Arc::new(AtomicU64::new(0)),
             suspend_supported,
+            compacting: false,
+            compact_progress: Arc::new(AtomicU64::new(0)),
             preview: None,
             screen_busy: false,
             screen_error: None,

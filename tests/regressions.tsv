@@ -21,3 +21,7 @@ local/020	Suspend rejected snapshot-mode installer overlays (json: images) inste
 local/021	Suspend needs a vm-suspend capable engine; older builds block migration in the graphics device	fake_qmp_suspend_seals_a_snapshot
 local/022	The shared folder had no WebDAV listing, so the guest could not browse host files	dav_propfind_lists_the_share_root
 local/023	Dropped files overwrote each other in the shared folder	dropped_files_land_in_the_incoming_folder
+local/024	Snapshot dates rendered as raw epoch seconds	snapshot_dates_are_formatted_not_epoch_seconds
+local/025	Snapshot ages were not human-readable	snapshot_age_labels_are_human_readable
+local/026	Restore and delete ran immediately without confirmation	snapshot_confirmation_gates_restore_and_delete
+local/027	Compaction gave no live progress on multi-gigabyte disks	compact_progress_parses_qemu_img_percent

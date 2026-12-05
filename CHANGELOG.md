@@ -34,6 +34,10 @@ All notable changes to Reims Studio are recorded here. The format follows
 - Files dropped onto the launcher window are copied into the shared folder's
   `incoming` directory, and the guest agent mounts the folder over WebDAV at
   `~/ReimsShare` so macOS can browse and edit host files in Finder.
+- The Snapshots card shows a table with chain position, formatted creation
+  time, age, VM-state size and disk usage; snapshots can be named, and restore
+  and delete ask for confirmation first. Compaction and suspend show live
+  progress percentages in their toasts.
 
 ## [0.1.1] - 2026-12-05
 

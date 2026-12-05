@@ -115,6 +115,32 @@ fn uptime(since: Instant) -> String {
     }
 }
 
+/// Human-readable age of a snapshot; pure so the table stays testable.
+pub(crate) fn snapshot_age_label(created_unix: i64, now_unix: i64) -> String {
+    if created_unix <= 0 {
+        return String::from("unknown");
+    }
+    let diff = (now_unix - created_unix).max(0);
+    if diff < 60 {
+        String::from("just now")
+    } else if diff < 3_600 {
+        format!("{} min ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{} h ago", diff / 3_600)
+    } else {
+        let days = diff / 86_400;
+        if days == 1 {
+            String::from("yesterday")
+        } else if days < 30 {
+            format!("{days} d ago")
+        } else if days < 365 {
+            format!("{} mo ago", days / 30)
+        } else {
+            format!("{} y ago", days / 365)
+        }
+    }
+}
+
 /// Renders the VM home screen.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let engine =
@@ -123,7 +149,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let (installer_text, installer_tone) = format::badge_for(&studio.installer);
     let enabled = actions(studio);
     let (state, state_tone) = state(studio);
-    row![
+    let base: Ui<'a> = row![
         column![
             preview_card(studio, theme, enabled),
             telemetry::card(studio, theme),
@@ -257,7 +283,32 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     ]
     .spacing(tokens::GAP_LG)
     .height(Length::Fill)
-    .into()
+    .into();
+    match &studio.snapshot_confirm {
+        Some(crate::SnapshotConfirm::Restore(name)) => shadcn_iced::alert_dialog::alert_dialog(
+            base,
+            true,
+        )
+        .title(format!("Restore snapshot {name}?"))
+        .description(
+            "The current disk state will be replaced by this snapshot. Changes made since it was taken will be lost. This cannot be undone.",
+        )
+        .cancel("Cancel", Message::CancelSnapshotConfirm)
+        .destructive_action("Restore disk", Message::RestoreSnapshot(name.clone()))
+        .into(),
+        Some(crate::SnapshotConfirm::Delete(name)) => shadcn_iced::alert_dialog::alert_dialog(
+            base,
+            true,
+        )
+        .title(format!("Delete snapshot {name}?"))
+        .description(
+            "This restore point will be removed permanently. The live disk does not change.",
+        )
+        .cancel("Cancel", Message::CancelSnapshotConfirm)
+        .destructive_action("Delete snapshot", Message::DeleteSnapshot(name.clone()))
+        .into(),
+        None => base,
+    }
 }
 
 /// Disk restore points of the stopped VM: take one before a risky change,
@@ -280,44 +331,100 @@ fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) ->
             "Refresh list",
             Message::ListSnapshots,
         )),
-        Load::Loading { .. } => items.push(t::muted(theme, "Loading snapshots…")),
-        Load::Failed(error) => items.push(t::muted(
-            theme,
-            format!("Could not list snapshots: {error}"),
-        )),
-        Load::Ready(snapshots) if snapshots.is_empty() => {
-            items.push(t::muted(theme, "No snapshots yet."));
+        Load::Loading { .. } => {
+            items.push(t::skeleton_block(34.0));
+            items.push(t::skeleton_block(34.0));
         }
-        Load::Ready(snapshots) => {
-            for snapshot in snapshots {
-                let name = snapshot.name.clone();
-                let when = if snapshot.created_label.is_empty() {
-                    String::from("disk only")
-                } else {
-                    snapshot.created_label.clone()
-                };
+        Load::Failed(error) => items.push(t::callout_destructive(
+            "Could not list snapshots",
+            error.clone(),
+            "alert-circle",
+        )),
+        Load::Ready(list) => {
+            items.push(t::muted(
+                theme,
+                format!(
+                    "{} used of {} · {} snapshot{} · chain order is creation order (#1 oldest)",
+                    crate::ui::format::bytes(list.disk_actual_bytes),
+                    crate::ui::format::bytes(list.disk_virtual_bytes),
+                    list.snapshots.len(),
+                    if list.snapshots.len() == 1 { "" } else { "s" },
+                ),
+            ));
+            if list.snapshots.is_empty() {
+                items.push(t::muted(theme, "No snapshots yet."));
+            } else {
                 let can_change = enabled.snapshot && !busy;
-                items.push(
-                    row![
-                        container(column![t::body(theme, name.clone()), t::muted(theme, when),])
-                            .width(Length::Fill),
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_secs() as i64);
+                let mut table = shadcn_iced::table::table([
+                    "#", "Name", "Created", "Age", "VM state", "Actions",
+                ])
+                .widths([
+                    Length::Fixed(36.0),
+                    Length::Fill,
+                    Length::Fixed(165.0),
+                    Length::Fixed(95.0),
+                    Length::Fixed(95.0),
+                    Length::Fixed(185.0),
+                ])
+                .caption("Internal qcow2 snapshots share clusters with the live disk.");
+                for (index, snapshot) in list.snapshots.iter().enumerate() {
+                    let mut name_items: Vec<Ui<'a>> = vec![t::body(theme, snapshot.name.clone())];
+                    if index == 0 {
+                        name_items.push(t::badge("Latest", t::Tone::Success));
+                    }
+                    let name_cell: Ui<'a> = column![
+                        row(name_items)
+                            .spacing(tokens::GAP_XS)
+                            .align_y(iced::Alignment::Center),
+                        t::muted(
+                            theme,
+                            if snapshot.vm_state_bytes > 0 {
+                                format!(
+                                    "with VM state · {}",
+                                    crate::ui::format::bytes(snapshot.vm_state_bytes)
+                                )
+                            } else {
+                                String::from("disk only")
+                            },
+                        ),
+                    ]
+                    .spacing(tokens::GAP_2XS)
+                    .into();
+                    let actions_cell: Ui<'a> = row![
                         t::secondary_enabled(
                             "Restore",
-                            can_change.then(|| Message::RestoreSnapshot(name.clone())),
+                            can_change.then(|| Message::AskRestoreSnapshot(snapshot.name.clone())),
                         ),
                         t::secondary_enabled(
                             "Delete",
-                            can_change.then(|| Message::DeleteSnapshot(name.clone())),
+                            can_change.then(|| Message::AskDeleteSnapshot(snapshot.name.clone())),
                         ),
                     ]
-                    .spacing(tokens::GAP_SM)
-                    .align_y(iced::Alignment::Center)
-                    .into(),
-                );
+                    .spacing(tokens::GAP_XS)
+                    .into();
+                    table = table.row(vec![
+                        shadcn_iced::table::Cell::Text(format!("#{}", snapshot.id)),
+                        shadcn_iced::table::Cell::Element(name_cell),
+                        shadcn_iced::table::Cell::Text(snapshot.created_label.clone()),
+                        shadcn_iced::table::Cell::Text(snapshot_age_label(
+                            snapshot.created_at_unix,
+                            now_unix,
+                        )),
+                        shadcn_iced::table::Cell::Text(crate::ui::format::bytes(
+                            snapshot.vm_state_bytes,
+                        )),
+                        shadcn_iced::table::Cell::Element(actions_cell),
+                    ]);
+                }
+                items.push(table.into());
             }
         }
     }
-    let has_snapshots = matches!(&studio.snapshots, Load::Ready(list) if !list.is_empty());
+    let has_snapshots =
+        matches!(&studio.snapshots, Load::Ready(list) if !list.snapshots.is_empty());
     if has_snapshots {
         items.push(t::muted(
             theme,
@@ -326,7 +433,13 @@ fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) ->
     }
     let compactable = enabled.snapshot
         && !busy
-        && matches!(&studio.snapshots, Load::Ready(list) if list.is_empty());
+        && matches!(&studio.snapshots, Load::Ready(list) if list.snapshots.is_empty());
+    items.push(widgets::field(
+        "Name",
+        &studio.snapshot_name,
+        "optional name (auto by default)",
+        |value| Message::Edit(crate::Field::SnapshotName, value),
+    ));
     items.push(
         row![
             t::secondary_enabled(
@@ -640,6 +753,20 @@ mod tests {
         assert_eq!(uptime(now), "0s");
         assert_eq!(uptime(now - std::time::Duration::from_secs(75)), "1m 15s");
         assert_eq!(uptime(now - std::time::Duration::from_secs(3725)), "1h 2m");
+    }
+
+    #[test]
+    fn snapshot_age_labels_are_human_readable() {
+        let now = 1_700_000_000;
+        assert_eq!(snapshot_age_label(0, now), "unknown");
+        assert_eq!(snapshot_age_label(now, now), "just now");
+        assert_eq!(snapshot_age_label(now - 300, now), "5 min ago");
+        assert_eq!(snapshot_age_label(now - 7_200, now), "2 h ago");
+        assert_eq!(snapshot_age_label(now - 86_400, now), "yesterday");
+        assert_eq!(snapshot_age_label(now - 10 * 86_400, now), "10 d ago");
+        assert_eq!(snapshot_age_label(now - 90 * 86_400, now), "3 mo ago");
+        assert_eq!(snapshot_age_label(now - 800 * 86_400, now), "2 y ago");
+        assert_eq!(snapshot_age_label(now + 50, now), "just now");
     }
 
     #[test]

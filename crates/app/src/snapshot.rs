@@ -19,10 +19,28 @@ pub(crate) struct SnapshotInfo {
     pub id: String,
     /// Snapshot tag, e.g. `studio-1796428531`.
     pub name: String,
-    /// Human-readable creation time from `qemu-img info`, when it reported one.
+    /// Creation time as Unix seconds, when qemu-img reported one.
+    pub created_at_unix: i64,
+    /// Human-readable creation time, formatted from `created_at_unix` (or the
+    /// text form older QEMU builds report) — never a raw epoch number.
     pub created_label: String,
     /// Saved VM-state size; always zero for offline disk-only snapshots.
     pub vm_state_bytes: u64,
+    /// Instruction count at snapshot time; zero for offline snapshots.
+    pub icount: u64,
+}
+
+/// Everything the dashboard shows about the disk's restore points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotList {
+    /// Snapshots in creation order as qemu-img reports them.
+    pub snapshots: Vec<SnapshotInfo>,
+    /// Host bytes the disk image occupies right now.
+    pub disk_actual_bytes: u64,
+    /// Guest-visible disk size.
+    pub disk_virtual_bytes: u64,
+    /// Image format as reported (snapshots exist only on qcow2).
+    pub format: String,
 }
 
 /// A snapshot operation and the `qemu-img snapshot` flag that selects it.
@@ -127,7 +145,8 @@ pub(crate) fn parse_snapshots_json(raw: &[u8]) -> Result<Vec<SnapshotInfo>, Stri
             Some(serde_json::Value::Number(number)) => number.to_string(),
             _ => String::new(),
         };
-        let created_label = created_label(entry);
+        let created_at_unix = created_unix(entry);
+        let created_label = created_label(entry, created_at_unix);
         let vm_state_bytes = entry
             .get("vm-state-size")
             .and_then(|field| {
@@ -136,33 +155,45 @@ pub(crate) fn parse_snapshots_json(raw: &[u8]) -> Result<Vec<SnapshotInfo>, Stri
                     .or_else(|| field.as_i64().map(|v| v.max(0) as u64))
             })
             .unwrap_or(0);
+        let icount = entry
+            .get("icount")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
         snapshots.push(SnapshotInfo {
             id,
             name: name.to_owned(),
+            created_at_unix,
             created_label,
             vm_state_bytes,
+            icount,
         });
     }
     Ok(snapshots)
 }
 
-fn created_label(entry: &serde_json::Value) -> String {
-    if let Some(date) = entry.get("date").and_then(serde_json::Value::as_str)
-        && !date.trim().is_empty()
-    {
-        return date.trim().to_owned();
-    }
+fn created_unix(entry: &serde_json::Value) -> i64 {
     if let Some(seconds) = entry.get("date-sec").and_then(serde_json::Value::as_i64)
         && seconds > 0
     {
-        return seconds.to_string();
+        return seconds;
     }
     if let Some(nanos) = entry.get("date-ns").and_then(serde_json::Value::as_i64)
         && nanos > 0
     {
-        return (nanos / 1_000_000_000).to_string();
+        return nanos / 1_000_000_000;
     }
-    String::new()
+    0
+}
+
+fn created_label(entry: &serde_json::Value, created_at_unix: i64) -> String {
+    if created_at_unix > 0 {
+        return format!("{} UTC", crate::suspend::format_unix_label(created_at_unix));
+    }
+    entry
+        .get("date")
+        .and_then(serde_json::Value::as_str)
+        .map(|date| date.trim().to_owned())
+        .unwrap_or_default()
 }
 
 /// Builds the `qemu-img snapshot` command for one operation.
@@ -196,7 +227,7 @@ pub(crate) fn ensure_tools(img: &Path, disk: &Path) -> AppResult<()> {
 ///
 /// Returns the tool failure when `qemu-img` is missing or refuses to read the
 /// image.
-pub(crate) fn list_snapshots(img: &Path, disk: &Path) -> AppResult<Vec<SnapshotInfo>> {
+pub(crate) fn list_snapshots(img: &Path, disk: &Path) -> AppResult<SnapshotList> {
     ensure_tools(img, disk)?;
     let mut command = Command::new(img);
     let output = command
@@ -210,8 +241,14 @@ pub(crate) fn list_snapshots(img: &Path, disk: &Path) -> AppResult<Vec<SnapshotI
             output::detail(&output)
         )));
     }
-    parse_snapshots_json(&output.stdout)
-        .map_err(|error| AppError::Task(format!("qemu-img info failed: {error}")))
+    let info = crate::disk::parse_qcow2_info(&output.stdout)
+        .map_err(|error| AppError::Task(format!("qemu-img info failed: {error}")))?;
+    Ok(SnapshotList {
+        snapshots: info.snapshots,
+        disk_actual_bytes: info.actual_bytes,
+        disk_virtual_bytes: info.virtual_bytes,
+        format: info.format,
+    })
 }
 
 /// Runs one snapshot operation and returns a one-line summary for the log.
@@ -321,8 +358,22 @@ mod tests {
         assert_eq!(snapshots[0].name, "studio-1");
         assert_eq!(snapshots[0].created_label, "2026-12-05 02:55:31");
         assert_eq!(snapshots[1].id, "2");
-        assert_eq!(snapshots[1].created_label, "1796428531");
+        assert_eq!(snapshots[1].created_at_unix, 1_796_428_531);
         assert_eq!(snapshots[1].vm_state_bytes, 4096);
+    }
+
+    #[test]
+    fn snapshot_dates_are_formatted_not_epoch_seconds() {
+        let raw = br#"{
+            "format": "qcow2",
+            "snapshots": [
+                {"id": "1", "name": "real-qemu-shape", "date-sec": 1700000000, "date-nsec": 123,
+                 "vm-state-size": 0, "vm-clock-sec": 0, "vm-clock-nsec": 0, "icount": 0}
+            ]
+        }"#;
+        let snapshots = parse_snapshots_json(raw).expect("parse");
+        assert_eq!(snapshots[0].created_at_unix, 1_700_000_000);
+        assert_eq!(snapshots[0].created_label, "2023-11-14 22:13:20 UTC");
     }
 
     #[test]
