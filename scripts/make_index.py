@@ -100,7 +100,14 @@ def validate(args: argparse.Namespace) -> None:
     if not args.assets.is_dir():
         raise ReleaseError(f"asset directory not found: {args.assets}")
     if args.previous_index is not None and not args.previous_index.is_file():
-        raise ReleaseError(f"previous index not found: {args.previous_index}")
+        # A channel's first publish has no previous index to merge; the
+        # workflow tolerates the missing download, so treat it as "nothing
+        # to merge" instead of failing the publish. A present but malformed
+        # index still fails in merge_previous.
+        LOGGER.warning(
+            "previous index %s not found; starting a fresh catalog", args.previous_index
+        )
+        args.previous_index = None
 
 
 def publish_changelog(args: argparse.Namespace) -> str | None:
