@@ -2253,11 +2253,22 @@ fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> AppResult<()
                     "engine bundle is missing firmware/{name}"
                 )));
             }
-            std::fs::copy(&source, vm_dir.join(name)).map_err(AppError::io)?;
+            // Reprovisioning an existing VM (engine switch) must not reset
+            // its firmware variables; only a fresh VM needs the bundle copy.
+            // OpenCore always refreshes so the new engine's kexts apply.
+            let destination = vm_dir.join(name);
+            if name != "OVMF_VARS.fd" || !destination.exists() {
+                std::fs::copy(&source, destination).map_err(AppError::io)?;
+            }
         }
     }
     std::fs::write(vm_dir.join("engine.id"), engine_id).map_err(AppError::io)?;
+    // The system disk is user data once created: engine switches reprovision
+    // firmware and OpenCore, never the disk. Only a fresh VM gets a new one.
     let disk = vm_dir.join("disk.qcow2");
+    if disk.exists() {
+        return Ok(());
+    }
     let img = tool(root, engine_id, Tool::QemuImg);
     if img.is_file() {
         let output = Command::new(&img)
@@ -2612,3 +2623,50 @@ fn render_command(studio: &Studio) -> AppResult<String> {
 
 #[cfg(test)]
 mod app_flow;
+
+#[cfg(test)]
+mod provision_tests {
+    use super::*;
+
+    #[test]
+    fn reprovisioning_preserves_existing_disk_and_firmware_vars() {
+        let root =
+            std::env::temp_dir().join(format!("reims-provision-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let firmware = root.join("engines").join("win64-test-1").join("firmware");
+        std::fs::create_dir_all(&firmware).expect("firmware dir");
+        std::fs::write(firmware.join("OpenCore.qcow2"), b"new-opencore").expect("opencore");
+        std::fs::write(firmware.join("OVMF_VARS.fd"), b"bundle-vars").expect("vars");
+        let vm_dir = root.join("vms").join("testvm");
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        std::fs::write(vm_dir.join("disk.qcow2"), b"installed-system").expect("disk");
+        std::fs::write(vm_dir.join("OVMF_VARS.fd"), b"vm-vars").expect("vm vars");
+
+        provision_vm(&root, "win64-test-1", &VmConfig::new("testvm")).expect("provision");
+
+        assert_eq!(
+            std::fs::read(vm_dir.join("disk.qcow2")).expect("disk"),
+            b"installed-system",
+            "engine switch must never recreate the system disk"
+        );
+        assert_eq!(
+            std::fs::read(vm_dir.join("OVMF_VARS.fd")).expect("vars"),
+            b"vm-vars",
+            "engine switch must not reset firmware variables"
+        );
+        assert_eq!(
+            std::fs::read(vm_dir.join("OpenCore.qcow2")).expect("opencore"),
+            b"new-opencore",
+            "OpenCore still refreshes from the new bundle"
+        );
+
+        // create_vm makes the VM directory before provisioning; mirror that.
+        std::fs::create_dir_all(root.join("vms").join("freshvm")).expect("fresh vm dir");
+        provision_vm(&root, "win64-test-1", &VmConfig::new("freshvm")).expect("provision");
+        assert!(
+            root.join("vms").join("freshvm").join("disk.qcow2").exists(),
+            "a fresh VM still gets a system disk"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
