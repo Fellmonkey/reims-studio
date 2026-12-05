@@ -1353,7 +1353,12 @@ fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
     // was registered, leaves absolute paths in reims-ctl's vm.toml pointing
     // at the old location; recreate the registration instead of failing.
     let register = job.register
-        || crate::actions::ctl::ctl_registration_stale(&job.root, &job.name, &job.engine_id);
+        || crate::actions::ctl::ctl_registration_stale(
+            &job.root,
+            &job.name,
+            &job.engine_id,
+            config.installer_attached,
+        );
     if register {
         client
             .register(

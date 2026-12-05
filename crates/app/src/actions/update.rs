@@ -928,6 +928,7 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             }
             match apply_post_install(studio) {
                 Ok(()) => {
+                    studio.installer = crate::InstallerState::Idle;
                     studio.status = Notice::success("Installer ejected for the next VM start.");
                     studio.push_log("installer ejected from the VM");
                 }

@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 use reims_core::prelude::VmConfig;
 use reims_engine_mgr::{Tool, engine_dir, tool};
@@ -158,19 +159,95 @@ impl CtlClient {
         }
     }
 
-    /// Stops a VM, returning the tool's reply on success.
+    /// Stops a VM: graceful `reims-ctl stop` first, QMP `quit` as fallback.
+    ///
+    /// `reims-ctl stop` sends ACPI power-down and waits out the VM's full
+    /// `stop_timeout_secs` (90 s by default) before powering off; a guest
+    /// that ignores ACPI (installer, Recovery) makes Stop feel hung next to
+    /// closing the QEMU window by hand. Give the graceful path a short
+    /// grace period, then quit over QMP — the same teardown as closing the
+    /// window, minus the wait.
     ///
     /// # Errors
     ///
-    /// Returns the tool's stderr when it refuses to stop the VM.
+    /// Returns the tool's stderr when it refuses to stop the VM, or when the
+    /// VM is still alive after both paths.
     pub(crate) fn stop(&self, name: &str) -> AppResult<String> {
-        let output = self
-            .output(&["stop", name])
+        /// Grace period for ACPI shutdown before the QMP `quit` fallback.
+        const STOP_GRACE: Duration = Duration::from_secs(8);
+        let Some(pid) = self.qemu_pid(name) else {
+            // No pidfile to poll: keep the tool's own bounded wait.
+            let output = self
+                .output(&["stop", name])
+                .map_err(|error| AppError::Ctl(format!("cannot stop VM: {error}")))?;
+            return if output.status.success() {
+                Ok(stdout(&output))
+            } else {
+                Err(AppError::Ctl(stderr(&output)))
+            };
+        };
+        let mut child = self
+            .command()
+            .args(["stop", name])
+            .spawn()
             .map_err(|error| AppError::Ctl(format!("cannot stop VM: {error}")))?;
-        if output.status.success() {
-            Ok(stdout(&output))
-        } else {
-            Err(AppError::Ctl(stderr(&output)))
+        let deadline = Instant::now() + STOP_GRACE;
+        loop {
+            if child.try_wait().ok().flatten().is_some()
+                || !reims_platform::qemu_process_is_alive(pid)
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                self.qmp_quit(name);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // Reap the stop child with a bound so a lingering `reims-ctl stop`
+        // cannot outlive the VM it was stopping.
+        let reap_deadline = Instant::now() + Duration::from_secs(15);
+        while child.try_wait().ok().flatten().is_none() && Instant::now() < reap_deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let output = child.wait_with_output().ok();
+        if reims_platform::qemu_process_is_alive(pid) {
+            return Err(AppError::Ctl(String::from(
+                "VM did not stop after graceful shutdown and QMP quit",
+            )));
+        }
+        match output {
+            Some(output) if output.status.success() => Ok(stdout(&output)),
+            Some(output) => {
+                let text = combined(&output);
+                let text = text.trim();
+                if text.is_empty() {
+                    Ok(String::from("VM stopped"))
+                } else {
+                    Ok(text.to_owned())
+                }
+            }
+            None => Ok(String::from("VM stopped")),
+        }
+    }
+
+    /// Pid of the VM's QEMU process from reims-ctl's pidfile, when present.
+    fn qemu_pid(&self, name: &str) -> Option<u32> {
+        std::fs::read_to_string(ctl_vm_dir(&self.root, name).join("qemu.pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// Asks QEMU to exit over its QMP socket; failures are ignored because
+    /// the caller re-checks liveness through the pidfile.
+    fn qmp_quit(&self, name: &str) {
+        let socket = ctl_vm_dir(&self.root, name).join("qmp.sock");
+        if let Ok(mut reader) = crate::screen::connect_unix(&socket, Duration::from_secs(3)) {
+            // QEMU exits on quit; the reply may never arrive.
+            let _ = crate::screen::send(&mut reader, &serde_json::json!({ "execute": "quit" }));
         }
     }
 
@@ -231,6 +308,13 @@ impl CtlClient {
         self.ensure_bin()?;
         let vm_dir = self.root.join("vms").join(&config.name);
         let ctl_dir = ctl_vm_dir(&self.root, &config.name);
+        // Re-registration recreates this directory and reims-ctl generates a
+        // fresh OVMF_VARS template into it: keep the live firmware variables
+        // (boot order, NVRAM entries) across the recreate, preferring the
+        // running copy over the launcher's provisioned one.
+        let preserved_vars = std::fs::read(ctl_dir.join("OVMF_VARS.fd"))
+            .ok()
+            .or_else(|| std::fs::read(vm_dir.join("OVMF_VARS.fd")).ok());
         // Removing the directory is not enough: reims-ctl keeps a registry
         // entry. Drop it first; "not found" is the normal first-registration
         // answer, so the exit code carries no information here.
@@ -261,8 +345,6 @@ impl CtlClient {
             .args(["--disk-mode", "in-place"])
             .arg("--opencore")
             .arg(vm_dir.join("OpenCore.qcow2"))
-            .arg("--installer")
-            .arg(vm_dir.join("installer.img"))
             .args(["--cpus", &config.vcpus.to_string()])
             .args(["--memory", &format!("{}M", config.ram_mib)])
             .arg("--resolution")
@@ -284,6 +366,11 @@ impl CtlClient {
             ]);
         if !gpu_select.trim().is_empty() {
             command.arg("--gpu").arg(gpu_select.trim());
+        }
+        // Only an attached installer belongs into the registration; after an
+        // eject the VM must boot the installed system, not the installer.
+        if config.installer_attached {
+            command.arg("--installer").arg(vm_dir.join("installer.img"));
         }
         let output = command
             .output()
@@ -315,6 +402,9 @@ impl CtlClient {
                     stderr(&result)
                 )));
             }
+        }
+        if let Some(vars) = preserved_vars {
+            std::fs::write(ctl_dir.join("OVMF_VARS.fd"), vars).map_err(AppError::io)?;
         }
         Ok(())
     }
@@ -382,9 +472,17 @@ pub(crate) fn ctl_vm_dir(root: &Path, name: &str) -> PathBuf {
 /// `vm.toml`. Moving the portable folder or switching engine builds leaves
 /// those paths pointing at the old location/engine, and the tool then fails
 /// to find its own configuration. The registration is stale when the file is
-/// missing or mentions neither the current disk path nor the current
-/// engine's paths.
-pub(crate) fn ctl_registration_stale(root: &Path, name: &str, engine_id: &str) -> bool {
+/// missing, mentions neither the current disk path nor the current engine's
+/// paths, or disagrees about the installer attachment (the launcher's eject
+/// only rewrites its own `vm.toml`; `reims-ctl` attaches whatever its copy
+/// says, so a mismatch must re-register or the installer stays attached and
+/// the VM keeps booting into its Recovery instead of the installed system).
+pub(crate) fn ctl_registration_stale(
+    root: &Path,
+    name: &str,
+    engine_id: &str,
+    installer_attached: bool,
+) -> bool {
     let toml = ctl_vm_dir(root, name).join("vm.toml");
     let Ok(text) = std::fs::read_to_string(&toml) else {
         return true;
@@ -403,7 +501,11 @@ pub(crate) fn ctl_registration_stale(root: &Path, name: &str, engine_id: &str) -
         .to_string_lossy()
         .replace('\\', "/")
         .to_lowercase();
-    !normalized.contains(&disk) || !normalized.contains(&engine)
+    let ctl_attaches_installer =
+        normalized.contains("installer =") || normalized.contains("installer.img");
+    !normalized.contains(&disk)
+        || !normalized.contains(&engine)
+        || ctl_attaches_installer != installer_attached
 }
 
 /// Exports the portable environment and the QEMU/utility paths reims-ctl needs
@@ -444,7 +546,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let engine = "win64-master-test";
         assert!(
-            ctl_registration_stale(&root, "vm1", engine),
+            ctl_registration_stale(&root, "vm1", engine, false),
             "missing registration is stale"
         );
 
@@ -466,11 +568,15 @@ mod tests {
         )
         .expect("vm.toml");
         assert!(
-            !ctl_registration_stale(&root, "vm1", engine),
+            !ctl_registration_stale(&root, "vm1", engine, false),
             "matching registration is fresh"
         );
         assert!(
-            ctl_registration_stale(&root, "vm1", "win64-other-engine"),
+            ctl_registration_stale(&root, "vm1", engine, true),
+            "an attached installer missing from the registration is stale"
+        );
+        assert!(
+            ctl_registration_stale(&root, "vm1", "win64-other-engine", false),
             "an engine switch makes the registration stale"
         );
         let _ = std::fs::remove_dir_all(&root);
