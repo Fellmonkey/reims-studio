@@ -140,16 +140,23 @@ pub fn card<'a>(title: &'static str, body: Ui<'a>) -> Ui<'a> {
 }
 
 /// Returns a shadcn card with eyebrow, title, metadata and a header divider.
+///
+/// An empty `meta` omits the description entirely: si_card treats
+/// `.description("")` as a present (empty) text element inside its spaced
+/// header column, so skipping the call is what actually declutters the card.
 pub fn card_headed<'a>(
     eyebrow_text: &'static str,
     title: &'static str,
     meta: &'static str,
     body: Ui<'a>,
 ) -> Ui<'a> {
-    si_card::card()
-        .title(format!("{eyebrow_text} · {title}"))
-        .description(meta)
-        .header_border(true)
+    let card = si_card::card().title(format!("{eyebrow_text} · {title}"));
+    let card = if meta.is_empty() {
+        card
+    } else {
+        card.description(meta)
+    };
+    card.header_border(true)
         .content(body)
         .width(Length::Fill)
         .into()
@@ -208,6 +215,23 @@ pub fn primary_icon<'a>(
     message: Option<crate::Message>,
 ) -> Ui<'a> {
     let button = si_button::button(label);
+    let button = match Icon::from_name(name) {
+        Some(icon) => button.icon(icon),
+        None => button,
+    };
+    button
+        .on_press_maybe(message.clone())
+        .disabled(message.is_none())
+        .into()
+}
+
+/// Returns a labelled secondary button with a Lucide icon.
+pub fn secondary_icon<'a>(
+    label: &'static str,
+    name: &'static str,
+    message: Option<crate::Message>,
+) -> Ui<'a> {
+    let button = si_button::button(label).variant(si_button::Variant::Secondary);
     let button = match Icon::from_name(name) {
         Some(icon) => button.icon(icon),
         None => button,

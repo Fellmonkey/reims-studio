@@ -63,10 +63,17 @@ pub fn save_theme(root: &std::path::Path, mode: Mode) -> Result<(), String> {
 }
 
 /// Builds the iced theme from the chosen shadcn preset.
+///
+/// The blue accent gives primary actions and links a real colour instead of
+/// the monochrome zinc primary.
 pub fn theme_for(mode: Mode) -> Theme {
     match mode {
-        Mode::Light => shadcn_iced::theme::zinc(Mode::Light).build(),
-        Mode::Dark => shadcn_iced::theme::zinc(Mode::Dark).build(),
+        Mode::Light => shadcn_iced::theme::zinc(Mode::Light)
+            .accent(shadcn_iced::theme::Accent::Blue)
+            .build(),
+        Mode::Dark => shadcn_iced::theme::zinc(Mode::Dark)
+            .accent(shadcn_iced::theme::Accent::Blue)
+            .build(),
     }
 }
 

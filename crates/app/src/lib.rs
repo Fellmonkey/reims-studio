@@ -408,6 +408,9 @@ struct Studio {
     snapshot_name: String,
     /// Restore/delete awaiting confirmation in the dashboard dialog.
     snapshot_confirm: Option<SnapshotConfirm>,
+    /// Starting would boot the attached installer over an installed system;
+    /// the dashboard dialog is waiting for the user's choice.
+    start_confirm_installer: bool,
     /// A create/restore/delete operation is running.
     snapshot_busy: bool,
     /// Sealed live state of a suspended VM, when one waits to be resumed.
@@ -748,6 +751,12 @@ enum Message {
     BuildCommand,
     /// Start the emulator for the configured VM.
     StartVm,
+    /// Boot the attached installer even though an installed system exists.
+    ConfirmInstallerBoot,
+    /// Stay put instead of booting the installer over the installed system.
+    /// A plain dismiss that neither ejects nor boots; also the dialog's
+    /// Escape/backdrop message.
+    CancelStartConfirm,
     /// Persist settings.toml.
     SaveSettings,
     /// Copy the visible log page to the clipboard.
@@ -978,6 +987,7 @@ fn boot_from(
             snapshots: Load::Idle,
             snapshot_name: String::new(),
             snapshot_confirm: None,
+            start_confirm_installer: false,
             snapshot_busy: false,
             suspended,
             suspend_busy: false,

@@ -14,6 +14,7 @@ use crate::error::AppError;
 use crate::snapshot::{SnapshotOp, list_snapshots, run_snapshot_op, validate_snapshot_name};
 use crate::ui::help::help_for;
 use crate::ui::load::{Job, Load};
+use crate::ui::screens::dashboard;
 use crate::ui::theme::{Notice, Tone};
 use crate::ui::toast::Kind as ToastKind;
 use crate::{
@@ -112,6 +113,8 @@ fn domain(message: &Message) -> Domain {
         | Message::EjectInstaller
         | Message::BuildCommand
         | Message::StartVm
+        | Message::ConfirmInstallerBoot
+        | Message::CancelStartConfirm
         | Message::StopVm
         | Message::VmStatus
         | Message::SnapshotVm
@@ -877,6 +880,28 @@ fn on_install(studio: &mut Studio, message: Message) -> Task<Message> {
     }
 }
 
+/// Begins a VM start: resumes a suspended VM instead, ignores a launch that
+/// is already pending, and otherwise registers the launch job and busy toast
+/// shared by a plain start and a confirmed installer boot.
+fn begin_start_vm(studio: &mut Studio) -> Task<Message> {
+    if studio.suspended.is_some() {
+        return on_resume_vm(studio);
+    }
+    if studio
+        .pending_action
+        .as_ref()
+        .is_some_and(|job| job.kind == ActionKind::Launch)
+    {
+        return Task::none();
+    }
+    studio.pending_action = Some(Job::start(ActionKind::Launch));
+    studio.toasts.busy(
+        "Starting VM",
+        Some(String::from("Registering and launching QEMU")),
+    );
+    start_vm_task(studio, false)
+}
+
 /// VM lifecycle, snapshots and `reims-ctl` replies.
 fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
@@ -929,6 +954,7 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             match apply_post_install(studio) {
                 Ok(()) => {
                     studio.installer = crate::InstallerState::Idle;
+                    studio.start_confirm_installer = false;
                     studio.status = Notice::success("Installer ejected for the next VM start.");
                     studio.push_log("installer ejected from the VM");
                 }
@@ -949,22 +975,19 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::StartVm => {
-            if studio.suspended.is_some() {
-                return on_resume_vm(studio);
-            }
-            if studio
-                .pending_action
-                .as_ref()
-                .is_some_and(|job| job.kind == ActionKind::Launch)
-            {
+            if dashboard::installer_boot_warning(studio) {
+                studio.start_confirm_installer = true;
                 return Task::none();
             }
-            studio.pending_action = Some(Job::start(ActionKind::Launch));
-            studio.toasts.busy(
-                "Starting VM",
-                Some(String::from("Registering and launching QEMU")),
-            );
-            start_vm_task(studio, false)
+            begin_start_vm(studio)
+        }
+        Message::ConfirmInstallerBoot => {
+            studio.start_confirm_installer = false;
+            begin_start_vm(studio)
+        }
+        Message::CancelStartConfirm => {
+            studio.start_confirm_installer = false;
+            Task::none()
         }
         Message::VmStarted(result) => {
             studio.toasts.clear_busy();
@@ -2071,6 +2094,8 @@ mod reducer {
             Message::Edit(Field::Ram, String::from("8192")),
             Message::BuildCommand,
             Message::StartVm,
+            Message::ConfirmInstallerBoot,
+            Message::CancelStartConfirm,
             Message::SaveSettings,
             Message::CopyLogs,
             Message::CopyText(String::from("copy")),
@@ -2133,6 +2158,8 @@ mod reducer {
             | Message::EjectInstaller
             | Message::BuildCommand
             | Message::StartVm
+            | Message::ConfirmInstallerBoot
+            | Message::CancelStartConfirm
             | Message::StopVm
             | Message::VmStatus
             | Message::SnapshotVm
