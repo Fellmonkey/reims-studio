@@ -1347,7 +1347,12 @@ struct VmStartJob {
 fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
     let client = CtlClient::at(&job.root, &job.engine_id);
     let config = read_vm_config(&job.root, &job.name).map_err(|error| error.to_string())?;
-    if job.register {
+    // A portable folder that moved, or an engine that changed since the VM
+    // was registered, leaves absolute paths in reims-ctl's vm.toml pointing
+    // at the old location; recreate the registration instead of failing.
+    let register = job.register
+        || crate::actions::ctl::ctl_registration_stale(&job.root, &job.name, &job.engine_id);
+    if register {
         client
             .register(
                 &config,

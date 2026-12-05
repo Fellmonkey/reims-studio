@@ -375,6 +375,37 @@ pub(crate) fn ctl_vm_dir(root: &Path, name: &str) -> PathBuf {
     root.join("reims-ctl").join("vms").join(name)
 }
 
+/// Whether the `reims-ctl` registration no longer matches this portable
+/// folder or engine and must be recreated before starting.
+///
+/// `reims-ctl` records absolute paths (disk, installer, engine share) in its
+/// `vm.toml`. Moving the portable folder or switching engine builds leaves
+/// those paths pointing at the old location/engine, and the tool then fails
+/// to find its own configuration. The registration is stale when the file is
+/// missing or mentions neither the current disk path nor the current
+/// engine's paths.
+pub(crate) fn ctl_registration_stale(root: &Path, name: &str, engine_id: &str) -> bool {
+    let toml = ctl_vm_dir(root, name).join("vm.toml");
+    let Ok(text) = std::fs::read_to_string(&toml) else {
+        return true;
+    };
+    let normalized = text.replace('\\', "/").to_lowercase();
+    let disk = root
+        .join("vms")
+        .join(name)
+        .join("disk.qcow2")
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase();
+    let engine = root
+        .join("engines")
+        .join(engine_id)
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase();
+    !normalized.contains(&disk) || !normalized.contains(&engine)
+}
+
 /// Exports the portable environment and the QEMU/utility paths reims-ctl needs
 /// to run without a system-wide install.
 pub(crate) fn prepare_ctl_command(command: &mut Command, root: &Path, engine_id: &str) {
@@ -405,6 +436,44 @@ mod tests {
                 ))
             })
             .collect()
+    }
+
+    #[test]
+    fn registration_is_stale_after_a_portable_move_or_engine_switch() {
+        let root = std::env::temp_dir().join(format!("reims-ctl-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = "win64-master-test";
+        assert!(
+            ctl_registration_stale(&root, "vm1", engine),
+            "missing registration is stale"
+        );
+
+        let dir = ctl_vm_dir(&root, "vm1");
+        std::fs::create_dir_all(&dir).expect("ctl vm dir");
+        let disk = root.join("vms").join("vm1").join("disk.qcow2");
+        std::fs::write(
+            dir.join("vm.toml"),
+            format!(
+                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\n",
+                disk.display().to_string().replace('\\', "/"),
+                root.join("engines")
+                    .join(engine)
+                    .join("share/qemu")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            ),
+        )
+        .expect("vm.toml");
+        assert!(
+            !ctl_registration_stale(&root, "vm1", engine),
+            "matching registration is fresh"
+        );
+        assert!(
+            ctl_registration_stale(&root, "vm1", "win64-other-engine"),
+            "an engine switch makes the registration stale"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

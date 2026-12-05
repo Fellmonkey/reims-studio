@@ -28,3 +28,4 @@ local/027	Compaction gave no live progress on multi-gigabyte disks	compact_progr
 local/028	Engines could not advertise vm-suspend, so suspend stayed unavailable in every build	manifest_capabilities_are_optional_and_validated
 local/029	Suspend media resolution doubled Windows path prefixes on Linux hosts	media_path_absoluteness_is_host_independent
 local/030	Switching the engine build recreated the system disk empty, wiping the installed guest	reprovisioning_preserves_existing_disk_and_firmware_vars
+local/031	Moving the portable folder left reims-ctl registration pointing at the old absolute paths, so the VM would not start	registration_is_stale_after_a_portable_move_or_engine_switch
