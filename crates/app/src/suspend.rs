@@ -323,6 +323,29 @@ fn normalize_media_path(name: &str) -> String {
     name.replace('\\', "/")
 }
 
+/// Whether a QMP-reported filename is absolute, on either host flavour.
+///
+/// `Path::is_absolute` follows the build host: on Linux it rejects the
+/// Windows paths QEMU reports there in fixtures (and vice versa), which made
+/// the resolver join an absolute `C:/vm/disk.qcow2` onto the VM directory
+/// and double the prefix. A drive root (`C:/`, `C:\`) or a UNC prefix
+/// (`\\server\share`) is absolute regardless of the host; a bare drive
+/// prefix (`C:disk.qcow2`) stays relative, as on Windows.
+fn media_path_is_absolute(filename: &str) -> bool {
+    if Path::new(filename).is_absolute() {
+        return true;
+    }
+    let bytes = filename.as_bytes();
+    let drive_root = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\');
+    // Rooted on either host (`/vm/x` has no prefix for Windows `is_absolute`,
+    // `\\server\share` has no root for Unix), and UNC shares.
+    let rooted = filename.starts_with(['/', '\\']);
+    drive_root || rooted
+}
+
 /// Lists the inserted media of every block device, backing chains included.
 ///
 /// # Errors
@@ -391,7 +414,7 @@ fn parse_attached_files(devices: &serde_json::Value, vm_dir: &Path) -> Result<Ve
                 }
                 continue;
             }
-            let resolved = if Path::new(filename).is_absolute() {
+            let resolved = if media_path_is_absolute(filename) {
                 PathBuf::from(filename)
             } else {
                 vm_dir.join(filename)
@@ -870,6 +893,17 @@ mod tests {
             "inserted": {"image": {"filename": "json:{}"}}
         }]);
         assert!(parse_attached_files(&bare, Path::new("C:/vm")).is_err());
+    }
+
+    #[test]
+    fn media_path_absoluteness_is_host_independent() {
+        assert!(media_path_is_absolute("C:/vm/disk.qcow2"));
+        assert!(media_path_is_absolute(r"C:\vm\disk.qcow2"));
+        assert!(media_path_is_absolute(r"\\server\share\disk.qcow2"));
+        assert!(media_path_is_absolute("/vm/disk.qcow2"));
+        assert!(!media_path_is_absolute("disk.qcow2"));
+        assert!(!media_path_is_absolute("C:disk.qcow2"));
+        assert!(!media_path_is_absolute("vm/disk.qcow2"));
     }
 
     #[test]
