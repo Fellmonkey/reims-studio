@@ -56,6 +56,7 @@ mod screen;
 mod snapshot;
 mod suspend;
 mod ui;
+mod update_check;
 
 pub use crate::ui::toast::{Kind, Toast};
 
@@ -518,6 +519,29 @@ struct Studio {
     ui_accent: Option<Accent>,
     /// Corner radius preset chosen in Settings.
     ui_radius: Radius,
+    /// GitHub-release autoupdate state shown by the floating update card.
+    update_state: update_check::UpdateState,
+    /// Whether the floating update card is expanded (versus the pill).
+    update_card_open: bool,
+    /// Version the user dismissed; suppressed until a newer one is checked.
+    update_dismissed_version: Option<String>,
+    /// Candidate kept for Retry after a failed download, whose state variant
+    /// carries only the failure message.
+    update_candidate: Option<update_check::UpdateCandidate>,
+    /// When the last update check started, gating the 15-minute re-check.
+    update_last_check: Option<std::time::Instant>,
+    /// Whether a release check is already in flight.
+    update_check_pending: bool,
+    /// Kill-switch from `ui_settings.toml`: check for updates automatically.
+    update_autoupdate: bool,
+    /// Update download progress in bytes, shared with the download task.
+    update_downloaded: Arc<AtomicU64>,
+    /// Expected update size in bytes (0 when the release did not say).
+    update_total: Arc<AtomicU64>,
+    /// Smoothed update download speed in bytes per second.
+    update_speed: Arc<AtomicU64>,
+    /// Set to stop the update download at the next chunk.
+    update_cancel: Arc<AtomicBool>,
 }
 
 /// The single blocking overlay the launcher can show.
@@ -786,6 +810,23 @@ enum Message {
     Pause,
     /// Close the window.
     Exit,
+    /// Result of the periodic GitHub release check: a candidate when a newer
+    /// release exists for this OS, `None` when up to date.
+    UpdateCheckFinished(Result<Option<update_check::UpdateCandidate>, String>),
+    /// Result of the update download: the verified file in the update cache.
+    UpdateDownloadFinished(Result<PathBuf, String>),
+    /// Start downloading the available update.
+    DownloadUpdate,
+    /// Stage the downloaded update, spawn the install helper and quit.
+    InstallUpdate,
+    /// Stop the update download at the next chunk.
+    CancelUpdateDownload,
+    /// Hide the update card until a newer version is found.
+    DismissUpdate,
+    /// Expand or collapse the floating update card.
+    ToggleUpdateCard,
+    /// Enable or disable the periodic update check.
+    SetAutoUpdate(bool),
 }
 
 /// Loads settings, creating a valid default file on first launch.
@@ -1079,6 +1120,17 @@ fn boot_from(
             ui_base: prefs.base,
             ui_accent: prefs.accent,
             ui_radius: prefs.radius,
+            update_state: update_check::UpdateState::Idle,
+            update_card_open: false,
+            update_dismissed_version: None,
+            update_candidate: None,
+            update_last_check: None,
+            update_check_pending: false,
+            update_autoupdate: prefs.autoupdate,
+            update_downloaded: Arc::new(AtomicU64::new(0)),
+            update_total: Arc::new(AtomicU64::new(0)),
+            update_speed: Arc::new(AtomicU64::new(0)),
+            update_cancel: Arc::new(AtomicBool::new(false)),
         },
         Task::none(),
     )
@@ -2079,8 +2131,9 @@ fn subscription(studio: &Studio) -> Subscription<Message> {
         _ => None,
     });
     // ~60 fps: the toast's canvas spinner follows these full redraws, so the
-    // stream only exists while a toast actually animates.
-    if animation_frames_needed(&studio.toasts) {
+    // stream only exists while a toast actually animates — or while the
+    // update card's progress ring is downloading.
+    if animation_frames_needed(&studio.toasts) || studio.update_state.is_downloading() {
         Subscription::batch([
             tick,
             drops,

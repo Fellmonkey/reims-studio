@@ -15,12 +15,18 @@ pub mod widgets;
 #[cfg(test)]
 mod liveness_tests;
 
+use std::sync::atomic::Ordering;
+
+use iced::alignment::Horizontal;
 use iced::widget::{column, container, row, text};
 use iced::{Element, Length, Theme};
 use shadcn_iced::button as si_button;
-use shadcn_iced::prelude::Mode;
+use shadcn_iced::prelude::{Icon, Mode};
+use shadcn_iced::primitive::layer::{self, Layer};
 
 use crate::ui::shell::Page;
+use crate::ui::theme as t;
+use crate::update_check::{UpdateState, ring_fraction};
 use crate::{Message, Modal, Studio};
 
 /// One rendered element of this app, so signatures name the renderer once.
@@ -37,6 +43,9 @@ pub struct UiPrefs {
     pub accent: Option<shadcn_iced::theme::Accent>,
     /// Corner radius preset.
     pub radius: shadcn_iced::theme::Radius,
+    /// Periodic GitHub-release update checks (kill-switch). Defaults to
+    /// `true` when the persisted file predates the setting.
+    pub autoupdate: bool,
 }
 
 impl Default for UiPrefs {
@@ -46,6 +55,7 @@ impl Default for UiPrefs {
             base: shadcn_iced::theme::BaseColor::Zinc,
             accent: Some(shadcn_iced::theme::Accent::Blue),
             radius: shadcn_iced::theme::Radius::Default,
+            autoupdate: true,
         }
     }
 }
@@ -56,6 +66,7 @@ struct UiPreferences {
     base: Option<String>,
     accent: Option<String>,
     radius: Option<String>,
+    autoupdate: Option<bool>,
 }
 
 /// Reads the persisted appearance preferences; missing or unknown values
@@ -67,6 +78,7 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         base: None,
         accent: None,
         radius: None,
+        autoupdate: None,
     });
     let mode = match stored.theme.as_deref() {
         Some("light") => Mode::Light,
@@ -106,6 +118,7 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         base,
         accent,
         radius,
+        autoupdate: stored.autoupdate.unwrap_or(true),
     }
 }
 
@@ -124,9 +137,10 @@ pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), Stri
     crate::fsutil::write_atomic(
         &root.join("ui_settings.toml"),
         format!(
-            "theme = \"{mode}\"\nbase = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\n",
+            "theme = \"{mode}\"\nbase = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\n",
             prefs.base.name(),
-            prefs.radius.to_string().to_lowercase()
+            prefs.radius.to_string().to_lowercase(),
+            prefs.autoupdate
         )
         .as_bytes(),
     )
@@ -166,7 +180,146 @@ pub fn view(studio: &Studio) -> Ui<'_> {
         None => page,
         Some(Modal::FixHelp { help }) => fix_help(page, help),
     };
+    let modal = update_card_overlay(modal, studio, theme);
     toast::toaster(modal, &studio.toasts, Message::DismissToast, theme)
+}
+
+/// Layers the floating update card in the bottom-right corner, above the
+/// toast stack's corner. Idle leaves the base untouched.
+fn update_card_overlay<'a>(base: Ui<'a>, studio: &Studio, theme: &Theme) -> Ui<'a> {
+    if matches!(studio.update_state, UpdateState::Idle) {
+        return base;
+    }
+    Layer::new(base, update_card(studio, theme), true)
+        .backdrop(None)
+        .modal(false)
+        .animation(layer::Animation::None)
+        .align_x(Horizontal::Right)
+        .align_y(iced::alignment::Vertical::Bottom)
+        .padding(tokens::TOAST_EDGE_PADDING)
+        .into()
+}
+
+/// The floating update card: a collapsed pill, or the expanded card for the
+/// current update state.
+fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
+    if !studio.update_card_open {
+        let version = studio
+            .update_state
+            .version()
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        let mut pill = si_button::button(format!("Update v{version}"))
+            .variant(si_button::Variant::Secondary)
+            .on_press(Message::ToggleUpdateCard);
+        if let Some(icon) = Icon::from_name("arrow-up") {
+            pill = pill.icon(icon);
+        }
+        return pill.into();
+    }
+    let body: Ui<'a> = match &studio.update_state {
+        UpdateState::Idle => text("").into(),
+        UpdateState::Available { candidate } => column![
+            update_header("Update available", true),
+            t::body(
+                theme,
+                format!(
+                    "Version {} is available. You have v{}.",
+                    candidate.version,
+                    env!("CARGO_PKG_VERSION")
+                ),
+            ),
+            row![t::primary("Download", Message::DownloadUpdate),].spacing(tokens::GAP_SM),
+        ]
+        .spacing(tokens::GAP_MD)
+        .into(),
+        UpdateState::Downloading { candidate } => {
+            let done = studio.update_downloaded.load(Ordering::Relaxed);
+            let total = studio.update_total.load(Ordering::Relaxed);
+            let speed = studio.update_speed.load(Ordering::Relaxed);
+            let progress = if total > 0 {
+                format!(
+                    "{} / {} · {}/s",
+                    crate::ui::format::bytes(done),
+                    crate::ui::format::bytes(total),
+                    crate::ui::format::bytes(speed)
+                )
+            } else {
+                format!(
+                    "{} downloaded · {}/s",
+                    crate::ui::format::bytes(done),
+                    crate::ui::format::bytes(speed)
+                )
+            };
+            row![
+                t::progress_ring(ring_fraction(done, total), 56.0),
+                column![
+                    text(format!("Downloading v{}", candidate.version)).size(14.0),
+                    t::muted(theme, progress),
+                    t::secondary("Cancel", Message::CancelUpdateDownload),
+                ]
+                .spacing(tokens::GAP_SM),
+            ]
+            .spacing(tokens::GAP_MD)
+            .align_y(iced::Alignment::Center)
+            .into()
+        }
+        UpdateState::Ready { candidate, .. } => column![
+            update_header("Update ready", false),
+            t::body(
+                theme,
+                format!("Version {} is downloaded and verified.", candidate.version),
+            ),
+            row![t::primary("Restart to install", Message::InstallUpdate),].spacing(tokens::GAP_SM),
+        ]
+        .spacing(tokens::GAP_MD)
+        .into(),
+        UpdateState::Failed(message) => column![
+            update_header("Update failed", true),
+            t::body(theme, message.clone()),
+            row![t::primary_enabled(
+                "Retry",
+                studio
+                    .update_candidate
+                    .is_some()
+                    .then_some(Message::DownloadUpdate),
+            ),]
+            .spacing(tokens::GAP_SM),
+        ]
+        .spacing(tokens::GAP_MD)
+        .into(),
+    };
+    container(body)
+        .padding(16)
+        .width(Length::Fixed(320.0))
+        .style(toast::surface)
+        .into()
+}
+
+/// Card header: title, collapse chevron and (optionally) the dismiss cross.
+fn update_header<'a>(title: &str, dismissible: bool) -> Ui<'a> {
+    let mut items: Vec<Ui<'a>> = vec![
+        text(title.to_owned()).size(15.0).into(),
+        iced::widget::Space::new()
+            .width(Length::Fill)
+            .height(Length::Shrink)
+            .into(),
+        t::icon_action(
+            "chevron-down",
+            "Collapse update card",
+            Some(Message::ToggleUpdateCard),
+        ),
+    ];
+    if dismissible {
+        items.push(t::icon_action(
+            "x",
+            "Dismiss update",
+            Some(Message::DismissUpdate),
+        ));
+    }
+    row(items)
+        .spacing(tokens::GAP_SM)
+        .align_y(iced::Alignment::Center)
+        .into()
 }
 
 /// A Doctor finding's step-by-step explanation.
@@ -242,7 +395,7 @@ mod tests {
         save_ui_prefs(directory.path(), &light).expect("save prefs");
         assert_eq!(
             std::fs::read_to_string(directory.path().join("ui_settings.toml")).expect("read"),
-            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\n"
+            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\n"
         );
         assert_eq!(load_ui_prefs(directory.path()), light);
 
@@ -251,6 +404,7 @@ mod tests {
             base: shadcn_iced::theme::BaseColor::Mauve,
             accent: None,
             radius: shadcn_iced::theme::Radius::Large,
+            autoupdate: false,
         };
         save_ui_prefs(directory.path(), &custom).expect("save prefs");
         assert_eq!(load_ui_prefs(directory.path()), custom);

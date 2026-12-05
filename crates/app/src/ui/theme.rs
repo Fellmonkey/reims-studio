@@ -17,8 +17,9 @@
 //! without reducing the total code. Spacing and size numbers live in
 //! [`crate::ui::tokens`].
 
-use iced::widget::{container, text};
-use iced::{Background, Border, Length, Theme};
+use iced::widget::canvas::{self, Canvas};
+use iced::widget::{Stack, container, text};
+use iced::{Background, Border, Length, Point, Rectangle, Theme, mouse};
 use shadcn_iced::button::{self as si_button, Size as ButtonSize};
 use shadcn_iced::prelude::Icon;
 use shadcn_iced::primitive::Side;
@@ -374,6 +375,78 @@ pub fn progress<'a>(fraction: f32) -> Ui<'a> {
 /// Returns a byte progress bar.
 pub fn bytes<'a>(downloaded: u64, total: u64) -> Ui<'a> {
     progress(ratio(downloaded, total))
+}
+
+/// Returns a circular progress ring with the percent in the middle.
+///
+/// The ring is a canvas: a muted track circle behind an arc trimmed by the
+/// (clamped) fraction, starting at the top and sweeping clockwise. Redraws
+/// ride the app's tick/animation messages, like the toast spinner.
+pub fn progress_ring<'a>(fraction: f32, size: f32) -> Ui<'a> {
+    let clamped = fraction.clamp(0.0, 1.0);
+    let percent = crate::update_check::ring_percent(clamped);
+    let ring: Ui<'a> = Canvas::new(ProgressRing { fraction: clamped })
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .into();
+    let label: Ui<'a> = container(text(format!("{percent}%")).size(12.0))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center)
+        .into();
+    Stack::new().push(ring).push(label).into()
+}
+
+/// Canvas program drawing the progress ring's track and trimmed arc.
+#[derive(Debug, Clone, Copy)]
+struct ProgressRing {
+    /// Arc sweep as a fraction of a full turn, already clamped to `0..=1`.
+    fraction: f32,
+}
+
+impl<M> canvas::Program<M> for ProgressRing {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let palette = tokens(theme).palette;
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let radius = (bounds.width.min(bounds.height) / 2.0 - 4.0).max(1.0);
+        frame.stroke(
+            &canvas::Path::circle(center, radius),
+            canvas::Stroke::default()
+                .with_width(5.0)
+                .with_color(palette.border),
+        );
+        let fraction = self.fraction.clamp(0.0, 1.0);
+        if fraction > 0.0 {
+            let start = -std::f32::consts::FRAC_PI_2;
+            let arc = canvas::Path::new(|builder| {
+                builder.arc(canvas::path::Arc {
+                    center,
+                    radius,
+                    start_angle: iced::Radians(start),
+                    end_angle: iced::Radians(start + fraction * std::f32::consts::TAU),
+                });
+            });
+            frame.stroke(
+                &arc,
+                canvas::Stroke::default()
+                    .with_width(5.0)
+                    .with_color(palette.primary)
+                    .with_line_cap(canvas::LineCap::Round),
+            );
+        }
+        vec![frame.into_geometry()]
+    }
 }
 
 /// `done / total` as a 0..=1 fraction, `0.0` when the total is unknown.

@@ -17,6 +17,7 @@ use crate::ui::load::{Job, Load};
 use crate::ui::screens::dashboard;
 use crate::ui::theme::{Notice, Tone};
 use crate::ui::toast::Kind as ToastKind;
+use crate::update_check::{self, UpdateState};
 use crate::{
     ActionKind, ActionResult, HostOs, InstallerState, LOG_LINES, Message, Modal, SetupStep, Stage,
     Studio, TICKS_TO_CLEAR_SENTINEL, apply_catalog, apply_doctor_fix, apply_edit, apply_fix_task,
@@ -70,6 +71,7 @@ fn apply_ui_prefs(studio: &mut Studio) {
         base: studio.ui_base,
         accent: studio.ui_accent,
         radius: studio.ui_radius,
+        autoupdate: studio.update_autoupdate,
     };
     studio.ui_theme = crate::ui::theme_for(&prefs);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
@@ -118,7 +120,15 @@ fn domain(message: &Message) -> Domain {
         | Message::ToggleLogs
         | Message::LogPage(_)
         | Message::Pause
-        | Message::Exit => Domain::Shell,
+        | Message::Exit
+        | Message::UpdateCheckFinished(_)
+        | Message::UpdateDownloadFinished(_)
+        | Message::DownloadUpdate
+        | Message::InstallUpdate
+        | Message::CancelUpdateDownload
+        | Message::DismissUpdate
+        | Message::ToggleUpdateCard
+        | Message::SetAutoUpdate(_) => Domain::Shell,
         Message::RunDoctor
         | Message::DoctorFinished(_)
         | Message::AckWarnings(_)
@@ -312,8 +322,259 @@ fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             stop_bridge(studio);
             iced::exit()
         }
+        Message::UpdateCheckFinished(result) => on_update_check_finished(studio, result),
+        Message::UpdateDownloadFinished(result) => on_update_download_finished(studio, result),
+        Message::DownloadUpdate => on_download_update(studio),
+        Message::InstallUpdate => on_install_update(studio),
+        Message::CancelUpdateDownload => {
+            if studio.update_state.is_downloading() {
+                studio.update_cancel.store(true, Ordering::Relaxed);
+                studio.status = Notice::warning("Cancelling the update download...");
+            }
+            Task::none()
+        }
+        Message::DismissUpdate => on_dismiss_update(studio),
+        Message::ToggleUpdateCard => {
+            studio.update_card_open = !studio.update_card_open;
+            Task::none()
+        }
+        Message::SetAutoUpdate(enabled) => on_set_autoupdate(studio, enabled),
         _ => Task::none(),
     }
+}
+
+/// One GitHub release check on a blocking thread; the result lands as
+/// [`Message::UpdateCheckFinished`].
+fn update_check_task() -> Task<Message> {
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(|| {
+                update_check::fetch_latest_candidate(
+                    std::env::consts::OS,
+                    env!("CARGO_PKG_VERSION"),
+                )
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(format!("update check task failed: {error}")),
+            }
+        },
+        Message::UpdateCheckFinished,
+    )
+}
+
+/// Applies a finished release check: offers a genuinely newer candidate
+/// (collapsed, unless this exact version was dismissed), and stays quiet
+/// for every other outcome so a background failure never nags.
+fn on_update_check_finished(
+    studio: &mut Studio,
+    result: Result<Option<update_check::UpdateCandidate>, String>,
+) -> Task<Message> {
+    studio.update_check_pending = false;
+    match result {
+        Ok(Some(candidate)) => {
+            if update_check::is_dismissed(&candidate, studio.update_dismissed_version.as_deref()) {
+                studio.push_log(format!(
+                    "update v{} was dismissed; staying quiet",
+                    candidate.version
+                ));
+            } else if studio.update_state.is_checkable() {
+                studio.push_log(format!("update available: v{}", candidate.version));
+                studio.update_candidate = Some(candidate.clone());
+                studio.update_state = UpdateState::Available { candidate };
+                studio.update_card_open = false;
+            }
+        }
+        Ok(None) => studio.push_log("update check: no newer release for this system"),
+        Err(error) => studio.push_log(format!("update check failed: {error}")),
+    }
+    Task::none()
+}
+
+/// Starts the update download on a blocking thread, streaming into the
+/// cache with progress shared through the studio atomics.
+fn on_download_update(studio: &mut Studio) -> Task<Message> {
+    if studio.update_state.is_downloading() {
+        return Task::none();
+    }
+    let candidate = match &studio.update_state {
+        UpdateState::Available { candidate } => candidate.clone(),
+        _ => match studio.update_candidate.clone() {
+            Some(candidate) => candidate,
+            None => return Task::none(),
+        },
+    };
+    studio.update_downloaded.store(0, Ordering::Relaxed);
+    studio
+        .update_total
+        .store(candidate.asset_size, Ordering::Relaxed);
+    studio.update_speed.store(0, Ordering::Relaxed);
+    studio.update_cancel.store(false, Ordering::Relaxed);
+    studio.update_candidate = Some(candidate.clone());
+    studio.update_state = UpdateState::Downloading {
+        candidate: candidate.clone(),
+    };
+    studio.update_card_open = true;
+    studio.push_log(format!("downloading update v{}", candidate.version));
+    let cache_dir = update_check::cache_update_dir(&studio.portable_root);
+    let downloaded = studio.update_downloaded.clone();
+    let total = studio.update_total.clone();
+    let speed = studio.update_speed.clone();
+    let cancel = studio.update_cancel.clone();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || {
+                update_check::download_update(
+                    &candidate, &cache_dir, downloaded, total, speed, cancel,
+                )
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(format!("update download task failed: {error}")),
+            }
+        },
+        Message::UpdateDownloadFinished,
+    )
+}
+
+/// Applies a finished update download: ready to install, back to offered
+/// after a user cancel, or failed with the card (and retry) kept visible.
+fn on_update_download_finished(
+    studio: &mut Studio,
+    result: Result<std::path::PathBuf, String>,
+) -> Task<Message> {
+    studio.update_speed.store(0, Ordering::Relaxed);
+    let candidate = match &studio.update_state {
+        UpdateState::Downloading { candidate } => Some(candidate.clone()),
+        _ => studio.update_candidate.clone(),
+    };
+    match result {
+        Ok(path) => {
+            let Some(candidate) = candidate else {
+                studio.update_state = UpdateState::Failed(String::from(
+                    "update download finished without a candidate",
+                ));
+                studio.update_card_open = true;
+                return Task::none();
+            };
+            studio.push_log(format!(
+                "update v{} downloaded and verified: {}",
+                candidate.version,
+                path.display()
+            ));
+            studio.update_state = UpdateState::Ready { candidate, path };
+            studio.update_card_open = true;
+            studio.status = Notice::success("Update downloaded and verified.");
+        }
+        Err(error) if error == update_check::CANCELLED_MESSAGE => {
+            studio.push_log("update download cancelled");
+            studio.update_downloaded.store(0, Ordering::Relaxed);
+            studio.update_state = candidate.map_or(UpdateState::Idle, |candidate| {
+                UpdateState::Available { candidate }
+            });
+            studio.update_card_open = true;
+        }
+        Err(error) => {
+            studio.push_log(format!("update download failed: {error}"));
+            studio.status = Notice::error(format!("Update download failed: {error}"));
+            studio.update_state = UpdateState::Failed(error);
+            studio.update_card_open = true;
+        }
+    }
+    Task::none()
+}
+
+/// Stages the verified download, spawns the detached install helper and
+/// quits through the normal exit message so the helper can swap the binary.
+fn on_install_update(studio: &mut Studio) -> Task<Message> {
+    let UpdateState::Ready { path, .. } = &studio.update_state else {
+        return Task::none();
+    };
+    let path = path.clone();
+    let cache_dir = update_check::cache_update_dir(&studio.portable_root);
+    match update_check::prepare_install(&path, &cache_dir) {
+        Ok(script) => {
+            studio.push_log(format!(
+                "update staged ({}); restarting to install",
+                script.display()
+            ));
+            studio.update_state = UpdateState::Idle;
+            studio.update_candidate = None;
+            Task::done(Message::Exit)
+        }
+        Err(error) => {
+            studio.push_log(format!("update install failed: {error}"));
+            studio.status = Notice::error(format!("Update install failed: {error}"));
+            studio.update_state = UpdateState::Failed(error);
+            studio.update_card_open = true;
+            Task::none()
+        }
+    }
+}
+
+/// Hides the card until a newer version is checked. A download in flight
+/// is never dismissed out from under the user.
+fn on_dismiss_update(studio: &mut Studio) -> Task<Message> {
+    if studio.update_state.is_downloading() {
+        return Task::none();
+    }
+    let version = studio
+        .update_state
+        .version()
+        .map(str::to_owned)
+        .or_else(|| studio.update_candidate.as_ref().map(|c| c.version.clone()));
+    if let Some(version) = version {
+        studio.update_dismissed_version = Some(version);
+    }
+    studio.update_state = UpdateState::Idle;
+    studio.update_candidate = None;
+    studio.update_card_open = false;
+    Task::none()
+}
+
+/// Flips the autoupdate kill-switch, persists it and settles the card:
+/// enabling re-arms the boot-delayed check, disabling hides an offered
+/// update without forgetting the newer versions still to come.
+fn on_set_autoupdate(studio: &mut Studio, enabled: bool) -> Task<Message> {
+    studio.update_autoupdate = enabled;
+    if enabled {
+        studio.update_last_check = None;
+    } else if matches!(
+        studio.update_state,
+        UpdateState::Available { .. } | UpdateState::Failed(_)
+    ) {
+        let version = studio
+            .update_state
+            .version()
+            .or_else(|| studio.update_candidate.as_ref().map(|c| c.version.as_str()));
+        if let Some(version) = version {
+            studio.update_dismissed_version = Some(version.to_owned());
+        }
+        studio.update_state = UpdateState::Idle;
+        studio.update_candidate = None;
+        studio.update_card_open = false;
+    }
+    let prefs = crate::ui::UiPrefs {
+        mode: studio.mode,
+        base: studio.ui_base,
+        accent: studio.ui_accent,
+        radius: studio.ui_radius,
+        autoupdate: enabled,
+    };
+    match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
+        Ok(()) => {
+            studio.status = Notice::success(format!(
+                "Automatic update checks {}.",
+                if enabled { "on" } else { "off" }
+            ));
+        }
+        Err(error) => {
+            studio.status = Notice::error(format!("Update-check setting not saved: {error}"));
+        }
+    }
+    Task::none()
 }
 
 /// Periodic tick: sentinel lifetime and live progress in the busy toast.
@@ -364,6 +625,20 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
         studio.toasts.describe(id, format!("{percent}%"));
     }
     let mut tasks: Vec<Task<Message>> = Vec::new();
+    // GitHub release check: shortly after boot, then every 15 minutes while
+    // the kill-switch is on. The attempt time is stamped up front so a
+    // failed check does not retry on the next tick.
+    if update_check::should_check(
+        studio.update_autoupdate,
+        studio.update_last_check.map(|checked| checked.elapsed()),
+        studio.ticks,
+        studio.update_check_pending,
+        &studio.update_state,
+    ) {
+        studio.update_last_check = Some(std::time::Instant::now());
+        studio.update_check_pending = true;
+        tasks.push(update_check_task());
+    }
     // Two seconds between host samples: sysinfo enumerates disks and CPUs, so
     // running it on every 250 ms tick would make the launcher do real work on
     // the UI cadence.
@@ -2028,7 +2303,7 @@ mod reducer {
             .expect("ui_settings.toml");
         assert_eq!(
             raw,
-            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\n"
+            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\n"
         );
         assert_eq!(studio.status.tone, Tone::Success);
 
@@ -2053,6 +2328,161 @@ mod reducer {
             crate::ui::load_ui_prefs(directory.path()).radius,
             shadcn_iced::theme::Radius::Large
         );
+    }
+
+    fn update_candidate(version: &str) -> crate::update_check::UpdateCandidate {
+        crate::update_check::UpdateCandidate {
+            version: version.to_owned(),
+            asset_name: String::from("reims-studio-windows-x64.exe"),
+            asset_url: String::from("https://example.invalid/update.exe"),
+            asset_size: 42,
+            checksum_url: Some(String::from(
+                "https://example.invalid/SHA256SUMS-windows-x64",
+            )),
+        }
+    }
+
+    #[test]
+    fn update_check_offers_a_collapsed_pill_and_dismiss_suppresses_that_version() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+
+        let _ = update(
+            &mut studio,
+            Message::UpdateCheckFinished(Ok(Some(update_candidate("9.9.9")))),
+        );
+        assert!(matches!(studio.update_state, UpdateState::Available { .. }));
+        assert!(!studio.update_card_open, "a fresh update starts collapsed");
+        assert_eq!(studio.update_state.version(), Some("9.9.9"));
+
+        let _ = update(&mut studio, Message::ToggleUpdateCard);
+        assert!(studio.update_card_open);
+
+        let _ = update(&mut studio, Message::DismissUpdate);
+        assert_eq!(studio.update_state, UpdateState::Idle);
+        assert_eq!(studio.update_dismissed_version.as_deref(), Some("9.9.9"));
+        assert!(studio.update_candidate.is_none());
+        assert!(!studio.update_card_open);
+
+        // The same version stays suppressed; only a newer one re-offers.
+        let _ = update(
+            &mut studio,
+            Message::UpdateCheckFinished(Ok(Some(update_candidate("9.9.9")))),
+        );
+        assert_eq!(studio.update_state, UpdateState::Idle);
+        let _ = update(
+            &mut studio,
+            Message::UpdateCheckFinished(Ok(Some(update_candidate("10.0.0")))),
+        );
+        assert!(matches!(studio.update_state, UpdateState::Available { .. }));
+        assert_eq!(studio.update_state.version(), Some("10.0.0"));
+    }
+
+    #[test]
+    fn failed_update_download_keeps_the_retry_candidate() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let candidate = update_candidate("1.0.0");
+        studio.update_candidate = Some(candidate.clone());
+        studio.update_state = UpdateState::Downloading {
+            candidate: candidate.clone(),
+        };
+        studio.update_card_open = true;
+
+        let _ = update(
+            &mut studio,
+            Message::UpdateDownloadFinished(Err(String::from("network down"))),
+        );
+        assert_eq!(
+            studio.update_state,
+            UpdateState::Failed(String::from("network down"))
+        );
+        assert!(studio.update_card_open, "the failure stays visible");
+        assert_eq!(
+            studio
+                .update_candidate
+                .as_ref()
+                .map(|seen| seen.version.as_str()),
+            Some("1.0.0")
+        );
+
+        // Retry starts a fresh download from the kept candidate.
+        let _ = update(&mut studio, Message::DownloadUpdate);
+        assert!(matches!(
+            studio.update_state,
+            UpdateState::Downloading { .. }
+        ));
+    }
+
+    #[test]
+    fn cancelled_update_download_returns_to_available() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let candidate = update_candidate("1.0.0");
+        studio.update_candidate = Some(candidate.clone());
+        studio.update_state = UpdateState::Downloading { candidate };
+        studio.update_downloaded.store(10, Ordering::Relaxed);
+
+        let _ = update(
+            &mut studio,
+            Message::UpdateDownloadFinished(Err(crate::update_check::CANCELLED_MESSAGE.to_owned())),
+        );
+        assert!(matches!(studio.update_state, UpdateState::Available { .. }));
+        assert_eq!(studio.update_downloaded.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn cancel_update_download_only_while_downloading() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let _ = update(&mut studio, Message::CancelUpdateDownload);
+        assert!(!studio.update_cancel.load(Ordering::Relaxed));
+
+        studio.update_state = UpdateState::Downloading {
+            candidate: update_candidate("1.0.0"),
+        };
+        let _ = update(&mut studio, Message::CancelUpdateDownload);
+        assert!(studio.update_cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn set_autoupdate_persists_the_kill_switch() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        assert!(studio.update_autoupdate);
+
+        let _ = update(&mut studio, Message::SetAutoUpdate(false));
+        assert!(!studio.update_autoupdate);
+        assert!(!crate::ui::load_ui_prefs(directory.path()).autoupdate);
+        let raw = std::fs::read_to_string(directory.path().join("ui_settings.toml"))
+            .expect("ui_settings.toml");
+        assert!(raw.contains("autoupdate = false"), "{raw}");
+        assert_eq!(crate::ui::load_ui_prefs(directory.path()).mode, studio.mode);
+
+        let _ = update(&mut studio, Message::SetAutoUpdate(true));
+        assert!(studio.update_autoupdate);
+        assert!(crate::ui::load_ui_prefs(directory.path()).autoupdate);
+        assert!(
+            studio.update_last_check.is_none(),
+            "enabling re-arms the boot check"
+        );
+    }
+
+    #[test]
+    fn boot_tick_triggers_one_update_check_after_the_delay() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        for _ in 0..crate::update_check::BOOT_CHECK_TICKS {
+            let _ = update(&mut studio, Message::Tick);
+        }
+        assert!(studio.update_check_pending);
+        assert!(studio.update_last_check.is_some());
+        // Further ticks do not stack a second check while one is pending.
+        let first_stamp = studio.update_last_check;
+        for _ in 0..crate::update_check::BOOT_CHECK_TICKS {
+            let _ = update(&mut studio, Message::Tick);
+        }
+        assert_eq!(studio.update_last_check, first_stamp);
     }
 
     /// Every `Message` variant, once, for the routing table below.
@@ -2177,6 +2607,14 @@ mod reducer {
             Message::LogPage(0.0),
             Message::Pause,
             Message::Exit,
+            Message::UpdateCheckFinished(Ok(None)),
+            Message::UpdateDownloadFinished(Err(String::from("x"))),
+            Message::DownloadUpdate,
+            Message::InstallUpdate,
+            Message::CancelUpdateDownload,
+            Message::DismissUpdate,
+            Message::ToggleUpdateCard,
+            Message::SetAutoUpdate(true),
         ]
     }
 
@@ -2203,7 +2641,15 @@ mod reducer {
             | Message::ToggleLogs
             | Message::LogPage(_)
             | Message::Pause
-            | Message::Exit => Domain::Shell,
+            | Message::Exit
+            | Message::UpdateCheckFinished(_)
+            | Message::UpdateDownloadFinished(_)
+            | Message::DownloadUpdate
+            | Message::InstallUpdate
+            | Message::CancelUpdateDownload
+            | Message::DismissUpdate
+            | Message::ToggleUpdateCard
+            | Message::SetAutoUpdate(_) => Domain::Shell,
             Message::RunDoctor
             | Message::DoctorFinished(_)
             | Message::AckWarnings(_)

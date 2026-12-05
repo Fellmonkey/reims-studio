@@ -96,6 +96,24 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 ),
             ]
             .spacing(tokens::GAP_XS),
+            row![
+                t::muted(theme, "Check for updates automatically"),
+                t::secondary(
+                    if studio.update_autoupdate {
+                        "On"
+                    } else {
+                        "Off"
+                    },
+                    Message::SetAutoUpdate(!studio.update_autoupdate),
+                ),
+                t::muted(
+                    theme,
+                    "From GitHub releases; installing restarts the launcher."
+                ),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap(),
         ]
         .spacing(tokens::GAP_MD)
         .into(),

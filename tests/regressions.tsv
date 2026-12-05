@@ -37,3 +37,9 @@ local/036	Suspend seal hashed the volatile reims-ctl vm.toml, so any ctl set rou
 local/039	Closing the launcher mid-run made the next start claim the VM was stopped and lose its uptime	adoption_requires_a_live_qemu_pid
 local/037	Starting with the installer still attached booted Recovery instead of the installed system, confusing users after a completed install	installer_boot_warning_requires_attached_installer_and_installed_disk
 local/038	Start VM launched the installer over an installed system with no confirmation, and ejecting from the prompt did not clear it	start_vm_asks_before_booting_installer_over_installed_system
+local/040	An unparseable or merely equal release tag was offered as an update, or version parts compared as text	version_compare_ignores_unparseable_and_missing_parts
+local/041	The update asset for the host OS was not the published per-OS file, or a missing checksum asset downloaded unverified bytes	asset_selection_picks_the_published_names_per_os
+local/042	A release without a usable SHA256SUMS entry could install a corrupt update	download_without_checksums_fails_before_streaming
+local/043	The periodic update check fired on every tick instead of after boot and every 15 minutes	check_gating_respects_boot_delay_interval_and_state
+local/044	Dismissing an update offer re-showed the same version at the next check	update_check_offers_a_collapsed_pill_and_dismiss_suppresses_that_version
+local/045	A failed update download lost the retry path and dropped the card	failed_update_download_keeps_the_retry_candidate
