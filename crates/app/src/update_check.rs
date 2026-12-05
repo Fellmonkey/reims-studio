@@ -30,10 +30,10 @@ pub(crate) const LATEST_RELEASE_URL: &str =
 /// How often a background check may run once the first one has happened.
 pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
-/// Ticks to wait after boot before the first check. The tick subscription
-/// fires every 250 ms, so 40 ticks is roughly ten seconds after launch:
-/// long enough for the window and boot-time host checks to settle.
-pub(crate) const BOOT_CHECK_TICKS: u64 = 40;
+/// How long to wait after boot before the first check: long enough for the
+/// window and boot-time host checks to settle. Time-based (not tick-count)
+/// because the tick cadence slows down while the launcher is idle.
+pub(crate) const BOOT_CHECK_DELAY: Duration = Duration::from_secs(10);
 
 /// Refuse absurdly large release metadata before parsing it.
 const MAX_RELEASE_BYTES: usize = 1024 * 1024;
@@ -275,12 +275,12 @@ pub(crate) fn is_dismissed(candidate: &UpdateCandidate, dismissed: Option<&str>)
 
 /// Whether a periodic check is due. Callers combine the persisted
 /// autoupdate kill-switch with this gate; the first check waits for
-/// [`BOOT_CHECK_TICKS`] so boot-time work settles, later checks wait for
+/// [`BOOT_CHECK_DELAY`] so boot-time work settles, later checks wait for
 /// [`CHECK_INTERVAL`] since the previous attempt.
 pub(crate) fn should_check(
     enabled: bool,
     last_check_age: Option<Duration>,
-    ticks: u64,
+    since_boot: Duration,
     pending: bool,
     state: &UpdateState,
 ) -> bool {
@@ -288,7 +288,7 @@ pub(crate) fn should_check(
         return false;
     }
     match last_check_age {
-        None => ticks >= BOOT_CHECK_TICKS,
+        None => since_boot >= BOOT_CHECK_DELAY,
         Some(age) => age >= CHECK_INTERVAL,
     }
 }
@@ -926,37 +926,38 @@ mod tests {
         let downloading = UpdateState::Downloading {
             candidate: candidate("0.2.0"),
         };
+        let booted = Duration::from_secs(3600);
         // Disabled, pending or mid-download: never due.
-        assert!(!should_check(false, None, 10_000, false, &idle));
-        assert!(!should_check(true, None, 10_000, true, &idle));
+        assert!(!should_check(false, None, booted, false, &idle));
+        assert!(!should_check(true, None, booted, true, &idle));
         assert!(!should_check(
             true,
             Some(CHECK_INTERVAL),
-            10_000,
+            booted,
             false,
             &downloading
         ));
-        // First check waits for the boot delay (250 ms ticks).
+        // First check waits for the boot delay.
         assert!(!should_check(
             true,
             None,
-            BOOT_CHECK_TICKS - 1,
+            BOOT_CHECK_DELAY - Duration::from_secs(1),
             false,
             &idle
         ));
-        assert!(should_check(true, None, BOOT_CHECK_TICKS, false, &idle));
+        assert!(should_check(true, None, BOOT_CHECK_DELAY, false, &idle));
         // Later checks wait a full interval since the previous attempt.
         assert!(!should_check(
             true,
             Some(CHECK_INTERVAL - Duration::from_secs(1)),
-            10_000,
+            booted,
             false,
             &idle
         ));
         assert!(should_check(
             true,
             Some(CHECK_INTERVAL),
-            10_000,
+            booted,
             false,
             &idle
         ));

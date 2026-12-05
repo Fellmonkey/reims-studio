@@ -70,6 +70,7 @@ pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
 fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
     crate::ui::UiPrefs {
         mode: studio.mode,
+        follow_system: studio.ui_follow_system,
         base: studio.ui_base,
         accent: studio.ui_accent,
         radius: studio.ui_radius,
@@ -114,6 +115,7 @@ fn domain(message: &Message) -> Domain {
         | Message::DismissToast(_)
         | Message::Stage(_)
         | Message::SetTheme(_)
+        | Message::SetThemeSystem
         | Message::SetUiBase(_)
         | Message::CycleUiAccent
         | Message::SetUiRadius(_)
@@ -231,6 +233,13 @@ fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::SetTheme(mode) => {
             studio.mode = mode;
+            studio.ui_follow_system = false;
+            apply_ui_prefs(studio);
+            Task::none()
+        }
+        Message::SetThemeSystem => {
+            studio.ui_follow_system = true;
+            studio.mode = crate::ui::detect_system_mode();
             apply_ui_prefs(studio);
             Task::none()
         }
@@ -633,6 +642,10 @@ fn on_set_autoupdate(studio: &mut Studio, enabled: bool) -> Task<Message> {
 /// Periodic tick: sentinel lifetime and live progress in the busy toast.
 fn on_tick(studio: &mut Studio) -> Task<Message> {
     studio.ticks += 1;
+    // Periodic gates below are expressed in ticks; the tick cadence itself
+    // relaxes to 1 s while idle (see `needs_fast_tick`), so the divisor
+    // shrinks to keep their wall-clock cadence unchanged.
+    let periodic = if crate::needs_fast_tick(studio) { 8 } else { 2 };
     if studio.ticks == TICKS_TO_CLEAR_SENTINEL {
         match std::fs::remove_file(&studio.sentinel) {
             Ok(()) => studio.push_log("ui_booting.flag cleared after 3s"),
@@ -684,7 +697,7 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
     if update_check::should_check(
         studio.update_autoupdate,
         studio.update_last_check.map(|checked| checked.elapsed()),
-        studio.ticks,
+        studio.booted_at.elapsed(),
         studio.update_check_pending,
         &studio.update_state,
     ) {
@@ -695,7 +708,7 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
     // Two seconds between host samples: sysinfo enumerates disks and CPUs, so
     // running it on every 250 ms tick would make the launcher do real work on
     // the UI cadence.
-    if studio.ticks.is_multiple_of(8) && !studio.metrics_busy {
+    if studio.ticks.is_multiple_of(periodic) && !studio.metrics_busy {
         studio.metrics_busy = true;
         let root = studio.portable_root.clone();
         let disk = root.join("vms").join(&studio.vm_name).join("disk.qcow2");
@@ -733,7 +746,7 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
     // clipboard loop only runs while it answers on loopback.
     if studio.bridge_stop.is_some()
         && !studio.bridge_health_pending
-        && studio.ticks.is_multiple_of(8)
+        && studio.ticks.is_multiple_of(periodic)
     {
         studio.bridge_health_pending = true;
         if let Ok(port) = studio.bridge_port.trim().parse::<u16>() {
@@ -755,7 +768,7 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
         // `qemu.pid` and Unix socket are the authoritative liveness signals.
         // Count consecutive misses so one short-lived probe failure cannot
         // turn a running VM into a "stopped" badge while QEMU is still alive.
-        if studio.ticks.is_multiple_of(8) {
+        if studio.ticks.is_multiple_of(periodic) {
             if vm_is_running(studio) {
                 studio.vm_liveness_misses = 0;
             } else {
@@ -810,7 +823,7 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
     // reserved values to what the guest actually uses once it runs.
     if studio.stage == Stage::Dashboard
         && studio.vm_launched
-        && studio.ticks.is_multiple_of(8)
+        && studio.ticks.is_multiple_of(periodic)
         && !studio.vm_procs_busy
     {
         studio.vm_procs_busy = true;
@@ -2399,6 +2412,17 @@ mod reducer {
             crate::ui::load_ui_prefs(directory.path()).radius,
             shadcn_iced::theme::Radius::Large
         );
+
+        let _ = update(&mut studio, Message::SetThemeSystem);
+        assert!(studio.ui_follow_system);
+        assert_eq!(studio.mode, crate::ui::detect_system_mode());
+        let raw = std::fs::read_to_string(directory.path().join("ui_settings.toml"))
+            .expect("ui_settings.toml");
+        assert!(
+            !raw.contains("theme ="),
+            "following the system stores no theme choice: {raw}"
+        );
+        assert!(crate::ui::load_ui_prefs(directory.path()).follow_system);
     }
 
     fn update_candidate(version: &str) -> crate::update_check::UpdateCandidate {
@@ -2596,14 +2620,18 @@ mod reducer {
     fn boot_tick_triggers_one_update_check_after_the_delay() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = boot_with_root(directory.path());
-        for _ in 0..crate::update_check::BOOT_CHECK_TICKS {
-            let _ = update(&mut studio, Message::Tick);
-        }
+        // Still inside the boot delay: no check yet.
+        let _ = update(&mut studio, Message::Tick);
+        assert!(!studio.update_check_pending);
+        // Backdate boot past the delay: the next tick starts exactly one check.
+        studio.booted_at = std::time::Instant::now()
+            - (crate::update_check::BOOT_CHECK_DELAY + std::time::Duration::from_secs(1));
+        let _ = update(&mut studio, Message::Tick);
         assert!(studio.update_check_pending);
         assert!(studio.update_last_check.is_some());
         // Further ticks do not stack a second check while one is pending.
         let first_stamp = studio.update_last_check;
-        for _ in 0..crate::update_check::BOOT_CHECK_TICKS {
+        for _ in 0..8 {
             let _ = update(&mut studio, Message::Tick);
         }
         assert_eq!(studio.update_last_check, first_stamp);
@@ -2617,6 +2645,7 @@ mod reducer {
             Message::DismissToast(1),
             Message::Stage(Stage::Dashboard),
             Message::SetTheme(Mode::Dark),
+            Message::SetThemeSystem,
             Message::SetUiBase(shadcn_iced::theme::BaseColor::Zinc),
             Message::CycleUiAccent,
             Message::SetUiRadius(shadcn_iced::theme::Radius::Default),
@@ -2754,6 +2783,7 @@ mod reducer {
             | Message::DismissToast(_)
             | Message::Stage(_)
             | Message::SetTheme(_)
+            | Message::SetThemeSystem
             | Message::SetUiBase(_)
             | Message::CycleUiAccent
             | Message::SetUiRadius(_)

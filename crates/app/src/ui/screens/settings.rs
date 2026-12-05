@@ -54,16 +54,29 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 t::icon_choice(
                     "sun",
                     "Light theme",
-                    studio.mode == Mode::Light,
+                    !studio.ui_follow_system && studio.mode == Mode::Light,
                     Message::SetTheme(Mode::Light),
                 ),
                 t::icon_choice(
                     "moon",
                     "Dark theme",
-                    studio.mode == Mode::Dark,
+                    !studio.ui_follow_system && studio.mode == Mode::Dark,
                     Message::SetTheme(Mode::Dark),
                 ),
-                t::muted(theme, format!("Currently {current}.")),
+                t::icon_choice(
+                    "monitor",
+                    "System theme",
+                    studio.ui_follow_system,
+                    Message::SetThemeSystem,
+                ),
+                t::muted(
+                    theme,
+                    if studio.ui_follow_system {
+                        format!("Following your system ({current}).")
+                    } else {
+                        format!("Currently {current}.")
+                    },
+                ),
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center),

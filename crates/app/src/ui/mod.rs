@@ -37,6 +37,10 @@ pub(crate) type Ui<'a> = Element<'a, Message, Theme>;
 pub struct UiPrefs {
     /// Dark or light.
     pub mode: Mode,
+    /// Follow the OS appearance instead of a stored choice. The default
+    /// until the user picks a theme explicitly; while set, no `theme` key
+    /// is persisted, so the choice re-resolves at every launch.
+    pub follow_system: bool,
     /// shadcn base color (zinc, neutral, stone, ...).
     pub base: shadcn_iced::theme::BaseColor,
     /// Accent color for primary actions, or `None` for the base color.
@@ -55,6 +59,7 @@ impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             mode: Mode::Dark,
+            follow_system: true,
             base: shadcn_iced::theme::BaseColor::Zinc,
             accent: Some(shadcn_iced::theme::Accent::Blue),
             radius: shadcn_iced::theme::Radius::Default,
@@ -86,9 +91,10 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         autoupdate: None,
         tray_minimize: None,
     });
-    let mode = match stored.theme.as_deref() {
-        Some("light") => Mode::Light,
-        _ => Mode::Dark,
+    let (mode, follow_system) = match stored.theme.as_deref() {
+        Some("light") => (Mode::Light, false),
+        Some("dark") => (Mode::Dark, false),
+        _ => (detect_system_mode(), true),
     };
     let base = stored
         .base
@@ -121,12 +127,57 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         .unwrap_or_default();
     UiPrefs {
         mode,
+        follow_system,
         base,
         accent,
         radius,
         autoupdate: stored.autoupdate.unwrap_or(true),
         tray_minimize: stored.tray_minimize.unwrap_or(true),
     }
+}
+
+/// The OS appearance right now: Windows registry, GNOME `gsettings` on
+/// Linux, dark everywhere else (including unknown `GTK_THEME`).
+pub fn detect_system_mode() -> Mode {
+    #[cfg(windows)]
+    {
+        let query = std::process::Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "/v",
+                "AppsUseLightTheme",
+            ])
+            .output();
+        if let Ok(output) = query {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if text.contains("0x1") {
+                return Mode::Light;
+            }
+            if text.contains("0x0") {
+                return Mode::Dark;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let query = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .output();
+        if let Ok(output) = query {
+            let text = String::from_utf8_lossy(&output.stdout).to_lowercase();
+            if text.contains("prefer-light") {
+                return Mode::Light;
+            }
+            if text.contains("dark") {
+                return Mode::Dark;
+            }
+        }
+        if std::env::var("GTK_THEME").is_ok_and(|value| value.contains(":dark")) {
+            return Mode::Dark;
+        }
+    }
+    Mode::Dark
 }
 
 /// Persists the appearance preferences outside the launcher's core contracts.
@@ -136,15 +187,22 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
 /// Returns the I/O failure text when `ui_settings.toml` cannot be replaced;
 /// the caller shows it in the status line and keeps the current theme.
 pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), String> {
-    let mode = match prefs.mode {
-        Mode::Light => "light",
-        Mode::Dark => "dark",
+    // While following the system, no theme key is stored: the next launch
+    // re-resolves it from the OS again.
+    let theme_line = if prefs.follow_system {
+        String::new()
+    } else {
+        let mode = match prefs.mode {
+            Mode::Light => "light",
+            Mode::Dark => "dark",
+        };
+        format!("theme = \"{mode}\"\n")
     };
     let accent = prefs.accent.map_or("none", |accent| accent.name());
     crate::fsutil::write_atomic(
         &root.join("ui_settings.toml"),
         format!(
-            "theme = \"{mode}\"\nbase = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_minimize = {}\n",
+            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_minimize = {}\n",
             prefs.base.name(),
             prefs.radius.to_string().to_lowercase(),
             prefs.autoupdate,
@@ -383,14 +441,19 @@ mod tests {
     #[test]
     fn load_theme_defaults_to_dark() {
         let directory = tempfile::tempdir().expect("temp dir");
-        assert_eq!(load_ui_prefs(directory.path()), UiPrefs::default());
+        // No stored choice: follow the system theme (mode itself is
+        // host-dependent), with the zinc/blue defaults for the rest.
+        let prefs = load_ui_prefs(directory.path());
+        assert!(prefs.follow_system);
+        assert_eq!(prefs.base, UiPrefs::default().base);
+        assert_eq!(prefs.accent, UiPrefs::default().accent);
 
         let settings = directory.path().join("ui_settings.toml");
         std::fs::write(&settings, "theme = \"sepia\"\n").expect("write fixture");
-        assert_eq!(load_ui_prefs(directory.path()).mode, Mode::Dark);
+        assert!(load_ui_prefs(directory.path()).follow_system);
 
         std::fs::write(&settings, "this is not toml [").expect("write fixture");
-        assert_eq!(load_ui_prefs(directory.path()), UiPrefs::default());
+        assert!(load_ui_prefs(directory.path()).follow_system);
     }
 
     #[test]
@@ -398,6 +461,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let light = UiPrefs {
             mode: Mode::Light,
+            follow_system: false,
             ..UiPrefs::default()
         };
         save_ui_prefs(directory.path(), &light).expect("save prefs");
@@ -409,6 +473,7 @@ mod tests {
 
         let custom = UiPrefs {
             mode: Mode::Dark,
+            follow_system: false,
             base: shadcn_iced::theme::BaseColor::Mauve,
             accent: None,
             radius: shadcn_iced::theme::Radius::Large,

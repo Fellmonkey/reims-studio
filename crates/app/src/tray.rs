@@ -170,40 +170,30 @@ pub(crate) fn poll_tray_events() -> Vec<TrayEvent> {
 #[cfg(any(windows, target_os = "linux"))]
 const TRAY_ICON_SIZE: u32 = 32;
 
-/// The dashboard preview's monitor artwork, reused as the tray icon.
+/// The application icon (also the exe/window icon), decoded for the tray.
 #[cfg(any(windows, target_os = "linux"))]
-const MONITOR_SVG: &[u8] = include_bytes!("../assets/monitor.svg");
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/reims-studio.png");
 
-/// Cache of the rendered 32x32 RGBA icon, rendered at most once.
+/// Cache of the decoded 32x32 RGBA icon, rendered at most once.
 #[cfg(any(windows, target_os = "linux"))]
 static TRAY_ICON_RGBA: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 
-/// The rendered tray icon pixels (32x32 RGBA), rendered once and cached.
+/// The tray icon pixels (32x32 RGBA), decoded once and cached.
 #[cfg(any(windows, target_os = "linux"))]
 fn tray_icon_rgba() -> Option<&'static [u8]> {
     TRAY_ICON_RGBA.get_or_init(render_tray_icon_rgba).as_deref()
 }
 
-/// Renders `monitor.svg` to a 32x32 demultiplied RGBA bitmap.
+/// Decodes the bundled app icon PNG and downscales it to a 32x32 RGBA bitmap.
 #[cfg(any(windows, target_os = "linux"))]
 fn render_tray_icon_rgba() -> Option<Vec<u8>> {
-    let tree = usvg::Tree::from_data(MONITOR_SVG, &usvg::Options::default()).ok()?;
-    let size = tree.size();
-    let scale_x = TRAY_ICON_SIZE as f32 / size.width();
-    let scale_y = TRAY_ICON_SIZE as f32 / size.height();
-    let transform = resvg::tiny_skia::Transform::from_scale(scale_x, scale_y);
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(TRAY_ICON_SIZE, TRAY_ICON_SIZE)?;
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-    Some(
-        pixmap
-            .pixels()
-            .iter()
-            .flat_map(|color| {
-                let color = color.demultiply();
-                [color.red(), color.green(), color.blue(), color.alpha()]
-            })
-            .collect(),
-    )
+    let decoded = image::load_from_memory(APP_ICON_PNG).ok()?;
+    let resized = decoded.resize_exact(
+        TRAY_ICON_SIZE,
+        TRAY_ICON_SIZE,
+        image::imageops::FilterType::Triangle,
+    );
+    Some(resized.to_rgba8().into_raw())
 }
 
 /// Windows backend: `tray-icon` + `muda`, created and polled on the

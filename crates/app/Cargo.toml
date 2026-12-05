@@ -22,8 +22,8 @@ tokio.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
-resvg = "0.45.1"
-usvg = "0.45.1"
+# Decodes the bundled app icon PNG for the system tray.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure Rust StatusNotifierItem over D-Bus (zbus): no GTK/libappindicator
@@ -40,7 +40,8 @@ uds_windows = "1.2.1"
 
 [dev-dependencies]
 tempfile.workspace = true
-image = { version = "0.25", default-features = false, features = ["png"] }
+resvg = "0.45.1"
+usvg = "0.45.1"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "2.5.0"

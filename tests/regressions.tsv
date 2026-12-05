@@ -55,3 +55,5 @@ local/054	The minimize-to-tray preference was not persisted, or toggling it rese
 local/055	Closing the window quit the launcher even with minimize-to-tray on	window_close_minimizes_to_tray_only_when_enabled
 local/056	ui_settings.toml files predating the tray preference defaulted it wrong	tray_minimize_defaults_on_and_round_trips
 local/057	The Windows updater helpers were dead code in the Linux build and failed CI with -D warnings	windows_script_waits_moves_relaunches_and_self_deletes
+local/058	The window re-rasterized four times a second even when idle, making scrolling feel laggy on the software renderer	tick_rate_relaxes_only_when_idle
+local/059	A stored theme choice was forced on first launch instead of following the OS appearance	load_theme_defaults_to_dark

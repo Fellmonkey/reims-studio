@@ -699,19 +699,34 @@ fn saved_theme_is_restored_at_boot() {
         directory.path(),
         &ui::UiPrefs {
             mode: Mode::Light,
+            follow_system: false,
             ..ui::UiPrefs::default()
         },
     )
     .expect("save theme");
     let studio = boot_with_root(directory.path());
     assert_eq!(studio.mode, Mode::Light);
+    assert!(!studio.ui_follow_system);
     assert_eq!(
         studio.ui_theme,
         ui::theme_for(&ui::UiPrefs {
             mode: Mode::Light,
+            follow_system: false,
             ..ui::UiPrefs::default()
         })
     );
+}
+
+#[test]
+fn tick_rate_relaxes_only_when_idle() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    assert!(!crate::needs_fast_tick(&studio), "stopped VM ticks slowly");
+    studio.vm_launched = true;
+    assert!(crate::needs_fast_tick(&studio), "running VM ticks fast");
+    studio.vm_launched = false;
+    studio.suspend_busy = true;
+    assert!(crate::needs_fast_tick(&studio), "busy work ticks fast");
 }
 
 #[test]

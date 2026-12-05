@@ -377,6 +377,9 @@ struct Studio {
     portable_root: PathBuf,
     sentinel: PathBuf,
     ticks: u64,
+    /// When this launcher session booted; gates time-based periodic work
+    /// whose cadence must not depend on the (adaptive) tick rate.
+    booted_at: std::time::Instant,
     channel: Channel,
     bridge_token: String,
     stage: Stage,
@@ -526,6 +529,8 @@ struct Studio {
     ui_accent: Option<Accent>,
     /// Corner radius preset chosen in Settings.
     ui_radius: Radius,
+    /// Whether the theme follows the OS appearance (no stored choice yet).
+    ui_follow_system: bool,
     /// GitHub-release autoupdate state shown by the floating update card.
     update_state: update_check::UpdateState,
     /// Whether the floating update card is expanded (versus the pill).
@@ -639,6 +644,8 @@ enum Message {
     Stage(Stage),
     /// Switch between dark and light appearance.
     SetTheme(Mode),
+    /// Follow the OS light/dark appearance.
+    SetThemeSystem,
     /// Switch the base color preset.
     SetUiBase(BaseColor),
     /// Cycle to the next accent preset (wrapping through none).
@@ -1054,6 +1061,7 @@ fn boot_from(
             portable_root,
             sentinel,
             ticks: 0,
+            booted_at: std::time::Instant::now(),
             channel: settings.channel,
             bridge_token,
             stage: if setup_done {
@@ -1151,6 +1159,7 @@ fn boot_from(
             ui_base: prefs.base,
             ui_accent: prefs.accent,
             ui_radius: prefs.radius,
+            ui_follow_system: prefs.follow_system,
             update_state: update_check::UpdateState::Idle,
             update_card_open: false,
             update_dismissed_version: None,
@@ -2156,9 +2165,33 @@ fn animation_frames_needed(store: &Store) -> bool {
     store.needs_animation()
 }
 
+/// Whether periodic work needs the fast (250 ms) tick right now.
+///
+/// Every tick rebuilds the whole view and, on the tiny-skia software
+/// renderer, re-rasters the entire window — at 4 fps idle that measurably
+/// janks scrolling and burns CPU for nothing. While the VM runs (clipboard
+/// sync, live meters, preview) or any progress is in flight the fast tick
+/// stays; otherwise the tick relaxes to one second and the periodic gates
+/// in the tick handler divide by a smaller factor to keep their cadence.
+pub(crate) fn needs_fast_tick(studio: &Studio) -> bool {
+    studio.vm_launched
+        || studio.installing
+        || matches!(studio.installer, InstallerState::Downloading(_))
+        || studio.suspend_busy
+        || studio.compacting
+        || studio.update_state.is_downloading()
+        || studio.pending_action.is_some()
+}
+
 fn subscription(studio: &Studio) -> Subscription<Message> {
-    // The 250 ms tick drives toast expiry and live progress, so it always runs.
-    let tick = iced::time::every(constants::TICK).map(|_| Message::Tick);
+    // The tick drives toast expiry and live progress. Its cadence adapts:
+    // fast while anything is live, relaxed while idle (see needs_fast_tick).
+    let interval = if needs_fast_tick(studio) {
+        constants::TICK
+    } else {
+        std::time::Duration::from_secs(1)
+    };
+    let tick = iced::time::every(interval).map(|_| Message::Tick);
     // Files dropped on the window land in the guest's shared folder.
     let drops = iced::window::events().filter_map(|(_id, event)| match event {
         iced::window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
