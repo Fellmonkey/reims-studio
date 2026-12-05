@@ -15,3 +15,7 @@ local/014	Snapshots could be created but never listed, restored or deleted	snaps
 local/015	The snapshot list was not newest-first and a failed operation left the busy flag set	snapshot_reply_updates_the_list_newest_first
 local/016	Compaction dropped the source qcow2 creation options when rewriting the image	compact_args_preserve_the_source_options
 local/017	Compaction could destroy snapshots or overlays and overflow a full volume	compaction_refuses_overlays_snapshots_and_low_space
+local/018	A suspend snapshot could resume into a changed VM configuration	sealed_snapshots_validate_and_detect_config_changes
+local/019	A suspended VM still offered a fresh start and disk changes	a_suspended_vm_offers_resume_and_discard_only
+local/020	Suspend rejected snapshot-mode installer overlays (json: images) instead of following them to the backing file	attached_media_skips_json_snapshot_overlays
+local/021	Suspend needs a vm-suspend capable engine; older builds block migration in the graphics device	fake_qmp_suspend_seals_a_snapshot

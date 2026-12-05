@@ -25,7 +25,7 @@ use reims_core::prelude::{
     Channel, EngineManifest, EngineRelease, HostOs, LogBuffer, Settings as StudioSettings,
     Validate, VmConfig, load_json, load_toml, size,
 };
-use reims_engine_mgr::{DEFAULT_VM, Tool, tool};
+use reims_engine_mgr::{DEFAULT_VM, Tool, engine_dir, tool};
 use reims_platform::{
     AudioInput, Finding, GpuInput, HostInput, HostMetrics, Level, LinuxInput, PreflightDoctor,
     PreflightInput, PreflightReport, VulkanInput, WhpxState, available_memory_mib,
@@ -53,6 +53,7 @@ mod http;
 mod output;
 mod screen;
 mod snapshot;
+mod suspend;
 mod ui;
 
 pub use crate::ui::toast::{Kind, Toast};
@@ -405,6 +406,14 @@ struct Studio {
     snapshots: Load<Vec<snapshot::SnapshotInfo>>,
     /// A create/restore/delete operation is running.
     snapshot_busy: bool,
+    /// Sealed live state of a suspended VM, when one waits to be resumed.
+    suspended: Option<suspend::SuspendInfo>,
+    /// A suspend or resume migration is running.
+    suspend_busy: bool,
+    /// Migration progress in permille, polled into the busy toast by ticks.
+    suspend_progress: Arc<AtomicU64>,
+    /// Whether the selected engine advertises live migration (`vm-suspend`).
+    suspend_supported: bool,
     /// Last QMP screen dump, kept while stopped so the preview stays useful.
     preview: Option<screen::Frame>,
     /// Whether a screen capture is already running.
@@ -667,6 +676,16 @@ enum Message {
         /// One-line summary on success, the tool failure otherwise.
         result: Result<String, String>,
     },
+    /// Save the running VM's live state to disk and close QEMU.
+    SuspendVm,
+    /// Result of a suspend migration.
+    SuspendFinished(Result<suspend::SuspendInfo, String>),
+    /// Restore a suspended VM from its saved live state.
+    ResumeVm,
+    /// Result of a resume migration.
+    ResumeFinished(Result<(), String>),
+    /// Delete a suspended VM's saved state without resuming it.
+    DiscardSuspend,
     /// Compact the stopped VM's disk, returning freed host space.
     CompactDisk,
     /// Result of a disk compaction.
@@ -864,6 +883,28 @@ fn boot_from(
     } else {
         InstallerState::Idle
     };
+    let suspend_supported = installed_engine_id
+        .as_deref()
+        .is_some_and(|engine_id| engine_supports_suspend(&portable_root, engine_id));
+    // A sealed suspend pair survives launcher restarts. An unreadable record
+    // still counts as present so it can be discarded explicitly instead of
+    // being silently ignored by a fresh start.
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(&portable_root, DEFAULT_VM);
+    let suspended = suspend::read_suspend_info(&ctl_dir).or_else(|| {
+        suspend::has_suspend_state(&ctl_dir).then(|| suspend::SuspendInfo {
+            schema_version: 0,
+            vm_name: String::from(DEFAULT_VM),
+            ram_mib: 0,
+            vcpus: 0,
+            resolution: String::new(),
+            graphics: String::new(),
+            disk_bus: String::new(),
+            config_hash: String::new(),
+            media: Vec::new(),
+            created_at_unix: 0,
+            vmstate_size: 0,
+        })
+    });
     (
         Studio {
             portable_root,
@@ -902,6 +943,10 @@ fn boot_from(
             vm_liveness_override: None,
             snapshots: Load::Idle,
             snapshot_busy: false,
+            suspended,
+            suspend_busy: false,
+            suspend_progress: Arc::new(AtomicU64::new(0)),
+            suspend_supported,
             preview: None,
             screen_busy: false,
             screen_error: None,
@@ -1300,6 +1345,116 @@ fn start_vm_task(studio: &Studio, register: bool) -> Task<Message> {
         },
         Message::VmStarted,
     )
+}
+
+/// Whether an engine bundle advertises live migration in its manifest.
+///
+/// Current engine builds block migration in the graphics device; only builds
+/// carrying the `vm-suspend` capability can save and restore guest state.
+fn engine_supports_suspend(root: &Path, engine_id: &str) -> bool {
+    let manifest = engine_dir(root, engine_id).join("manifest.json");
+    let Ok(raw) = std::fs::read(&manifest) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    value
+        .get("capabilities")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|capabilities| {
+            capabilities
+                .iter()
+                .any(|capability| capability.as_str() == Some("vm-suspend"))
+        })
+}
+
+/// Hardware fingerprint of the current VM for suspend sealing and validation.
+fn suspend_expectation(studio: &Studio) -> suspend::SuspendExpectation {
+    suspend::SuspendExpectation {
+        vm_name: studio.vm_name.clone(),
+        ram_mib: studio.ram.trim().parse().unwrap_or(0),
+        vcpus: studio.vcpus.trim().parse().unwrap_or(0),
+        resolution: studio.resolution.clone(),
+        graphics: studio.vm_config.as_ref().map_or_else(
+            || String::from("unknown"),
+            |config| format!("{:?}", config.graphics),
+        ),
+        disk_bus: studio.vm_config.as_ref().map_or_else(
+            || String::from("unknown"),
+            |config| format!("{:?}", config.disk_bus),
+        ),
+        config_path: crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name)
+            .join("vm.toml"),
+    }
+}
+
+/// Reads the `extra_args` string of a `reims-ctl` VM configuration.
+fn read_extra_args(config_path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(config_path) else {
+        return String::new();
+    };
+    let Ok(value) = text.parse::<toml::Value>() else {
+        return String::new();
+    };
+    value
+        .get("extra_args")
+        .and_then(toml::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Inputs needed to resume a suspended VM on a worker thread.
+#[derive(Debug, Clone)]
+struct VmResumeJob {
+    root: PathBuf,
+    name: String,
+    engine_id: String,
+    expected: suspend::SuspendExpectation,
+    progress: Arc<AtomicU64>,
+}
+
+fn stop_failed_incoming(client: &CtlClient, name: &str, socket: &Path) {
+    if suspend::quit_vm(socket).is_err() {
+        let _ = client.stop(name);
+    }
+}
+
+/// Restores a suspended VM: validates the sealed pair, starts QEMU paused
+/// with `-incoming defer`, restores the original extra arguments, migrates
+/// the saved state in over QMP and continues the guest, off the UI thread.
+///
+/// The snapshot files are consumed only after the guest runs again, so a
+/// failed resume can be retried.
+fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
+    let client = CtlClient::at(&job.root, &job.engine_id);
+    let dir = crate::actions::ctl::ctl_vm_dir(&job.root, &job.name);
+    let (state, media) = suspend::validate_suspend(&dir, &job.expected)?;
+    let original_args = read_extra_args(&dir.join("vm.toml"));
+    let incoming_args = suspend::merge_incoming_defer(&original_args);
+    client
+        .set_extra_args(&job.name, &incoming_args)
+        .map_err(|error| error.to_string())?;
+    let start_result = client.start(&job.name);
+    let restore_result = client.set_extra_args(&job.name, &original_args);
+    let socket = dir.join("qmp.sock");
+    if let Err(error) = start_result {
+        stop_failed_incoming(&client, &job.name, &socket);
+        return Err(format!("start incoming VM failed: {error}"));
+    }
+    if let Err(error) = restore_result {
+        stop_failed_incoming(&client, &job.name, &socket);
+        return Err(format!("restore VM start arguments failed: {error}"));
+    }
+    if let Err(error) = suspend::resume_from_file(&socket, &dir, &state, &media, &job.progress) {
+        stop_failed_incoming(&client, &job.name, &socket);
+        return Err(error);
+    }
+    // The state is consumed now; a leftover pair would resurrect the same
+    // guest at the next boot, so removal failures are worth a log line but
+    // must not fail a resume that already succeeded.
+    let _ = suspend::remove_suspend_state(&dir);
+    Ok(())
 }
 
 /// Number of configured VMs whose graphics would open a reims-vgpu window.

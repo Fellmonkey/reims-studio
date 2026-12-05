@@ -7,6 +7,29 @@ use crate::ui::screens::setup::forward_label;
 use crate::ui::theme::Tone;
 
 #[test]
+fn a_suspended_vm_offers_resume_and_discard_only() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.suspended = Some(crate::suspend::SuspendInfo {
+        schema_version: 1,
+        vm_name: studio.vm_name.clone(),
+        ram_mib: 8192,
+        vcpus: 4,
+        resolution: String::from("1920x1080"),
+        graphics: String::from("Reims"),
+        disk_bus: String::from("Nvme"),
+        config_hash: String::from("hash"),
+        media: vec![String::from("C:/vm/disk.qcow2")],
+        created_at_unix: 1_700_000_000,
+        vmstate_size: 42,
+    });
+    assert_eq!(dashboard::state(&studio).0, "suspended");
+    let actions = dashboard::actions(&studio);
+    assert!(actions.resume && actions.discard);
+    assert!(!actions.start && !actions.stop && !actions.snapshot && !actions.suspend);
+}
+
+#[test]
 fn snapshot_reply_updates_the_list_newest_first() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());

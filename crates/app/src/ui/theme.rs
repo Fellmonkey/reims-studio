@@ -24,8 +24,8 @@ use shadcn_iced::prelude::Icon;
 use shadcn_iced::primitive::Side;
 use shadcn_iced::tooltip::tooltip;
 use shadcn_iced::{
-    badge as si_badge, card as si_card, empty as si_empty, progress as si_progress, scroll_area,
-    separator, tokens,
+    alert as si_alert, badge as si_badge, card as si_card, empty as si_empty,
+    progress as si_progress, scroll_area, separator, tokens,
 };
 
 use reims_platform::Level;
@@ -237,6 +237,19 @@ pub fn icon_action<'a>(
         .on_press_maybe(message.clone())
         .disabled(message.is_none());
     hint(button, label)
+}
+
+/// Returns a callout with an icon, a title and a description line.
+pub fn callout<'a>(
+    title: impl Into<String>,
+    description: impl Into<String>,
+    icon_name: &'static str,
+) -> Ui<'a> {
+    let mut alert = si_alert::alert(title.into());
+    if let Some(icon) = Icon::from_name(icon_name) {
+        alert = alert.icon(icon);
+    }
+    alert.description(description.into()).into()
 }
 
 /// Returns a badge for a semantic tone.

@@ -28,6 +28,9 @@ All notable changes to Reims Studio are recorded here. The format follows
 - The stopped VM's disk can be compacted from the Snapshots card. The rewrite
   preserves qcow2 options, verifies the new image, and refuses linked overlays,
   images with snapshots, and volumes with too little free space.
+- A running VM can be suspended to disk and resumed later from the exact
+  saved state. The dashboard shows a suspended badge with resume and discard
+  actions, and blocks fresh starts and disk changes until then.
 
 ## [0.1.1] - 2026-12-05
 

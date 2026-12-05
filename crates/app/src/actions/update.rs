@@ -6,6 +6,7 @@
 use std::sync::atomic::Ordering;
 
 use iced::{Task, clipboard};
+use reims_core::prelude::VmConfig;
 use reims_engine_mgr::{Tool, engine_dir};
 
 use crate::actions::ctl::{CtlClient, CtlReplyKind};
@@ -119,6 +120,11 @@ fn domain(message: &Message) -> Domain {
         | Message::RestoreSnapshot(_)
         | Message::DeleteSnapshot(_)
         | Message::SnapshotFinished { .. }
+        | Message::SuspendVm
+        | Message::SuspendFinished(_)
+        | Message::ResumeVm
+        | Message::ResumeFinished(_)
+        | Message::DiscardSuspend
         | Message::CompactDisk
         | Message::CompactFinished(_)
         | Message::VmCommandDone { .. }
@@ -291,6 +297,12 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
                 progress_detail(studio.installer_progress, studio.installer_total_value),
             );
         }
+    }
+    if studio.suspend_busy
+        && let Some(id) = studio.toasts.busy_id()
+    {
+        let percent = studio.suspend_progress.load(Ordering::Relaxed) / 10;
+        studio.toasts.describe(id, format!("{percent}%"));
     }
     let mut tasks: Vec<Task<Message>> = Vec::new();
     // Two seconds between host samples: sysinfo enumerates disks and CPUs, so
@@ -897,6 +909,12 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             }
         }
         Message::EjectInstaller => {
+            if studio.suspended.is_some() {
+                studio.status = Notice::error(
+                    "Resume or discard the suspend state before ejecting the installer.",
+                );
+                return Task::none();
+            }
             match apply_post_install(studio) {
                 Ok(()) => {
                     studio.status = Notice::success("Installer ejected for the next VM start.");
@@ -919,6 +937,9 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::StartVm => {
+            if studio.suspended.is_some() {
+                return on_resume_vm(studio);
+            }
             if studio
                 .pending_action
                 .as_ref()
@@ -938,17 +959,12 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             let toast = finish_action(studio, ActionKind::Launch, ActionResult::of(&result));
             match result {
                 Ok(config) => {
-                    studio.vm_config = Some(config.clone());
-                    studio.vm_launched = true;
-                    studio.vm_started_at = Some(std::time::Instant::now());
-                    studio.vm_liveness_misses = 0;
-                    studio.vm_launch_error = None;
-                    studio.status =
-                        Notice::success("QEMU is running with the macOS installer attached.");
-                    studio.push_log("QEMU started with installer attached");
-                    let bridge = start_bridge(studio);
                     studio.toasts.retitle(toast, "VM started", None);
-                    Task::batch([bridge, vm_tuning_task(studio)])
+                    vm_started_effects(
+                        studio,
+                        &config,
+                        "QEMU is running with the macOS installer attached.",
+                    )
                 }
                 Err(error) => {
                     studio.vm_launched = false;
@@ -981,6 +997,56 @@ fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::RestoreSnapshot(name) => on_snapshot_op(studio, SnapshotOp::Restore, name),
         Message::DeleteSnapshot(name) => on_snapshot_op(studio, SnapshotOp::Delete, name),
+        Message::SuspendVm => on_suspend_vm(studio),
+        Message::SuspendFinished(result) => {
+            studio.suspend_busy = false;
+            studio.toasts.clear_busy();
+            match result {
+                Ok(info) => {
+                    stop_bridge(studio);
+                    studio.vm_launched = false;
+                    studio.vm_started_at = None;
+                    studio.vm_liveness_misses = 0;
+                    studio.vm_status = None;
+                    studio.vm_metrics = None;
+                    studio.screen_error = None;
+                    let text = format!(
+                        "VM suspended · {} saved",
+                        crate::ui::format::bytes(info.vmstate_size)
+                    );
+                    studio.suspended = Some(info);
+                    studio.status = Notice::success(text.clone());
+                    studio.push_log(text);
+                }
+                Err(error) => {
+                    let text = format!("Suspend failed: {error}");
+                    studio.status = Notice::error(text.clone());
+                    studio.push_log(text);
+                }
+            }
+            Task::none()
+        }
+        Message::ResumeVm => on_resume_vm(studio),
+        Message::ResumeFinished(result) => {
+            studio.suspend_busy = false;
+            studio.toasts.clear_busy();
+            match result {
+                Ok(()) => {
+                    studio.suspended = None;
+                    let config = load_vm_config(&studio.portable_root, &studio.vm_name)
+                        .unwrap_or_else(|| VmConfig::new(studio.vm_name.clone()));
+                    vm_started_effects(studio, &config, "VM resumed from its saved state")
+                }
+                Err(error) => {
+                    studio.vm_launch_error = Some(error.clone());
+                    let text = format!("Resume failed: {error}");
+                    studio.status = Notice::error(text.clone());
+                    studio.push_log(text);
+                    Task::none()
+                }
+            }
+        }
+        Message::DiscardSuspend => on_discard_suspend(studio),
         Message::CompactDisk => on_compact_disk(studio),
         Message::CompactFinished(result) => {
             studio.snapshot_busy = false;
@@ -1259,6 +1325,11 @@ fn on_snapshot_vm(studio: &mut Studio) -> Task<Message> {
 
 /// Runs one snapshot operation for the stopped VM, on a worker thread.
 fn on_snapshot_op(studio: &mut Studio, op: SnapshotOp, name: String) -> Task<Message> {
+    if studio.suspended.is_some() {
+        studio.status =
+            Notice::error("Resume or discard the suspend state before changing snapshots.");
+        return Task::none();
+    }
     if vm_is_running(studio) {
         studio.status = Notice::error("Stop the VM before changing snapshots.");
         return Task::none();
@@ -1296,8 +1367,137 @@ fn on_snapshot_op(studio: &mut Studio, op: SnapshotOp, name: String) -> Task<Mes
     )
 }
 
+/// Marks a started or resumed VM running and starts its bridge and tuning.
+fn vm_started_effects(studio: &mut Studio, config: &VmConfig, message: &str) -> Task<Message> {
+    studio.vm_config = Some(config.clone());
+    studio.vm_launched = true;
+    studio.vm_started_at = Some(std::time::Instant::now());
+    studio.vm_liveness_misses = 0;
+    studio.vm_launch_error = None;
+    studio.status = Notice::success(String::from(message));
+    studio.push_log(String::from(message));
+    let bridge = start_bridge(studio);
+    Task::batch([bridge, vm_tuning_task(studio)])
+}
+
+/// Suspends the running VM to disk over QMP, on a worker thread.
+fn on_suspend_vm(studio: &mut Studio) -> Task<Message> {
+    if !studio.vm_launched || studio.suspend_busy || studio.suspended.is_some() {
+        return Task::none();
+    }
+    if !studio.suspend_supported {
+        studio.status = Notice::error(
+            "This engine build cannot suspend the guest: it does not advertise the vm-suspend capability.",
+        );
+        return Task::none();
+    }
+    let dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
+    let ram_bytes = studio
+        .ram
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_mul(1024 * 1024);
+    if let Some(free) = reims_platform::free_bytes_at(&dir) {
+        let need = ram_bytes.saturating_add(1024 * 1024 * 1024);
+        if free < need {
+            studio.status = Notice::error(format!(
+                "Not enough free space to suspend: need about {} free, only {} available.",
+                crate::ui::format::bytes(need),
+                crate::ui::format::bytes(free)
+            ));
+            return Task::none();
+        }
+    }
+    let expected = crate::suspend_expectation(studio);
+    let socket = vm_qmp_socket(studio);
+    studio.suspend_busy = true;
+    studio.suspend_progress.store(0, Ordering::Relaxed);
+    let progress = studio.suspend_progress.clone();
+    studio.toasts.busy(
+        "Suspending VM",
+        Some(String::from("Saving guest state to disk")),
+    );
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || {
+                crate::suspend::suspend_to_file(&socket, &dir, &expected, &progress)
+            })
+            .await
+            {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => Err(format!("suspend task failed: {error}")),
+            }
+        },
+        Message::SuspendFinished,
+    )
+}
+
+/// Resumes a suspended VM on a worker thread.
+fn on_resume_vm(studio: &mut Studio) -> Task<Message> {
+    if studio.vm_launched || studio.suspend_busy || studio.suspended.is_none() {
+        return Task::none();
+    }
+    let Some(engine_id) = studio
+        .installed_engine_id
+        .clone()
+        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
+    else {
+        studio.status = Notice::error("No engine selected to resume the VM.");
+        return Task::none();
+    };
+    let job = crate::VmResumeJob {
+        root: studio.portable_root.clone(),
+        name: studio.vm_name.clone(),
+        engine_id,
+        expected: crate::suspend_expectation(studio),
+        progress: studio.suspend_progress.clone(),
+    };
+    studio.suspend_busy = true;
+    studio.suspend_progress.store(0, Ordering::Relaxed);
+    studio.toasts.busy(
+        "Resuming VM",
+        Some(String::from("Restoring saved guest state")),
+    );
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || crate::resume_vm_sync(&job)).await {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => Err(format!("resume task failed: {error}")),
+            }
+        },
+        Message::ResumeFinished,
+    )
+}
+
+/// Deletes a suspended VM's saved state without resuming it.
+fn on_discard_suspend(studio: &mut Studio) -> Task<Message> {
+    if studio.vm_launched || studio.suspend_busy {
+        return Task::none();
+    }
+    let dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
+    match crate::suspend::remove_suspend_state(&dir) {
+        Ok(()) => {
+            studio.suspended = None;
+            studio.vm_launch_error = None;
+            studio.status = Notice::success("Suspend state discarded.");
+            studio.push_log("suspend state discarded");
+        }
+        Err(error) => {
+            studio.status = Notice::error(format!("Could not discard suspend state: {error}"));
+            studio.push_log(format!("discard suspend failed: {error}"));
+        }
+    }
+    Task::none()
+}
+
 /// Compacts the stopped VM's disk on a worker thread.
 fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
+    if studio.suspended.is_some() {
+        studio.status =
+            Notice::error("Resume or discard the suspend state before compacting the disk.");
+        return Task::none();
+    }
     if vm_is_running(studio) {
         studio.status = Notice::error("Stop the VM before compacting its disk.");
         return Task::none();
@@ -1775,6 +1975,11 @@ mod reducer {
                 after_bytes: 8,
                 reclaimed_bytes: 2,
             })),
+            Message::SuspendVm,
+            Message::SuspendFinished(Err(String::from("x"))),
+            Message::ResumeVm,
+            Message::ResumeFinished(Err(String::from("x"))),
+            Message::DiscardSuspend,
             Message::VmCommandDone {
                 kind: CtlReplyKind::Status,
                 result: Ok(String::new()),
@@ -1862,6 +2067,11 @@ mod reducer {
             | Message::SnapshotFinished { .. }
             | Message::CompactDisk
             | Message::CompactFinished(_)
+            | Message::SuspendVm
+            | Message::SuspendFinished(_)
+            | Message::ResumeVm
+            | Message::ResumeFinished(_)
+            | Message::DiscardSuspend
             | Message::VmCommandDone { .. }
             | Message::CreateArmVm => Domain::Vm,
             Message::BridgeExited(_)

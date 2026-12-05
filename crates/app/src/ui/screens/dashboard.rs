@@ -40,29 +40,43 @@ const SCREEN_H: f32 = 480.333 / 1024.0;
 /// stopped VM are disabled rather than left to fail after a click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Actions {
-    /// QEMU is not running yet.
+    /// QEMU is not running yet and no saved state waits to be resumed.
     pub start: bool,
     /// QEMU is running.
     pub stop: bool,
     /// The QMP socket answers only for a running VM.
     pub status: bool,
-    /// `qemu-img snapshot` needs a stopped VM.
+    /// `qemu-img snapshot` needs a stopped VM without a suspend snapshot.
     pub snapshot: bool,
     /// The cached `vm.toml` still attaches an installer.
     pub eject: bool,
+    /// The running VM can be suspended to disk.
+    pub suspend: bool,
+    /// A suspended VM can be resumed.
+    pub resume: bool,
+    /// A suspended VM's saved state can be discarded.
+    pub discard: bool,
 }
 
 /// Computes the enabled dashboard actions from the cached state.
 pub(crate) fn actions(studio: &Studio) -> Actions {
+    let suspended = studio.suspended.is_some();
     Actions {
-        start: !studio.vm_launched,
+        start: !studio.vm_launched && !suspended,
         stop: studio.vm_launched,
         status: studio.vm_launched,
-        snapshot: !studio.vm_launched,
-        eject: studio
-            .vm_config
-            .as_ref()
-            .is_some_and(|config| config.installer_attached),
+        snapshot: !studio.vm_launched && !suspended,
+        eject: !suspended
+            && studio
+                .vm_config
+                .as_ref()
+                .is_some_and(|config| config.installer_attached),
+        suspend: studio.vm_launched
+            && studio.suspend_supported
+            && !studio.suspend_busy
+            && !suspended,
+        resume: suspended && !studio.vm_launched && !studio.suspend_busy,
+        discard: suspended && !studio.vm_launched && !studio.suspend_busy,
     }
 }
 
@@ -73,6 +87,8 @@ pub(crate) fn state(studio: &Studio) -> (String, t::Tone) {
         (format!("failed: {error}"), t::Tone::Error)
     } else if studio.vm_launched {
         (String::from("running"), t::Tone::Success)
+    } else if studio.suspended.is_some() {
+        (String::from("suspended"), t::Tone::Warning)
     } else {
         (String::from("stopped"), t::Tone::Info)
     }
@@ -121,6 +137,20 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     "macOS guest",
                     "vm.toml",
                     column![
+                        format::maybe(studio.suspended.as_ref().map(|info| {
+                            t::callout(
+                                "VM suspended",
+                                format!(
+                                    "Saved {} · {} · {} MiB RAM · {} vCPUs · {}. Resume to continue, or discard the saved state.",
+                                    crate::suspend::format_unix_label(info.created_at_unix),
+                                    crate::ui::format::bytes(info.vmstate_size),
+                                    info.ram_mib,
+                                    info.vcpus,
+                                    info.resolution,
+                                ),
+                                "pause",
+                            )
+                        })),
                         row![
                             text(&studio.vm_name).size(20.0),
                             t::badge(state, state_tone),
@@ -133,6 +163,11 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                                 Some(started) if studio.vm_launched => {
                                     format!("Uptime {}", uptime(started))
                                 }
+                                _ if let Some(info) = &studio.suspended => format!(
+                                    "Saved {} · {} · resume to continue where you left off",
+                                    crate::suspend::format_unix_label(info.created_at_unix),
+                                    crate::ui::format::bytes(info.vmstate_size),
+                                ),
                                 _ => String::from("Start the VM to see its live screen."),
                             },
                         ),
@@ -151,9 +186,17 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         .wrap(),
                         row![
                             t::primary_icon(
-                                if enabled.stop { "Stop" } else { "Start VM" },
+                                if enabled.resume {
+                                    "Resume VM"
+                                } else if enabled.stop {
+                                    "Stop"
+                                } else {
+                                    "Start VM"
+                                },
                                 if enabled.stop { "square" } else { "play" },
-                                if enabled.stop {
+                                if enabled.resume {
+                                    Some(Message::ResumeVm)
+                                } else if enabled.stop {
                                     Some(Message::StopVm)
                                 } else if enabled.start {
                                     Some(Message::StartVm)
@@ -165,6 +208,20 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                                 "camera",
                                 "Snapshot (VM must be stopped)",
                                 enabled.snapshot.then_some(Message::SnapshotVm),
+                            ),
+                            t::icon_action(
+                                "pause",
+                                if studio.suspend_supported {
+                                    "Suspend VM (save state and close QEMU)"
+                                } else {
+                                    "Suspend unavailable in this engine build"
+                                },
+                                enabled.suspend.then_some(Message::SuspendVm),
+                            ),
+                            t::icon_action(
+                                "trash-2",
+                                "Discard suspend state",
+                                enabled.discard.then_some(Message::DiscardSuspend),
                             ),
                             t::icon_action(
                                 "refresh-cw",
@@ -401,6 +458,20 @@ fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         String::from("not queried")
                     }
                 }),
+            ),
+            widgets::kv(
+                theme,
+                "Suspended",
+                studio.suspended.as_ref().map_or_else(
+                    || String::from("no"),
+                    |info| {
+                        format!(
+                            "{} · {}",
+                            crate::suspend::format_unix_label(info.created_at_unix),
+                            crate::ui::format::bytes(info.vmstate_size),
+                        )
+                    },
+                ),
             ),
         ]
         .spacing(tokens::GAP_XS)

@@ -51,7 +51,7 @@ impl fmt::Debug for Frame {
 }
 
 /// One QMP connection: the Unix socket used by `reims-ctl`, or legacy TCP.
-enum QmpStream {
+pub(crate) enum QmpStream {
     Unix(UnixStream),
     Tcp(TcpStream),
 }
@@ -158,8 +158,34 @@ pub(crate) fn capture(socket: Option<&Path>, port: u16, target: &Path) -> Result
     })
 }
 
+/// Connects to a QMP Unix socket and negotiates capabilities.
+///
+/// Used by live suspend/resume, which drives several commands over one
+/// connection instead of the single screendump [`capture`] sends.
+pub(crate) fn connect_unix(
+    socket: &Path,
+    io_timeout: Duration,
+) -> Result<BufReader<QmpStream>, String> {
+    let stream = UnixStream::connect(socket)
+        .map_err(|error| format!("QMP socket is not answering: {error}"))?;
+    let stream = QmpStream::with_timeouts(QmpStream::Unix(stream))?;
+    let mut reader = BufReader::new(stream);
+    read_greeting(&mut reader)?;
+    send(
+        &mut reader,
+        &serde_json::json!({ "execute": "qmp_capabilities" }),
+    )?;
+    expect_success(read_reply(&mut reader)?)?;
+    reader.get_mut().set_read_timeout(Some(io_timeout))?;
+    reader.get_mut().set_write_timeout(Some(io_timeout))?;
+    Ok(reader)
+}
+
 /// Writes one QMP command as a newline-delimited JSON object.
-fn send(reader: &mut BufReader<QmpStream>, command: &serde_json::Value) -> Result<(), String> {
+pub(crate) fn send(
+    reader: &mut BufReader<QmpStream>,
+    command: &serde_json::Value,
+) -> Result<(), String> {
     let mut line = serde_json::to_string(command).map_err(|error| error.to_string())?;
     line.push('\n');
     reader
@@ -191,7 +217,7 @@ fn read_greeting(reader: &mut BufReader<QmpStream>) -> Result<(), String> {
 }
 
 /// Reads lines until a command reply arrives.
-fn read_reply(reader: &mut BufReader<QmpStream>) -> Result<serde_json::Value, String> {
+pub(crate) fn read_reply(reader: &mut BufReader<QmpStream>) -> Result<serde_json::Value, String> {
     loop {
         let mut line = String::new();
         let read = reader
@@ -212,7 +238,7 @@ fn read_reply(reader: &mut BufReader<QmpStream>) -> Result<serde_json::Value, St
 }
 
 /// Turns a QMP error reply into the launcher's error text.
-fn expect_success(reply: serde_json::Value) -> Result<(), String> {
+pub(crate) fn expect_success(reply: serde_json::Value) -> Result<(), String> {
     match reply.get("error") {
         Some(error) => Err(format!("QMP rejected the command: {error}")),
         None => Ok(()),

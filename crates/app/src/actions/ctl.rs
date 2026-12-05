@@ -190,6 +190,31 @@ impl CtlClient {
         }
     }
 
+    /// Replaces the VM's extra QEMU arguments (`reims-ctl set --extra-args`).
+    ///
+    /// Used to add `-incoming defer` for one resume launch and restore the
+    /// original arguments immediately afterwards. The value is passed as one
+    /// argument; reims-ctl shell-splits it, so callers quote paths themselves.
+    ///
+    /// # Errors
+    ///
+    /// Returns the tool's stderr when QEMU's data directory arguments cannot
+    /// be updated.
+    pub(crate) fn set_extra_args(&self, name: &str, args: &str) -> AppResult<()> {
+        self.ensure_bin()?;
+        let output = self
+            .output(&["set", name, "--extra-args", args])
+            .map_err(|error| AppError::Ctl(format!("cannot set extra args: {error}")))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(AppError::Ctl(format!(
+                "reims-ctl set failed: {}",
+                stderr(&output)
+            )))
+        }
+    }
+
     /// Registers the launcher's already-provisioned disk, OpenCore image and
     /// installer in reims-ctl so the tool owns the QEMU command.
     ///
