@@ -131,7 +131,10 @@ fn portable_root() -> PathBuf {
 fn launch_gui() -> iced::Result {
     // SAFETY: this runs once on the main thread before iced creates any window
     // or executor thread, so no concurrent reader can observe the change.
-    unsafe { std::env::set_var("ICED_BACKEND", "tiny-skia") };
+    // GPU rendering (wgpu) keeps scrolling at the display refresh rate; the
+    // software tiny-skia backend stays compiled in as the automatic
+    // fallback when no GPU adapter initializes.
+    unsafe { std::env::set_var("ICED_BACKEND", "wgpu") };
     iced::application(boot, update, ui::view)
         .title(|_: &Studio| String::from("Reims Studio"))
         .theme(|state: &Studio| state.ui_theme.clone())
@@ -963,7 +966,10 @@ fn boot_from(
     let setup_done = portable_root.join("setup_done.flag").exists();
     let bridge_token = format!("{:032x}", rand::random::<u128>());
     let mut logs = LogBuffer::new(256);
-    logs.push("Reims Studio started on tiny-skia");
+    logs.push(format!(
+        "Reims Studio started on {}",
+        std::env::var("ICED_BACKEND").unwrap_or_else(|_| String::from("default"))
+    ));
     logs.push(format!("engine channel: {}", settings.channel));
     if settings_notice.is_none() {
         logs.push("default settings.toml is present");

@@ -118,6 +118,44 @@ impl Write for QmpStream {
     }
 }
 
+/// Widest preview frame kept: the dashboard shows the guest at a few
+/// hundred CSS pixels, so shipping the full 1080p dump to the renderer
+/// makes every frame (scroll included) resample four times the pixels
+/// anyone can see. Downscaling once at capture keeps redraws cheap on
+/// both the GPU and the software fallback.
+const PREVIEW_MAX_WIDTH: u32 = 640;
+
+/// Downscales a decoded frame to preview width, preserving aspect.
+fn downscale_to_preview(width: u32, height: u32, pixels: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    if width <= PREVIEW_MAX_WIDTH {
+        return (width, height, pixels);
+    }
+    let expected = width as usize * height as usize * 4;
+    if pixels.len() != expected {
+        return (width, height, pixels);
+    }
+    let Some(image) = image::RgbaImage::from_raw(width, height, pixels) else {
+        // Length was verified above, so this is unreachable in practice;
+        // a 1x1 transparent frame keeps the preview black instead of failing.
+        return (1, 1, vec![0, 0, 0, 0]);
+    };
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "preview geometry fits u32/f32 exactly at these sizes"
+    )]
+    let scaled_height = ((f64::from(height) * f64::from(PREVIEW_MAX_WIDTH) / f64::from(width))
+        .round() as u32)
+        .max(1);
+    let resized = image::imageops::resize(
+        &image,
+        PREVIEW_MAX_WIDTH,
+        scaled_height,
+        image::imageops::FilterType::Triangle,
+    );
+    (PREVIEW_MAX_WIDTH, scaled_height, resized.into_raw())
+}
+
 /// Captures one frame from the VM's QMP endpoint into `target`.
 ///
 /// # Errors
@@ -150,10 +188,11 @@ pub(crate) fn capture(socket: Option<&Path>, port: u16, target: &Path) -> Result
     // The dump is a throwaway transport file; leaving stale PPMs in the
     // portable folder would only confuse a later run.
     let _ = std::fs::remove_file(target);
+    let (width, height, pixels) = downscale_to_preview(frame.width, frame.height, frame.pixels);
     Ok(Frame {
-        handle: iced::widget::image::Handle::from_rgba(frame.width, frame.height, frame.pixels),
-        width: frame.width,
-        height: frame.height,
+        handle: iced::widget::image::Handle::from_rgba(width, height, pixels),
+        width,
+        height,
         blank,
     })
 }
@@ -422,6 +461,19 @@ mod tests {
                 .expect("reply");
             reader.get_mut().flush().expect("flush reply");
         }
+    }
+
+    #[test]
+    fn preview_downscale_caps_width_and_keeps_small_frames() {
+        let small = vec![200_u8; 4 * 2 * 4];
+        let (width, height, pixels) = downscale_to_preview(4, 2, small.clone());
+        assert_eq!((width, height), (4, 2));
+        assert_eq!(pixels, small);
+
+        let wide = vec![120_u8; 1280 * 720 * 4];
+        let (width, height, pixels) = downscale_to_preview(1280, 720, wide);
+        assert_eq!((width, height), (PREVIEW_MAX_WIDTH, 360));
+        assert_eq!(pixels.len(), 640 * 360 * 4);
     }
 
     #[test]
