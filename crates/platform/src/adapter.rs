@@ -462,6 +462,7 @@ mod tests {
             va_drivers_relpath: Some(String::from("vaapi")),
             files: BTreeMap::new(),
             guest_kexts: Vec::new(),
+            capabilities: Vec::new(),
         }
     }
 

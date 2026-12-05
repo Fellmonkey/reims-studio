@@ -36,6 +36,7 @@ fn manifest(os: HostOs) -> EngineManifest {
         va_drivers_relpath: Some(String::from("vaapi")),
         files: BTreeMap::new(),
         guest_kexts: Vec::new(),
+        capabilities: Vec::new(),
     }
 }
 
