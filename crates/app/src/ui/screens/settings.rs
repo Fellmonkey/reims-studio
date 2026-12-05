@@ -114,6 +114,20 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
             .wrap(),
+            row![
+                t::muted(theme, "Minimize to tray when the window closes"),
+                t::secondary(
+                    if studio.tray_minimize { "On" } else { "Off" },
+                    Message::SetTrayMinimize(!studio.tray_minimize),
+                ),
+                t::muted(
+                    theme,
+                    "Closing the window keeps the launcher running in the system tray."
+                ),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap(),
         ]
         .spacing(tokens::GAP_MD)
         .into(),

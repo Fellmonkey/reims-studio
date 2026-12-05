@@ -22,8 +22,17 @@ tokio.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
+resvg = "0.45.1"
+usvg = "0.45.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pure Rust StatusNotifierItem over D-Bus (zbus): no GTK/libappindicator
+# native libraries to link or install, so the stock CI runner builds it.
+ksni = { version = "0.3", features = ["blocking"] }
 
 [target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
+muda = { version = "0.17", default-features = false }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
 # `reims-ctl` gives QEMU a Unix-domain socket on Windows too; std has no
 # AF_UNIX stream there, so use the same shim zbus already links into this app.
@@ -32,8 +41,6 @@ uds_windows = "1.2.1"
 [dev-dependencies]
 tempfile.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
-resvg = "0.45.1"
-usvg = "0.45.1"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "2.5.0"

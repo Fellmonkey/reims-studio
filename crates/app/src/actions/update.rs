@@ -64,15 +64,23 @@ pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
     }
 }
 
-/// Rebuilds the theme from the studio's appearance fields and persists it.
-fn apply_ui_prefs(studio: &mut Studio) {
-    let prefs = crate::ui::UiPrefs {
+/// The persisted appearance preferences exactly as the studio holds them:
+/// the single builder every toggle handler saves through, so one toggle
+/// can never silently reset another preference to its default.
+fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
+    crate::ui::UiPrefs {
         mode: studio.mode,
         base: studio.ui_base,
         accent: studio.ui_accent,
         radius: studio.ui_radius,
         autoupdate: studio.update_autoupdate,
-    };
+        tray_minimize: studio.tray_minimize,
+    }
+}
+
+/// Rebuilds the theme from the studio's appearance fields and persists it.
+fn apply_ui_prefs(studio: &mut Studio) {
+    let prefs = current_ui_prefs(studio);
     studio.ui_theme = crate::ui::theme_for(&prefs);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         Ok(()) => studio.status = Notice::success("Appearance saved."),
@@ -128,7 +136,10 @@ fn domain(message: &Message) -> Domain {
         | Message::CancelUpdateDownload
         | Message::DismissUpdate
         | Message::ToggleUpdateCard
-        | Message::SetAutoUpdate(_) => Domain::Shell,
+        | Message::SetAutoUpdate(_)
+        | Message::TrayOpen
+        | Message::WindowCloseRequested(_)
+        | Message::SetTrayMinimize(_) => Domain::Shell,
         Message::RunDoctor
         | Message::DoctorFinished(_)
         | Message::AckWarnings(_)
@@ -339,8 +350,56 @@ fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SetAutoUpdate(enabled) => on_set_autoupdate(studio, enabled),
+        Message::TrayOpen => tray_open_task(),
+        Message::WindowCloseRequested(id) => on_window_close_requested(studio, id),
+        Message::SetTrayMinimize(enabled) => on_set_tray_minimize(studio, enabled),
         _ => Task::none(),
     }
+}
+
+/// Restores and focuses the main window from the tray: un-minimize first
+/// (focus does not take while minimized), then gain focus. Tasks are
+/// chained, not batched, so the order is guaranteed.
+fn tray_open_task() -> Task<Message> {
+    iced::window::latest().then(|id| match id {
+        Some(id) => {
+            iced::window::minimize::<()>(id, false).then(move |()| iced::window::gain_focus(id))
+        }
+        None => Task::none(),
+    })
+}
+
+/// A close request intercepted from the window (see `window_settings`):
+/// with tray-minimize on the window minimizes instead of quitting — the
+/// tray icon (or the taskbar button) brings it back. With it off, or
+/// from the tray Quit item and the Exit button, the launcher exits for
+/// real through the normal Exit message.
+fn on_window_close_requested(studio: &mut Studio, id: iced::window::Id) -> Task<Message> {
+    if studio.tray_minimize {
+        studio.push_log("window close requested; minimized to the system tray instead of exiting");
+        iced::window::minimize(id, true)
+    } else {
+        Task::done(Message::Exit)
+    }
+}
+
+/// Flips the close-to-tray preference and persists it.
+fn on_set_tray_minimize(studio: &mut Studio, enabled: bool) -> Task<Message> {
+    studio.tray_minimize = enabled;
+    let prefs = current_ui_prefs(studio);
+    match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
+        Ok(()) => {
+            studio.status = Notice::success(if enabled {
+                "Closing the window will minimize to the tray."
+            } else {
+                "Closing the window will quit the launcher."
+            });
+        }
+        Err(error) => {
+            studio.status = Notice::error(format!("Tray setting not saved: {error}"));
+        }
+    }
+    Task::none()
 }
 
 /// One GitHub release check on a blocking thread; the result lands as
@@ -556,13 +615,7 @@ fn on_set_autoupdate(studio: &mut Studio, enabled: bool) -> Task<Message> {
         studio.update_candidate = None;
         studio.update_card_open = false;
     }
-    let prefs = crate::ui::UiPrefs {
-        mode: studio.mode,
-        base: studio.ui_base,
-        accent: studio.ui_accent,
-        radius: studio.ui_radius,
-        autoupdate: enabled,
-    };
+    let prefs = current_ui_prefs(studio);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         Ok(()) => {
             studio.status = Notice::success(format!(
@@ -769,6 +822,24 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
             },
             Message::VmMetricsFetched,
         ));
+    }
+    // System tray: rebuild the platform menu only when the model changed
+    // (VM state flips are rare), then route any queued tray interaction
+    // through the existing messages. Both are no-ops without a tray
+    // (other platforms, tray creation failed, or tests), and the model
+    // is computed after the liveness updates above so it is fresh.
+    if studio.tray_available {
+        let tray_model = crate::tray::tray_menu_model(studio);
+        let signature = crate::tray::tray_menu_signature(&tray_model);
+        if signature != studio.tray_menu_signature {
+            crate::tray::rebuild_tray(&tray_model);
+            studio.tray_menu_signature = signature;
+        }
+        for event in crate::tray::poll_tray_events() {
+            if let Some(message) = crate::tray::message_for_tray_event(studio, event) {
+                tasks.push(Task::done(message));
+            }
+        }
     }
     Task::batch(tasks)
 }
@@ -2303,7 +2374,7 @@ mod reducer {
             .expect("ui_settings.toml");
         assert_eq!(
             raw,
-            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\n"
+            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\n"
         );
         assert_eq!(studio.status.tone, Tone::Success);
 
@@ -2469,6 +2540,61 @@ mod reducer {
     }
 
     #[test]
+    fn set_tray_minimize_persists_the_preference() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        assert!(studio.tray_minimize, "absent preference defaults to on");
+
+        // Turning tray-minimize off must not clobber the autoupdate switch.
+        let _ = update(&mut studio, Message::SetAutoUpdate(false));
+        let _ = update(&mut studio, Message::SetTrayMinimize(false));
+        assert!(!studio.tray_minimize);
+        let prefs = crate::ui::load_ui_prefs(directory.path());
+        assert!(!prefs.tray_minimize);
+        assert!(!prefs.autoupdate, "autoupdate survives the tray toggle");
+        let raw = std::fs::read_to_string(directory.path().join("ui_settings.toml"))
+            .expect("ui_settings.toml");
+        assert!(raw.contains("tray_minimize = false"), "{raw}");
+
+        let _ = update(&mut studio, Message::SetTrayMinimize(true));
+        assert!(studio.tray_minimize);
+        assert!(crate::ui::load_ui_prefs(directory.path()).tray_minimize);
+        assert!(
+            !crate::ui::load_ui_prefs(directory.path()).autoupdate,
+            "autoupdate still survives the second toggle"
+        );
+    }
+
+    #[test]
+    fn window_close_minimizes_to_tray_only_when_enabled() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        assert!(studio.tray_minimize);
+
+        let _ = update(
+            &mut studio,
+            Message::WindowCloseRequested(iced::window::Id::unique()),
+        );
+        let log = studio.logs.page(0, 256);
+        assert!(
+            log.contains("minimized to the system tray"),
+            "close with the preference on minimizes instead of exiting: {log}"
+        );
+
+        studio.tray_minimize = false;
+        let before = studio.logs.page(0, 256);
+        let _ = update(
+            &mut studio,
+            Message::WindowCloseRequested(iced::window::Id::unique()),
+        );
+        assert_eq!(
+            studio.logs.page(0, 256),
+            before,
+            "close with the preference off exits without minimizing"
+        );
+    }
+
+    #[test]
     fn boot_tick_triggers_one_update_check_after_the_delay() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = boot_with_root(directory.path());
@@ -2615,6 +2741,9 @@ mod reducer {
             Message::DismissUpdate,
             Message::ToggleUpdateCard,
             Message::SetAutoUpdate(true),
+            Message::TrayOpen,
+            Message::WindowCloseRequested(iced::window::Id::unique()),
+            Message::SetTrayMinimize(true),
         ]
     }
 
@@ -2649,7 +2778,10 @@ mod reducer {
             | Message::CancelUpdateDownload
             | Message::DismissUpdate
             | Message::ToggleUpdateCard
-            | Message::SetAutoUpdate(_) => Domain::Shell,
+            | Message::SetAutoUpdate(_)
+            | Message::TrayOpen
+            | Message::WindowCloseRequested(_)
+            | Message::SetTrayMinimize(_) => Domain::Shell,
             Message::RunDoctor
             | Message::DoctorFinished(_)
             | Message::AckWarnings(_)

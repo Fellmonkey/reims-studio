@@ -46,6 +46,9 @@ pub struct UiPrefs {
     /// Periodic GitHub-release update checks (kill-switch). Defaults to
     /// `true` when the persisted file predates the setting.
     pub autoupdate: bool,
+    /// Minimize to the system tray instead of quitting when the window
+    /// closes. Defaults to `true` when the persisted file predates it.
+    pub tray_minimize: bool,
 }
 
 impl Default for UiPrefs {
@@ -56,6 +59,7 @@ impl Default for UiPrefs {
             accent: Some(shadcn_iced::theme::Accent::Blue),
             radius: shadcn_iced::theme::Radius::Default,
             autoupdate: true,
+            tray_minimize: true,
         }
     }
 }
@@ -67,6 +71,7 @@ struct UiPreferences {
     accent: Option<String>,
     radius: Option<String>,
     autoupdate: Option<bool>,
+    tray_minimize: Option<bool>,
 }
 
 /// Reads the persisted appearance preferences; missing or unknown values
@@ -79,6 +84,7 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         accent: None,
         radius: None,
         autoupdate: None,
+        tray_minimize: None,
     });
     let mode = match stored.theme.as_deref() {
         Some("light") => Mode::Light,
@@ -119,6 +125,7 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         accent,
         radius,
         autoupdate: stored.autoupdate.unwrap_or(true),
+        tray_minimize: stored.tray_minimize.unwrap_or(true),
     }
 }
 
@@ -137,10 +144,11 @@ pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), Stri
     crate::fsutil::write_atomic(
         &root.join("ui_settings.toml"),
         format!(
-            "theme = \"{mode}\"\nbase = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\n",
+            "theme = \"{mode}\"\nbase = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_minimize = {}\n",
             prefs.base.name(),
             prefs.radius.to_string().to_lowercase(),
-            prefs.autoupdate
+            prefs.autoupdate,
+            prefs.tray_minimize
         )
         .as_bytes(),
     )
@@ -395,7 +403,7 @@ mod tests {
         save_ui_prefs(directory.path(), &light).expect("save prefs");
         assert_eq!(
             std::fs::read_to_string(directory.path().join("ui_settings.toml")).expect("read"),
-            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\n"
+            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\n"
         );
         assert_eq!(load_ui_prefs(directory.path()), light);
 
@@ -405,6 +413,7 @@ mod tests {
             accent: None,
             radius: shadcn_iced::theme::Radius::Large,
             autoupdate: false,
+            tray_minimize: false,
         };
         save_ui_prefs(directory.path(), &custom).expect("save prefs");
         assert_eq!(load_ui_prefs(directory.path()), custom);
@@ -415,5 +424,23 @@ mod tests {
         )
         .expect("write fixture");
         assert_eq!(load_ui_prefs(directory.path()).mode, Mode::Light);
+    }
+
+    #[test]
+    fn tray_minimize_defaults_on_and_round_trips() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        // A file written before the setting existed keeps the default: on.
+        let settings = directory.path().join("ui_settings.toml");
+        std::fs::write(&settings, "theme = \"dark\"\nautoupdate = true\n").expect("write fixture");
+        assert!(load_ui_prefs(directory.path()).tray_minimize);
+
+        let off = UiPrefs {
+            tray_minimize: false,
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &off).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(raw.contains("tray_minimize = false"), "{raw}");
+        assert_eq!(load_ui_prefs(directory.path()), off);
     }
 }

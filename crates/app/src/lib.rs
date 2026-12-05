@@ -55,6 +55,7 @@ mod output;
 mod screen;
 mod snapshot;
 mod suspend;
+mod tray;
 mod ui;
 mod update_check;
 
@@ -143,6 +144,12 @@ fn launch_gui() -> iced::Result {
 fn window_settings() -> iced::window::Settings {
     let mut settings = iced::window::Settings {
         size: Size::new(1120.0, 760.0),
+        // Close requests are delivered to the subscription instead of
+        // exiting here, so `Message::WindowCloseRequested` can minimize
+        // to the tray when the preference is on (and exit for real when
+        // it is off). True window hiding is not offered by iced 0.14;
+        // minimizing to the taskbar/tray is the shipped behaviour.
+        exit_on_close_request: false,
         ..iced::window::Settings::default()
     };
     if let Ok(icon) = app_icon() {
@@ -534,6 +541,14 @@ struct Studio {
     update_check_pending: bool,
     /// Kill-switch from `ui_settings.toml`: check for updates automatically.
     update_autoupdate: bool,
+    /// Minimize to the tray instead of quitting when the window closes,
+    /// from `ui_settings.toml`.
+    tray_minimize: bool,
+    /// Signature of the tray menu model last pushed to the platform tray,
+    /// so the tick handler rebuilds the menu only when it changes.
+    tray_menu_signature: String,
+    /// Whether the platform tray icon was created at boot.
+    tray_available: bool,
     /// Update download progress in bytes, shared with the download task.
     update_downloaded: Arc<AtomicU64>,
     /// Expected update size in bytes (0 when the release did not say).
@@ -827,6 +842,13 @@ enum Message {
     ToggleUpdateCard,
     /// Enable or disable the periodic update check.
     SetAutoUpdate(bool),
+    /// Show/focus the main window (tray Open item or tray icon click).
+    TrayOpen,
+    /// The window's close button was requested; intercepted so the
+    /// tray-minimize preference can keep the launcher running instead.
+    WindowCloseRequested(iced::window::Id),
+    /// Enable or disable minimizing to the tray on window close.
+    SetTrayMinimize(bool),
 }
 
 /// Loads settings, creating a valid default file on first launch.
@@ -886,6 +908,15 @@ fn boot() -> (Studio, Task<Message>) {
     let root = portable_root();
     let (settings, notice) = bootstrap_settings(&root);
     let (mut studio, task) = boot_from(root, settings, notice);
+    // System tray, created on this (the future event-loop) thread before
+    // the window opens. Failure is silent: no tray icon appears, while
+    // the close-to-tray preference still minimizes to the taskbar.
+    // Tests go through `boot_from` directly and never create a real tray.
+    let tray_model = tray::tray_menu_model(&studio);
+    studio.tray_available = tray::init_tray(&tray_model);
+    if studio.tray_available {
+        studio.tray_menu_signature = tray::tray_menu_signature(&tray_model);
+    }
     // Host checks run on every launch, off the UI thread. The window opens
     // immediately; the settings card reports progress and the result.
     let doctor = if studio.stage == Stage::Dashboard {
@@ -1127,6 +1158,9 @@ fn boot_from(
             update_last_check: None,
             update_check_pending: false,
             update_autoupdate: prefs.autoupdate,
+            tray_minimize: prefs.tray_minimize,
+            tray_menu_signature: String::new(),
+            tray_available: false,
             update_downloaded: Arc::new(AtomicU64::new(0)),
             update_total: Arc::new(AtomicU64::new(0)),
             update_speed: Arc::new(AtomicU64::new(0)),
@@ -2130,18 +2164,18 @@ fn subscription(studio: &Studio) -> Subscription<Message> {
         iced::window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
         _ => None,
     });
+    // The window closes only through this message (see `window_settings`):
+    // the handler minimizes to the tray or exits for real.
+    let closes = iced::window::close_requests().map(Message::WindowCloseRequested);
+    let mut subscriptions = vec![tick, drops, closes];
     // ~60 fps: the toast's canvas spinner follows these full redraws, so the
     // stream only exists while a toast actually animates — or while the
     // update card's progress ring is downloading.
     if animation_frames_needed(&studio.toasts) || studio.update_state.is_downloading() {
-        Subscription::batch([
-            tick,
-            drops,
-            iced::time::every(constants::ANIMATION_TICK).map(|_| Message::AnimationTick),
-        ])
-    } else {
-        Subscription::batch([tick, drops])
+        subscriptions
+            .push(iced::time::every(constants::ANIMATION_TICK).map(|_| Message::AnimationTick));
     }
+    Subscription::batch(subscriptions)
 }
 
 /// Captures the UI state a VM creation needs before moving to a worker task.

@@ -43,3 +43,14 @@ local/042	A release without a usable SHA256SUMS entry could install a corrupt up
 local/043	The periodic update check fired on every tick instead of after boot and every 15 minutes	check_gating_respects_boot_delay_interval_and_state
 local/044	Dismissing an update offer re-showed the same version at the next check	update_check_offers_a_collapsed_pill_and_dismiss_suppresses_that_version
 local/045	A failed update download lost the retry path and dropped the card	failed_update_download_keeps_the_retry_candidate
+local/046	The tray offered the wrong action for a stopped VM	tray_menu_model_stopped_vm_offers_start_vm
+local/047	The tray offered Stop for a running VM whose engine can suspend	tray_menu_model_running_vm_with_suspend_offers_suspend_vm
+local/048	The tray offered Suspend for a running VM whose engine cannot suspend	tray_menu_model_running_vm_without_suspend_offers_stop_vm
+local/049	The tray offered a fresh Start instead of Resume for a suspended VM	tray_menu_model_suspended_vm_offers_resume_vm
+local/050	The tray VM action stayed enabled while a suspend/resume migration was running	tray_menu_model_busy_migration_disables_the_vm_action
+local/051	The tray menu was rebuilt on every tick or never refreshed when VM state changed	tray_menu_signature_tracks_label_and_enabled_state
+local/052	Tray clicks bypassed the normal message handlers and replayed stale VM actions	tray_events_map_to_existing_messages
+local/053	The tray icon asset did not render to a usable 32px bitmap	tray_icon_renders_the_monitor_svg_at_32px
+local/054	The minimize-to-tray preference was not persisted, or toggling it reset other preferences	set_tray_minimize_persists_the_preference
+local/055	Closing the window quit the launcher even with minimize-to-tray on	window_close_minimizes_to_tray_only_when_enabled
+local/056	ui_settings.toml files predating the tray preference defaulted it wrong	tray_minimize_defaults_on_and_round_trips
