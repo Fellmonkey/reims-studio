@@ -77,6 +77,12 @@ pub(crate) async fn respond_extra(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nConnection: close\r\n",
         body.len()
     );
+    // Clients (Finder/mount_webdav above all) only retry with the credentials
+    // from the URL when the 401 actually challenges them; without this header
+    // the shared folder never mounts.
+    if status.starts_with("401") {
+        header.push_str("WWW-Authenticate: Basic realm=\"reims-bridge\"\r\n");
+    }
     for (name, value) in extra_headers {
         header.push_str(&format!("{name}: {value}\r\n"));
     }
