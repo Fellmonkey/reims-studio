@@ -483,10 +483,10 @@ fn hashed_socket_name(bytes: &[u8]) -> String {
 fn user_id() -> u32 {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(raw) = std::fs::read_to_string("/proc/self/loginuid") {
-            if let Ok(uid) = raw.trim().parse::<u32>() {
-                return uid;
-            }
+        if let Ok(raw) = std::fs::read_to_string("/proc/self/loginuid")
+            && let Ok(uid) = raw.trim().parse::<u32>()
+        {
+            return uid;
         }
     }
     0
