@@ -8,9 +8,10 @@ use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
 use shadcn_iced::button as si_button;
 
+use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::{Ui, format, tokens, widgets};
+use crate::ui::{format, tokens, widgets};
 use crate::{CatalogState, Message, Studio, catalog, selected};
 use reims_core::prelude::{Channel, EngineRelease};
 
@@ -27,7 +28,9 @@ const CHANNEL_HELP: [&str; CHANNELS.len()] = [
 ];
 
 /// Shortens a revision for display; canonical hashes stay copyable in full.
-fn short_sha(revision: &str) -> String {
+/// Deliberately unlike `catalog::short_sha` (8 chars plus an ellipsis for
+/// commit entries): revisions here are truncated bare at nine characters.
+fn short_revision(revision: &str) -> String {
     revision.chars().take(9).collect()
 }
 
@@ -75,7 +78,7 @@ fn summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let installed = studio
         .engines
         .iter()
-        .filter(|engine| crate::engine_is_installed(&studio.portable_root, engine))
+        .filter(|engine| crate::catalog::engine_is_installed(&studio.portable_root, engine))
         .count();
     let source = match studio.catalog_state {
         CatalogState::Remote => "GitHub release (fresh)",
@@ -176,7 +179,7 @@ fn build_row<'a>(
     index: usize,
     engine: &'a EngineRelease,
 ) -> Ui<'a> {
-    let installed = crate::engine_is_installed(&studio.portable_root, engine);
+    let installed = crate::catalog::engine_is_installed(&studio.portable_root, engine);
     let active = studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str());
     let mut badges: Vec<Ui<'a>> = Vec::new();
     if active {
@@ -233,7 +236,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ),
         );
     };
-    let installed = crate::engine_is_installed(&studio.portable_root, engine);
+    let installed = crate::catalog::engine_is_installed(&studio.portable_root, engine);
     let active = studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str());
     let mut badges: Vec<Ui<'a>> = vec![t::badge(engine.channel.to_string(), Tone::Info)];
     if active {
@@ -244,14 +247,17 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         badges.push(t::badge("Not installed", Tone::Warning));
     }
 
-    let install_control: Ui<'a> = if studio.installing {
+    let install_control: Ui<'a> = if studio.engine_install.installing {
         column![
-            t::bytes(studio.install_progress, studio.install_total),
+            t::bytes(
+                studio.engine_install.downloaded,
+                studio.engine_install.total
+            ),
             t::secondary("Cancel download", Message::CancelInstall),
         ]
         .spacing(tokens::GAP_SM)
         .into()
-    } else if studio.install_failed {
+    } else if studio.engine_install.failed {
         column![
             t::badge("Download failed", Tone::Error),
             t::primary("Retry install", Message::RetryInstall),
@@ -338,7 +344,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 engine
                     .source_revision
                     .as_deref()
-                    .map(short_sha)
+                    .map(short_revision)
                     .unwrap_or_else(|| String::from("unknown")),
             ),
             widgets::kv(
@@ -347,7 +353,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 engine
                     .qemu_revision
                     .as_deref()
-                    .map(short_sha)
+                    .map(short_revision)
                     .unwrap_or_else(|| String::from("unknown")),
             ),
             widgets::kv(
@@ -374,15 +380,20 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ui::screens::engine::CHANNEL_HELP;
+    use crate::ui::screens::engine::CHANNEL_LABELS;
+    use crate::ui::screens::engine::CHANNELS;
+    use crate::ui::screens::engine::channel_at;
+    use crate::ui::screens::engine::short_revision;
+    use reims_core::prelude::Channel;
 
     #[test]
-    fn short_sha_truncates_long_revisions_only() {
+    fn short_revision_truncates_long_revisions_only() {
         assert_eq!(
-            short_sha("2d9abe049b8c4fc7717fabd8cb6893d875b9c7b1"),
+            short_revision("2d9abe049b8c4fc7717fabd8cb6893d875b9c7b1"),
             "2d9abe049"
         );
-        assert_eq!(short_sha("abc"), "abc");
+        assert_eq!(short_revision("abc"), "abc");
         assert_eq!(CHANNEL_HELP.len(), CHANNELS.len());
     }
 

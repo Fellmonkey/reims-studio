@@ -1,0 +1,50 @@
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::{CmdOutcome, vm_config};
+
+pub(super) fn doctor_outcome(root: &Path) -> CmdOutcome {
+    let ram = vm_config(root).map_or_else(
+        |_| String::from("8192"),
+        |config| config.ram_mib.to_string(),
+    );
+    let diagnosis = crate::diagnose(root, &ram);
+    let (blockers, warnings, passed) = diagnosis.report.counts();
+    let findings: Vec<Value> = diagnosis
+        .report
+        .findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "code": finding.code,
+                "level": finding.level.label(),
+                "message": finding.message,
+            })
+        })
+        .collect();
+    let mut human = format!("{blockers} blockers · {warnings} warnings · {passed} passed\n");
+    for finding in &diagnosis.report.findings {
+        if finding.level != reims_platform::Level::Ok {
+            human.push_str(&format!(
+                "[{:>7}] {}: {}\n",
+                finding.level.label(),
+                finding.code,
+                finding.message
+            ));
+        }
+    }
+    let mut outcome = CmdOutcome::ok(
+        json!({
+            "blockers": blockers,
+            "warnings": warnings,
+            "passed": passed,
+            "findings": findings,
+        }),
+        human.trim_end().to_owned(),
+    );
+    if blockers > 0 {
+        outcome.code = 1;
+    }
+    outcome
+}

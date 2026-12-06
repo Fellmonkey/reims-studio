@@ -60,11 +60,25 @@ pub fn vm_dir(portable_dir: &Path, name: &str) -> PathBuf {
     portable_dir.join("vms").join(name)
 }
 
+/// Finds OVMF code in either bundle layout: beside the binaries or under `guest/`.
+///
+/// Returns `None` when neither candidate exists inside the bundle.
+pub fn bundle_ovmf_code(bundle: &Path) -> Option<PathBuf> {
+    ["firmware/OVMF_CODE.fd", "firmware/guest/OVMF_CODE.fd"]
+        .into_iter()
+        .map(|relative| bundle.join(relative))
+        .find(|path| path.is_file())
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::DEFAULT_VM;
+    use crate::Tool;
+    use crate::engine_dir;
+    use crate::tool;
+    use crate::vm_dir;
     use std::path::Path;
-
-    use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn layout_is_relative_to_the_portable_root() {

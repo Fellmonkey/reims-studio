@@ -60,6 +60,16 @@ All notable changes to Reims Studio are recorded here. The format follows
 - The launcher adopts a VM that is already running (started externally or
   before a restart) and relaxes its idle tick from 250 ms to 1 s.
 
+### Changed
+
+- Internal architecture, no behaviour change: `Studio` fields grouped into
+  named domain sub-states (`form`, `vm`, `snapshots`, `suspend`, `preview`,
+  `installer`, `engine_install`, `bridge`, `gpu`, `doctor`, `metrics`,
+  `theme`, `update`, `tray`); the autoupdate candidate now lives only inside
+  `UpdateState` (failed downloads keep it for Retry); engine resolution
+  unified for boot and `--cli`; `update_check` and `host_facts` split into
+  submodules; crate-internal `super::*` imports replaced with explicit ones.
+
 ### Fixed
 
 - Linux CI: Windows updater helpers are no longer dead code

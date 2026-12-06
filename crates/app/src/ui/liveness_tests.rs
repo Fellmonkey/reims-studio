@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use reims_core::prelude::VmConfig;
 
-use crate::app_flow::boot_with_root;
+use crate::test_support::boot_with_root;
 use crate::ui::screens::dashboard;
 use crate::{Message, Stage, Studio, update, vm_is_running};
 
@@ -26,7 +26,7 @@ fn start_vm(studio: &mut Studio) {
     let _ = update(studio, Message::VmStarted(Ok(config)));
     // Ticks are synthetic, so put the start in the past to cross the wall-clock
     // grace without sleeping through real seconds in every test.
-    studio.vm_started_at = Some(Instant::now() - Duration::from_secs(3));
+    studio.vm.started_at = Some(Instant::now() - Duration::from_secs(3));
 }
 
 fn tick(studio: &mut Studio, count: u64) {
@@ -40,12 +40,12 @@ fn a_live_qemu_keeps_the_running_badge_for_the_whole_session() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = dashboard_studio(directory.path());
     start_vm(&mut studio);
-    studio.vm_liveness_override = Some(true);
+    studio.vm.liveness_override = Some(true);
 
     // Ten seconds of 250 ms UI ticks: the old TCP-only probe failed every
     // two seconds and turned a running VM into "stopped" on the first one.
     tick(&mut studio, 40);
-    assert!(studio.vm_launched);
+    assert!(studio.vm.launched);
     assert_eq!(dashboard::state(&studio).0, "running");
     let actions = dashboard::actions(&studio);
     assert!(actions.stop && actions.status);
@@ -57,19 +57,19 @@ fn a_single_missed_probe_does_not_flip_the_badge() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = dashboard_studio(directory.path());
     start_vm(&mut studio);
-    studio.vm_liveness_override = Some(true);
+    studio.vm.liveness_override = Some(true);
     tick(&mut studio, 8);
     assert_eq!(dashboard::state(&studio).0, "running");
 
     // One failed check after the grace period is a probe hiccup, not a crash.
-    studio.vm_liveness_override = Some(false);
+    studio.vm.liveness_override = Some(false);
     tick(&mut studio, 8);
-    assert!(studio.vm_launched, "first miss must not stop the VM");
+    assert!(studio.vm.launched, "first miss must not stop the VM");
     assert_eq!(dashboard::state(&studio).0, "running");
 
     // The next consecutive miss is the real "QEMU is gone" signal.
     tick(&mut studio, 8);
-    assert!(!studio.vm_launched);
+    assert!(!studio.vm.launched);
     assert_eq!(dashboard::state(&studio).0, "stopped");
     let actions = dashboard::actions(&studio);
     assert!(actions.start && actions.snapshot);
@@ -81,12 +81,12 @@ fn the_start_grace_ignores_early_misses_while_qemu_spawns() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = dashboard_studio(directory.path());
     start_vm(&mut studio);
-    studio.vm_started_at = Some(Instant::now());
-    studio.vm_liveness_override = Some(false);
+    studio.vm.started_at = Some(Instant::now());
+    studio.vm.liveness_override = Some(false);
     // Two ticks (500 ms) are inside the grace period; no miss is counted yet.
     tick(&mut studio, 2);
-    assert!(studio.vm_launched);
-    assert_eq!(studio.vm_liveness_misses, 0);
+    assert!(studio.vm.launched);
+    assert_eq!(studio.vm.liveness_misses, 0);
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn a_dead_pidfile_falls_back_to_the_legacy_tcp_qmp_port() {
     std::fs::write(&pid_file, "4294967295").expect("write stale pidfile");
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("tcp listener");
-    studio.qmp_port = listener.local_addr().expect("address").port().to_string();
+    studio.form.qmp_port = listener.local_addr().expect("address").port().to_string();
     assert!(vm_is_running(&studio), "TCP QMP fallback should answer");
     drop(listener);
     assert!(!vm_is_running(&studio), "a closed port means no QMP");

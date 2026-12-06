@@ -1,0 +1,52 @@
+//! Shared fixtures for the app's unit tests: booted studio state and a dummy
+//! suspend record.
+//!
+//! This module exists so individual test modules stop hand-rolling the same
+//! `Studio` boot and fixture literals. It is `#[cfg(test)]`-only (see the
+//! declaration in `lib.rs`) and lives inside the app crate because the
+//! fixtures are typed by app-crate state, which `reims-testkit` cannot
+//! depend on. App-agnostic fixtures (such as the cancelling download reader)
+//! belong in `reims-testkit` instead.
+
+use std::path::Path;
+
+use reims_core::prelude::{HostOs, Settings};
+
+use crate::Studio;
+use crate::boot_from;
+
+/// Boots a `Studio` on an existing root directory.
+pub(crate) fn boot_with_root(root: &Path) -> Studio {
+    let settings = Settings::for_host(HostOs::current());
+    let mut studio = boot_from(root.to_path_buf(), settings, None).0;
+    studio.sentinel = root.join("ui_booting.flag");
+    let _ = std::fs::write(&studio.sentinel, b"booting");
+    studio
+}
+
+/// A booted studio on a fresh temp root. The temp dir is returned alongside
+/// so tests keep the root alive for as long as they use the studio.
+pub(crate) fn test_studio() -> (tempfile::TempDir, Studio) {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let studio = boot_with_root(directory.path());
+    (directory, studio)
+}
+
+/// A dummy suspended-VM record for `studio`, with one attached disk media.
+pub(crate) fn suspended_info(studio: &Studio) -> crate::suspend::SuspendInfo {
+    crate::suspend::SuspendInfo {
+        schema_version: 1,
+        vm_name: studio.vm_name.clone(),
+        ram_mib: 8192,
+        vcpus: 4,
+        resolution: String::from("1920x1080"),
+        graphics: String::from("Reims"),
+        disk_bus: String::from("Nvme"),
+        config_hash: String::from("hash"),
+        engine_id: String::new(),
+        qemu_revision: String::new(),
+        media: vec![String::from("C:/vm/disk.qcow2")],
+        created_at_unix: 1_700_000_000,
+        vmstate_size: 42,
+    }
+}

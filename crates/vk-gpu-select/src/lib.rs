@@ -333,7 +333,11 @@ unsafe extern "system" fn vkEnumeratePhysicalDevices(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{
+        DEVICE_SELECT_VARIABLE, LOADER_LAYER_INTERFACE_VERSION, VK_ERROR_INITIALIZATION_FAILED,
+        VK_SUCCESS, VkNegotiateLayerInterface, parse_device_select, selected_ids_from,
+        selected_index, vkNegotiateLoaderLayerInterfaceVersion,
+    };
 
     #[test]
     fn parses_device_selectors() {

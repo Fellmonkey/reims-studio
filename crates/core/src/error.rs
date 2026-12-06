@@ -1,8 +1,11 @@
-//! Shared error constructors.
+//! Shared error constructor.
 //!
 //! Every crate in the workspace reports a failed filesystem call the same way:
-//! an [`IoError`] that prints `path: reason`. The path is formatted when the
-//! error is built, so the message survives a `to_string()` at the UI boundary.
+//! an [`IoError`] wrapped in [`ContractError::Io`] that prints `path: reason`.
+//! The path is formatted when the error is built, so the message survives a
+//! `to_string()` at the UI boundary. [`IoError`] itself lives in
+//! [`crate::contracts`] next to the error enum it feeds; this module keeps
+//! the [`io`] constructor callers already use.
 //!
 //! # Quick start
 //!
@@ -18,54 +21,11 @@
 //! assert!(error.to_string().starts_with("cannot read vm.toml: "));
 //! ```
 
-use std::fmt;
 use std::path::Path;
 
 use crate::contracts::ContractError;
 
-/// A filesystem failure together with the path that failed.
-///
-/// [`fmt::Display`] renders `path: reason`, which is the exact suffix every
-/// caller-specific message uses (`cannot read …`, `cannot access …`,
-/// `log rotation failed for …`). The underlying [`std::io::Error`] stays
-/// reachable through [`std::error::Error::source`].
-#[derive(Debug)]
-pub struct IoError {
-    path: String,
-    source: std::io::Error,
-}
-
-impl IoError {
-    /// Wraps `source` with the printable form of `path`.
-    pub fn new(path: &Path, source: std::io::Error) -> Self {
-        Self {
-            path: path.display().to_string(),
-            source,
-        }
-    }
-
-    /// Returns the path exactly as it was formatted when the error was built.
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    /// Returns the underlying I/O failure.
-    pub fn source_error(&self) -> &std::io::Error {
-        &self.source
-    }
-}
-
-impl fmt::Display for IoError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}: {}", self.path, self.source)
-    }
-}
-
-impl std::error::Error for IoError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
-    }
-}
+pub use crate::contracts::IoError;
 
 /// Builds [`ContractError::Io`] with the printable form of `path`.
 pub fn io(path: &Path, source: std::io::Error) -> ContractError {
@@ -74,8 +34,10 @@ pub fn io(path: &Path, source: std::io::Error) -> ContractError {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
+    use crate::IoError;
+    use crate::error::io;
+    use std::path::Path;
     #[test]
     fn names_the_offending_path() {
         let error = io(

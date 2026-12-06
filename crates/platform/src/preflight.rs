@@ -75,6 +75,17 @@ pub enum Level {
     Blocker,
 }
 
+impl Level {
+    /// Stable lowercase label used in human and machine-readable reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warning => "warning",
+            Self::Blocker => "blocker",
+        }
+    }
+}
+
 /// One Pre-Flight result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -961,9 +972,22 @@ pub fn available_memory_mib() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::AudioInput;
+    use crate::CpuTopology;
+    use crate::GpuInput;
+    use crate::GpuSelection;
+    use crate::HostInput;
+    use crate::Level;
+    use crate::LinuxInput;
+    use crate::PreflightDoctor;
+    use crate::PreflightInput;
+    use crate::PreflightReport;
+    use crate::VulkanInput;
+    use crate::WhpxState;
+    use crate::preflight::desktop_check;
+    use crate::preflight::sound_check;
+    use crate::preflight::usb_check;
     use reims_core::contracts::{CpuVendor, HostOs};
-
-    use super::*;
 
     fn input(os: HostOs) -> PreflightInput {
         PreflightInput {

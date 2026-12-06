@@ -1,6 +1,32 @@
-//! Formatting helpers for captured child-process output (D4).
+//! Formatting helpers for captured child-process output (D4), plus the two
+//! process/file leaf helpers every host-probing module shares (D2): hiding
+//! the console of GUI-spawned children and parsing one-line host files.
+//! Keeping them here makes `output` the leaf both `host_facts` and
+//! `host_setup` may depend on without depending on each other.
 
-use std::process::Output;
+use std::path::Path;
+use std::process::{Command, Output};
+
+/// Hides the console for child processes started from a GUI application.
+pub(crate) fn no_console_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    // The parameter only matters for the Windows console flag above.
+    let _ = command;
+}
+
+/// Reads a one-line host file and parses its trimmed contents.
+///
+/// Missing files and unparseable values both mean "this fact is unknown", so
+/// callers keep their own default instead of failing the probe.
+pub(crate) fn read_trim_parse<T: std::str::FromStr>(path: impl AsRef<Path>) -> Option<T> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.trim().parse().ok()
+}
 
 fn text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     String::from_utf8_lossy(bytes)

@@ -22,7 +22,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use reims_core::contracts::{
     Channel, EngineIndex, EngineManifest, EngineRelease, HostOs, INDEX_SCHEMA_VERSION,
@@ -361,10 +364,54 @@ fn to_toml(value: &impl Serialize) -> String {
     toml::to_string(value).expect("contract fixtures serialize to TOML")
 }
 
+/// A reader that serves `data` and sets `cancel` while streaming, the way
+/// the UI cancels a download mid-body. The first copy loop iteration writes
+/// the chunk, the next one observes the flag and aborts.
+pub struct CancellingReader<'a> {
+    data: &'a [u8],
+    cancel: Arc<AtomicBool>,
+}
+
+impl<'a> CancellingReader<'a> {
+    /// Creates a reader over `data` that raises `cancel` after the first chunk.
+    pub fn new(data: &'a [u8], cancel: Arc<AtomicBool>) -> Self {
+        Self { data, cancel }
+    }
+}
+
+impl Read for CancellingReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.data.is_empty() {
+            return Ok(0);
+        }
+        let read = self.data.len().min(buffer.len());
+        buffer[..read].copy_from_slice(&self.data[..read]);
+        self.data = &self.data[read..];
+        // The UI sets this flag while the body is streaming.
+        self.cancel.store(true, Ordering::Relaxed);
+        Ok(read)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use reims_core::contracts::{VM_SCHEMA_VERSION, Validate, parse_json, parse_toml};
+    use crate::ENGINE_ID;
+    use crate::index;
+    use crate::index_json;
+    use crate::manifest;
+    use crate::manifest_json;
+    use crate::settings;
+    use crate::settings_toml;
+    use crate::sha256;
+    use crate::temp_root;
+    use crate::vm_config;
+    use crate::vm_toml;
+    use reims_core::contracts::{
+        Channel, EngineIndex, EngineManifest, Settings, VM_SCHEMA_VERSION, Validate, VmConfig,
+        parse_json, parse_toml,
+    };
+    use std::fs;
+    use std::path::Path;
 
     #[test]
     fn builders_produce_contracts_that_round_trip() {

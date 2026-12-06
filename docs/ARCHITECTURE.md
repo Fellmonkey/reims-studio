@@ -75,12 +75,12 @@ The guest bridge is an authenticated HTTP portal on loopback, reachable from the
 
 ## Diagnostics and safety
 
-- **Doctor** is the first setup step and also runs in the background on every launch once setup is done. It runs `reims_platform::preflight` plus real host probes from `host_facts.rs` (one PowerShell/WMI call on Windows, `/proc` and `/dev` probes on Linux) and offers inline fixes from `host_setup.rs`. Findings are re-run on demand; a stale result is not reused. The run never blocks navigation: Settings shows the last run, its verdict and a **Run host checks** button.
+- **Doctor** is the first setup step and also runs in the background on every launch once setup is done. It runs `reims_platform::preflight` plus real host probes from the `host_facts` module (one PowerShell/WMI call on Windows in `host_facts/windows.rs`, `/proc` and `/dev` probes on Linux in `host_facts/linux.rs`, Vulkan capability in `host_facts/vulkan.rs`) and offers inline fixes from `host_setup.rs`. Findings are re-run on demand; a stale result is not reused. The run never blocks navigation: Settings shows the last run, its verdict and a **Run host checks** button.
 - **Toasts** are animated, locally themed notifications owned by `ui/toast.rs`. They are non-blocking; the log buffer remains the durable record.
 - **Recovery checklist** is shown once, on the Configure step, right after the VM is created: erase the largest `QEMU HARDDISK Media` as APFS before reinstalling macOS. The wizard stays on Configure until the user presses **Continue to macOS installer**, so the steps are visible before the installer download starts.
 - **Headless checks** validate a portable folder without a display: `--check` verifies engine selection, manifest, OVMF pair and the rendered QEMU command; `--e2e` additionally re-hashes the engine archive. They are used by the e2e tests and release automation.
 
-The debug panel works over TCP QMP and unbuffered `stderr` and provides shutdown, reset, kill, screendump, USB hotplug, Safe Mode, GPU isolation and verbose boot. The log reader shows 72 deduplicated lines in a text block with pause and copy buttons; logs live in memory only and nothing is written to disk.
+The debug panel works over TCP QMP and unbuffered `stderr` and provides shutdown, reset, kill, screendump, USB hotplug, Safe Mode, GPU isolation and verbose boot. The log reader shows 72 deduplicated lines in a text block with pause and copy buttons; logs live in memory only and nothing is written to disk. The QMP client shared by the screen preview and suspend/resume — connection (Unix socket first, TCP fallback), greeting and reply framing — lives in `qmp.rs`; `screen.rs` and `suspend.rs` only send their own commands over it.
 
 After setup the shell has four labelled pages — **Virtual machine**, **Engine**, **Settings** and **About** — with Exit at the bottom of the rail. Rerunning the wizard is a Settings action, not a navigation entry. Icon-only controls use shadcn-iced tooltips (`bg-foreground`/`text-background`) so captions follow the active theme; theme switching uses sun/moon icon buttons.
 
@@ -94,14 +94,16 @@ Crash signatures: `SignatureCatalog` in `reims_core::contracts` describes a sign
 
 ## UI layer
 
-The GUI uses iced 0.14 with the `tiny-skia` renderer, `shadcn-iced` 0.3.1 components and no GPU usage.
+The GUI uses iced 0.14 with the `wgpu` renderer (selected at boot via `ICED_BACKEND`; the `tiny-skia` software backend stays compiled in as the automatic fallback) and `shadcn-iced` 0.3.1 components.
 
 Stateful `Component` is deprecated in iced 0.14, so the launcher does not build its own widgets. Instead:
 
 - Every screen is a pure function `fn(&Studio, &Theme) -> Element<'_, Message, Theme>`; there is no per-screen state and no `update` inside the UI.
-- All mutable state lives in `Studio`. `update` maps `Message` to a new state plus a `Task<Message>`, which keeps the reducer testable without a window.
-- Reuse comes from plain functions in `ui/widgets.rs` (for example `field`), `ui/theme.rs` (`card`, `badge`, `muted`, `primary`, icon actions, tokens) and `ui/telemetry.rs` (resource meters), not from custom widget types. `ui/toast.rs` is the one local widget wrapper, needed because the stock toast fades text forever under tiny-skia damage tracking.
-- Colors and spacing come from the shadcn tokens in `ui/theme.rs` so light and dark modes share one layout.
+- All mutable state lives in `Studio` (defined with `Message` in `state.rs`; startup and boot sequence in `boot.rs`). `update` (`actions/update.rs`) only routes a `Message` to its domain handler (`actions/update/<domain>.rs`, one scenario per function), mapping it to a new state plus a `Task<Message>`, which keeps the reducer testable without a window. `Studio` keeps only shell-level fields at the top level (portable root, stage, catalog selection, pending action, status/toasts/logs, cached `vm_config`); each domain's fields live in a named sub-state struct in `state.rs` (`form`, `vm`, `snapshots`, `suspend`, `preview`, `installer`, `engine_install`, `bridge`, `gpu`, `doctor`, `metrics`, `theme`, `update`, `tray`), so the macOS installer flow (`installer`) and engine-bundle installs (`engine_install`) stay visibly separate. The autoupdate candidate likewise has a single source of truth: it rides inside `UpdateState` — including `Failed`, which keeps it for Retry — instead of a mirrored field on `Studio`.
+- Reuse comes from plain functions in `ui/widgets.rs` (for example `field`), `ui/theme.rs` (`card`, `badge`, `muted`, `primary`, icon actions) and `ui/telemetry.rs` (resource meters), not from custom widget types. `ui/toast.rs` is the one local widget wrapper, needed because the stock toast fades text forever under damage tracking.
+- Colors and typography come from the shadcn tokens via `ui/theme.rs`, and spacing/size numbers from `ui/tokens.rs`, so light and dark modes share one layout. The shared element alias `Ui` lives in the leaf module `ui/element.rs`, so screens do not depend on the `ui` parent module to name the renderer type.
+
+Reducer and flow tests that need the full launcher state live in the test-only `flow_tests.rs` module, with shared fixtures (booted `Studio`, suspend record, cancelling reader) in `test_support.rs`; on-disk contract fixtures (`EngineManifest`, `EngineRelease`, `Settings`, `VmConfig`) come from the `reims-testkit` dev-dependency instead of hand-built literals. Downloads (engine archives and launcher updates alike) stream through the shared `http::copy_body` loop, which owns the progress counter and cancellation.
 
 The complete UI contract — stack, tokens, typography, layout rules, component
 inventory and verification expectations — is [UI_STYLE.md](UI_STYLE.md). A UI

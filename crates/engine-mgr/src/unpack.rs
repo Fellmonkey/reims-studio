@@ -122,7 +122,11 @@ pub fn unpack_tar_zst(archive: &Path, destination: &Path) -> Result<(), EngineEr
 mod tests {
     use std::io::Write as _;
 
-    use super::*;
+    use tar::EntryType;
+
+    use crate::EngineError;
+    use crate::unpack_tar_zst;
+    use std::path::Path;
 
     fn write_archive(
         path: &Path,

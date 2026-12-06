@@ -10,7 +10,9 @@ use reims_core::prelude::{
     Channel, EngineIndex, EngineManifest, HostOs, Settings as StudioSettings, Validate, VmConfig,
     load_json, load_toml,
 };
-use reims_engine_mgr::{check_ovmf_pair, engine_dir, select_release, verify_archive, vm_dir};
+use reims_engine_mgr::{
+    bundle_ovmf_code, check_ovmf_pair, engine_dir, select_release, verify_archive, vm_dir,
+};
 use reims_platform::{EngineAdapter, VmSpec};
 
 /// Result of a headless launcher check.
@@ -76,7 +78,7 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     // The VM's recorded engine is authoritative: the single cached index.json
     // only holds the last-refreshed channel, so selecting from it by the
     // settings channel fails after a channel refresh or an engine switch.
-    let recorded = crate::recorded_engine_id(portable_root, reims_engine_mgr::DEFAULT_VM);
+    let recorded = crate::catalog::recorded_engine_id(portable_root, reims_engine_mgr::DEFAULT_VM);
     let release = match &recorded {
         Some(engine_id) => index
             .engines
@@ -147,7 +149,7 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     }
 
     let variables = vm_dir(portable_root, reims_engine_mgr::DEFAULT_VM).join("OVMF_VARS.fd");
-    if let Some(code) = crate::bundle_ovmf_code(&bundle)
+    if let Some(code) = bundle_ovmf_code(&bundle)
         && variables.exists()
     {
         check_ovmf_pair(&code, &variables).map_err(|error| error.to_string())?;
@@ -192,8 +194,14 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use reims_core::prelude::EngineRelease;
+    use crate::cli::CheckReport;
+    use crate::cli::Mode;
+    use crate::cli::check;
+    use reims_core::prelude::Channel;
+    use reims_core::prelude::EngineIndex;
+    use reims_core::prelude::HostOs;
+    use reims_core::prelude::Settings as StudioSettings;
+    use reims_core::prelude::VmConfig;
 
     #[test]
     fn check_prefers_the_recorded_engine_over_the_settings_channel() {
@@ -217,22 +225,15 @@ mod tests {
 
         // The cached index only carries the last-refreshed (development)
         // channel, while settings still ask for master.
+        let mut release = reims_testkit::release();
+        release.engine_id = engine_id.clone();
+        release.os = host;
+        release.archive_sha256 = "0".repeat(64);
+        release.archive_size = 1;
+        release.url = String::from("https://example.invalid/engine.tar.zst");
         let index = EngineIndex {
             schema_version: 1,
-            engines: vec![EngineRelease {
-                engine_id: engine_id.clone(),
-                os: host,
-                channel: Channel::Development,
-                abi_version: 1,
-                archive_sha256: "0".repeat(64),
-                archive_size: 1,
-                url: String::from("https://example.invalid/engine.tar.zst"),
-                supported_macos_range: String::from("26.4+"),
-                changelog: None,
-                built_at: None,
-                source_revision: None,
-                qemu_revision: None,
-            }],
+            engines: vec![release],
         };
         std::fs::write(
             root.join("index.json"),
@@ -242,24 +243,17 @@ mod tests {
 
         let bundle = root.join("engines").join(&engine_id);
         std::fs::create_dir_all(&bundle).expect("bundle dir");
-        let manifest = EngineManifest {
-            schema_version: reims_core::contracts::MANIFEST_SCHEMA_VERSION,
-            abi_version: 1,
-            engine_id: engine_id.clone(),
-            os: host,
-            channel: Channel::Development,
-            source_revision: String::from("abc"),
-            qemu_revision: String::from("def"),
-            rom_filename: String::from("ReimsGraphics.rom"),
-            video_prop_name: None,
-            ovmf_code_size: 4_194_304,
-            supported_macos_range: String::from("26.4+"),
-            va_driver_name: None,
-            va_drivers_relpath: None,
-            files: BTreeMap::new(),
-            guest_kexts: Vec::new(),
-            capabilities: Vec::new(),
-        };
+        let mut manifest = reims_testkit::manifest();
+        manifest.engine_id = engine_id.clone();
+        manifest.os = host;
+        manifest.source_revision = String::from("abc");
+        manifest.qemu_revision = String::from("def");
+        manifest.video_prop_name = None;
+        manifest.ovmf_code_size = 4_194_304;
+        manifest.va_driver_name = None;
+        manifest.va_drivers_relpath = None;
+        manifest.files = BTreeMap::new();
+        manifest.guest_kexts = Vec::new();
         std::fs::write(
             bundle.join("manifest.json"),
             serde_json::to_string(&manifest).expect("manifest json"),

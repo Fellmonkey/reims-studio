@@ -4,7 +4,7 @@
 //! A sibling temporary file plus `rename` makes the update all-or-nothing.
 
 use std::io::{Error, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, AppResult};
 
@@ -38,9 +38,17 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> 
     Ok(())
 }
 
+/// The portable root: `$REIMS_STUDIO_PORTABLE_DIR` when set (see
+/// [`crate::constants::PORTABLE_DIR_ENV`]), otherwise the current directory.
+pub(crate) fn portable_root() -> PathBuf {
+    std::env::var_os(crate::constants::PORTABLE_DIR_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::fsutil::write_atomic;
 
     #[test]
     fn replaces_contents_and_leaves_no_temporary_file() {

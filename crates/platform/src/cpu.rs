@@ -182,7 +182,7 @@ pub fn tune_qemu_process(pid: u32, vcpus: usize) -> Result<String, String> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows_impl {
-    use super::*;
+    use crate::CpuTopology;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::SystemInformation::{
         GetLogicalProcessorInformationEx, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
@@ -466,7 +466,7 @@ impl CpuTopology {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{AffinityMode, AffinityPlan, CpuTopology};
 
     fn hybrid(p_threads: usize, e_threads: usize, lpe_threads: usize) -> CpuTopology {
         let p_mask = (1u64 << p_threads) - 1;

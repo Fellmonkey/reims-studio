@@ -6,7 +6,7 @@
 //! from the app theme, so the toast text stays readable while it animates.
 
 use crate::Message;
-use crate::ui::load::Load;
+use crate::state::Load;
 use crate::ui::tokens;
 use iced::advanced::layout::Layout;
 use iced::advanced::widget::{Tree, Widget, tree};
@@ -477,7 +477,11 @@ pub fn toaster<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::Kind;
+    use crate::state::Load;
+    use crate::ui::toast::Store;
+    use crate::ui::toast::duration;
+    use crate::ui::toast::ease;
 
     #[test]
     fn duration_depends_on_kind() {

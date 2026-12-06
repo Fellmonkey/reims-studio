@@ -79,7 +79,11 @@ it in the same pull request.
 
 - Every screen is a pure function `fn(&Studio, &Theme) -> Element<'_, Message,
   Theme>`; there is no per-screen state and no `update` inside the UI. All
-  mutable state lives in `Studio`; `update` maps `Message` to state plus a
+  mutable state lives in `Studio`, grouped into named domain sub-states in
+  `state.rs` (`form`, `vm`, `snapshots`, `suspend`, `preview`, `installer`,
+  `engine_install`, `bridge`, `gpu`, `doctor`, `metrics`, `theme`, `update`,
+  `tray`) under a small set of shell-level fields — screens read the group
+  they render, not loose flags. `update` maps `Message` to state plus a
   `Task`, which keeps the reducer testable without a window.
 - Module layout: `ui/mod.rs` (shell, theme wiring, view dispatch),
   `ui/screens/**` (one module per screen), `ui/widgets.rs`, `ui/theme.rs`,

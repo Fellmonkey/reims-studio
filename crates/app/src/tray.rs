@@ -75,30 +75,30 @@ pub(crate) enum TrayEvent {
 /// Start. Any suspend/resume migration in flight (`suspend_busy`)
 /// disables the action.
 pub(crate) fn tray_menu_model(studio: &Studio) -> Vec<TrayItem> {
-    let vm_action = if studio.suspended.is_some() {
+    let vm_action = if studio.suspend.info.is_some() {
         TrayItem::VmAction {
             label: "Resume VM",
-            enabled: !studio.suspend_busy,
+            enabled: !studio.suspend.busy,
             message: Message::ResumeVm,
         }
-    } else if studio.vm_launched {
-        if studio.suspend_supported {
+    } else if studio.vm.launched {
+        if studio.suspend.supported {
             TrayItem::VmAction {
                 label: "Suspend VM",
-                enabled: !studio.suspend_busy,
+                enabled: !studio.suspend.busy,
                 message: Message::SuspendVm,
             }
         } else {
             TrayItem::VmAction {
                 label: "Stop VM",
-                enabled: !studio.suspend_busy,
+                enabled: !studio.suspend.busy,
                 message: Message::StopVm,
             }
         }
     } else {
         TrayItem::VmAction {
             label: "Start VM",
-            enabled: !studio.suspend_busy,
+            enabled: !studio.suspend.busy,
             message: Message::StartVm,
         }
     };
@@ -504,36 +504,29 @@ mod platform {
     }
 }
 
+/// Restores and focuses the main window from the tray: un-minimize first
+/// (focus does not take while minimized), then gain focus. Tasks are
+/// chained, not batched, so the order is guaranteed.
+pub(crate) fn tray_open_task() -> iced::Task<Message> {
+    iced::window::latest().then(|id| match id {
+        Some(id) => {
+            iced::window::minimize::<()>(id, false).then(move |()| iced::window::gain_focus(id))
+        }
+        None => iced::Task::none(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::app_flow::boot_with_root;
-
-    /// A booted studio on a live temp root, with the temp dir kept alive.
-    fn test_studio() -> (tempfile::TempDir, Studio) {
-        let directory = tempfile::tempdir().expect("temp dir");
-        let studio = boot_with_root(directory.path());
-        (directory, studio)
-    }
-
-    /// A dummy suspended-VM record for `studio`.
-    fn suspended_info(studio: &Studio) -> crate::suspend::SuspendInfo {
-        crate::suspend::SuspendInfo {
-            schema_version: 1,
-            vm_name: studio.vm_name.clone(),
-            ram_mib: 8192,
-            vcpus: 4,
-            resolution: String::from("1920x1080"),
-            graphics: String::from("Reims"),
-            disk_bus: String::from("Nvme"),
-            config_hash: String::from("hash"),
-            engine_id: String::new(),
-            qemu_revision: String::new(),
-            media: vec![String::from("C:/vm/disk.qcow2")],
-            created_at_unix: 1_700_000_000,
-            vmstate_size: 42,
-        }
-    }
+    use crate::Message;
+    use crate::test_support::{suspended_info, test_studio};
+    use crate::tray::TRAY_ICON_SIZE;
+    use crate::tray::TrayEvent;
+    use crate::tray::TrayItem;
+    use crate::tray::message_for_tray_event;
+    use crate::tray::tray_icon_rgba;
+    use crate::tray::tray_menu_model;
+    use crate::tray::tray_menu_signature;
 
     /// The single VM action of a model, with its label/enabled/message.
     fn vm_action(items: &[TrayItem]) -> (&'static str, bool, &Message) {
@@ -569,8 +562,8 @@ mod tests {
     #[test]
     fn tray_menu_model_running_vm_with_suspend_offers_suspend_vm() {
         let (_directory, mut studio) = test_studio();
-        studio.vm_launched = true;
-        studio.suspend_supported = true;
+        studio.vm.launched = true;
+        studio.suspend.supported = true;
         let items = tray_menu_model(&studio);
         assert_frame(&items);
         let (label, enabled, message) = vm_action(&items);
@@ -582,8 +575,8 @@ mod tests {
     #[test]
     fn tray_menu_model_running_vm_without_suspend_offers_stop_vm() {
         let (_directory, mut studio) = test_studio();
-        studio.vm_launched = true;
-        studio.suspend_supported = false;
+        studio.vm.launched = true;
+        studio.suspend.supported = false;
         let items = tray_menu_model(&studio);
         assert_frame(&items);
         let (label, enabled, message) = vm_action(&items);
@@ -595,7 +588,7 @@ mod tests {
     #[test]
     fn tray_menu_model_suspended_vm_offers_resume_vm() {
         let (_directory, mut studio) = test_studio();
-        studio.suspended = Some(suspended_info(&studio));
+        studio.suspend.info = Some(suspended_info(&studio));
         let items = tray_menu_model(&studio);
         assert_frame(&items);
         let (label, enabled, message) = vm_action(&items);
@@ -608,9 +601,9 @@ mod tests {
     fn tray_menu_model_busy_migration_disables_the_vm_action() {
         let (_directory, mut studio) = test_studio();
         // Suspend in flight while the VM is still launched.
-        studio.vm_launched = true;
-        studio.suspend_supported = true;
-        studio.suspend_busy = true;
+        studio.vm.launched = true;
+        studio.suspend.supported = true;
+        studio.suspend.busy = true;
         let items = tray_menu_model(&studio);
         let (label, enabled, message) = vm_action(&items);
         assert_eq!(label, "Suspend VM");
@@ -618,8 +611,8 @@ mod tests {
         assert!(matches!(message, Message::SuspendVm));
 
         // Resume in flight for a suspended VM.
-        studio.vm_launched = false;
-        studio.suspended = Some(suspended_info(&studio));
+        studio.vm.launched = false;
+        studio.suspend.info = Some(suspended_info(&studio));
         let items = tray_menu_model(&studio);
         let (label, enabled, message) = vm_action(&items);
         assert_eq!(label, "Resume VM");
@@ -627,9 +620,9 @@ mod tests {
         assert!(matches!(message, Message::ResumeVm));
 
         // And a busy stop is disabled too: stopping mid-migration is unsafe.
-        studio.suspended = None;
-        studio.vm_launched = true;
-        studio.suspend_supported = false;
+        studio.suspend.info = None;
+        studio.vm.launched = true;
+        studio.suspend.supported = false;
         let items = tray_menu_model(&studio);
         let (label, enabled, message) = vm_action(&items);
         assert_eq!(label, "Stop VM");
@@ -643,21 +636,21 @@ mod tests {
         let stopped = tray_menu_signature(&tray_menu_model(&studio));
         assert_eq!(stopped, tray_menu_signature(&tray_menu_model(&studio)));
 
-        studio.vm_launched = true;
+        studio.vm.launched = true;
         let running = tray_menu_signature(&tray_menu_model(&studio));
         assert_ne!(stopped, running, "Stop label differs from Start");
 
-        studio.suspend_supported = true;
+        studio.suspend.supported = true;
         let suspending = tray_menu_signature(&tray_menu_model(&studio));
         assert_ne!(running, suspending, "Suspend label differs from Stop");
 
-        studio.suspend_busy = true;
+        studio.suspend.busy = true;
         let busy = tray_menu_signature(&tray_menu_model(&studio));
         assert_ne!(suspending, busy, "disabling the action changes it");
 
-        studio.vm_launched = false;
-        studio.suspend_busy = false;
-        studio.suspended = Some(suspended_info(&studio));
+        studio.vm.launched = false;
+        studio.suspend.busy = false;
+        studio.suspend.info = Some(suspended_info(&studio));
         let suspended = tray_menu_signature(&tray_menu_model(&studio));
         assert_ne!(stopped, suspended, "Resume label differs from Start");
         assert_ne!(suspending, suspended);
@@ -679,27 +672,27 @@ mod tests {
             Some(Message::StartVm)
         ));
 
-        studio.vm_launched = true;
+        studio.vm.launched = true;
         assert!(matches!(
             message_for_tray_event(&studio, TrayEvent::VmAction),
             Some(Message::StopVm)
         ));
 
-        studio.suspend_supported = true;
+        studio.suspend.supported = true;
         assert!(matches!(
             message_for_tray_event(&studio, TrayEvent::VmAction),
             Some(Message::SuspendVm)
         ));
 
-        studio.suspended = Some(suspended_info(&studio));
-        studio.vm_launched = false;
+        studio.suspend.info = Some(suspended_info(&studio));
+        studio.vm.launched = false;
         assert!(matches!(
             message_for_tray_event(&studio, TrayEvent::VmAction),
             Some(Message::ResumeVm)
         ));
 
         // A stale click while a migration runs maps to nothing.
-        studio.suspend_busy = true;
+        studio.suspend.busy = true;
         assert!(message_for_tray_event(&studio, TrayEvent::VmAction).is_none());
     }
 

@@ -1,0 +1,563 @@
+//! Application startup: CLI/GUI entry points, settings bootstrap and boot state construction.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+use crate::CatalogState;
+use crate::DEFAULT_RAM_MIB;
+use crate::InstallerKind;
+use crate::InstallerState;
+use crate::Message;
+use crate::SetupStep;
+use crate::Stage;
+use crate::Studio;
+use crate::adopted_vm_started_at;
+use crate::catalog;
+use crate::cli;
+use crate::cli_cmd;
+use crate::console;
+use crate::constants;
+use crate::engine_supports_suspend;
+use crate::fsutil;
+use crate::fsutil::portable_root;
+use crate::load_vm_config;
+use crate::pipe_server;
+use crate::run_doctor;
+use crate::start_bridge;
+use crate::state::Load;
+use crate::state::{
+    BridgeUiState, DoctorUiState, EngineInstallState, GpuUiState, InstallerUiState, MetricsState,
+    PreviewState, SnapshotUiState, SuspendUiState, ThemeState, TrayState, UpdateUiState,
+    VmFormState, VmRuntimeState,
+};
+use crate::suspend;
+use crate::tray;
+use crate::ui;
+use crate::ui::theme::Notice;
+use crate::ui::toast::Store;
+use crate::update;
+
+use crate::update_check;
+use iced::Size;
+use iced::Subscription;
+use iced::Task;
+use reims_core::prelude::HostOs;
+use reims_core::prelude::LogBuffer;
+use reims_core::prelude::Settings as StudioSettings;
+use reims_core::prelude::load_toml;
+use reims_engine_mgr::DEFAULT_VM;
+use shadcn_iced::prelude::ApplicationExt;
+
+/// Starts the launcher with the command line it was given.
+///
+/// `--check` and `--e2e` run the headless engine checks; `--help` prints the
+/// usage; no arguments open the GUI. The Windows binary is a thin wrapper
+/// around this entry point.
+///
+/// # Errors
+///
+/// Returns the iced error when the event loop cannot start. Headless failures
+/// exit the process directly so scripts can rely on the exit code.
+///
+/// # Panics
+///
+/// Panics only if iced itself panics while creating the window.
+pub fn run() -> iced::Result {
+    let mut arguments = std::env::args().skip(1);
+    match arguments.next().as_deref() {
+        Some("--check") => {
+            console::attach_for_cli();
+            return headless("--check", cli::Mode::Check);
+        }
+        Some("--e2e") => {
+            console::attach_for_cli();
+            return headless("--e2e", cli::Mode::Install);
+        }
+        Some("--cli") => {
+            console::attach_for_cli();
+            let rest: Vec<String> = arguments.collect();
+            std::process::exit(cli_cmd::run_cli(&rest));
+        }
+        Some("--help") | Some("-h") => {
+            console::attach_for_cli();
+            println!("Usage: reims-studio [--cli <command> | --check | --e2e | --help]");
+            println!("  --cli    headless commands: doctor, runtime, vm, installer,");
+            println!("           snapshot, compact, shot, qmp, update (--cli help)");
+            println!("  --check  verify that a built engine is visible to the launcher");
+            println!("  --e2e    also verify the engine archive SHA256");
+            return Ok(());
+        }
+        Some(other) => {
+            console::attach_for_cli();
+            eprintln!("Unknown option: {other}");
+            eprintln!("Usage: reims-studio [--cli <command> | --check | --e2e | --help]");
+            std::process::exit(2);
+        }
+        None => {
+            // Single-instance handoff: a second GUI launch just asks the
+            // running instance to come forward instead of opening twice.
+            if pipe_server::try_focus_existing(&portable_root()) {
+                return Ok(());
+            }
+        }
+    }
+    launch_gui()
+}
+
+pub(crate) fn headless(mode: &str, check: cli::Mode) -> iced::Result {
+    match cli::check(&portable_root(), check) {
+        Ok(report) => {
+            println!("{report}");
+            println!("{mode}: OK");
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("{mode}: FAIL: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+pub(crate) fn launch_gui() -> iced::Result {
+    // SAFETY: this runs once on the main thread before iced creates any window
+    // or executor thread, so no concurrent reader can observe the change.
+    // GPU rendering (wgpu) keeps scrolling at the display refresh rate; the
+    // software tiny-skia backend stays compiled in as the automatic
+    // fallback when no GPU adapter initializes.
+    unsafe { std::env::set_var("ICED_BACKEND", "wgpu") };
+    iced::application(boot, update, ui::view)
+        .title(|_: &Studio| String::from("Reims Studio"))
+        .theme(|state: &Studio| state.theme.theme.clone())
+        .window(window_settings())
+        .subscription(subscription)
+        .shadcn_iced()
+        .run()
+}
+
+pub(crate) fn window_settings() -> iced::window::Settings {
+    let mut settings = iced::window::Settings {
+        size: Size::new(1120.0, 760.0),
+        // Close requests are delivered to the subscription instead of
+        // exiting here, so `Message::WindowCloseRequested` can minimize
+        // to the tray when the preference is on (and exit for real when
+        // it is off). True window hiding is not offered by iced 0.14;
+        // minimizing to the taskbar/tray is the shipped behaviour.
+        exit_on_close_request: false,
+        ..iced::window::Settings::default()
+    };
+    if let Ok(icon) = app_icon() {
+        settings.icon = Some(icon);
+    }
+    settings
+}
+
+/// The brand icon for the window, decoded from the embedded PNG.
+///
+/// The icon is applied at runtime instead of link-time resources, so the same
+/// binary carries it on every platform without touching `rc.exe`. 256 pixels is
+/// the ceiling worth embedding: Windows scales it down for the title bar and
+/// the taskbar, and a bigger source only costs memory once decoded.
+pub(crate) fn app_icon() -> Result<iced::window::Icon, String> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/reims-studio.png");
+    iced::window::icon::from_file_data(ICON_PNG, None).map_err(|error| format!("{error:?}"))
+}
+
+/// Loads settings, creating a valid default file on first launch.
+///
+/// A corrupt file is preserved as `settings.toml.bak` instead of being
+/// silently overwritten, and the caller is told about it.
+pub(crate) fn bootstrap_settings(root: &Path) -> (StudioSettings, Option<Notice>) {
+    let path = root.join("settings.toml");
+    if path.exists() {
+        match load_toml::<StudioSettings>(&path) {
+            Ok(settings) => return (settings, None),
+            Err(_) => {
+                let backup = root.join("settings.toml.bak");
+                // Best effort: even when the backup cannot be kept, the file is
+                // recreated below, so the warning text stays truthful enough.
+                let _ = std::fs::rename(&path, &backup);
+                let settings = StudioSettings::for_host(HostOs::current());
+                if let Err(error) = fsutil::write_toml(&path, &settings) {
+                    return (
+                        settings,
+                        Some(Notice::error(format!(
+                            "settings.toml could not be recreated: {error}"
+                        ))),
+                    );
+                }
+                return (
+                    settings,
+                    Some(Notice::warning(format!(
+                        "settings.toml was invalid; backup kept at {}",
+                        backup.display()
+                    ))),
+                );
+            }
+        }
+    }
+    let settings = StudioSettings::for_host(HostOs::current());
+    if let Some(parent) = path.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        return (
+            settings,
+            Some(Notice::error(format!(
+                "portable folder unavailable: {error}"
+            ))),
+        );
+    }
+    match fsutil::write_toml(&path, &settings) {
+        Ok(()) => (settings, None),
+        Err(error) => (
+            settings,
+            Some(Notice::error(format!("settings.toml not written: {error}"))),
+        ),
+    }
+}
+
+pub(crate) fn boot() -> (Studio, Task<Message>) {
+    let root = portable_root();
+    let (settings, notice) = bootstrap_settings(&root);
+    let (mut studio, task) = boot_from(root, settings, notice);
+    // System tray, created on this (the future event-loop) thread before
+    // the window opens. Failure is silent: no tray icon appears, while
+    // the close-to-tray preference still minimizes to the taskbar.
+    // Tests go through `boot_from` directly and never create a real tray.
+    let tray_model = tray::tray_menu_model(&studio);
+    studio.tray.available = tray::init_tray(&tray_model);
+    if studio.tray.available {
+        studio.tray.menu_signature = tray::tray_menu_signature(&tray_model);
+    }
+    // Single-instance pipe: `--cli` invocations and second GUI launches
+    // hand off to this instance instead of competing with it. A bind
+    // failure just means no handoff channel (commands still run direct).
+    let pipe_root = studio.portable_root.clone();
+    let _ = pipe_server::serve(pipe_root, studio.tray.pipe_focus.clone());
+    // Host checks run on every launch, off the UI thread. The window opens
+    // immediately; the settings card reports progress and the result.
+    let doctor = if studio.stage == Stage::Dashboard {
+        run_doctor(&mut studio)
+    } else {
+        Task::none()
+    };
+    let snapshots = if studio.stage == Stage::Dashboard {
+        crate::actions::list_snapshots_task(&mut studio)
+    } else {
+        Task::none()
+    };
+    // An adopted VM (launcher restarted mid-run) gets its guest bridge back
+    // immediately instead of waiting for the next manual start.
+    let bridge = if studio.vm.launched {
+        start_bridge(&mut studio)
+    } else {
+        Task::none()
+    };
+    (studio, Task::batch([task, doctor, snapshots, bridge]))
+}
+
+/// Builds initial state from explicit inputs so tests never write to the repo.
+pub(crate) fn boot_from(
+    portable_root: PathBuf,
+    settings: StudioSettings,
+    settings_notice: Option<Notice>,
+) -> (Studio, Task<Message>) {
+    let sentinel = portable_root.join("ui_booting.flag");
+    if let Some(parent) = sentinel.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        // Diagnostic marker only: the timer clears it, and a failed write just
+        // means there is nothing to clear.
+        let _ = std::fs::write(&sentinel, b"booting");
+    }
+    let setup_done = portable_root.join("setup_done.flag").exists();
+    let bridge_token = format!("{:032x}", rand::random::<u128>());
+    let mut logs = LogBuffer::new(256);
+    logs.push(format!(
+        "Reims Studio started on {}",
+        std::env::var("ICED_BACKEND").unwrap_or_else(|_| String::from("default"))
+    ));
+    logs.push(format!("engine channel: {}", settings.channel));
+    if settings_notice.is_none() {
+        logs.push("default settings.toml is present");
+    }
+    if let Some(notice) = &settings_notice {
+        logs.push(notice.text.clone());
+    }
+    let (engines, catalog_state, status) = match catalog::load(&portable_root.join("index.json")) {
+        Ok(list) => {
+            logs.push(format!("{} engine build(s) available locally", list.len()));
+            let state = if list.is_empty() {
+                CatalogState::Empty
+            } else {
+                CatalogState::Cached
+            };
+            (list, state, Notice::info("Local engine catalog loaded."))
+        }
+        Err(error) => {
+            logs.push(format!("local catalog unavailable: {error}"));
+            (
+                Vec::new(),
+                CatalogState::Empty,
+                Notice::info("No local catalog yet. Choose an engine to download it."),
+            )
+        }
+    };
+    // Prefer a build whose bundle is already unpacked so the first launch
+    // starts with a usable engine when one is present on disk.
+    let selected_engine =
+        catalog::preferred_engine_index(&engines, &portable_root, settings.channel);
+    let installed_engine_id =
+        catalog::installed_engine_id(&portable_root, settings.channel, &engines);
+    let status = settings_notice.unwrap_or(status);
+    let prefs = ui::load_ui_prefs(&portable_root);
+    let mode = prefs.mode;
+    let ui_theme = ui::theme_for(&prefs);
+    let vm_config = load_vm_config(&portable_root, DEFAULT_VM);
+    // An installer already attached to the VM is ready on boot. Deriving the
+    // badge from the stored VM state instead of leaving it Idle keeps the
+    // dashboard honest for an existing, prepared machine.
+    let installer = if vm_config
+        .as_ref()
+        .is_some_and(|config| config.installer_attached)
+    {
+        InstallerState::Ready
+    } else {
+        InstallerState::Idle
+    };
+    let suspend_supported = installed_engine_id
+        .as_deref()
+        .is_some_and(|engine_id| engine_supports_suspend(&portable_root, engine_id));
+    // A sealed suspend pair survives launcher restarts. An unreadable record
+    // still counts as present so it can be discarded explicitly instead of
+    // being silently ignored by a fresh start.
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(&portable_root, DEFAULT_VM);
+    // A QEMU that outlived the launcher (closed mid-run, crash) is adopted:
+    // the pidfile plus the OS process creation time restore the running
+    // state and the real uptime instead of claiming the VM is stopped.
+    let adopted_started_at = adopted_vm_started_at(&ctl_dir);
+    let suspended = if adopted_started_at.is_some() {
+        None
+    } else {
+        suspend::read_suspend_info(&ctl_dir).or_else(|| {
+            suspend::has_suspend_state(&ctl_dir).then(|| suspend::SuspendInfo {
+                schema_version: 0,
+                vm_name: String::from(DEFAULT_VM),
+                ram_mib: 0,
+                vcpus: 0,
+                resolution: String::new(),
+                graphics: String::new(),
+                disk_bus: String::new(),
+                config_hash: String::new(),
+                engine_id: String::new(),
+                qemu_revision: String::new(),
+                media: Vec::new(),
+                created_at_unix: 0,
+                vmstate_size: 0,
+            })
+        })
+    };
+    (
+        Studio {
+            portable_root,
+            sentinel,
+            ticks: 0,
+            booted_at: std::time::Instant::now(),
+            channel: settings.channel,
+            bridge_token,
+            stage: if setup_done {
+                Stage::Dashboard
+            } else {
+                Stage::Setup(SetupStep::Welcome)
+            },
+            engines,
+            selected_engine,
+            catalog_state,
+            pending_action: None,
+            last_action: None,
+            installed_engine_id,
+            vm_name: String::from(DEFAULT_VM),
+            status,
+            toasts: Store::default(),
+            logs,
+            log_page: 0,
+            paused: false,
+            show_logs: false,
+            vm_config,
+            form: VmFormState {
+                macos_version: String::from("26.4"),
+                ram: DEFAULT_RAM_MIB.to_string(),
+                vcpus: String::from("4"),
+                resolution: String::from("1920x1080"),
+                bridge_port: settings.bridge_port.to_string(),
+                qmp_port: settings.qmp_port.to_string(),
+                post_install_applied: false,
+                vm_created: false,
+                modal: None,
+            },
+            vm: VmRuntimeState {
+                launched: adopted_started_at.is_some(),
+                launch_error: None,
+                status: None,
+                started_at: adopted_started_at,
+                liveness_misses: 0,
+                #[cfg(test)]
+                liveness_override: None,
+            },
+            snapshots: SnapshotUiState {
+                list: Load::Idle,
+                name: String::new(),
+                confirm: None,
+                start_confirm_installer: false,
+                busy: false,
+                compacting: false,
+                compact_progress: Arc::new(AtomicU64::new(0)),
+            },
+            suspend: SuspendUiState {
+                info: suspended,
+                busy: false,
+                progress: Arc::new(AtomicU64::new(0)),
+                supported: suspend_supported,
+            },
+            preview: PreviewState {
+                frame: None,
+                busy: false,
+                error: None,
+            },
+            installer: InstallerUiState {
+                state: installer,
+                kind: InstallerKind::Online,
+                source: String::new(),
+                done: Arc::new(AtomicU64::new(0)),
+                total: Arc::new(AtomicU64::new(0)),
+                progress: 0,
+                progress_total: 0,
+            },
+            engine_install: EngineInstallState {
+                installing: false,
+                failed: false,
+                cancel: Arc::new(AtomicBool::new(false)),
+                counter: Arc::new(AtomicU64::new(0)),
+                downloaded: 0,
+                total: 0,
+            },
+            bridge: BridgeUiState {
+                stop: None,
+                healthy: false,
+                health_pending: false,
+                clipboard_local: String::new(),
+                clipboard_remote: String::new(),
+                clipboard_pending: false,
+                restart_pending: false,
+                restart_confirm: false,
+            },
+            gpu: GpuUiState {
+                select: settings.gpu_select.clone(),
+                gpus: Vec::new(),
+                auto_choice: None,
+                probe_ok: false,
+            },
+            doctor: DoctorUiState {
+                report: None,
+                warning_signature: None,
+                ran_at: None,
+                busy: false,
+                fixes: Vec::new(),
+                fix_busy: false,
+                fix_all_pending: false,
+                whpx_pending_reboot: false,
+            },
+            metrics: MetricsState {
+                host_available_mib: None,
+                cpu_logical: 0,
+                cpu_physical: 0,
+                screen_native: None,
+                host: None,
+                busy: false,
+                vm: None,
+                vm_busy: false,
+            },
+            theme: ThemeState {
+                mode,
+                theme: ui_theme,
+                base: prefs.base,
+                accent: prefs.accent,
+                radius: prefs.radius,
+                follow_system: prefs.follow_system,
+            },
+            update: UpdateUiState {
+                state: update_check::UpdateState::Idle,
+                card_open: false,
+                dismissed_version: None,
+                last_check: None,
+                check_pending: false,
+                autoupdate: prefs.autoupdate,
+                downloaded: Arc::new(AtomicU64::new(0)),
+                total: Arc::new(AtomicU64::new(0)),
+                speed: Arc::new(AtomicU64::new(0)),
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+            tray: TrayState {
+                minimize: prefs.tray_minimize,
+                menu_signature: String::new(),
+                available: false,
+                pipe_focus: Arc::new(AtomicBool::new(false)),
+            },
+        },
+        Task::none(),
+    )
+}
+
+/// Whether the toast store currently wants ~60 fps redraws.
+///
+/// Kept separate from [`subscription`] so the rule is testable without an iced
+/// runtime: animation frames are only useful while a spinner is on screen.
+pub(crate) fn animation_frames_needed(store: &Store) -> bool {
+    store.needs_animation()
+}
+
+/// Whether periodic work needs the fast (250 ms) tick right now.
+///
+/// Every tick rebuilds the whole view and, on the tiny-skia software
+/// renderer, re-rasters the entire window — at 4 fps idle that measurably
+/// janks scrolling and burns CPU for nothing. While the VM runs (clipboard
+/// sync, live meters, preview) or any progress is in flight the fast tick
+/// stays; otherwise the tick relaxes to one second and the periodic gates
+/// in the tick handler divide by a smaller factor to keep their cadence.
+pub(crate) fn needs_fast_tick(studio: &Studio) -> bool {
+    studio.vm.launched
+        || studio.engine_install.installing
+        || matches!(studio.installer.state, InstallerState::Downloading(_))
+        || studio.suspend.busy
+        || studio.snapshots.compacting
+        || studio.update.state.is_downloading()
+        || studio.pending_action.is_some()
+}
+
+pub(crate) fn subscription(studio: &Studio) -> Subscription<Message> {
+    // The tick drives toast expiry and live progress. Its cadence adapts:
+    // fast while anything is live, relaxed while idle (see needs_fast_tick).
+    let interval = if needs_fast_tick(studio) {
+        constants::TICK
+    } else {
+        std::time::Duration::from_secs(1)
+    };
+    let tick = iced::time::every(interval).map(|_| Message::Tick);
+    // Files dropped on the window land in the guest's shared folder.
+    let drops = iced::window::events().filter_map(|(_id, event)| match event {
+        iced::window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
+        _ => None,
+    });
+    // The window closes only through this message (see `window_settings`):
+    // the handler minimizes to the tray or exits for real.
+    let closes = iced::window::close_requests().map(Message::WindowCloseRequested);
+    let mut subscriptions = vec![tick, drops, closes];
+    // ~60 fps: the toast's canvas spinner follows these full redraws, so the
+    // stream only exists while a toast actually animates — or while the
+    // update card's progress ring is downloading.
+    if animation_frames_needed(&studio.toasts) || studio.update.state.is_downloading() {
+        subscriptions
+            .push(iced::time::every(constants::ANIMATION_TICK).map(|_| Message::AnimationTick));
+    }
+    Subscription::batch(subscriptions)
+}

@@ -1,0 +1,311 @@
+//! Real host probes for the Doctor step. The previous launcher assumed most
+//! of these facts (one GPU, Intel CPU, WHPX active), which made its verdict
+//! reassuring but meaningless. Everything here is best-effort: a probe that
+//! cannot run says so instead of guessing.
+//!
+//! On Windows all WMI queries are issued in one PowerShell process: starting
+//! PowerShell nine times made a Doctor run take fourteen seconds.
+
+use std::path::Path;
+use std::process::Command;
+
+use reims_core::prelude::{CpuVendor, HostOs};
+use reims_platform::WhpxState;
+
+use crate::output::read_trim_parse;
+
+mod linux;
+mod vulkan;
+mod windows;
+
+use linux::{cpu_vendor_from_proc, filesystem, linux_cpu_counts, linux_screen_resolution};
+use vulkan::{direct_vulkan_probe, vulkan_probe};
+use windows::{WinFacts, windows_facts};
+
+/// Upstream's USB passthrough udev rule; `host_setup` writes it verbatim.
+pub(crate) const UDEV_RULE: &str = "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{bDeviceClass}!=\"09\", GROUP=\"kvm\", MODE=\"0664\", TAG+=\"uaccess\"";
+/// Where upstream's USB passthrough rule lives.
+pub(crate) const UDEV_FILE: &str = "/etc/udev/rules.d/70-reims-ctl-usb.rules";
+/// Sysfs switch the `lru_gen` min_ttl fix writes; also used by `host_setup`
+/// to build that fix's command.
+pub(crate) const MIN_TTL_FILE: &str = "/sys/kernel/mm/lru_gen/min_ttl_ms";
+
+/// Whether upstream's USB passthrough rule is installed.
+pub(crate) fn udev_rule_present() -> bool {
+    std::fs::read_to_string(UDEV_FILE)
+        .is_ok_and(|text| text.lines().any(|line| line.trim() == UDEV_RULE))
+}
+
+/// The name of the node's owning group, for the Doctor's /dev/udmabuf hint.
+pub(crate) fn group_name(meta: &std::fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let gid = meta.gid().to_string();
+        std::fs::read_to_string("/etc/group")
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let mut fields = line.split(':');
+                    let name = fields.next()?;
+                    fields.next()?;
+                    (fields.next()? == gid).then(|| name.to_owned())
+                })
+            })
+            .or(Some(gid))
+    }
+    #[cfg(not(unix))]
+    {
+        // No gid is exposed on this host, and callers treat `None` as unknown.
+        let _ = meta;
+        None
+    }
+}
+
+/// What could be learned about this host by reading its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Facts {
+    /// Filesystem label of the portable folder.
+    pub filesystem: String,
+    /// CPU vendor, or AMD when the host does not say.
+    pub cpu_vendor: CpuVendor,
+    /// Whether this process runs with administrator/root rights.
+    pub elevated: bool,
+    /// Windows Hypervisor Platform state (meaningless on other hosts).
+    pub whpx: WhpxState,
+    /// Whether virtualization is on in the firmware. `None` when no probe
+    /// could tell; Doctor shows a warning instead of inventing a blocker.
+    pub virtualization_enabled: Option<bool>,
+    /// Whether the `Microsoft-Hyper-V-Hypervisor` feature is enabled (the
+    /// hypervisor WHPX runs on). Meaningless on other hosts.
+    pub hyperv_hypervisor_enabled: bool,
+    /// Color depth of the host screen, in bits per pixel.
+    pub color_depth: u32,
+    /// Native desktop resolution, when a probe could read it.
+    pub screen_resolution: Option<(u32, u32)>,
+    /// Logical processors (threads) the VM sizing step can hand out.
+    pub logical_cpus: usize,
+    /// Physical CPU cores, the recommended vCPU count for the guest.
+    pub physical_cpus: usize,
+    /// Kernel release on Linux.
+    pub kernel_release: Option<String>,
+    /// Whether this user can open `/dev/kvm` read-write.
+    pub kvm_accessible: bool,
+    /// Whether this user can open `/dev/udmabuf` read-write.
+    pub udmabuf_accessible: bool,
+    /// Owner group of `/dev/udmabuf`, for a useful hint.
+    pub udmabuf_group: Option<String>,
+    /// Whether this process has a desktop session.
+    pub desktop_session: bool,
+    /// Vulkan loader found on this host.
+    pub vulkan_loader: bool,
+    /// Whether `vulkaninfo` answered; absence is "unknown", not "no GPU".
+    pub vulkan_probed: bool,
+    /// Physical devices reported by `vulkaninfo`, when it is installed.
+    pub gpu_count: usize,
+    /// Several devices report the same vendor and device ID.
+    pub identical_gpu_ids: bool,
+    /// Loader older than 1.3.207, which cannot select devices itself.
+    pub old_vulkan_loader: bool,
+    /// Whether every visible Vulkan device offers at least 1.3, the version
+    /// reims-vgpu requires. `None` when nothing could be probed.
+    pub vulkan_ge_13: Option<bool>,
+    /// The lowest Vulkan API version among the visible devices, when known.
+    pub vulkan_min_version: Option<(u32, u32, u32)>,
+    /// An NVIDIA device is present (the `vm.max_map_count` note applies).
+    pub nvidia: bool,
+    /// Output and recording devices.
+    pub sound_output: bool,
+    pub sound_input: bool,
+    /// Upstream's USB passthrough rule is installed.
+    pub udev_rule_present: bool,
+    /// The USB devices currently plugged in can be opened by this user.
+    pub usb_devices_usable: bool,
+    /// Current `vm.max_map_count`.
+    pub vm_max_map_count: Option<u64>,
+    /// MGLRU thrashing guard, in milliseconds.
+    pub min_ttl_ms: Option<u64>,
+}
+
+/// Reads every reachable fact. No assumptions: an absent probe leaves the
+/// corresponding field at its neutral value and the doctor says it is unknown.
+pub fn collect(root: &Path) -> Facts {
+    let os = HostOs::current();
+    let linux = os == HostOs::Linux;
+    let windows = os == HostOs::Windows;
+    let win = if windows { windows_facts(root) } else { None };
+    // Primary: load the system Vulkan loader ourselves. This is what
+    // reims-ctl does; it needs no CLI tool and works when vulkaninfo is absent.
+    let direct = direct_vulkan_probe();
+    // Secondary: vulkaninfo, when the SDK happens to be installed, gives
+    // device names and the loader version.
+    let vulkan = vulkan_probe();
+    let sound = sound_probe(win.as_ref());
+    let kvm = openable("/dev/kvm");
+    let udmabuf = openable("/dev/udmabuf");
+    let linux_filesystem = if linux { Some(filesystem(root)) } else { None };
+    let whpx = win.as_ref().map_or(WhpxState::Active, |facts| facts.whpx);
+    let cpu_vendor = win
+        .as_ref()
+        .map_or_else(cpu_vendor_from_proc, |facts| facts.cpu_vendor);
+    let screen_resolution = match win.as_ref() {
+        Some(facts) => facts.screen_resolution,
+        None if linux => linux_screen_resolution(),
+        None => None,
+    };
+    let (logical_cpus, physical_cpus) = match win.as_ref() {
+        Some(facts) => (facts.logical_cpus, facts.physical_cpus),
+        None => linux_cpu_counts(),
+    };
+    let vulkan_versions = if !direct.versions.is_empty() {
+        direct.versions.clone()
+    } else {
+        vulkan.versions.clone()
+    };
+    let vulkan_ge_13 = if direct.probed || vulkan.probed {
+        (!vulkan_versions.is_empty())
+            .then(|| vulkan_versions.iter().all(|version| *version >= (1, 3, 0)))
+    } else {
+        None
+    };
+    let vulkan_min_version = (!vulkan_versions.is_empty())
+        .then(|| vulkan_versions.iter().copied().min().unwrap_or((0, 0, 0)));
+    Facts {
+        filesystem: win.as_ref().map_or_else(
+            || linux_filesystem.unwrap_or_else(|| String::from("unknown")),
+            |f| f.filesystem.clone(),
+        ),
+        color_depth: win.as_ref().map_or(32, |f| f.color_depth),
+        screen_resolution,
+        logical_cpus,
+        physical_cpus,
+        cpu_vendor,
+        elevated: win.as_ref().map_or_else(elevated, |f| f.elevated),
+        virtualization_enabled: if linux {
+            Some(kvm)
+        } else if windows {
+            // Never infer firmware state from WHPX: the Windows feature can be
+            // off while VT-x or SVM is on, and some firmware reports the flag
+            // as off even when a hypervisor is running.
+            win.as_ref().and_then(|facts| facts.virtualization_enabled)
+        } else {
+            Some(true)
+        },
+        hyperv_hypervisor_enabled: win
+            .as_ref()
+            .is_some_and(|facts| facts.hyperv_hypervisor_enabled),
+        whpx,
+        kernel_release: std::fs::read_to_string("/proc/sys/kernel/osrelease").ok(),
+        kvm_accessible: kvm,
+        udmabuf_accessible: udmabuf,
+        udmabuf_group: std::fs::metadata("/dev/udmabuf")
+            .ok()
+            .and_then(|meta| group_name(&meta)),
+        desktop_session: if linux {
+            std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
+        } else {
+            win.as_ref().is_none_or(|f| f.desktop_session)
+        },
+        vulkan_loader: direct.loader || vulkan.loader,
+        vulkan_probed: direct.probed || vulkan.probed,
+        gpu_count: if direct.probed {
+            direct.count
+        } else {
+            vulkan.devices.len()
+        },
+        identical_gpu_ids: vulkan.identical_ids,
+        old_vulkan_loader: vulkan.old_loader,
+        vulkan_ge_13,
+        vulkan_min_version,
+        nvidia: vulkan
+            .devices
+            .iter()
+            .any(|device| device.contains("NVIDIA")),
+        sound_output: sound.output,
+        sound_input: sound.input,
+        udev_rule_present: udev_rule_present(),
+        usb_devices_usable: usb_devices_usable(),
+        vm_max_map_count: read_trim_parse("/proc/sys/vm/max_map_count"),
+        min_ttl_ms: read_trim_parse(MIN_TTL_FILE),
+    }
+}
+
+fn openable(path: &str) -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .is_ok()
+}
+
+fn elevated() -> bool {
+    run("id", &["-u"]).as_deref() == Some("0")
+}
+
+fn sound_probe(win: Option<&WinFacts>) -> Sound {
+    if let Some(facts) = win {
+        return Sound {
+            output: facts.sound_output,
+            input: facts.sound_input,
+        };
+    }
+    let mut sound = Sound::default();
+    if let Ok(entries) = std::fs::read_dir("/dev/snd") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            sound.output |= name.starts_with("pcmC") && name.contains('p');
+            sound.input |= name.starts_with("pcmC") && name.contains('c');
+        }
+    }
+    sound
+}
+
+#[derive(Default)]
+struct Sound {
+    output: bool,
+    input: bool,
+}
+
+fn usb_devices_usable() -> bool {
+    let Ok(entries) = std::fs::read_dir("/dev/bus/usb") else {
+        return true;
+    };
+    let mut any = false;
+    for bus in entries.flatten() {
+        let Ok(devices) = std::fs::read_dir(bus.path()) else {
+            continue;
+        };
+        for device in devices.flatten() {
+            any = true;
+            if !openable(&device.path().to_string_lossy()) {
+                return false;
+            }
+        }
+    }
+    !any || udev_rule_present()
+}
+
+pub(super) fn run(program: &str, args: &[&str]) -> Option<String> {
+    let mut command = Command::new(program);
+    command.args(args);
+    crate::output::no_console_window(&mut command);
+    let output = command.output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| crate::output::stdout(&output))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::host_facts::collect;
+    use std::path::Path;
+
+    #[test]
+    #[ignore = "needs a real host probe"]
+    fn host_probe_reads_a_real_directory() {
+        let facts = collect(Path::new("."));
+        assert!(!facts.filesystem.is_empty());
+        assert!(facts.gpu_count < 1_000);
+    }
+}

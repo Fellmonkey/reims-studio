@@ -36,8 +36,8 @@ pub fn check_ovmf_pair(code: &Path, variables: &Path) -> Result<(), EngineError>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
+    use crate::check_ovmf_pair;
     #[test]
     fn rejects_an_empty_or_missing_firmware_file() {
         let directory = tempfile::tempdir().expect("temp dir");

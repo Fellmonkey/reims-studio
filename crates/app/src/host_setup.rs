@@ -9,7 +9,23 @@ use std::process::Command;
 use reims_core::prelude::HostOs;
 use reims_platform::map_count_target;
 
-use crate::host_facts;
+use crate::host_facts::{MIN_TTL_FILE, UDEV_FILE, UDEV_RULE, udev_rule_present};
+
+// Compatibility path for existing `host_setup::no_console_window` callers;
+// the definition lives in the `output` leaf so probe modules do not have
+// to depend on this one for a process-spawn detail.
+pub(crate) use crate::output::no_console_window;
+
+/// Bundled reims-util expects an MSYS2-style environment: it reads `$HOME`
+/// and `$XDG_CACHE_HOME` for its pinned-asset cache. A GUI launch on Windows
+/// has neither, so point every bundled tool at the portable folder.
+pub(crate) fn set_portable_env(command: &mut Command, root: &Path) {
+    command
+        .env("HOME", root)
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_DATA_HOME", root.join("data"));
+    no_console_window(command);
+}
 
 /// One host-side fix, computed from the current machine state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,21 +44,6 @@ pub struct HostFix {
     pub restart: bool,
 }
 
-/// Hides the console for child processes started from a GUI application.
-pub(crate) fn no_console_window(command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    #[cfg(not(windows))]
-    // The parameter only matters for the Windows console flag above.
-    let _ = command;
-}
-
-const UDEV_RULE: &str = "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{bDeviceClass}!=\"09\", GROUP=\"kvm\", MODE=\"0664\", TAG+=\"uaccess\"";
-const UDEV_FILE: &str = "/etc/udev/rules.d/70-reims-ctl-usb.rules";
-pub const MIN_TTL_FILE: &str = "/sys/kernel/mm/lru_gen/min_ttl_ms";
 const MIN_TTL_TMPFILES: &str = "w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0";
 
 /// Host fixes for this OS, in the order the upstream scripts handle them.
@@ -110,8 +111,8 @@ fn linux_state() -> LinuxState {
             .write(true)
             .open("/dev/kvm")
             .is_ok(),
-        maps: host_facts::read_trim_parse::<u64>("/proc/sys/vm/max_map_count").unwrap_or(0),
-        min_ttl: host_facts::read_trim_parse::<u64>(MIN_TTL_FILE).unwrap_or(0),
+        maps: crate::output::read_trim_parse::<u64>("/proc/sys/vm/max_map_count").unwrap_or(0),
+        min_ttl: crate::output::read_trim_parse::<u64>(MIN_TTL_FILE).unwrap_or(0),
         udev: udev_rule_present(),
     }
 }
@@ -193,38 +194,6 @@ fn linux_fixes_for(memory_mib: u64, state: &LinuxState) -> Vec<HostFix> {
     out
 }
 
-/// Whether upstream's USB passthrough rule is installed.
-pub fn udev_rule_present() -> bool {
-    std::fs::read_to_string(UDEV_FILE)
-        .is_ok_and(|text| text.lines().any(|line| line.trim() == UDEV_RULE))
-}
-
-/// The name of the node's owning group, for the Doctor's /dev/udmabuf hint.
-pub fn group_name(meta: &std::fs::Metadata) -> Option<String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let gid = meta.gid().to_string();
-        std::fs::read_to_string("/etc/group")
-            .ok()
-            .and_then(|text| {
-                text.lines().find_map(|line| {
-                    let mut fields = line.split(':');
-                    let name = fields.next()?;
-                    fields.next()?;
-                    (fields.next()? == gid).then(|| name.to_owned())
-                })
-            })
-            .or(Some(gid))
-    }
-    #[cfg(not(unix))]
-    {
-        // No gid is exposed on this host, and callers treat `None` as unknown.
-        let _ = meta;
-        None
-    }
-}
-
 /// Restarts the host after a fix that needs it. Windows asks for elevation
 /// again: a restart must never happen silently.
 ///
@@ -295,7 +264,11 @@ fn which(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::host_setup::LinuxState;
+    use crate::host_setup::UDEV_FILE;
+    use crate::host_setup::UDEV_RULE;
+    use crate::host_setup::linux_fixes_for;
+    use reims_platform::map_count_target;
 
     #[test]
     fn map_count_uses_the_upstream_rule() {

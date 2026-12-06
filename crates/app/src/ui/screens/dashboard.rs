@@ -16,8 +16,9 @@ use iced::widget::{Image, Stack, Svg, column, container, row, slider, text};
 use iced::{Background, Length, Padding, Theme};
 use shadcn_iced::tokens;
 
+use crate::ui::element::Ui;
 use crate::ui::theme as t;
-use crate::ui::{Ui, format, telemetry, tokens, widgets};
+use crate::ui::{format, telemetry, tokens, widgets};
 use crate::{Message, Studio, selected};
 
 /// Monitor art used as the bezel around the live frame.
@@ -60,23 +61,23 @@ pub(crate) struct Actions {
 
 /// Computes the enabled dashboard actions from the cached state.
 pub(crate) fn actions(studio: &Studio) -> Actions {
-    let suspended = studio.suspended.is_some();
+    let suspended = studio.suspend.info.is_some();
     Actions {
-        start: !studio.vm_launched && !suspended,
-        stop: studio.vm_launched,
-        status: studio.vm_launched,
-        snapshot: !studio.vm_launched && !suspended,
+        start: !studio.vm.launched && !suspended,
+        stop: studio.vm.launched,
+        status: studio.vm.launched,
+        snapshot: !studio.vm.launched && !suspended,
         eject: !suspended
             && studio
                 .vm_config
                 .as_ref()
                 .is_some_and(|config| config.installer_attached),
-        suspend: studio.vm_launched
-            && studio.suspend_supported
-            && !studio.suspend_busy
+        suspend: studio.vm.launched
+            && studio.suspend.supported
+            && !studio.suspend.busy
             && !suspended,
-        resume: suspended && !studio.vm_launched && !studio.suspend_busy,
-        discard: suspended && !studio.vm_launched && !studio.suspend_busy,
+        resume: suspended && !studio.vm.launched && !studio.suspend.busy,
+        discard: suspended && !studio.vm.launched && !studio.suspend.busy,
     }
 }
 
@@ -90,9 +91,9 @@ const INSTALLED_DISK_MIN_BYTES: u64 = 1 << 30;
 /// is stopped with nothing suspended to resume, and the loaded disk report
 /// shows at least 1 GiB in use.
 pub(crate) fn installer_boot_warning(studio: &Studio) -> bool {
-    use crate::ui::load::Load;
+    use crate::state::Load;
 
-    if studio.vm_launched || studio.suspended.is_some() {
+    if studio.vm.launched || studio.suspend.info.is_some() {
         return false;
     }
     let attached = studio
@@ -101,7 +102,7 @@ pub(crate) fn installer_boot_warning(studio: &Studio) -> bool {
         .is_some_and(|config| config.installer_attached);
     attached
         && matches!(
-            &studio.snapshots,
+            &studio.snapshots.list,
             Load::Ready(list) if list.disk_actual_bytes >= INSTALLED_DISK_MIN_BYTES
         )
 }
@@ -109,11 +110,11 @@ pub(crate) fn installer_boot_warning(studio: &Studio) -> bool {
 /// Status badge shown next to the VM name. Kept pure so UI tests can assert
 /// the exact text the dashboard renders after each state change.
 pub(crate) fn state(studio: &Studio) -> (String, t::Tone) {
-    if let Some(error) = &studio.vm_launch_error {
+    if let Some(error) = &studio.vm.launch_error {
         (format!("failed: {error}"), t::Tone::Error)
-    } else if studio.vm_launched {
+    } else if studio.vm.launched {
         (String::from("running"), t::Tone::Success)
-    } else if studio.suspended.is_some() {
+    } else if studio.suspend.info.is_some() {
         (String::from("suspended"), t::Tone::Warning)
     } else {
         (String::from("stopped"), t::Tone::Info)
@@ -176,8 +177,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         },
         |engine| format!("{} · {} channel", engine.engine_id, engine.channel),
     );
-    let (verdict, verdict_tone) = format::verdict(studio.preflight.as_ref());
-    let (installer_text, installer_tone) = format::badge_for(&studio.installer);
+    let (verdict, verdict_tone) = format::verdict(studio.doctor.report.as_ref());
+    let (installer_text, installer_tone) = format::badge_for(&studio.installer.state);
     let enabled = actions(studio);
     let (state, state_tone) = state(studio);
     let base: Ui<'a> = row![
@@ -215,7 +216,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                                 .into(),
                             )
                         } else {
-                            studio.suspended.as_ref().map(|info| {
+                            studio.suspend.info.as_ref().map(|info| {
                                 t::callout(
                                     "VM suspended",
                                     format!(
@@ -238,11 +239,11 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         .align_y(iced::Alignment::Center),
                         t::muted(
                             theme,
-                            match studio.vm_started_at {
-                                Some(started) if studio.vm_launched => {
+                            match studio.vm.started_at {
+                                Some(started) if studio.vm.launched => {
                                     format!("Uptime {}", uptime(started))
                                 }
-                                _ if let Some(info) = &studio.suspended => format!(
+                                _ if let Some(info) = &studio.suspend.info => format!(
                                     "Saved {} · {} · resume to continue where you left off",
                                     crate::suspend::format_unix_label(info.created_at_unix),
                                     crate::ui::format::bytes(info.vmstate_size),
@@ -250,14 +251,14 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                                 _ => String::from("Start the VM to see its live screen."),
                             },
                         ),
-                        widgets::kv(theme, "RAM", format!("{} MiB", studio.ram)),
-                        widgets::kv(theme, "vCPUs", studio.vcpus.to_string()),
-                        widgets::kv(theme, "Display", studio.resolution.clone()),
+                        widgets::kv(theme, "RAM", format!("{} MiB", studio.form.ram)),
+                        widgets::kv(theme, "vCPUs", studio.form.vcpus.to_string()),
+                        widgets::kv(theme, "Display", studio.form.resolution.clone()),
                         widgets::kv(theme, "Engine", engine_line),
                         widgets::kv(
                             theme,
                             "Suspend / resume",
-                            if studio.suspend_supported {
+                            if studio.suspend.supported {
                                 String::from("supported by this engine build")
                             } else {
                                 String::from("needs a vm-suspend capable engine (Engines page)")
@@ -268,8 +269,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                             t::badge(installer_text, installer_tone),
                             // The bridge only runs with the VM; a red badge
                             // while stopped would read as a fault it is not.
-                            if studio.vm_launched || studio.bridge_healthy {
-                                if studio.bridge_healthy {
+                            if studio.vm.launched || studio.bridge.healthy {
+                                if studio.bridge.healthy {
                                     t::badge("Bridge healthy", t::Tone::Success)
                                 } else {
                                     t::badge("Bridge unreachable", t::Tone::Error)
@@ -328,7 +329,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                             t::icon_action(
                                 "download",
                                 "Prepare macOS installer",
-                                (!studio.installer.ready() && enabled.snapshot)
+                                (!studio.installer.state.ready() && enabled.snapshot)
                                     .then_some(Message::PrepareInstaller),
                             ),
                         ]
@@ -350,10 +351,10 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     .spacing(tokens::GAP_LG)
     .height(Length::Fill)
     .into();
-    if studio.start_confirm_installer {
-        use crate::ui::load::Load;
+    if studio.snapshots.start_confirm_installer {
+        use crate::state::Load;
 
-        let disk_usage = match &studio.snapshots {
+        let disk_usage = match &studio.snapshots.list {
             Load::Ready(list) => crate::ui::format::bytes(list.disk_actual_bytes),
             _ => String::from("already in use"),
         };
@@ -369,7 +370,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .action("Boot installer", Message::ConfirmInstallerBoot)
             .into();
     }
-    match &studio.snapshot_confirm {
+    match &studio.snapshots.confirm {
         Some(crate::SnapshotConfirm::Restore(name)) => shadcn_iced::alert_dialog::alert_dialog(
             base,
             true,
@@ -402,14 +403,14 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 /// Restore and delete are disabled while the VM runs because `qemu-img` needs
 /// exclusive access to the image; the buttons say so instead of failing late.
 fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> Ui<'a> {
-    use crate::ui::load::Load;
+    use crate::state::Load;
 
-    let busy = studio.snapshot_busy;
+    let busy = studio.snapshots.busy;
     let mut items: Vec<Ui<'a>> = vec![t::muted(
         theme,
         "Restore replaces the current disk state. Snapshots cover disk.qcow2 only.",
     )];
-    match &studio.snapshots {
+    match &studio.snapshots.list {
         Load::Idle => items.push(t::empty_state(
             "Snapshots not loaded",
             "Refresh to list the restore points of this VM.",
@@ -509,7 +510,7 @@ fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) ->
         }
     }
     let has_snapshots =
-        matches!(&studio.snapshots, Load::Ready(list) if !list.snapshots.is_empty());
+        matches!(&studio.snapshots.list, Load::Ready(list) if !list.snapshots.is_empty());
     if has_snapshots {
         items.push(t::muted(
             theme,
@@ -518,10 +519,10 @@ fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) ->
     }
     let compactable = enabled.snapshot
         && !busy
-        && matches!(&studio.snapshots, Load::Ready(list) if list.snapshots.is_empty());
+        && matches!(&studio.snapshots.list, Load::Ready(list) if list.snapshots.is_empty());
     items.push(widgets::field(
         "Name",
-        &studio.snapshot_name,
+        &studio.snapshots.name,
         "optional name (auto by default)",
         |value| Message::Edit(crate::Field::SnapshotName, value),
     ));
@@ -556,13 +557,13 @@ fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .join("incoming")
         .display()
         .to_string();
-    let bridge_port = studio.bridge_port.trim();
+    let bridge_port = studio.form.bridge_port.trim();
     let bridge_url = format!("http://{}:{bridge_port}", crate::constants::SLIRP_GATEWAY);
     let dav_url = format!("{bridge_url}/dav");
     let bootstrap = format!("curl -fsS {bridge_url}/bootstrap | sh");
-    let (bridge_state, bridge_tone) = if studio.vm_launched && studio.bridge_healthy {
+    let (bridge_state, bridge_tone) = if studio.vm.launched && studio.bridge.healthy {
         ("Bridge running", t::Tone::Success)
-    } else if studio.vm_launched {
+    } else if studio.vm.launched {
         ("Bridge unreachable", t::Tone::Warning)
     } else {
         ("Starts with the VM", t::Tone::Info)
@@ -653,7 +654,7 @@ fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             widgets::kv(
                 theme,
                 "CPU",
-                studio.host_metrics.as_ref().map_or_else(
+                studio.metrics.host.as_ref().map_or_else(
                     || String::from("not sampled yet"),
                     |metrics| {
                         format!(
@@ -667,8 +668,8 @@ fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             widgets::kv(
                 theme,
                 "QMP",
-                studio.vm_status.clone().unwrap_or_else(|| {
-                    if studio.vm_launched {
+                studio.vm.status.clone().unwrap_or_else(|| {
+                    if studio.vm.launched {
                         String::from("no reply yet")
                     } else {
                         String::from("not queried")
@@ -678,7 +679,7 @@ fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             widgets::kv(
                 theme,
                 "Suspended",
-                studio.suspended.as_ref().map_or_else(
+                studio.suspend.info.as_ref().map_or_else(
                     || String::from("no"),
                     |info| {
                         format!(
@@ -756,7 +757,7 @@ fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// Monitor art with the live screen layered inside its display rectangle.
 fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> Ui<'a> {
-    let screen: Ui<'_> = match &studio.preview {
+    let screen: Ui<'_> = match &studio.preview.frame {
         Some(frame) => Image::new(frame.handle.clone())
             .width(Length::Fill)
             .height(Length::Fill)
@@ -800,13 +801,13 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
             top: MONITOR_SIZE * SCREEN_Y,
             ..Padding::ZERO
         });
-    let caption = if studio.vm_launched
-        && let Some(error) = &studio.screen_error
+    let caption = if studio.vm.launched
+        && let Some(error) = &studio.preview.error
     {
         t::muted(theme, format!("Preview unavailable: {error}"))
-    } else if studio.vm_launched {
+    } else if studio.vm.launched {
         t::muted(theme, "Live preview · QMP screendump")
-    } else if studio.preview.is_some() {
+    } else if studio.preview.frame.is_some() {
         t::muted(theme, "Last frame · kept while the VM is stopped")
     } else {
         t::muted(theme, "Last frame · starts with the VM")
@@ -830,18 +831,28 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
 
 #[cfg(test)]
 mod tests {
+    use crate::Message;
+    use crate::Studio;
+    use crate::ui::screens::dashboard::MONITOR_SIZE;
+    use crate::ui::screens::dashboard::SCREEN_H;
+    use crate::ui::screens::dashboard::SCREEN_W;
+    use crate::ui::screens::dashboard::SCREEN_X;
+    use crate::ui::screens::dashboard::SCREEN_Y;
+    use crate::ui::screens::dashboard::installer_boot_warning;
+    use crate::ui::screens::dashboard::snapshot_age_label;
+    use crate::ui::screens::dashboard::uptime;
     use reims_core::prelude::VmConfig;
+    use std::time::Instant;
 
-    use super::*;
     use crate::ActionKind;
-    use crate::ui::load::Load;
+    use crate::state::Load;
 
     fn installed_studio(root: &std::path::Path) -> Studio {
-        let mut studio = crate::app_flow::boot_with_root(root);
+        let mut studio = crate::test_support::boot_with_root(root);
         let mut config = VmConfig::new(studio.vm_name.clone());
         config.installer_attached = true;
         studio.vm_config = Some(config);
-        studio.snapshots = Load::Ready(crate::snapshot::SnapshotList {
+        studio.snapshots.list = Load::Ready(crate::snapshot::SnapshotList {
             snapshots: Vec::new(),
             disk_actual_bytes: 1 << 30,
             disk_virtual_bytes: 128 << 30,
@@ -890,7 +901,7 @@ mod tests {
             "attached installer + 1 GiB disk + stopped VM must warn"
         );
 
-        if let Load::Ready(list) = &mut studio.snapshots {
+        if let Load::Ready(list) = &mut studio.snapshots.list {
             list.disk_actual_bytes = 200 * 1024;
         }
         assert!(
@@ -898,7 +909,7 @@ mod tests {
             "a fresh ~200 KiB disk is a first install, not an installed system"
         );
 
-        if let Load::Ready(list) = &mut studio.snapshots {
+        if let Load::Ready(list) = &mut studio.snapshots.list {
             list.disk_actual_bytes = 1 << 30;
         }
         studio
@@ -916,28 +927,16 @@ mod tests {
             .as_mut()
             .expect("installer config")
             .installer_attached = true;
-        studio.vm_launched = true;
+        studio.vm.launched = true;
         assert!(
             !installer_boot_warning(&studio),
             "a launched VM is already booting whatever it booted"
         );
 
-        studio.vm_launched = false;
-        studio.suspended = Some(crate::suspend::SuspendInfo {
-            schema_version: 1,
-            vm_name: studio.vm_name.clone(),
-            ram_mib: 8192,
-            vcpus: 4,
-            resolution: String::from("1920x1080"),
-            graphics: String::from("Reims"),
-            disk_bus: String::from("Nvme"),
-            config_hash: String::from("hash"),
-            engine_id: String::new(),
-            qemu_revision: String::new(),
-            media: Vec::new(),
-            created_at_unix: 1_700_000_000,
-            vmstate_size: 42,
-        });
+        studio.vm.launched = false;
+        let mut suspended = crate::test_support::suspended_info(&studio);
+        suspended.media.clear();
+        studio.suspend.info = Some(suspended);
         assert!(
             !installer_boot_warning(&studio),
             "a suspended VM resumes its saved state, not a fresh boot"
@@ -951,17 +950,17 @@ mod tests {
 
         // A plain start is gated: no launch job may be pending yet.
         let _ = crate::update(&mut studio, Message::StartVm);
-        assert!(studio.start_confirm_installer);
+        assert!(studio.snapshots.start_confirm_installer);
         assert!(studio.pending_action.is_none());
 
         // Cancelling clears only the confirmation.
         let _ = crate::update(&mut studio, Message::CancelStartConfirm);
-        assert!(!studio.start_confirm_installer);
+        assert!(!studio.snapshots.start_confirm_installer);
         assert!(studio.pending_action.is_none());
 
         // Ejecting from the dialog clears the flag on the success path.
         let _ = crate::update(&mut studio, Message::StartVm);
-        assert!(studio.start_confirm_installer);
+        assert!(studio.snapshots.start_confirm_installer);
         let vm_dir = directory.path().join("vms").join(&studio.vm_name);
         std::fs::create_dir_all(&vm_dir).expect("vm dir");
         let config = VmConfig::new(studio.vm_name.clone());
@@ -971,7 +970,7 @@ mod tests {
         )
         .expect("write vm.toml");
         let _ = crate::update(&mut studio, Message::EjectInstaller);
-        assert!(!studio.start_confirm_installer);
+        assert!(!studio.snapshots.start_confirm_installer);
         assert!(
             studio
                 .vm_config
@@ -986,9 +985,9 @@ mod tests {
             .expect("installer config")
             .installer_attached = true;
         let _ = crate::update(&mut studio, Message::StartVm);
-        assert!(studio.start_confirm_installer);
+        assert!(studio.snapshots.start_confirm_installer);
         let _ = crate::update(&mut studio, Message::ConfirmInstallerBoot);
-        assert!(!studio.start_confirm_installer);
+        assert!(!studio.snapshots.start_confirm_installer);
         assert_eq!(
             studio.pending_action.as_ref().map(|job| job.kind),
             Some(ActionKind::Launch)

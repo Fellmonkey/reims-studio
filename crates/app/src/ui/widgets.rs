@@ -10,7 +10,8 @@ use shadcn_iced::button as si_button;
 use shadcn_iced::prelude::{dialog, input};
 
 use crate::Message;
-use crate::ui::{Ui, theme as t, tokens};
+use crate::ui::element::Ui;
+use crate::ui::{theme as t, tokens};
 
 /// Labelled input using the shadcn Input component.
 pub fn field<'a>(
@@ -142,7 +143,7 @@ pub fn finding_row<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ui::widgets::is_selected;
 
     #[test]
     fn only_the_selected_index_is_highlighted() {

@@ -7,9 +7,10 @@
 use iced::widget::{column, row};
 use iced::{Length, Theme};
 
+use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::{Ui, tokens, widgets};
+use crate::ui::{tokens, widgets};
 use crate::{Message, Studio, selected};
 
 /// Public project page used by the links card.
@@ -87,9 +88,9 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         root,
         engine,
         studio.vm_name,
-        studio.ram,
-        studio.vcpus,
-        if studio.suspend_supported {
+        studio.form.ram,
+        studio.form.vcpus,
+        if studio.suspend.supported {
             "yes"
         } else {
             "no"
@@ -131,7 +132,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     widgets::kv(
                         theme,
                         "Theme",
-                        match studio.mode {
+                        match studio.theme.mode {
                             shadcn_iced::Mode::Light => String::from("Light"),
                             shadcn_iced::Mode::Dark => String::from("Dark"),
                         },
@@ -270,7 +271,9 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ui::screens::about::DOC_LINKS;
+    use crate::ui::screens::about::HIGHLIGHTS;
+    use crate::ui::screens::about::REPOSITORY;
 
     #[test]
     fn repository_links_are_https() {

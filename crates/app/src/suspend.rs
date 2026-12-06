@@ -19,9 +19,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use reims_core::units::civil_from_days;
 use serde::{Deserialize, Serialize};
 
-use crate::screen::{QmpStream, connect_unix, expect_success, read_reply, send};
+use crate::qmp::{QmpStream, connect_unix, expect_success, read_reply, send};
 
 /// File name of the mapped-ram migration snapshot inside the VM directory.
 pub(crate) const STATE_FILE: &str = "suspend.vmstate";
@@ -190,104 +191,6 @@ pub(crate) fn format_unix_label(seconds: i64) -> String {
         (day_seconds % 3_600) / 60,
         day_seconds % 60
     )
-}
-
-/// Days since 1970-01-01 to a proleptic Gregorian date (Hinnant's algorithm).
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
-}
-
-/// Splits a shell-quoted argument string, honouring single and double quotes.
-pub(crate) fn split_args(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut started = false;
-    for character in input.chars() {
-        if escaped {
-            current.push(character);
-            escaped = false;
-            started = true;
-            continue;
-        }
-        match character {
-            '\\' if !in_single => escaped = true,
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            character if character.is_whitespace() && !in_single && !in_double => {
-                if started || !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                    started = false;
-                }
-            }
-            character => {
-                current.push(character);
-                started = true;
-            }
-        }
-    }
-    if started || !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
-}
-
-pub(crate) fn join_args(tokens: &[String]) -> String {
-    tokens
-        .iter()
-        .map(|token| {
-            if token.is_empty()
-                || token.chars().any(|character| {
-                    character.is_whitespace() || matches!(character, '"' | '\'' | '\\')
-                })
-            {
-                format!("\"{}\"", token.replace('\\', "\\\\").replace('"', "\\\""))
-            } else {
-                token.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Removes `-incoming defer` arguments, leaving every other argument intact.
-pub(crate) fn strip_incoming_defer(existing: &str) -> String {
-    let tokens = split_args(existing);
-    let mut cleaned = Vec::new();
-    let mut index = 0;
-    while index < tokens.len() {
-        if tokens[index] == "-incoming" && tokens.get(index + 1).is_some_and(|next| next == "defer")
-        {
-            index += 2;
-            continue;
-        }
-        if tokens[index] != "-incoming=defer" {
-            cleaned.push(tokens[index].clone());
-        }
-        index += 1;
-    }
-    join_args(&cleaned)
-}
-
-/// Appends `-incoming defer` to an extra-args string, idempotently.
-pub(crate) fn merge_incoming_defer(existing: &str) -> String {
-    let base = strip_incoming_defer(existing);
-    if base.is_empty() {
-        String::from("-incoming defer")
-    } else {
-        format!("{base} -incoming defer")
-    }
 }
 
 fn execute(
@@ -885,7 +788,26 @@ pub(crate) fn validate_suspend(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::sibling;
+    use crate::suspend::META_FILE;
+    use crate::suspend::STATE_FILE;
+    use crate::suspend::SuspendExpectation;
+    use crate::suspend::format_unix_label;
+    use crate::suspend::friendly_migration_error;
+    use crate::suspend::has_suspend_state;
+    use crate::suspend::media_path_is_absolute;
+    use crate::suspend::meta_path;
+    use crate::suspend::migrate_permille;
+    use crate::suspend::parse_attached_files;
+    use crate::suspend::read_suspend_info;
+    use crate::suspend::remove_suspend_state;
+    use crate::suspend::seal_suspend;
+    use crate::suspend::state_path;
+    use crate::suspend::suspend_files;
+    use crate::suspend::suspend_to_file;
+    use crate::suspend::validate_suspend;
+    use std::io::{BufRead, BufReader};
+    use std::path::Path;
 
     fn expectation(_dir: &Path) -> SuspendExpectation {
         SuspendExpectation {
@@ -968,15 +890,6 @@ mod tests {
     }
 
     #[test]
-    fn incoming_defer_args_are_merged_idempotently() {
-        let once = merge_incoming_defer("-L \"C:/x y/qemu\"");
-        assert!(once.ends_with(" -incoming defer"));
-        assert_eq!(merge_incoming_defer(&once), once);
-        assert_eq!(strip_incoming_defer("-incoming=defer -L x"), "-L x");
-        assert_eq!(merge_incoming_defer(""), "-incoming defer");
-    }
-
-    #[test]
     fn unix_labels_format_known_epochs() {
         assert_eq!(format_unix_label(0), "1970-01-01 00:00:00");
         assert_eq!(format_unix_label(1_700_000_000), "2023-11-14 22:13:20");
@@ -1034,7 +947,6 @@ mod tests {
         disk: &Path,
         executed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) {
-        use std::io::BufRead;
         let mut reader = BufReader::new(stream);
         reader
             .get_mut()

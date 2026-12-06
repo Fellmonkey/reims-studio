@@ -32,7 +32,7 @@ use shadcn_iced::{
 use reims_platform::Level;
 
 use crate::ActionFeedback;
-use crate::ui::Ui;
+use crate::ui::element::Ui;
 use crate::ui::tokens;
 
 /// Semantic tone of a status message.
@@ -528,7 +528,12 @@ pub fn steps<'a>(current: usize, total: usize) -> Ui<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ui::theme::Notice;
+    use crate::ui::theme::Tone;
+    use crate::ui::theme::ratio;
+    use crate::ui::theme::shortened;
+    use crate::ui::theme::tone_for;
+    use reims_platform::Level;
 
     #[test]
     fn preflight_levels_map_to_tones() {

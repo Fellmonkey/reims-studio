@@ -1,9 +1,9 @@
 //! The launcher UI, built on shadcn-iced components and tokens.
 
 pub mod doctor;
+pub mod element;
 pub mod format;
 pub mod help;
-pub mod load;
 pub mod screens;
 pub mod shell;
 pub mod telemetry;
@@ -19,18 +19,16 @@ use std::sync::atomic::Ordering;
 
 use iced::alignment::Horizontal;
 use iced::widget::{column, container, row, text};
-use iced::{Element, Length, Theme};
+use iced::{Length, Theme};
 use shadcn_iced::button as si_button;
 use shadcn_iced::prelude::{Icon, Mode};
 use shadcn_iced::primitive::layer::{self, Layer};
 
-use crate::ui::shell::Page;
+use crate::state::Page;
+use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::update_check::{UpdateState, ring_fraction};
 use crate::{Message, Modal, Studio};
-
-/// One rendered element of this app, so signatures name the renderer once.
-pub(crate) type Ui<'a> = Element<'a, Message, Theme>;
 
 /// Persisted appearance choices: mode, base color, accent and radius.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -226,7 +224,7 @@ pub fn theme_for(prefs: &UiPrefs) -> Theme {
 
 /// Renders the whole window.
 pub fn view(studio: &Studio) -> Ui<'_> {
-    let theme = &studio.ui_theme;
+    let theme = &studio.theme.theme;
     let content = match studio.stage {
         Page::Setup(step) => screens::setup::view(studio, theme, step),
         Page::Dashboard => shell::frame(studio, theme, screens::dashboard::view(studio, theme)),
@@ -242,7 +240,7 @@ pub fn view(studio: &Studio) -> Ui<'_> {
         .into();
     // One modal slot means precedence is a plain `match`, not a pair of flags
     // whose combination decides what is visible.
-    let modal: Ui<'_> = match studio.modal {
+    let modal: Ui<'_> = match studio.form.modal {
         None => page,
         Some(Modal::FixHelp { help }) => fix_help(page, help),
     };
@@ -253,7 +251,7 @@ pub fn view(studio: &Studio) -> Ui<'_> {
 /// Layers the floating update card in the bottom-right corner, above the
 /// toast stack's corner. Idle leaves the base untouched.
 fn update_card_overlay<'a>(base: Ui<'a>, studio: &Studio, theme: &Theme) -> Ui<'a> {
-    if matches!(studio.update_state, UpdateState::Idle) {
+    if matches!(studio.update.state, UpdateState::Idle) {
         return base;
     }
     Layer::new(base, update_card(studio, theme), true)
@@ -269,9 +267,10 @@ fn update_card_overlay<'a>(base: Ui<'a>, studio: &Studio, theme: &Theme) -> Ui<'
 /// The floating update card: a collapsed pill, or the expanded card for the
 /// current update state.
 fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
-    if !studio.update_card_open {
+    if !studio.update.card_open {
         let version = studio
-            .update_state
+            .update
+            .state
             .version()
             .unwrap_or(env!("CARGO_PKG_VERSION"));
         let mut pill = si_button::button(format!("Update v{version}"))
@@ -282,7 +281,7 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
         }
         return pill.into();
     }
-    let body: Ui<'a> = match &studio.update_state {
+    let body: Ui<'a> = match &studio.update.state {
         UpdateState::Idle => text("").into(),
         UpdateState::Available { candidate } => column![
             update_header("Update available", true),
@@ -299,9 +298,9 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
         .spacing(tokens::GAP_MD)
         .into(),
         UpdateState::Downloading { candidate } => {
-            let done = studio.update_downloaded.load(Ordering::Relaxed);
-            let total = studio.update_total.load(Ordering::Relaxed);
-            let speed = studio.update_speed.load(Ordering::Relaxed);
+            let done = studio.update.downloaded.load(Ordering::Relaxed);
+            let total = studio.update.total.load(Ordering::Relaxed);
+            let speed = studio.update.speed.load(Ordering::Relaxed);
             let progress = if total > 0 {
                 format!(
                     "{} / {} · {}/s",
@@ -339,15 +338,12 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
         ]
         .spacing(tokens::GAP_MD)
         .into(),
-        UpdateState::Failed(message) => column![
+        UpdateState::Failed { message, candidate } => column![
             update_header("Update failed", true),
             t::body(theme, message.clone()),
             row![t::primary_enabled(
                 "Retry",
-                studio
-                    .update_candidate
-                    .is_some()
-                    .then_some(Message::DownloadUpdate),
+                candidate.is_some().then_some(Message::DownloadUpdate),
             ),]
             .spacing(tokens::GAP_SM),
         ]
@@ -436,7 +432,10 @@ fn fix_help<'a>(page: Ui<'a>, help: &'static crate::ui::help::HelpEntry) -> Ui<'
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ui::UiPrefs;
+    use crate::ui::load_ui_prefs;
+    use crate::ui::save_ui_prefs;
+    use shadcn_iced::prelude::Mode;
 
     #[test]
     fn load_theme_defaults_to_dark() {

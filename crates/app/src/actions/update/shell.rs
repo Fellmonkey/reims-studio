@@ -1,0 +1,271 @@
+//! Window, navigation, logs, the setup wizard and tray actions.
+
+use std::sync::atomic::Ordering;
+
+use iced::{Task, clipboard};
+
+use super::autoupdate::{
+    on_dismiss_update, on_download_update, on_install_update, on_set_autoupdate,
+    on_update_check_finished, on_update_download_finished,
+};
+use super::list_snapshots_task;
+use super::tick::on_tick;
+use super::{apply_ui_prefs, current_ui_prefs, next_accent};
+use crate::state::Job;
+use crate::ui::theme::Notice;
+use crate::ui::toast::Kind as ToastKind;
+use crate::{
+    ActionKind, LOG_LINES, Message, SetupStep, Stage, Studio, apply_host_settings_sync,
+    can_continue, create_vm, load_vm_config, open_url, prepare_installer_task, run_doctor,
+    setup_succeeded, stop_bridge, vm_create_job,
+};
+
+/// Window, navigation, logs and the setup wizard.
+pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
+    match message {
+        Message::Tick => on_tick(studio),
+        Message::AnimationTick => Task::none(),
+        Message::DismissToast(id) => {
+            studio.toasts.dismiss(id);
+            Task::none()
+        }
+        Message::Stage(stage) => {
+            let dashboard = matches!(stage, Stage::Dashboard);
+            if dashboard {
+                studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
+            }
+            studio.stage = stage;
+            if dashboard {
+                list_snapshots_task(studio)
+            } else {
+                Task::none()
+            }
+        }
+        Message::SetTheme(mode) => {
+            studio.theme.mode = mode;
+            studio.theme.follow_system = false;
+            apply_ui_prefs(studio);
+            Task::none()
+        }
+        Message::SetThemeSystem => {
+            studio.theme.follow_system = true;
+            studio.theme.mode = crate::ui::detect_system_mode();
+            apply_ui_prefs(studio);
+            Task::none()
+        }
+        Message::SetUiBase(base) => {
+            studio.theme.base = base;
+            apply_ui_prefs(studio);
+            Task::none()
+        }
+        Message::CycleUiAccent => {
+            studio.theme.accent = next_accent(studio.theme.accent);
+            apply_ui_prefs(studio);
+            Task::none()
+        }
+        Message::SetUiRadius(radius) => {
+            studio.theme.radius = radius;
+            apply_ui_prefs(studio);
+            Task::none()
+        }
+        Message::SetupNext => on_setup_next(studio),
+        Message::SetupBack => {
+            if let Stage::Setup(step) = studio.stage
+                && let Some(previous) = step.previous()
+            {
+                studio.stage = Stage::Setup(previous);
+            }
+            Task::none()
+        }
+        Message::FinishSetup => {
+            if !setup_succeeded(studio) {
+                studio.status =
+                    Notice::error("Setup is not complete yet: the VM must start successfully.");
+                return Task::none();
+            }
+            let flag = studio.portable_root.join("setup_done.flag");
+            if let Some(parent) = flag.parent()
+                && std::fs::create_dir_all(parent).is_ok()
+                && let Err(error) = std::fs::write(&flag, b"done")
+            {
+                studio.push_log(format!("setup_done.flag not written: {error}"));
+            }
+            studio.stage = Stage::Dashboard;
+            studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
+            studio.status = Notice::success("Setup complete. You can now use the dashboard.");
+            studio.push_log("setup complete");
+            Task::none()
+        }
+        Message::RerunSetup => {
+            let flag = studio.portable_root.join("setup_done.flag");
+            if let Err(error) = std::fs::remove_file(&flag)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                studio.push_log(format!("setup_done.flag not removed: {error}"));
+            }
+            studio.stage = Stage::Setup(SetupStep::Welcome);
+            Task::none()
+        }
+        Message::OpenDoc(url) => {
+            match open_url(&url) {
+                Ok(()) => {
+                    studio.status = Notice::success(format!("Opened documentation: {url}"));
+                }
+                Err(error) => {
+                    studio.status = Notice::error(format!("Browser could not start: {error}"));
+                }
+            }
+            Task::none()
+        }
+        Message::CopyLogs => clipboard::write(studio.logs.page(studio.log_page, LOG_LINES)),
+        Message::CopyText(value) => {
+            studio.status = Notice::success("Copied to the clipboard.");
+            clipboard::write(value)
+        }
+        Message::OpenPath(path) => {
+            match crate::open_url(&path) {
+                Ok(()) => studio.status = Notice::success(format!("Opened {path}")),
+                Err(error) => {
+                    studio.status = Notice::error(format!("Could not open {path}: {error}"));
+                }
+            }
+            Task::none()
+        }
+        Message::ToggleLogs => {
+            studio.show_logs = !studio.show_logs;
+            Task::none()
+        }
+        Message::LogPage(value) => {
+            studio.log_page = value as usize;
+            Task::none()
+        }
+        Message::Pause => {
+            studio.paused = !studio.paused;
+            studio.push_log(if studio.paused {
+                "log paused"
+            } else {
+                "log resumed"
+            });
+            Task::none()
+        }
+        Message::Exit => {
+            stop_bridge(studio);
+            iced::exit()
+        }
+        Message::UpdateCheckFinished(result) => on_update_check_finished(studio, result),
+        Message::UpdateDownloadFinished(result) => on_update_download_finished(studio, result),
+        Message::DownloadUpdate => on_download_update(studio),
+        Message::InstallUpdate => on_install_update(studio),
+        Message::CancelUpdateDownload => {
+            if studio.update.state.is_downloading() {
+                studio.update.cancel.store(true, Ordering::Relaxed);
+                studio.status = Notice::warning("Cancelling the update download...");
+            }
+            Task::none()
+        }
+        Message::DismissUpdate => on_dismiss_update(studio),
+        Message::ToggleUpdateCard => {
+            studio.update.card_open = !studio.update.card_open;
+            Task::none()
+        }
+        Message::SetAutoUpdate(enabled) => on_set_autoupdate(studio, enabled),
+        Message::TrayOpen => crate::tray::tray_open_task(),
+        Message::WindowCloseRequested(id) => on_window_close_requested(studio, id),
+        Message::SetTrayMinimize(enabled) => on_set_tray_minimize(studio, enabled),
+        _ => Task::none(),
+    }
+}
+
+/// A close request intercepted from the window (see `window_settings`):
+/// with tray-minimize on the window minimizes instead of quitting — the
+/// tray icon (or the taskbar button) brings it back. With it off, or
+/// from the tray Quit item and the Exit button, the launcher exits for
+/// real through the normal Exit message.
+fn on_window_close_requested(studio: &mut Studio, id: iced::window::Id) -> Task<Message> {
+    if studio.tray.minimize {
+        studio.push_log("window close requested; minimized to the system tray instead of exiting");
+        iced::window::minimize(id, true)
+    } else {
+        Task::done(Message::Exit)
+    }
+}
+
+/// Flips the close-to-tray preference and persists it.
+fn on_set_tray_minimize(studio: &mut Studio, enabled: bool) -> Task<Message> {
+    studio.tray.minimize = enabled;
+    let prefs = current_ui_prefs(studio);
+    match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
+        Ok(()) => {
+            studio.status = Notice::success(if enabled {
+                "Closing the window will minimize to the tray."
+            } else {
+                "Closing the window will quit the launcher."
+            });
+        }
+        Err(error) => {
+            studio.status = Notice::error(format!("Tray setting not saved: {error}"));
+        }
+    }
+    Task::none()
+}
+
+/// Advance in the wizard, creating the VM on a worker thread when needed.
+fn on_setup_next(studio: &mut Studio) -> Task<Message> {
+    let step = match studio.stage {
+        Stage::Setup(step) => step,
+        _ => return Task::none(),
+    };
+    let (allowed, reason) = can_continue(studio, step);
+    if !allowed {
+        studio.status = Notice::warning(reason);
+        return Task::none();
+    }
+    let mut task = Task::none();
+    match step {
+        SetupStep::Welcome => task = run_doctor(studio),
+        SetupStep::Configure if studio.form.vm_created => {
+            task = prepare_installer_task(studio);
+        }
+        SetupStep::Configure => {
+            // OpenCore generation and thin disk creation can take seconds;
+            // show a spinner and do them off the UI thread so the window never
+            // looks frozen on "Create VM".
+            let job = match vm_create_job(studio) {
+                Ok(job) => job,
+                Err(error) => {
+                    let error = error.to_string();
+                    studio.status = Notice::error(error.clone());
+                    studio
+                        .toasts
+                        .push("VM not created", Some(error), ToastKind::Error);
+                    return Task::none();
+                }
+            };
+            studio.pending_action = Some(Job::start(ActionKind::Vm));
+            studio.toasts.busy(
+                "Creating VM",
+                Some(format!("Writing {} and its OpenCore image", job.name)),
+            );
+            return Task::perform(
+                async move {
+                    match tokio::task::spawn_blocking(move || {
+                        let config = create_vm(&job).map_err(|error| error.to_string())?;
+                        let host_settings = apply_host_settings_sync(&job.root, &job.name).err();
+                        Ok((config, host_settings))
+                    })
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => Err(format!("VM creation task failed: {error}")),
+                    }
+                },
+                Message::VmCreated,
+            );
+        }
+        SetupStep::Doctor | SetupStep::Engine | SetupStep::Install => {}
+    }
+    if let Some(next) = step.next() {
+        studio.stage = Stage::Setup(next);
+    }
+    task
+}

@@ -244,7 +244,11 @@ fn is_qemu_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[cfg(windows)]
+    use super::contains_path;
+    use super::{Volume, pick_volume, process_created_at};
 
     fn volume(mount: &str) -> Volume {
         Volume {

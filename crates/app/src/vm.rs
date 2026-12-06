@@ -1,0 +1,646 @@
+//! Virtual-machine lifecycle: configuration, creation, provisioning, start and resume.
+
+use crate::AppError;
+use crate::AppResult;
+use crate::CtlClient;
+use crate::InstallerKind;
+use crate::Message;
+use crate::Studio;
+use crate::VmCreateJob;
+use crate::args::{join_args, merge_incoming_defer};
+use crate::catalog::engine_is_installed;
+use crate::constants;
+use crate::fsutil;
+use crate::host_setup;
+use crate::host_setup::set_portable_env;
+use crate::output;
+use crate::selected;
+use crate::suspend;
+use iced::Task;
+use reims_core::prelude::EngineManifest;
+use reims_core::prelude::Validate;
+use reims_core::prelude::VmConfig;
+use reims_core::prelude::load_json;
+use reims_core::prelude::load_toml;
+use reims_engine_mgr::Tool;
+use reims_engine_mgr::engine_dir;
+use reims_engine_mgr::tool;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+/// Inputs needed to register and start the VM on a worker thread.
+#[derive(Debug, Clone)]
+pub(crate) struct VmStartJob {
+    pub(crate) root: PathBuf,
+    pub(crate) name: String,
+    pub(crate) engine_id: String,
+    pub(crate) installer_kind: InstallerKind,
+    pub(crate) gpu_select: String,
+    /// Register the VM in reims-ctl before starting it; a VM started from the
+    /// dashboard is already registered.
+    pub(crate) register: bool,
+}
+
+/// Registers the VM in reims-ctl and starts QEMU, off the UI thread.
+///
+/// Registration runs `reims-ctl` subprocesses and the launch spawns QEMU, so
+/// both must never run inside an `update` tick on the UI thread.
+pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
+    let client = CtlClient::at(&job.root, &job.engine_id);
+    let config = read_vm_config(&job.root, &job.name).map_err(|error| error.to_string())?;
+    // A portable folder that moved, or an engine that changed since the VM
+    // was registered, leaves absolute paths in reims-ctl's vm.toml pointing
+    // at the old location; recreate the registration instead of failing.
+    let register = job.register
+        || crate::actions::ctl::ctl_registration_stale(
+            &job.root,
+            &job.name,
+            &job.engine_id,
+            config.installer_attached,
+        );
+    if register {
+        client
+            .register(
+                &config,
+                job.installer_kind == InstallerKind::Offline,
+                &job.gpu_select,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    client.start(&job.name).map_err(|error| error.to_string())?;
+    Ok(config)
+}
+
+/// Starts the VM lifecycle on a background task; the window stays responsive.
+pub(crate) fn start_vm_task(studio: &Studio, register: bool) -> Task<Message> {
+    let job = VmStartJob {
+        root: studio.portable_root.clone(),
+        name: studio.vm_name.clone(),
+        engine_id: studio
+            .installed_engine_id
+            .clone()
+            .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
+            .unwrap_or_default(),
+        installer_kind: studio.installer.kind,
+        gpu_select: studio.gpu.select.clone(),
+        register,
+    };
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || start_vm_sync(&job)).await {
+                Ok(result) => result,
+                Err(error) => Err(format!("VM start task failed: {error}")),
+            }
+        },
+        Message::VmStarted,
+    )
+}
+
+/// When a still-running QEMU from a previous launcher session started, for
+/// adoption at boot: the pidfile names the process and the OS reports its
+/// creation time, restoring real uptime instead of claiming "just started".
+pub(crate) fn adopted_vm_started_at(ctl_dir: &Path) -> Option<std::time::Instant> {
+    let pid: u32 = std::fs::read_to_string(ctl_dir.join("qemu.pid"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    if !reims_platform::qemu_process_is_alive(pid) {
+        return None;
+    }
+    let started = reims_platform::process_created_at(pid)
+        .and_then(|created| std::time::SystemTime::now().duration_since(created).ok())
+        .and_then(|elapsed| std::time::Instant::now().checked_sub(elapsed))
+        .unwrap_or_else(std::time::Instant::now);
+    Some(started)
+}
+
+/// Whether an engine bundle advertises live migration in its manifest.
+///
+/// Current engine builds block migration in the graphics device; only builds
+/// carrying the `vm-suspend` capability can save and restore guest state.
+pub(crate) fn engine_supports_suspend(root: &Path, engine_id: &str) -> bool {
+    let manifest = engine_dir(root, engine_id).join("manifest.json");
+    let Ok(raw) = std::fs::read(&manifest) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    value
+        .get("capabilities")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|capabilities| {
+            capabilities
+                .iter()
+                .any(|capability| capability.as_str() == Some("vm-suspend"))
+        })
+}
+
+/// Hardware fingerprint of the current VM for suspend sealing and validation.
+pub(crate) fn suspend_expectation(studio: &Studio) -> suspend::SuspendExpectation {
+    let (engine_id, qemu_revision) = studio
+        .installed_engine_id
+        .as_deref()
+        .map(|id| {
+            let manifest_path =
+                reims_engine_mgr::engine_dir(&studio.portable_root, id).join("manifest.json");
+            let revision = load_json::<EngineManifest>(&manifest_path)
+                .map(|manifest| manifest.qemu_revision)
+                .unwrap_or_default();
+            (id.to_owned(), revision)
+        })
+        .unwrap_or_default();
+    suspend::SuspendExpectation {
+        vm_name: studio.vm_name.clone(),
+        ram_mib: studio.form.ram.trim().parse().unwrap_or(0),
+        vcpus: studio.form.vcpus.trim().parse().unwrap_or(0),
+        resolution: studio.form.resolution.clone(),
+        graphics: studio.vm_config.as_ref().map_or_else(
+            || String::from("unknown"),
+            |config| format!("{:?}", config.graphics),
+        ),
+        disk_bus: studio.vm_config.as_ref().map_or_else(
+            || String::from("unknown"),
+            |config| format!("{:?}", config.disk_bus),
+        ),
+        engine_id,
+        qemu_revision,
+    }
+}
+
+/// Ensures an extra-args string carries the `-L` firmware share path,
+/// restoring it when a previous round-trip dropped it.
+pub(crate) fn with_share_path(args: &str, bios: &Path) -> String {
+    if args.contains("share/qemu") {
+        return args.to_owned();
+    }
+    let quoted = join_args(&[
+        String::from("-L"),
+        bios.to_string_lossy().replace('\\', "/"),
+    ]);
+    if args.is_empty() {
+        quoted
+    } else {
+        format!("{quoted} {args}")
+    }
+}
+
+/// Reads the `extra_args` of a `reims-ctl` VM configuration as one
+/// shell-split string.
+///
+/// Current `reims-ctl` writes an array (`["-L", "D:/portable macOS/..."]`);
+/// older records used a plain string. Reading only the string form silently
+/// dropped the `-L` firmware path on resume, and QEMU then exited failing
+/// to find its ROM files.
+pub(crate) fn read_extra_args(config_path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(config_path) else {
+        return String::new();
+    };
+    let Ok(value) = text.parse::<toml::Table>() else {
+        return String::new();
+    };
+    match value.get("extra_args") {
+        Some(toml::Value::String(args)) => args.clone(),
+        Some(toml::Value::Array(items)) => {
+            let tokens: Vec<String> = items
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
+            join_args(&tokens)
+        }
+        _ => String::new(),
+    }
+}
+
+/// Inputs needed to resume a suspended VM on a worker thread.
+#[derive(Debug, Clone)]
+pub(crate) struct VmResumeJob {
+    pub(crate) root: PathBuf,
+    pub(crate) name: String,
+    pub(crate) engine_id: String,
+    pub(crate) expected: suspend::SuspendExpectation,
+    pub(crate) progress: Arc<AtomicU64>,
+}
+
+pub(crate) fn stop_failed_incoming(client: &CtlClient, name: &str, socket: &Path) {
+    if suspend::quit_vm(socket).is_err() {
+        let _ = client.stop(name);
+    }
+}
+
+/// Restores a suspended VM: validates the sealed pair, starts QEMU paused
+/// with `-incoming defer`, restores the original extra arguments, migrates
+/// the saved state in over QMP and continues the guest, off the UI thread.
+///
+/// The snapshot files are consumed only after the guest runs again, so a
+/// failed resume can be retried.
+pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
+    let client = CtlClient::at(&job.root, &job.engine_id);
+    let dir = crate::actions::ctl::ctl_vm_dir(&job.root, &job.name);
+    let (state, media) = suspend::validate_suspend(&dir, &job.expected)?;
+    let mut original_args = read_extra_args(&dir.join("vm.toml"));
+    // A registration that lost its `-L` firmware path (an earlier resume
+    // round-trip used to drop it) would exit QEMU failing to find ROM
+    // files; restore it here so the incoming start can find them. The
+    // repaired string is also what gets restored after the start.
+    let bios = reims_engine_mgr::engine_dir(&job.root, &job.engine_id)
+        .join("share")
+        .join("qemu");
+    if bios.is_dir() {
+        original_args = with_share_path(&original_args, &bios);
+    }
+    let incoming_args = merge_incoming_defer(&original_args);
+    client
+        .set_extra_args(&job.name, &incoming_args)
+        .map_err(|error| error.to_string())?;
+    let start_result = client.start(&job.name);
+    let restore_result = client.set_extra_args(&job.name, &original_args);
+    let socket = dir.join("qmp.sock");
+    if let Err(error) = start_result {
+        stop_failed_incoming(&client, &job.name, &socket);
+        return Err(format!("start incoming VM failed: {error}"));
+    }
+    if let Err(error) = restore_result {
+        stop_failed_incoming(&client, &job.name, &socket);
+        return Err(format!("restore VM start arguments failed: {error}"));
+    }
+    if let Err(error) = suspend::resume_from_file(&socket, &dir, &state, &media, &job.progress) {
+        stop_failed_incoming(&client, &job.name, &socket);
+        return Err(error);
+    }
+    // The state is consumed now; a leftover pair would resurrect the same
+    // guest at the next boot, so removal failures are worth a log line but
+    // must not fail a resume that already succeeded.
+    let _ = suspend::remove_suspend_state(&dir);
+    Ok(())
+}
+
+/// Number of configured VMs whose graphics would open a reims-vgpu window.
+pub(crate) fn count_windowed_vms(root: &Path) -> usize {
+    let Ok(directories) = std::fs::read_dir(root.join("vms")) else {
+        return 0;
+    };
+    directories
+        .flatten()
+        .filter_map(|entry| load_toml::<VmConfig>(&entry.path().join("vm.toml")).ok())
+        .filter(|config| config.graphics != reims_core::contracts::GraphicsMode::SvgaSafe)
+        .count()
+}
+
+pub(crate) fn tool_version(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let mut command = Command::new(path);
+    command.arg("--version");
+    host_setup::no_console_window(&mut command);
+    let output = command.output().ok()?;
+    output.status.success().then(|| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    })
+}
+
+/// Returns true when the selected engine is fully installed and usable.
+pub(crate) fn engine_ready(studio: &Studio) -> bool {
+    !studio.engine_install.installing
+        && selected(studio).is_some_and(|engine| {
+            studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str())
+                && engine_is_installed(&studio.portable_root, engine)
+        })
+}
+
+/// Whether this VM's QEMU process is still alive.
+///
+/// `reims-ctl` owns the VM and does not expose a TCP QMP port: it starts QEMU
+/// with `-qmp unix:<vm dir>/qmp.sock,...` and records the spawned pid in
+/// `<vm dir>/qemu.pid`. The pidfile is the VM-specific liveness signal; the
+/// legacy TCP probe stays as a fallback for engines that still publish QMP on
+/// the port from `settings.toml`. Replacing a running engine's binaries
+/// underneath it would corrupt the session, as upstream's `reims-ctl update`
+/// also refuses to do.
+pub(crate) fn vm_is_running(studio: &Studio) -> bool {
+    #[cfg(test)]
+    if let Some(result) = studio.vm.liveness_override {
+        return result;
+    }
+    let vm_dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
+    if let Ok(raw) = std::fs::read_to_string(vm_dir.join("qemu.pid"))
+        && let Ok(pid) = raw.trim().parse::<u32>()
+        && reims_platform::qemu_process_is_alive(pid)
+    {
+        return true;
+    }
+    let Ok(port) = studio.form.qmp_port.trim().parse::<u16>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        constants::VM_STATUS_TIMEOUT,
+    )
+    .is_ok()
+}
+
+/// Path of the QMP socket `reims-ctl` gives this VM's QEMU process.
+pub(crate) fn vm_qmp_socket(studio: &Studio) -> PathBuf {
+    crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name).join("qmp.sock")
+}
+
+/// The VM text fields of the wizard, parsed into a validated [`VmConfig`].
+///
+/// `vm_config`, the background creation job and the inspector all read the
+/// same four fields, so the parsing lives here once.
+pub(crate) struct VmForm<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) ram: &'a str,
+    pub(crate) vcpus: &'a str,
+    pub(crate) resolution: &'a str,
+}
+
+impl VmForm<'_> {
+    /// Parses and validates the form without touching the disk.
+    pub(crate) fn config(&self) -> AppResult<VmConfig> {
+        let ram = self
+            .ram
+            .parse::<u64>()
+            .map_err(|error| AppError::Invalid(format!("invalid RAM: {error}")))?;
+        let vcpus = self
+            .vcpus
+            .parse::<u32>()
+            .map_err(|error| AppError::Invalid(format!("invalid vCPU count: {error}")))?;
+        let (width, height) = self
+            .resolution
+            .split_once('x')
+            .ok_or_else(|| AppError::Invalid(String::from("resolution must be WIDTHxHEIGHT")))?;
+        let mut config = VmConfig::new(self.name.to_owned());
+        config.ram_mib = ram;
+        config.vcpus = vcpus;
+        config.resolution.width = width
+            .parse()
+            .map_err(|_| AppError::Invalid(String::from("invalid width")))?;
+        config.resolution.height = height
+            .parse()
+            .map_err(|_| AppError::Invalid(String::from("invalid height")))?;
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+/// Builds a validated VM config without writing anything to disk.
+pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
+    VmForm {
+        name: &studio.vm_name,
+        ram: &studio.form.ram,
+        vcpus: &studio.form.vcpus,
+        resolution: &studio.form.resolution,
+    }
+    .config()
+}
+
+/// Path of a VM's contract file.
+pub(crate) fn vm_toml(root: &Path, name: &str) -> PathBuf {
+    root.join("vms").join(name).join("vm.toml")
+}
+
+/// Reads a VM contract from disk; boot, save and the catalog actions all go
+/// through this one conversion.
+pub(crate) fn read_vm_config(root: &Path, name: &str) -> AppResult<VmConfig> {
+    Ok(load_toml(&vm_toml(root, name))?)
+}
+
+/// Reads `vms/<name>/vm.toml` for the inspector, or `None` when absent.
+pub(crate) fn load_vm_config(root: &Path, name: &str) -> Option<VmConfig> {
+    read_vm_config(root, name).ok()
+}
+
+/// Captures the UI state a VM creation needs before moving to a worker task.
+pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
+    let engine_id = studio
+        .installed_engine_id
+        .clone()
+        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
+        .ok_or_else(|| AppError::Invalid(String::from("no installed engine selected")))?;
+    Ok(VmCreateJob {
+        root: studio.portable_root.clone(),
+        name: studio.vm_name.clone(),
+        ram: studio.form.ram.clone(),
+        vcpus: studio.form.vcpus.clone(),
+        resolution: studio.form.resolution.clone(),
+        token: studio.bridge_token.clone(),
+        bridge_port: studio.form.bridge_port.clone(),
+        engine_id,
+    })
+}
+
+pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
+    let config = VmForm {
+        name: &job.name,
+        ram: &job.ram,
+        vcpus: &job.vcpus,
+        resolution: &job.resolution,
+    }
+    .config()?;
+
+    let vm_dir = job.root.join("vms").join(&config.name);
+    std::fs::create_dir_all(&vm_dir).map_err(AppError::io)?;
+    fsutil::write_toml(&vm_dir.join("vm.toml"), &config)?;
+    // The bridge token is written here so the install step can inject it into
+    // the guest LaunchAgent later.
+    std::fs::write(vm_dir.join("bridge.token"), job.token.as_bytes()).map_err(AppError::io)?;
+    provision_vm(&job.root, &job.engine_id, &config)?;
+    prepare_guest_agent(&job.root, &job.token, &job.bridge_port)?;
+    Ok(config)
+}
+
+/// Applies the host-side OpenCore settings right after VM creation, off the
+/// UI thread. This is the same write [`set_vm_settings`] performs, without
+/// needing the app state, so a failure here never fails the VM creation.
+pub(crate) fn apply_host_settings_sync(root: &Path, name: &str) -> Result<(), String> {
+    let mut config = read_vm_config(root, name).map_err(|error| error.to_string())?;
+    config.scan_policy = constants::SCAN_POLICY;
+    config.validate().map_err(|error| error.to_string())?;
+    fsutil::write_toml(&vm_toml(root, name), &config).map_err(|error| error.to_string())
+}
+
+/// Guest kexts in the order `set.toml` declares them, which is OpenCore's
+/// Kernel > Add order. Falls back to alphabetical order for older bundles.
+pub(crate) fn kexts_in_order(guest: &Path) -> AppResult<Vec<PathBuf>> {
+    let set = guest.join("set.toml");
+    let mut names = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(&set) {
+        for line in text.lines() {
+            if let Some(value) = line.trim().strip_prefix("BundlePath = \"")
+                && let Some((name, _)) = value.split_once('"')
+            {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    if !names.is_empty() {
+        let ordered = names
+            .into_iter()
+            .map(|name| guest.join(name))
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        if !ordered.is_empty() {
+            return Ok(ordered);
+        }
+    }
+    let mut kexts = std::fs::read_dir(guest)
+        .map_err(|error| AppError::Task(format!("cannot list guest kexts: {error}")))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.extension().is_some_and(|ext| ext == "kext"))
+        .collect::<Vec<_>>();
+    kexts.sort();
+    Ok(kexts)
+}
+
+pub(crate) const GUEST_AGENT_PLIST: &str =
+    include_str!("../../../guest-agent/reims-clip-agent.plist");
+pub(crate) const GUEST_AGENT_SCRIPT: &str = include_str!("../../../guest-agent/clip-agent.sh");
+
+/// Writes the guest agent files into the bridge's share folder. The guest
+/// fetches them over the existing HTTP bridge (the bundled QEMU has no 9p).
+pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult<()> {
+    let share = root.join("share");
+    std::fs::create_dir_all(&share).map_err(AppError::io)?;
+    let agent = GUEST_AGENT_SCRIPT.replace("REPLACE_WITH_SLIRP_GATEWAY", constants::SLIRP_GATEWAY);
+    let plist = GUEST_AGENT_PLIST
+        .replace("REPLACE_WITH_GENERATED_TOKEN", token.trim())
+        .replace(
+            &format!("<string>{}</string>", constants::DEFAULT_BRIDGE_PORT),
+            &format!("<string>{bridge_port}</string>"),
+        );
+    let install = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         base=http://{}:{}\n\
+         token={}\n\
+         mkdir -p \"$HOME/Library/LaunchAgents\" /usr/local/bin\n\
+         curl -fsS -H \"Authorization: Bearer $token\" \"$base/files/clip-agent.sh\" -o /usr/local/bin/reims-clip-agent.sh\n\
+         chmod +x /usr/local/bin/reims-clip-agent.sh\n\
+         curl -fsS -H \"Authorization: Bearer $token\" \"$base/files/reims-clip-agent.plist\" -o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         launchctl unload \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\" 2>/dev/null || true\n\
+         launchctl load \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         echo 'Reims clipboard agent installed.'\n",
+        constants::SLIRP_GATEWAY,
+        bridge_port,
+        token.trim()
+    );
+    for (name, content) in [
+        ("reims-clip-agent.plist", plist.as_str()),
+        ("clip-agent.sh", agent.as_str()),
+        ("install.sh", install.as_str()),
+    ] {
+        std::fs::write(share.join(name), content).map_err(AppError::io)?;
+    }
+    Ok(())
+}
+
+/// Uses the bundled reims-util to create OpenCore/OVMF for the VM, then the
+/// bundled qemu-img to make its thin system disk. Mirrors upstream
+/// install-ctl.sh: CI only compiles tools, the launcher does setup work.
+pub(crate) fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> AppResult<()> {
+    let bundle = reims_engine_mgr::engine_dir(root, engine_id);
+    let vm_dir = reims_engine_mgr::vm_dir(root, &config.name);
+    let util = tool(root, engine_id, Tool::ReimsUtil);
+    if util.is_file() {
+        let mut command = Command::new(&util);
+        set_portable_env(&mut command, root);
+        command
+            .current_dir(&vm_dir)
+            .args(["opencore", "-o", "OpenCore.qcow2"]);
+        let guest = bundle.join("firmware").join("guest");
+        for kext in kexts_in_order(&guest)? {
+            command.arg("--add-kext").arg(kext);
+        }
+        let output = command
+            .output()
+            .map_err(|error| AppError::Task(format!("cannot run reims-util: {error}")))?;
+        if !output.status.success() {
+            return Err(AppError::Task(format!(
+                "reims-util opencore failed: {}",
+                output::stderr(&output)
+            )));
+        }
+        // The adapter resolves OVMF_CODE.fd inside the engine bundle.
+        std::fs::copy(
+            vm_dir.join("OVMF_CODE.fd"),
+            bundle.join("firmware").join("OVMF_CODE.fd"),
+        )
+        .map_err(AppError::io)?;
+    } else {
+        // Older bundles/tests may ship the generated files directly.
+        for name in ["OpenCore.qcow2", "OVMF_VARS.fd"] {
+            let source = bundle.join("firmware").join(name);
+            if !source.is_file() {
+                return Err(AppError::Invalid(format!(
+                    "engine bundle is missing firmware/{name}"
+                )));
+            }
+            // Reprovisioning an existing VM (engine switch) must not reset
+            // its firmware variables; only a fresh VM needs the bundle copy.
+            // OpenCore always refreshes so the new engine's kexts apply.
+            let destination = vm_dir.join(name);
+            if name != "OVMF_VARS.fd" || !destination.exists() {
+                std::fs::copy(&source, destination).map_err(AppError::io)?;
+            }
+        }
+    }
+    std::fs::write(vm_dir.join("engine.id"), engine_id).map_err(AppError::io)?;
+    // The system disk is user data once created: engine switches reprovision
+    // firmware and OpenCore, never the disk. Only a fresh VM gets a new one.
+    let disk = vm_dir.join("disk.qcow2");
+    if disk.exists() {
+        return Ok(());
+    }
+    let img = tool(root, engine_id, Tool::QemuImg);
+    if img.is_file() {
+        let output = Command::new(&img)
+            .args(["create", "-f", "qcow2"])
+            .arg(&disk)
+            .arg(constants::SYSTEM_DISK_SIZE)
+            .output()
+            .map_err(|error| AppError::Task(format!("cannot create system disk: {error}")))?;
+        if !output.status.success() {
+            return Err(AppError::Task(format!(
+                "cannot create system disk: {}",
+                output::stderr(&output)
+            )));
+        }
+    } else {
+        std::fs::write(&disk, b"").map_err(AppError::io)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn set_vm_settings(
+    studio: &mut Studio,
+    installer_attached: Option<bool>,
+) -> AppResult<()> {
+    let path = vm_toml(&studio.portable_root, &studio.vm_name);
+    let mut config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
+    config.scan_policy = constants::SCAN_POLICY;
+    if let Some(value) = installer_attached {
+        config.installer_attached = value;
+    }
+    config.validate()?;
+    fsutil::write_toml(&path, &config)?;
+    studio.vm_config = Some(config);
+    Ok(())
+}
+
+/// Builds the full QEMU invocation, including the environment, for the current VM.
+pub(crate) fn render_command(studio: &Studio) -> AppResult<String> {
+    CtlClient::for_studio(studio)?.run(&["command", &studio.vm_name])
+}

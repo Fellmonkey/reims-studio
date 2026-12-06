@@ -15,7 +15,8 @@ use shadcn_iced::prelude::Icon;
 use shadcn_iced::tokens;
 
 use crate::Studio;
-use crate::ui::{Ui, theme as t, tokens as layout};
+use crate::ui::element::Ui;
+use crate::ui::{theme as t, tokens as layout};
 
 /// Meaning and colour of one part of a meter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,18 +71,18 @@ pub(crate) enum Unit {
 /// Builds the three meters from cached state. Pure: no I/O, no allocations
 /// beyond the labels, so layout and numbers can be tested without a window.
 pub(crate) fn meters(studio: &Studio) -> Vec<Meter> {
-    let Some(metrics) = &studio.host_metrics else {
+    let Some(metrics) = &studio.metrics.host else {
         return vec![
             pending("Memory", "memory-stick", Unit::Mib),
             pending("Processor", "cpu", Unit::Percent),
             pending("Storage", "hard-drive", Unit::Bytes),
         ];
     };
-    let running = studio.vm_launched;
-    let vm = studio.vm_metrics.as_ref();
+    let running = studio.vm.launched;
+    let vm = studio.metrics.vm.as_ref();
     let total_mib = metrics.total_memory_mib;
     let available_mib = metrics.available_memory_mib;
-    let reserved_mib = parse_count(&studio.ram);
+    let reserved_mib = parse_count(&studio.form.ram);
     let logical = metrics.logical_cpus as u64;
     let cpu_total = logical.saturating_mul(100);
     let host_busy_pct = metrics.cpu_usage_percent as u64;
@@ -148,7 +149,7 @@ pub(crate) fn meters(studio: &Studio) -> Vec<Meter> {
     } else if running {
         format!(
             "{} guest vCPUs · {}% total load across {} logical CPUs",
-            parse_count(&studio.vcpus).min(logical),
+            parse_count(&studio.form.vcpus).min(logical),
             host_busy_pct,
             metrics.logical_cpus
         )
@@ -156,7 +157,7 @@ pub(crate) fn meters(studio: &Studio) -> Vec<Meter> {
         format!(
             "{} logical CPUs · guest planned {} vCPUs",
             metrics.logical_cpus,
-            parse_count(&studio.vcpus)
+            parse_count(&studio.form.vcpus)
         )
     };
 
@@ -419,14 +420,14 @@ fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::app_flow::boot_with_root;
+    use super::pending;
+    use crate::test_support::test_studio;
+    use crate::ui::telemetry::SegmentKind;
+    use crate::ui::telemetry::Unit;
+    use crate::ui::telemetry::format_value;
+    use crate::ui::telemetry::meters;
+    use crate::ui::telemetry::storage_segments;
     use reims_platform::VmMetrics;
-
-    fn test_studio() -> Studio {
-        let directory = tempfile::tempdir().expect("temp dir");
-        boot_with_root(directory.path())
-    }
 
     fn sample(pct: f32, rss_mib: u64) -> VmMetrics {
         VmMetrics {
@@ -462,8 +463,8 @@ mod tests {
 
     #[test]
     fn real_vm_metrics_feed_the_guest_segments() {
-        let mut studio = test_studio();
-        studio.host_metrics = Some(reims_platform::HostMetrics {
+        let (_directory, mut studio) = test_studio();
+        studio.metrics.host = Some(reims_platform::HostMetrics {
             total_memory_mib: 16_384,
             available_memory_mib: 9_000,
             logical_cpus: 16,
@@ -474,8 +475,8 @@ mod tests {
             volume_mount: String::from("/"),
             tracked_file_bytes: 12_000,
         });
-        studio.vm_launched = true;
-        studio.vm_metrics = Some(sample(450.0, 5_120));
+        studio.vm.launched = true;
+        studio.metrics.vm = Some(sample(450.0, 5_120));
 
         let list = meters(&studio);
         let memory = &list[0];
@@ -504,8 +505,8 @@ mod tests {
 
     #[test]
     fn cpu_parts_never_exceed_the_logical_percent_total() {
-        let mut studio = test_studio();
-        studio.host_metrics = Some(reims_platform::HostMetrics {
+        let (_directory, mut studio) = test_studio();
+        studio.metrics.host = Some(reims_platform::HostMetrics {
             total_memory_mib: 16_384,
             available_memory_mib: 9_000,
             logical_cpus: 12,
@@ -516,8 +517,8 @@ mod tests {
             volume_mount: String::from("/"),
             tracked_file_bytes: 0,
         });
-        studio.vm_launched = true;
-        studio.vm_metrics = Some(sample(1_500.0, 4_096));
+        studio.vm.launched = true;
+        studio.metrics.vm = Some(sample(1_500.0, 4_096));
 
         let cpu = &meters(&studio)[1];
         let sum: u64 = cpu.segments.iter().map(|segment| segment.value).sum();
@@ -535,7 +536,7 @@ mod tests {
 
     #[test]
     fn missing_metrics_keep_three_placeholder_meters() {
-        let studio = test_studio();
+        let (_directory, studio) = test_studio();
         let list = meters(&studio);
         assert_eq!(list.len(), 3);
         assert!(list.iter().all(|meter| meter.total == 0));

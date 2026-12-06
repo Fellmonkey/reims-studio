@@ -1,8 +1,9 @@
 //! Step list of the wizard sidebar.
 
 use crate::SetupStep;
+use crate::ui::element::Ui;
 use crate::ui::theme::{self as t, Tone};
-use crate::ui::{Ui, tokens};
+use crate::ui::tokens;
 use iced::widget::column;
 use shadcn_iced::item::{self, item};
 

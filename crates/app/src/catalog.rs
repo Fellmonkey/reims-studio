@@ -1,16 +1,16 @@
 //! Reading and presenting the engine catalog shown in the launcher.
 
 use std::fs::File;
-use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::fsutil;
 use reims_core::prelude::{
-    Channel, EngineIndex, EngineRelease, HostOs, Validate, load_json, parse_json, size,
+    Channel, EngineIndex, EngineManifest, EngineRelease, HostOs, MONTH_ABBR, Validate, load_json,
+    parse_json, size,
 };
-use reims_engine_mgr::{engine_dir, unpack_tar_zst, verify_archive};
+use reims_engine_mgr::{DEFAULT_VM, engine_dir, unpack_tar_zst, verify_archive, vm_dir};
 
 /// Release download root; each channel publishes `engines-<channel>/index.json`.
 const INDEX_BASE: &str = "https://github.com/Fellmonkey/reims-studio/releases/download";
@@ -25,6 +25,73 @@ const MAX_INDEX_BYTES: usize = 1024 * 1024;
 pub fn load(path: &Path) -> Result<Vec<EngineRelease>, String> {
     let index: EngineIndex = load_json(path).map_err(|error| error.to_string())?;
     host_engines(index)
+}
+
+/// Returns true when an engine bundle is present with a matching manifest.
+pub(crate) fn engine_is_installed(root: &Path, engine: &EngineRelease) -> bool {
+    let path = engine_dir(root, &engine.engine_id).join("manifest.json");
+    load_json::<EngineManifest>(&path).is_ok_and(|manifest| manifest.engine_id == engine.engine_id)
+}
+
+/// The engine a VM is recorded to use, from its `engine.id` file.
+///
+/// The catalog alone is not authoritative: a VM switched to a development
+/// build has no entry in the master-channel catalog loaded at startup, and
+/// forgetting its engine made every Start fail with an empty engine id.
+/// The recorded id counts only while its bundle is present on disk.
+pub(crate) fn recorded_engine_id(root: &Path, vm_name: &str) -> Option<String> {
+    let recorded = std::fs::read_to_string(vm_dir(root, vm_name).join("engine.id")).ok()?;
+    let engine_id = recorded.trim().to_owned();
+    if engine_id.is_empty() {
+        return None;
+    }
+    let manifest = engine_dir(root, &engine_id).join("manifest.json");
+    manifest.is_file().then_some(engine_id)
+}
+
+/// Index the UI should preselect: the first unpacked build on `channel`, else
+/// the first build on `channel`. Boot and the CLI share this preference so
+/// both surfaces start from the same engine.
+pub(crate) fn preferred_engine_index(
+    engines: &[EngineRelease],
+    root: &Path,
+    channel: Channel,
+) -> Option<usize> {
+    engines
+        .iter()
+        .position(|engine| engine.channel == channel && engine_is_installed(root, engine))
+        .or_else(|| engines.iter().position(|engine| engine.channel == channel))
+}
+
+/// The installed engine to act on: the VM's recorded engine when its bundle
+/// is present, else the first unpacked build on `channel`.
+pub(crate) fn installed_engine_id(
+    root: &Path,
+    channel: Channel,
+    engines: &[EngineRelease],
+) -> Option<String> {
+    recorded_engine_id(root, DEFAULT_VM).or_else(|| {
+        engines
+            .iter()
+            .find(|engine| engine.channel == channel && engine_is_installed(root, engine))
+            .map(|engine| engine.engine_id.clone())
+    })
+}
+
+/// The engine a headless command should target: [`installed_engine_id`],
+/// falling back to the first catalog build on `channel` even before it is
+/// unpacked (the caller then reports the missing bundle itself).
+pub(crate) fn resolve_engine_id(
+    root: &Path,
+    channel: Channel,
+    engines: &[EngineRelease],
+) -> Option<String> {
+    installed_engine_id(root, channel, engines).or_else(|| {
+        engines
+            .iter()
+            .find(|engine| engine.channel == channel)
+            .map(|engine| engine.engine_id.clone())
+    })
 }
 
 /// Downloads the release index, caches it locally and returns host engines.
@@ -106,7 +173,7 @@ pub fn install_with_cancel(
     let mut file = File::create(&partial).map_err(|error| error.to_string())?;
     let mut reader = response.body_mut().as_reader();
     downloaded.store(0, Ordering::Relaxed);
-    copy_body(&mut reader, &mut file, &downloaded, &cancel)?;
+    crate::http::copy_body(&mut reader, &mut file, &downloaded, &cancel, |_| {})?;
     drop(file);
 
     verify_archive(&partial, &engine.archive_sha256).map_err(|error| error.to_string())?;
@@ -114,32 +181,6 @@ pub fn install_with_cancel(
     let destination = engine_dir(root, &engine.engine_id);
     unpack_tar_zst(&archive, &destination).map_err(|error| error.to_string())?;
     Ok(())
-}
-
-/// Copies a response body into `file`, updating progress and honouring cancel.
-///
-/// Bytes already written stay in the partial archive when the caller cancels.
-fn copy_body(
-    reader: &mut impl Read,
-    file: &mut File,
-    downloaded: &AtomicU64,
-    cancel: &AtomicBool,
-) -> Result<(), String> {
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(String::from("cancelled by user"));
-        }
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| format!("download read failed: {error}"))?;
-        if read == 0 {
-            return Ok(());
-        }
-        file.write_all(&buffer[..read])
-            .map_err(|error| error.to_string())?;
-        downloaded.fetch_add(read as u64, Ordering::Relaxed);
-    }
 }
 
 /// Filters an index to the current host and sorts newest build first.
@@ -185,9 +226,6 @@ pub fn line(engine: &EngineRelease) -> String {
 /// Formats an ISO-8601 timestamp into a short human date: `2026-11-27T...`
 /// becomes `27 Nov 2026`. Unparseable input is returned unchanged.
 pub fn human_date(iso: &str) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let date = iso.split('T').next().unwrap_or(iso);
     let mut parts = date.split('-');
     let year = parts.next().unwrap_or("");
@@ -195,7 +233,7 @@ pub fn human_date(iso: &str) -> String {
     let day = parts.next().unwrap_or("");
     match month.parse::<usize>() {
         Ok(index) if (1..=12).contains(&index) => {
-            format!("{} {} {}", day, MONTHS[index - 1], year)
+            format!("{} {} {}", day, MONTH_ABBR[index - 1], year)
         }
         _ => date.to_owned(),
     }
@@ -311,7 +349,31 @@ pub fn supports_macos(engine: &EngineRelease, version: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::catalog::MAX_INDEX_BYTES;
+    use crate::catalog::changelog_summary;
+    use crate::catalog::fetch;
+    use crate::catalog::host_engines;
+    use crate::catalog::index_url;
+    use crate::catalog::install_with_cancel;
+    use crate::catalog::load;
+    use crate::catalog::master_fallback;
+    use crate::catalog::parse_changelog;
+    use crate::catalog::parse_index;
+    use crate::catalog::preferred_engine_index;
+    use crate::catalog::release_url;
+    use crate::catalog::resolve_engine_id;
+    use crate::catalog::supports_macos;
+    use reims_core::prelude::Channel;
+    use reims_core::prelude::EngineIndex;
+    use reims_core::prelude::EngineRelease;
+    use reims_core::prelude::HostOs;
+    use reims_engine_mgr::DEFAULT_VM;
+    use std::fs::File;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn changelog_summary_is_split_from_commit_sections() {
@@ -393,22 +455,10 @@ mod tests {
 
     #[test]
     fn release_url_points_to_the_tag_page() {
-        let engine = EngineRelease {
-            engine_id: String::from("win64-master-a"),
-            os: HostOs::Windows,
-            channel: reims_core::contracts::Channel::Master,
-            abi_version: 1,
-            archive_sha256: "a".repeat(64),
-            archive_size: 1,
-            url: String::from(
-                "https://github.com/owner/repo/releases/download/engines-master/a.tar.zst",
-            ),
-            supported_macos_range: String::from("26.4+"),
-            changelog: None,
-            built_at: None,
-            source_revision: None,
-            qemu_revision: None,
-        };
+        let mut engine = engine("win64-master-a", HostOs::Windows);
+        engine.url = String::from(
+            "https://github.com/owner/repo/releases/download/engines-master/a.tar.zst",
+        );
         assert_eq!(
             release_url(&engine).as_deref(),
             Some("https://github.com/owner/repo/releases/tag/engines-master")
@@ -417,20 +467,7 @@ mod tests {
 
     #[test]
     fn macos_range_filters_builds() {
-        let mut engine = EngineRelease {
-            engine_id: String::from("win64-master-a"),
-            os: HostOs::Windows,
-            channel: reims_core::contracts::Channel::Master,
-            abi_version: 1,
-            archive_sha256: "a".repeat(64),
-            archive_size: 1,
-            url: String::from("https://example.invalid/a"),
-            supported_macos_range: String::from("26.4+"),
-            changelog: None,
-            built_at: None,
-            source_revision: None,
-            qemu_revision: None,
-        };
+        let mut engine = engine("win64-master-a", HostOs::Windows);
         assert!(supports_macos(&engine, "26.4"));
         assert!(supports_macos(&engine, "27.1"));
         assert!(!supports_macos(&engine, "26.3"));
@@ -440,20 +477,14 @@ mod tests {
     }
 
     fn engine(id: &str, os: HostOs) -> EngineRelease {
-        EngineRelease {
-            engine_id: String::from(id),
-            os,
-            channel: Channel::Master,
-            abi_version: 1,
-            archive_sha256: "a".repeat(64),
-            archive_size: 1,
-            url: String::from("https://example.invalid/a.tar.zst"),
-            supported_macos_range: String::from("26.4+"),
-            changelog: None,
-            built_at: None,
-            source_revision: None,
-            qemu_revision: None,
-        }
+        let mut engine = reims_testkit::release();
+        engine.engine_id = String::from(id);
+        engine.os = os;
+        engine.channel = Channel::Master;
+        engine.archive_sha256 = "a".repeat(64);
+        engine.archive_size = 1;
+        engine.url = String::from("https://example.invalid/a.tar.zst");
+        engine
     }
 
     #[test]
@@ -485,6 +516,65 @@ mod tests {
         assert_eq!(ids, descending);
     }
 
+    fn write_installed_bundle(root: &Path, engine_id: &str) {
+        let dir = root.join("engines").join(engine_id);
+        std::fs::create_dir_all(&dir).expect("bundle dir");
+        let mut manifest = reims_testkit::manifest();
+        manifest.engine_id = String::from(engine_id);
+        manifest.channel = Channel::Master;
+        manifest.video_prop_name = None;
+        manifest.ovmf_code_size = 1;
+        manifest.va_driver_name = None;
+        manifest.va_drivers_relpath = None;
+        manifest.files =
+            std::collections::BTreeMap::from([(String::from("bin/qemu"), "a".repeat(64))]);
+        manifest.guest_kexts = Vec::new();
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string(&manifest).expect("manifest json"),
+        )
+        .expect("write manifest");
+    }
+
+    #[test]
+    fn resolve_prefers_recorded_then_installed_then_any_channel_build() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let host = HostOs::current();
+        let mut plain = engine("win64-master-plain", host);
+        let installed = engine("win64-master-installed", host);
+        let mut dev = engine("win64-development-new", host);
+        dev.channel = Channel::Development;
+        plain.channel = Channel::Master;
+        let engines = vec![plain, installed, dev];
+        write_installed_bundle(root, "win64-master-installed");
+
+        // preference: installed build on the channel beats the earlier plain one
+        assert_eq!(
+            preferred_engine_index(&engines, root, Channel::Master),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_engine_id(root, Channel::Master, &engines).as_deref(),
+            Some("win64-master-installed")
+        );
+        // nothing installed/requested on Development falls back to its first build
+        assert_eq!(
+            resolve_engine_id(root, Channel::Development, &engines).as_deref(),
+            Some("win64-development-new")
+        );
+
+        // a recorded engine (bundle present) wins over every catalog entry,
+        // even with an empty catalog slice
+        let vm_dir = root.join("vms").join(DEFAULT_VM);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        std::fs::write(vm_dir.join("engine.id"), "win64-master-installed\n").expect("engine.id");
+        assert_eq!(
+            resolve_engine_id(root, Channel::Master, &[]).as_deref(),
+            Some("win64-master-installed")
+        );
+    }
+
     #[test]
     fn load_rejects_broken_index() {
         let directory = tempfile::tempdir().expect("temp dir");
@@ -513,34 +603,14 @@ mod tests {
 
     #[test]
     fn install_cancel_leaves_part_file_and_reports() {
-        struct CancellingReader<'a> {
-            data: &'a [u8],
-            cancel: Arc<AtomicBool>,
-        }
-        impl Read for CancellingReader<'_> {
-            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-                if self.data.is_empty() {
-                    return Ok(0);
-                }
-                let read = self.data.len().min(buffer.len());
-                buffer[..read].copy_from_slice(&self.data[..read]);
-                self.data = &self.data[read..];
-                // The UI sets this flag while the body is streaming.
-                self.cancel.store(true, Ordering::Relaxed);
-                Ok(read)
-            }
-        }
-
         let directory = tempfile::tempdir().expect("temp dir");
         let partial = directory.path().join("win64-master-a.tar.zst.part");
         let cancel = Arc::new(AtomicBool::new(false));
         let downloaded = Arc::new(AtomicU64::new(0));
         let mut file = File::create(&partial).expect("create part");
-        let mut reader = CancellingReader {
-            data: b"engine-archive-bytes",
-            cancel: Arc::clone(&cancel),
-        };
-        let error = copy_body(&mut reader, &mut file, &downloaded, &cancel)
+        let mut reader =
+            reims_testkit::CancellingReader::new(b"engine-archive-bytes", Arc::clone(&cancel));
+        let error = crate::http::copy_body(&mut reader, &mut file, &downloaded, &cancel, |_| {})
             .expect_err("cancel must stop the copy");
         assert_eq!(error, "cancelled by user");
         drop(file);

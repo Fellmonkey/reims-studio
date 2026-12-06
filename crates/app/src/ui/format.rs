@@ -7,8 +7,9 @@
 use reims_platform::{Level, PreflightReport};
 
 use crate::InstallerState;
+use crate::ui::element::Ui;
 use crate::ui::theme::Tone;
-use crate::ui::{Ui, widgets};
+use crate::ui::widgets;
 
 /// Dashboard verdict and its tone; blockers outrank warnings.
 pub(crate) fn verdict(report: Option<&PreflightReport>) -> (String, Tone) {
@@ -68,7 +69,16 @@ pub(crate) fn maybe<'a>(element: Option<Ui<'a>>) -> Ui<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::bytes;
+    use crate::InstallerState;
+    use crate::ui::element::Ui;
+    use crate::ui::format::badge_for;
+    use crate::ui::format::count_findings;
+    use crate::ui::format::maybe;
+    use crate::ui::format::verdict;
+    use crate::ui::theme::Tone;
+    use reims_platform::Level;
+    use reims_platform::PreflightReport;
     use reims_platform::{Finding, GpuSelection};
 
     fn report(levels: &[Level]) -> PreflightReport {

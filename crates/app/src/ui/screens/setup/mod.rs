@@ -11,8 +11,9 @@ mod install;
 mod rail;
 mod welcome;
 
+use crate::ui::element::Ui;
 use crate::ui::theme as t;
-use crate::ui::{Ui, format, tokens};
+use crate::ui::{format, tokens};
 use crate::{Message, Page, SetupStep, Studio, can_continue};
 use iced::alignment::Vertical;
 use iced::widget::{column, container, row, text};
@@ -76,7 +77,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
         controls.push(t::secondary("Settings", Message::Stage(Page::Settings)));
     } else {
         controls.push(t::primary_enabled(
-            forward_label(step, studio.vm_created),
+            forward_label(step, studio.form.vm_created),
             allowed.then_some(Message::SetupNext),
         ));
     }
@@ -86,9 +87,12 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
     let busy = studio
         .pending_action
         .as_ref()
-        .is_some_and(crate::ui::load::Job::is_busy)
-        || studio.fix_busy
-        || matches!(studio.installer, crate::InstallerState::Downloading(_));
+        .is_some_and(crate::state::Job::is_busy)
+        || studio.doctor.fix_busy
+        || matches!(
+            studio.installer.state,
+            crate::InstallerState::Downloading(_)
+        );
     let reason_view: Ui<'a> = format::maybe((!allowed && !busy).then(|| t::muted(theme, reason)));
     let footer = row![
         row(controls).spacing(tokens::GAP_MD),
@@ -112,7 +116,10 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::SetupStep;
+    use crate::ui::screens::setup::RECOVERY_NOTE;
+    use crate::ui::screens::setup::RECOVERY_STEPS;
+    use crate::ui::screens::setup::forward_label;
 
     #[test]
     fn forward_labels_follow_the_step_table() {

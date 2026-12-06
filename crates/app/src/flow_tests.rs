@@ -1,10 +1,77 @@
 //! Internal flow tests that need the launcher state.
 
-use super::*;
+use crate::ActionKind;
+use crate::ActionResult;
+use crate::CatalogState;
+use crate::CtlClient;
+use crate::CtlReplyKind;
+use crate::DEFAULT_RAM_MIB;
+use crate::Field;
+use crate::InstallerJob;
+use crate::InstallerKind;
+use crate::InstallerState;
+use crate::Message;
+use crate::Modal;
+use crate::Ports;
+use crate::SetupStep;
+use crate::Stage;
+use crate::Studio;
+use crate::TICKS_TO_CLEAR_SENTINEL;
+use crate::animation_frames_needed;
+use crate::apply_catalog;
+use crate::apply_edit;
+use crate::bootstrap_settings;
+use crate::can_continue;
+use crate::catalog;
+use crate::catalog::engine_is_installed;
+use crate::create_vm;
+use crate::diagnose_into;
+use crate::engine_ready;
+use crate::finish_action;
+use crate::gpu_probe;
+use crate::host_facts;
+use crate::host_setup::set_portable_env;
+use crate::installer_version;
+use crate::is_udif_dmg;
+use crate::kexts_in_order;
+use crate::preflight_input;
+use crate::prepare_guest_agent;
+use crate::prepare_installer_sync;
+use crate::run_with_progress;
+use crate::save_settings;
+use crate::start_bridge;
+use crate::state::Job;
+use crate::state::Load;
+use crate::stop_bridge;
+use crate::test_support::{boot_with_root, suspended_info};
+use crate::ui;
 use crate::ui::screens::dashboard;
 use crate::ui::screens::setup::doctor;
 use crate::ui::screens::setup::forward_label;
+use crate::ui::theme::Notice;
 use crate::ui::theme::Tone;
+use crate::update;
+use crate::vm::vm_config;
+use crate::vm_create_job;
+use crate::warning_signature;
+use reims_core::prelude::Channel;
+use reims_core::prelude::EngineManifest;
+use reims_core::prelude::HostOs;
+use reims_core::prelude::Settings as StudioSettings;
+use reims_core::prelude::Validate;
+use reims_core::prelude::VmConfig;
+use reims_core::prelude::load_json;
+use reims_core::prelude::load_toml;
+use reims_platform::Finding;
+use reims_platform::HostMetrics;
+use reims_platform::Level;
+use reims_platform::PreflightReport;
+use reims_platform::WhpxState;
+use shadcn_iced::prelude::Mode;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::Ordering;
 
 #[test]
 fn dropped_files_land_in_the_incoming_folder() {
@@ -41,21 +108,7 @@ fn dropped_files_land_in_the_incoming_folder() {
 fn a_suspended_vm_offers_resume_and_discard_only() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.suspended = Some(crate::suspend::SuspendInfo {
-        schema_version: 1,
-        vm_name: studio.vm_name.clone(),
-        ram_mib: 8192,
-        vcpus: 4,
-        resolution: String::from("1920x1080"),
-        graphics: String::from("Reims"),
-        disk_bus: String::from("Nvme"),
-        config_hash: String::from("hash"),
-        engine_id: String::new(),
-        qemu_revision: String::new(),
-        media: vec![String::from("C:/vm/disk.qcow2")],
-        created_at_unix: 1_700_000_000,
-        vmstate_size: 42,
-    });
+    studio.suspend.info = Some(suspended_info(&studio));
     assert_eq!(dashboard::state(&studio).0, "suspended");
     let actions = dashboard::actions(&studio);
     assert!(actions.resume && actions.discard);
@@ -71,17 +124,17 @@ fn snapshot_confirmation_gates_restore_and_delete() {
         Message::AskRestoreSnapshot(String::from("studio-1")),
     );
     assert_eq!(
-        studio.snapshot_confirm,
+        studio.snapshots.confirm,
         Some(crate::SnapshotConfirm::Restore(String::from("studio-1")))
     );
     let _ = update(&mut studio, Message::CancelSnapshotConfirm);
-    assert!(studio.snapshot_confirm.is_none());
+    assert!(studio.snapshots.confirm.is_none());
     let _ = update(
         &mut studio,
         Message::AskDeleteSnapshot(String::from("studio-2")),
     );
     assert_eq!(
-        studio.snapshot_confirm,
+        studio.snapshots.confirm,
         Some(crate::SnapshotConfirm::Delete(String::from("studio-2")))
     );
 }
@@ -90,7 +143,7 @@ fn snapshot_confirmation_gates_restore_and_delete() {
 fn snapshot_reply_updates_the_list_newest_first() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.snapshot_busy = true;
+    studio.snapshots.busy = true;
     let _ = update(
         &mut studio,
         Message::SnapshotsListed(Ok(crate::snapshot::SnapshotList {
@@ -117,7 +170,7 @@ fn snapshot_reply_updates_the_list_newest_first() {
             format: String::from("qcow2"),
         })),
     );
-    let loaded = studio.snapshots.ready().expect("loaded list");
+    let loaded = studio.snapshots.list.ready().expect("loaded list");
     assert_eq!(loaded.snapshots[0].name, "studio-new");
     assert_eq!(loaded.disk_actual_bytes, 40_000_000_000);
 
@@ -129,7 +182,7 @@ fn snapshot_reply_updates_the_list_newest_first() {
             result: Err(String::from("locked")),
         },
     );
-    assert!(!studio.snapshot_busy);
+    assert!(!studio.snapshots.busy);
     assert!(studio.status.text.contains("failed"));
 }
 
@@ -187,38 +240,38 @@ async fn loopback_bridge_client_allows_http() {
 fn clipboard_sync_tracks_both_directions_without_echo() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.clipboard_local = String::from("old");
-    studio.clipboard_remote = String::from("old");
+    studio.bridge.clipboard_local = String::from("old");
+    studio.bridge.clipboard_remote = String::from("old");
 
     let _ = update(
         &mut studio,
         Message::HostClipboardRead(Some(String::from("fresh"))),
     );
-    assert_eq!(studio.clipboard_local, "fresh");
-    assert_eq!(studio.clipboard_remote, "fresh");
+    assert_eq!(studio.bridge.clipboard_local, "fresh");
+    assert_eq!(studio.bridge.clipboard_remote, "fresh");
 
-    studio.clipboard_pending = true;
+    studio.bridge.clipboard_pending = true;
     let _ = update(
         &mut studio,
         Message::GuestClipboardRead(Ok(String::from("fresh"))),
     );
-    assert!(!studio.clipboard_pending);
-    assert_eq!(studio.clipboard_remote, "fresh");
+    assert!(!studio.bridge.clipboard_pending);
+    assert_eq!(studio.bridge.clipboard_remote, "fresh");
 }
 
 #[test]
 fn guest_bridge_runs_in_process_and_reports_health() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.bridge_port = String::from("18081");
+    studio.form.bridge_port = String::from("18081");
     // The old implementation looked for reims-guest-bridge.exe beside the
     // launcher and silently did nothing when it was absent.
     let _task = start_bridge(&mut studio);
-    assert!(studio.bridge_stop.is_some());
-    assert!(studio.bridge_healthy);
+    assert!(studio.bridge.stop.is_some());
+    assert!(studio.bridge.healthy);
     stop_bridge(&mut studio);
-    assert!(studio.bridge_stop.is_none());
-    assert!(!studio.bridge_healthy);
+    assert!(studio.bridge.stop.is_none());
+    assert!(!studio.bridge.healthy);
 }
 
 #[test]
@@ -229,11 +282,11 @@ fn an_attached_installer_is_ready_at_boot() {
     let path = directory.path().join("vms/macos-tahoe/vm.toml");
     std::fs::create_dir_all(path.parent().expect("vm dir")).expect("create vm dir");
     std::fs::write(&path, toml::to_string(&config).expect("serialize")).expect("write vm.toml");
-    assert!(boot_with_root(directory.path()).installer.ready());
+    assert!(boot_with_root(directory.path()).installer.state.ready());
 
     config.installer_attached = false;
     std::fs::write(&path, toml::to_string(&config).expect("serialize")).expect("write vm.toml");
-    assert!(!boot_with_root(directory.path()).installer.ready());
+    assert!(!boot_with_root(directory.path()).installer.state.ready());
 }
 
 #[test]
@@ -247,7 +300,7 @@ fn a_blank_screen_dump_never_replaces_the_last_preview() {
         blank: false,
     };
     let _ = update(&mut studio, Message::ScreenCaptured(Ok(good)));
-    assert!(studio.preview.is_some());
+    assert!(studio.preview.frame.is_some());
 
     let blank = crate::screen::Frame {
         handle: iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
@@ -256,10 +309,10 @@ fn a_blank_screen_dump_never_replaces_the_last_preview() {
         blank: true,
     };
     let _ = update(&mut studio, Message::ScreenCaptured(Ok(blank)));
-    assert!(!studio.preview.as_ref().expect("last frame").blank);
+    assert!(!studio.preview.frame.as_ref().expect("last frame").blank);
 
-    studio.vm_launched = true;
-    studio.screen_error = Some(String::from("QMP is not answering"));
+    studio.vm.launched = true;
+    studio.preview.error = Some(String::from("QMP is not answering"));
     let _ = update(
         &mut studio,
         Message::VmCommandDone {
@@ -267,8 +320,8 @@ fn a_blank_screen_dump_never_replaces_the_last_preview() {
             result: Ok(String::from("stopped")),
         },
     );
-    assert!(studio.screen_error.is_none());
-    assert!(studio.preview.is_some());
+    assert!(studio.preview.error.is_none());
+    assert!(studio.preview.frame.is_some());
 }
 
 #[test]
@@ -392,15 +445,15 @@ fn registers_vm_with_bundled_reims_ctl() {
     client
         .register(
             &config,
-            studio.installer_kind == InstallerKind::Offline,
-            &studio.gpu_select,
+            studio.installer.kind == InstallerKind::Offline,
+            &studio.gpu.select,
         )
         .expect("register VM");
     client
         .register(
             &config,
-            studio.installer_kind == InstallerKind::Offline,
-            &studio.gpu_select,
+            studio.installer.kind == InstallerKind::Offline,
+            &studio.gpu.select,
         )
         .expect("re-register VM");
     let config_text = std::fs::read_to_string(
@@ -434,15 +487,15 @@ fn apply_edit_routes_every_field_to_its_own_state() {
     ] {
         apply_edit(&mut studio, field, value.to_owned());
     }
-    assert_eq!(studio.macos_version, "26.4");
+    assert_eq!(studio.form.macos_version, "26.4");
     assert_eq!(studio.vm_name, "vm-name");
-    assert_eq!(studio.ram, "16384");
-    assert_eq!(studio.vcpus, "8");
-    assert_eq!(studio.resolution, "2560x1440");
-    assert_eq!(studio.bridge_port, "9090");
-    assert_eq!(studio.qmp_port, "4445");
-    assert_eq!(studio.gpu_select, "10de:2204");
-    assert_eq!(studio.installer_source, "C:\\installer.dmg");
+    assert_eq!(studio.form.ram, "16384");
+    assert_eq!(studio.form.vcpus, "8");
+    assert_eq!(studio.form.resolution, "2560x1440");
+    assert_eq!(studio.form.bridge_port, "9090");
+    assert_eq!(studio.form.qmp_port, "4445");
+    assert_eq!(studio.gpu.select, "10de:2204");
+    assert_eq!(studio.installer.source, "C:\\installer.dmg");
     let config = vm_config(&studio).expect("fields form a valid config");
     assert_eq!(config.ram_mib, 16384);
     assert_eq!(config.resolution.width, 2560);
@@ -473,9 +526,9 @@ fn install_step_waits_for_the_installer_and_the_launch() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     assert!(!can_continue(&studio, SetupStep::Install).0);
-    studio.installer = InstallerState::Ready;
+    studio.installer.state = InstallerState::Ready;
     assert!(!can_continue(&studio, SetupStep::Install).0);
-    studio.vm_launched = true;
+    studio.vm.launched = true;
     assert!(can_continue(&studio, SetupStep::Install).0);
 }
 
@@ -496,8 +549,8 @@ fn first_launch_starts_at_welcome_and_setup_finishes_to_dashboard() {
     let studio = boot_with_root(directory.path());
     assert_eq!(studio.stage, Stage::Setup(SetupStep::Welcome));
     let mut studio = studio;
-    studio.installer = InstallerState::Ready;
-    studio.vm_launched = true;
+    studio.installer.state = InstallerState::Ready;
+    studio.vm.launched = true;
     let _ = update(&mut studio, Message::FinishSetup);
     assert_eq!(studio.stage, Stage::Dashboard);
     assert!(directory.path().join("setup_done.flag").exists());
@@ -507,7 +560,7 @@ fn first_launch_starts_at_welcome_and_setup_finishes_to_dashboard() {
 fn finish_setup_refuses_a_failed_installer() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.installer = InstallerState::Failed(String::from("no image"));
+    studio.installer.state = InstallerState::Failed(String::from("no image"));
     let _ = update(&mut studio, Message::FinishSetup);
     assert!(matches!(studio.stage, Stage::Setup(_)));
     assert!(!directory.path().join("setup_done.flag").exists());
@@ -533,7 +586,7 @@ fn doctor_warnings_require_acknowledgement() {
     let mut studio = boot_with_root(directory.path());
     studio.stage = Stage::Setup(SetupStep::Doctor);
     assert!(!can_continue(&studio, SetupStep::Doctor).0);
-    studio.preflight = Some(PreflightReport {
+    studio.doctor.report = Some(PreflightReport {
         findings: vec![Finding {
             code: "advisory",
             level: Level::Warning,
@@ -544,10 +597,10 @@ fn doctor_warnings_require_acknowledgement() {
         gpu_selection: reims_platform::GpuSelection::Default,
     });
     assert!(!can_continue(&studio, SetupStep::Doctor).0);
-    let signature = warning_signature(studio.preflight.as_ref().unwrap()).unwrap();
-    studio.warning_signature = Some(signature);
+    let signature = warning_signature(studio.doctor.report.as_ref().unwrap()).unwrap();
+    studio.doctor.warning_signature = Some(signature);
     assert!(can_continue(&studio, SetupStep::Doctor).0);
-    studio.preflight.as_mut().unwrap().findings[0].level = Level::Blocker;
+    studio.doctor.report.as_mut().unwrap().findings[0].level = Level::Blocker;
     assert!(!can_continue(&studio, SetupStep::Doctor).0);
 }
 
@@ -637,15 +690,15 @@ fn catalog_falls_back_to_the_cached_index() {
 fn configure_step_rejects_invalid_form_values() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.ram = String::from("abc");
+    studio.form.ram = String::from("abc");
     assert!(vm_config(&studio).is_err());
-    studio.ram = DEFAULT_RAM_MIB.to_string();
-    studio.vcpus = String::from("0");
+    studio.form.ram = DEFAULT_RAM_MIB.to_string();
+    studio.form.vcpus = String::from("0");
     assert!(vm_config(&studio).is_err());
-    studio.vcpus = String::from("4");
-    studio.resolution = String::from("wide");
+    studio.form.vcpus = String::from("4");
+    studio.form.resolution = String::from("wide");
     assert!(vm_config(&studio).is_err());
-    studio.resolution = String::from("1920x1080");
+    studio.form.resolution = String::from("1920x1080");
     assert!(vm_config(&studio).is_ok());
 }
 
@@ -681,10 +734,10 @@ fn theme_choice_is_persisted_and_restored() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     let _ = update(&mut studio, Message::SetTheme(Mode::Light));
-    assert_eq!(studio.mode, Mode::Light);
+    assert_eq!(studio.theme.mode, Mode::Light);
     assert_eq!(ui::load_ui_prefs(directory.path()).mode, Mode::Light);
     assert_eq!(
-        studio.ui_theme,
+        studio.theme.theme,
         ui::theme_for(&ui::UiPrefs {
             mode: Mode::Light,
             ..ui::UiPrefs::default()
@@ -705,10 +758,10 @@ fn saved_theme_is_restored_at_boot() {
     )
     .expect("save theme");
     let studio = boot_with_root(directory.path());
-    assert_eq!(studio.mode, Mode::Light);
-    assert!(!studio.ui_follow_system);
+    assert_eq!(studio.theme.mode, Mode::Light);
+    assert!(!studio.theme.follow_system);
     assert_eq!(
-        studio.ui_theme,
+        studio.theme.theme,
         ui::theme_for(&ui::UiPrefs {
             mode: Mode::Light,
             follow_system: false,
@@ -722,10 +775,10 @@ fn tick_rate_relaxes_only_when_idle() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     assert!(!crate::needs_fast_tick(&studio), "stopped VM ticks slowly");
-    studio.vm_launched = true;
+    studio.vm.launched = true;
     assert!(crate::needs_fast_tick(&studio), "running VM ticks fast");
-    studio.vm_launched = false;
-    studio.suspend_busy = true;
+    studio.vm.launched = false;
+    studio.suspend.busy = true;
     assert!(crate::needs_fast_tick(&studio), "busy work ticks fast");
 }
 
@@ -733,8 +786,8 @@ fn tick_rate_relaxes_only_when_idle() {
 fn stopping_a_vm_clears_its_running_state() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.vm_launched = true;
-    studio.vm_status = Some(String::from("running"));
+    studio.vm.launched = true;
+    studio.vm.status = Some(String::from("running"));
     let _ = update(
         &mut studio,
         Message::VmCommandDone {
@@ -742,8 +795,8 @@ fn stopping_a_vm_clears_its_running_state() {
             result: Ok(String::from("stopped")),
         },
     );
-    assert!(!studio.vm_launched);
-    assert!(studio.vm_status.is_none());
+    assert!(!studio.vm.launched);
+    assert!(studio.vm.status.is_none());
 }
 
 #[test]
@@ -767,10 +820,10 @@ fn busy_toast_shows_live_progress() {
         "Preparing macOS installer",
         Some(String::from("Starting download...")),
     );
-    studio.installer = InstallerState::Downloading(String::from("downloading"));
+    studio.installer.state = InstallerState::Downloading(String::from("downloading"));
     let mib = 1024 * 1024;
-    studio.installer_done.store(50 * mib, Ordering::Relaxed);
-    studio.installer_total.store(100 * mib, Ordering::Relaxed);
+    studio.installer.done.store(50 * mib, Ordering::Relaxed);
+    studio.installer.total.store(100 * mib, Ordering::Relaxed);
     let _ = update(&mut studio, Message::Tick);
     let toast = studio
         .toasts
@@ -862,11 +915,11 @@ fn vm_step_writes_vm_and_token() {
         studio.bridge_token
     );
     assert_eq!(studio.stage, Stage::Setup(SetupStep::Configure));
-    assert!(studio.vm_created);
-    assert!(studio.post_install_applied);
+    assert!(studio.form.vm_created);
+    assert!(studio.form.post_install_applied);
     let _ = update(&mut studio, Message::SetupNext);
     assert_eq!(studio.stage, Stage::Setup(SetupStep::Install));
-    assert!(studio.modal.is_none());
+    assert!(studio.form.modal.is_none());
     let config: VmConfig =
         reims_core::contracts::load_toml(&vm_dir.join("vm.toml")).expect("vm config");
     assert_eq!(config.scan_policy, crate::constants::SCAN_POLICY);
@@ -904,7 +957,7 @@ fn real_engine_setup_to_vm() {
     let _ = update(&mut studio, Message::SetupNext);
     assert_eq!(studio.stage, Stage::Setup(SetupStep::Doctor));
     diagnose_into(&mut studio);
-    let report = studio.preflight.as_ref().expect("doctor ran");
+    let report = studio.doctor.report.as_ref().expect("doctor ran");
     assert!(
         !report.has_blocker(),
         "Doctor must not block a healthy host: {}",
@@ -917,7 +970,7 @@ fn real_engine_setup_to_vm() {
             .join("; ")
     );
     if let Some(signature) = warning_signature(report) {
-        studio.warning_signature = Some(signature);
+        studio.doctor.warning_signature = Some(signature);
     }
     let _ = update(&mut studio, Message::SetupNext);
     assert_eq!(studio.stage, Stage::Setup(SetupStep::Engine));
@@ -958,17 +1011,17 @@ fn real_engine_setup_to_vm() {
     assert!(vm_dir.join("vm.toml").exists(), "vm.toml written");
     assert!(vm_dir.join("bridge.token").exists(), "bridge.token written");
     assert!(vm_dir.join("disk.qcow2").exists(), "disk.qcow2 created");
-    assert!(studio.vm_created);
+    assert!(studio.form.vm_created);
     let _ = update(&mut studio, Message::SetupNext);
     assert_eq!(studio.stage, Stage::Setup(SetupStep::Install));
-    assert!(studio.modal.is_none());
+    assert!(studio.form.modal.is_none());
 }
 
 #[test]
 fn settings_reject_an_invalid_port() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.bridge_port = String::from("not-a-port");
+    studio.form.bridge_port = String::from("not-a-port");
     let _ = update(&mut studio, Message::SaveSettings);
     assert_eq!(studio.status.tone, Tone::Error);
     assert!(!directory.path().join("settings.toml").exists());
@@ -992,9 +1045,12 @@ fn help_opened_from_doctor_closes_cleanly() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     let _ = update(&mut studio, Message::ShowFixHelp("virtualization"));
-    assert!(matches!(studio.modal, Some(Modal::FixHelp { help: _ })));
+    assert!(matches!(
+        studio.form.modal,
+        Some(Modal::FixHelp { help: _ })
+    ));
     let _ = update(&mut studio, Message::CloseFixHelp);
-    assert!(studio.modal.is_none());
+    assert!(studio.form.modal.is_none());
 }
 
 #[test]
@@ -1018,12 +1074,12 @@ fn dashboard_enables_only_the_actions_its_state_allows() {
     assert!(stopped.start && stopped.snapshot);
     assert!(!stopped.stop && !stopped.status && !stopped.eject);
 
-    studio.vm_launched = true;
+    studio.vm.launched = true;
     let running = dashboard::actions(&studio);
     assert!(!running.start && !running.snapshot);
     assert!(running.stop && running.status);
 
-    studio.vm_config = Some(VmConfig::new(crate::DEFAULT_VM));
+    studio.vm_config = Some(VmConfig::new(reims_engine_mgr::DEFAULT_VM));
     assert!(dashboard::actions(&studio).eject);
     studio.vm_config.as_mut().unwrap().installer_attached = false;
     assert!(!dashboard::actions(&studio).eject);
@@ -1044,19 +1100,19 @@ fn telemetry_replies_reach_the_dashboard_state() {
         volume_mount: String::from("C:\\"),
         tracked_file_bytes: 10_000,
     };
-    studio.metrics_busy = true;
+    studio.metrics.busy = true;
     let _ = update(&mut studio, Message::MetricsFetched(metrics.clone()));
-    assert!(!studio.metrics_busy);
-    assert_eq!(studio.host_metrics, Some(metrics));
+    assert!(!studio.metrics.busy);
+    assert_eq!(studio.metrics.host, Some(metrics));
     assert_eq!(crate::ui::telemetry::meters(&studio).len(), 3);
 
-    studio.screen_busy = true;
+    studio.preview.busy = true;
     let _ = update(
         &mut studio,
         Message::ScreenCaptured(Err(String::from("no QMP"))),
     );
-    assert!(!studio.screen_busy);
-    assert_eq!(studio.screen_error.as_deref(), Some("no QMP"));
+    assert!(!studio.preview.busy);
+    assert_eq!(studio.preview.error.as_deref(), Some("no QMP"));
 }
 
 #[test]
@@ -1086,15 +1142,15 @@ fn port_validation_names_the_offending_field() {
 fn vm_form_validation_messages_name_the_field() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.ram = String::from("abc");
+    studio.form.ram = String::from("abc");
     assert!(
         vm_config(&studio)
             .expect_err("RAM must fail")
             .to_string()
             .contains("invalid RAM")
     );
-    studio.ram = DEFAULT_RAM_MIB.to_string();
-    studio.resolution = String::from("wide");
+    studio.form.ram = DEFAULT_RAM_MIB.to_string();
+    studio.form.resolution = String::from("wide");
     assert!(
         vm_config(&studio)
             .expect_err("resolution must fail")
@@ -1107,19 +1163,19 @@ fn vm_form_validation_messages_name_the_field() {
 fn one_edit_never_touches_another_field() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.ram = String::from("16384");
+    studio.form.ram = String::from("16384");
     apply_edit(&mut studio, Field::VmName, String::from("other"));
     assert_eq!(studio.vm_name, "other");
-    assert_eq!(studio.ram, "16384");
-    assert_eq!(studio.vcpus, "4");
-    assert_eq!(studio.bridge_port, "8080");
+    assert_eq!(studio.form.ram, "16384");
+    assert_eq!(studio.form.vcpus, "4");
+    assert_eq!(studio.form.bridge_port, "8080");
 }
 
 #[test]
 fn the_acknowledgement_checkbox_follows_the_report_signature() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.preflight = Some(PreflightReport {
+    studio.doctor.report = Some(PreflightReport {
         findings: vec![Finding {
             code: "advisory",
             level: Level::Warning,
@@ -1129,10 +1185,10 @@ fn the_acknowledgement_checkbox_follows_the_report_signature() {
         allow_wgpu: false,
         gpu_selection: reims_platform::GpuSelection::Default,
     });
-    let report = studio.preflight.clone().expect("report");
+    let report = studio.doctor.report.clone().expect("report");
     assert!(!doctor::acknowledged(&studio, &report));
     let signature = warning_signature(&report).expect("signature");
-    studio.warning_signature = Some(signature);
+    studio.doctor.warning_signature = Some(signature);
     assert!(doctor::acknowledged(&studio, &report));
     // A new report with different findings unchecks the box again.
     let mut changed = report;
@@ -1169,17 +1225,17 @@ fn advisory_report() -> PreflightReport {
 #[test]
 fn can_continue_matrix() {
     fn doctor_clean(studio: &mut Studio) {
-        studio.preflight = Some(report_with(Vec::new()));
+        studio.doctor.report = Some(report_with(Vec::new()));
     }
     fn doctor_advisory(studio: &mut Studio) {
-        studio.preflight = Some(advisory_report());
+        studio.doctor.report = Some(advisory_report());
     }
     fn doctor_advisory_acked(studio: &mut Studio) {
         doctor_advisory(studio);
-        studio.warning_signature = studio.preflight.as_ref().and_then(warning_signature);
+        studio.doctor.warning_signature = studio.doctor.report.as_ref().and_then(warning_signature);
     }
     fn doctor_blocker(studio: &mut Studio) {
-        studio.preflight = Some(report_with(vec![Finding {
+        studio.doctor.report = Some(report_with(vec![Finding {
             code: "virtualization",
             level: Level::Blocker,
             message: String::from("virtualization is off"),
@@ -1193,37 +1249,37 @@ fn can_continue_matrix() {
     }
     fn engine_and_unsupported(studio: &mut Studio) {
         engine_installed(studio);
-        studio.macos_version = String::from("26.3");
+        studio.form.macos_version = String::from("26.3");
     }
     fn engine_and_blank(studio: &mut Studio) {
         engine_installed(studio);
-        studio.macos_version = String::from("  ");
+        studio.form.macos_version = String::from("  ");
     }
     fn engine_and_invalid_vm(studio: &mut Studio) {
         engine_installed(studio);
-        studio.vcpus = String::from("0");
+        studio.form.vcpus = String::from("0");
     }
     fn installer_downloading(studio: &mut Studio) {
-        studio.installer = InstallerState::Downloading(String::from("downloading"));
+        studio.installer.state = InstallerState::Downloading(String::from("downloading"));
     }
     fn installer_idle(studio: &mut Studio) {
-        studio.installer = InstallerState::Idle;
+        studio.installer.state = InstallerState::Idle;
     }
     fn installer_ready(studio: &mut Studio) {
-        studio.installer = InstallerState::Ready;
+        studio.installer.state = InstallerState::Ready;
     }
     fn installer_ready_launched(studio: &mut Studio) {
-        studio.installer = InstallerState::Ready;
-        studio.vm_launched = true;
+        studio.installer.state = InstallerState::Ready;
+        studio.vm.launched = true;
     }
     fn launch_pending(studio: &mut Studio) {
-        studio.installer = InstallerState::Ready;
+        studio.installer.state = InstallerState::Ready;
         studio.pending_action = Some(Job::start(ActionKind::Launch));
     }
     fn launch_failed(studio: &mut Studio) {
-        studio.installer = InstallerState::Ready;
-        studio.vm_launched = true;
-        studio.vm_launch_error = Some(String::from("qemu exited"));
+        studio.installer.state = InstallerState::Ready;
+        studio.vm.launched = true;
+        studio.vm.launch_error = Some(String::from("qemu exited"));
     }
 
     let cases = [
@@ -1740,9 +1796,9 @@ fn save_settings_writes_valid_toml_and_rejects_zero_ports() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     studio.channel = Channel::Patched;
-    studio.bridge_port = String::from("9090");
-    studio.qmp_port = String::from("4455");
-    studio.gpu_select = String::from("10de:2684");
+    studio.form.bridge_port = String::from("9090");
+    studio.form.qmp_port = String::from("4455");
+    studio.gpu.select = String::from("10de:2684");
     save_settings(&studio).expect("settings saved");
 
     let path = directory.path().join("settings.toml");
@@ -1756,13 +1812,13 @@ fn save_settings_writes_valid_toml_and_rejects_zero_ports() {
     // Port 0 parses as a number but violates the contract: nothing is written.
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    studio.bridge_port = String::from("0");
+    studio.form.bridge_port = String::from("0");
     let error = save_settings(&studio).expect_err("zero bridge port");
     assert!(error.to_string().contains("bridge_port"), "{error}");
     assert!(!directory.path().join("settings.toml").exists());
 
-    studio.bridge_port = String::from("8080");
-    studio.qmp_port = String::from("0");
+    studio.form.bridge_port = String::from("8080");
+    studio.form.qmp_port = String::from("0");
     assert!(save_settings(&studio).is_err(), "zero QMP port");
     assert!(!directory.path().join("settings.toml").exists());
 }
@@ -1772,17 +1828,17 @@ fn restart_requires_second_click() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     let _ = update(&mut studio, Message::RestartHost);
-    assert!(!studio.restart_confirm);
+    assert!(!studio.bridge.restart_confirm);
     assert_eq!(studio.status, Notice::info("No restart is pending."));
 
-    studio.restart_pending = true;
+    studio.bridge.restart_pending = true;
     let _ = update(&mut studio, Message::RestartHost);
     assert!(
-        studio.restart_confirm,
+        studio.bridge.restart_confirm,
         "the first click only arms the restart"
     );
     assert!(
-        studio.restart_pending,
+        studio.bridge.restart_pending,
         "the first click must never restart the PC"
     );
     assert_eq!(
@@ -1794,10 +1850,10 @@ fn restart_requires_second_click() {
 
     // A pending WHPX reboot arms the same confirmation.
     let mut studio = boot_with_root(directory.path());
-    studio.whpx_pending_reboot = true;
+    studio.doctor.whpx_pending_reboot = true;
     let _ = update(&mut studio, Message::RestartHost);
-    assert!(studio.restart_confirm);
-    assert!(!studio.restart_pending);
+    assert!(studio.bridge.restart_confirm);
+    assert!(!studio.bridge.restart_pending);
 }
 
 fn install_selected_engine(studio: &mut Studio) {
@@ -1812,35 +1868,41 @@ fn install_selected_engine(studio: &mut Studio) {
 
 fn write_index(root: &std::path::Path) {
     let prefix = if cfg!(windows) { "win64" } else { "linux64" };
-    let os = if cfg!(windows) { "windows" } else { "linux" };
-    let content = format!(
-        r#"{{"schema_version":1,"engines":[{{"engine_id":"{prefix}-master-test","os":"{os}","channel":"master","abi_version":1,"archive_sha256":"{}","archive_size":14,"url":"https://example.invalid/a.tar.zst","supported_macos_range":"26.4+"}}]}}"#,
-        "a".repeat(64)
-    );
+    let mut engine = reims_testkit::release();
+    engine.engine_id = format!("{prefix}-master-test");
+    engine.os = if cfg!(windows) {
+        HostOs::Windows
+    } else {
+        HostOs::Linux
+    };
+    engine.channel = Channel::Master;
+    engine.archive_sha256 = "a".repeat(64);
+    engine.archive_size = 14;
+    engine.url = String::from("https://example.invalid/a.tar.zst");
+    let index = reims_core::prelude::EngineIndex {
+        schema_version: 1,
+        engines: vec![engine],
+    };
+    let content = serde_json::to_string(&index).expect("index json");
     std::fs::write(root.join("index.json"), content).expect("write index");
 }
 
 fn write_manifest(root: &std::path::Path, engine_id: &str) {
-    let os = if cfg!(windows) { "windows" } else { "linux" };
-    let content = format!(
-        r#"{{
-  "schema_version": 1,
-  "abi_version": 1,
-  "engine_id": "{engine_id}",
-  "os": "{os}",
-  "channel": "master",
-  "source_revision": "test",
-  "qemu_revision": "test",
-  "rom_filename": "ReimsGraphics.rom",
-  "video_prop_name": "video-disable",
-  "ovmf_code_size": 2097152,
-  "supported_macos_range": "26.4+",
-  "va_driver_name": null,
-  "va_drivers_relpath": null,
-  "files": {{}},
-  "guest_kexts": []
-}}"#
-    );
+    let mut manifest = reims_testkit::manifest();
+    manifest.engine_id = String::from(engine_id);
+    manifest.os = if cfg!(windows) {
+        HostOs::Windows
+    } else {
+        HostOs::Linux
+    };
+    manifest.channel = Channel::Master;
+    manifest.source_revision = String::from("test");
+    manifest.qemu_revision = String::from("test");
+    manifest.va_driver_name = None;
+    manifest.va_drivers_relpath = None;
+    manifest.files = std::collections::BTreeMap::new();
+    manifest.guest_kexts = Vec::new();
+    let content = serde_json::to_string(&manifest).expect("manifest json");
     let path = reims_engine_mgr::engine_dir(root, engine_id).join("manifest.json");
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("manifest dir");
@@ -1852,12 +1914,4 @@ fn write_manifest(root: &std::path::Path, engine_id: &str) {
     for name in ["OpenCore.qcow2", "OVMF_VARS.fd", "OVMF_CODE.fd"] {
         std::fs::write(firmware.join(name), b"fixture").expect("firmware fixture");
     }
-}
-
-pub(crate) fn boot_with_root(root: &std::path::Path) -> Studio {
-    let settings = StudioSettings::for_host(HostOs::current());
-    let mut studio = boot_from(root.to_path_buf(), settings, None).0;
-    studio.sentinel = root.join("ui_booting.flag");
-    let _ = std::fs::write(&studio.sentinel, b"booting");
-    studio
 }

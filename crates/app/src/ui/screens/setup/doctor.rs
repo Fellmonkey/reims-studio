@@ -1,8 +1,9 @@
 //! Doctor step: host checks, findings and their inline fixes.
 
+use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::{Ui, format, tokens};
+use crate::ui::{format, tokens};
 use crate::{Message, Studio, warning_signature};
 use iced::Theme;
 use iced::widget::{checkbox, column, container, row};
@@ -13,13 +14,14 @@ use reims_platform::{Level, PreflightReport};
 /// Doctor can re-run and produce a different set, so the checkbox follows the
 /// stored signature rather than a boolean that outlives the report.
 pub(crate) fn acknowledged(studio: &Studio, report: &PreflightReport) -> bool {
-    warning_signature(report)
-        .is_some_and(|signature| studio.warning_signature.as_deref() == Some(signature.as_str()))
+    warning_signature(report).is_some_and(|signature| {
+        studio.doctor.warning_signature.as_deref() == Some(signature.as_str())
+    })
 }
 
 /// Renders the diagnostics card.
 pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let body: Ui<'a> = match &studio.preflight {
+    let body: Ui<'a> = match &studio.doctor.report {
         None => {
             let checking = studio
                 .pending_action
@@ -56,7 +58,8 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ];
             let actions = |finding: &reims_platform::Finding| -> Option<Ui<'a>> {
                 let automatic = studio
-                    .host_fixes
+                    .doctor
+                    .fixes
                     .iter()
                     .find(|fix| fix.code == finding.code && !fix.done);
                 if let Some(fix) = automatic {
@@ -76,9 +79,9 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 }
             };
             items.push(crate::ui::doctor::panel(theme, report, &actions));
-            if studio.restart_pending || studio.whpx_pending_reboot {
+            if studio.bridge.restart_pending || studio.doctor.whpx_pending_reboot {
                 items.push(
-                    shadcn_iced::button::button(if studio.restart_confirm {
+                    shadcn_iced::button::button(if studio.bridge.restart_confirm {
                         "Click again to confirm restart"
                     } else {
                         "Restart PC"
@@ -133,7 +136,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         "Host checks",
         "Real host probes",
         column![
-            if studio.preflight.is_some() {
+            if studio.doctor.report.is_some() {
                 t::badge("Checks complete", Tone::Success)
             } else {
                 t::badge("Checks not run", Tone::Warning)

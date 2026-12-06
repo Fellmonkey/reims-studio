@@ -5,9 +5,10 @@
 //! processors. When Doctor has not run yet (or a probe failed), conservative
 //! defaults stand in so the step still works.
 
+use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::widgets::field;
-use crate::ui::{Ui, format, tokens, widgets};
+use crate::ui::{format, tokens, widgets};
 use crate::{Field, InstallerKind, Message, Studio, catalog, selected};
 use iced::widget::{column, row, slider, text};
 use iced::{Length, Theme};
@@ -48,7 +49,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let macos_select = macos_select(studio, engine, theme);
     let installer_tabs = widgets::enum_tabs(
         &["Online", "Offline", "Custom image"],
-        studio.installer_kind,
+        studio.installer.kind,
         |index| match index {
             0 => InstallerKind::Online,
             1 => InstallerKind::Offline,
@@ -70,23 +71,23 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         installer_tabs,
         t::muted(
             theme,
-            match studio.installer_kind {
+            match studio.installer.kind {
                 InstallerKind::Online => String::from(
                     "Downloads Apple's recovery image (~1 GB). The newest macOS release is downloaded during installation.",
                 ),
                 InstallerKind::Offline => format!(
                     "Downloads the FULL installer for macOS {} (13-20 GB) so the VM installs without a network. The image stays in the portable folder.",
-                    studio.macos_version
+                    studio.form.macos_version
                 ),
                 InstallerKind::Custom => String::from(
                     "Uses an image you already have. Nothing is downloaded: give a DMG or raw image path below.",
                 ),
             }
         ),
-        format::maybe((studio.installer_kind == InstallerKind::Custom).then(|| {
+        format::maybe((studio.installer.kind == InstallerKind::Custom).then(|| {
             field(
                 "Image path",
-                &studio.installer_source,
+                &studio.installer.source,
                 "C:\\path\\to\\installer.dmg",
                 |value| Message::Edit(Field::InstallerSource, value),
             )
@@ -98,7 +99,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     ]
     .spacing(tokens::GAP_MD);
 
-    if studio.vm_created {
+    if studio.form.vm_created {
         body = body
             .push(t::body(theme, "VM created. What to do in macOS Recovery:"))
             .push(t::body(theme, super::RECOVERY_STEPS))
@@ -113,11 +114,12 @@ fn macos_select<'a>(
     engine: Option<&EngineRelease>,
     theme: &'a Theme,
 ) -> Ui<'a> {
-    let mut select = shadcn_iced::select::select(Some(studio.macos_version.clone()), |value| {
-        Message::Edit(Field::MacVersion, value)
-    })
-    .placeholder("Select macOS version")
-    .label("Version");
+    let mut select =
+        shadcn_iced::select::select(Some(studio.form.macos_version.clone()), |value| {
+            Message::Edit(Field::MacVersion, value)
+        })
+        .placeholder("Select macOS version")
+        .label("Version");
     let mut added = 0;
     for version in ["26.4", "26.5", "27.0", "27.1", "27.2"] {
         if engine.is_none_or(|engine| catalog::supports_macos(engine, version)) {
@@ -148,7 +150,10 @@ fn macos_select<'a>(
 
 /// RAM slider from 2 GiB up to the host's free memory minus headroom.
 fn ram_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let available = studio.host_available_mib.unwrap_or(FALLBACK_AVAILABLE_MIB);
+    let available = studio
+        .metrics
+        .host_available_mib
+        .unwrap_or(FALLBACK_AVAILABLE_MIB);
     let max = (available.saturating_sub(RAM_HEADROOM_MIB)).max(MIN_RAM_MIB);
     // 8 GiB is plenty for macOS; below that, recommend 3/4 of the free memory.
     let recommended = if available >= RECOMMENDED_RAM_MIB {
@@ -158,6 +163,7 @@ fn ram_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     };
     let recommended = recommended.clamp(MIN_RAM_MIB, max);
     let current = studio
+        .form
         .ram
         .trim()
         .parse::<u64>()
@@ -191,18 +197,19 @@ fn ram_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// vCPU slider from 1 up to the host's logical processors.
 fn cpu_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let logical = if studio.cpu_logical > 0 {
-        studio.cpu_logical
+    let logical = if studio.metrics.cpu_logical > 0 {
+        studio.metrics.cpu_logical
     } else {
         FALLBACK_LOGICAL_CPUS
     };
-    let physical = if studio.cpu_physical > 0 {
-        studio.cpu_physical
+    let physical = if studio.metrics.cpu_physical > 0 {
+        studio.metrics.cpu_physical
     } else {
         FALLBACK_PHYSICAL_CPUS
     };
     let recommended_cpus = physical.clamp(1, RECOMMENDED_VCPUS_CAP);
     let current = studio
+        .form
         .vcpus
         .trim()
         .parse::<u32>()
@@ -232,9 +239,12 @@ fn cpu_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// Resolution dropdown; a non-standard value reveals the custom text field.
 fn resolution_picker<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let native = studio.screen_native.map(|(w, h)| format!("{w}x{h}"));
+    let native = studio
+        .metrics
+        .screen_native
+        .map(|(w, h)| format!("{w}x{h}"));
     let recommended = native.as_deref().unwrap_or(DEFAULT_RESOLUTION);
-    let mut select = shadcn_iced::select::select(Some(studio.resolution.clone()), |value| {
+    let mut select = shadcn_iced::select::select(Some(studio.form.resolution.clone()), |value| {
         Message::Edit(Field::Resolution, value)
     })
     .placeholder("Select resolution")
@@ -247,12 +257,15 @@ fn resolution_picker<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         };
         select = select.option(String::from(width), label);
     }
-    let is_standard = RESOLUTIONS.contains(&studio.resolution.as_str());
+    let is_standard = RESOLUTIONS.contains(&studio.form.resolution.as_str());
     let mut items: Vec<Ui<'a>> = vec![select.into()];
     if !is_standard {
-        items.push(field("Custom", &studio.resolution, "1920x1080", |value| {
-            Message::Edit(Field::Resolution, value)
-        }));
+        items.push(field(
+            "Custom",
+            &studio.form.resolution,
+            "1920x1080",
+            |value| Message::Edit(Field::Resolution, value),
+        ));
     }
     items.push(t::muted(
         theme,
@@ -296,7 +309,14 @@ fn human_gib(mib: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ui::screens::setup::configure::DEFAULT_RESOLUTION;
+    use crate::ui::screens::setup::configure::LOW_MEMORY_DENOMINATOR;
+    use crate::ui::screens::setup::configure::LOW_MEMORY_NUMERATOR;
+    use crate::ui::screens::setup::configure::MIN_RAM_MIB;
+    use crate::ui::screens::setup::configure::RAM_HEADROOM_MIB;
+    use crate::ui::screens::setup::configure::RECOMMENDED_RAM_MIB;
+    use crate::ui::screens::setup::configure::RECOMMENDED_VCPUS_CAP;
+    use crate::ui::screens::setup::configure::RESOLUTIONS;
 
     #[test]
     fn ram_slider_math_stays_within_bounds() {

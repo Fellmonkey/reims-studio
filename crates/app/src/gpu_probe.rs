@@ -217,7 +217,13 @@ fn icd_files() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::gpu_probe::GpuChoice;
+    use crate::gpu_probe::Probe;
+    use crate::gpu_probe::RawGpu;
+    use crate::gpu_probe::absorb;
+    use crate::gpu_probe::probe;
+    use crate::gpu_probe::ranked;
+    use std::path::Path;
 
     #[test]
     #[ignore = "needs a local reims-ctl binary and a Vulkan driver"]

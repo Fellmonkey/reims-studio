@@ -1,8 +1,9 @@
 //! Engine step: pick a published build, install it and read its changelog.
 
+use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::{Ui, format, tokens, widgets};
+use crate::ui::{format, tokens, widgets};
 use crate::{Message, Studio, catalog, selected};
 use iced::Length;
 use iced::Theme;
@@ -25,17 +26,20 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     );
     let detail: Ui<'a> = match selected(studio) {
         Some(engine) => {
-            let installed = crate::engine_is_installed(&studio.portable_root, engine);
-            let install_control: Ui<'a> = if studio.installing {
+            let installed = crate::catalog::engine_is_installed(&studio.portable_root, engine);
+            let install_control: Ui<'a> = if studio.engine_install.installing {
                 // The bar is the only progress display; the busy toast carries
                 // the same numbers, so the card does not repeat them.
                 column![
-                    t::bytes(studio.install_progress, studio.install_total),
+                    t::bytes(
+                        studio.engine_install.downloaded,
+                        studio.engine_install.total
+                    ),
                     t::secondary("Cancel download", Message::CancelInstall),
                 ]
                 .spacing(tokens::GAP_SM)
                 .into()
-            } else if studio.install_failed {
+            } else if studio.engine_install.failed {
                 column![
                     t::badge("Download failed", Tone::Error),
                     t::primary("Retry install", Message::RetryInstall),

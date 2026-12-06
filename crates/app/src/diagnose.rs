@@ -1,0 +1,406 @@
+//! Host diagnosis (Doctor): preflight checks, findings and applied fixes.
+use crate::ActionKind;
+use crate::ActionResult;
+use crate::AppResult;
+use crate::CtlClient;
+use crate::DEFAULT_RAM_MIB;
+use crate::Diagnosis;
+use crate::InstallerKind;
+use crate::Message;
+use crate::Studio;
+use crate::cli;
+use crate::count_windowed_vms;
+use crate::finish_action;
+use crate::gpu_probe;
+use crate::host_facts;
+use crate::host_setup;
+use crate::set_vm_settings;
+use crate::state::Job;
+use crate::tool_version;
+use crate::ui::theme::Notice;
+use iced::Task;
+use reims_core::prelude::HostOs;
+use reims_engine_mgr::Tool;
+use reims_engine_mgr::tool;
+use reims_platform::AudioInput;
+use reims_platform::Finding;
+use reims_platform::GpuInput;
+use reims_platform::HostInput;
+use reims_platform::Level;
+use reims_platform::LinuxInput;
+use reims_platform::PreflightDoctor;
+use reims_platform::PreflightInput;
+use reims_platform::PreflightReport;
+use reims_platform::VulkanInput;
+use reims_platform::WhpxState;
+use reims_platform::available_memory_mib;
+use std::path::Path;
+
+/// Runs the Doctor on a background task: the real host probes (PowerShell on
+/// Windows, vulkaninfo on Linux) can take seconds and must not freeze the UI.
+pub(crate) fn run_doctor(studio: &mut Studio) -> Task<Message> {
+    studio.pending_action = Some(Job::start(ActionKind::Doctor));
+    studio.doctor.busy = true;
+    studio.status = Notice::info("Checking this PC...");
+    studio.toasts.busy(
+        "Checking this PC",
+        Some(String::from("Probing the host, GPU and installed tools")),
+    );
+    let root = studio.portable_root.clone();
+    let ram = studio.form.ram.clone();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || diagnose(&root, &ram)).await {
+                Ok(report) => Ok(report),
+                Err(error) => Err(format!("doctor task failed: {error}")),
+            }
+        },
+        Message::DoctorFinished,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn diagnose_into(studio: &mut Studio) {
+    studio.pending_action = Some(Job::start(ActionKind::Doctor));
+    let diagnosis = diagnose(&studio.portable_root, &studio.form.ram);
+    finish_doctor(studio, Ok(diagnosis));
+}
+
+pub(crate) fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, String>) {
+    studio.doctor.busy = false;
+    match result {
+        Ok(diagnosis) => {
+            // Keep the advisory acknowledgment when the findings did not
+            // change; a different set must be acknowledged again.
+            let signature = warning_signature(&diagnosis.report);
+            studio.doctor.warning_signature = match signature {
+                Some(signature)
+                    if studio.doctor.warning_signature.as_deref() == Some(signature.as_str()) =>
+                {
+                    studio.doctor.warning_signature.clone()
+                }
+                _ => None,
+            };
+            studio.doctor.ran_at = Some(std::time::Instant::now());
+            studio.doctor.report = Some(diagnosis.report);
+            studio.gpu.gpus = diagnosis.gpus;
+            studio.gpu.auto_choice = diagnosis.auto_gpu;
+            studio.gpu.probe_ok = diagnosis.gpu_probe_ok;
+            studio.doctor.fixes = diagnosis.fixes;
+            studio.doctor.whpx_pending_reboot = diagnosis.whpx_pending_reboot;
+            studio.metrics.host_available_mib = Some(diagnosis.available_memory_mib);
+            studio.metrics.cpu_logical = diagnosis.logical_cpus;
+            studio.metrics.cpu_physical = diagnosis.physical_cpus;
+            studio.metrics.screen_native = diagnosis.screen_resolution;
+            studio
+                .logs
+                .push("Pre-Flight checks completed with host probes");
+            finish_action(studio, ActionKind::Doctor, ActionResult::Succeeded);
+            studio.status = Notice::info("Host checks complete. Review the results below.");
+        }
+        Err(error) => {
+            studio.doctor.report = None;
+            studio.doctor.warning_signature = None;
+            finish_action(studio, ActionKind::Doctor, ActionResult::Failed);
+            studio.status = Notice::error(error);
+        }
+    }
+}
+
+/// Builds the Pre-Flight input from facts that were already probed.
+///
+/// Kept apart from [`diagnose`] so the mapping is a pure transformation: the
+/// probes stay in one place and the translation into [`PreflightInput`] can be
+/// checked without touching the host.
+pub(crate) fn preflight_input(
+    os: HostOs,
+    facts: &host_facts::Facts,
+    gpu: &gpu_probe::Probe,
+    planned_memory: Option<u64>,
+    available_memory_mib: u64,
+    windowed_vms: usize,
+) -> PreflightInput {
+    let nvidia = facts.nvidia
+        || gpu
+            .gpus
+            .iter()
+            .any(|device| device.label.to_ascii_lowercase().contains("nvidia"));
+    PreflightInput {
+        host: HostInput {
+            os,
+            filesystem: facts.filesystem.clone(),
+            available_memory_mib,
+            virtualization_enabled: facts.virtualization_enabled,
+            hyperv_hypervisor_enabled: facts.hyperv_hypervisor_enabled,
+            whpx: facts.whpx,
+            color_depth: facts.color_depth,
+            elevated: facts.elevated,
+            cpu_vendor: facts.cpu_vendor,
+            desktop_session: facts.desktop_session,
+            windowed_vms,
+            hybrid_cpu: None,
+            whpx_reset_partition: None,
+        },
+        linux: LinuxInput {
+            kernel_release: facts.kernel_release.clone(),
+            kvm_accessible: facts.kvm_accessible,
+            udmabuf_accessible: facts.udmabuf_accessible,
+            vm_max_map_count: facts.vm_max_map_count,
+            min_ttl_ms: facts.min_ttl_ms,
+            udev_rule_present: facts.udev_rule_present,
+            usb_devices_usable: facts.usb_devices_usable,
+            amd_debug_kernel: facts
+                .kernel_release
+                .as_deref()
+                .is_some_and(|release| release.contains("debug")),
+        },
+        vulkan: VulkanInput {
+            gpu_count: if facts.vulkan_probed {
+                // Direct ash enumeration is authoritative; an empty result here
+                // really means no visible physical device.
+                facts.gpu_count
+            } else if gpu.answered {
+                gpu.gpus.len()
+            } else {
+                facts.gpu_count
+            },
+            identical_gpu_ids: if gpu.answered {
+                gpu.identical_ids
+            } else {
+                facts.identical_gpu_ids
+            },
+            old_vulkan_loader: facts.old_vulkan_loader || gpu.old_loader,
+            vulkan_loader: facts.vulkan_loader || gpu.answered,
+            vulkan_probed: gpu.answered || facts.vulkan_probed,
+            vulkan_ge_13: facts.vulkan_ge_13,
+            vulkan_min_version: facts.vulkan_min_version,
+        },
+        gpu: GpuInput {
+            nvidia_gpu: nvidia,
+            planned_memory_mib: planned_memory.unwrap_or(0),
+            wayland_nvidia: nvidia && std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        },
+        audio: AudioInput {
+            audio_enabled: true,
+            sound_output: facts.sound_output,
+            sound_input: facts.sound_input,
+        },
+    }
+}
+
+/// Collects real host facts, probes every ICD manifest, then adds the
+/// bundle's own checks. Returns the GPU choice along with the report.
+pub(crate) fn diagnose(root: &Path, ram: &str) -> Diagnosis {
+    let os = HostOs::current();
+    let engine = cli::check(root, cli::Mode::Check);
+    let tools = engine.as_ref().ok().map(|value| value.engine_id.clone());
+    let ctl = tools.as_ref().map(|id| tool(root, id, Tool::ReimsCtl));
+    let gpu = gpu_probe::probe(ctl.as_deref());
+    let facts = host_facts::collect(root);
+    // On Windows this probes WHPX through PowerShell: do it once here, not
+    // on every rendered frame. Calling it from `view()` froze the app.
+    let planned_memory = ram.trim().parse::<u64>().ok();
+    let fixes = host_setup::fixes(os, planned_memory.unwrap_or(DEFAULT_RAM_MIB));
+    let auto_gpu = gpu.best();
+    let available_memory_mib = available_memory_mib();
+    let input = preflight_input(
+        os,
+        &facts,
+        &gpu,
+        planned_memory,
+        available_memory_mib,
+        count_windowed_vms(root),
+    );
+    let mut report = PreflightDoctor.check(&input);
+    if gpu.answered
+        && let Some(finding) = report
+            .findings
+            .iter_mut()
+            .find(|finding| finding.code == "gpu")
+    {
+        finding.message = if gpu.gpus.is_empty() {
+            String::from("The ICD probe found no physical GPU.")
+        } else {
+            format!(
+                "{} · best for the guest: {}",
+                gpu.gpus
+                    .iter()
+                    .map(|device| device.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                auto_gpu
+                    .as_ref()
+                    .map_or_else(|| "none".to_owned(), |choice| choice.driver_file.clone())
+            )
+        };
+        if gpu.gpus.is_empty() {
+            finding.level = Level::Warning;
+        }
+    }
+    if let Some(finding) = report
+        .findings
+        .iter_mut()
+        .find(|finding| finding.code == "udmabuf")
+        && !facts.udmabuf_accessible
+        && let Some(group) = &facts.udmabuf_group
+    {
+        finding.message.push_str(" It belongs to group ");
+        finding.message.push_str(group);
+        finding.message.push('.');
+    }
+    report.findings.push(Finding {
+        code: "engine",
+        level: if engine.is_ok() {
+            Level::Ok
+        } else {
+            Level::Warning
+        },
+        message: match &engine {
+            Ok(value) => format!("Engine bundle {} is usable.", value.engine_id),
+            Err(error) => format!("Engine bundle not ready yet: {error}"),
+        },
+    });
+    if let Some(engine_id) = &tools {
+        if let Some(version) = tool_version(&tool(root, engine_id, Tool::Qemu)) {
+            report.findings.push(Finding {
+                code: "qemu",
+                level: Level::Ok,
+                message: format!("{version} from the installed bundle."),
+            });
+        }
+        let util = tool(root, engine_id, Tool::ReimsUtil);
+        report.findings.push(Finding {
+            code: "reims-util",
+            level: if util.is_file() {
+                Level::Ok
+            } else {
+                Level::Warning
+            },
+            message: tool_version(&util).unwrap_or_else(|| {
+                if util.is_file() {
+                    String::from("Bundled, but --version did not answer.")
+                } else {
+                    String::from("Missing: the macOS installer cannot be prepared.")
+                }
+            }),
+        });
+    }
+    let ambrosia = root
+        .join("reims-ctl-data")
+        .join("ambrosia")
+        .join("ambrosia-0.1.3.bin");
+    report.findings.push(Finding {
+        code: "ambrosia",
+        level: if ambrosia.is_file() {
+            Level::Ok
+        } else {
+            Level::Warning
+        },
+        message: if ambrosia.is_file() {
+            String::from("arm64 firmware is cached; arm64 VMs start offline.")
+        } else {
+            String::from("arm64 firmware is not cached; an arm64 VM's first start downloads it.")
+        },
+    });
+    if planned_memory.is_none() {
+        report.findings.push(Finding {
+            code: "vm-memory",
+            level: Level::Warning,
+            message: format!(
+                "VM memory '{ram}' is not a number; advice assumes {DEFAULT_RAM_MIB} MiB."
+            ),
+        });
+    }
+    Diagnosis {
+        report,
+        gpus: gpu.gpus,
+        auto_gpu,
+        gpu_probe_ok: gpu.answered,
+        fixes,
+        whpx_pending_reboot: facts.whpx == WhpxState::PendingReboot,
+        available_memory_mib,
+        logical_cpus: facts.logical_cpus,
+        physical_cpus: facts.physical_cpus,
+        screen_resolution: facts.screen_resolution,
+    }
+}
+
+/// Stable signature of all non-passing Doctor findings.
+pub(crate) fn warning_signature(report: &PreflightReport) -> Option<String> {
+    let mut codes: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.level != Level::Ok)
+        .map(|finding| format!("{}:{}", finding.code, finding.message))
+        .collect();
+    if codes.is_empty() {
+        return None;
+    }
+    codes.sort();
+    Some(codes.join("|"))
+}
+
+/// Runs an elevated fix off the UI thread. The UAC/pkexec prompt can wait for
+/// the user indefinitely; blocking `update()` on it froze the whole app.
+pub(crate) fn apply_fix_task(fix: host_setup::HostFix) -> Task<Message> {
+    let label = fix.title.clone();
+    let restart = fix.restart;
+    let os = HostOs::current();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || host_setup::apply(os, &fix)).await {
+                Ok(result) => result,
+                Err(error) => Err(format!("fix task failed: {error}")),
+            }
+        },
+        move |result| Message::FixApplied {
+            label: label.clone(),
+            result,
+            restart,
+        },
+    )
+}
+
+/// Applies the fix attached to a Doctor finding, where the user sees it.
+pub(crate) fn apply_doctor_fix(studio: &mut Studio, code: &str) -> Task<Message> {
+    let fix = studio
+        .doctor
+        .fixes
+        .iter()
+        .find(|fix| fix.code == code)
+        .cloned();
+    if let Some(fix) = fix {
+        studio.doctor.fix_busy = true;
+        studio.status = Notice::info(format!(
+            "Applying {} — your OS will ask for administrator rights.",
+            fix.title
+        ));
+        return apply_fix_task(fix);
+    }
+    studio.status = match code {
+        "virtualization" => Notice::warning(
+            "Enable VT-x or AMD-V in the PC's firmware (BIOS/UEFI) setup, save and restart. This cannot be changed from Windows.",
+        ),
+        "vulkan" => Notice::warning(
+            "Install your GPU driver's Vulkan runtime (or the Vulkan SDK tools for diagnostics). A GPU is required for the guest's window.",
+        ),
+        _ => Notice::info("This finding has no automatic fix; follow its description."),
+    };
+    Task::none()
+}
+
+/// Ejects the installer after macOS has been installed (upstream `reims-ctl eject`).
+pub(crate) fn apply_post_install(studio: &mut Studio) -> AppResult<()> {
+    set_vm_settings(studio, Some(false))?;
+    if studio.installer.kind == InstallerKind::Offline {
+        // The offline install starts with the network off; bring it back once
+        // the installer is out, as upstream's `eject` guidance says. The eject
+        // itself has already succeeded, so a failure here is logged only.
+        let network = CtlClient::for_studio(studio)
+            .and_then(|client| client.run(&["set", &studio.vm_name, "--network", "true"]));
+        if let Err(error) = network {
+            studio.push_log(format!("guest network not restored: {error}"));
+        }
+    }
+    Ok(())
+}

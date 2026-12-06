@@ -3,8 +3,9 @@
 //! banner and hands over to the primary action in the footer.
 
 use crate::Studio;
+use crate::ui::element::Ui;
 use crate::ui::theme as t;
-use crate::ui::{Ui, tokens};
+use crate::ui::tokens;
 use iced::widget::{Image, column, container};
 use iced::{Length, Theme};
 

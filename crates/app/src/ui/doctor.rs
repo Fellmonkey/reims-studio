@@ -13,8 +13,9 @@ use reims_platform::{Finding, Level, PreflightReport};
 use shadcn_iced::prelude::Icon;
 use shadcn_iced::tokens;
 
+use crate::ui::element::Ui;
 use crate::ui::theme::Tone;
-use crate::ui::{Ui, theme as t, tokens as layout, widgets};
+use crate::ui::{theme as t, tokens as layout, widgets};
 
 /// A host area the Doctor reports on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -312,8 +313,11 @@ fn area_header<'a>(theme: &Theme, group: &AreaGroup<'a>, expanded: bool) -> Ui<'
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ui::doctor::Area;
+    use crate::ui::doctor::group;
     use reims_platform::Finding;
+    use reims_platform::Level;
+    use reims_platform::PreflightReport;
 
     fn finding(code: &'static str, level: Level) -> Finding {
         Finding {

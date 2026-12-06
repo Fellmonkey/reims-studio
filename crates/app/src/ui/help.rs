@@ -114,9 +114,11 @@ pub(crate) fn help_for(code: &str) -> &'static HelpEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
+    use crate::ui::help::GENERIC_HELP;
     /// Codes `host_setup` can attach to a fix; they change value freely, so
+    use crate::ui::help::HELP;
+    use crate::ui::help::help_for;
     /// this list is the contract the UI relies on.
     const DOCTOR_FIX_CODES: [&str; 8] = [
         "virtualization",

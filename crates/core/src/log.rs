@@ -172,9 +172,12 @@ pub fn rotate_if_needed(path: &Path, max_bytes: u64, keep: usize) -> Result<bool
 
 #[cfg(test)]
 mod tests {
+    use crate::log::LogError;
+    use crate::log::numbered;
+    use crate::log::rotate_if_needed;
+    use crate::prelude::LogBuffer;
+    use std::fs::File;
     use std::io::Write as _;
-
-    use super::*;
 
     #[test]
     fn duplicates_collapse_into_a_counter() {

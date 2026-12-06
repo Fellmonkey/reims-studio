@@ -4009,6 +4009,7 @@ dependencies = [
  "reims-engine-mgr",
  "reims-guest-bridge",
  "reims-platform",
+ "reims-testkit",
  "resvg",
  "serde",
  "serde_json",

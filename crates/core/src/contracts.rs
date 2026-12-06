@@ -51,12 +51,56 @@ pub const SCAN_POLICY_INSTALL: u32 = 983_811;
 /// `OpenCore` `ScanPolicy` used after installation.
 pub const SCAN_POLICY_RUNTIME: u32 = 983_299;
 
+/// A filesystem failure together with the path that failed.
+///
+/// [`fmt::Display`] renders `path: reason`, which is the exact suffix every
+/// caller-specific message uses (`cannot read …`, `cannot access …`,
+/// `log rotation failed for …`). The underlying [`std::io::Error`] stays
+/// reachable through [`std::error::Error::source`].
+#[derive(Debug)]
+pub struct IoError {
+    path: String,
+    source: std::io::Error,
+}
+
+impl IoError {
+    /// Wraps `source` with the printable form of `path`.
+    pub fn new(path: &Path, source: std::io::Error) -> Self {
+        Self {
+            path: path.display().to_string(),
+            source,
+        }
+    }
+
+    /// Returns the path exactly as it was formatted when the error was built.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Returns the underlying I/O failure.
+    pub fn source_error(&self) -> &std::io::Error {
+        &self.source
+    }
+}
+
+impl fmt::Display for IoError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.path, self.source)
+    }
+}
+
+impl std::error::Error for IoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// Failures while reading, parsing or validating a contract file.
 #[derive(Debug, Error)]
 pub enum ContractError {
     /// The file could not be read.
     #[error("cannot read {0}")]
-    Io(#[from] crate::error::IoError),
+    Io(#[from] IoError),
     /// The file is not valid JSON.
     #[error("invalid JSON in {path}: {source}")]
     Json {
@@ -197,7 +241,7 @@ pub trait Validate {
 ///
 /// Returns [`ContractError`] on I/O, JSON or validation failure.
 pub fn load_json<T: DeserializeOwned + Validate>(path: &Path) -> Result<T, ContractError> {
-    let raw = std::fs::read_to_string(path).map_err(|source| crate::error::io(path, source))?;
+    let raw = std::fs::read_to_string(path).map_err(|source| IoError::new(path, source))?;
     parse_json(&raw, path)
 }
 
@@ -224,7 +268,7 @@ pub fn parse_json<T: DeserializeOwned + Validate>(
 ///
 /// Returns [`ContractError`] on I/O, TOML or validation failure.
 pub fn load_toml<T: DeserializeOwned + Validate>(path: &Path) -> Result<T, ContractError> {
-    let raw = std::fs::read_to_string(path).map_err(|source| crate::error::io(path, source))?;
+    let raw = std::fs::read_to_string(path).map_err(|source| IoError::new(path, source))?;
     parse_toml(&raw, path)
 }
 
@@ -245,7 +289,8 @@ pub fn parse_toml<T: DeserializeOwned + Validate>(
     Ok(value)
 }
 
-fn is_sha256(value: &str) -> bool {
+/// Whether `value` looks like a SHA256 digest: 64 hexadecimal digits.
+pub fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -1000,11 +1045,38 @@ impl Validate for SignatureCatalog {
 
 #[cfg(test)]
 mod tests {
+    use crate::contracts::CrashSignature;
+    use crate::contracts::GraphicsMode;
+    use crate::contracts::INDEX_SCHEMA_VERSION;
+    use crate::contracts::MANIFEST_SCHEMA_VERSION;
+    use crate::contracts::RAM_MIB_RANGE;
+    use crate::contracts::RESOLUTION_HEIGHT_RANGE;
+    use crate::contracts::RESOLUTION_WIDTH_RANGE;
+    use crate::contracts::Resolution;
+    use crate::contracts::SCAN_POLICY_RUNTIME;
+    use crate::contracts::SIGNATURES_SCHEMA_VERSION;
+    use crate::contracts::Severity;
+    use crate::contracts::VCPU_RANGE;
+    use crate::contracts::Validate;
+    use crate::contracts::is_mac_address;
+    use crate::contracts::is_safe_name;
+    use crate::contracts::is_safe_relative_path;
+    use crate::prelude::Channel;
+    use crate::prelude::ContractError;
+    use crate::prelude::EngineIndex;
+    use crate::prelude::EngineManifest;
+    use crate::prelude::EngineRelease;
+    use crate::prelude::HostOs;
+    use crate::prelude::Settings;
+    use crate::prelude::SignatureCatalog;
+    use crate::prelude::VmConfig;
+    use crate::prelude::is_sha256;
+    use crate::prelude::parse_json;
+    use crate::prelude::parse_toml;
+    use std::collections::BTreeMap;
     use std::path::Path;
 
     use proptest::prelude::*;
-
-    use super::*;
 
     fn sha(letter: char) -> String {
         letter.to_string().repeat(64)

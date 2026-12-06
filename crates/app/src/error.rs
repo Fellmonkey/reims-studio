@@ -133,9 +133,9 @@ fn describe(
 
 #[cfg(test)]
 mod tests {
+    use crate::AppError;
+    use reims_core::prelude::ContractError;
     use std::error::Error as _;
-
-    use super::*;
 
     fn io_error() -> std::io::Error {
         std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")

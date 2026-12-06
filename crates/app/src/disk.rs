@@ -15,77 +15,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{AppError, AppResult};
 use crate::output;
-use crate::snapshot::{SnapshotInfo, ensure_tools, parse_snapshots_json};
+use crate::qimg::ensure_tools;
+
+pub(crate) use crate::qimg::{Qcow2CreateOptions, Qcow2Info, parse_qcow2_info};
 
 /// Safety headroom required on top of the compacted copy, in bytes.
 const SAFETY_MARGIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-
-/// qcow2 creation options preserved across a compaction rewrite.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct Qcow2CreateOptions {
-    /// Image format version, e.g. `1.1`.
-    pub compat: String,
-    /// Cluster size in bytes.
-    pub cluster_size: u64,
-    /// Whether lazy refcounts are enabled.
-    pub lazy_refcounts: Option<bool>,
-    /// Whether extended L2 entries are enabled.
-    pub extended_l2: Option<bool>,
-    /// Refcount order.
-    pub refcount_bits: i64,
-    /// Compression type, e.g. `zlib` or `zstd`.
-    pub compression_type: String,
-}
-
-impl Qcow2CreateOptions {
-    /// Deterministic `qemu-img -o` option string for the non-default fields.
-    pub(crate) fn option_string(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if !self.compat.trim().is_empty() {
-            parts.push(format!("compat={}", self.compat.trim()));
-        }
-        if self.cluster_size > 0 {
-            parts.push(format!("cluster_size={}", self.cluster_size));
-        }
-        // compat=0.10 (v2) images have no v3 format extensions to preserve.
-        if self.compat.trim() != "0.10" {
-            if let Some(enabled) = self.lazy_refcounts {
-                parts.push(format!("lazy_refcounts={}", on_off(enabled)));
-            }
-            if let Some(enabled) = self.extended_l2 {
-                parts.push(format!("extended_l2={}", on_off(enabled)));
-            }
-            if self.refcount_bits > 0 {
-                parts.push(format!("refcount_bits={}", self.refcount_bits));
-            }
-            if !self.compression_type.trim().is_empty() {
-                parts.push(format!("compression_type={}", self.compression_type.trim()));
-            }
-        }
-        parts.join(",")
-    }
-}
-
-const fn on_off(enabled: bool) -> &'static str {
-    if enabled { "on" } else { "off" }
-}
-
-/// What `qemu-img info --output=json` reported about one disk image.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Qcow2Info {
-    /// Image format as reported, lower-cased.
-    pub format: String,
-    /// Host bytes the image occupies.
-    pub actual_bytes: u64,
-    /// Guest-visible size.
-    pub virtual_bytes: u64,
-    /// Backing image path for linked images.
-    pub backing_file: Option<String>,
-    /// Internal snapshots of the image.
-    pub snapshots: Vec<SnapshotInfo>,
-    /// Creation options to preserve across a rewrite.
-    pub options: Qcow2CreateOptions,
-}
 
 /// Result of a successful compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,74 +31,6 @@ pub(crate) struct CompactResult {
     pub after_bytes: u64,
     /// Bytes returned to the host volume.
     pub reclaimed_bytes: u64,
-}
-
-/// Parses `qemu-img info --output=json` into format, sizes and options.
-///
-/// # Errors
-///
-/// Returns a message when the output is not valid JSON.
-pub(crate) fn parse_qcow2_info(raw: &[u8]) -> Result<Qcow2Info, String> {
-    let value: serde_json::Value = serde_json::from_slice(raw)
-        .map_err(|error| format!("parse qemu-img info json: {error}"))?;
-    let format = value
-        .get("format")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let actual_bytes = value
-        .get("actual-size")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let virtual_bytes = value
-        .get("virtual-size")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let backing_file = value
-        .get("backing-filename")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned);
-    let cluster_size = value
-        .get("cluster-size")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let mut options = Qcow2CreateOptions {
-        cluster_size,
-        ..Qcow2CreateOptions::default()
-    };
-    if let Some(data) = value
-        .get("format-specific")
-        .and_then(|specific| specific.get("data"))
-    {
-        options.compat = data
-            .get("compat")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        options.lazy_refcounts = data
-            .get("lazy-refcounts")
-            .and_then(serde_json::Value::as_bool);
-        options.extended_l2 = data.get("extended-l2").and_then(serde_json::Value::as_bool);
-        options.refcount_bits = data
-            .get("refcount-bits")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0);
-        options.compression_type = data
-            .get("compression-type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-    }
-    Ok(Qcow2Info {
-        format,
-        actual_bytes,
-        virtual_bytes,
-        backing_file,
-        snapshots: parse_snapshots_json(raw)?,
-        options,
-    })
 }
 
 /// Builds `qemu-img convert -p -f qcow2 -O qcow2` arguments preserving the
@@ -391,7 +258,13 @@ pub(crate) fn compact_disk(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::disk::build_compact_args;
+    use crate::disk::ensure_compactable;
+    use crate::disk::progress_permille;
+    use crate::qimg::Qcow2CreateOptions;
+    use crate::qimg::Qcow2Info;
+    use crate::qimg::SnapshotInfo;
+    use std::path::Path;
 
     fn info(format: &str, backing: Option<&str>, snapshots: usize) -> Qcow2Info {
         Qcow2Info {
@@ -466,28 +339,6 @@ mod tests {
         assert_eq!(options.option_string(), "compat=0.10,cluster_size=512");
         options.compat = String::from("1.1");
         assert!(options.option_string().contains("extended_l2=on"));
-    }
-
-    #[test]
-    fn parses_info_with_backing_snapshots_and_options() {
-        let raw = br#"{
-            "format": "qcow2",
-            "actual-size": 10737418240,
-            "virtual-size": 137438953472,
-            "cluster-size": 65536,
-            "backing-filename": "base.qcow2",
-            "format-specific": {"type": "qcow2", "data": {
-                "compat": "1.1", "lazy-refcounts": false, "extended-l2": true,
-                "refcount-bits": 16, "compression-type": "zstd"
-            }},
-            "snapshots": [{"id": 1, "name": "studio-1", "date": "2026-12-05 02:55:31", "vm-state-size": 0}]
-        }"#;
-        let parsed = parse_qcow2_info(raw).expect("parse");
-        assert_eq!(parsed.actual_bytes, 10_737_418_240);
-        assert_eq!(parsed.backing_file.as_deref(), Some("base.qcow2"));
-        assert_eq!(parsed.snapshots.len(), 1);
-        assert_eq!(parsed.options.extended_l2, Some(true));
-        assert_eq!(parsed.options.compression_type, "zstd");
     }
 
     #[test]

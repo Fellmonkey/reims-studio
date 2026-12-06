@@ -9,40 +9,10 @@ use iced::{Length, Theme};
 use shadcn_iced::button as si_button;
 use shadcn_iced::prelude::Icon;
 
+use crate::ui::element::Ui;
+use crate::ui::theme;
 use crate::ui::tokens;
-use crate::ui::{Ui, theme};
-use crate::{Message, SetupStep, Studio};
-
-/// Top-level screen. Setup is the default on first launch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Page {
-    /// Sequential setup flow.
-    Setup(SetupStep),
-    /// Compact home after setup.
-    Dashboard,
-    /// Engine builds and the active bundle.
-    Engine,
-    /// Advanced settings.
-    Settings,
-    /// Version, paths and project links.
-    About,
-}
-
-/// Previous name of [`Page`], kept so existing call sites and tests compile.
-pub(crate) type Stage = Page;
-
-impl Page {
-    /// Short title shown in the window header.
-    pub(crate) const fn title(self) -> &'static str {
-        match self {
-            Self::Setup(_) => "Setup",
-            Self::Dashboard => "Virtual machine",
-            Self::Engine => "Engine",
-            Self::Settings => "Settings",
-            Self::About => "About",
-        }
-    }
-}
+use crate::{Message, Page, Studio};
 
 /// One entry of the navigation rail.
 struct NavItem {
@@ -172,7 +142,8 @@ fn exit_button<'a>() -> Ui<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::Page;
+    use crate::ui::shell::NAV;
 
     #[test]
     fn every_page_has_one_nav_entry() {

@@ -437,13 +437,15 @@ fn environment(spec: &VmSpec, engine: &str) -> BTreeMap<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::AdapterError;
+    use crate::CommandSpec;
+    use crate::EngineAdapter;
+    use crate::VmSpec;
     use std::collections::BTreeMap;
 
     use reims_core::contracts::{
         EngineManifest, GraphicsMode, HiDpi, HostOs, MANIFEST_SCHEMA_VERSION, UsbDevice, VmConfig,
     };
-
-    use super::*;
 
     fn manifest(os: HostOs) -> EngineManifest {
         EngineManifest {

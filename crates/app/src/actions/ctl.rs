@@ -10,11 +10,12 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use reims_core::prelude::VmConfig;
-use reims_engine_mgr::{Tool, engine_dir, tool};
+use reims_engine_mgr::{Tool, bundle_ovmf_code, engine_dir, tool};
 
 use crate::error::{AppError, AppResult};
+use crate::host_setup::set_portable_env;
 use crate::output::{combined, stderr, stdout};
-use crate::{Studio, bundle_ovmf_code};
+use crate::state::Studio;
 
 /// Which `reims-ctl` reply a background result belongs to.
 ///
@@ -245,9 +246,9 @@ impl CtlClient {
     /// the caller re-checks liveness through the pidfile.
     fn qmp_quit(&self, name: &str) {
         let socket = ctl_vm_dir(&self.root, name).join("qmp.sock");
-        if let Ok(mut reader) = crate::screen::connect_unix(&socket, Duration::from_secs(3)) {
+        if let Ok(mut reader) = crate::qmp::connect_unix(&socket, Duration::from_secs(3)) {
             // QEMU exits on quit; the reply may never arrive.
-            let _ = crate::screen::send(&mut reader, &serde_json::json!({ "execute": "quit" }));
+            let _ = crate::qmp::send(&mut reader, &serde_json::json!({ "execute": "quit" }));
         }
     }
 
@@ -449,17 +450,6 @@ impl CtlClient {
     }
 }
 
-/// Bundled reims-util expects an MSYS2-style environment: it reads `$HOME`
-/// and `$XDG_CACHE_HOME` for its pinned-asset cache. A GUI launch on Windows
-/// has neither, so point every bundled tool at the portable folder.
-pub(crate) fn set_portable_env(command: &mut Command, root: &Path) {
-    command
-        .env("HOME", root)
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_DATA_HOME", root.join("data"));
-    crate::host_setup::no_console_window(command);
-}
-
 /// Folder where `reims-ctl` keeps its own copy of a VM's configuration.
 pub(crate) fn ctl_vm_dir(root: &Path, name: &str) -> PathBuf {
     root.join("reims-ctl").join("vms").join(name)
@@ -536,7 +526,14 @@ pub(crate) fn prepare_ctl_command(command: &mut Command, root: &Path, engine_id:
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::CtlClient;
+    use crate::CtlReplyKind;
+    use crate::actions::ctl::ctl_registration_stale;
+    use crate::actions::ctl::ctl_vm_dir;
+    use reims_engine_mgr::Tool;
+    use reims_engine_mgr::tool;
+    use std::path::Path;
+    use std::process::Command;
 
     fn env_of(command: &Command) -> Vec<(String, String)> {
         command

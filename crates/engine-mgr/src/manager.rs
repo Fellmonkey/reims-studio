@@ -120,14 +120,17 @@ pub fn verify_archive(path: &Path, expected: &str) -> Result<(), EngineError> {
 
 #[cfg(test)]
 mod tests {
+    use crate::EngineError;
+    use crate::select_release;
+    use crate::sha256_file;
+    use crate::verify_archive;
     use std::collections::BTreeMap;
     use std::io::Write as _;
 
     use reims_core::contracts::{
-        EngineManifest, INDEX_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION, Validate,
+        Channel, EngineIndex, EngineManifest, EngineRelease, HostOs, INDEX_SCHEMA_VERSION,
+        MANIFEST_SCHEMA_VERSION, Validate,
     };
-
-    use super::*;
 
     #[test]
     fn selects_the_first_matching_release() {

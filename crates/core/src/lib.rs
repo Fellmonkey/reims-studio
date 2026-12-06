@@ -29,12 +29,12 @@ pub use error::IoError;
 /// Importing through the facade keeps deep module paths an implementation
 /// detail: moving `contracts::VmConfig` does not touch every call site.
 pub mod prelude {
+    pub use crate::contracts::IoError;
     pub use crate::contracts::{
         Channel, ContractError, CpuVendor, EngineIndex, EngineManifest, EngineRelease, HostOs,
-        HostProfile, Settings, SignatureCatalog, SmbiosConfig, Validate, VmConfig, load_json,
-        load_toml, parse_json, parse_toml,
+        HostProfile, Settings, SignatureCatalog, SmbiosConfig, Validate, VmConfig, is_sha256,
+        load_json, load_toml, parse_json, parse_toml,
     };
-    pub use crate::error::IoError;
     pub use crate::log::LogBuffer;
-    pub use crate::units::size;
+    pub use crate::units::{MONTH_ABBR, civil_from_days, size};
 }

@@ -11,10 +11,11 @@ use iced::widget::{column, row};
 use iced::{Length, Theme};
 use shadcn_iced::Mode;
 
+use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
 use crate::ui::widgets::{enum_tabs, field};
-use crate::ui::{Ui, format, tokens};
+use crate::ui::{format, tokens};
 use crate::{Field, Message, Stage, Studio, catalog, selected};
 use reims_platform::Level;
 use shadcn_iced::theme::{BaseColor, Radius};
@@ -37,7 +38,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// Theme choice with icons instead of two text buttons.
 fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let current = match studio.mode {
+    let current = match studio.theme.mode {
         Mode::Light => "Light",
         Mode::Dark => "Dark",
     };
@@ -54,24 +55,24 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 t::icon_choice(
                     "sun",
                     "Light theme",
-                    !studio.ui_follow_system && studio.mode == Mode::Light,
+                    !studio.theme.follow_system && studio.theme.mode == Mode::Light,
                     Message::SetTheme(Mode::Light),
                 ),
                 t::icon_choice(
                     "moon",
                     "Dark theme",
-                    !studio.ui_follow_system && studio.mode == Mode::Dark,
+                    !studio.theme.follow_system && studio.theme.mode == Mode::Dark,
                     Message::SetTheme(Mode::Dark),
                 ),
                 t::icon_choice(
                     "monitor",
                     "System theme",
-                    studio.ui_follow_system,
+                    studio.theme.follow_system,
                     Message::SetThemeSystem,
                 ),
                 t::muted(
                     theme,
-                    if studio.ui_follow_system {
+                    if studio.theme.follow_system {
                         format!("Following your system ({current}).")
                     } else {
                         format!("Currently {current}.")
@@ -82,7 +83,7 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .align_y(iced::Alignment::Center),
             column![
                 t::muted(theme, "Base color"),
-                enum_tabs(&BASE_LABELS, studio.ui_base, base_at, Message::SetUiBase,),
+                enum_tabs(&BASE_LABELS, studio.theme.base, base_at, Message::SetUiBase,),
             ]
             .spacing(tokens::GAP_XS),
             row![
@@ -91,7 +92,8 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     format!(
                         "Accent: {}",
                         studio
-                            .ui_accent
+                            .theme
+                            .accent
                             .map_or_else(|| String::from("none"), |accent| accent.to_string())
                     ),
                 ),
@@ -103,7 +105,7 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 t::muted(theme, "Corner radius"),
                 enum_tabs(
                     &RADIUS_LABELS,
-                    studio.ui_radius,
+                    studio.theme.radius,
                     radius_at,
                     Message::SetUiRadius,
                 ),
@@ -112,12 +114,12 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             row![
                 t::muted(theme, "Check for updates automatically"),
                 t::secondary(
-                    if studio.update_autoupdate {
+                    if studio.update.autoupdate {
                         "On"
                     } else {
                         "Off"
                     },
-                    Message::SetAutoUpdate(!studio.update_autoupdate),
+                    Message::SetAutoUpdate(!studio.update.autoupdate),
                 ),
                 t::muted(
                     theme,
@@ -130,8 +132,8 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             row![
                 t::muted(theme, "Minimize to tray when the window closes"),
                 t::secondary(
-                    if studio.tray_minimize { "On" } else { "Off" },
-                    Message::SetTrayMinimize(!studio.tray_minimize),
+                    if studio.tray.minimize { "On" } else { "Off" },
+                    Message::SetTrayMinimize(!studio.tray.minimize),
                 ),
                 t::muted(
                     theme,
@@ -170,7 +172,7 @@ fn engine_summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let line =
         selected(studio).map_or_else(|| String::from("No engine selected yet."), catalog::line);
     let active = selected(studio).is_some_and(|engine| {
-        crate::engine_is_installed(&studio.portable_root, engine)
+        crate::catalog::engine_is_installed(&studio.portable_root, engine)
             && studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str())
     });
     t::card_headed(
@@ -198,23 +200,24 @@ fn engine_summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// Explicit Doctor card: status, last run, counts and one primary action.
 fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let (verdict, verdict_tone) = if studio.doctor_busy {
+    let (verdict, verdict_tone) = if studio.doctor.busy {
         (String::from("Checking this PC…"), Tone::Warning)
     } else {
-        format::verdict(studio.preflight.as_ref())
+        format::verdict(studio.doctor.report.as_ref())
     };
-    let counts = studio.preflight.as_ref().map_or_else(
+    let counts = studio.doctor.report.as_ref().map_or_else(
         || String::from("No report yet."),
         |report| {
             let (blockers, warnings, passed) = report.counts();
             format!("{blockers} blockers · {warnings} warnings · {passed} passed")
         },
     );
-    let findings: Ui<'a> = match &studio.preflight {
+    let findings: Ui<'a> = match &studio.doctor.report {
         Some(report) => {
             let actions = |finding: &reims_platform::Finding| -> Option<Ui<'a>> {
                 let automatic = studio
-                    .host_fixes
+                    .doctor
+                    .fixes
                     .iter()
                     .find(|fix| fix.code == finding.code && !fix.done);
                 if let Some(fix) = automatic {
@@ -235,7 +238,7 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             };
             t::scroll_box(crate::ui::doctor::panel(theme, report, &actions))
         }
-        None if studio.doctor_busy => t::muted(
+        None if studio.doctor.busy => t::muted(
             theme,
             "Host probes run in the background; the window stays usable.",
         ),
@@ -251,7 +254,7 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         column![
             row![
                 t::badge(verdict, verdict_tone),
-                t::muted(theme, format!("Last run: {}", ago(studio.doctor_ran_at))),
+                t::muted(theme, format!("Last run: {}", ago(studio.doctor.ran_at))),
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
@@ -259,12 +262,12 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             t::muted(theme, counts),
             row![
                 t::primary_enabled(
-                    if studio.doctor_busy {
+                    if studio.doctor.busy {
                         "Checking…"
                     } else {
                         "Run host checks"
                     },
-                    (!studio.doctor_busy).then_some(Message::RunDoctor),
+                    (!studio.doctor.busy).then_some(Message::RunDoctor),
                 ),
                 t::muted(
                     theme,
@@ -284,7 +287,7 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 /// Elevated host fixes probed by the last Doctor run.
 fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let mut fix_items: Vec<Ui<'a>> = Vec::new();
-    if studio.host_fixes.is_empty() {
+    if studio.doctor.fixes.is_empty() {
         fix_items.push(t::muted(
             theme,
             "No host tweaks were proposed by the last check.",
@@ -294,7 +297,8 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     // queue. It only shows when more than one is pending: a single fix has
     // its own button, and restart-required changes stay manual.
     let quick_pending = studio
-        .host_fixes
+        .doctor
+        .fixes
         .iter()
         .filter(|fix| !fix.done && !fix.restart)
         .count();
@@ -303,7 +307,7 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             row![
                 t::primary_enabled(
                     "Fix all possible",
-                    (!studio.fix_busy).then_some(Message::ApplyAllFixes),
+                    (!studio.doctor.fix_busy).then_some(Message::ApplyAllFixes),
                 ),
                 t::muted(
                     theme,
@@ -316,7 +320,7 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .into(),
         );
     }
-    for (index, fix) in studio.host_fixes.iter().enumerate() {
+    for (index, fix) in studio.doctor.fixes.iter().enumerate() {
         fix_items.push(
             column![
                 row![
@@ -364,19 +368,19 @@ fn ports<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         column![
             field(
                 "Bridge port",
-                &studio.bridge_port,
+                &studio.form.bridge_port,
                 crate::constants::DEFAULT_BRIDGE_PORT,
                 |value| Message::Edit(Field::BridgePort, value),
             ),
             field(
                 "QMP port",
-                &studio.qmp_port,
+                &studio.form.qmp_port,
                 crate::constants::DEFAULT_QMP_PORT,
                 |value| Message::Edit(Field::QmpPort, value),
             ),
             field(
                 "Vulkan GPU",
-                &studio.gpu_select,
+                &studio.gpu.select,
                 "10de:2204 (blank = host default)",
                 |value| Message::Edit(Field::GpuSelect, value),
             ),
@@ -441,8 +445,9 @@ fn ago(instant: Option<Instant>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ui::screens::settings::ago;
     use reims_platform::Level;
+    use std::time::Instant;
 
     #[test]
     fn ages_are_readable_and_never_negative() {
