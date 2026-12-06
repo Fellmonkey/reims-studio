@@ -31,7 +31,7 @@ on:
         type: boolean
         default: false
       changelog:
-        description: Optional prepared changelog Markdown (for example an AI summary); skips GitHub commit collection
+        description: "Base64-encoded AI summary prose for this build's changelog (optional)"
         required: false
         type: string
         default: ""
@@ -590,9 +590,10 @@ jobs:
       - name: Prepare and publish engines
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # The prepared changelog travels as base64: the raw Markdown can
-          # contain single quotes and other shell-breaking characters that
-          # would corrupt the generated script.
+          # An optional prepared summary travels as base64: the raw Markdown
+          # can contain single quotes and other shell-breaking characters
+          # that would corrupt the generated script. It is composed above
+          # the automatically collected commits, never replacing them.
           CUSTOM_CHANGELOG_B64: ${{ inputs.changelog }}
         run: |
           set -euo pipefail
@@ -615,23 +616,23 @@ jobs:
           # revision for the changelog range and the index so a branch-valued
           # VGPU_REF never leaks into the published metadata (PY-01).
           revision="$(python3 -c 'import json; print(json.load(open("state/build-state.json"))["revision"])')"
-          custom_args=()
+          changelog_args=(--repo "$VGPU_REPO" \
+            --from "${{ needs.decide.outputs.previous_revision }}" \
+            --to "$revision")
           if [ -n "$CUSTOM_CHANGELOG_B64" ]; then
-            printf '%s' "$CUSTOM_CHANGELOG_B64" | base64 --decode > prepared-changelog.md
-            custom_args=(--source-file prepared-changelog.md)
-          else
-            custom_args=(--repo "$VGPU_REPO" \
-              --from "${{ needs.decide.outputs.previous_revision }}" \
-              --to "$revision")
+            printf '%s' "$CUSTOM_CHANGELOG_B64" | base64 --decode > prepared-summary.md
+            changelog_args+=(--summary-file prepared-summary.md)
           fi
-          python3 scripts/make_changelog.py "${custom_args[@]}" --build-id "$BUILD_ID" --output CHANGELOG.md
-          # One changelog asset per build; the range in its header says exactly
-          # which upstream commit ended the previous build.
-          cp CHANGELOG.md "changelogs/CHANGELOG-$BUILD_ID.md"
+          # One changelog asset per build, named after that build. There is
+          # deliberately no shared CHANGELOG.md asset: it would be rewritten
+          # by every build and lose earlier summaries. The launcher reads
+          # the embedded copy in index.json, not this asset.
+          python3 scripts/make_changelog.py "${changelog_args[@]}" \
+            --build-id "$BUILD_ID" --output "changelogs/CHANGELOG-$BUILD_ID.md"
           python3 scripts/make_index.py \
             --assets assets \
             --base-url "https://github.com/${{ github.repository }}/releases/download/engines-$CHANNEL" \
-            --changelog CHANGELOG.md \
+            --changelog "changelogs/CHANGELOG-$BUILD_ID.md" \
             --changelog-mode embed \
             --previous-index previous/index.json \
             --built-at "$BUILT_AT" \
@@ -679,11 +680,19 @@ jobs:
             exit 1
           fi
           tag="engines-$CHANNEL"
-          asset_list=(index.json state/build-state.json CHANGELOG.md "changelogs/CHANGELOG-$BUILD_ID.md" "${archives[@]}")
+          asset_list=(index.json state/build-state.json "changelogs/CHANGELOG-$BUILD_ID.md" "${archives[@]}")
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # A release accumulates: new builds are added, older archives and
-            # their changelogs stay. Only the index, build state, the current
-            # changelog and the release notes are replaced with the new build.
+            # their changelogs stay. Only the index, build state and the
+            # release notes are replaced with the new build.
+            # One-time cleanup: builds before the per-build-only change also
+            # published a shared CHANGELOG.md asset that every later build
+            # rewrote; delete it from releases that still carry it.
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+                 --jq '.assets[].name' | grep -qx 'CHANGELOG.md'; then
+              gh release delete-asset "$tag" CHANGELOG.md \
+                --repo "$GITHUB_REPOSITORY" --yes
+            fi
             gh release edit "$tag" --repo "$GITHUB_REPOSITORY" \
               --notes-file RELEASE_NOTES.md
             gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \

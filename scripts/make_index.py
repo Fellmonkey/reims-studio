@@ -4,9 +4,12 @@
 ``abi_version`` and ``supported_macos_range`` default to ``engine-meta.toml``
 (D-9), so the index, the manifest and the launcher contract cannot drift apart.
 
-The changelog is published once, as a ``CHANGELOG.md`` asset next to the index,
-instead of being copied into every engine entry (PY-07/PY-20). Pass
-``--changelog-mode embed`` to restore the per-entry copy.
+The changelog is embedded into every new engine entry by default
+(``--changelog-mode embed``), which is what the launcher reads; each build's
+standalone ``CHANGELOG-<build-id>.md`` asset is published next to the index
+by the workflow. ``reference`` mode instead copies the changelog once as a
+``CHANGELOG.md`` asset next to the output and leaves the entries without a
+copy — kept for manual runs only, the launcher does not read that asset.
 
 ``--previous-index`` merges an earlier index into the new one. A release is a
 growing catalog: every build adds its engines instead of removing older ones.
@@ -60,7 +63,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--changelog",
         type=Path,
-        help="commit summaries published as the CHANGELOG.md asset",
+        help="per-build changelog file to embed into the new engine entries (embed mode)",
     )
     parser.add_argument(
         "--previous-index",
@@ -70,9 +73,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--changelog-mode",
         choices=("reference", "embed"),
-        default="reference",
-        help="'reference' publishes the changelog once as an asset (default); "
-        "'embed' copies it into every engine entry (legacy)",
+        default="embed",
+        help="'embed' copies the changelog into every new engine entry (default, "
+        "what the launcher reads); 'reference' publishes it once as a CHANGELOG.md "
+        "asset next to the output instead (manual runs only)",
     )
     parser.add_argument("--built-at", default="", help="UTC build timestamp")
     parser.add_argument("--source-revision", default="", help="pinned engine source revision")
@@ -113,10 +117,11 @@ def validate(args: argparse.Namespace) -> None:
 def publish_changelog(args: argparse.Namespace) -> str | None:
     """Returns the changelog text, copying the asset next to the output once.
 
-    In ``reference`` mode (default) the text is written to ``CHANGELOG.md`` in
-    the output directory and omitted from the engine entries; in ``embed`` mode
-    it is returned for per-entry embedding. Returns ``None`` when no changelog
-    was requested.
+    In ``embed`` mode (default) the text is returned for per-entry embedding,
+    which is what the launcher reads. In ``reference`` mode the text is
+    written to ``CHANGELOG.md`` in the output directory and omitted from the
+    engine entries; the launcher does not read that asset, so the workflow
+    never uses this mode. Returns ``None`` when no changelog was requested.
     """
     if args.changelog is None:
         return None
