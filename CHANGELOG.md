@@ -20,6 +20,45 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-06
+
+### Added
+
+- `drag <x1> <y1> <x2> <y2>` CLI command: press at the first point, move to the
+  second (interpolated over one QMP connection) and release, next to
+  `click`/`mouse` for guest drag-and-drop automation.
+- Per-channel engine catalog: master/development/patched builds listed
+  separately with per-build changelogs; newly published builds appear after a
+  silent background refresh instead of a manual one.
+
+### Changed
+
+- Master and development engines are built from the gated-capture reims-vgpu
+  fork and the merged QEMU head (the master engine was republished from them).
+- The QMP socket is resolved the way current reims-ctl creates it (runtime
+  directory, FNV-1a hash of the canonical VM path, in-directory `qmp.sock`
+  fallback), so suspend/resume, `shot` and guest input work against current
+  engine bundles.
+- Appearance follows the OS theme detected off the UI thread; About, Settings
+  and dashboard cards pack by natural height on wide windows, and the expanded
+  launcher log no longer collapses its column.
+- Guest tools rebuilt as vertical Clipboard/Shared-folder sections with honest
+  agent status and automatic one-time agent bootstrap over QMP.
+
+### Fixed
+
+- Guest clipboard agent: scripts are written with LF endings (a Windows
+  checkout embedded CRLF that crash-looped the agent in the guest) and the
+  agent installs into `~/.local/bin` instead of `/usr/local/bin`, which
+  standard macOS users cannot write — clipboard sync works in both directions.
+- The guest bridge answers `401` with a `WWW-Authenticate: Basic` challenge,
+  so Finder/`mount_webdav` retry with the bridge token and the shared folder
+  mounts at `~/ReimsShare`.
+- `click` sends move, press and release as separate QMP commands; bundled into
+  one command the USB tablet polls them away and the guest never sees the click.
+- Bundled-tool spawns no longer flash a console window on Windows.
+- The duplicated Windows/WHPX doctor header (missing icon fallback) is fixed.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added
