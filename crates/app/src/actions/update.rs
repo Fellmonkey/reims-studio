@@ -195,6 +195,7 @@ fn domain(message: &Message) -> Domain {
         | Message::HostClipboardRead(_)
         | Message::ClipboardPosted(_)
         | Message::GuestClipboardRead(_)
+        | Message::GuestNetworkRead(_)
         | Message::ClipboardWritten
         | Message::TypeGuestSetup
         | Message::GuestSetupTyped(_)
@@ -204,7 +205,11 @@ fn domain(message: &Message) -> Domain {
         | Message::VmMetricsFetched(_)
         | Message::ScreenCaptured(_)
         | Message::VmTuningDone(_) => Domain::Telemetry,
-        Message::Edit(_, _) | Message::SaveSettings => Domain::Form,
+        Message::Edit(_, _)
+        | Message::SaveSettings
+        | Message::ToggleSshForward(_)
+        | Message::ToggleSmbForward(_)
+        | Message::ToggleScreenSharingForward(_) => Domain::Form,
     }
 }
 
@@ -755,6 +760,7 @@ mod reducer {
             Message::HostClipboardRead(Some(String::from("text"))),
             Message::ClipboardPosted(Ok(())),
             Message::GuestClipboardRead(Ok(String::from("text"))),
+            Message::GuestNetworkRead(Ok(String::from("en0=10.0.2.15"))),
             Message::ClipboardWritten,
             Message::TypeGuestSetup,
             Message::GuestSetupTyped(Ok(())),
@@ -803,6 +809,9 @@ mod reducer {
                 result: Ok(()),
             },
             Message::Edit(Field::Ram, String::from("8192")),
+            Message::ToggleSshForward(true),
+            Message::ToggleSmbForward(false),
+            Message::ToggleScreenSharingForward(true),
             Message::BuildCommand,
             Message::StartVm,
             Message::ConfirmInstallerBoot,
@@ -925,6 +934,7 @@ mod reducer {
             | Message::HostClipboardRead(_)
             | Message::ClipboardPosted(_)
             | Message::GuestClipboardRead(_)
+            | Message::GuestNetworkRead(_)
             | Message::ClipboardWritten
             | Message::TypeGuestSetup
             | Message::GuestSetupTyped(_)
@@ -934,7 +944,11 @@ mod reducer {
             | Message::VmMetricsFetched(_)
             | Message::ScreenCaptured(_)
             | Message::VmTuningDone(_) => Domain::Telemetry,
-            Message::Edit(_, _) | Message::SaveSettings => Domain::Form,
+            Message::Edit(_, _)
+            | Message::SaveSettings
+            | Message::ToggleSshForward(_)
+            | Message::ToggleSmbForward(_)
+            | Message::ToggleScreenSharingForward(_) => Domain::Form,
         }
     }
 

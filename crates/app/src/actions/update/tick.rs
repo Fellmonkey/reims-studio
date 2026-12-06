@@ -5,7 +5,8 @@ use std::sync::atomic::Ordering;
 use iced::{Task, clipboard};
 
 use super::autoupdate::update_check_task;
-use super::bridge::bridge_health_task;
+use super::bridge::{bridge_credentials, bridge_health_task};
+use crate::guest_network_task;
 use crate::state::Job;
 use crate::ui::theme::Tone;
 use crate::update_check;
@@ -143,6 +144,17 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     {
         studio.bridge.clipboard_pending = true;
         tasks.push(clipboard::read().map(Message::HostClipboardRead));
+    }
+    // The guest reports its addresses about once a minute; reading them back
+    // less often than the clipboard loop keeps this to one loopback GET.
+    if studio.vm.launched
+        && studio.bridge.healthy
+        && !studio.bridge.network_pending
+        && studio.ticks.is_multiple_of(30)
+        && let Some((port, token)) = bridge_credentials(studio)
+    {
+        studio.bridge.network_pending = true;
+        tasks.push(guest_network_task(port, token));
     }
     if studio.stage == Stage::Dashboard && studio.vm.launched {
         // `reims-ctl` owns QEMU and does not publish a TCP QMP port: its

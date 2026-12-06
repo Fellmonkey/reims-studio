@@ -18,6 +18,7 @@ use crate::selected;
 use crate::suspend;
 use iced::Task;
 use reims_core::prelude::EngineManifest;
+use reims_core::prelude::GuestForward;
 use reims_core::prelude::Validate;
 use reims_core::prelude::VmConfig;
 use reims_core::prelude::load_json;
@@ -60,6 +61,7 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
             &job.name,
             &job.engine_id,
             config.installer_attached,
+            &config.forwards,
         );
     if register {
         client
@@ -365,6 +367,24 @@ pub(crate) struct VmForm<'a> {
     pub(crate) ram: &'a str,
     pub(crate) vcpus: &'a str,
     pub(crate) resolution: &'a str,
+    pub(crate) forwards: &'a [GuestForward],
+}
+
+/// The forwards the wizard's three network toggles ask for, in a fixed order:
+/// SSH on this host alone, then file sharing and Screen Sharing on the host's
+/// network. All off is the empty list, and the command line is unchanged.
+pub(crate) fn preset_forwards(ssh: bool, smb: bool, screen_sharing: bool) -> Vec<GuestForward> {
+    let mut forwards = Vec::new();
+    if ssh {
+        forwards.push(GuestForward::ssh_loopback());
+    }
+    if smb {
+        forwards.push(GuestForward::smb_lan());
+    }
+    if screen_sharing {
+        forwards.push(GuestForward::screen_sharing_lan());
+    }
+    forwards
 }
 
 impl VmForm<'_> {
@@ -383,6 +403,7 @@ impl VmForm<'_> {
             .split_once('x')
             .ok_or_else(|| AppError::Invalid(String::from("resolution must be WIDTHxHEIGHT")))?;
         let mut config = VmConfig::new(self.name.to_owned());
+        config.forwards = self.forwards.to_vec();
         config.ram_mib = ram;
         config.vcpus = vcpus;
         config.resolution.width = width
@@ -398,11 +419,17 @@ impl VmForm<'_> {
 
 /// Builds a validated VM config without writing anything to disk.
 pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
+    let forwards = preset_forwards(
+        studio.form.forward_ssh,
+        studio.form.forward_smb,
+        studio.form.forward_screen_sharing,
+    );
     VmForm {
         name: &studio.vm_name,
         ram: &studio.form.ram,
         vcpus: &studio.form.vcpus,
         resolution: &studio.form.resolution,
+        forwards: &forwards,
     }
     .config()
 }
@@ -438,6 +465,11 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         resolution: studio.form.resolution.clone(),
         token: studio.bridge_token.clone(),
         bridge_port: studio.form.bridge_port.clone(),
+        forwards: preset_forwards(
+            studio.form.forward_ssh,
+            studio.form.forward_smb,
+            studio.form.forward_screen_sharing,
+        ),
         engine_id,
     })
 }
@@ -448,6 +480,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         ram: &job.ram,
         vcpus: &job.vcpus,
         resolution: &job.resolution,
+        forwards: &job.forwards,
     }
     .config()?;
 

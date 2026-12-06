@@ -56,8 +56,8 @@ pub use boot::run;
 
 pub(crate) use boot::needs_fast_tick;
 pub(crate) use bridge::{
-    copy_dropped_file, guest_clipboard_task, post_clipboard, start_bridge, stop_bridge,
-    type_bootstrap_into_guest,
+    copy_dropped_file, guest_clipboard_task, guest_network_task, post_clipboard, start_bridge,
+    stop_bridge, type_bootstrap_into_guest,
 };
 pub(crate) use diagnose::{
     apply_doctor_fix, apply_fix_task, apply_post_install, diagnose, finish_doctor, run_doctor,

@@ -180,6 +180,8 @@ pub(crate) struct VmCreateJob {
     pub(crate) resolution: String,
     pub(crate) token: String,
     pub(crate) bridge_port: String,
+    /// The forwarded host ports the creation form asked for.
+    pub(crate) forwards: Vec<reims_core::prelude::GuestForward>,
     pub(crate) engine_id: String,
 }
 
@@ -382,6 +384,12 @@ pub(crate) struct VmFormState {
     pub(crate) resolution: String,
     pub(crate) bridge_port: String,
     pub(crate) qmp_port: String,
+    /// Forward the guest's SSH port on this host alone (127.0.0.1:2222).
+    pub(crate) forward_ssh: bool,
+    /// Forward the guest's file sharing on every host interface (0.0.0.0:1445).
+    pub(crate) forward_smb: bool,
+    /// Forward the guest's Screen Sharing on every host interface (0.0.0.0:5900).
+    pub(crate) forward_screen_sharing: bool,
     pub(crate) post_install_applied: bool,
     /// The VM exists; the user still has to perform the Recovery steps.
     pub(crate) vm_created: bool,
@@ -484,6 +492,11 @@ pub(crate) struct BridgeUiState {
     /// originated in the guest. Until then clipboard sync is not proven to
     /// work, whatever the bridge badge says.
     pub(crate) agent_active: bool,
+    /// The guest agent's last network report (its interface addresses and default
+    /// gateway, as text lines), when it has reported one.
+    pub(crate) network_report: Option<String>,
+    /// One network-report read at a time.
+    pub(crate) network_pending: bool,
     /// A fix that succeeded needs a restart; the user must confirm it.
     pub(crate) restart_pending: bool,
     /// Second click on Restart PC, so a restart is never a single accident.
@@ -730,6 +743,12 @@ pub(crate) enum Message {
     DoctorFinished(Result<Diagnosis, String>),
     /// Acknowledge advisory findings.
     AckWarnings(bool),
+    /// Forward the guest's SSH port on this host alone.
+    ToggleSshForward(bool),
+    /// Forward the guest's file sharing on every host interface.
+    ToggleSmbForward(bool),
+    /// Forward the guest's Screen Sharing on every host interface.
+    ToggleScreenSharingForward(bool),
     /// Result of a catalog download.
     CatalogFetched(Result<Vec<EngineRelease>, String>),
     /// Result of the silent background catalog refresh at boot.
@@ -797,6 +816,8 @@ pub(crate) enum Message {
     ClipboardPosted(Result<(), String>),
     /// Current bridge clipboard text, read for the guest-to-host direction.
     GuestClipboardRead(Result<String, String>),
+    /// Result of reading the guest agent's network report from the bridge.
+    GuestNetworkRead(Result<String, String>),
     /// The guest clipboard text was written to the host clipboard.
     ClipboardWritten,
     /// Ask to type the guest bootstrap command into the guest via QMP.

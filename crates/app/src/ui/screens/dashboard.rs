@@ -694,6 +694,28 @@ fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .wrap()
             .into()
         })),
+        format::maybe(studio.vm_config.as_ref().and_then(|config| {
+            (!config.forwards.is_empty()).then(|| {
+                let forwarded = config
+                    .forwards
+                    .iter()
+                    .map(reims_core::prelude::GuestForward::hostfwd)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                column![
+                    t::muted(theme, "Network"),
+                    t::muted(theme, format!("Forwarded into the guest: {forwarded}.")),
+                ]
+                .spacing(tokens::GAP_XS)
+                .into()
+            })
+        })),
+        format::maybe(studio.bridge.network_report.as_ref().map(|report| {
+            let lines = report.trim().replace('\n', " · ");
+            column![t::muted(theme, "Guest network"), t::muted(theme, lines),]
+                .spacing(tokens::GAP_XS)
+                .into()
+        })),
         t::divider(),
         t::muted(theme, "Shared folder"),
         widgets::kv(theme, "On this PC", share.clone()),

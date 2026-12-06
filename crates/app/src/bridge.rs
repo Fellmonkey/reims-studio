@@ -107,6 +107,8 @@ pub(crate) fn stop_bridge(studio: &mut Studio) {
         let _ = stop.send(());
         studio.bridge.healthy = false;
         studio.bridge.clipboard_pending = false;
+        studio.bridge.network_pending = false;
+        studio.bridge.network_report = None;
         studio.bridge.agent_active = false;
     }
 }
@@ -144,6 +146,31 @@ pub(crate) fn guest_clipboard_task(port: u16, token: String) -> Task<Message> {
             .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
         },
         Message::GuestClipboardRead,
+    )
+}
+
+/// Reads the guest agent's network report through the loopback bridge: its
+/// interface addresses and default gateway, as text lines the agent posts.
+pub(crate) fn guest_network_task(port: u16, token: String) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
+                let url = format!("http://127.0.0.1:{port}/network");
+                let mut response = agent
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .call()
+                    .map_err(|error| format!("bridge network read failed: {error}"))?;
+                response
+                    .body_mut()
+                    .read_to_string()
+                    .map_err(|error| format!("bridge network body failed: {error}"))
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("network task failed: {error}")))
+        },
+        Message::GuestNetworkRead,
     )
 }
 

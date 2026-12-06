@@ -20,6 +20,17 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Reachable guest services: the wizard can forward the guest's SSH
+  (this PC only, 127.0.0.1:2222), file sharing (every host interface,
+  port 1445) and Screen Sharing (every interface, port 5900) into the
+  guest over user networking — from the next start, and reachable from
+  other devices on the host's network without a second network card.
+  The forwards are saved per VM (`forwards` in `vm.toml`); the
+  dashboard lists them and shows the addresses the guest agent
+  reports about itself.
+
 ## [0.2.1] - 2026-12-06
 
 ### Added

@@ -46,6 +46,8 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.stop = None;
             studio.bridge.healthy = false;
             studio.bridge.clipboard_pending = false;
+            studio.bridge.network_pending = false;
+            studio.bridge.network_report = None;
             studio.bridge.agent_active = false;
             studio.push_log("guest bridge service stopped");
             Task::none()
@@ -54,6 +56,8 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.stop = None;
             studio.bridge.healthy = false;
             studio.bridge.clipboard_pending = false;
+            studio.bridge.network_pending = false;
+            studio.bridge.network_report = None;
             studio.bridge.agent_active = false;
             studio.status = Notice::warning(format!("Guest bridge failed: {error}"));
             studio.push_log(format!("guest bridge failed: {error}"));
@@ -121,6 +125,15 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             // have come from the guest agent — clipboard sync really works.
             studio.bridge.agent_active = true;
             clipboard::write::<()>(text).map(|_| Message::ClipboardWritten)
+        }
+        Message::GuestNetworkRead(result) => {
+            studio.bridge.network_pending = false;
+            if let Ok(report) = result
+                && !report.trim().is_empty()
+            {
+                studio.bridge.network_report = Some(report);
+            }
+            Task::none()
         }
         Message::ClipboardWritten => Task::none(),
         Message::TypeGuestSetup => {

@@ -13,6 +13,18 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
             apply_edit(studio, field, value);
             Task::none()
         }
+        Message::ToggleSshForward(on) => {
+            studio.form.forward_ssh = on;
+            Task::none()
+        }
+        Message::ToggleSmbForward(on) => {
+            studio.form.forward_smb = on;
+            Task::none()
+        }
+        Message::ToggleScreenSharingForward(on) => {
+            studio.form.forward_screen_sharing = on;
+            Task::none()
+        }
         Message::SaveSettings => {
             match save_settings(studio) {
                 Ok(()) => {

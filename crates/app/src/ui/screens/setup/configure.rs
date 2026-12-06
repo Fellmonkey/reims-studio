@@ -10,7 +10,7 @@ use crate::ui::theme as t;
 use crate::ui::widgets::field;
 use crate::ui::{format, tokens, widgets};
 use crate::{Field, InstallerKind, Message, Studio, catalog, selected};
-use iced::widget::{column, row, slider, text};
+use iced::widget::{checkbox, column, row, slider, text};
 use iced::{Length, Theme};
 use reims_core::prelude::EngineRelease;
 
@@ -60,6 +60,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let ram = ram_slider(studio, theme);
     let cpus = cpu_slider(studio, theme);
     let resolution = resolution_picker(studio, theme);
+    let network = network_presets(studio, theme);
 
     let mut body = column![
         field("Name", &studio.vm_name, "vm name", |value| {
@@ -96,6 +97,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ram,
         cpus,
         resolution,
+        network,
     ]
     .spacing(tokens::GAP_MD);
 
@@ -106,6 +108,31 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .push(t::muted(theme, super::RECOVERY_NOTE));
     }
     t::card_headed("Guest", "Configure the VM", "Defaults work", body.into())
+}
+
+/// Reachable guest services: the three preset forwards. SSH stays on this
+/// host alone; file sharing and Screen Sharing bind every interface, so any
+/// device on the host's network can reach them at the forwarded port.
+fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    column![
+        t::body(theme, "Reachable from this PC and your network"),
+        checkbox(studio.form.forward_ssh)
+            .label("SSH on this PC only (127.0.0.1:2222)")
+            .on_toggle(Message::ToggleSshForward),
+        checkbox(studio.form.forward_smb)
+            .label("File sharing on your network (port 1445)")
+            .on_toggle(Message::ToggleSmbForward),
+        checkbox(studio.form.forward_screen_sharing)
+            .label("Screen Sharing on your network (port 5900)")
+            .on_toggle(Message::ToggleScreenSharingForward),
+        t::muted(
+            theme,
+            "Network forwards apply from the next start. A service opened to your \
+             network is reachable by every device on it."
+        ),
+    ]
+    .spacing(tokens::GAP_XS)
+    .into()
 }
 
 /// macOS version select whose options come from the selected engine.

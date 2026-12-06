@@ -5,11 +5,12 @@
 //! exports the portable environment it needs and maps its failures onto
 //! [`AppError`] in one place.
 
+use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use reims_core::prelude::VmConfig;
+use reims_core::prelude::{ForwardBind, ForwardProtocol, GuestForward, VmConfig};
 use reims_engine_mgr::{Tool, bundle_ovmf_code, engine_dir, tool};
 
 use crate::error::{AppError, AppResult};
@@ -293,6 +294,16 @@ impl CtlClient {
         }
     }
 
+    /// Whether this engine's `reims-ctl` accepts `--forward`: asked of its own
+    /// `create --help`, so a launcher older than the flag, or an engine older
+    /// than this launcher, never passes it to a tool that would refuse it.
+    fn supports_forwards(&self) -> bool {
+        self.ensure_bin().is_ok()
+            && self
+                .output(&["create", "--help"])
+                .is_ok_and(|output| combined(&output).contains("--forward"))
+    }
+
     /// Registers the launcher's already-provisioned disk, OpenCore image and
     /// installer in reims-ctl so the tool owns the QEMU command.
     ///
@@ -307,8 +318,31 @@ impl CtlClient {
         gpu_select: &str,
     ) -> AppResult<()> {
         self.ensure_bin()?;
+        // Refuse before anything is unregistered: an engine too old for
+        // `--forward`, or a forwarded host port this host already uses, must
+        // not cost the VM its existing registration.
+        if !config.forwards.is_empty() {
+            if !self.supports_forwards() {
+                return Err(AppError::Ctl(String::from(
+                    "this engine's reims-ctl has no --forward; update the engine \
+                     or remove the forwarded ports from this VM",
+                )));
+            }
+            for forward in &config.forwards {
+                check_forward_port_free(forward)?;
+            }
+        }
         let vm_dir = self.root.join("vms").join(&config.name);
         let ctl_dir = ctl_vm_dir(&self.root, &config.name);
+        // The MAC a previous registration gave this VM is its ROM's low half
+        // and the identity its installed system knows: keep it across the
+        // recreate, exactly as the firmware variables are kept below. A VM
+        // registered for the first time gets the configured MAC instead of a
+        // random one, so its address on the network is stable.
+        let preserved_mac = std::fs::read_to_string(ctl_dir.join("vm.toml"))
+            .ok()
+            .and_then(|text| ctl_network_mac(&text));
+        let mac = preserved_mac.unwrap_or_else(|| config.mac.clone());
         // Re-registration recreates this directory and reims-ctl generates a
         // fresh OVMF_VARS template into it: keep the live firmware variables
         // (boot order, NVRAM entries) across the recreate, preferring the
@@ -364,7 +398,12 @@ impl CtlClient {
                 } else {
                     "true"
                 },
-            ]);
+            ])
+            .arg("--mac")
+            .arg(&mac);
+        for forward in &config.forwards {
+            command.arg("--forward").arg(forward.hostfwd());
+        }
         if !gpu_select.trim().is_empty() {
             command.arg("--gpu").arg(gpu_select.trim());
         }
@@ -453,6 +492,98 @@ impl CtlClient {
 /// Folder where `reims-ctl` keeps its own copy of a VM's configuration.
 pub(crate) fn ctl_vm_dir(root: &Path, name: &str) -> PathBuf {
     root.join("reims-ctl").join("vms").join(name)
+}
+
+/// The MAC a `reims-ctl` settings file names in its `[network]` table, where
+/// it names one. Read as text, as the other registration checks read it: the
+/// file is reims-ctl's, and only this one value is the launcher's business.
+fn ctl_network_mac(text: &str) -> Option<String> {
+    let mut in_network = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_network = line == "[network]";
+            continue;
+        }
+        if in_network
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "mac"
+        {
+            let mac = value.trim().trim_matches('"');
+            if !mac.is_empty() {
+                return Some(mac.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Whether a forward's host port can be bound on this host right now, as QEMU
+/// would bind it at the next start. A port already in use is refused here,
+/// while the refusal can still say which forward and what to change.
+fn check_forward_port_free(forward: &GuestForward) -> AppResult<()> {
+    let host: IpAddr = match forward.bind {
+        ForwardBind::Loopback => IpAddr::from([127, 0, 0, 1]),
+        ForwardBind::All => IpAddr::from([0, 0, 0, 0]),
+    };
+    let socket = SocketAddr::new(host, forward.host_port);
+    let free = match forward.protocol {
+        ForwardProtocol::Tcp => TcpListener::bind(socket).is_ok(),
+        ForwardProtocol::Udp => UdpSocket::bind(socket).is_ok(),
+    };
+    if !free {
+        return Err(AppError::Ctl(format!(
+            "host port {} for the forward to guest port {} is already in use on this host",
+            forward.host_port, forward.guest_port
+        )));
+    }
+    Ok(())
+}
+
+/// Whether the forwards a `reims-ctl` settings file holds are the ones this
+/// VM is configured with, in order. An unreadable file matches only a VM that
+/// asks for no forwards; the path checks beside it judge the rest.
+fn ctl_forwards_match(text: &str, forwards: &[GuestForward]) -> bool {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return forwards.is_empty();
+    };
+    let bind_name = |bind: ForwardBind| match bind {
+        ForwardBind::Loopback => "loopback",
+        ForwardBind::All => "all",
+    };
+    let expected: Vec<(String, String, i64, Option<String>, i64)> = forwards
+        .iter()
+        .map(|forward| {
+            (
+                forward.protocol.as_str().to_owned(),
+                bind_name(forward.bind).to_owned(),
+                i64::from(forward.host_port),
+                forward.guest_addr.clone(),
+                i64::from(forward.guest_port),
+            )
+        })
+        .collect();
+    let actual: Vec<(String, String, i64, Option<String>, i64)> = value
+        .get("network")
+        .and_then(|network| network.get("forwards"))
+        .and_then(toml::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some((
+                        row.get("protocol")?.as_str()?.to_owned(),
+                        row.get("bind")?.as_str()?.to_owned(),
+                        row.get("host_port")?.as_integer()?,
+                        row.get("guest_addr")
+                            .and_then(toml::Value::as_str)
+                            .map(str::to_owned),
+                        row.get("guest_port")?.as_integer()?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    actual == expected
 }
 
 /// The QMP socket name inside a VM's directory when older `reims-ctl`
@@ -596,12 +727,14 @@ pub(crate) fn qmp_socket_path(root: &Path, name: &str) -> PathBuf {
 /// paths, or disagrees about the installer attachment (the launcher's eject
 /// only rewrites its own `vm.toml`; `reims-ctl` attaches whatever its copy
 /// says, so a mismatch must re-register or the installer stays attached and
-/// the VM keeps booting into its Recovery instead of the installed system).
+/// the VM keeps booting into its Recovery instead of the installed system),
+/// or disagrees about the forwarded host ports it holds.
 pub(crate) fn ctl_registration_stale(
     root: &Path,
     name: &str,
     engine_id: &str,
     installer_attached: bool,
+    forwards: &[GuestForward],
 ) -> bool {
     let toml = ctl_vm_dir(root, name).join("vm.toml");
     let Ok(text) = std::fs::read_to_string(&toml) else {
@@ -636,6 +769,7 @@ pub(crate) fn ctl_registration_stale(
         || !normalized.contains(&engine)
         || ctl_attaches_installer != installer_attached
         || missing_share
+        || !ctl_forwards_match(&text, forwards)
 }
 
 /// Exports the portable environment and the QEMU/utility paths reims-ctl needs
@@ -660,6 +794,7 @@ mod tests {
     use crate::CtlReplyKind;
     use crate::actions::ctl::ctl_registration_stale;
     use crate::actions::ctl::ctl_vm_dir;
+    use reims_core::prelude::GuestForward;
     use reims_engine_mgr::Tool;
     use reims_engine_mgr::tool;
     use std::path::Path;
@@ -683,7 +818,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let engine = "win64-master-test";
         assert!(
-            ctl_registration_stale(&root, "vm1", engine, false),
+            ctl_registration_stale(&root, "vm1", engine, false, &[]),
             "missing registration is stale"
         );
 
@@ -705,15 +840,15 @@ mod tests {
         )
         .expect("vm.toml");
         assert!(
-            !ctl_registration_stale(&root, "vm1", engine, false),
+            !ctl_registration_stale(&root, "vm1", engine, false, &[]),
             "matching registration is fresh"
         );
         assert!(
-            ctl_registration_stale(&root, "vm1", engine, true),
+            ctl_registration_stale(&root, "vm1", engine, true, &[]),
             "an attached installer missing from the registration is stale"
         );
         assert!(
-            ctl_registration_stale(&root, "vm1", "win64-other-engine", false),
+            ctl_registration_stale(&root, "vm1", "win64-other-engine", false, &[]),
             "an engine switch makes the registration stale"
         );
 
@@ -728,8 +863,40 @@ mod tests {
         )
         .expect("vm.toml without share");
         assert!(
-            ctl_registration_stale(&root, "vm1", engine, false),
+            ctl_registration_stale(&root, "vm1", engine, false, &[]),
             "a registration that lost its -L share path is stale"
+        );
+
+        // A registration holding the configured forwards is fresh for them and
+        // stale for any other set, including none.
+        std::fs::write(
+            dir.join("vm.toml"),
+            format!(
+                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\n[network]\n\
+                 mac = \"52:54:00:aa:bb:cc\"\n[[network.forwards]]\n\
+                 protocol = \"tcp\"\nbind = \"all\"\nhost_port = 1445\nguest_port = 445\n",
+                disk.display().to_string().replace('\\', "/"),
+                root.join("engines")
+                    .join(engine)
+                    .join("share/qemu")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            ),
+        )
+        .expect("vm.toml with a forward");
+        let _ = std::fs::remove_dir_all(&share);
+        assert!(
+            !ctl_registration_stale(&root, "vm1", engine, false, &[GuestForward::smb_lan()]),
+            "a registration holding the configured forward is fresh"
+        );
+        assert!(
+            ctl_registration_stale(&root, "vm1", engine, false, &[]),
+            "a registration holding a forward the VM no longer asks for is stale"
+        );
+        assert!(
+            ctl_registration_stale(&root, "vm1", engine, false, &[GuestForward::ssh_loopback()]),
+            "a registration holding a different forward is stale"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
