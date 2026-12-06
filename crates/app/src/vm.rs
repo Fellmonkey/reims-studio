@@ -606,7 +606,9 @@ pub(crate) fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> A
     }
     let img = tool(root, engine_id, Tool::QemuImg);
     if img.is_file() {
-        let output = Command::new(&img)
+        let mut command = Command::new(&img);
+        host_setup::no_console_window(&mut command);
+        let output = command
             .args(["create", "-f", "qcow2"])
             .arg(&disk)
             .arg(constants::SYSTEM_DISK_SIZE)

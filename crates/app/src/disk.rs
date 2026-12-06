@@ -103,6 +103,7 @@ pub(crate) fn ensure_compactable(info: &Qcow2Info, free_bytes: Option<u64>) -> R
 
 fn run_info(img: &Path, disk: &Path) -> AppResult<Qcow2Info> {
     let mut command = Command::new(img);
+    output::no_console_window(&mut command);
     let output = command
         .args(["info", "--force-share", "--output=json"])
         .arg(disk)
@@ -168,6 +169,7 @@ pub(crate) fn compact_disk(
     let _ = std::fs::remove_file(&bak);
 
     let mut convert = Command::new(img);
+    output::no_console_window(&mut convert);
     convert
         .args(build_compact_args(disk, &tmp, &before.options))
         .stdout(Stdio::piped())
@@ -221,6 +223,7 @@ pub(crate) fn compact_disk(
     progress.store(1000, Ordering::Relaxed);
 
     let mut check = Command::new(img);
+    output::no_console_window(&mut check);
     let checked = check
         .args(["check", "-q"])
         .arg(&tmp)

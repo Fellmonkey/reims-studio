@@ -107,6 +107,7 @@ pub(crate) fn snapshot_command(img: &Path, disk: &Path, op: SnapshotOp, tag: &st
     command
         .args(["snapshot", op.flag(), tag, "-f", "qcow2"])
         .arg(disk);
+    output::no_console_window(&mut command);
     command
 }
 
@@ -119,6 +120,7 @@ pub(crate) fn snapshot_command(img: &Path, disk: &Path, op: SnapshotOp, tag: &st
 pub(crate) fn list_snapshots(img: &Path, disk: &Path) -> AppResult<SnapshotList> {
     ensure_tools(img, disk)?;
     let mut command = Command::new(img);
+    output::no_console_window(&mut command);
     let output = command
         .args(["info", "--force-share", "--output=json"])
         .arg(disk)

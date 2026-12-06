@@ -139,7 +139,9 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
 pub fn detect_system_mode() -> Mode {
     #[cfg(windows)]
     {
-        let query = std::process::Command::new("reg.exe")
+        let mut command = std::process::Command::new("reg.exe");
+        crate::output::no_console_window(&mut command);
+        let query = command
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
@@ -159,7 +161,9 @@ pub fn detect_system_mode() -> Mode {
     }
     #[cfg(target_os = "linux")]
     {
-        let query = std::process::Command::new("gsettings")
+        let mut command = std::process::Command::new("gsettings");
+        crate::output::no_console_window(&mut command);
+        let query = command
             .args(["get", "org.gnome.desktop.interface", "color-scheme"])
             .output();
         if let Ok(output) = query {
