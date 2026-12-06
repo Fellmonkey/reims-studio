@@ -95,7 +95,10 @@ fi
 # missing toolchain is an error rather than a warning (SH-01).
 command -v git >/dev/null 2>&1 || die "git is required to build reims-util"
 command -v cargo >/dev/null 2>&1 || die "cargo is required to build reims-util"
-git clone --depth 1 "$REIMS_UTIL_REPO" "$util_dir"
+# Full clone, not --depth 1: the pin is usually older than the tip, and a
+# shallow clone cannot check it out when GitHub refuses the on-demand fetch
+# ("unable to read tree"). The repository is small; correctness over seconds.
+git clone "$REIMS_UTIL_REPO" "$util_dir"
 git -C "$util_dir" checkout "$util_ref"
 (cd "$util_dir" && cargo build --release --locked)
 cp "$util_dir/target/release/$util_name" "$root/bundle/bin/"
