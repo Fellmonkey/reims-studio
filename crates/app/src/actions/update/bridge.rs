@@ -46,6 +46,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.stop = None;
             studio.bridge.healthy = false;
             studio.bridge.clipboard_pending = false;
+            studio.bridge.agent_active = false;
             studio.push_log("guest bridge service stopped");
             Task::none()
         }
@@ -53,6 +54,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.stop = None;
             studio.bridge.healthy = false;
             studio.bridge.clipboard_pending = false;
+            studio.bridge.agent_active = false;
             studio.status = Notice::warning(format!("Guest bridge failed: {error}"));
             studio.push_log(format!("guest bridge failed: {error}"));
             Task::none()
@@ -115,9 +117,56 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             ));
             studio.bridge.clipboard_remote = text.clone();
             studio.bridge.clipboard_local = text.clone();
+            // Text that differs from everything the host pushed can only
+            // have come from the guest agent — clipboard sync really works.
+            studio.bridge.agent_active = true;
             clipboard::write::<()>(text).map(|_| Message::ClipboardWritten)
         }
         Message::ClipboardWritten => Task::none(),
+        Message::TypeGuestSetup => {
+            let Some((port, _token)) = bridge_credentials(studio) else {
+                return Task::none();
+            };
+            if !studio.vm.launched {
+                studio.status =
+                    Notice::error("Start the VM first — the setup command goes into the guest.");
+                return Task::none();
+            }
+            let socket = crate::vm_qmp_socket(studio);
+            let command = format!(
+                "curl -fsS http://{}:{port}/bootstrap | sh",
+                crate::constants::SLIRP_GATEWAY
+            );
+            studio.status =
+                Notice::info("Typing the guest setup command via QMP — watch the guest screen…");
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        crate::type_bootstrap_into_guest(&socket, &command)
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("guest typing task failed: {error}")))
+                },
+                Message::GuestSetupTyped,
+            )
+        }
+        Message::GuestSetupTyped(result) => {
+            match result {
+                Ok(()) => {
+                    studio.status = Notice::success(
+                        "Setup command typed into the guest. Clipboard sync starts once the agent connects.",
+                    );
+                    studio.push_log("guest bootstrap typed via QMP");
+                }
+                Err(error) => {
+                    studio.status = Notice::error(
+                        "Could not type into the guest (details in the launcher log). Copy the command manually instead.",
+                    );
+                    studio.push_log(format!("guest bootstrap typing failed: {error}"));
+                }
+            }
+            Task::none()
+        }
         Message::FileDropped(path) => {
             let share = studio.portable_root.join("share");
             Task::perform(

@@ -107,6 +107,7 @@ pub(crate) fn stop_bridge(studio: &mut Studio) {
         let _ = stop.send(());
         studio.bridge.healthy = false;
         studio.bridge.clipboard_pending = false;
+        studio.bridge.agent_active = false;
     }
 }
 
@@ -144,4 +145,184 @@ pub(crate) fn guest_clipboard_task(port: u16, token: String) -> Task<Message> {
         },
         Message::GuestClipboardRead,
     )
+}
+
+/// QMP `send-key` qcodes for one character on a US keyboard layout, with a
+/// leading `shift` key name for shifted symbols.
+fn key_combos(character: char) -> Result<Vec<&'static str>, String> {
+    let keys: &[&str] = match character {
+        'a' => &["a"],
+        'b' => &["b"],
+        'c' => &["c"],
+        'd' => &["d"],
+        'e' => &["e"],
+        'f' => &["f"],
+        'g' => &["g"],
+        'h' => &["h"],
+        'i' => &["i"],
+        'j' => &["j"],
+        'k' => &["k"],
+        'l' => &["l"],
+        'm' => &["m"],
+        'n' => &["n"],
+        'o' => &["o"],
+        'p' => &["p"],
+        'q' => &["q"],
+        'r' => &["r"],
+        's' => &["s"],
+        't' => &["t"],
+        'u' => &["u"],
+        'v' => &["v"],
+        'w' => &["w"],
+        'x' => &["x"],
+        'y' => &["y"],
+        'z' => &["z"],
+        'A' => &["shift", "a"],
+        'B' => &["shift", "b"],
+        'C' => &["shift", "c"],
+        'D' => &["shift", "d"],
+        'E' => &["shift", "e"],
+        'F' => &["shift", "f"],
+        'G' => &["shift", "g"],
+        'H' => &["shift", "h"],
+        'I' => &["shift", "i"],
+        'J' => &["shift", "j"],
+        'K' => &["shift", "k"],
+        'L' => &["shift", "l"],
+        'M' => &["shift", "m"],
+        'N' => &["shift", "n"],
+        'O' => &["shift", "o"],
+        'P' => &["shift", "p"],
+        'Q' => &["shift", "q"],
+        'R' => &["shift", "r"],
+        'S' => &["shift", "s"],
+        'T' => &["shift", "t"],
+        'U' => &["shift", "u"],
+        'V' => &["shift", "v"],
+        'W' => &["shift", "w"],
+        'X' => &["shift", "x"],
+        'Y' => &["shift", "y"],
+        'Z' => &["shift", "z"],
+        '0' => &["0"],
+        '1' => &["1"],
+        '2' => &["2"],
+        '3' => &["3"],
+        '4' => &["4"],
+        '5' => &["5"],
+        '6' => &["6"],
+        '7' => &["7"],
+        '8' => &["8"],
+        '9' => &["9"],
+        ' ' => &["spc"],
+        '\n' => &["ret"],
+        '-' => &["minus"],
+        '_' => &["shift", "minus"],
+        '=' => &["equal"],
+        '+' => &["shift", "equal"],
+        '/' => &["slash"],
+        '?' => &["shift", "slash"],
+        '.' => &["dot"],
+        ',' => &["comma"],
+        ':' => &["shift", "semicolon"],
+        ';' => &["semicolon"],
+        '|' => &["shift", "backslash"],
+        '\\' => &["backslash"],
+        '@' => &["shift", "2"],
+        '$' => &["shift", "4"],
+        '%' => &["shift", "5"],
+        '^' => &["shift", "6"],
+        '&' => &["shift", "7"],
+        '*' => &["shift", "8"],
+        '(' => &["shift", "9"],
+        ')' => &["shift", "0"],
+        '\'' => &["apostrophe"],
+        '"' => &["shift", "apostrophe"],
+        '`' => &["grave_accent"],
+        '~' => &["shift", "grave_accent"],
+        '[' => &["bracket_left"],
+        ']' => &["bracket_right"],
+        '{' => &["shift", "bracket_left"],
+        '}' => &["shift", "bracket_right"],
+        '<' => &["shift", "comma"],
+        '>' => &["shift", "dot"],
+        _ => return Err(format!("cannot type character {character:?} via QMP")),
+    };
+    Ok(keys.to_vec())
+}
+
+/// Presses one key combination in the guest over QMP.
+fn press_keys(
+    reader: &mut std::io::BufReader<crate::qmp::QmpStream>,
+    keys: &[&str],
+) -> Result<(), String> {
+    let label = keys.join("+");
+    let keys: Vec<serde_json::Value> = keys
+        .iter()
+        .map(|data| serde_json::json!({ "type": "qcode", "data": data }))
+        .collect();
+    crate::qmp::send(
+        reader,
+        &serde_json::json!({ "execute": "send-key", "arguments": { "keys": keys, "hold-time": 100 } }),
+    )
+    .and_then(|()| crate::qmp::expect_success(crate::qmp::read_reply(reader)?))
+    .map_err(|error| format!("send-key {label} failed: {error}"))
+}
+
+/// Types `text` into the guest keystroke by keystroke.
+fn type_text(
+    reader: &mut std::io::BufReader<crate::qmp::QmpStream>,
+    text: &str,
+) -> Result<(), String> {
+    for character in text.chars() {
+        let keys = key_combos(character)?;
+        press_keys(reader, &keys)?;
+        std::thread::sleep(std::time::Duration::from_millis(35));
+    }
+    Ok(())
+}
+
+/// Best-effort one-time guest setup without touching the guest by hand:
+/// opens Spotlight (Cmd+Space), launches Terminal, and types the bootstrap
+/// command. Assumes a US keyboard layout in the guest; with any other
+/// layout the typed text comes out wrong and the manual command below the
+/// button remains the fallback. Runs on a blocking thread.
+///
+/// # Errors
+///
+/// Returns why typing failed (no QMP answer, unsupported character).
+pub(crate) fn type_bootstrap_into_guest(socket: &Path, command: &str) -> Result<(), String> {
+    let mut reader = crate::qmp::connect_unix(socket, std::time::Duration::from_secs(5))
+        .map_err(|error| format!("connecting to the guest QMP socket: {error}"))?;
+    // Spotlight is Cmd+Space, but QEMU builds differ in the meta key name
+    // (some reject "meta" outright). Try the known spellings in order until
+    // one is accepted; a rejected combo presses nothing.
+    let mut last_error = String::new();
+    let mut opened = false;
+    for keys in [
+        &["meta", "spc"][..],
+        &["meta_l", "spc"][..],
+        &["meta_r", "spc"][..],
+        &["f4"][..],
+    ] {
+        match press_keys(&mut reader, keys) {
+            Ok(()) => {
+                opened = true;
+                break;
+            }
+            Err(error) => last_error = format!("{}: {error}", keys.join("+")),
+        }
+    }
+    if !opened {
+        return Err(format!("opening Spotlight (Cmd+Space): {last_error}"));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    type_text(&mut reader, "Terminal")
+        .map_err(|error| format!("typing Terminal into Spotlight: {error}"))?;
+    press_keys(&mut reader, &["ret"]).map_err(|error| format!("launching Terminal: {error}"))?;
+    std::thread::sleep(std::time::Duration::from_millis(2000));
+    type_text(&mut reader, command)
+        .map_err(|error| format!("typing the setup command: {error}"))?;
+    press_keys(&mut reader, &["ret"])
+        .map_err(|error| format!("running the setup command: {error}"))?;
+    Ok(())
 }

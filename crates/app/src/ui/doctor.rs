@@ -69,7 +69,7 @@ impl Area {
     pub(crate) fn icon(self) -> &'static str {
         match self {
             Self::Host => "monitor",
-            Self::Windows => "windows",
+            Self::Windows => "shield",
             Self::Graphics => "monitor-play",
             Self::Linux => "terminal",
             Self::Audio => "volume-2",
@@ -286,7 +286,8 @@ fn area_section<'a>(
 fn area_header<'a>(theme: &Theme, group: &AreaGroup<'a>, expanded: bool) -> Ui<'a> {
     let glyph: Ui<'a> = match Icon::from_name(group.area.icon()) {
         Some(icon) => icon.sized(15).into(),
-        None => text(group.area.title()).size(12.0).into(),
+        // Never the title: the title is rendered right next to the glyph.
+        None => text("•").size(15.0).into(),
     };
     let status: Ui<'a> = if group.blockers() > 0 {
         t::badge(format!("{} blockers", group.blockers()), Tone::Error)

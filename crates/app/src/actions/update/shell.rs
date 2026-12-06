@@ -49,8 +49,25 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::SetThemeSystem => {
             studio.theme.follow_system = true;
-            studio.theme.mode = crate::ui::detect_system_mode();
+            // The probe spawns a platform tool (reg.exe on Windows); keep it
+            // off the UI thread so switching never blocks a frame on it.
+            let fallback = studio.theme.mode;
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(crate::ui::detect_system_mode)
+                        .await
+                        .unwrap_or(fallback)
+                },
+                Message::SystemModeDetected,
+            )
+        }
+        Message::SystemModeDetected(mode) => {
+            studio.theme.mode = mode;
             apply_ui_prefs(studio);
+            Task::none()
+        }
+        Message::WindowResized(size) => {
+            studio.theme.viewport_w = size.width;
             Task::none()
         }
         Message::SetUiBase(base) => {

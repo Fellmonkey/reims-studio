@@ -177,20 +177,56 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         },
         |engine| format!("{} · {} channel", engine.engine_id, engine.channel),
     );
+    // Machine specs: two-column kv pairs on wide windows, a plain stack on
+    // narrow ones, so long values (engine id, suspend note) always fit.
+    let specs: Ui<'a> = if widgets::wide(studio) {
+        column![
+            row![
+                widgets::kv_cell(theme, "RAM", format!("{} MiB", studio.form.ram)),
+                widgets::kv_cell(theme, "vCPUs", studio.form.vcpus.to_string()),
+            ]
+            .spacing(tokens::GAP_LG),
+            row![
+                widgets::kv_cell(theme, "Display", studio.form.resolution.clone()),
+                widgets::kv_cell(
+                    theme,
+                    "Suspend / resume",
+                    if studio.suspend.supported {
+                        String::from("supported")
+                    } else {
+                        String::from("needs vm-suspend engine")
+                    },
+                ),
+            ]
+            .spacing(tokens::GAP_LG),
+            widgets::kv(theme, "Engine", engine_line),
+        ]
+        .spacing(tokens::GAP_SM)
+        .into()
+    } else {
+        column![
+            widgets::kv(theme, "RAM", format!("{} MiB", studio.form.ram)),
+            widgets::kv(theme, "vCPUs", studio.form.vcpus.to_string()),
+            widgets::kv(theme, "Display", studio.form.resolution.clone()),
+            widgets::kv(theme, "Engine", engine_line),
+            widgets::kv(
+                theme,
+                "Suspend / resume",
+                if studio.suspend.supported {
+                    String::from("supported by this engine build")
+                } else {
+                    String::from("needs a vm-suspend capable engine (Engines page)")
+                },
+            ),
+        ]
+        .spacing(tokens::GAP_SM)
+        .into()
+    };
     let (verdict, verdict_tone) = format::verdict(studio.doctor.report.as_ref());
     let (installer_text, installer_tone) = format::badge_for(&studio.installer.state);
     let enabled = actions(studio);
     let (state, state_tone) = state(studio);
-    let base: Ui<'a> = row![
-        column![
-            preview_card(studio, theme, enabled),
-            telemetry::card(studio, theme),
-        ]
-        .spacing(tokens::GAP_MD)
-        .width(Length::Fixed(404.0)),
-        t::scroll_box(
-            column![
-                t::card_headed(
+    let machine_card: Ui<'a> = t::card_headed(
                     "Machine",
                     "macOS guest",
                     "",
@@ -251,19 +287,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                                 _ => String::from("Start the VM to see its live screen."),
                             },
                         ),
-                        widgets::kv(theme, "RAM", format!("{} MiB", studio.form.ram)),
-                        widgets::kv(theme, "vCPUs", studio.form.vcpus.to_string()),
-                        widgets::kv(theme, "Display", studio.form.resolution.clone()),
-                        widgets::kv(theme, "Engine", engine_line),
-                        widgets::kv(
-                            theme,
-                            "Suspend / resume",
-                            if studio.suspend.supported {
-                                String::from("supported by this engine build")
-                            } else {
-                                String::from("needs a vm-suspend capable engine (Engines page)")
-                            },
-                        ),
+                        specs,
                         row![
                             t::badge(verdict, verdict_tone),
                             t::badge(installer_text, installer_tone),
@@ -338,14 +362,44 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     ]
                     .spacing(tokens::GAP_SM)
                     .into(),
+    );
+    // On extra-wide windows the right column packs cards masonry-style
+    // (each column stacks at natural heights); otherwise they stack.
+    let paired = widgets::extra_wide(studio);
+    let right_items: Vec<Ui<'a>> = if paired {
+        vec![widgets::masonry(
+            true,
+            vec![
+                (34.0, machine_card),
+                (55.0, guest_tools(studio, theme)),
+                (40.0, snapshots_card(studio, theme, enabled, true)),
+                (20.0, inspector_card(studio, theme)),
+                (
+                    if studio.show_logs { 14.0 } else { 3.0 },
+                    log_card(studio, theme),
                 ),
-                snapshots_card(studio, theme, enabled),
-                guest_tools(studio, theme),
-                inspector_card(studio, theme),
-                log_card(studio, theme),
-            ]
-            .spacing(tokens::GAP_MD)
-            .width(Length::Fill),
+            ],
+        )]
+    } else {
+        vec![
+            machine_card,
+            snapshots_card(studio, theme, enabled, false),
+            guest_tools(studio, theme),
+            inspector_card(studio, theme),
+            log_card(studio, theme),
+        ]
+    };
+    let base: Ui<'a> = row![
+        column![
+            preview_card(studio, theme, enabled),
+            telemetry::card(studio, theme),
+        ]
+        .spacing(tokens::GAP_MD)
+        .width(Length::Fixed(404.0)),
+        t::scroll_box(
+            column(right_items)
+                .spacing(tokens::GAP_MD)
+                .width(Length::Fill),
         ),
     ]
     .spacing(tokens::GAP_LG)
@@ -402,7 +456,12 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 ///
 /// Restore and delete are disabled while the VM runs because `qemu-img` needs
 /// exclusive access to the image; the buttons say so instead of failing late.
-fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> Ui<'a> {
+fn snapshots_card<'a>(
+    studio: &'a Studio,
+    theme: &'a Theme,
+    enabled: Actions,
+    paired: bool,
+) -> Ui<'a> {
     use crate::state::Load;
 
     let busy = studio.snapshots.busy;
@@ -447,14 +506,25 @@ fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) ->
                 let mut table = shadcn_iced::table::table([
                     "#", "Name", "Created", "Age", "VM state", "Actions",
                 ])
-                .widths([
-                    Length::Fixed(36.0),
-                    Length::Fill,
-                    Length::Fixed(165.0),
-                    Length::Fixed(95.0),
-                    Length::Fixed(95.0),
-                    Length::Fixed(185.0),
-                ])
+                .widths(if paired {
+                    [
+                        Length::Fixed(30.0),
+                        Length::Fill,
+                        Length::Fixed(122.0),
+                        Length::Fixed(64.0),
+                        Length::Fixed(80.0),
+                        Length::Fixed(152.0),
+                    ]
+                } else {
+                    [
+                        Length::Fixed(36.0),
+                        Length::Fill,
+                        Length::Fixed(165.0),
+                        Length::Fixed(95.0),
+                        Length::Fixed(95.0),
+                        Length::Fixed(185.0),
+                    ]
+                })
                 .caption("Internal qcow2 snapshots share clusters with the live disk.");
                 for (index, snapshot) in list.snapshots.iter().enumerate() {
                     let mut name_items: Vec<Ui<'a>> = vec![t::body(theme, snapshot.name.clone())];
@@ -520,12 +590,16 @@ fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) ->
     let compactable = enabled.snapshot
         && !busy
         && matches!(&studio.snapshots.list, Load::Ready(list) if list.snapshots.is_empty());
-    items.push(widgets::field(
-        "Name",
-        &studio.snapshots.name,
-        "optional name (auto by default)",
-        |value| Message::Edit(crate::Field::SnapshotName, value),
-    ));
+    items.push(
+        container(widgets::field(
+            "Name",
+            &studio.snapshots.name,
+            "optional name (auto by default)",
+            |value| Message::Edit(crate::Field::SnapshotName, value),
+        ))
+        .width(Length::Fixed(420.0))
+        .into(),
+    );
     items.push(
         row![
             t::secondary_enabled(
@@ -568,132 +642,148 @@ fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     } else {
         ("Starts with the VM", t::Tone::Info)
     };
-    t::card_headed(
-        "Guest tools",
-        "Files and clipboard",
-        "",
+    // Clipboard block: what sync needs from the guest, stated plainly.
+    // The agent proves itself by pushing guest-originated text
+    // (`agent_active`); until then the one-time Terminal setup is shown.
+    let clipboard_status: Ui<'a> = if studio.bridge.agent_active {
+        row![
+            t::badge("Clipboard sync active", t::Tone::Success),
+            t::muted(theme, "Copy on either side — it appears on the other."),
+        ]
+        .spacing(tokens::GAP_XS)
+        .wrap()
+        .into()
+    } else if studio.vm.launched && studio.bridge.healthy {
         column![
-            row![
-                t::badge(bridge_state, bridge_tone),
-                t::muted(
-                    theme,
-                    "Clipboard sync and file transfer over the guest's private network."
-                ),
-            ]
-            .spacing(tokens::GAP_XS)
-            .wrap(),
-            widgets::kv(theme, "Shared folder", share.clone()),
-            row![
-                t::secondary("Open folder", Message::OpenPath(share.clone())),
-                t::secondary("Copy path", Message::CopyText(share)),
-            ]
-            .spacing(tokens::GAP_SM)
-            .wrap(),
-            widgets::kv(theme, "Guest URL", bridge_url),
-            widgets::kv(theme, "Shared folder (WebDAV)", dav_url.clone()),
+            t::badge("Clipboard needs one-time guest setup", t::Tone::Warning),
             t::muted(
                 theme,
-                "Drop files onto this window to send them to the guest's ReimsShare/incoming folder. The folder mounts itself in macOS after the agent below is installed.",
+                "Run the command below once in the guest Terminal. After that, copy/paste syncs automatically both ways."
             ),
-            row![
-                t::secondary("Copy WebDAV path", Message::CopyText(dav_url)),
-                t::secondary("Open incoming", Message::OpenPath(incoming)),
-            ]
-            .spacing(tokens::GAP_SM)
-            .wrap(),
+        ]
+        .spacing(tokens::GAP_XS)
+        .into()
+    } else {
+        t::muted(
+            theme,
+            "Clipboard sync starts with the VM; the one-time guest setup command is below.",
+        )
+    };
+    let body: Ui<'a> = column![
+        row![
+            t::badge(bridge_state, bridge_tone),
             t::muted(
                 theme,
-                "Run once in the guest Terminal to install the clipboard agent:"
+                "Clipboard sync and file transfer over the guest's private network."
             ),
-            t::code(theme, bootstrap.clone()),
+        ]
+        .spacing(tokens::GAP_XS)
+        .wrap(),
+        t::muted(theme, "Clipboard"),
+        clipboard_status,
+        format::maybe((!studio.bridge.agent_active).then(|| t::code(theme, bootstrap.clone()))),
+        format::maybe((!studio.bridge.agent_active).then(|| {
             row![
-                t::secondary("Copy command", Message::CopyText(bootstrap)),
-                t::secondary(
-                    "Open guest agent",
-                    Message::OpenPath(
-                        studio
-                            .portable_root
-                            .join("share")
-                            .join("install.sh")
-                            .display()
-                            .to_string()
-                    )
+                t::secondary("Copy command", Message::CopyText(bootstrap.clone())),
+                t::secondary_enabled(
+                    "Type into guest automatically",
+                    studio.vm.launched.then_some(Message::TypeGuestSetup),
                 ),
             ]
             .spacing(tokens::GAP_SM)
-            .wrap(),
+            .wrap()
+            .into()
+        })),
+        t::divider(),
+        t::muted(theme, "Shared folder"),
+        widgets::kv(theme, "On this PC", share.clone()),
+        t::muted(theme, "Mounted in macOS at ~/ReimsShare."),
+        widgets::kv(theme, "Incoming", incoming.clone()),
+        t::muted(theme, "In macOS they appear in ~/ReimsShare/incoming."),
+        row![
+            t::secondary("Open shared folder", Message::OpenPath(share)),
+            t::secondary("Open incoming folder", Message::OpenPath(incoming)),
         ]
         .spacing(tokens::GAP_SM)
-        .into(),
-    )
+        .wrap(),
+        widgets::kv(theme, "Guest URL", bridge_url),
+        t::muted(theme, "Bridge portal inside macOS (clipboard and files)."),
+        widgets::kv(theme, "WebDAV address in macOS", dav_url),
+        t::muted(
+            theme,
+            "Shared-folder address inside macOS; the guest agent mounts it automatically."
+        ),
+    ]
+    .spacing(tokens::GAP_SM)
+    .into();
+    t::card_headed("Guest tools", "Files and clipboard", "", body)
 }
 
 /// Session details that are cheap to show and expensive to dig out by hand.
 fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    t::card_headed(
-        "Inspector",
-        "Session details",
-        "vm.toml",
+    let graphics = studio.vm_config.as_ref().map_or_else(
+        || String::from("no vm.toml found"),
+        |config| format!("{:?}", config.graphics),
+    );
+    let disk = studio.vm_config.as_ref().map_or_else(
+        || String::from("unknown"),
+        |config| format!("{:?}", config.disk_bus),
+    );
+    let cpu = studio.metrics.host.as_ref().map_or_else(
+        || String::from("not sampled yet"),
+        |metrics| {
+            format!(
+                "{} logical / {} physical",
+                metrics.logical_cpus,
+                metrics.physical_cpus.unwrap_or(0)
+            )
+        },
+    );
+    let qmp = studio.vm.status.clone().unwrap_or_else(|| {
+        if studio.vm.launched {
+            String::from("no reply yet")
+        } else {
+            String::from("not queried")
+        }
+    });
+    let suspended = studio.suspend.info.as_ref().map_or_else(
+        || String::from("no"),
+        |info| {
+            format!(
+                "{} · {}",
+                crate::suspend::format_unix_label(info.created_at_unix),
+                crate::ui::format::bytes(info.vmstate_size),
+            )
+        },
+    );
+    let specs: Ui<'a> = if widgets::wide(studio) {
         column![
-            widgets::kv(
-                theme,
-                "Graphics",
-                studio.vm_config.as_ref().map_or_else(
-                    || String::from("no vm.toml found"),
-                    |config| format!("{:?}", config.graphics),
-                ),
-            ),
-            widgets::kv(
-                theme,
-                "Disk",
-                studio.vm_config.as_ref().map_or_else(
-                    || String::from("unknown"),
-                    |config| format!("{:?}", config.disk_bus),
-                ),
-            ),
-            widgets::kv(
-                theme,
-                "CPU",
-                studio.metrics.host.as_ref().map_or_else(
-                    || String::from("not sampled yet"),
-                    |metrics| {
-                        format!(
-                            "{} logical / {} physical",
-                            metrics.logical_cpus,
-                            metrics.physical_cpus.unwrap_or(0)
-                        )
-                    },
-                ),
-            ),
-            widgets::kv(
-                theme,
-                "QMP",
-                studio.vm.status.clone().unwrap_or_else(|| {
-                    if studio.vm.launched {
-                        String::from("no reply yet")
-                    } else {
-                        String::from("not queried")
-                    }
-                }),
-            ),
-            widgets::kv(
-                theme,
-                "Suspended",
-                studio.suspend.info.as_ref().map_or_else(
-                    || String::from("no"),
-                    |info| {
-                        format!(
-                            "{} · {}",
-                            crate::suspend::format_unix_label(info.created_at_unix),
-                            crate::ui::format::bytes(info.vmstate_size),
-                        )
-                    },
-                ),
-            ),
+            row![
+                widgets::kv_cell(theme, "Graphics", graphics),
+                widgets::kv_cell(theme, "Disk", disk),
+            ]
+            .spacing(tokens::GAP_LG),
+            row![
+                widgets::kv_cell(theme, "CPU", cpu),
+                widgets::kv_cell(theme, "QMP", qmp),
+            ]
+            .spacing(tokens::GAP_LG),
+            widgets::kv(theme, "Suspended", suspended),
         ]
         .spacing(tokens::GAP_XS)
-        .into(),
-    )
+        .into()
+    } else {
+        column![
+            widgets::kv(theme, "Graphics", graphics),
+            widgets::kv(theme, "Disk", disk),
+            widgets::kv(theme, "CPU", cpu),
+            widgets::kv(theme, "QMP", qmp),
+            widgets::kv(theme, "Suspended", suspended),
+        ]
+        .spacing(tokens::GAP_XS)
+        .into()
+    };
+    t::card_headed("Inspector", "Session details", "vm.toml", specs)
 }
 
 /// The launcher log is a troubleshooting tool, not home-screen content: it
@@ -730,14 +820,19 @@ fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         let log_page = studio.log_page.min(last_page);
         items.push(
             column![
+                // Fixed height, not Fill: a Fill-height scroll area inside
+                // the masonry column measured against an unbounded parent
+                // collapsed the whole column's layout.
                 t::list_tray(
                     theme,
-                    t::scroll_box(
+                    container(t::scroll_box(
                         text(studio.logs.page(log_page, crate::LOG_LINES))
                             .size(12.0)
                             .font(iced::Font::MONOSPACE)
-                            .width(Length::Fill)
-                    ),
+                            .width(Length::Fill),
+                    ))
+                    .height(Length::Fixed(220.0))
+                    .width(Length::Fill),
                 ),
                 slider(
                     0.0..=page_position(last_page),
@@ -770,27 +865,36 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
             .width(Length::Fill)
             .height(Length::Fill)
             .into(),
-        None => container(
-            column![
-                t::icon_action(
-                    "monitor-off",
-                    "VM is stopped",
-                    enabled.start.then_some(Message::StartVm),
-                ),
-                t::muted(theme, "No live frame yet"),
-            ]
-            .spacing(tokens::GAP_XS)
-            .align_x(iced::Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(iced::Alignment::Center)
-        .align_y(iced::Alignment::Center)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(tokens(theme).palette.muted)),
-            ..container::Style::default()
-        })
-        .into(),
+        None => {
+            let content: Ui<'_> = if studio.vm.launched {
+                column![t::muted(theme, "Waiting for the first live frame…")]
+                    .spacing(tokens::GAP_XS)
+                    .align_x(iced::Alignment::Center)
+                    .into()
+            } else {
+                column![
+                    t::icon_action(
+                        "monitor-off",
+                        "VM is stopped",
+                        enabled.start.then_some(Message::StartVm),
+                    ),
+                    t::muted(theme, "No live frame yet"),
+                ]
+                .spacing(tokens::GAP_XS)
+                .align_x(iced::Alignment::Center)
+                .into()
+            };
+            container(content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::Alignment::Center)
+                .align_y(iced::Alignment::Center)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(tokens(theme).palette.muted)),
+                    ..container::Style::default()
+                })
+                .into()
+        }
     };
     let screen_width = MONITOR_SIZE * SCREEN_W;
     let screen_height = MONITOR_SIZE * SCREEN_H;
@@ -820,7 +924,9 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
     } else {
         t::muted(theme, "Last frame · starts with the VM")
     };
-    t::card(
+    // Shrink-wrapped: the card's own height is the monitor art plus caption,
+    // never the leftover height of the surrounding column.
+    container(t::card(
         "Live preview",
         column![
             container(
@@ -834,7 +940,10 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
         ]
         .spacing(tokens::GAP_XS)
         .into(),
-    )
+    ))
+    .width(Length::Fill)
+    .height(Length::Shrink)
+    .into()
 }
 
 #[cfg(test)]

@@ -33,13 +33,6 @@ fn short_revision(revision: &str) -> String {
     revision.chars().take(9).collect()
 }
 
-/// One metadata cell of the two-column detail grid.
-fn kv_cell<'a>(theme: &'a Theme, label: &'static str, value: String) -> Ui<'a> {
-    container(widgets::kv(theme, label, value))
-        .width(Length::FillPortion(1))
-        .into()
-}
-
 /// Maps a tab index back to its channel.
 pub(crate) fn channel_at(index: usize) -> Channel {
     CHANNELS.get(index).copied().unwrap_or(Channel::Patched)
@@ -57,20 +50,25 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     }
     let builds = build_list(studio, theme);
     let detail = detail(studio, theme);
-    t::scroll_box(
-        column![
-            summary(studio, theme),
-            // Natural height: the outer scroll_box owns scrolling. A Fill
-            // height here clipped the detail card (and its actions) at the
-            // viewport edge once the summary strip took vertical room.
-            row![
-                column![builds].width(Length::Fixed(380.0)),
-                column![detail].width(Length::Fill),
-            ]
-            .spacing(tokens::GAP_LG),
+    // Wide windows keep the list/detail row; narrow ones stack them so the
+    // detail card keeps a readable width instead of being squeezed.
+    let body: Ui<'a> = if widgets::wide(studio) {
+        row![
+            column![builds].width(Length::Fixed(380.0)),
+            column![detail].width(Length::Fill),
         ]
         .spacing(tokens::GAP_LG)
-        .width(Length::Fill),
+        .into()
+    } else {
+        column![builds, detail]
+            .spacing(tokens::GAP_LG)
+            .width(Length::Fill)
+            .into()
+    };
+    t::scroll_box(
+        column![summary(studio, theme), body,]
+            .spacing(tokens::GAP_LG)
+            .width(Length::Fill),
     )
 }
 
@@ -349,17 +347,17 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 "Provenance — pinned upstream revisions this bundle was built from:",
             ),
             row![
-                kv_cell(theme, "Host", engine.os.to_string()),
-                kv_cell(theme, "ABI", engine.abi_version.to_string()),
+                widgets::kv_cell(theme, "Host", engine.os.to_string()),
+                widgets::kv_cell(theme, "ABI", engine.abi_version.to_string()),
             ]
             .spacing(tokens::GAP_LG),
             row![
-                kv_cell(theme, "macOS", engine.supported_macos_range.clone()),
-                kv_cell(theme, "Archive", format::bytes(engine.archive_size)),
+                widgets::kv_cell(theme, "macOS", engine.supported_macos_range.clone()),
+                widgets::kv_cell(theme, "Archive", format::bytes(engine.archive_size)),
             ]
             .spacing(tokens::GAP_LG),
             row![
-                kv_cell(
+                widgets::kv_cell(
                     theme,
                     "Built",
                     engine
@@ -368,7 +366,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         .map(catalog::human_date)
                         .unwrap_or_else(|| String::from("unknown")),
                 ),
-                kv_cell(
+                widgets::kv_cell(
                     theme,
                     "reims-vgpu",
                     engine
@@ -380,7 +378,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_LG),
             row![
-                kv_cell(
+                widgets::kv_cell(
                     theme,
                     "QEMU fork",
                     engine

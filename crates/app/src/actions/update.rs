@@ -109,6 +109,7 @@ fn domain(message: &Message) -> Domain {
         | Message::Stage(_)
         | Message::SetTheme(_)
         | Message::SetThemeSystem
+        | Message::SystemModeDetected(_)
         | Message::SetUiBase(_)
         | Message::CycleUiAccent
         | Message::SetUiRadius(_)
@@ -134,6 +135,7 @@ fn domain(message: &Message) -> Domain {
         | Message::SetAutoUpdate(_)
         | Message::TrayOpen
         | Message::WindowCloseRequested(_)
+        | Message::WindowResized(_)
         | Message::SetTrayMinimize(_) => Domain::Shell,
         Message::RunDoctor
         | Message::DoctorFinished(_)
@@ -147,6 +149,7 @@ fn domain(message: &Message) -> Domain {
         | Message::RestartHost => Domain::Doctor,
         Message::RefreshCatalog
         | Message::CatalogFetched(_)
+        | Message::CatalogBootRefreshed(_)
         | Message::SelectEngine(_)
         | Message::ApplyEngine
         | Message::Channel(_)
@@ -193,6 +196,8 @@ fn domain(message: &Message) -> Domain {
         | Message::ClipboardPosted(_)
         | Message::GuestClipboardRead(_)
         | Message::ClipboardWritten
+        | Message::TypeGuestSetup
+        | Message::GuestSetupTyped(_)
         | Message::FileDropped(_)
         | Message::FilesDropped(_) => Domain::Bridge,
         Message::MetricsFetched(_)
@@ -457,7 +462,10 @@ mod reducer {
 
         let _ = update(&mut studio, Message::SetThemeSystem);
         assert!(studio.theme.follow_system);
-        assert_eq!(studio.theme.mode, crate::ui::detect_system_mode());
+        // Detection runs off-thread; its result arrives as a follow-up
+        // message which applies and persists the detected mode.
+        let _ = update(&mut studio, Message::SystemModeDetected(Mode::Light));
+        assert_eq!(studio.theme.mode, Mode::Light);
         let raw = std::fs::read_to_string(directory.path().join("ui_settings.toml"))
             .expect("ui_settings.toml");
         assert!(
@@ -685,6 +693,11 @@ mod reducer {
             Message::Stage(Stage::Dashboard),
             Message::SetTheme(Mode::Dark),
             Message::SetThemeSystem,
+            Message::SystemModeDetected(Mode::Dark),
+            Message::WindowResized(iced::Size {
+                width: 1200.0,
+                height: 800.0,
+            }),
             Message::SetUiBase(shadcn_iced::theme::BaseColor::Zinc),
             Message::CycleUiAccent,
             Message::SetUiRadius(shadcn_iced::theme::Radius::Default),
@@ -708,6 +721,7 @@ mod reducer {
             Message::VmMetricsFetched(None),
             Message::AckWarnings(false),
             Message::CatalogFetched(Err(String::from("x"))),
+            Message::CatalogBootRefreshed(Err(String::from("x"))),
             Message::RefreshCatalog,
             Message::SelectEngine(0),
             Message::ApplyEngine,
@@ -742,6 +756,8 @@ mod reducer {
             Message::ClipboardPosted(Ok(())),
             Message::GuestClipboardRead(Ok(String::from("text"))),
             Message::ClipboardWritten,
+            Message::TypeGuestSetup,
+            Message::GuestSetupTyped(Ok(())),
             Message::FileDropped(std::path::PathBuf::from("C:/dropped.txt")),
             Message::FilesDropped(Ok(String::from("copied"))),
             Message::VmTuningDone(Err(String::from("x"))),
@@ -823,6 +839,7 @@ mod reducer {
             | Message::Stage(_)
             | Message::SetTheme(_)
             | Message::SetThemeSystem
+            | Message::SystemModeDetected(_)
             | Message::SetUiBase(_)
             | Message::CycleUiAccent
             | Message::SetUiRadius(_)
@@ -848,6 +865,7 @@ mod reducer {
             | Message::SetAutoUpdate(_)
             | Message::TrayOpen
             | Message::WindowCloseRequested(_)
+            | Message::WindowResized(_)
             | Message::SetTrayMinimize(_) => Domain::Shell,
             Message::RunDoctor
             | Message::DoctorFinished(_)
@@ -861,6 +879,7 @@ mod reducer {
             | Message::RestartHost => Domain::Doctor,
             Message::RefreshCatalog
             | Message::CatalogFetched(_)
+            | Message::CatalogBootRefreshed(_)
             | Message::SelectEngine(_)
             | Message::ApplyEngine
             | Message::Channel(_)
@@ -907,6 +926,8 @@ mod reducer {
             | Message::ClipboardPosted(_)
             | Message::GuestClipboardRead(_)
             | Message::ClipboardWritten
+            | Message::TypeGuestSetup
+            | Message::GuestSetupTyped(_)
             | Message::FileDropped(_)
             | Message::FilesDropped(_) => Domain::Bridge,
             Message::MetricsFetched(_)

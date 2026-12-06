@@ -14,7 +14,7 @@ use shadcn_iced::Mode;
 use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::widgets::{enum_tabs, field};
+use crate::ui::widgets::{enum_tabs, field, masonry, wide};
 use crate::ui::{format, tokens};
 use crate::{Field, Message, Stage, Studio, catalog, selected};
 use reims_platform::Level;
@@ -23,14 +23,17 @@ use shadcn_iced::theme::{BaseColor, Radius};
 /// Renders the settings screen.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     t::scroll_box(
-        column![
-            appearance(studio, theme),
-            engine_summary(studio, theme),
-            host_checks(studio, theme),
-            host_tuning(studio, theme),
-            ports(studio, theme),
-            maintenance(studio, theme),
-        ]
+        column![masonry(
+            wide(studio),
+            vec![
+                (14.0, appearance(studio, theme)),
+                (5.0, engine_summary(studio, theme)),
+                (12.0, host_checks(studio, theme)),
+                (8.0, host_tuning(studio, theme)),
+                (9.0, ports(studio, theme)),
+                (4.0, maintenance(studio, theme)),
+            ],
+        ),]
         .spacing(tokens::GAP_LG)
         .width(Length::Fill),
     )
@@ -236,7 +239,9 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     None
                 }
             };
-            t::scroll_box(crate::ui::doctor::panel(theme, report, &actions))
+            // No inner scroll box: the page scrolls, and a Fill-height
+            // scroll area inside a grid cell collapses to zero height.
+            crate::ui::doctor::panel(theme, report, &actions)
         }
         None if studio.doctor.busy => t::muted(
             theme,
