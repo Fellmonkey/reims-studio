@@ -63,3 +63,4 @@ local/062	Destructive snapshot ops read settings and resolved the toolchain befo
 local/063	The --cli version JSON embedded the raw Result envelope around the channel name instead of the plain string	version_reports_the_recorded_engine
 local/064	A --cli call against a running GUI must round-trip over the named-pipe endpoint through the shared executor	pipe_round_trip_answers_status_for_an_empty_root
 local/065	Guest input was only reachable as hand-written raw QMP JSON; key/type/click/mouse sugar maps text and chords to send-key and input-send-event	type_maps_characters_to_key_chords
+local/066	QMP socket resolution hardcoded the VM directory, so suspend/shot/input broke against reims-ctl builds that place the socket in the runtime directory under an FNV-1a hash	qmp_socket_prefers_the_made_path_and_falls_back_to_the_old_one

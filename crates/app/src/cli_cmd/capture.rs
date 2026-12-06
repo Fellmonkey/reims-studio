@@ -13,7 +13,7 @@ pub(super) fn shot_outcome(root: &Path, args: &[String]) -> CmdOutcome {
         Err(error) => return CmdOutcome::fail(error),
     };
     let dir = crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM);
-    let socket = dir.join("qmp.sock");
+    let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, reims_engine_mgr::DEFAULT_VM);
     let ppm = dir.join("cli-shot.ppm");
     let (width, height, pixels) =
         match crate::screen::capture_pixels(Some(&socket), settings.qmp_port, &ppm) {
