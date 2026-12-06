@@ -124,6 +124,7 @@ Kernel versions are not probed: Doctor checks the devices above, so a newer kern
 ## Product guarantees
 
 - Users never compile. Engine bundles are verified before use.
-- The UI consumes no VRAM and no GPU time while idle.
+- The UI renders with `wgpu` when a GPU adapter is available (software
+  `tiny-skia` fallback otherwise) and consumes no GPU time while idle.
 - A portable folder survives moves between hosts and filesystems except `FAT32`.
 - A snapshot rolls the disk back only; OVMF variables and VM configuration are not part of it.

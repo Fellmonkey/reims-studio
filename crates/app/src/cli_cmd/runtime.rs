@@ -24,9 +24,11 @@ pub(super) fn version_outcome(root: &Path) -> CmdOutcome {
 }
 
 pub(super) fn runtime_list_outcome(root: &Path) -> CmdOutcome {
-    let engines = match crate::catalog::load(&root.join("index.json")) {
+    let engines = match crate::catalog::load_all_channels(root) {
         Ok(engines) => engines,
-        Err(error) => return CmdOutcome::fail(format!("cannot read index.json: {error}")),
+        Err(error) => {
+            return CmdOutcome::fail(format!("cannot read catalog index (index.json): {error}"));
+        }
     };
     let recorded = crate::catalog::recorded_engine_id(root, reims_engine_mgr::DEFAULT_VM);
     let mut human =
@@ -44,8 +46,8 @@ pub(super) fn runtime_list_outcome(root: &Path) -> CmdOutcome {
                 engine
                     .built_at
                     .as_deref()
-                    .map(|built| built.get(..10).unwrap_or(built))
-                    .unwrap_or("undated"),
+                    .map(crate::catalog::human_date)
+                    .unwrap_or_else(|| String::from("undated")),
             ));
             json!({
                 "engine_id": engine.engine_id,

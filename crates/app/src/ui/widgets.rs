@@ -6,7 +6,6 @@
 use iced::widget::{column, row, text};
 use iced::{Length, Theme};
 use reims_platform::Level;
-use shadcn_iced::button as si_button;
 use shadcn_iced::prelude::{dialog, input};
 
 use crate::Message;
@@ -46,30 +45,32 @@ pub fn action_bar<'a>(primary: Vec<Ui<'a>>, secondary: Vec<Ui<'a>>) -> Ui<'a> {
     row(items).spacing(tokens::GAP_SM).wrap().into()
 }
 
-/// One button list with a single highlighted entry.
+/// One button list with a single highlighted entry, on a muted tray.
 ///
-/// Used for engine pickers: the selection is the index into `labels`, which is
-/// exactly what [`crate::Message::SelectEngine`] carries.
+/// Items carry their index into the caller's own list explicitly, so a
+/// filtered view (for example one channel's builds) keeps the original
+/// indices that [`crate::Message::SelectEngine`] expects.
 pub fn choice_list<'a>(
-    labels: impl IntoIterator<Item = String>,
+    theme: &Theme,
+    items: impl IntoIterator<Item = (usize, String)>,
     selected: Option<usize>,
     on: fn(usize) -> Message,
 ) -> Ui<'a> {
-    let items: Vec<Ui<'a>> = labels
+    let rows: Vec<Ui<'a>> = items
         .into_iter()
-        .enumerate()
         .map(|(index, label)| {
-            si_button::button(label)
-                .variant(if is_selected(selected, index) {
-                    si_button::Variant::Secondary
-                } else {
-                    si_button::Variant::Ghost
-                })
-                .on_press(on(index))
-                .into()
+            t::selectable_row(
+                theme,
+                is_selected(selected, index),
+                text(label).into(),
+                on(index),
+            )
         })
         .collect();
-    column(items).spacing(tokens::GAP_XS).into()
+    t::list_tray(
+        theme,
+        column(rows).spacing(tokens::GAP_XS).width(Length::Fill),
+    )
 }
 
 /// Whether `index` is the selected entry of a [`choice_list`].
@@ -110,11 +111,6 @@ pub fn modal<'a>(
         .footer(row(footer).spacing(tokens::GAP_XS).wrap())
         .on_close(on_close)
         .into()
-}
-
-/// A shell command shown in the fixed-width code style of the installer step.
-pub fn code_block<'a>(command: impl Into<String>) -> Ui<'a> {
-    text(command.into()).size(12.0).into()
 }
 
 /// One finding: its code badge, message and, when present, its fix action.

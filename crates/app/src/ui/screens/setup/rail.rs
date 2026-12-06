@@ -15,7 +15,7 @@ pub(super) fn view<'a>(index: usize) -> Ui<'a> {
         let (tone, marker) = if position < index {
             (Tone::Success, String::from("✓"))
         } else if position == index {
-            (Tone::Warning, format!("{}", position + 1))
+            (Tone::Success, format!("{}", position + 1))
         } else {
             (Tone::Info, format!("{}", position + 1))
         };
@@ -31,7 +31,7 @@ pub(super) fn view<'a>(index: usize) -> Ui<'a> {
                 .description(caption)
                 .media(t::badge(marker, tone))
                 .variant(if position == index {
-                    item::Variant::Muted
+                    item::Variant::Outline
                 } else {
                     item::Variant::Default
                 })

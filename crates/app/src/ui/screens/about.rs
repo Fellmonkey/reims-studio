@@ -151,21 +151,24 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 "What you can do",
                 "Highlights",
                 "features",
-                column(HIGHLIGHTS
-                    .iter()
-                    .copied()
-                    .map(|(label, description)| {
-                        row![
-                            t::badge(label, Tone::Info),
-                            t::body(theme, description),
-                        ]
-                        .spacing(tokens::GAP_SM)
-                        .align_y(iced::Alignment::Center)
-                        .into()
-                    })
-                    .collect::<Vec<Ui<'a>>>())
-                .spacing(tokens::GAP_SM)
-                .into(),
+                t::list_tray(
+                    theme,
+                    column(HIGHLIGHTS
+                        .iter()
+                        .copied()
+                        .map(|(label, description)| {
+                            row![
+                                t::badge(label, Tone::Info),
+                                t::body(theme, description),
+                            ]
+                            .spacing(tokens::GAP_SM)
+                            .align_y(iced::Alignment::Center)
+                            .into()
+                        })
+                        .collect::<Vec<Ui<'a>>>())
+                    .spacing(tokens::GAP_SM)
+                    .width(Length::Fill),
+                ),
             ),
             t::card_headed(
                 "Documentation",

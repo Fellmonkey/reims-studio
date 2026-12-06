@@ -6,33 +6,35 @@ use crate::catalog::engine_is_installed;
 use crate::state::Job;
 use crate::ui::theme::Notice;
 use crate::{
-    ActionKind, ActionResult, Message, Studio, apply_catalog, catalog, finish_action, open_url,
-    provision_vm, read_vm_config, selected, vm_is_running,
+    ActionKind, ActionResult, CatalogState, Message, Studio, apply_catalog, catalog, finish_action,
+    open_url, provision_vm, read_vm_config, selected, vm_is_running,
 };
+
+/// Starts a catalog refresh for the studio's current channel.
+fn catalog_task(studio: &mut Studio) -> Task<Message> {
+    studio.pending_action = Some(Job::start(ActionKind::Catalog));
+    studio.status = Notice::info("Downloading the engine catalog from GitHub...");
+    studio.toasts.busy(
+        "Refreshing engines",
+        Some(String::from("Downloading the release index")),
+    );
+    let root = studio.portable_root.clone();
+    let channel = studio.channel;
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || catalog::fetch(&root, channel)).await {
+                Ok(result) => result,
+                Err(error) => Err(format!("catalog task failed: {error}")),
+            }
+        },
+        Message::CatalogFetched,
+    )
+}
 
 /// Engine catalog, channel and release links.
 pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
-        Message::RefreshCatalog => {
-            studio.pending_action = Some(Job::start(ActionKind::Catalog));
-            studio.status = Notice::info("Downloading the engine catalog from GitHub...");
-            studio.toasts.busy(
-                "Refreshing engines",
-                Some(String::from("Downloading the release index")),
-            );
-            let root = studio.portable_root.clone();
-            let channel = studio.channel;
-            Task::perform(
-                async move {
-                    match tokio::task::spawn_blocking(move || catalog::fetch(&root, channel)).await
-                    {
-                        Ok(result) => result,
-                        Err(error) => Err(format!("catalog task failed: {error}")),
-                    }
-                },
-                Message::CatalogFetched,
-            )
-        }
+        Message::RefreshCatalog => catalog_task(studio),
         Message::CatalogFetched(result) => {
             let outcome = ActionResult::of(&result);
             apply_catalog(studio, result);
@@ -85,12 +87,21 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
         }
         Message::Channel(channel) => {
             studio.channel = channel;
-            studio.selected_engine = studio
-                .engines
-                .iter()
-                .position(|engine| engine.channel == channel);
-            studio.status = Notice::info(format!("Engine channel: {channel}"));
-            Task::none()
+            // Each channel keeps its own cache file, so switching back is
+            // instant and never loses the other channels' catalogs. Only a
+            // channel without a cached build list goes to GitHub.
+            match catalog::load_channel(&studio.portable_root, channel) {
+                Ok(list) if list.iter().any(|engine| engine.channel == channel) => {
+                    studio.selected_engine =
+                        catalog::preferred_engine_index(&list, &studio.portable_root, channel);
+                    studio.engines = list;
+                    studio.catalog_state = CatalogState::Cached;
+                    studio.status =
+                        Notice::info(format!("Engine channel: {channel} (local cache)"));
+                    Task::none()
+                }
+                _ => catalog_task(studio),
+            }
         }
         Message::CopyEngineUrl => match selected(studio) {
             Some(engine) => clipboard::write(engine.url.clone()),

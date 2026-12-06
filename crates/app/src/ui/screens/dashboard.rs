@@ -484,7 +484,7 @@ fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) ->
                             "Restore",
                             can_change.then(|| Message::AskRestoreSnapshot(snapshot.name.clone())),
                         ),
-                        t::secondary_enabled(
+                        t::destructive_enabled(
                             "Delete",
                             can_change.then(|| Message::AskDeleteSnapshot(snapshot.name.clone())),
                         ),
@@ -730,7 +730,15 @@ fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         let log_page = studio.log_page.min(last_page);
         items.push(
             column![
-                t::scroll_box(text(studio.logs.page(log_page, crate::LOG_LINES)).size(12.0)),
+                t::list_tray(
+                    theme,
+                    t::scroll_box(
+                        text(studio.logs.page(log_page, crate::LOG_LINES))
+                            .size(12.0)
+                            .font(iced::Font::MONOSPACE)
+                            .width(Length::Fill)
+                    ),
+                ),
                 slider(
                     0.0..=page_position(last_page),
                     page_position(log_page),
@@ -779,7 +787,7 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
         .align_x(iced::Alignment::Center)
         .align_y(iced::Alignment::Center)
         .style(move |_| container::Style {
-            background: Some(Background::Color(tokens(theme).palette.background)),
+            background: Some(Background::Color(tokens(theme).palette.muted)),
             ..container::Style::default()
         })
         .into(),

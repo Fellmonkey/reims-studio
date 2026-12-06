@@ -2,8 +2,10 @@
 """Build a detailed changelog from engine commits.
 
 The Markdown output uses `## <sha> · <date>` sections so the launcher can
-render each commit as an expandable accordion item. Override the whole file
-with a prepared changelog by passing --source-file in CI.
+render each commit as an expandable accordion item. An optional prepared
+summary (for example AI-generated prose) can be composed above the commit
+list with --summary-file; --source-file still replaces the whole file for
+fully prepared changelogs and gets a standard header injected when missing.
 
 Failure modes are explicit (PY-10..PY-14): a missing ``gh`` binary or
 ``GH_TOKEN``, a timed-out GitHub call or unparsable ``gh`` output exit with a
@@ -16,9 +18,10 @@ import argparse
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from release_tools import (
@@ -143,14 +146,17 @@ def render(
     current: str,
     entries: list[dict[str, str]],
     build_id: str = "",
+    summary: str = "",
 ) -> str:
     """Formats commits into launcher-friendly Markdown.
 
     Only real commits start with ``## ``: the launcher treats every such line as
     a commit entry, so the range banner is emitted as emphasis instead of a
-    second-level heading (PY-20).
+    second-level heading (PY-20). A prepared summary, when given, becomes a
+    ``### Summary`` section above the commits — the only place the launcher's
+    summary parser looks for it.
     """
-    generated = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    generated = datetime.now(UTC).replace(microsecond=0).isoformat()
     title = f"Engine commits since {previous[:12]}" if previous else f"Engine commits up to {current[:12]}"
     lines = [
         "# Engine changelog",
@@ -162,6 +168,8 @@ def render(
         f"_{title}_",
         "",
     ]
+    if summary:
+        lines += ["### Summary", "", summary, ""]
     if not entries:
         lines.append("No engine commits in this range.")
     for entry in entries:
@@ -173,6 +181,61 @@ def render(
     return "\n".join(lines) + "\n"
 
 
+def normalize_summary(text: str) -> str:
+    """Returns prepared summary prose, stripped of any Summary heading.
+
+    ``render`` emits the ``### Summary`` heading itself; a heading in the
+    prepared text would duplicate it. Other ``## `` headings are rejected:
+    the launcher would parse them as commit entries.
+    """
+    lines = []
+    for line in text.strip().splitlines():
+        if line.strip().lower() in {"## summary", "### summary"}:
+            continue
+        if line.startswith("## "):
+            raise ReleaseError(
+                "summary must be prose without '## ' headings "
+                "(the launcher parses those as commits)",
+                EXIT_USAGE,
+            )
+        lines.append(line)
+    summary = "\n".join(lines).strip()
+    if not summary:
+        raise ReleaseError("the prepared summary is empty", EXIT_USAGE)
+    return summary
+
+
+def with_header(
+    text: str, repo: str, previous: str, current: str, build_id: str
+) -> str:
+    """Returns a prepared changelog with the standard header guaranteed.
+
+    Release notes and the launcher look for ``Generated:``/``Range:`` near
+    the top; a prepared file without them silently breaks both. A
+    ``## Summary`` heading is demoted to ``### Summary`` so it is not parsed
+    as a commit whose sha is "Summary".
+    """
+    text = re.sub(r"^## Summary[ \t]*$", "### Summary", text, flags=re.MULTILINE)
+    head = text.splitlines()[:12]
+    if any(line.startswith("Generated:") for line in head):
+        return text
+    generated = datetime.now(UTC).replace(microsecond=0).isoformat()
+    header = ["# Engine changelog", f"Generated: {generated}"]
+    if build_id:
+        header.append(f"Build: {build_id}")
+    if current:
+        header.append(f"Range: {previous or 'initial'}..{current}")
+    if repo:
+        header.append(f"Repository: {normalize_repo(repo)}")
+    header.append("")
+    lines = text.splitlines()
+    if lines and lines[0].startswith("# "):
+        lines = lines[1:]
+        while lines and not lines[0].strip():
+            lines = lines[1:]
+    return "\n".join(header + lines).rstrip() + "\n"
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", help="clone URL or owner/name of the engine repo")
@@ -180,6 +243,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--to", dest="current", default="", help="current engine revision")
     parser.add_argument("--output", required=True, type=Path, help="changelog path (written atomically)")
     parser.add_argument("--source-file", type=Path, help="use a prepared changelog instead of querying GitHub")
+    parser.add_argument(
+        "--summary-file",
+        type=Path,
+        help="prepared summary prose (for example AI-generated) composed above the collected commits",
+    )
     parser.add_argument("--build-id", default="", help="UTC build id written into the changelog header")
     parser.add_argument("--limit", type=int, default=30)
     return parser.parse_args()
@@ -193,6 +261,10 @@ def validate(args: argparse.Namespace) -> None:
     """
     if args.limit < 1:
         raise ReleaseError("--limit must be at least 1", EXIT_USAGE)
+    if args.source_file is not None and args.summary_file is not None:
+        raise ReleaseError(
+            "--source-file and --summary-file are mutually exclusive", EXIT_USAGE
+        )
     if args.source_file is not None:
         if not args.source_file.is_file():
             raise ReleaseError(f"--source-file not found: {args.source_file}", EXIT_USAGE)
@@ -208,14 +280,20 @@ def main() -> int:
         text = args.source_file.read_text(encoding="utf-8")
         if not text.strip():
             raise ReleaseError(f"--source-file is empty: {args.source_file}", EXIT_ERROR)
+        text = with_header(text, args.repo or "", args.previous, args.current, args.build_id)
         atomic_write_text(args.output, text)
         return 0
+    summary = ""
+    if args.summary_file is not None:
+        if not args.summary_file.is_file():
+            raise ReleaseError(f"--summary-file not found: {args.summary_file}", EXIT_USAGE)
+        summary = normalize_summary(args.summary_file.read_text(encoding="utf-8"))
     require_gh()
     repo = normalize_repo(args.repo)
     entries = commits(repo, args.previous, args.current, args.limit)
     atomic_write_text(
         args.output,
-        render(repo, args.previous, args.current, entries, args.build_id),
+        render(repo, args.previous, args.current, entries, args.build_id, summary),
     )
     LOGGER.info("wrote %d commit(s) to %s", len(entries), args.output)
     return 0

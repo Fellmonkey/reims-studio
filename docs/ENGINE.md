@@ -105,16 +105,21 @@ manual run to get the same compare-only behaviour.
 6. `build-layer.sh` compiles `VkLayer_reims_gpu_select`, `generate-manifest.sh`
    writes `bundle/manifest.json`, `pack.sh` writes the archive.
 7. `publish-index` downloads both archives, builds `index.json` with
-   `scripts/make_index.py` and `CHANGELOG.md` with `scripts/make_changelog.py`,
-   then uploads archives, `index.json`, `CHANGELOG.md` and `build-state.json` to
-   `engines-<channel>`.
+   `scripts/make_index.py` and the per-build changelog with
+   `scripts/make_changelog.py`, then uploads the archives, `index.json`,
+   `build-state.json` and that build's `CHANGELOG-<build-id>.md` to
+   `engines-<channel>`. There is deliberately no shared `CHANGELOG.md`
+   asset: every build would rewrite it and lose earlier summaries. The
+   launcher reads the changelog embedded in each `index.json` entry; the
+   per-build asset is the readable copy of the same text. An optional
+   prepared AI summary (dispatch input `changelog`, base64) is composed
+   above the collected commits as a `### Summary` section.
 8. A release is cumulative. Each build adds its archives and one
    `CHANGELOG-<build-id>.md` asset; older builds stay downloadable and the
-   index keeps them. Only `index.json`, `build-state.json`, the current
-   `CHANGELOG.md` and the aggregated `RELEASE_NOTES.md` are replaced.
+   index keeps them. Only `index.json`, `build-state.json` and the
+   aggregated `RELEASE_NOTES.md` are replaced.
    `scripts/make_release_notes.py` builds a one-line-per-build timeline (build
-   time, build id, commit count, range) for the GitHub release notes; the full
-   per-build changelogs stay in their release assets for the launcher.
+   time, build id, commit count, range) for the GitHub release notes.
 
 Only `publish-index` has `contents: write`. Both compile jobs run upstream code
 with a read-only token.

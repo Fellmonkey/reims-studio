@@ -1,6 +1,7 @@
 //! Engine step: pick a published build, install it and read its changelog.
 
 use crate::ui::element::Ui;
+use crate::ui::screens::engine::{CHANNEL_HELP, CHANNEL_LABELS, CHANNELS, channel_at};
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
 use crate::ui::{format, tokens, widgets};
@@ -19,11 +20,30 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             Message::RefreshCatalog,
         );
     }
-    let engine_items = widgets::choice_list(
-        studio.engines.iter().map(catalog::line),
-        studio.selected_engine,
-        Message::SelectEngine,
-    );
+    let filtered: Vec<(usize, String)> = studio
+        .engines
+        .iter()
+        .enumerate()
+        .filter(|(_, engine)| engine.channel == studio.channel)
+        .map(|(index, engine)| (index, catalog::line(engine)))
+        .collect();
+    let engine_items: Ui<'a> = if filtered.is_empty() {
+        t::muted(
+            theme,
+            "No builds published for this channel yet. Refresh from GitHub or pick another channel.",
+        )
+    } else {
+        widgets::choice_list(
+            theme,
+            filtered,
+            studio.selected_engine,
+            Message::SelectEngine,
+        )
+    };
+    let channel_index = CHANNELS
+        .iter()
+        .position(|channel| *channel == studio.channel)
+        .unwrap_or(0);
     let detail: Ui<'a> = match selected(studio) {
         Some(engine) => {
             let installed = crate::catalog::engine_is_installed(&studio.portable_root, engine);
@@ -51,23 +71,33 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             } else {
                 t::primary("Download and install", Message::InstallEngine)
             };
-            let changelog = engine
+            let entries = engine
                 .changelog
                 .as_deref()
-                .unwrap_or("No changelog published yet.");
-            let entries = catalog::parse_changelog(changelog);
-            let summary_view = catalog::changelog_summary(changelog).map(|summary| {
-                column![
-                    t::badge("AI summary", Tone::Success),
-                    container(t::scroll_box(text(summary).size(12.0))).height(tokens::LOG_VIEW_H),
-                ]
-                .spacing(tokens::GAP_XS)
-                .into()
-            });
+                .map(catalog::parse_changelog)
+                .unwrap_or_default();
+            let summary_view = engine
+                .changelog
+                .as_deref()
+                .and_then(catalog::changelog_summary)
+                .map(|summary| {
+                    column![
+                        t::badge("AI summary", Tone::Success),
+                        container(t::scroll_box(text(summary).size(12.0).width(Length::Fill)))
+                            .height(tokens::LOG_VIEW_H),
+                    ]
+                    .spacing(tokens::GAP_XS)
+                    .into()
+                });
             let changelog_view: Ui<'a> = if entries.is_empty() {
-                t::scroll_box(text(changelog).size(12.0).width(Length::Fill))
+                match engine.changelog.as_deref() {
+                    Some(changelog) => {
+                        t::scroll_box(text(changelog).size(12.0).width(Length::Fill))
+                    }
+                    None => t::muted(theme, "No changelog published yet."),
+                }
             } else {
-                let mut accordion = shadcn_iced::accordion::accordion();
+                let mut accordion = shadcn_iced::accordion::accordion().bordered(true);
                 for entry in entries {
                     accordion = accordion.item(
                         format!(
@@ -75,14 +105,17 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                             catalog::short_sha(&entry.sha),
                             catalog::human_date(&entry.date)
                         ),
-                        column![text(entry.subject).size(13.0), text(entry.body).size(12.0)]
-                            .spacing(tokens::GAP_XS),
+                        column![
+                            text(entry.subject).size(13.0).width(Length::Fill),
+                            text(entry.body).size(12.0).width(Length::Fill)
+                        ]
+                        .spacing(tokens::GAP_XS),
                     );
                 }
                 t::scroll_box(accordion)
             };
             column![
-                text(&engine.engine_id).size(15.0),
+                text(&engine.engine_id).size(15.0).width(Length::Fill),
                 t::muted(
                     theme,
                     format!(
@@ -94,6 +127,8 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 ),
                 row![
                     column![
+                        widgets::kv(theme, "Channel", engine.channel.to_string()),
+                        widgets::kv(theme, "Host", engine.os.to_string()),
                         format::maybe(engine.built_at.as_deref().map(|built| {
                             widgets::kv(theme, "Built", catalog::human_date(built))
                         })),
@@ -113,6 +148,12 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                                 revision.to_owned(),
                             )
                         })),
+                        copy_kv(
+                            theme,
+                            "SHA-256",
+                            engine.archive_sha256.chars().take(16).collect(),
+                            engine.archive_sha256.clone(),
+                        ),
                         format::maybe(summary_view),
                     ]
                     .spacing(tokens::GAP_SM)
@@ -125,10 +166,11 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .height(Length::Fill),
                 row![
                     install_control,
-                    t::secondary("Copy download URL", Message::CopyEngineUrl),
+                    t::icon_action("copy", "Copy download URL", Some(Message::CopyEngineUrl)),
                     t::secondary("Open release page", Message::OpenRelease),
                 ]
-                .spacing(tokens::GAP_SM),
+                .spacing(tokens::GAP_SM)
+                .wrap(),
             ]
             .spacing(tokens::GAP_SM)
             .into()
@@ -140,6 +182,13 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         "Choose an engine",
         "GitHub release",
         column![
+            widgets::enum_tabs(
+                &CHANNEL_LABELS,
+                studio.channel,
+                channel_at,
+                Message::Channel,
+            ),
+            t::muted(theme, CHANNEL_HELP[channel_index]),
             engine_items,
             detail,
             row![
