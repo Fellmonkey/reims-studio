@@ -23,6 +23,29 @@ pbpaste_safe() {
   pbpaste 2>/dev/null || true
 }
 
+# Report this guest's addresses and default gateway, as `name=value` lines,
+# so the launcher can show them (and tests can read them) without anyone
+# opening a Terminal in the guest. Silent on purpose, like the mount below.
+report_network() {
+  local report="" iface addr gateway
+  for iface in en0 en1 en2; do
+    addr="$(ipconfig getifaddr "$iface" 2>/dev/null || true)"
+    if [ -n "$addr" ]; then
+      report="${report}${iface}=${addr}
+"
+    fi
+  done
+  gateway="$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2; exit}')"
+  if [ -n "$gateway" ]; then
+    report="${report}gateway=${gateway}
+"
+  fi
+  [ -n "$report" ] || return 0
+  printf '%s' "$report" | curl -fsS "${curl_timeouts[@]}" -X POST \
+    -H "Authorization: Bearer ${token}" \
+    --data-binary @- "${url}/network" >/dev/null 2>&1 || true
+}
+
 # Seed with the current clipboard so loading the agent does not immediately
 # upload it to the host (SH-16).
 last="$(pbpaste_safe)"
@@ -37,6 +60,7 @@ while true; do
     if ! mount | grep -q "on ${share_mount} "; then
       mount_webdav "$dav_url" "$share_mount" >/dev/null 2>&1 || true
     fi
+    report_network
   fi
   remote="$(curl -fsS "${curl_timeouts[@]}" \
     -H "Authorization: Bearer ${token}" \

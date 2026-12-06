@@ -14,7 +14,10 @@ use reims_core::contracts::is_safe_name;
 
 use crate::dav::{dispatch_dav, handle_dav_put, is_dav_path};
 use crate::http::{authorized, find_headers, header_value, parse_request_line, respond};
-use crate::{BridgeConfig, BridgeError, MAX_BODY_BYTES, MAX_HEADER_BYTES, REQUEST_TIMEOUT, State};
+use crate::{
+    BridgeConfig, BridgeError, MAX_BODY_BYTES, MAX_HEADER_BYTES, MAX_NETWORK_REPORT_CHARS,
+    REQUEST_TIMEOUT, State,
+};
 
 async fn dispatch(
     stream: &mut TcpStream,
@@ -59,6 +62,24 @@ async fn dispatch(
         ("POST", "/clipboard") => {
             let text = String::from_utf8_lossy(body).into_owned();
             *state.clipboard.lock().await = text;
+            respond(stream, "204 No Content", "text/plain", b"").await
+        }
+        ("GET", "/network") => {
+            let text = state.network_report.lock().await.clone();
+            respond(
+                stream,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                text.as_bytes(),
+            )
+            .await
+        }
+        ("POST", "/network") => {
+            let text: String = String::from_utf8_lossy(body)
+                .chars()
+                .take(MAX_NETWORK_REPORT_CHARS)
+                .collect();
+            *state.network_report.lock().await = text;
             respond(stream, "204 No Content", "text/plain", b"").await
         }
         ("GET", path) if path.starts_with("/files/") => {
@@ -232,6 +253,7 @@ pub async fn serve_on(listener: TcpListener, config: BridgeConfig) -> Result<(),
         token: config.token,
         share_dir: config.share_dir,
         clipboard: Mutex::new(String::new()),
+        network_report: Mutex::new(String::new()),
     });
     loop {
         let (stream, _) = listener.accept().await?;

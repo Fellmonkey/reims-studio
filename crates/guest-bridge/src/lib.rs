@@ -37,6 +37,8 @@ use tokio::sync::Mutex;
 pub const SLIRP_GATEWAY: &str = "10.0.2.2";
 /// Maximum accepted request body for clipboard and file-portal uploads.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum kept length of the guest agent's network report, in characters.
+pub const MAX_NETWORK_REPORT_CHARS: usize = 8192;
 /// Maximum accepted WebDAV upload, streamed to disk instead of buffered.
 pub const MAX_DAV_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum accepted header size.
@@ -83,4 +85,7 @@ struct State {
     token: String,
     share_dir: PathBuf,
     clipboard: Mutex<String>,
+    /// The guest agent's last network report: its interface addresses and
+    /// default gateway, as text lines.
+    network_report: Mutex<String>,
 }

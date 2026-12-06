@@ -102,6 +102,56 @@ async fn clipboard_round_trips() {
 }
 
 #[tokio::test]
+async fn network_report_round_trips_and_needs_the_token() {
+    let fixture = fixture().await;
+    // Nothing reported yet reads as an empty report, not an error.
+    let response = request(
+        fixture.address,
+        b"GET /network HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n",
+    )
+    .await;
+    assert!(response.contains("200 OK"), "{response}");
+    assert!(response.ends_with("\r\n\r\n"), "{response:?}");
+
+    let report = b"en0=10.0.2.15\ngateway=10.0.2.2\n";
+    let mut post = format!(
+        "POST /network HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\
+         Content-Length: {}\r\n\r\n",
+        report.len()
+    )
+    .into_bytes();
+    post.extend_from_slice(report);
+    assert!(
+        request(fixture.address, &post)
+            .await
+            .contains("204 No Content")
+    );
+    let response = request(
+        fixture.address,
+        b"GET /network HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.ends_with("en0=10.0.2.15\ngateway=10.0.2.2\n"),
+        "{response:?}"
+    );
+
+    let mut wrong = format!(
+        "POST /network HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\
+         Content-Length: {}\r\n\r\n",
+        report.len()
+    )
+    .into_bytes();
+    wrong.extend_from_slice(report);
+    assert!(
+        request(fixture.address, &wrong)
+            .await
+            .contains("401 Unauthorized")
+    );
+    fixture.server.abort();
+}
+
+#[tokio::test]
 async fn files_upload_and_download() {
     let fixture = fixture().await;
     let post = b"POST /files/note.txt HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nContent-Length: 7\r\n\r\ncontent";
