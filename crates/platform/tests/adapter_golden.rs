@@ -12,8 +12,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use reims_core::contracts::{
-    Channel, DiskBus, EngineManifest, GraphicsMode, HiDpi, HostOs, MANIFEST_SCHEMA_VERSION,
-    VmConfig,
+    Channel, DiskBus, EngineManifest, GraphicsMode, GuestForward, HiDpi, HostOs,
+    MANIFEST_SCHEMA_VERSION, VmConfig,
 };
 use reims_platform::adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
 
@@ -95,6 +95,7 @@ struct Case {
     disk_bus: DiskBus,
     audio: bool,
     installer: bool,
+    forwards: bool,
 }
 
 const CASES: &[Case] = &[
@@ -105,6 +106,7 @@ const CASES: &[Case] = &[
         disk_bus: DiskBus::Nvme,
         audio: true,
         installer: true,
+        forwards: false,
     },
     Case {
         name: "linux-svga-sata-noaudio",
@@ -113,6 +115,7 @@ const CASES: &[Case] = &[
         disk_bus: DiskBus::SataLegacy,
         audio: false,
         installer: false,
+        forwards: false,
     },
     Case {
         name: "linux-lavapipe-nvme-audio",
@@ -121,6 +124,7 @@ const CASES: &[Case] = &[
         disk_bus: DiskBus::Nvme,
         audio: true,
         installer: false,
+        forwards: false,
     },
     Case {
         name: "windows-reims-nvme-audio-installer",
@@ -129,6 +133,7 @@ const CASES: &[Case] = &[
         disk_bus: DiskBus::Nvme,
         audio: true,
         installer: true,
+        forwards: false,
     },
     Case {
         name: "windows-svga-nvme-noaudio",
@@ -137,6 +142,7 @@ const CASES: &[Case] = &[
         disk_bus: DiskBus::Nvme,
         audio: false,
         installer: false,
+        forwards: false,
     },
     Case {
         name: "windows-lavapipe-sata-audio",
@@ -145,21 +151,42 @@ const CASES: &[Case] = &[
         disk_bus: DiskBus::SataLegacy,
         audio: true,
         installer: false,
+        forwards: false,
+    },
+    Case {
+        name: "linux-reims-nvme-audio-forwards",
+        os: HostOs::Linux,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+        forwards: true,
+    },
+    Case {
+        name: "windows-reims-nvme-audio-forwards",
+        os: HostOs::Windows,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+        forwards: true,
     },
 ];
 
 fn built(case: &Case) -> CommandSpec {
     let manifest = manifest(case.os);
     let adapter = EngineAdapter::for_manifest(&manifest).expect("adapter");
-    adapter
-        .build(&spec(
-            case.os,
-            case.graphics,
-            case.disk_bus,
-            case.audio,
-            case.installer,
-        ))
-        .expect("command")
+    let mut spec = spec(
+        case.os,
+        case.graphics,
+        case.disk_bus,
+        case.audio,
+        case.installer,
+    );
+    if case.forwards {
+        spec.vm.forwards = vec![GuestForward::ssh_loopback(), GuestForward::smb_lan()];
+    }
+    adapter.build(&spec).expect("command")
 }
 
 #[test]

@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::Ipv4Addr;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::str::FromStr;
@@ -751,6 +752,145 @@ impl Validate for UsbDevice {
     }
 }
 
+/// The protocol a forwarded host port speaks, as QEMU's `hostfwd` spells it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardProtocol {
+    /// TCP, the default.
+    #[default]
+    Tcp,
+    /// UDP.
+    Udp,
+}
+
+impl ForwardProtocol {
+    /// The QEMU spelling of this protocol.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ForwardProtocol::Tcp => "tcp",
+            ForwardProtocol::Udp => "udp",
+        }
+    }
+}
+
+/// The host address a forwarded port binds: this host alone, or every interface, so the
+/// guest's service is reachable from the host's network. It never names one interface:
+/// an address picked where the VM was made goes stale when the host's network changes,
+/// where binding every interface does not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardBind {
+    /// 127.0.0.1: reachable from this host only. The default.
+    #[default]
+    Loopback,
+    /// 0.0.0.0: every host interface, the host's network included.
+    All,
+}
+
+impl ForwardBind {
+    /// The host address QEMU binds for this choice.
+    #[must_use]
+    pub const fn addr(self) -> &'static str {
+        match self {
+            ForwardBind::Loopback => "127.0.0.1",
+            ForwardBind::All => "0.0.0.0",
+        }
+    }
+}
+
+/// One host port forwarded into the guest over user networking: QEMU's `hostfwd`, as
+/// `reims-ctl create --forward` spells it. Stored in `vm.toml` under `forwards`, one
+/// entry per `[[forwards]]` table; an empty list leaves the command line unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct GuestForward {
+    /// The protocol it speaks. TCP unless named.
+    #[serde(default)]
+    pub protocol: ForwardProtocol,
+    /// The host address it binds. This host alone unless it binds every interface.
+    #[serde(default)]
+    pub bind: ForwardBind,
+    /// The host port it listens on.
+    pub host_port: u16,
+    /// The guest address it forwards to, where one is named (an IPv4 address in text).
+    /// Absent is user networking's own guest address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_addr: Option<String>,
+    /// The guest port it forwards to.
+    pub guest_port: u16,
+}
+
+impl GuestForward {
+    /// A forward as named, with no guest address.
+    #[must_use]
+    pub const fn new(
+        protocol: ForwardProtocol,
+        bind: ForwardBind,
+        host_port: u16,
+        guest_port: u16,
+    ) -> Self {
+        Self {
+            protocol,
+            bind,
+            host_port,
+            guest_addr: None,
+            guest_port,
+        }
+    }
+
+    /// SSH on this host alone: host port 2222 to the guest's SSH port.
+    #[must_use]
+    pub const fn ssh_loopback() -> Self {
+        Self::new(ForwardProtocol::Tcp, ForwardBind::Loopback, 2222, 22)
+    }
+
+    /// The guest's file sharing on every host interface: host port 1445 (445 is the
+    /// host's own file sharing on Windows) to the guest's SMB port.
+    #[must_use]
+    pub const fn smb_lan() -> Self {
+        Self::new(ForwardProtocol::Tcp, ForwardBind::All, 1445, 445)
+    }
+
+    /// The guest's Screen Sharing on every host interface: host port 5900 to its own.
+    #[must_use]
+    pub const fn screen_sharing_lan() -> Self {
+        Self::new(ForwardProtocol::Tcp, ForwardBind::All, 5900, 5900)
+    }
+
+    /// This forward as QEMU's `hostfwd` takes it: `tcp:0.0.0.0:1445-:445`, with the
+    /// guest address where one is named.
+    #[must_use]
+    pub fn hostfwd(&self) -> String {
+        let guest = match &self.guest_addr {
+            Some(addr) => format!("{addr}:{}", self.guest_port),
+            None => format!(":{}", self.guest_port),
+        };
+        format!(
+            "{}:{}:{}-{}",
+            self.protocol.as_str(),
+            self.bind.addr(),
+            self.host_port,
+            guest
+        )
+    }
+}
+
+impl Validate for GuestForward {
+    fn validate(&self) -> Result<(), ContractError> {
+        ContractError::require_port("forwards.host_port", self.host_port)?;
+        ContractError::require_port("forwards.guest_port", self.guest_port)?;
+        if let Some(addr) = &self.guest_addr {
+            ContractError::require(
+                addr.parse::<Ipv4Addr>().is_ok(),
+                "forwards.guest_addr",
+                "expected an IPv4 address",
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Virtual machine configuration stored in `vm.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -781,6 +921,11 @@ pub struct VmConfig {
     pub mac: String,
     /// USB devices for hotplug-capable passthrough.
     pub usb_devices: Vec<UsbDevice>,
+    /// Host ports forwarded into the guest over user networking ([`GuestForward`]).
+    /// Empty leaves the command line unchanged, as a `vm.toml` written before forwards
+    /// existed reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<GuestForward>,
     /// `OpenCore` `ScanPolicy`: `983811` during install, `983299` afterwards.
     pub scan_policy: u32,
 }
@@ -802,6 +947,7 @@ impl VmConfig {
             hidpi: HiDpi::OneX,
             mac: String::from("52:54:00:11:22:33"),
             usb_devices: Vec::new(),
+            forwards: Vec::new(),
             scan_policy: SCAN_POLICY_INSTALL,
         }
     }
@@ -849,6 +995,17 @@ impl Validate for VmConfig {
         )?;
         for device in &self.usb_devices {
             device.validate()?;
+        }
+        for (index, forward) in self.forwards.iter().enumerate() {
+            forward.validate()?;
+            let duplicate = self.forwards[..index].iter().any(|other| {
+                other.protocol == forward.protocol && other.host_port == forward.host_port
+            });
+            ContractError::require(
+                !duplicate,
+                "forwards",
+                "one host port under one protocol may be forwarded only once",
+            )?;
         }
         Ok(())
     }
@@ -1046,7 +1203,10 @@ impl Validate for SignatureCatalog {
 #[cfg(test)]
 mod tests {
     use crate::contracts::CrashSignature;
+    use crate::contracts::ForwardBind;
+    use crate::contracts::ForwardProtocol;
     use crate::contracts::GraphicsMode;
+    use crate::contracts::GuestForward;
     use crate::contracts::INDEX_SCHEMA_VERSION;
     use crate::contracts::MANIFEST_SCHEMA_VERSION;
     use crate::contracts::RAM_MIB_RANGE;
@@ -1148,6 +1308,82 @@ mod tests {
         let raw = toml::to_string(&config).expect("serialize vm config");
         let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
         assert_eq!(parsed, config);
+    }
+
+    /// Forwards a VM was given are saved and read back, spell themselves as QEMU's
+    /// `hostfwd`, and defaults ride along; a config without any saves none of them.
+    #[test]
+    fn vm_config_forwards_round_trip_and_spell_as_hostfwd() {
+        let mut config = VmConfig::new("macos-tahoe");
+        config.forwards = vec![
+            GuestForward::ssh_loopback(),
+            GuestForward::smb_lan(),
+            GuestForward {
+                guest_addr: Some(String::from("10.0.2.15")),
+                ..GuestForward::screen_sharing_lan()
+            },
+        ];
+        config.forwards[2].bind = ForwardBind::Loopback;
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        assert!(raw.contains("forwards"), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, config);
+        let spellings: Vec<String> = config.forwards.iter().map(GuestForward::hostfwd).collect();
+        assert_eq!(
+            spellings,
+            [
+                "tcp:127.0.0.1:2222-:22",
+                "tcp:0.0.0.0:1445-:445",
+                "tcp:127.0.0.1:5900-10.0.2.15:5900",
+            ]
+        );
+
+        let plain = VmConfig::new("macos-tahoe");
+        let raw = toml::to_string(&plain).expect("serialize vm config");
+        assert!(!raw.contains("forwards"), "{raw}");
+    }
+
+    /// A forward with a port of 0, a guest address that is no IPv4 address, and one
+    /// host port under one protocol forwarded twice are refused; the same port under
+    /// the other protocol is another forward.
+    #[test]
+    fn vm_config_refuses_bad_forwards() {
+        let mut config = VmConfig::new("macos-tahoe");
+        config.forwards = vec![GuestForward {
+            host_port: 0,
+            ..GuestForward::ssh_loopback()
+        }];
+        assert_invalid(config.validate(), "forwards.host_port", "must not be 0");
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.forwards = vec![GuestForward {
+            guest_addr: Some(String::from("not-an-ip")),
+            ..GuestForward::ssh_loopback()
+        }];
+        assert_invalid(
+            config.validate(),
+            "forwards.guest_addr",
+            "expected an IPv4 address",
+        );
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.forwards = vec![GuestForward::smb_lan(), GuestForward::smb_lan()];
+        assert_invalid(
+            config.validate(),
+            "forwards",
+            "one host port under one protocol may be forwarded only once",
+        );
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.forwards = vec![
+            GuestForward::smb_lan(),
+            GuestForward {
+                protocol: ForwardProtocol::Udp,
+                guest_port: 1445,
+                ..GuestForward::smb_lan()
+            },
+        ];
+        config.validate().expect("tcp and udp may share a port");
     }
 
     #[test]

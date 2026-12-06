@@ -260,7 +260,11 @@ impl EngineAdapter {
             spec.vm.mac
         ));
         args.push(String::from("-netdev"));
-        args.push(format!("user,id=net0,{SLIRP_NETWORK}"));
+        let mut netdev = format!("user,id=net0,{SLIRP_NETWORK}");
+        for forward in &spec.vm.forwards {
+            netdev.push_str(&format!(",hostfwd={}", forward.hostfwd()));
+        }
+        args.push(netdev);
 
         args.push(String::from("-device"));
         args.push(String::from(
