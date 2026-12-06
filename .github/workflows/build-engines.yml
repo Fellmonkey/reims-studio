@@ -66,18 +66,20 @@ env:
   # carries the Win10 WHPX fixes (throwaway-partition TSC probe, WHvResetPartition
   # guard, coroutine-fiber commit, Win32 I/O fixes).
   QEMU_REF_WINDOWS: ${{ vars.QEMU_REF_WINDOWS || 'c352e26fb7d62e2b20cb826d4b0552f8e511190f' }}
-  # The master and development channels build the Fellmonkey device-snapshot
-  # forks (library snapshot API + QEMU VMState/WHPX suspend support) instead
-  # of the steelbrain pins above, so suspend ships in the default channel
-  # while the upstream PRs are in review (steelbrain/reims-vgpu#236,
-  # steelbrain/qemu-reims-vgpu#30). Override either ref with a repository
-  # variable (VGPU_REF_DEVELOPMENT / QEMU_REF_DEVELOPMENT) when the forks
-  # move; the patched channel keeps the steelbrain pins. When the upstream
-  # PRs land, drop the fork-pointing steps and restore the pins above.
+  # The master and development channels build the Fellmonkey reims-vgpu
+  # fork (upstream master + gated capture-replay metal2vulkan pin) with the
+  # merged steelbrain QEMU, instead of the steelbrain pins above, so
+  # suspend ships in the default channel (steelbrain/reims-vgpu#236 and
+  # steelbrain/qemu-reims-vgpu#30 merged; the library fork only carries the
+  # metal2vulkan pin and the rt capture restore). Override either ref with
+  # a repository variable (VGPU_REF_DEVELOPMENT / QEMU_REF_DEVELOPMENT)
+  # when they move; the patched channel keeps the steelbrain pins. When the
+  # gated capture surface lands upstream, drop the fork-pointing steps and
+  # restore the pins above.
   VGPU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/reims-vgpu.git
-  QEMU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/qemu-reims-vgpu.git
-  VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || '97be25ddf20fa3de6793d59de4da7c239a69aed8' }}
-  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || '46abb298fcbc6baca4afbe9051e8f725c386ee2c' }}
+  QEMU_REPO_DEVELOPMENT: https://github.com/steelbrain/qemu-reims-vgpu.git
+  VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || 'cb995b897491b810535a4f637ed2f495fbdcf17d' }}
+  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || '6e8398904e8f34db04cb3ea5653968233fbfe787' }}
   # One place for the engine toolchain; the Windows triple is appended where it
   # is needed. Bump both this value and rust-toolchain.toml deliberately.
   NIGHTLY: nightly-2026-11-03
