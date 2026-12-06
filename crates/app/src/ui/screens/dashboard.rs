@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use iced::widget::{Image, Stack, Svg, column, container, row, slider, text};
+use iced::widget::{Image, Stack, Svg, checkbox, column, container, row, slider, text};
 use iced::{Background, Length, Padding, Theme};
 use shadcn_iced::tokens;
 
@@ -287,7 +287,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                                 _ => String::from("Start the VM to see its live screen."),
                             },
                         ),
-                        specs,
+                        t::inset_panel(theme, specs),
                         row![
                             t::badge(verdict, verdict_tone),
                             t::badge(installer_text, installer_tone),
@@ -371,12 +371,18 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             true,
             vec![
                 (34.0, machine_card),
-                (55.0, guest_tools(studio, theme)),
+                (85.0, guest_tools(studio, theme)),
                 (40.0, snapshots_card(studio, theme, enabled, true)),
-                (20.0, inspector_card(studio, theme)),
+                // Inspector and log travel together in the middle column,
+                // inspector above the log: guest tools outgrew its old
+                // weight estimate, and packing them separately put the
+                // log in the middle column with the inspector under the
+                // guest tools instead.
                 (
-                    if studio.show_logs { 14.0 } else { 3.0 },
-                    log_card(studio, theme),
+                    23.0 + if studio.show_logs { 14.0 } else { 3.0 },
+                    column![inspector_card(studio, theme), log_card(studio, theme),]
+                        .spacing(tokens::GAP_MD)
+                        .into(),
                 ),
             ],
         )]
@@ -621,6 +627,165 @@ fn snapshots_card<'a>(
     )
 }
 
+/// This host's primary LAN address, for showing where a forward that binds
+/// every interface can be reached. A UDP socket's local address after
+/// connecting (which sends nothing) is the route's source address; none
+/// here means no route was found.
+fn primary_lan_ipv4() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    Some(socket.local_addr().ok()?.ip().to_string())
+}
+
+/// The name a forward is shown under: the service it is one of the presets
+/// for, or custom where the user made it.
+fn forward_label(forward: &reims_core::prelude::GuestForward) -> &'static str {
+    use reims_core::prelude::{ForwardBind, GuestForward};
+    if *forward == GuestForward::ssh_loopback() {
+        "SSH"
+    } else if *forward == GuestForward::smb_lan() {
+        "File sharing"
+    } else if *forward == GuestForward::screen_sharing_lan() {
+        "Screen Sharing"
+    } else if forward.bind == ForwardBind::All {
+        "Custom (your network)"
+    } else {
+        "Custom (this PC)"
+    }
+}
+
+/// Forwarded host ports, editable: the configured forwards with what
+/// reaches them, one-click presets not yet added, and a small form for a
+/// custom one. Every edit saves the VM config at once and applies at the
+/// next start (the stale-registration check re-registers then).
+fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    use reims_core::prelude::{ForwardBind, GuestForward};
+    let forwards: Vec<GuestForward> = studio
+        .vm_config
+        .as_ref()
+        .map(|config| config.forwards.clone())
+        .unwrap_or_default();
+    let lan_ip = primary_lan_ipv4();
+    let mut rows: Vec<Ui<'a>> = vec![t::muted(theme, "Network")];
+    if forwards.is_empty() {
+        rows.push(t::muted(theme, "No forwarded ports."));
+    }
+    for (index, forward) in forwards.iter().enumerate() {
+        let reachable = match forward.bind {
+            ForwardBind::Loopback => format!("127.0.0.1:{}", forward.host_port),
+            ForwardBind::All => match &lan_ip {
+                Some(ip) => format!("{ip}:{}", forward.host_port),
+                None => format!("this PC:{}", forward.host_port),
+            },
+        };
+        let scope = match forward.bind {
+            ForwardBind::Loopback => "This PC only",
+            ForwardBind::All => "Your network",
+        };
+        rows.push(raised_row(
+            theme,
+            row![
+                t::body(
+                    theme,
+                    format!(
+                        "{}: {reachable} → guest:{}",
+                        forward_label(forward),
+                        forward.guest_port
+                    )
+                ),
+                t::secondary(scope, Message::CycleForwardBind(index)),
+                t::secondary("Remove", Message::RemoveForward(index)),
+            ]
+            .spacing(tokens::GAP_XS)
+            .wrap()
+            .into(),
+        ));
+    }
+    let presets = [
+        (0usize, "Add SSH", GuestForward::ssh_loopback()),
+        (1, "Add file sharing", GuestForward::smb_lan()),
+        (2, "Add Screen Sharing", GuestForward::screen_sharing_lan()),
+    ];
+    let mut preset_buttons: Vec<Ui<'a>> = Vec::new();
+    for (kind, label, preset) in presets {
+        if !forwards.contains(&preset) {
+            preset_buttons.push(t::secondary(label, Message::AddPresetForward(kind)));
+        }
+    }
+    if !preset_buttons.is_empty() {
+        rows.push(row(preset_buttons).spacing(tokens::GAP_SM).wrap().into());
+    }
+    rows.push(widgets::field(
+        "Host port",
+        &studio.bridge.forward_draft_host,
+        "8080",
+        Message::ForwardDraftHost,
+    ));
+    rows.push(widgets::field(
+        "Guest port",
+        &studio.bridge.forward_draft_guest,
+        "80",
+        Message::ForwardDraftGuest,
+    ));
+    rows.push(
+        row![
+            checkbox(studio.bridge.forward_draft_udp)
+                .label("UDP")
+                .on_toggle(Message::ForwardDraftUdp),
+            checkbox(studio.bridge.forward_draft_all)
+                .label("Every interface")
+                .on_toggle(Message::ForwardDraftAll),
+            t::secondary("Add forward", Message::AddForward),
+        ]
+        .spacing(tokens::GAP_SM)
+        .wrap()
+        .into(),
+    );
+    rows.push(t::muted(
+        theme,
+        "Changes apply at the next start. Forwards on every interface are \
+         reachable from any device on your network.",
+    ));
+    if forwards
+        .iter()
+        .any(|forward| forward.bind == ForwardBind::All)
+    {
+        rows.push(t::muted(
+            theme,
+            "Your firewall may ask to allow QEMU on private networks for \
+             these. Allow private only — no forward is needed for this \
+             host alone to reach the guest, and none is asked while this \
+             section holds no every-interface forward.",
+        ));
+    }
+    t::inset_panel(theme, column(rows).spacing(tokens::GAP_XS))
+}
+
+/// One raised plaquette inside a recessed panel: the card surface with
+/// the card border, so a configured forward reads as a thing of its own
+/// sitting in the panel's groove instead of another line of text.
+fn raised_row<'a>(theme: &'a Theme, content: Ui<'a>) -> Ui<'a> {
+    let palette = tokens(theme).palette;
+    container(content)
+        .padding(iced::Padding {
+            top: 6.0,
+            bottom: 6.0,
+            left: 10.0,
+            right: 10.0,
+        })
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.card)),
+            border: iced::Border {
+                color: palette.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
 /// Shared folder, clipboard bootstrap and bridge address: the tools a user
 /// actually reaches for while macOS is running.
 fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
@@ -669,6 +834,7 @@ fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             "Clipboard sync starts with the VM; the one-time guest setup command is below.",
         )
     };
+    let network = network_editor(studio, theme);
     let body: Ui<'a> = column![
         row![
             t::badge(bridge_state, bridge_tone),
@@ -694,22 +860,7 @@ fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .wrap()
             .into()
         })),
-        format::maybe(studio.vm_config.as_ref().and_then(|config| {
-            (!config.forwards.is_empty()).then(|| {
-                let forwarded = config
-                    .forwards
-                    .iter()
-                    .map(reims_core::prelude::GuestForward::hostfwd)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                column![
-                    t::muted(theme, "Network"),
-                    t::muted(theme, format!("Forwarded into the guest: {forwarded}.")),
-                ]
-                .spacing(tokens::GAP_XS)
-                .into()
-            })
-        })),
+        network,
         format::maybe(studio.bridge.network_report.as_ref().map(|report| {
             let lines = report.trim().replace('\n', " · ");
             column![t::muted(theme, "Guest network"), t::muted(theme, lines),]
@@ -805,7 +956,12 @@ fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .spacing(tokens::GAP_XS)
         .into()
     };
-    t::card_headed("Inspector", "Session details", "vm.toml", specs)
+    t::card_headed(
+        "Inspector",
+        "Session details",
+        "vm.toml",
+        t::inset_panel(theme, specs),
+    )
 }
 
 /// The launcher log is a troubleshooting tool, not home-screen content: it
@@ -911,8 +1067,8 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
                 .height(Length::Fill)
                 .align_x(iced::Alignment::Center)
                 .align_y(iced::Alignment::Center)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(tokens(theme).palette.muted)),
+                .style(move |theme: &Theme| container::Style {
+                    background: Some(Background::Color(t::recessed(theme))),
                     ..container::Style::default()
                 })
                 .into()

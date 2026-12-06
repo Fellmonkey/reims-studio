@@ -926,6 +926,12 @@ pub struct VmConfig {
     /// existed reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<GuestForward>,
+    /// Type the guest-tools bootstrap into the guest at its first start of the
+    /// installed system (over QMP, once per boot, until the agent answers), instead
+    /// of leaving it to a manual copy-paste. Off by default: typing drives the
+    /// guest's keyboard, so it is never done unasked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_guest_setup: bool,
     /// `OpenCore` `ScanPolicy`: `983811` during install, `983299` afterwards.
     pub scan_policy: u32,
 }
@@ -948,6 +954,7 @@ impl VmConfig {
             mac: String::from("52:54:00:11:22:33"),
             usb_devices: Vec::new(),
             forwards: Vec::new(),
+            auto_guest_setup: false,
             scan_policy: SCAN_POLICY_INSTALL,
         }
     }

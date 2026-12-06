@@ -209,7 +209,16 @@ fn domain(message: &Message) -> Domain {
         | Message::SaveSettings
         | Message::ToggleSshForward(_)
         | Message::ToggleSmbForward(_)
-        | Message::ToggleScreenSharingForward(_) => Domain::Form,
+        | Message::ToggleScreenSharingForward(_)
+        | Message::ToggleAutoGuestSetup(_)
+        | Message::AddPresetForward(_)
+        | Message::RemoveForward(_)
+        | Message::CycleForwardBind(_)
+        | Message::ForwardDraftHost(_)
+        | Message::ForwardDraftGuest(_)
+        | Message::ForwardDraftUdp(_)
+        | Message::ForwardDraftAll(_)
+        | Message::AddForward => Domain::Form,
     }
 }
 
@@ -366,6 +375,96 @@ mod reducer {
                 .is_some_and(|config| !config.installer_attached),
             "the cached config follows the file"
         );
+    }
+
+    #[test]
+    fn wizard_forward_toggles_reach_the_vm_config() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let _ = update(&mut studio, Message::ToggleSshForward(true));
+        let _ = update(&mut studio, Message::ToggleSmbForward(true));
+        let _ = update(&mut studio, Message::ToggleAutoGuestSetup(true));
+
+        let config = crate::vm::vm_config(&studio).expect("config");
+        assert_eq!(
+            config.forwards,
+            vec![
+                reims_core::prelude::GuestForward::ssh_loopback(),
+                reims_core::prelude::GuestForward::smb_lan(),
+            ]
+        );
+        assert!(config.auto_guest_setup);
+    }
+
+    #[test]
+    fn dashboard_forward_edits_save_vm_toml() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let mut studio = boot_with_root(root);
+        let vm_dir = root.join("vms").join(&studio.vm_name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let path = vm_dir.join("vm.toml");
+        let config = VmConfig::new(studio.vm_name.clone());
+        fsutil::write_toml(&path, &config).expect("vm.toml");
+        studio.vm_config = Some(config);
+
+        let _ = update(&mut studio, Message::AddPresetForward(1));
+        assert_eq!(studio.status.tone, Tone::Success);
+        let saved: VmConfig = load_toml(&path).expect("rewritten vm.toml");
+        assert_eq!(
+            saved.forwards,
+            vec![reims_core::prelude::GuestForward::smb_lan()]
+        );
+
+        let _ = update(&mut studio, Message::CycleForwardBind(0));
+        let saved: VmConfig = load_toml(&path).expect("rewritten vm.toml");
+        assert_eq!(
+            saved.forwards[0].bind,
+            reims_core::prelude::ForwardBind::Loopback
+        );
+
+        let _ = update(&mut studio, Message::ForwardDraftHost(String::from("8080")));
+        let _ = update(
+            &mut studio,
+            Message::ForwardDraftGuest(String::from("9090")),
+        );
+        let _ = update(&mut studio, Message::ForwardDraftAll(true));
+        let _ = update(&mut studio, Message::AddForward);
+        let saved: VmConfig = load_toml(&path).expect("rewritten vm.toml");
+        assert_eq!(saved.forwards.len(), 2);
+        assert_eq!(saved.forwards[1].host_port, 8080);
+        assert_eq!(saved.forwards[1].guest_port, 9090);
+        assert_eq!(
+            saved.forwards[1].bind,
+            reims_core::prelude::ForwardBind::All
+        );
+
+        let _ = update(&mut studio, Message::RemoveForward(0));
+        let saved: VmConfig = load_toml(&path).expect("rewritten vm.toml");
+        assert_eq!(saved.forwards.len(), 1);
+        assert_eq!(saved.forwards[0].host_port, 8080);
+    }
+
+    #[test]
+    fn automatic_guest_setup_tries_once_when_opted_in() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let mut config = VmConfig::new(studio.vm_name.clone());
+        config.auto_guest_setup = true;
+        studio.vm_config = Some(config);
+        studio.vm.launched = true;
+        studio.vm.liveness_override = Some(true);
+        studio.vm.started_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(30));
+        studio.bridge.healthy = true;
+        assert!(!studio.bridge.auto_setup_tried);
+
+        let _ = update(&mut studio, Message::Tick);
+        assert!(
+            studio.bridge.auto_setup_tried,
+            "the opt-in automatic setup runs once after the grace"
+        );
+        let _ = update(&mut studio, Message::Tick);
+        assert!(studio.bridge.auto_setup_tried);
     }
 
     #[test]
@@ -812,6 +911,15 @@ mod reducer {
             Message::ToggleSshForward(true),
             Message::ToggleSmbForward(false),
             Message::ToggleScreenSharingForward(true),
+            Message::ToggleAutoGuestSetup(false),
+            Message::AddPresetForward(0),
+            Message::RemoveForward(0),
+            Message::CycleForwardBind(0),
+            Message::ForwardDraftHost(String::from("8080")),
+            Message::ForwardDraftGuest(String::from("80")),
+            Message::ForwardDraftUdp(true),
+            Message::ForwardDraftAll(false),
+            Message::AddForward,
             Message::BuildCommand,
             Message::StartVm,
             Message::ConfirmInstallerBoot,
@@ -948,7 +1056,16 @@ mod reducer {
             | Message::SaveSettings
             | Message::ToggleSshForward(_)
             | Message::ToggleSmbForward(_)
-            | Message::ToggleScreenSharingForward(_) => Domain::Form,
+            | Message::ToggleScreenSharingForward(_)
+            | Message::ToggleAutoGuestSetup(_)
+            | Message::AddPresetForward(_)
+            | Message::RemoveForward(_)
+            | Message::CycleForwardBind(_)
+            | Message::ForwardDraftHost(_)
+            | Message::ForwardDraftGuest(_)
+            | Message::ForwardDraftUdp(_)
+            | Message::ForwardDraftAll(_)
+            | Message::AddForward => Domain::Form,
         }
     }
 

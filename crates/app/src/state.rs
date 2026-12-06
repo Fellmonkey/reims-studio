@@ -182,6 +182,9 @@ pub(crate) struct VmCreateJob {
     pub(crate) bridge_port: String,
     /// The forwarded host ports the creation form asked for.
     pub(crate) forwards: Vec<reims_core::prelude::GuestForward>,
+    /// Type the guest-tools bootstrap automatically at the installed
+    /// system's first start.
+    pub(crate) auto_guest_setup: bool,
     pub(crate) engine_id: String,
 }
 
@@ -390,6 +393,9 @@ pub(crate) struct VmFormState {
     pub(crate) forward_smb: bool,
     /// Forward the guest's Screen Sharing on every host interface (0.0.0.0:5900).
     pub(crate) forward_screen_sharing: bool,
+    /// Type the guest-tools bootstrap automatically at the first start of the
+    /// installed system, instead of leaving it to a manual copy-paste.
+    pub(crate) auto_guest_setup: bool,
     pub(crate) post_install_applied: bool,
     /// The VM exists; the user still has to perform the Recovery steps.
     pub(crate) vm_created: bool,
@@ -497,6 +503,16 @@ pub(crate) struct BridgeUiState {
     pub(crate) network_report: Option<String>,
     /// One network-report read at a time.
     pub(crate) network_pending: bool,
+    /// The automatic guest setup was already typed at this boot.
+    pub(crate) auto_setup_tried: bool,
+    /// The custom-forward form's host port, as typed.
+    pub(crate) forward_draft_host: String,
+    /// The custom-forward form's guest port, as typed.
+    pub(crate) forward_draft_guest: String,
+    /// The custom-forward form speaks UDP.
+    pub(crate) forward_draft_udp: bool,
+    /// The custom-forward form binds every host interface.
+    pub(crate) forward_draft_all: bool,
     /// A fix that succeeded needs a restart; the user must confirm it.
     pub(crate) restart_pending: bool,
     /// Second click on Restart PC, so a restart is never a single accident.
@@ -749,6 +765,24 @@ pub(crate) enum Message {
     ToggleSmbForward(bool),
     /// Forward the guest's Screen Sharing on every host interface.
     ToggleScreenSharingForward(bool),
+    /// Type the guest-tools bootstrap automatically at the first start.
+    ToggleAutoGuestSetup(bool),
+    /// Add one preset forward (0 SSH, 1 file sharing, 2 Screen Sharing).
+    AddPresetForward(usize),
+    /// Remove the forward at this index from the VM's configuration.
+    RemoveForward(usize),
+    /// Switch the forward at this index between this host alone and every interface.
+    CycleForwardBind(usize),
+    /// The custom-forward form's host port, as typed.
+    ForwardDraftHost(String),
+    /// The custom-forward form's guest port, as typed.
+    ForwardDraftGuest(String),
+    /// The custom-forward form speaks UDP.
+    ForwardDraftUdp(bool),
+    /// The custom-forward form binds every host interface.
+    ForwardDraftAll(bool),
+    /// Add the custom-forward form's forward to the VM's configuration.
+    AddForward,
     /// Result of a catalog download.
     CatalogFetched(Result<Vec<EngineRelease>, String>),
     /// Result of the silent background catalog refresh at boot.

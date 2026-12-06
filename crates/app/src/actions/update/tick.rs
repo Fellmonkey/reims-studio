@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use iced::{Task, clipboard};
 
 use super::autoupdate::update_check_task;
-use super::bridge::{bridge_credentials, bridge_health_task};
+use super::bridge::{bridge_credentials, bridge_health_task, type_guest_setup_task};
 use crate::guest_network_task;
 use crate::state::Job;
 use crate::ui::theme::Tone;
@@ -155,6 +155,26 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     {
         studio.bridge.network_pending = true;
         tasks.push(guest_network_task(port, token));
+    }
+    // Opt-in automatic guest setup: once per boot, a short grace after the
+    // start so the desktop is up, and only while the agent has not answered
+    // on its own. Typing drives the guest's keyboard, so this never runs
+    // unasked (`auto_guest_setup` in the VM config) and never twice a boot.
+    if studio.vm.launched
+        && studio.bridge.healthy
+        && !studio.bridge.agent_active
+        && !studio.bridge.auto_setup_tried
+        && studio
+            .vm_config
+            .as_ref()
+            .is_some_and(|config| config.auto_guest_setup)
+        && studio
+            .vm
+            .started_at
+            .is_some_and(|started| started.elapsed() >= std::time::Duration::from_secs(20))
+    {
+        studio.bridge.auto_setup_tried = true;
+        tasks.push(type_guest_setup_task(studio));
     }
     if studio.stage == Stage::Dashboard && studio.vm.launched {
         // `reims-ctl` owns QEMU and does not publish a TCP QMP port: its

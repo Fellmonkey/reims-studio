@@ -109,6 +109,7 @@ pub(crate) fn stop_bridge(studio: &mut Studio) {
         studio.bridge.clipboard_pending = false;
         studio.bridge.network_pending = false;
         studio.bridge.network_report = None;
+        studio.bridge.auto_setup_tried = false;
         studio.bridge.agent_active = false;
     }
 }

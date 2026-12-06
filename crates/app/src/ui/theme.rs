@@ -107,11 +107,90 @@ impl Notice {
     }
 }
 
-/// Surface style that paints the whole window with the background token.
+/// Relative luminance of a color's RGB (its alpha ignored), for choosing
+/// which way a surface is deepened: toward black on a light theme, and
+/// further toward black past a dark theme's already dark surfaces.
+fn luminance(color: iced::Color) -> f32 {
+    0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+}
+
+/// A surface one step deeper than the card it sits on: the page behind the
+/// cards, and the recessed panels inside them. Darkening the card color
+/// toward black reads as a groove in both themes (a grey well on light, a
+/// near-black well on dark), where the flat `muted` tray merges with a
+/// card of nearly the same tone.
+pub(crate) fn recessed(theme: &Theme) -> iced::Color {
+    let card = tokens(theme).palette.card;
+    let toward = if luminance(card) > 0.5 { 0.10 } else { 0.38 };
+    blend(
+        card,
+        iced::Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: card.a,
+        },
+        toward,
+    )
+}
+
+/// The shadow a raised card casts on the page: soft and short on light,
+/// longer and heavier on dark, where nothing else separates card from page.
+fn raised_shadow(theme: &Theme) -> iced::Shadow {
+    let dark = luminance(tokens(theme).palette.background) <= 0.5;
+    iced::Shadow {
+        color: iced::Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: if dark { 0.45 } else { 0.14 },
+        },
+        offset: iced::Vector::new(0.0, if dark { 4.0 } else { 2.0 }),
+        blur_radius: if dark { 16.0 } else { 10.0 },
+    }
+}
+
+/// Lifts a finished card element off the page: the card's own ring is a
+/// tenth of the foreground color and alone it merges with the page in
+/// both themes, so the wrapper adds the same-strength border at the
+/// card's radius and the raised shadow.
+fn raised<'a>(card: Ui<'a>) -> Ui<'a> {
+    container(card)
+        .width(Length::Fill)
+        .style(move |theme: &Theme| container::Style {
+            border: Border {
+                color: tokens(theme).palette.border,
+                width: 1.0,
+                radius: tokens(theme).radius_xl().into(),
+            },
+            shadow: raised_shadow(theme),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Surface style that paints the whole window with the background token,
+/// deepened so the cards raised on it read as a layer instead of the same
+/// plane: the page sits a step below the card color in both themes.
 pub fn page_style(theme: &Theme) -> container::Style {
     let palette = tokens(theme).palette;
+    let background = palette.background;
+    let deepened = blend(
+        background,
+        iced::Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: background.a,
+        },
+        if luminance(background) > 0.5 {
+            0.05
+        } else {
+            0.40
+        },
+    );
     container::Style {
-        background: Some(Background::Color(palette.background)),
+        background: Some(Background::Color(deepened)),
         text_color: Some(palette.foreground),
         ..container::Style::default()
     }
@@ -127,17 +206,20 @@ pub fn panel_style(theme: &Theme) -> container::Style {
             width: 1.0,
             radius: 12.0.into(),
         },
+        shadow: raised_shadow(theme),
         ..container::Style::default()
     }
 }
 
 /// Returns a shadcn card with a title and one body element.
 pub fn card<'a>(title: &'static str, body: Ui<'a>) -> Ui<'a> {
-    si_card::card()
-        .title(title)
-        .content(body)
-        .width(Length::Fill)
-        .into()
+    raised(
+        si_card::card()
+            .title(title)
+            .content(body)
+            .width(Length::Fill)
+            .into(),
+    )
 }
 
 /// Returns a shadcn card with eyebrow, title, metadata and a header divider.
@@ -160,10 +242,12 @@ pub fn card_headed<'a>(
     // No header border: with one, si_card adds a full spacing of padding
     // under the header on top of the content's own top padding, which
     // reads as a large empty band under every card title.
-    card.header_border(false)
-        .content(body)
-        .width(Length::Fill)
-        .into()
+    raised(
+        card.header_border(false)
+            .content(body)
+            .width(Length::Fill)
+            .into(),
+    )
 }
 
 /// Returns secondary text using the muted-foreground token.
@@ -546,8 +630,8 @@ pub fn code<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
     )
     .padding(8)
     .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(palette.muted)),
+    .style(move |theme: &Theme| container::Style {
+        background: Some(Background::Color(recessed(theme))),
         border: Border {
             color: palette.border,
             width: 1.0,
@@ -558,17 +642,38 @@ pub fn code<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
     .into()
 }
 
-/// Wraps list content in a muted tray: one step darker than the card in the
-/// light theme, one step lighter in the dark theme, so lists read as an
-/// inset surface instead of floating on the card background. Same surface
-/// family as [`code`] and the tab tray.
+/// Wraps list content in a recessed tray: a surface a step deeper than
+/// the card, so lists read as a groove cut into the card instead of
+/// floating on its background at nearly the same tone. Same surface
+/// family as [`code`], [`inset_panel`] and the tab tray.
 pub fn list_tray<'a>(theme: &Theme, content: impl Into<Ui<'a>>) -> Ui<'a> {
     let palette = tokens(theme).palette;
     container(content)
         .padding(8)
         .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(palette.muted)),
+        .style(move |theme: &Theme| container::Style {
+            background: Some(Background::Color(recessed(theme))),
+            border: Border {
+                color: palette.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Wraps a sub-section in a recessed panel: the deeper surface with the
+/// card's border around it, for a group of controls that belongs to one
+/// another (a small editor inside a card) so the group reads as one
+/// sunken area instead of more lines at the card's own tone.
+pub fn inset_panel<'a>(theme: &Theme, content: impl Into<Ui<'a>>) -> Ui<'a> {
+    let palette = tokens(theme).palette;
+    container(content)
+        .padding(10)
+        .width(Length::Fill)
+        .style(move |theme: &Theme| container::Style {
+            background: Some(Background::Color(recessed(theme))),
             border: Border {
                 color: palette.border,
                 width: 1.0,
@@ -645,7 +750,9 @@ pub fn steps<'a>(current: usize, total: usize) -> Ui<'a> {
 mod tests {
     use crate::ui::theme::Notice;
     use crate::ui::theme::Tone;
+    use crate::ui::theme::luminance;
     use crate::ui::theme::ratio;
+    use crate::ui::theme::recessed;
     use crate::ui::theme::shortened;
     use crate::ui::theme::tone_for;
     use reims_platform::Level;
@@ -684,6 +791,15 @@ mod tests {
         assert_eq!(full.chars().count(), 72);
         assert!(!full.ends_with('…'));
         assert_eq!(shortened(&"x".repeat(73), 72).chars().count(), 72);
+    }
+
+    /// The recessed surface sits below the card it is cut into, in the
+    /// default (dark) theme: the groove a panel or list reads against.
+    #[test]
+    fn recessed_sits_below_the_card() {
+        let theme = crate::ui::theme_for(&crate::ui::UiPrefs::default());
+        let card = shadcn_iced::tokens(&theme).palette.card;
+        assert!(luminance(recessed(&theme)) < luminance(card));
     }
 
     #[test]

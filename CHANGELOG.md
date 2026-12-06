@@ -28,8 +28,11 @@ All notable changes to Reims Studio are recorded here. The format follows
   guest over user networking — from the next start, and reachable from
   other devices on the host's network without a second network card.
   The forwards are saved per VM (`forwards` in `vm.toml`); the
-  dashboard lists them and shows the addresses the guest agent
-  reports about itself.
+  dashboard's Network section edits them (presets, custom ports,
+  per-forward bindings) and shows the addresses the guest agent
+  reports about itself. A VM may also opt in to having the one-time
+  guest-tools setup typed into the guest automatically at the
+  installed system's first start, instead of a manual copy-paste.
 
 ## [0.2.1] - 2026-12-06
 

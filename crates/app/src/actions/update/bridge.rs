@@ -35,6 +35,29 @@ pub(super) fn bridge_health_task(port: u16) -> Task<Message> {
     )
 }
 
+/// Types the guest bootstrap command into the guest over QMP (Spotlight,
+/// Terminal, the curl line), shared by the dashboard button and the opt-in
+/// automatic attempt after a start. The typed result answers through
+/// [`Message::GuestSetupTyped`] either way.
+pub(super) fn type_guest_setup_task(studio: &Studio) -> Task<Message> {
+    let Some((port, _token)) = bridge_credentials(studio) else {
+        return Task::none();
+    };
+    let socket = crate::vm_qmp_socket(studio);
+    let command = format!(
+        "curl -fsS http://{}:{port}/bootstrap | sh",
+        crate::constants::SLIRP_GATEWAY
+    );
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || crate::type_bootstrap_into_guest(&socket, &command))
+                .await
+                .unwrap_or_else(|error| Err(format!("guest typing task failed: {error}")))
+        },
+        Message::GuestSetupTyped,
+    )
+}
+
 /// Guest bridge lifecycle and clipboard sync in both directions.
 ///
 /// A tick drives one read at a time, so a value that was just pushed cannot be
@@ -48,6 +71,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.clipboard_pending = false;
             studio.bridge.network_pending = false;
             studio.bridge.network_report = None;
+            studio.bridge.auto_setup_tried = false;
             studio.bridge.agent_active = false;
             studio.push_log("guest bridge service stopped");
             Task::none()
@@ -58,6 +82,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.clipboard_pending = false;
             studio.bridge.network_pending = false;
             studio.bridge.network_report = None;
+            studio.bridge.auto_setup_tried = false;
             studio.bridge.agent_active = false;
             studio.status = Notice::warning(format!("Guest bridge failed: {error}"));
             studio.push_log(format!("guest bridge failed: {error}"));
@@ -137,31 +162,14 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
         }
         Message::ClipboardWritten => Task::none(),
         Message::TypeGuestSetup => {
-            let Some((port, _token)) = bridge_credentials(studio) else {
-                return Task::none();
-            };
             if !studio.vm.launched {
                 studio.status =
                     Notice::error("Start the VM first — the setup command goes into the guest.");
                 return Task::none();
             }
-            let socket = crate::vm_qmp_socket(studio);
-            let command = format!(
-                "curl -fsS http://{}:{port}/bootstrap | sh",
-                crate::constants::SLIRP_GATEWAY
-            );
             studio.status =
                 Notice::info("Typing the guest setup command via QMP — watch the guest screen…");
-            Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        crate::type_bootstrap_into_guest(&socket, &command)
-                    })
-                    .await
-                    .unwrap_or_else(|error| Err(format!("guest typing task failed: {error}")))
-                },
-                Message::GuestSetupTyped,
-            )
+            type_guest_setup_task(studio)
         }
         Message::GuestSetupTyped(result) => {
             match result {

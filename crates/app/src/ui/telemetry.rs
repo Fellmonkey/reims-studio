@@ -304,7 +304,7 @@ pub(crate) fn card<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
         "Resources",
         "Host and guest",
         "Live sample",
-        Column::with_children(rows).spacing(layout::GAP_MD).into(),
+        t::inset_panel(theme, Column::with_children(rows).spacing(layout::GAP_MD)),
     )
 }
 
@@ -366,7 +366,19 @@ fn meter_row<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
 fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
     let palette = tokens(theme).palette;
     if meter.total == 0 {
-        return container(text("")).height(8.0).into();
+        return container(text(""))
+            .width(Length::Fill)
+            .height(10.0)
+            .style(move |theme: &Theme| container::Style {
+                background: Some(Background::Color(t::recessed(theme))),
+                border: Border {
+                    color: palette.border,
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..container::Style::default()
+            })
+            .into();
     }
     let mut portions: Vec<u16> = Vec::new();
     let mut colors: Vec<Color> = Vec::new();
@@ -392,7 +404,7 @@ fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
         .map(|(fill, portion)| {
             container(text(""))
                 .width(Length::FillPortion(portion))
-                .height(8.0)
+                .height(10.0)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(fill)),
                     border: Border {
@@ -404,14 +416,17 @@ fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
                 .into()
         })
         .collect();
+    // The track is the groove the segments sit in: recessed a step below
+    // the panel they are drawn on, with the border to say so.
     container(row(parts).spacing(1.0))
         .width(Length::Fill)
-        .height(8.0)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(palette.muted)),
+        .height(10.0)
+        .style(move |theme: &Theme| container::Style {
+            background: Some(Background::Color(t::recessed(theme))),
             border: Border {
-                radius: 4.0.into(),
-                ..Border::default()
+                color: palette.border,
+                width: 1.0,
+                radius: 5.0.into(),
             },
             ..container::Style::default()
         })

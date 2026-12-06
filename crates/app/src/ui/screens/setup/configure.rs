@@ -125,6 +125,9 @@ fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         checkbox(studio.form.forward_screen_sharing)
             .label("Screen Sharing on your network (port 5900)")
             .on_toggle(Message::ToggleScreenSharingForward),
+        checkbox(studio.form.auto_guest_setup)
+            .label("Install guest tools automatically on first boot")
+            .on_toggle(Message::ToggleAutoGuestSetup),
         t::muted(
             theme,
             "Network forwards apply from the next start. A service opened to your \

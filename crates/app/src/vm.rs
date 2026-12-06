@@ -368,6 +368,7 @@ pub(crate) struct VmForm<'a> {
     pub(crate) vcpus: &'a str,
     pub(crate) resolution: &'a str,
     pub(crate) forwards: &'a [GuestForward],
+    pub(crate) auto_guest_setup: bool,
 }
 
 /// The forwards the wizard's three network toggles ask for, in a fixed order:
@@ -404,6 +405,7 @@ impl VmForm<'_> {
             .ok_or_else(|| AppError::Invalid(String::from("resolution must be WIDTHxHEIGHT")))?;
         let mut config = VmConfig::new(self.name.to_owned());
         config.forwards = self.forwards.to_vec();
+        config.auto_guest_setup = self.auto_guest_setup;
         config.ram_mib = ram;
         config.vcpus = vcpus;
         config.resolution.width = width
@@ -430,6 +432,7 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         vcpus: &studio.form.vcpus,
         resolution: &studio.form.resolution,
         forwards: &forwards,
+        auto_guest_setup: studio.form.auto_guest_setup,
     }
     .config()
 }
@@ -470,6 +473,7 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
             studio.form.forward_smb,
             studio.form.forward_screen_sharing,
         ),
+        auto_guest_setup: studio.form.auto_guest_setup,
         engine_id,
     })
 }
@@ -481,6 +485,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         vcpus: &job.vcpus,
         resolution: &job.resolution,
         forwards: &job.forwards,
+        auto_guest_setup: job.auto_guest_setup,
     }
     .config()?;
 
@@ -678,6 +683,20 @@ pub(crate) fn set_vm_settings(
     if let Some(value) = installer_attached {
         config.installer_attached = value;
     }
+    config.validate()?;
+    fsutil::write_toml(&path, &config)?;
+    studio.vm_config = Some(config);
+    Ok(())
+}
+
+/// Replaces the VM's forwarded host ports and saves them as [`set_vm_settings`]
+/// saves the other settings. The change applies at the next start: on the next
+/// start the saved forwards no longer match the registration, which is then
+/// recreated through the usual stale check.
+pub(crate) fn set_vm_forwards(studio: &mut Studio, forwards: Vec<GuestForward>) -> AppResult<()> {
+    let path = vm_toml(&studio.portable_root, &studio.vm_name);
+    let mut config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
+    config.forwards = forwards;
     config.validate()?;
     fsutil::write_toml(&path, &config)?;
     studio.vm_config = Some(config);
