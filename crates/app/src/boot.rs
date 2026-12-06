@@ -258,7 +258,28 @@ pub(crate) fn boot() -> (Studio, Task<Message>) {
     } else {
         Task::none()
     };
-    (studio, Task::batch([task, doctor, snapshots, bridge]))
+    // Refresh the engine catalog in the background: the cache loaded at
+    // boot may predate newly published builds (new changelogs included).
+    // Silent by design — a failure keeps the cached catalog, no toast.
+    let catalog_root = studio.portable_root.clone();
+    let catalog_channel = studio.channel;
+    let catalog = Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || {
+                catalog::fetch(&catalog_root, catalog_channel)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(format!("catalog task failed: {error}")),
+            }
+        },
+        Message::CatalogBootRefreshed,
+    );
+    (
+        studio,
+        Task::batch([task, doctor, snapshots, bridge, catalog]),
+    )
 }
 
 /// Builds initial state from explicit inputs so tests never write to the repo.
@@ -454,6 +475,7 @@ pub(crate) fn boot_from(
                 clipboard_local: String::new(),
                 clipboard_remote: String::new(),
                 clipboard_pending: false,
+                agent_active: false,
                 restart_pending: false,
                 restart_confirm: false,
             },
@@ -490,6 +512,7 @@ pub(crate) fn boot_from(
                 accent: prefs.accent,
                 radius: prefs.radius,
                 follow_system: prefs.follow_system,
+                viewport_w: 1120.0,
             },
             update: UpdateUiState {
                 state: update_check::UpdateState::Idle,
@@ -549,15 +572,17 @@ pub(crate) fn subscription(studio: &Studio) -> Subscription<Message> {
         std::time::Duration::from_secs(1)
     };
     let tick = iced::time::every(interval).map(|_| Message::Tick);
-    // Files dropped on the window land in the guest's shared folder.
-    let drops = iced::window::events().filter_map(|(_id, event)| match event {
+    // Files dropped on the window land in the guest's shared folder; resizes
+    // feed the responsive wide/narrow layout choice.
+    let window_events = iced::window::events().filter_map(|(_id, event)| match event {
         iced::window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
+        iced::window::Event::Resized(size) => Some(Message::WindowResized(size)),
         _ => None,
     });
     // The window closes only through this message (see `window_settings`):
     // the handler minimizes to the tray or exits for real.
     let closes = iced::window::close_requests().map(Message::WindowCloseRequested);
-    let mut subscriptions = vec![tick, drops, closes];
+    let mut subscriptions = vec![tick, window_events, closes];
     // ~60 fps: the toast's canvas spinner follows these full redraws, so the
     // stream only exists while a toast actually animates — or while the
     // update card's progress ring is downloading.

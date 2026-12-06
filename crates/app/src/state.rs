@@ -480,6 +480,10 @@ pub(crate) struct BridgeUiState {
     pub(crate) clipboard_remote: String,
     /// One clipboard read at a time; prevents a read/write feedback loop.
     pub(crate) clipboard_pending: bool,
+    /// Whether the guest agent proved itself by pushing clipboard text that
+    /// originated in the guest. Until then clipboard sync is not proven to
+    /// work, whatever the bridge badge says.
+    pub(crate) agent_active: bool,
     /// A fix that succeeded needs a restart; the user must confirm it.
     pub(crate) restart_pending: bool,
     /// Second click on Restart PC, so a restart is never a single accident.
@@ -548,6 +552,8 @@ pub(crate) struct ThemeState {
     pub(crate) radius: Radius,
     /// Whether the theme follows the OS appearance (no stored choice yet).
     pub(crate) follow_system: bool,
+    /// Last known window width in pixels; drives wide/narrow layouts.
+    pub(crate) viewport_w: f32,
 }
 
 /// GitHub-release autoupdate shown by the floating update card.
@@ -696,6 +702,8 @@ pub(crate) enum Message {
     SetTheme(Mode),
     /// Follow the OS light/dark appearance.
     SetThemeSystem,
+    /// Result of the off-thread system appearance probe.
+    SystemModeDetected(Mode),
     /// Switch the base color preset.
     SetUiBase(BaseColor),
     /// Cycle to the next accent preset (wrapping through none).
@@ -724,6 +732,8 @@ pub(crate) enum Message {
     AckWarnings(bool),
     /// Result of a catalog download.
     CatalogFetched(Result<Vec<EngineRelease>, String>),
+    /// Result of the silent background catalog refresh at boot.
+    CatalogBootRefreshed(Result<Vec<EngineRelease>, String>),
     /// Reload the catalog from the GitHub release.
     RefreshCatalog,
     /// Pick an engine from the catalog.
@@ -789,6 +799,10 @@ pub(crate) enum Message {
     GuestClipboardRead(Result<String, String>),
     /// The guest clipboard text was written to the host clipboard.
     ClipboardWritten,
+    /// Ask to type the guest bootstrap command into the guest via QMP.
+    TypeGuestSetup,
+    /// Result of typing the bootstrap command into the guest.
+    GuestSetupTyped(Result<(), String>),
     /// A file was dropped onto the launcher window.
     FileDropped(PathBuf),
     /// Result of copying a dropped file into the shared folder.
@@ -906,6 +920,8 @@ pub(crate) enum Message {
     WindowCloseRequested(iced::window::Id),
     /// Enable or disable minimizing to the tray on window close.
     SetTrayMinimize(bool),
+    /// The window was resized; carries the new size for responsive layouts.
+    WindowResized(iced::Size),
 }
 
 /// The engine release currently selected in the catalog, if any.

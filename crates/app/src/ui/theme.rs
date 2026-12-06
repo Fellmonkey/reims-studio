@@ -362,11 +362,23 @@ pub fn divider<'a>() -> Ui<'a> {
 }
 
 /// Returns a ScrollArea that fills the space left by sibling widgets.
+///
+/// Content gets a right gutter so the overlay scrollbar never draws over
+/// cards or text at the viewport edge.
 pub fn scroll_box<'a>(content: impl Into<Ui<'a>>) -> Ui<'a> {
-    scroll_area::scroll_area(content)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    scroll_area::scroll_area(
+        container(content)
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 14.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
 }
 
 /// Returns an empty state with a call to action.

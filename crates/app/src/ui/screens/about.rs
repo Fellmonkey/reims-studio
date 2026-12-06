@@ -105,7 +105,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 column![
                     row![
                         t::badge("Apache-2.0", Tone::Info),
-                        t::badge(format!("{} renderer", "tiny-skia"), Tone::Info),
+                        t::badge("wgpu renderer", Tone::Info),
                         t::badge(std::env::consts::OS.to_string(), Tone::Info),
                     ]
                     .spacing(tokens::GAP_XS)
@@ -120,7 +120,9 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .spacing(tokens::GAP_SM)
                 .into(),
             ),
-            t::card_headed(
+            widgets::masonry(
+                widgets::wide(studio),
+                vec![(9.0, t::card_headed(
                 "Installation",
                 "This portable folder",
                 "paths",
@@ -129,6 +131,31 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     widgets::kv(theme, "Settings", settings),
                     widgets::kv(theme, "Engine", engine),
                     widgets::kv(theme, "VM", studio.vm_name.clone()),
+                    widgets::kv(
+                        theme,
+                        "VM state",
+                        crate::ui::screens::dashboard::state(studio).0,
+                    ),
+                    widgets::kv(
+                        theme,
+                        "Bridge",
+                        if studio.bridge.healthy {
+                            "healthy"
+                        } else if studio.vm.launched {
+                            "unreachable"
+                        } else {
+                            "not running"
+                        },
+                    ),
+                    widgets::kv(
+                        theme,
+                        "Suspend",
+                        if studio.suspend.supported {
+                            "supported by this engine"
+                        } else {
+                            "not supported by this engine"
+                        },
+                    ),
                     widgets::kv(
                         theme,
                         "Theme",
@@ -146,8 +173,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 ]
                 .spacing(tokens::GAP_XS)
                 .into(),
-            ),
-            t::card_headed(
+            )),
+            (11.0, t::card_headed(
                 "What you can do",
                 "Highlights",
                 "features",
@@ -168,9 +195,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         .collect::<Vec<Ui<'a>>>())
                     .spacing(tokens::GAP_SM)
                     .width(Length::Fill),
-                ),
-            ),
-            t::card_headed(
+                ))),
+            (5.0, t::card_headed(
                 "Documentation",
                 "Guides in this repository",
                 "docs",
@@ -192,8 +218,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 ]
                 .spacing(tokens::GAP_SM)
                 .into(),
-            ),
-            t::card_headed(
+            )),
+            (5.0, t::card_headed(
                 "Project",
                 "Links and support",
                 "GitHub",
@@ -218,8 +244,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 ]
                 .spacing(tokens::GAP_SM)
                 .into(),
-            ),
-            t::card_headed(
+            )),
+            (7.0, t::card_headed(
                 "Credits",
                 "Built on open source",
                 "upstream",
@@ -265,7 +291,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 ]
                 .spacing(tokens::GAP_SM)
                 .into(),
-            ),
+            ))]),
         ]
         .spacing(tokens::GAP_LG)
         .width(Length::Fill),

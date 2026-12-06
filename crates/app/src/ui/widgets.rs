@@ -3,12 +3,13 @@
 //! Everything here is a pure `Element` builder: state stays in [`crate::Studio`]
 //! and the screens compose these helpers instead of repeating the same layout.
 
-use iced::widget::{column, row, text};
+use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
 use reims_platform::Level;
 use shadcn_iced::prelude::{dialog, input};
 
 use crate::Message;
+use crate::Studio;
 use crate::ui::element::Ui;
 use crate::ui::{theme as t, tokens};
 
@@ -36,6 +37,14 @@ pub fn placeholder<'a>() -> Ui<'a> {
 pub fn kv<'a>(theme: &Theme, label: &'static str, value: impl Into<String>) -> Ui<'a> {
     row![t::muted(theme, label), t::body(theme, value)]
         .spacing(tokens::GAP_LG)
+        .into()
+}
+
+/// One metadata cell of a two-column grid: a [`kv`] row in an equal share
+/// of the parent row's width.
+pub fn kv_cell<'a>(theme: &Theme, label: &'static str, value: String) -> Ui<'a> {
+    container(kv(theme, label, value))
+        .width(Length::FillPortion(1))
         .into()
 }
 
@@ -71,6 +80,48 @@ pub fn choice_list<'a>(
         theme,
         column(rows).spacing(tokens::GAP_XS).width(Length::Fill),
     )
+}
+
+/// Whether the window is wide enough for two-column card grids.
+pub fn wide(studio: &Studio) -> bool {
+    studio.theme.viewport_w >= 1024.0
+}
+
+/// Whether the window is extra wide enough for paired dashboard cards
+/// (their tables and logs need the room).
+pub fn extra_wide(studio: &Studio) -> bool {
+    studio.theme.viewport_w >= 1500.0
+}
+
+/// A masonry-like card packing: items flow into the currently shorter of
+/// two columns (weights are rough height estimates in lines), so cards of
+/// different heights pack without the voids equal-height rows leave.
+/// Narrow windows get a single stacked column.
+pub fn masonry<'a>(is_wide: bool, items: Vec<(f32, Ui<'a>)>) -> Ui<'a> {
+    if !is_wide {
+        return column(items.into_iter().map(|(_, item)| item).collect::<Vec<_>>())
+            .spacing(tokens::GAP_LG)
+            .width(Length::Fill)
+            .into();
+    }
+    let mut columns: [Vec<Ui<'a>>; 2] = [Vec::new(), Vec::new()];
+    let mut heights = [0.0_f32; 2];
+    for (weight, item) in items {
+        let column = if heights[0] <= heights[1] { 0 } else { 1 };
+        heights[column] += weight;
+        columns[column].push(item);
+    }
+    row![
+        column(std::mem::take(&mut columns[0]))
+            .spacing(tokens::GAP_LG)
+            .width(Length::FillPortion(1)),
+        column(std::mem::take(&mut columns[1]))
+            .spacing(tokens::GAP_LG)
+            .width(Length::FillPortion(1)),
+    ]
+    .spacing(tokens::GAP_LG)
+    .width(Length::Fill)
+    .into()
 }
 
 /// Whether `index` is the selected entry of a [`choice_list`].

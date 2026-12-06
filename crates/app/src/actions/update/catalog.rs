@@ -41,6 +41,29 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
             finish_action(studio, ActionKind::Catalog, outcome);
             Task::none()
         }
+        Message::CatalogBootRefreshed(result) => {
+            // Silent boot refresh: swap in the fresh catalog without
+            // touching status or toasts; a failure keeps the boot cache.
+            match result {
+                Ok(engines) => {
+                    studio.selected_engine = catalog::preferred_engine_index(
+                        &engines,
+                        &studio.portable_root,
+                        studio.channel,
+                    );
+                    let count = engines.len();
+                    studio.engines = engines;
+                    studio.catalog_state = CatalogState::Remote;
+                    studio.push_log(format!("catalog refreshed in background: {count} build(s)"));
+                }
+                Err(error) => {
+                    studio.push_log(format!(
+                        "background catalog refresh failed (keeping cache): {error}"
+                    ));
+                }
+            }
+            Task::none()
+        }
         Message::SelectEngine(index) => {
             if let Some(engine) = studio.engines.get(index) {
                 studio.selected_engine = Some(index);
