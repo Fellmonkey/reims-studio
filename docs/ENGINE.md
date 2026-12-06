@@ -20,6 +20,15 @@ set the variable to move a pin without editing the workflow.
 | `VGPU_REF` | `reims-vgpu` commit (40-hex SHA) or branch | pinned SHA in `build-engines.yml` |
 | `QEMU_REF` | QEMU fork commit used for the Linux bundle | pinned SHA |
 | `QEMU_REF_WINDOWS` | QEMU fork commit used for the Windows bundle (the `rebase-2` branch enables WHPX) | pinned SHA |
+| `VGPU_REF_DEVELOPMENT` | `reims-vgpu` commit the development channel builds instead of `VGPU_REF` | Fellmonkey fork `feat/device-snapshot` head |
+| `QEMU_REF_DEVELOPMENT` | QEMU commit the development channel builds instead of `QEMU_REF`/`QEMU_REF_WINDOWS` | Fellmonkey fork `feat/device-snapshot-vmstate` head |
+
+The development channel departs from the steelbrain pins in exactly one
+way: it builds the Fellmonkey device-snapshot forks (library snapshot API
+plus the QEMU VMState device) and advertises the `vm-suspend` manifest
+capability, so suspend can be proven end to end before the upstream PRs
+land (steelbrain/reims-vgpu#230, steelbrain/qemu-reims-vgpu#30,
+steelbrain/metal2vulkan#32). Master and patched keep the pins above.
 
 Always prefer a 40-character SHA. A branch name is accepted, but the workflow
 then stores the resolved SHA in `build-state.json` for the next changelog range.

@@ -66,6 +66,16 @@ env:
   # carries the Win10 WHPX fixes (throwaway-partition TSC probe, WHvResetPartition
   # guard, coroutine-fiber commit, Win32 I/O fixes).
   QEMU_REF_WINDOWS: ${{ vars.QEMU_REF_WINDOWS || 'c352e26fb7d62e2b20cb826d4b0552f8e511190f' }}
+  # The development channel builds the Fellmonkey device-snapshot forks
+  # (library snapshot API + QEMU VMState device) instead of the steelbrain
+  # pins above, so downstream proof builds exercise suspend end to end
+  # before the upstream PRs land. Override either ref with a repository
+  # variable (VGPU_REF_DEVELOPMENT / QEMU_REF_DEVELOPMENT) when the forks
+  # move; the master and patched channels keep the steelbrain pins.
+  VGPU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/reims-vgpu.git
+  QEMU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/qemu-reims-vgpu.git
+  VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || '9e342969623870eb1e1d1895be1d890593c560f8' }}
+  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || 'c4d541634e7c31b4a369858f68af25434c2fac32' }}
   # One place for the engine toolchain; the Windows triple is appended where it
   # is needed. Bump both this value and rust-toolchain.toml deliberately.
   NIGHTLY: nightly-2026-11-03
@@ -121,6 +131,23 @@ jobs:
           printf 'channel=%s\n' "$channel" >> "$GITHUB_OUTPUT"
           # Later steps in this job read CHANNEL from the environment.
           printf 'CHANNEL=%s\n' "$channel" >> "$GITHUB_ENV"
+
+      # The development channel builds the Fellmonkey device-snapshot forks;
+      # later steps (and the build jobs, which repeat this) then read the
+      # fork repositories/refs instead of the steelbrain pins.
+      - name: Point the development channel at the snapshot forks
+        if: ${{ env.CHANNEL == 'development' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "VGPU_REPO=$VGPU_REPO_DEVELOPMENT"
+            echo "VGPU_REF=$VGPU_REF_DEVELOPMENT"
+            echo "QEMU_REPO=$QEMU_REPO_DEVELOPMENT"
+            echo "QEMU_REF=$QEMU_REF_DEVELOPMENT"
+            echo "QEMU_REF_WINDOWS=$QEMU_REF_DEVELOPMENT"
+            echo "ENGINE_CAPABILITIES=vm-suspend"
+          } >> "$GITHUB_ENV"
 
       # One UTC stamp for the whole run. Archives, changelogs and build state
       # carry it so builds accumulate instead of replacing each other.
@@ -203,6 +230,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      - name: Point the development channel at the snapshot forks
+        if: ${{ needs.decide.outputs.channel == 'development' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "VGPU_REPO=$VGPU_REPO_DEVELOPMENT"
+            echo "VGPU_REF=$VGPU_REF_DEVELOPMENT"
+            echo "QEMU_REPO=$QEMU_REPO_DEVELOPMENT"
+            echo "QEMU_REF=$QEMU_REF_DEVELOPMENT"
+            echo "QEMU_REF_WINDOWS=$QEMU_REF_DEVELOPMENT"
+            echo "ENGINE_CAPABILITIES=vm-suspend"
+          } >> "$GITHUB_ENV"
 
       - name: Clone pinned upstream revisions
         shell: bash
@@ -396,6 +437,20 @@ jobs:
             libwayland-dev libwayland-bin libdecor-0-dev \
             libegl-dev libgl-dev libdrm-dev libgbm-dev libdbus-1-dev \
             libudev-dev libgtk-3-dev
+
+      - name: Point the development channel at the snapshot forks
+        if: ${{ needs.decide.outputs.channel == 'development' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "VGPU_REPO=$VGPU_REPO_DEVELOPMENT"
+            echo "VGPU_REF=$VGPU_REF_DEVELOPMENT"
+            echo "QEMU_REPO=$QEMU_REPO_DEVELOPMENT"
+            echo "QEMU_REF=$QEMU_REF_DEVELOPMENT"
+            echo "QEMU_REF_WINDOWS=$QEMU_REF_DEVELOPMENT"
+            echo "ENGINE_CAPABILITIES=vm-suspend"
+          } >> "$GITHUB_ENV"
 
       - name: Clone pinned upstream revisions
         run: bash scripts/ci/clone-upstream.sh
