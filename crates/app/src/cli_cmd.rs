@@ -169,6 +169,7 @@ fn split_command(mut positionals: Vec<String>) -> (Vec<String>, Vec<String>) {
             | "type"
             | "click"
             | "mouse"
+            | "drag"
             | "focus"
             | "help"
             | "--help"
@@ -220,6 +221,7 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["type", ..] => input::type_outcome(root, args),
         ["click", ..] => input::pointer_outcome(root, args, true),
         ["mouse", ..] => input::pointer_outcome(root, args, false),
+        ["drag", ..] => input::drag_outcome(root, args),
         ["update", "check"] => runtime::update_check_outcome(),
         ["focus"] => {
             CmdOutcome::fail("focus only works against a running instance (start the GUI first)")
@@ -252,6 +254,7 @@ Usage: reims-studio --cli [--json] [--yes] [--portable <dir>] <command>
   type <text>             type text into the guest, key by key
   click <x> <y>           absolute pointer press/release at (x, y)
   mouse <x> <y>           absolute pointer move to (x, y)
+  drag <x1> <y1> <x2> <y2> press at (x1, y1), move to (x2, y2), release
   update check            report whether a newer GitHub release exists
 
 Without --cli the GUI opens; a second launch focuses the running instance
@@ -267,7 +270,7 @@ fn help_outcome() -> CmdOutcome {
                 "vm discard-suspend", "installer eject", "installer attach",
                 "snapshot list", "snapshot create", "snapshot restore",
                 "snapshot delete", "compact", "shot", "qmp", "key", "type", "click",
-                "mouse", "update check"
+                "mouse", "drag", "update check"
             ]
         }),
         HELP.to_owned(),
@@ -293,7 +296,7 @@ fn vm_config(root: &Path) -> Result<VmConfig, String> {
 #[cfg(test)]
 mod tests {
     use super::execute;
-    use super::input::{key_chord_command, pointer_command, type_commands};
+    use super::input::{drag_commands, key_chord_command, pointer_commands, type_commands};
     use crate::cli_cmd::Flags;
     use crate::cli_cmd::parse_cli;
     use std::path::PathBuf;
@@ -444,21 +447,31 @@ mod tests {
     }
 
     #[test]
-    fn pointer_command_builds_move_and_click_events() {
-        let click = pointer_command(10, 20, true);
-        let events = click["arguments"]["events"].as_array().expect("events");
-        assert_eq!(events.len(), 4);
-        assert_eq!(events[0]["data"]["axis"], "x");
-        assert_eq!(events[1]["data"]["value"], 20);
-        assert_eq!(events[2]["data"]["down"], true);
-        let motion = pointer_command(10, 20, false);
-        assert_eq!(
-            motion["arguments"]["events"]
-                .as_array()
-                .expect("events")
-                .len(),
-            2
-        );
+    fn pointer_commands_separate_move_press_and_release() {
+        let click = pointer_commands(10, 20, true);
+        assert_eq!(click.len(), 3);
+        let move_events = click[0]["arguments"]["events"].as_array().expect("events");
+        assert_eq!(move_events.len(), 2);
+        assert_eq!(move_events[0]["data"]["axis"], "x");
+        assert_eq!(move_events[1]["data"]["value"], 20);
+        assert_eq!(click[1]["arguments"]["events"][0]["data"]["down"], true);
+        assert_eq!(click[2]["arguments"]["events"][0]["data"]["down"], false);
+        assert_eq!(pointer_commands(10, 20, false).len(), 1);
+    }
+
+    #[test]
+    fn drag_commands_press_move_and_release_between_the_points() {
+        let commands = drag_commands(0, 0, 100, 50);
+        // move, press, 16 interpolated moves, release
+        assert_eq!(commands.len(), 19);
+        assert_eq!(commands[1]["arguments"]["events"][0]["data"]["down"], true);
+        assert_eq!(commands[18]["arguments"]["events"][0]["data"]["down"], false);
+        let last_move = &commands[17]["arguments"]["events"];
+        assert_eq!(last_move[0]["data"]["value"], 100);
+        assert_eq!(last_move[1]["data"]["value"], 50);
+        let mid_move = &commands[9]["arguments"]["events"];
+        assert_eq!(mid_move[0]["data"]["value"], 50);
+        assert_eq!(mid_move[1]["data"]["value"], 25);
     }
 
     #[test]

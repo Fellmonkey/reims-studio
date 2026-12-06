@@ -197,22 +197,58 @@ pub(super) fn type_outcome(root: &Path, args: &[String]) -> CmdOutcome {
     )
 }
 
-/// Builds the `input-send-event` command for an absolute move, plus a left
-/// press/release pair when `click` is set. Coordinates are device units (the
-/// tablet's absolute range) and pass through untouched.
-pub(super) fn pointer_command(x: u64, y: u64, click: bool) -> Value {
-    let mut events = vec![
-        json!({ "type": "abs", "data": { "axis": "x", "value": x } }),
-        json!({ "type": "abs", "data": { "axis": "y", "value": y } }),
-    ];
-    if click {
-        events.push(json!({ "type": "btn", "data": { "button": "left", "down": true } }));
-        events.push(json!({ "type": "btn", "data": { "button": "left", "down": false } }));
-    }
+/// Builds the `input-send-event` command for an absolute move. Coordinates
+/// are device units (the tablet's absolute range) and pass through untouched.
+fn move_command(x: u64, y: u64) -> Value {
     json!({
         "execute": "input-send-event",
-        "arguments": { "events": events },
+        "arguments": { "events": [
+            { "type": "abs", "data": { "axis": "x", "value": x } },
+            { "type": "abs", "data": { "axis": "y", "value": y } },
+        ] },
     })
+}
+
+/// Builds the `input-send-event` command for a left button press/release.
+fn button_command(down: bool) -> Value {
+    json!({
+        "execute": "input-send-event",
+        "arguments": { "events": [
+            { "type": "btn", "data": { "button": "left", "down": down } },
+        ] },
+    })
+}
+
+/// Move first, then press/release as their own commands: the USB tablet
+/// polls its state, so a press/release bundled with the move in one command
+/// can come and go between polls and the guest never sees the click.
+pub(super) fn pointer_commands(x: u64, y: u64, click: bool) -> Vec<Value> {
+    let mut commands = vec![move_command(x, y)];
+    if click {
+        commands.push(button_command(true));
+        commands.push(button_command(false));
+    }
+    commands
+}
+
+/// Interpolation steps for [`drag_commands`]: enough points that the guest
+/// sees continuous motion (and crosses any drag threshold) on the way.
+const DRAG_STEPS: u64 = 16;
+
+/// Move, press, interpolated moves, release: one drag as a command list for
+/// a single QMP connection (a held button does not survive hopscotching
+/// between connections the way a plain click does).
+pub(super) fn drag_commands(x1: u64, y1: u64, x2: u64, y2: u64) -> Vec<Value> {
+    let mut commands = vec![move_command(x1, y1), button_command(true)];
+    for step in 1..=DRAG_STEPS {
+        let x = (x1 as f64 + (x2 as f64 - x1 as f64) * step as f64 / DRAG_STEPS as f64)
+            .round() as u64;
+        let y = (y1 as f64 + (y2 as f64 - y1 as f64) * step as f64 / DRAG_STEPS as f64)
+            .round() as u64;
+        commands.push(move_command(x, y));
+    }
+    commands.push(button_command(false));
+    commands
 }
 
 pub(super) fn pointer_outcome(root: &Path, args: &[String], click: bool) -> CmdOutcome {
@@ -225,8 +261,10 @@ pub(super) fn pointer_outcome(root: &Path, args: &[String], click: bool) -> CmdO
             "{name} coordinates must be non-negative integers: {name} <x> <y>"
         ));
     };
-    if let Err(error) = qmp_send(root, &pointer_command(x, y, click)) {
-        return CmdOutcome::fail(error);
+    for command in pointer_commands(x, y, click) {
+        if let Err(error) = qmp_send(root, &command) {
+            return CmdOutcome::fail(error);
+        }
     }
     CmdOutcome::ok(
         json!({ "x": x, "y": y, "clicked": click }),
@@ -234,5 +272,50 @@ pub(super) fn pointer_outcome(root: &Path, args: &[String], click: bool) -> CmdO
             "Pointer {} ({x}, {y}).",
             if click { "clicked at" } else { "moved to" }
         ),
+    )
+}
+
+/// Presses at `(x1, y1)`, moves to `(x2, y2)` and releases, over one QMP
+/// connection with a short pause between points so the tablet's polls see
+/// the motion instead of coalescing it away.
+pub(super) fn drag_outcome(root: &Path, args: &[String]) -> CmdOutcome {
+    let coords: Option<[u64; 4]> = (args.len() == 4)
+        .then(|| {
+            let values: Option<Vec<u64>> = args.iter().map(|arg| arg.parse().ok()).collect();
+            values.and_then(|values| <[u64; 4]>::try_from(values).ok())
+        })
+        .flatten();
+    let Some([x1, y1, x2, y2]) = coords else {
+        return CmdOutcome::usage(
+            "drag requires coordinates: drag <x1> <y1> <x2> <y2> (device units, 0..32767)",
+        );
+    };
+    if let Err(error) = settings(root) {
+        return CmdOutcome::fail(error);
+    }
+    let socket = crate::actions::ctl::qmp_socket_path(root, reims_engine_mgr::DEFAULT_VM);
+    let mut reader = match crate::qmp::connect_unix(&socket, std::time::Duration::from_secs(5)) {
+        Ok(reader) => reader,
+        Err(error) => return CmdOutcome::fail(error),
+    };
+    let commands = drag_commands(x1, y1, x2, y2);
+    let last = commands.len() - 1;
+    for (index, command) in commands.iter().enumerate() {
+        let result = crate::qmp::send(&mut reader, command)
+            .and_then(|()| crate::qmp::read_reply(&mut reader));
+        match result {
+            Ok(reply) if !reply.to_string().contains("\"error\"") => {}
+            Ok(reply) => return CmdOutcome::fail(format!("QMP error: {reply}")),
+            Err(error) => return CmdOutcome::fail(error),
+        }
+        // Between points while held (after the press, before the release):
+        // let the tablet poll catch up so the guest tracks a real drag.
+        if (1..last).contains(&index) {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+    CmdOutcome::ok(
+        json!({ "from": [x1, y1], "to": [x2, y2], "steps": DRAG_STEPS }),
+        format!("Dragged ({x1}, {y1}) -> ({x2}, {y2})."),
     )
 }
