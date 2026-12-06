@@ -6,7 +6,6 @@
 
 use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
-use shadcn_iced::button as si_button;
 
 use crate::ui::element::Ui;
 use crate::ui::theme as t;
@@ -16,12 +15,12 @@ use crate::{CatalogState, Message, Studio, catalog, selected};
 use reims_core::prelude::{Channel, EngineRelease};
 
 /// Engine channels in tab order; the tab index is an index into this list.
-const CHANNELS: [Channel; 3] = [Channel::Master, Channel::Development, Channel::Patched];
+pub(crate) const CHANNELS: [Channel; 3] = [Channel::Master, Channel::Development, Channel::Patched];
 /// Tab labels, in the same order as [`CHANNELS`].
-const CHANNEL_LABELS: [&str; CHANNELS.len()] = ["master", "development", "patched"];
+pub(crate) const CHANNEL_LABELS: [&str; CHANNELS.len()] = ["master", "development", "patched"];
 
 /// One-line description of each channel, in the same order as [`CHANNELS`].
-const CHANNEL_HELP: [&str; CHANNELS.len()] = [
+pub(crate) const CHANNEL_HELP: [&str; CHANNELS.len()] = [
     "Pinned upstream revision — the default, conservative channel.",
     "Newest pinned upstream revisions with the latest WHPX and iGPU fixes (opt-in).",
     "Pinned upstream plus maintainer patches from `patches/*.patch` (opt-in).",
@@ -34,8 +33,15 @@ fn short_revision(revision: &str) -> String {
     revision.chars().take(9).collect()
 }
 
+/// One metadata cell of the two-column detail grid.
+fn kv_cell<'a>(theme: &'a Theme, label: &'static str, value: String) -> Ui<'a> {
+    container(widgets::kv(theme, label, value))
+        .width(Length::FillPortion(1))
+        .into()
+}
+
 /// Maps a tab index back to its channel.
-fn channel_at(index: usize) -> Channel {
+pub(crate) fn channel_at(index: usize) -> Channel {
     CHANNELS.get(index).copied().unwrap_or(Channel::Patched)
 }
 
@@ -135,18 +141,23 @@ fn build_list<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         CatalogState::Cached => "Source: local cache",
         CatalogState::Empty => "Source: none",
     };
-    let rows: Vec<Ui<'a>> = if studio.engines.is_empty() {
-        vec![t::muted(
+    let rows: Vec<Ui<'a>> = studio
+        .engines
+        .iter()
+        .enumerate()
+        .filter(|(_, engine)| engine.channel == studio.channel)
+        .map(|(index, engine)| build_row(studio, theme, index, engine))
+        .collect();
+    let rows: Ui<'a> = if rows.is_empty() {
+        t::muted(
             theme,
-            "No builds yet. Download the published index to see what is available for this host.",
-        )]
+            "No builds published for this channel yet. Refresh from GitHub or pick another channel.",
+        )
     } else {
-        studio
-            .engines
-            .iter()
-            .enumerate()
-            .map(|(index, engine)| build_row(studio, theme, index, engine))
-            .collect()
+        t::list_tray(
+            theme,
+            column(rows).spacing(tokens::GAP_XS).width(Length::Fill),
+        )
     };
     let channel_index = CHANNELS
         .iter()
@@ -159,7 +170,7 @@ fn build_list<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         column![
             channel_tabs,
             t::muted(theme, CHANNEL_HELP[channel_index]),
-            column(rows).spacing(tokens::GAP_XS),
+            rows,
             row![
                 t::secondary("Refresh from GitHub", Message::RefreshCatalog),
                 t::muted(theme, source),
@@ -189,7 +200,7 @@ fn build_row<'a>(
     }
     let content: Ui<'a> = column![
         row![
-            text(&engine.engine_id).size(14.0),
+            text(&engine.engine_id).size(14.0).width(Length::Fill),
             row(badges).spacing(tokens::GAP_XS),
         ]
         .spacing(tokens::GAP_XS)
@@ -201,8 +212,8 @@ fn build_row<'a>(
                 engine
                     .built_at
                     .as_deref()
-                    .map(|built| built.get(..10).unwrap_or(built))
-                    .unwrap_or("undated"),
+                    .map(catalog::human_date)
+                    .unwrap_or_else(|| String::from("undated")),
                 format::bytes(engine.archive_size),
                 engine.supported_macos_range
             )
@@ -210,15 +221,12 @@ fn build_row<'a>(
     ]
     .spacing(2)
     .into();
-    si_button::Button::new(content)
-        .variant(if studio.selected_engine == Some(index) {
-            si_button::Variant::Secondary
-        } else {
-            si_button::Variant::Ghost
-        })
-        .width(Length::Fill)
-        .on_press(Message::SelectEngine(index))
-        .into()
+    t::selectable_row(
+        theme,
+        studio.selected_engine == Some(index),
+        content,
+        Message::SelectEngine(index),
+    )
 }
 
 /// Right column: everything about the selected build.
@@ -275,33 +283,48 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         (installed && !active).then_some(Message::ApplyEngine),
     );
 
-    let changelog = engine
+    let entries = engine
         .changelog
         .as_deref()
-        .unwrap_or("No changelog published yet.");
-    let entries = catalog::parse_changelog(changelog);
-    let summary_view = catalog::changelog_summary(changelog).map(|summary| {
-        column![
-            t::badge("AI summary", Tone::Success),
-            container(t::scroll_box(text(summary).size(12.0))).height(tokens::LOG_VIEW_H),
-        ]
-        .spacing(tokens::GAP_XS)
-        .into()
-    });
+        .map(catalog::parse_changelog)
+        .unwrap_or_default();
+    let summary_view = engine
+        .changelog
+        .as_deref()
+        .and_then(catalog::changelog_summary)
+        .map(|summary| {
+            column![
+                t::badge("AI summary", Tone::Success),
+                container(t::scroll_box(text(summary).size(12.0).width(Length::Fill)))
+                    .height(tokens::LOG_VIEW_H),
+            ]
+            .spacing(tokens::GAP_XS)
+            .into()
+        });
     // Fixed height, like the summary above: a Fill-height scroll area inside
     // this column collapses the card's measured height and clips the rows
     // above it (the actions were unreachable).
     let changelog_view: Ui<'a> = if entries.is_empty() {
-        container(text(changelog).size(12.0).width(Length::Fill))
-            .height(tokens::LOG_VIEW_H)
-            .into()
+        match engine.changelog.as_deref() {
+            Some(raw) => container(text(raw).size(12.0).width(Length::Fill))
+                .height(tokens::LOG_VIEW_H)
+                .into(),
+            None => t::muted(theme, "No changelog published yet."),
+        }
     } else {
-        let mut accordion = shadcn_iced::accordion::accordion();
+        let mut accordion = shadcn_iced::accordion::accordion().bordered(true);
         for entry in entries {
             accordion = accordion.item(
-                format!("{} · {}", entry.sha, entry.date),
-                column![text(entry.subject).size(13.0), text(entry.body).size(12.0)]
-                    .spacing(tokens::GAP_XS),
+                format!(
+                    "{} · {}",
+                    catalog::short_sha(&entry.sha),
+                    catalog::human_date(&entry.date)
+                ),
+                column![
+                    text(entry.subject).size(13.0).width(Length::Fill),
+                    text(entry.body).size(12.0).width(Length::Fill)
+                ]
+                .spacing(tokens::GAP_XS),
             );
         }
         container(t::scroll_box(accordion))
@@ -315,7 +338,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         "Details and release notes",
         column![
             row![
-                text(&engine.engine_id).size(18.0),
+                text(&engine.engine_id).size(18.0).width(Length::Fill),
                 row(badges).spacing(tokens::GAP_XS)
             ]
             .spacing(tokens::GAP_SM)
@@ -325,52 +348,69 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 theme,
                 "Provenance — pinned upstream revisions this bundle was built from:",
             ),
-            widgets::kv(theme, "Channel", engine.channel.to_string()),
-            widgets::kv(theme, "Host", engine.os.to_string()),
-            widgets::kv(theme, "ABI", engine.abi_version.to_string()),
-            widgets::kv(theme, "macOS", engine.supported_macos_range.clone()),
-            widgets::kv(theme, "Archive", format::bytes(engine.archive_size)),
-            widgets::kv(
-                theme,
-                "Built (UTC)",
-                engine
-                    .built_at
-                    .clone()
-                    .unwrap_or_else(|| String::from("unknown")),
-            ),
-            widgets::kv(
-                theme,
-                "reims-vgpu",
-                engine
-                    .source_revision
-                    .as_deref()
-                    .map(short_revision)
-                    .unwrap_or_else(|| String::from("unknown")),
-            ),
-            widgets::kv(
-                theme,
-                "QEMU fork",
-                engine
-                    .qemu_revision
-                    .as_deref()
-                    .map(short_revision)
-                    .unwrap_or_else(|| String::from("unknown")),
-            ),
-            widgets::kv(
-                theme,
-                "SHA-256 (short)",
-                engine.archive_sha256.chars().take(16).collect::<String>(),
-            ),
+            row![
+                kv_cell(theme, "Host", engine.os.to_string()),
+                kv_cell(theme, "ABI", engine.abi_version.to_string()),
+            ]
+            .spacing(tokens::GAP_LG),
+            row![
+                kv_cell(theme, "macOS", engine.supported_macos_range.clone()),
+                kv_cell(theme, "Archive", format::bytes(engine.archive_size)),
+            ]
+            .spacing(tokens::GAP_LG),
+            row![
+                kv_cell(
+                    theme,
+                    "Built",
+                    engine
+                        .built_at
+                        .as_deref()
+                        .map(catalog::human_date)
+                        .unwrap_or_else(|| String::from("unknown")),
+                ),
+                kv_cell(
+                    theme,
+                    "reims-vgpu",
+                    engine
+                        .source_revision
+                        .as_deref()
+                        .map(short_revision)
+                        .unwrap_or_else(|| String::from("unknown")),
+                ),
+            ]
+            .spacing(tokens::GAP_LG),
+            row![
+                kv_cell(
+                    theme,
+                    "QEMU fork",
+                    engine
+                        .qemu_revision
+                        .as_deref()
+                        .map(short_revision)
+                        .unwrap_or_else(|| String::from("unknown")),
+                ),
+                row![
+                    widgets::kv(
+                        theme,
+                        "SHA-256",
+                        engine.archive_sha256.chars().take(16).collect::<String>(),
+                    ),
+                    t::secondary("Copy", Message::CopyText(engine.archive_sha256.clone())),
+                ]
+                .spacing(tokens::GAP_SM)
+                .width(Length::FillPortion(1)),
+            ]
+            .spacing(tokens::GAP_LG),
             row![
                 install_control,
                 use_for_vm,
-                t::secondary("Copy URL", Message::CopyEngineUrl),
+                t::icon_action("copy", "Copy download URL", Some(Message::CopyEngineUrl)),
                 t::secondary("Release page", Message::OpenRelease),
             ]
             .spacing(tokens::GAP_SM)
             .wrap(),
-            t::muted(theme, "Commit history"),
             format::maybe(summary_view),
+            t::muted(theme, "Commit history"),
             changelog_view,
         ]
         .spacing(tokens::GAP_SM)

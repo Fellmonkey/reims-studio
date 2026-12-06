@@ -246,7 +246,7 @@ pub fn view(studio: &Studio) -> Ui<'_> {
     // whose combination decides what is visible.
     let modal: Ui<'_> = match studio.form.modal {
         None => page,
-        Some(Modal::FixHelp { help }) => fix_help(page, help),
+        Some(Modal::FixHelp { help }) => fix_help(page, theme, help),
     };
     let modal = update_card_overlay(modal, studio, theme);
     toast::toaster(modal, &studio.toasts, Message::DismissToast, theme)
@@ -389,7 +389,11 @@ fn update_header<'a>(title: &str, dismissible: bool) -> Ui<'a> {
 }
 
 /// A Doctor finding's step-by-step explanation.
-fn fix_help<'a>(page: Ui<'a>, help: &'static crate::ui::help::HelpEntry) -> Ui<'a> {
+fn fix_help<'a>(
+    page: Ui<'a>,
+    theme: &'a Theme,
+    help: &'static crate::ui::help::HelpEntry,
+) -> Ui<'a> {
     let steps: Vec<Ui<'a>> = help
         .steps
         .iter()
@@ -419,7 +423,10 @@ fn fix_help<'a>(page: Ui<'a>, help: &'static crate::ui::help::HelpEntry) -> Ui<'
     }
     let body: Ui<'a> = column![
         text("Steps").size(13.0),
-        column(steps).spacing(tokens::GAP_SM),
+        theme::list_tray(
+            theme,
+            column(steps).spacing(tokens::GAP_SM).width(Length::Fill),
+        ),
         text("Official documentation").size(13.0),
     ]
     .spacing(tokens::GAP_MD)

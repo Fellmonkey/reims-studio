@@ -278,6 +278,7 @@ fn area_section<'a>(
         }
         column(items).spacing(layout::GAP_XS).into()
     };
+    let content = t::list_tray(theme, content);
     shadcn_iced::collapsible::custom(header(false), header(true), content).into()
 }
 

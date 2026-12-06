@@ -27,10 +27,8 @@ use std::sync::atomic::Ordering;
 pub(crate) fn apply_catalog(studio: &mut Studio, result: Result<Vec<EngineRelease>, String>) {
     match result {
         Ok(engines) => {
-            studio.selected_engine = engines
-                .iter()
-                .position(|engine| engine.channel == studio.channel)
-                .or(if engines.is_empty() { None } else { Some(0) });
+            studio.selected_engine =
+                catalog::preferred_engine_index(&engines, &studio.portable_root, studio.channel);
             studio.catalog_state = CatalogState::Remote;
             studio.status = Notice::success(format!(
                 "Loaded {} engine build(s) from GitHub release.",
@@ -42,15 +40,15 @@ pub(crate) fn apply_catalog(studio: &mut Studio, result: Result<Vec<EngineReleas
             studio.engines = engines;
         }
         Err(error) => {
-            let fallback = catalog::load(&studio.portable_root.join("index.json"));
+            let fallback = catalog::load_channel(&studio.portable_root, studio.channel);
             match fallback {
                 Ok(list) => {
                     studio.engines = list;
-                    studio.selected_engine = if studio.engines.is_empty() {
-                        None
-                    } else {
-                        Some(0)
-                    };
+                    studio.selected_engine = catalog::preferred_engine_index(
+                        &studio.engines,
+                        &studio.portable_root,
+                        studio.channel,
+                    );
                     studio.catalog_state = CatalogState::Cached;
                     studio.status =
                         Notice::warning(format!("Offline — showing cached catalog. {error}"));

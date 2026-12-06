@@ -18,7 +18,7 @@
 //! [`crate::ui::tokens`].
 
 use iced::widget::canvas::{self, Canvas};
-use iced::widget::{Stack, container, text};
+use iced::widget::{Stack, button, container, text};
 use iced::{Background, Border, Length, Point, Rectangle, Theme, mouse};
 use shadcn_iced::button::{self as si_button, Size as ButtonSize};
 use shadcn_iced::prelude::Icon;
@@ -319,13 +319,29 @@ fn shortened(value: &str, limit: usize) -> String {
     text
 }
 
-/// Returns the footer: one muted status line and at most one compact badge.
+/// Returns the footer: one status line and at most one compact badge.
+///
+/// The status text carries the notice tone (error reads destructive, success
+/// reads primary) instead of always muted grey, so a failure and a success
+/// are distinguishable at a glance.
 pub fn feedback_line<'a>(
     theme: &Theme,
     status: &Notice,
     action: Option<&ActionFeedback>,
 ) -> Ui<'a> {
-    let mut items: Vec<Ui<'a>> = vec![muted(theme, shortened(&status.text, 72))];
+    let palette = tokens(theme).palette;
+    let tone_color = match status.tone {
+        Tone::Success => palette.primary,
+        Tone::Warning => palette.chart[1],
+        Tone::Error => palette.destructive,
+        Tone::Info => palette.muted_foreground,
+    };
+    let mut items: Vec<Ui<'a>> = vec![
+        text(shortened(&status.text, 72))
+            .size(13.0)
+            .color(tone_color)
+            .into(),
+    ];
     if let Some(action) = action {
         let tone = if action.ok {
             Tone::Success
@@ -498,6 +514,15 @@ pub fn icon_choice<'a>(
     hint(button, label)
 }
 
+/// Returns a destructive button that can be visibly disabled.
+pub fn destructive_enabled<'a>(label: &'static str, message: Option<crate::Message>) -> Ui<'a> {
+    si_button::button(label)
+        .variant(si_button::Variant::Destructive)
+        .on_press_maybe(message.clone())
+        .disabled(message.is_none())
+        .into()
+}
+
 /// Returns a monospaced command block on the muted surface.
 pub fn code<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
     let palette = tokens(theme).palette;
@@ -519,6 +544,84 @@ pub fn code<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
         ..container::Style::default()
     })
     .into()
+}
+
+/// Wraps list content in a muted tray: one step darker than the card in the
+/// light theme, one step lighter in the dark theme, so lists read as an
+/// inset surface instead of floating on the card background. Same surface
+/// family as [`code`] and the tab tray.
+pub fn list_tray<'a>(theme: &Theme, content: impl Into<Ui<'a>>) -> Ui<'a> {
+    let palette = tokens(theme).palette;
+    container(content)
+        .padding(8)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.muted)),
+            border: Border {
+                color: palette.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Blends two colors; 0.0 is `a`, 1.0 is `b`.
+///
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "color channels are clamped blends of valid colors"
+)]
+fn blend(a: iced::Color, b: iced::Color, t: f32) -> iced::Color {
+    let mix = |x: f32, y: f32| x + (y - x) * t;
+    iced::Color {
+        r: mix(a.r, b.r),
+        g: mix(a.g, b.g),
+        b: mix(a.b, b.b),
+        a: mix(a.a, b.a),
+    }
+}
+
+/// Returns a full-width selectable list row.
+///
+/// The selected row is a raised `card` plaquette on the muted tray (the
+/// active-tab pattern); hover is the half-step blend between tray and card,
+/// so hover never equals selected the way the library's
+/// Secondary/Ghost pair does when `muted == secondary`.
+pub fn selectable_row<'a>(
+    theme: &Theme,
+    selected: bool,
+    content: Ui<'a>,
+    on_press: crate::Message,
+) -> Ui<'a> {
+    let palette = tokens(theme).palette;
+    let hover = blend(palette.muted, palette.card, 0.5);
+    button(content)
+        .width(Length::Fill)
+        .padding(iced::Padding::new(6.0).left(10.0).right(10.0))
+        .on_press(on_press)
+        .style(move |_theme, status| {
+            let background = if selected {
+                Some(palette.card)
+            } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                Some(hover)
+            } else {
+                None
+            };
+            button::Style {
+                background: background.map(Background::Color),
+                text_color: palette.foreground,
+                border: Border {
+                    color: iced::Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: 6.0.into(),
+                },
+                shadow: iced::Shadow::default(),
+                ..button::Style::default()
+            }
+        })
+        .into()
 }
 
 /// Step progress bar for the setup flow.

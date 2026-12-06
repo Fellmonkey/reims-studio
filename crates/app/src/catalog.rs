@@ -1,7 +1,7 @@
 //! Reading and presenting the engine catalog shown in the launcher.
 
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -25,6 +25,88 @@ const MAX_INDEX_BYTES: usize = 1024 * 1024;
 pub fn load(path: &Path) -> Result<Vec<EngineRelease>, String> {
     let index: EngineIndex = load_json(path).map_err(|error| error.to_string())?;
     host_engines(index)
+}
+
+/// Cache file of one channel's index next to the portable executable.
+///
+/// Every channel keeps its own file (`index-<channel>.json`) so refreshing
+/// or switching channels never evicts another channel's catalog.
+pub(crate) fn cache_path(root: &Path, channel: Channel) -> PathBuf {
+    root.join(format!("index-{channel}.json"))
+}
+
+/// Loads one channel's cached catalog.
+///
+/// Falls back to the master channel's cache, then to the legacy single
+/// `index.json` written by older builds, so an upgrade keeps working
+/// offline before the first per-channel refresh.
+pub(crate) fn load_channel(root: &Path, channel: Channel) -> Result<Vec<EngineRelease>, String> {
+    let path = cache_path(root, channel);
+    if path.exists() {
+        return load(&path);
+    }
+    if channel != Channel::Master {
+        let master = cache_path(root, Channel::Master);
+        if master.exists() {
+            return load(&master);
+        }
+    }
+    load(&root.join("index.json"))
+}
+
+/// Loads every channel's cached catalog merged into one list, newest first.
+///
+/// # Errors
+///
+/// Returns the first per-channel error when at least one per-channel cache
+/// file exists but is unreadable; without any per-channel file it behaves
+/// like [`load_channel`] for master (including the legacy fallback).
+pub(crate) fn load_all_channels(root: &Path) -> Result<Vec<EngineRelease>, String> {
+    let mut merged: Vec<EngineRelease> = Vec::new();
+    let mut seen_any_file = false;
+    for channel in [Channel::Master, Channel::Development, Channel::Patched] {
+        let path = cache_path(root, channel);
+        if path.exists() {
+            seen_any_file = true;
+            merged.extend(load(&path)?);
+        }
+    }
+    if !seen_any_file {
+        return load_channel(root, Channel::Master);
+    }
+    merged.sort_by(|a, b| match (&b.built_at, &a.built_at) {
+        (Some(x), Some(y)) => x.cmp(y),
+        _ => b.engine_id.cmp(&a.engine_id),
+    });
+    Ok(merged)
+}
+
+/// Loads the raw catalog index the headless check should validate against:
+/// the preferred channel's cache, then any other channel's, then the legacy
+/// single-file cache. The recorded engine may belong to a channel other
+/// than the settings channel, so the first readable index wins.
+///
+/// # Errors
+///
+/// Returns the preferred channel's load error when no cache file is readable.
+pub(crate) fn load_index_any(root: &Path, channel: Channel) -> Result<EngineIndex, String> {
+    let mut candidates = vec![cache_path(root, channel)];
+    for other in [Channel::Master, Channel::Development, Channel::Patched] {
+        let path = cache_path(root, other);
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+    candidates.push(root.join("index.json"));
+    let mut first_error = String::new();
+    for path in &candidates {
+        match load_json::<EngineIndex>(path) {
+            Ok(index) => return Ok(index),
+            Err(error) if first_error.is_empty() => first_error = error.to_string(),
+            Err(_) => {}
+        }
+    }
+    Err(first_error)
 }
 
 /// Returns true when an engine bundle is present with a matching manifest.
@@ -101,23 +183,31 @@ pub(crate) fn resolve_engine_id(
 /// Returns a network, size or contract error; callers fall back to [`load`].
 pub fn fetch(root: &Path, channel: Channel) -> Result<Vec<EngineRelease>, String> {
     let url = index_url(channel);
-    let raw = match crate::http::get_with_retry(&url, crate::constants::INDEX_TIMEOUT) {
-        Ok(raw) => raw,
+    let (raw, actual_channel) = match crate::http::get_with_retry(
+        &url,
+        crate::constants::INDEX_TIMEOUT,
+    ) {
+        Ok(raw) => (raw, channel),
         Err(error) => match master_fallback(channel, &error) {
             Some(fallback) => {
-                crate::http::get_with_retry(&fallback, crate::constants::INDEX_TIMEOUT).map_err(
-                    |fallback_error| {
-                        format!(
-                            "{channel} catalog unavailable ({error}); {fallback} also failed: {fallback_error}"
-                        )
-                    },
-                )?
+                let raw = crate::http::get_with_retry(
+                    &fallback,
+                    crate::constants::INDEX_TIMEOUT,
+                )
+                .map_err(|fallback_error| {
+                    format!(
+                        "{channel} catalog unavailable ({error}); {fallback} also failed: {fallback_error}"
+                    )
+                })?;
+                (raw, Channel::Master)
             }
             None => return Err(format!("{url}: {error}")),
         },
     };
     let index = parse_index(&raw)?;
-    cache(root, raw.as_bytes())?;
+    // Cache under the channel actually fetched: a master fallback must not
+    // overwrite (or masquerade as) the requested channel's cache file.
+    cache(root, actual_channel, raw.as_bytes())?;
     host_engines(index)
 }
 
@@ -140,10 +230,11 @@ fn index_url(channel: Channel) -> String {
     format!("{INDEX_BASE}/engines-{channel}/index.json")
 }
 
-/// Writes the downloaded index to the portable folder atomically.
-fn cache(root: &Path, raw: &[u8]) -> Result<(), String> {
+/// Writes the downloaded index to the portable folder atomically, under the
+/// channel it was fetched from.
+fn cache(root: &Path, channel: Channel, raw: &[u8]) -> Result<(), String> {
     std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
-    fsutil::write_atomic(&root.join("index.json"), raw).map_err(|error| error.to_string())
+    fsutil::write_atomic(&cache_path(root, channel), raw).map_err(|error| error.to_string())
 }
 
 /// Downloads, verifies and unpacks an engine archive into the portable folder.
@@ -300,21 +391,32 @@ pub fn parse_changelog(raw: &str) -> Vec<CommitEntry> {
     entries
 }
 
-/// Returns the prepared AI summary at the top of a generated changelog.
+/// Returns the prepared AI summary of a generated changelog, if it has one.
 ///
-/// The rest of the file is `## sha · date` sections, which the accordion
-/// renders separately; the summary must stay above them.
+/// Only an explicit `### Summary` section above the first `## ` commit
+/// heading counts. The generated header (`Generated:`, `Build:`, …) is not
+/// a summary, and neither is its absence — both used to leak the header
+/// into the UI under an "AI summary" badge.
 pub fn changelog_summary(raw: &str) -> Option<String> {
-    let head = raw.split("\n## ").next().unwrap_or(raw);
-    let text = head
-        .lines()
-        .filter(|line| {
-            let line = line.trim();
-            !line.is_empty() && !line.starts_with('#') && !line.starts_with("Range:")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    (!text.trim().is_empty()).then(|| text.trim().to_owned())
+    let mut summary: Vec<&str> = Vec::new();
+    let mut inside = false;
+    for line in raw.lines() {
+        if line.starts_with("## ") {
+            break;
+        }
+        if line.trim() == "### Summary" {
+            inside = true;
+            continue;
+        }
+        if inside {
+            summary.push(line);
+        }
+    }
+    if !inside {
+        return None;
+    }
+    let text = summary.join("\n").trim().to_owned();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Returns the release page for an engine's download URL.
@@ -380,9 +482,39 @@ mod tests {
         let raw = "# Engine build — AI summary\n\nRange: `a` → HEAD\n\n### Summary\n\nOne big change.\n\nMore detail.\n\n## abc1234 · 2026-11-28\n\n### A commit\n\nBody.\n";
         assert_eq!(
             changelog_summary(raw),
-            Some(String::from("One big change.\nMore detail."))
+            Some(String::from("One big change.\n\nMore detail."))
         );
         assert_eq!(parse_changelog(raw).len(), 1);
+    }
+
+    #[test]
+    fn generated_header_is_not_a_summary() {
+        // The automatic generator's header must not leak into the summary
+        // box: without an explicit ### Summary section there is none.
+        let raw = "# Engine changelog\nGenerated: 2026-11-28T00:00:00+00:00\nBuild: 20261128T000000Z\nRange: a..b\nRepository: owner/repo\n\n_Engine commits since abc123_\n\n## abc123 · 2026-11-27T12:00:00Z\n### Fix\n";
+        assert_eq!(changelog_summary(raw), None);
+        // Summary after the first commit section does not count either.
+        let late = format!("{raw}\n### Summary\n\nToo late.\n");
+        assert_eq!(changelog_summary(&late), None);
+        // An empty range with only the no-commits line has no summary.
+        assert_eq!(
+            changelog_summary("# Engine changelog\n\nNo engine commits in this range.\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn channel_caches_are_separate_files() {
+        assert_eq!(
+            crate::catalog::cache_path(Path::new("/portable"), Channel::Master)
+                .file_name()
+                .expect("file name"),
+            "index-master.json"
+        );
+        assert!(
+            crate::catalog::cache_path(Path::new("/portable"), Channel::Patched)
+                .ends_with("index-patched.json")
+        );
     }
 
     #[test]
@@ -417,7 +549,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let engines = fetch(directory.path(), Channel::Master).expect("fetch release index");
         assert!(!engines.is_empty());
-        assert!(directory.path().join("index.json").exists());
+        assert!(directory.path().join("index-master.json").exists());
     }
 
     #[test]

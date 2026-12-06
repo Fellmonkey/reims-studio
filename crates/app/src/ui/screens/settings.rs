@@ -355,7 +355,12 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         "Host tuning",
         "Optional system changes",
         "Elevation required",
-        column(fix_items).spacing(tokens::GAP_MD).into(),
+        t::list_tray(
+            theme,
+            column(fix_items)
+                .spacing(tokens::GAP_MD)
+                .width(Length::Fill),
+        ),
     )
 }
 

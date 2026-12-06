@@ -284,25 +284,26 @@ pub(crate) fn boot_from(
     if let Some(notice) = &settings_notice {
         logs.push(notice.text.clone());
     }
-    let (engines, catalog_state, status) = match catalog::load(&portable_root.join("index.json")) {
-        Ok(list) => {
-            logs.push(format!("{} engine build(s) available locally", list.len()));
-            let state = if list.is_empty() {
-                CatalogState::Empty
-            } else {
-                CatalogState::Cached
-            };
-            (list, state, Notice::info("Local engine catalog loaded."))
-        }
-        Err(error) => {
-            logs.push(format!("local catalog unavailable: {error}"));
-            (
-                Vec::new(),
-                CatalogState::Empty,
-                Notice::info("No local catalog yet. Choose an engine to download it."),
-            )
-        }
-    };
+    let (engines, catalog_state, status) =
+        match catalog::load_channel(&portable_root, settings.channel) {
+            Ok(list) => {
+                logs.push(format!("{} engine build(s) available locally", list.len()));
+                let state = if list.is_empty() {
+                    CatalogState::Empty
+                } else {
+                    CatalogState::Cached
+                };
+                (list, state, Notice::info("Local engine catalog loaded."))
+            }
+            Err(error) => {
+                logs.push(format!("local catalog unavailable: {error}"));
+                (
+                    Vec::new(),
+                    CatalogState::Empty,
+                    Notice::info("No local catalog yet. Choose an engine to download it."),
+                )
+            }
+        };
     // Prefer a build whose bundle is already unpacked so the first launch
     // starts with a usable engine when one is present on disk.
     let selected_engine =

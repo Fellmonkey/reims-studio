@@ -65,7 +65,7 @@ pub(crate) fn frame<'a>(studio: &'a Studio, theme: &Theme, content: Ui<'a>) -> U
         .spacing(tokens::GAP_MD)
         .align_y(iced::Alignment::Center),
         theme::divider(),
-        row![rail(studio.stage), content]
+        row![rail(theme, studio.stage), content]
             .spacing(tokens::GAP_XL)
             .height(Length::Fill),
         theme::divider(),
@@ -83,41 +83,42 @@ pub(crate) fn frame<'a>(studio: &'a Studio, theme: &Theme, content: Ui<'a>) -> U
 }
 
 /// Renders the navigation rail, highlighting the entry of `current`.
-fn rail<'a>(current: Page) -> Ui<'a> {
-    let mut items: Vec<Ui<'a>> = NAV
+fn rail<'a>(theme: &Theme, current: Page) -> Ui<'a> {
+    let nav: Vec<Ui<'a>> = NAV
         .iter()
-        .map(|item| rail_button(item, item.page == Some(current)))
+        .map(|item| rail_button(theme, item, item.page == Some(current)))
         .collect();
     // Exit sits at the bottom, apart from navigation, so a mis-click cannot
     // close the launcher while reaching for a page.
-    items.push(Space::new().height(Length::Fill).into());
-    items.push(exit_button());
-    column(items)
-        .spacing(tokens::GAP_XS)
-        .width(Length::Fixed(tokens::RAIL_W))
-        .height(Length::Fill)
-        .into()
+    column![
+        theme::list_tray(
+            theme,
+            column(nav).spacing(tokens::GAP_XS).width(Length::Fill)
+        ),
+        Space::new().height(Length::Fill),
+        exit_button(),
+    ]
+    .spacing(tokens::GAP_XS)
+    .width(Length::Fixed(tokens::RAIL_W))
+    .height(Length::Fill)
+    .into()
 }
 
-fn rail_button<'a>(item: &NavItem, active: bool) -> Ui<'a> {
+fn rail_button<'a>(theme: &Theme, item: &NavItem, active: bool) -> Ui<'a> {
     let glyph: Ui<'a> = match Icon::from_name(item.icon) {
         Some(icon) => icon.sized(16).into(),
         None => text(item.label).size(12.0).into(),
     };
-    let label = text(item.label).size(13.0);
-    si_button::Button::new(
+    let label = text(item.label).size(13.0).width(Length::Fill);
+    theme::selectable_row(
+        theme,
+        active,
         row![glyph, label]
             .spacing(tokens::GAP_SM)
-            .width(Length::Fill),
+            .width(Length::Fill)
+            .into(),
+        item.action.clone(),
     )
-    .variant(if active {
-        si_button::Variant::Secondary
-    } else {
-        si_button::Variant::Ghost
-    })
-    .width(Length::Fill)
-    .on_press(item.action.clone())
-    .into()
 }
 
 fn exit_button<'a>() -> Ui<'a> {

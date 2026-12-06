@@ -282,7 +282,7 @@ fn settings(root: &Path) -> Result<StudioSettings, String> {
 /// catalog build on the settings channel (mirrors the GUI boot order). A
 /// recorded engine resolves even when the cached catalog cannot be read.
 fn resolve_engine(root: &Path, channel: Channel) -> Option<String> {
-    let engines = crate::catalog::load(&root.join("index.json")).unwrap_or_default();
+    let engines = crate::catalog::load_channel(root, channel).unwrap_or_default();
     crate::catalog::resolve_engine_id(root, channel, &engines)
 }
 

@@ -3,7 +3,7 @@
 use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::{format, tokens, widgets};
+use crate::ui::{format, tokens};
 use crate::{Message, Studio};
 use iced::Theme;
 use iced::widget::column;
@@ -91,11 +91,14 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 theme,
                 "To enable clipboard sync, once macOS boots, in Terminal:"
             ),
-            widgets::code_block(format!(
-                "curl -fsS http://{}:{}/bootstrap | sh",
-                crate::constants::SLIRP_GATEWAY,
-                studio.form.bridge_port
-            )),
+            t::code(
+                theme,
+                format!(
+                    "curl -fsS http://{}:{}/bootstrap | sh",
+                    crate::constants::SLIRP_GATEWAY,
+                    studio.form.bridge_port
+                ),
+            ),
         ]
         .spacing(tokens::GAP_MD)
         .into(),

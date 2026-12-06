@@ -71,13 +71,14 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
         load_toml(&portable_root.join("settings.toml")).map_err(|error| error.to_string())?;
     settings.validate().map_err(|error| error.to_string())?;
 
-    let index: EngineIndex =
-        load_json(&portable_root.join("index.json")).map_err(|error| error.to_string())?;
+    let index: EngineIndex = crate::catalog::load_index_any(portable_root, settings.channel)
+        .map_err(|error| error.to_string())?;
     index.validate().map_err(|error| error.to_string())?;
 
-    // The VM's recorded engine is authoritative: the single cached index.json
-    // only holds the last-refreshed channel, so selecting from it by the
-    // settings channel fails after a channel refresh or an engine switch.
+    // The VM's recorded engine is authoritative: catalog indexes are cached
+    // per channel, so the settings channel's index alone may not contain the
+    // recorded build after a channel refresh or an engine switch.
+    // `load_index_any` therefore searches every channel's cache.
     let recorded = crate::catalog::recorded_engine_id(portable_root, reims_engine_mgr::DEFAULT_VM);
     let release = match &recorded {
         Some(engine_id) => index
@@ -88,7 +89,7 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     };
     let Some(engine_id) = recorded.or_else(|| release.map(|r| r.engine_id.clone())) else {
         return Err(format!(
-            "no {} engine for {} in index.json",
+            "no {} engine for {} in catalog index",
             settings.channel,
             HostOs::current()
         ));
@@ -139,7 +140,7 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     if mode.requires_archive() {
         let Some(release) = release else {
             return Err(String::from(
-                "install check needs the engine entry from index.json",
+                "install check needs the engine entry from the catalog index",
             ));
         };
         let archive = portable_root
