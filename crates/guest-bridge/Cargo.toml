@@ -1,6 +1,6 @@
 [package]
 name = "reims-guest-bridge"
-version = "0.1.1"
+version = "0.2.0"
 description = "Authenticated HTTP file portal and clipboard sync on the SLIRP gateway"
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,7 @@ name = "reims-guest-bridge"
 path = "src/bin/bridge.rs"
 
 [dependencies]
-reims-core = { version = "0.1.1", path = "../core" }
+reims-core = { version = "0.2.0", path = "../core" }
 tokio.workspace = true
 thiserror.workspace = true
 

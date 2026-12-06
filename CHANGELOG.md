@@ -20,6 +20,8 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
 ### Added
 
 - Disk snapshots from the Snapshots card: list (newest first), create, restore

@@ -1,6 +1,6 @@
 [package]
 name = "reims-studio"
-version = "0.1.1"
+version = "0.2.0"
 description = "Portable launcher GUI for Reims Studio"
 edition.workspace = true
 rust-version.workspace = true
@@ -11,10 +11,10 @@ repository.workspace = true
 iced = { version = "0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "canvas", "tokio", "thread-pool", "linux-theme-detection", "x11", "wayland", "advanced", "svg", "image"] }
 # Pinned to the unreleased upstream fix commit until 0.3.2 is published.
 shadcn-iced = { git = "https://github.com/r4ai/shadcn-iced", rev = "fab3dfe5383c4992558b08b28f689fd42c994807", version = "0.3.1" }
-reims-core = { version = "0.1.1", path = "../core" }
-reims-platform = { version = "0.1.1", path = "../platform" }
-reims-engine-mgr = { version = "0.1.1", path = "../engine-mgr" }
-reims-guest-bridge = { version = "0.1.1", path = "../guest-bridge" }
+reims-core = { version = "0.2.0", path = "../core" }
+reims-platform = { version = "0.2.0", path = "../platform" }
+reims-engine-mgr = { version = "0.2.0", path = "../engine-mgr" }
+reims-guest-bridge = { version = "0.2.0", path = "../guest-bridge" }
 rand.workspace = true
 toml.workspace = true
 ureq.workspace = true
@@ -40,7 +40,7 @@ uds_windows = "1.2.1"
 
 [dev-dependencies]
 tempfile.workspace = true
-reims-testkit = { version = "0.1.1", path = "../testkit" }
+reims-testkit = { version = "0.2.0", path = "../testkit" }
 resvg = "0.45.1"
 usvg = "0.45.1"
 
