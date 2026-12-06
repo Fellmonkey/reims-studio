@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Guest scripts run under zsh on macOS: CRLF from a Windows checkout breaks them.
+guest-agent/*.sh text eol=lf
+guest-agent/*.plist text eol=lf

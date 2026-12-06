@@ -515,8 +515,15 @@ pub(crate) const GUEST_AGENT_SCRIPT: &str = include_str!("../../../guest-agent/c
 pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult<()> {
     let share = root.join("share");
     std::fs::create_dir_all(&share).map_err(AppError::io)?;
-    let agent = GUEST_AGENT_SCRIPT.replace("REPLACE_WITH_SLIRP_GATEWAY", constants::SLIRP_GATEWAY);
+    // The guest runs these with zsh/launchd, which choke on CRLF: a Windows
+    // checkout (or `text=auto`) would otherwise embed CRs via include_str.
+    let agent = GUEST_AGENT_SCRIPT
+        .replace("REPLACE_WITH_SLIRP_GATEWAY", constants::SLIRP_GATEWAY)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let plist = GUEST_AGENT_PLIST
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
         .replace("REPLACE_WITH_GENERATED_TOKEN", token.trim())
         .replace(
             &format!("<string>{}</string>", constants::DEFAULT_BRIDGE_PORT),
@@ -527,10 +534,11 @@ pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -
          set -eu\n\
          base=http://{}:{}\n\
          token={}\n\
-         mkdir -p \"$HOME/Library/LaunchAgents\" /usr/local/bin\n\
-         curl -fsS -H \"Authorization: Bearer $token\" \"$base/files/clip-agent.sh\" -o /usr/local/bin/reims-clip-agent.sh\n\
-         chmod +x /usr/local/bin/reims-clip-agent.sh\n\
+         mkdir -p \"$HOME/Library/LaunchAgents\" \"$HOME/.local/bin\"\n\
+         curl -fsS -H \"Authorization: Bearer $token\" \"$base/files/clip-agent.sh\" -o \"$HOME/.local/bin/reims-clip-agent.sh\"\n\
+         chmod +x \"$HOME/.local/bin/reims-clip-agent.sh\"\n\
          curl -fsS -H \"Authorization: Bearer $token\" \"$base/files/reims-clip-agent.plist\" -o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         sed -i '' \"s|/usr/local/bin/reims-clip-agent.sh|$HOME/.local/bin/reims-clip-agent.sh|\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
          launchctl unload \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\" 2>/dev/null || true\n\
          launchctl load \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
          echo 'Reims clipboard agent installed.'\n",

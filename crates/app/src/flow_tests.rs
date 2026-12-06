@@ -331,12 +331,23 @@ fn guest_scripts_use_the_qemu_default_gateway() {
     let share = directory.path().join("share");
     let install = std::fs::read_to_string(share.join("install.sh")).expect("install.sh");
     let agent = std::fs::read_to_string(share.join("clip-agent.sh")).expect("clip-agent.sh");
+    let plist =
+        std::fs::read_to_string(share.join("reims-clip-agent.plist")).expect("plist");
+    // Guest shells choke on CR: a Windows checkout must not leak CRLF through.
+    assert!(!install.contains('\r'));
+    assert!(!agent.contains('\r'));
+    assert!(!plist.contains('\r'));
     assert!(install.contains("http://10.0.2.2:8080"));
     assert!(agent.contains(":-10.0.2.2}"));
     assert!(agent.contains("/dav\""));
     assert!(!install.contains("10.222.0.2"));
     assert!(!agent.contains("10.222.0.2"));
     assert!(!agent.contains("REPLACE_WITH_SLIRP_GATEWAY"));
+    // /usr/local/bin is not writable for a standard macOS user: the agent
+    // installs into the home directory and the plist is rewritten to match.
+    assert!(install.contains("-o \"$HOME/.local/bin/reims-clip-agent.sh\""));
+    assert!(install.contains("sed -i '' \"s|/usr/local/bin/reims-clip-agent.sh|$HOME/.local/bin/reims-clip-agent.sh|\""));
+    assert!(!install.contains("-o /usr/local/bin"));
 }
 
 #[test]
