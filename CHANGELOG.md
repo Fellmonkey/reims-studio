@@ -42,6 +42,8 @@ All notable changes to Reims Studio are recorded here. The format follows
   and `--portable`. A running GUI serves commands over a per-portable-folder
   named pipe (single-instance handoff: a second launch focuses the window);
   without an instance, commands run in-process.
+- CLI input sugar for guest automation: `key <chord>`, `type <text>`,
+  `click <x> <y>` and `mouse <x> <y>` over QMP `send-key`/`input-send-event`.
 - GitHub release autoupdate: startup and periodic checks, a floating progress
   card with ring, percent and speed, SHA256SUMS-verified download and a
   helper-script executable swap, with a Settings kill-switch.

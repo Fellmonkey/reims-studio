@@ -151,7 +151,19 @@ fn split_command(mut positionals: Vec<String>) -> (Vec<String>, Vec<String>) {
         usize::from(positionals.len() >= 2) + 1
     } else if matches!(
         first,
-        "version" | "doctor" | "compact" | "shot" | "qmp" | "focus" | "help" | "--help" | "-h"
+        "version"
+            | "doctor"
+            | "compact"
+            | "shot"
+            | "qmp"
+            | "key"
+            | "type"
+            | "click"
+            | "mouse"
+            | "focus"
+            | "help"
+            | "--help"
+            | "-h"
     ) {
         1
     } else {
@@ -191,6 +203,10 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["compact"] | ["disk", "compact"] => compact_outcome(root),
         ["shot", ..] => shot_outcome(root, args),
         ["qmp", ..] => qmp_outcome(root, args),
+        ["key", ..] => key_outcome(root, args),
+        ["type", ..] => type_outcome(root, args),
+        ["click", ..] => pointer_outcome(root, args, true),
+        ["mouse", ..] => pointer_outcome(root, args, false),
         ["update", "check"] => update_check_outcome(),
         ["focus"] => {
             CmdOutcome::fail("focus only works against a running instance (start the GUI first)")
@@ -219,6 +235,10 @@ Usage: reims-studio --cli [--json] [--yes] [--portable <dir>] <command>
   compact                 rewrite the disk without freed clusters
   shot <path.png>         QMP screendump of the running VM saved as PNG
   qmp <json>              send one raw QMP command line and print the reply
+  key <chord>             send a key chord (esc, ctrl+alt+delete), repeatable
+  type <text>             type text into the guest, key by key
+  click <x> <y>           absolute pointer press/release at (x, y)
+  mouse <x> <y>           absolute pointer move to (x, y)
   update check            report whether a newer GitHub release exists
 
 Without --cli the GUI opens; a second launch focuses the running instance
@@ -233,7 +253,8 @@ fn help_outcome() -> CmdOutcome {
                 "vm status", "vm start", "vm stop", "vm suspend", "vm resume",
                 "vm discard-suspend", "installer eject", "installer attach",
                 "snapshot list", "snapshot create", "snapshot restore",
-                "snapshot delete", "compact", "shot", "qmp", "update check"
+                "snapshot delete", "compact", "shot", "qmp", "key", "type", "click",
+                "mouse", "update check"
             ]
         }),
         HELP.to_owned(),
@@ -811,6 +832,27 @@ fn shot_outcome(root: &Path, args: &[String]) -> CmdOutcome {
     }
 }
 
+/// One QMP round-trip against the running VM. Requires a readable settings
+/// file up front so misuse (wrong portable root) fails before touching QEMU;
+/// the socket path itself does not need the port.
+fn qmp_roundtrip(root: &Path, command: &Value) -> Result<Value, String> {
+    let _settings = settings(root)?;
+    let socket =
+        crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM).join("qmp.sock");
+    let mut reader = crate::screen::connect_unix(&socket, std::time::Duration::from_secs(5))?;
+    crate::screen::send(&mut reader, command)?;
+    crate::screen::read_reply(&mut reader)
+}
+
+/// Sends one command, turning a QMP `error` reply into a failure.
+fn qmp_send(root: &Path, command: &Value) -> Result<(), String> {
+    let reply = qmp_roundtrip(root, command)?;
+    if let Some(error) = reply.get("error") {
+        return Err(format!("QMP error: {error}"));
+    }
+    Ok(())
+}
+
 fn qmp_outcome(root: &Path, args: &[String]) -> CmdOutcome {
     if args.is_empty() {
         return CmdOutcome::usage(
@@ -822,28 +864,206 @@ fn qmp_outcome(root: &Path, args: &[String]) -> CmdOutcome {
         Ok(value) => value,
         Err(error) => return CmdOutcome::usage(format!("invalid JSON command: {error}")),
     };
-    // Require a readable settings file up front so misuse fails before
-    // touching QEMU; the socket path itself does not need the port.
-    let _settings = match settings(root) {
-        Ok(settings) => settings,
-        Err(error) => return CmdOutcome::fail(error),
-    };
-    let socket =
-        crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM).join("qmp.sock");
-    let mut reader = match crate::screen::connect_unix(&socket, std::time::Duration::from_secs(5)) {
-        Ok(reader) => reader,
-        Err(error) => return CmdOutcome::fail(error),
-    };
-    if let Err(error) = crate::screen::send(&mut reader, &command) {
-        return CmdOutcome::fail(error);
-    }
-    match crate::screen::read_reply(&mut reader) {
+    match qmp_roundtrip(root, &command) {
         Ok(reply) => CmdOutcome::ok(
             reply.clone(),
             serde_json::to_string_pretty(&reply).unwrap_or_default(),
         ),
         Err(error) => CmdOutcome::fail(error),
     }
+}
+
+/// Parses one key chord (`ctrl+alt+delete`) into a QMP `send-key` command.
+/// A few friendly aliases map to their QKeyCode names; anything else is
+/// passed through for QEMU to judge.
+fn key_chord_command(chord: &str) -> Result<Value, String> {
+    let mut keys = Vec::new();
+    for part in chord.split('+') {
+        if part.is_empty() {
+            return Err(format!("empty key in chord '{chord}'"));
+        }
+        let qcode = match part {
+            "enter" | "return" => "ret",
+            "escape" => "esc",
+            "space" => "spc",
+            other => other,
+        };
+        keys.push(json!({ "type": "qcode", "data": qcode }));
+    }
+    Ok(json!({
+        "execute": "send-key",
+        "arguments": { "keys": keys },
+    }))
+}
+
+fn key_outcome(root: &Path, args: &[String]) -> CmdOutcome {
+    if args.is_empty() {
+        return CmdOutcome::usage("key requires a key chord, e.g.: key esc | key ctrl+alt+delete");
+    }
+    let mut commands = Vec::new();
+    for chord in args {
+        match key_chord_command(chord) {
+            Ok(command) => commands.push(command),
+            Err(error) => return CmdOutcome::usage(error),
+        }
+    }
+    for command in &commands {
+        if let Err(error) = qmp_send(root, command) {
+            return CmdOutcome::fail(error);
+        }
+    }
+    CmdOutcome::ok(
+        json!({ "keys_sent": commands.len() }),
+        format!("Sent {} key chord(s).", commands.len()),
+    )
+}
+
+/// QKeyCode names for `a`-`z` and `0`-`9`, so characters map without leaking.
+static LETTERS: &str = "abcdefghijklmnopqrstuvwxyz";
+static DIGITS: &str = "0123456789";
+
+/// The QKeyCode(s) for one character: lowercase and digits plain, uppercase
+/// and shifted punctuation as shift+key. `None` when the character has no key.
+fn char_qcodes(character: char) -> Option<Vec<&'static str>> {
+    let (modified, base): (bool, &'static str) = match character {
+        'a'..='z' => {
+            let index = character as usize - 'a' as usize;
+            (false, &LETTERS[index..index + 1])
+        }
+        'A'..='Z' => {
+            let index = character as usize - 'A' as usize;
+            (true, &LETTERS[index..index + 1])
+        }
+        '0'..='9' => {
+            let index = character as usize - '0' as usize;
+            (false, &DIGITS[index..index + 1])
+        }
+        ' ' => (false, "spc"),
+        '\n' | '\r' => (false, "ret"),
+        '\t' => (false, "tab"),
+        '-' => (false, "minus"),
+        '=' => (false, "equal"),
+        '[' => (false, "bracket_left"),
+        ']' => (false, "bracket_right"),
+        ';' => (false, "semicolon"),
+        '\'' => (false, "apostrophe"),
+        '`' => (false, "grave_accent"),
+        '\\' => (false, "backslash"),
+        ',' => (false, "comma"),
+        '.' => (false, "dot"),
+        '/' => (false, "slash"),
+        '!' => (true, "1"),
+        '@' => (true, "2"),
+        '#' => (true, "3"),
+        '$' => (true, "4"),
+        '%' => (true, "5"),
+        '^' => (true, "6"),
+        '&' => (true, "7"),
+        '*' => (true, "8"),
+        '(' => (true, "9"),
+        ')' => (true, "0"),
+        '_' => (true, "minus"),
+        '+' => (true, "equal"),
+        '{' => (true, "bracket_left"),
+        '}' => (true, "bracket_right"),
+        ':' => (true, "semicolon"),
+        '"' => (true, "apostrophe"),
+        '~' => (true, "grave_accent"),
+        '|' => (true, "backslash"),
+        '<' => (true, "comma"),
+        '>' => (true, "dot"),
+        '?' => (true, "slash"),
+        _ => return None,
+    };
+    let mut keys = Vec::new();
+    if modified {
+        keys.push("shift");
+    }
+    keys.push(base);
+    Some(keys)
+}
+
+/// Builds one `send-key` command per character of `text`.
+fn type_commands(text: &str) -> Result<Vec<Value>, String> {
+    let mut commands = Vec::new();
+    for character in text.chars() {
+        let Some(qcodes) = char_qcodes(character) else {
+            return Err(format!(
+                "no key for character '{character}' (U+{:04X})",
+                character as u32
+            ));
+        };
+        commands.push(json!({
+            "execute": "send-key",
+            "arguments": {
+                "keys": qcodes
+                    .iter()
+                    .map(|qcode| json!({ "type": "qcode", "data": qcode }))
+                    .collect::<Vec<_>>(),
+            },
+        }));
+    }
+    Ok(commands)
+}
+
+fn type_outcome(root: &Path, args: &[String]) -> CmdOutcome {
+    if args.is_empty() {
+        return CmdOutcome::usage("type requires text, e.g.: type hello");
+    }
+    let text = args.join(" ");
+    let commands = match type_commands(&text) {
+        Ok(commands) => commands,
+        Err(error) => return CmdOutcome::usage(error),
+    };
+    for command in &commands {
+        if let Err(error) = qmp_send(root, command) {
+            return CmdOutcome::fail(error);
+        }
+    }
+    CmdOutcome::ok(
+        json!({ "chars_sent": text.chars().count() }),
+        format!("Typed {} character(s).", text.chars().count()),
+    )
+}
+
+/// Builds the `input-send-event` command for an absolute move, plus a left
+/// press/release pair when `click` is set. Coordinates are device units (the
+/// tablet's absolute range) and pass through untouched.
+fn pointer_command(x: u64, y: u64, click: bool) -> Value {
+    let mut events = vec![
+        json!({ "type": "abs", "data": { "axis": "x", "value": x } }),
+        json!({ "type": "abs", "data": { "axis": "y", "value": y } }),
+    ];
+    if click {
+        events.push(json!({ "type": "btn", "data": { "button": "left", "down": true } }));
+        events.push(json!({ "type": "btn", "data": { "button": "left", "down": false } }));
+    }
+    json!({
+        "execute": "input-send-event",
+        "arguments": { "events": events },
+    })
+}
+
+fn pointer_outcome(root: &Path, args: &[String], click: bool) -> CmdOutcome {
+    let name = if click { "click" } else { "mouse" };
+    let (Some(x), Some(y)) = (args.first(), args.get(1)) else {
+        return CmdOutcome::usage(format!("{name} requires coordinates: {name} <x> <y>"));
+    };
+    let (Ok(x), Ok(y)) = (x.parse::<u64>(), y.parse::<u64>()) else {
+        return CmdOutcome::usage(format!(
+            "{name} coordinates must be non-negative integers: {name} <x> <y>"
+        ));
+    };
+    if let Err(error) = qmp_send(root, &pointer_command(x, y, click)) {
+        return CmdOutcome::fail(error);
+    }
+    CmdOutcome::ok(
+        json!({ "x": x, "y": y, "clicked": click }),
+        format!(
+            "Pointer {} ({x}, {y}).",
+            if click { "clicked at" } else { "moved to" }
+        ),
+    )
 }
 
 fn update_check_outcome() -> CmdOutcome {
@@ -961,5 +1181,92 @@ mod tests {
         assert_eq!(outcome.code, 0);
         assert_eq!(outcome.data["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(outcome.data["channel"], "master");
+    }
+
+    #[test]
+    fn input_sugar_words_split_as_one_word_commands() {
+        let (_, path, args, _) = parse_cli(&[String::from("key"), String::from("ctrl+alt+delete")]);
+        assert_eq!(path, ["key"]);
+        assert_eq!(args, ["ctrl+alt+delete"]);
+
+        let (_, path, args, _) = parse_cli(&[
+            String::from("type"),
+            String::from("hello"),
+            String::from("world"),
+        ]);
+        assert_eq!(path, ["type"]);
+        assert_eq!(args, ["hello", "world"]);
+
+        let (_, path, args, _) = parse_cli(&[
+            String::from("click"),
+            String::from("10"),
+            String::from("20"),
+        ]);
+        assert_eq!(path, ["click"]);
+        assert_eq!(args, ["10", "20"]);
+    }
+
+    #[test]
+    fn type_maps_characters_to_key_chords() {
+        let commands = type_commands("aB1 !").expect("mappable text");
+        assert_eq!(commands.len(), 5);
+        let keys = |index: usize| -> Vec<String> {
+            commands[index]["arguments"]["keys"]
+                .as_array()
+                .expect("keys")
+                .iter()
+                .map(|key| key["data"].as_str().expect("qcode").to_owned())
+                .collect()
+        };
+        assert_eq!(keys(0), ["a"]);
+        assert_eq!(keys(1), ["shift", "b"]);
+        assert_eq!(keys(2), ["1"]);
+        assert_eq!(keys(3), ["spc"]);
+        assert_eq!(keys(4), ["shift", "1"]);
+        let error = type_commands("ok€").expect_err("unmappable character");
+        assert!(error.contains('€'), "{error}");
+    }
+
+    #[test]
+    fn key_chord_parses_aliases_and_rejects_empty_parts() {
+        let command = key_chord_command("ctrl+enter").expect("chord");
+        let keys: Vec<&str> = command["arguments"]["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .map(|key| key["data"].as_str().expect("qcode"))
+            .collect();
+        assert_eq!(keys, ["ctrl", "ret"]);
+        assert!(key_chord_command("ctrl++alt").is_err());
+    }
+
+    #[test]
+    fn pointer_command_builds_move_and_click_events() {
+        let click = pointer_command(10, 20, true);
+        let events = click["arguments"]["events"].as_array().expect("events");
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["data"]["axis"], "x");
+        assert_eq!(events[1]["data"]["value"], 20);
+        assert_eq!(events[2]["data"]["down"], true);
+        let motion = pointer_command(10, 20, false);
+        assert_eq!(
+            motion["arguments"]["events"]
+                .as_array()
+                .expect("events")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn key_without_chord_is_a_usage_error() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let outcome = execute(
+            directory.path(),
+            &["key".to_owned()],
+            &[],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 2);
     }
 }
