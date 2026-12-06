@@ -79,7 +79,7 @@ env:
   VGPU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/reims-vgpu.git
   QEMU_REPO_DEVELOPMENT: https://github.com/steelbrain/qemu-reims-vgpu.git
   VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || 'cb995b897491b810535a4f637ed2f495fbdcf17d' }}
-  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || '6e8398904e8f34db04cb3ea5653968233fbfe787' }}
+  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || 'cb715e98d789477d58aaf8c825466f86ceaa88ab' }}
   # One place for the engine toolchain; the Windows triple is appended where it
   # is needed. Bump both this value and rust-toolchain.toml deliberately.
   NIGHTLY: nightly-2026-11-03
