@@ -146,7 +146,10 @@ async fn wrong_token_is_unauthorized() {
     )
     .await;
     assert!(response.contains("401 Unauthorized"));
-    assert!(response.contains("WWW-Authenticate: Basic"), "got: {response}");
+    assert!(
+        response.contains("WWW-Authenticate: Basic"),
+        "got: {response}"
+    );
     fixture.server.abort();
 }
 

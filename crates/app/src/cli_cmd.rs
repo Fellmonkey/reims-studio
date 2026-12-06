@@ -465,7 +465,10 @@ mod tests {
         // move, press, 16 interpolated moves, release
         assert_eq!(commands.len(), 19);
         assert_eq!(commands[1]["arguments"]["events"][0]["data"]["down"], true);
-        assert_eq!(commands[18]["arguments"]["events"][0]["data"]["down"], false);
+        assert_eq!(
+            commands[18]["arguments"]["events"][0]["data"]["down"],
+            false
+        );
         let last_move = &commands[17]["arguments"]["events"];
         assert_eq!(last_move[0]["data"]["value"], 100);
         assert_eq!(last_move[1]["data"]["value"], 50);

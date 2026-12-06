@@ -241,10 +241,10 @@ const DRAG_STEPS: u64 = 16;
 pub(super) fn drag_commands(x1: u64, y1: u64, x2: u64, y2: u64) -> Vec<Value> {
     let mut commands = vec![move_command(x1, y1), button_command(true)];
     for step in 1..=DRAG_STEPS {
-        let x = (x1 as f64 + (x2 as f64 - x1 as f64) * step as f64 / DRAG_STEPS as f64)
-            .round() as u64;
-        let y = (y1 as f64 + (y2 as f64 - y1 as f64) * step as f64 / DRAG_STEPS as f64)
-            .round() as u64;
+        let x =
+            (x1 as f64 + (x2 as f64 - x1 as f64) * step as f64 / DRAG_STEPS as f64).round() as u64;
+        let y =
+            (y1 as f64 + (y2 as f64 - y1 as f64) * step as f64 / DRAG_STEPS as f64).round() as u64;
         commands.push(move_command(x, y));
     }
     commands.push(button_command(false));
