@@ -42,6 +42,7 @@ const DEFAULT_RAM_MIB: u64 = 8192;
 mod actions;
 mod catalog;
 mod cli;
+mod cli_cmd;
 mod console;
 mod constants;
 mod disk;
@@ -52,6 +53,7 @@ mod host_facts;
 mod host_setup;
 mod http;
 mod output;
+mod pipe_server;
 mod screen;
 mod snapshot;
 mod suspend;
@@ -91,9 +93,16 @@ pub fn run() -> iced::Result {
             console::attach_for_cli();
             return headless("--e2e", cli::Mode::Install);
         }
+        Some("--cli") => {
+            console::attach_for_cli();
+            let rest: Vec<String> = arguments.collect();
+            std::process::exit(cli_cmd::run_cli(&rest));
+        }
         Some("--help") | Some("-h") => {
             console::attach_for_cli();
-            println!("Usage: reims-studio [--check | --e2e | --help]");
+            println!("Usage: reims-studio [--cli <command> | --check | --e2e | --help]");
+            println!("  --cli    headless commands: doctor, runtime, vm, installer,");
+            println!("           snapshot, compact, shot, qmp, update (--cli help)");
             println!("  --check  verify that a built engine is visible to the launcher");
             println!("  --e2e    also verify the engine archive SHA256");
             return Ok(());
@@ -101,9 +110,16 @@ pub fn run() -> iced::Result {
         Some(other) => {
             console::attach_for_cli();
             eprintln!("Unknown option: {other}");
+            eprintln!("Usage: reims-studio [--cli <command> | --check | --e2e | --help]");
             std::process::exit(2);
         }
-        None => {}
+        None => {
+            // Single-instance handoff: a second GUI launch just asks the
+            // running instance to come forward instead of opening twice.
+            if pipe_server::try_focus_existing(&portable_root()) {
+                return Ok(());
+            }
+        }
     }
     launch_gui()
 }
@@ -557,6 +573,9 @@ struct Studio {
     tray_menu_signature: String,
     /// Whether the platform tray icon was created at boot.
     tray_available: bool,
+    /// Set by the pipe server thread when a `--cli focus` (or a second GUI
+    /// launch) asks this instance to come forward; consumed on tick.
+    pipe_focus: Arc<AtomicBool>,
     /// Update download progress in bytes, shared with the download task.
     update_downloaded: Arc<AtomicU64>,
     /// Expected update size in bytes (0 when the release did not say).
@@ -927,6 +946,11 @@ fn boot() -> (Studio, Task<Message>) {
     if studio.tray_available {
         studio.tray_menu_signature = tray::tray_menu_signature(&tray_model);
     }
+    // Single-instance pipe: `--cli` invocations and second GUI launches
+    // hand off to this instance instead of competing with it. A bind
+    // failure just means no handoff channel (commands still run direct).
+    let pipe_root = studio.portable_root.clone();
+    let _ = pipe_server::serve(pipe_root, studio.pipe_focus.clone());
     // Host checks run on every launch, off the UI thread. The window opens
     // immediately; the settings card reports progress and the result.
     let doctor = if studio.stage == Stage::Dashboard {
@@ -1176,6 +1200,7 @@ fn boot_from(
             tray_minimize: prefs.tray_minimize,
             tray_menu_signature: String::new(),
             tray_available: false,
+            pipe_focus: Arc::new(AtomicBool::new(false)),
             update_downloaded: Arc::new(AtomicU64::new(0)),
             update_total: Arc::new(AtomicU64::new(0)),
             update_speed: Arc::new(AtomicU64::new(0)),

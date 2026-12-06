@@ -33,7 +33,7 @@ ksni = { version = "0.3", features = ["blocking"] }
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.21"
 muda = { version = "0.17", default-features = false }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Pipes", "Win32_Storage_FileSystem"] }
 # `reims-ctl` gives QEMU a Unix-domain socket on Windows too; std has no
 # AF_UNIX stream there, so use the same shim zbus already links into this app.
 uds_windows = "1.2.1"

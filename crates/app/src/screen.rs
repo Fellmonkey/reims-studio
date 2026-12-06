@@ -163,6 +163,38 @@ fn downscale_to_preview(width: u32, height: u32, pixels: Vec<u8>) -> (u32, u32, 
 /// Returns the connection, protocol or decode failure. All I/O has a timeout,
 /// so a busy QEMU can never block the UI thread.
 pub(crate) fn capture(socket: Option<&Path>, port: u16, target: &Path) -> Result<Frame, String> {
+    let frame = capture_inner(socket, port, target, MAX_FRAME_WIDTH)?;
+    let blank = frame.is_blank();
+    let (width, height, pixels) = downscale_to_preview(frame.width, frame.height, frame.pixels);
+    Ok(Frame {
+        handle: iced::widget::image::Handle::from_rgba(width, height, pixels),
+        width,
+        height,
+        blank,
+    })
+}
+
+/// Captures one frame at up to 1920 px wide for callers that need the pixels
+/// themselves (the `--cli shot` PNG export), returning RGBA.
+///
+/// # Errors
+///
+/// Returns the connection, protocol or decode failure.
+pub(crate) fn capture_pixels(
+    socket: Option<&Path>,
+    port: u16,
+    target: &Path,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let frame = capture_inner(socket, port, target, 1920)?;
+    Ok((frame.width, frame.height, frame.pixels))
+}
+
+fn capture_inner(
+    socket: Option<&Path>,
+    port: u16,
+    target: &Path,
+    max_width: u32,
+) -> Result<RgbaFrame, String> {
     let stream = QmpStream::open(socket, port)?;
     let mut reader = BufReader::new(stream);
     // QEMU greets with one `{"QMP":...}` line. Reading a reply here would
@@ -183,18 +215,11 @@ pub(crate) fn capture(socket: Option<&Path>, port: u16, target: &Path) -> Result
     )?;
     expect_success(read_reply(&mut reader)?)?;
     let bytes = std::fs::read(target).map_err(|error| format!("no screen dump: {error}"))?;
-    let frame = decode_ppm(&bytes, MAX_FRAME_WIDTH)?;
-    let blank = frame.is_blank();
+    let frame = decode_ppm(&bytes, max_width)?;
     // The dump is a throwaway transport file; leaving stale PPMs in the
     // portable folder would only confuse a later run.
     let _ = std::fs::remove_file(target);
-    let (width, height, pixels) = downscale_to_preview(frame.width, frame.height, frame.pixels);
-    Ok(Frame {
-        handle: iced::widget::image::Handle::from_rgba(width, height, pixels),
-        width,
-        height,
-        blank,
-    })
+    Ok(frame)
 }
 
 /// Connects to a QMP Unix socket and negotiates capabilities.

@@ -58,3 +58,7 @@ local/057	The Windows updater helpers were dead code in the Linux build and fail
 local/058	The window re-rasterized four times a second even when idle, making scrolling feel laggy on the software renderer	tick_rate_relaxes_only_when_idle
 local/059	A stored theme choice was forced on first launch instead of following the OS appearance	load_theme_defaults_to_dark
 local/060	Scrolling re-resampled the full 1080p guest frame every redraw on the software renderer	preview_downscale_caps_width_and_keeps_small_frames
+local/061	--cli dropped the positional arguments after the command words, so snapshot create NAME, shot path and qmp JSON never reached the executor	splits_command_words_from_positional_args
+local/062	Destructive snapshot ops read settings and resolved the toolchain before the --yes check, reporting a config failure instead of the usage error	snapshot_restore_requires_confirmation
+local/063	The --cli version JSON embedded the raw Result envelope around the channel name instead of the plain string	version_reports_the_recorded_engine
+local/064	A --cli call against a running GUI must round-trip over the named-pipe endpoint through the shared executor	pipe_round_trip_answers_status_for_an_empty_root

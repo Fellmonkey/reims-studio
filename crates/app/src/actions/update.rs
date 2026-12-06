@@ -854,6 +854,26 @@ fn on_tick(studio: &mut Studio) -> Task<Message> {
             }
         }
     }
+    // A `--cli focus` (or a second GUI launch) asked this instance forward.
+    if studio.pipe_focus.swap(false, Ordering::Relaxed) {
+        tasks.push(tray_open_task());
+    }
+    // Adopt a VM that started while this launcher was closed or through a
+    // `--cli vm start`: the pidfile is authoritative over the cached state.
+    if studio.stage == Stage::Dashboard
+        && !studio.vm_launched
+        && studio.ticks.is_multiple_of(periodic)
+    {
+        let ctl_dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
+        if let Some(started) = crate::adopted_vm_started_at(&ctl_dir) {
+            studio.vm_launched = true;
+            studio.vm_started_at = Some(started);
+            studio.vm_launch_error = None;
+            studio.suspended = None;
+            studio.push_log("Adopted the already-running VM");
+            tasks.push(crate::start_bridge(studio));
+        }
+    }
     Task::batch(tasks)
 }
 
