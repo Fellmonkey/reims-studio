@@ -66,16 +66,18 @@ env:
   # carries the Win10 WHPX fixes (throwaway-partition TSC probe, WHvResetPartition
   # guard, coroutine-fiber commit, Win32 I/O fixes).
   QEMU_REF_WINDOWS: ${{ vars.QEMU_REF_WINDOWS || 'c352e26fb7d62e2b20cb826d4b0552f8e511190f' }}
-  # The development channel builds the Fellmonkey device-snapshot forks
-  # (library snapshot API + QEMU VMState device) instead of the steelbrain
-  # pins above, so downstream proof builds exercise suspend end to end
-  # before the upstream PRs land. Override either ref with a repository
+  # The master and development channels build the Fellmonkey device-snapshot
+  # forks (library snapshot API + QEMU VMState/WHPX suspend support) instead
+  # of the steelbrain pins above, so suspend ships in the default channel
+  # while the upstream PRs are in review (steelbrain/reims-vgpu#236,
+  # steelbrain/qemu-reims-vgpu#30). Override either ref with a repository
   # variable (VGPU_REF_DEVELOPMENT / QEMU_REF_DEVELOPMENT) when the forks
-  # move; the master and patched channels keep the steelbrain pins.
+  # move; the patched channel keeps the steelbrain pins. When the upstream
+  # PRs land, drop the fork-pointing steps and restore the pins above.
   VGPU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/reims-vgpu.git
   QEMU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/qemu-reims-vgpu.git
-  VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || '9e342969623870eb1e1d1895be1d890593c560f8' }}
-  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || 'c4d541634e7c31b4a369858f68af25434c2fac32' }}
+  VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || '97be25ddf20fa3de6793d59de4da7c239a69aed8' }}
+  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || '46abb298fcbc6baca4afbe9051e8f725c386ee2c' }}
   # One place for the engine toolchain; the Windows triple is appended where it
   # is needed. Bump both this value and rust-toolchain.toml deliberately.
   NIGHTLY: nightly-2026-11-03
@@ -132,11 +134,12 @@ jobs:
           # Later steps in this job read CHANNEL from the environment.
           printf 'CHANNEL=%s\n' "$channel" >> "$GITHUB_ENV"
 
-      # The development channel builds the Fellmonkey device-snapshot forks;
-      # later steps (and the build jobs, which repeat this) then read the
-      # fork repositories/refs instead of the steelbrain pins.
-      - name: Point the development channel at the snapshot forks
-        if: ${{ env.CHANNEL == 'development' }}
+      # The master and development channels build the Fellmonkey
+      # device-snapshot forks; later steps (and the build jobs, which repeat
+      # this) then read the fork repositories/refs instead of the steelbrain
+      # pins.
+      - name: Point master/development at the snapshot forks
+        if: ${{ env.CHANNEL == 'development' || env.CHANNEL == 'master' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -231,8 +234,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Point the development channel at the snapshot forks
-        if: ${{ needs.decide.outputs.channel == 'development' }}
+      - name: Point master/development at the snapshot forks
+        if: ${{ needs.decide.outputs.channel == 'development' || needs.decide.outputs.channel == 'master' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -438,8 +441,8 @@ jobs:
             libegl-dev libgl-dev libdrm-dev libgbm-dev libdbus-1-dev \
             libudev-dev libgtk-3-dev
 
-      - name: Point the development channel at the snapshot forks
-        if: ${{ needs.decide.outputs.channel == 'development' }}
+      - name: Point master/development at the snapshot forks
+        if: ${{ needs.decide.outputs.channel == 'development' || needs.decide.outputs.channel == 'master' }}
         shell: bash
         run: |
           set -euo pipefail

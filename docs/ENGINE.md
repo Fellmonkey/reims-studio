@@ -23,12 +23,15 @@ set the variable to move a pin without editing the workflow.
 | `VGPU_REF_DEVELOPMENT` | `reims-vgpu` commit the development channel builds instead of `VGPU_REF` | Fellmonkey fork `feat/device-snapshot` head |
 | `QEMU_REF_DEVELOPMENT` | QEMU commit the development channel builds instead of `QEMU_REF`/`QEMU_REF_WINDOWS` | Fellmonkey fork `feat/device-snapshot-vmstate` head |
 
-The development channel departs from the steelbrain pins in exactly one
-way: it builds the Fellmonkey device-snapshot forks (library snapshot API
-plus the QEMU VMState device) and advertises the `vm-suspend` manifest
-capability, so suspend can be proven end to end before the upstream PRs
-land (steelbrain/reims-vgpu#230, steelbrain/qemu-reims-vgpu#30,
-steelbrain/metal2vulkan#32). Master and patched keep the pins above.
+The master and development channels depart from the steelbrain pins in
+exactly one way: they build the Fellmonkey device-snapshot forks (library
+snapshot API plus the QEMU VMState/WHPX suspend support) and advertise
+the `vm-suspend` manifest capability, so suspend ships in the default
+channel while the upstream PRs are in review
+(steelbrain/reims-vgpu#230, steelbrain/reims-vgpu#236,
+steelbrain/qemu-reims-vgpu#30; steelbrain/metal2vulkan#32/#33 merged).
+Patched keeps the pins above. When the upstream PRs land, drop the
+fork-pointing steps and restore the steelbrain pins as the defaults.
 
 Always prefer a 40-character SHA. A branch name is accepted, but the workflow
 then stores the resolved SHA in `build-state.json` for the next changelog range.
