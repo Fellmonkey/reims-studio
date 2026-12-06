@@ -499,8 +499,12 @@ mod tests {
         std::fs::write(&settings, "theme = \"dark\"\nautoupdate = true\n").expect("write fixture");
         assert!(load_ui_prefs(directory.path()).tray_minimize);
 
+        // follow_system off: with it on, save stores no theme key and load
+        // re-resolves the mode from the OS, so the round-trip below would
+        // only hold on machines whose OS theme matches the default (dark).
         let off = UiPrefs {
             tray_minimize: false,
+            follow_system: false,
             ..UiPrefs::default()
         };
         save_ui_prefs(directory.path(), &off).expect("save prefs");
