@@ -8,8 +8,10 @@ it in the same pull request.
 
 ## Stack
 
-- GUI: `iced` 0.14 with the `tiny-skia` renderer, enforced before window
-  creation (`ICED_BACKEND=tiny-skia`). No GPU usage.
+- GUI: `iced` 0.14 with the `wgpu` renderer selected before window creation
+  (`ICED_BACKEND=wgpu` unless the environment already sets a backend); the
+  software `tiny-skia` backend stays compiled in as the automatic fallback.
+  The idle UI does no GPU work.
 - Components and tokens: `shadcn-iced` 0.3.1 (shadcn/ui philosophy: semantic
   tokens, variants, focus rings, Lucide icons, Geist fonts), registered via
   `.shadcn_iced()`.

@@ -11,9 +11,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-green?style=flat-square" alt="License"></a>
 </p>
 
-**Run GPU-accelerated macOS Tahoe on Windows and Linux — portable, prebuilt, zero UI overhead.**
+**Run GPU-accelerated macOS Tahoe on Windows and Linux — portable and prebuilt, with a lightweight native UI.**
 
-Reims Studio is a cross-platform Rust launcher built around [**reims-vgpu**](https://github.com/steelbrain/reims-vgpu) and QEMU. Instead of compiling toolchains on your machine or shipping a heavy browser runtime, it delivers verified prebuilt engines, built-in system diagnostics, and a native `tiny-skia` UI that leaves every megabyte of RAM and VRAM to your VM.
+Reims Studio is a portable Rust launcher for GPU-accelerated macOS Tahoe on Windows and Linux, built on [**reims-vgpu**](https://github.com/steelbrain/reims-vgpu), [**metal2vulkan**](https://github.com/steelbrain/metal2vulkan) and QEMU. Prebuilt, verified engines — no compilation, no browser runtime — and macOS graphics translated from Metal to Vulkan on your real GPU instead of being emulated on the CPU.
 
 **Download the latest ([release](https://github.com/Fellmonkey/reims-studio/releases/latest)):**
 - **Windows (x64):** [`reims-studio-windows-x64.exe`](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-windows-x64.exe)
@@ -27,9 +27,12 @@ Reims Studio is a cross-platform Rust launcher built around [**reims-vgpu**](htt
 Our goal is a **predictable, cross-platform macOS VM manager** without runtime bloat:
 
 - **Cross-platform & truly portable (Windows + Linux):** One self-contained folder—no installer, no registry edits. Move the same VM folder between Windows (`WHPX`) and Linux (`KVM`), or to another PC.
-- **0% GPU & ~15–25 MB RAM footprint:** Unlike Electron/WebView2 launchers, the native Rust + `tiny-skia` interface uses zero VRAM (critical for 4 GB GPUs) and stays responsive even over 16-bit Remote Desktop.
+- **macOS graphics, natively accelerated:** Through metal2vulkan, macOS Metal calls are translated to Vulkan and executed on your actual GPU — apps and games stay smooth instead of crawling through software rendering. No compatible GPU? The built-in `VMware SVGA` safe mode still boots the system, just slower.
+- **Lightweight native UI, no Electron:** Written in Rust on iced — no browser runtime or WebView2. The interface itself renders with `wgpu` GPU acceleration (with a software `tiny-skia` fallback), scrolls at display refresh rate, and stays responsive even over 16-bit Remote Desktop.
 - **No compilation, ever:** Prebuilt engine bundles (~41 MB Windows / ~36 MB Linux) download from GitHub Releases and are SHA-256 verified before launch.
 - **Built-in Doctor & Safe Fallback:** Checks virtualization, memory, GPU, and Vulkan 1.3 support up front—offering one-click host fixes and an automatic `VMware SVGA` fallback if your GPU isn't supported yet.
+- **VM lifecycle tools:** Suspend and resume the whole VM (on engines that advertise it), internal disk snapshots (list / restore / delete), in-place disk compaction, and a live dashboard with VM screen preview, resource meters and logs.
+- **Guest integration:** Bidirectional clipboard sync, a shared folder over WebDAV mounted in the guest at `~/ReimsShare` (drag files onto the window to drop them in), and one-click guest-tools bootstrap.
 
 ## Quick Start
 
@@ -56,7 +59,7 @@ The launcher's sizing presets are **recommendations**, not hard limits—you can
 No. Reims Studio runs from a portable folder with no installation, background services, or registry changes. Administrator privileges are requested only for optional host fixes you explicitly approve.
 
 **What do I need for GPU acceleration?**
-A Vulkan 1.3-capable GPU (most modern discrete GPUs and newer integrated graphics). Older or unsupported GPUs still boot via the built-in `VMware SVGA` safe mode.
+For the guest: a Vulkan 1.3-capable GPU (most modern discrete GPUs and newer integrated graphics). metal2vulkan translates macOS graphics to Vulkan on it, so acceleration depends on that GPU — older or unsupported GPUs still boot via the built-in `VMware SVGA` safe mode. The launcher's own interface also renders on the GPU (wgpu) for smooth scrolling, automatically falling back to software rendering when no usable adapter is present.
 
 **What about macOS licensing?**
 Reims Studio does not distribute any Apple files; installers are downloaded directly from Apple by your machine. Apple's macOS EULA permits virtualization only on Apple-branded hardware—please ensure your usage complies with applicable terms.
@@ -67,7 +70,7 @@ Technical architecture, engine builds, and troubleshooting live in [docs](docs/R
 
 ## Acknowledgments
 
-Built on top of [**reims-vgpu**](https://github.com/steelbrain/reims-vgpu) by steelbrain, alongside **QEMU** and **OpenCore**.
+Built on top of [**reims-vgpu**](https://github.com/steelbrain/reims-vgpu) and [**metal2vulkan**](https://github.com/steelbrain/metal2vulkan) by steelbrain, alongside **QEMU** and **OpenCore**.
 
 ## Contributing
 
