@@ -260,7 +260,7 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let start_result = client.start(&job.name);
     let restore_result = client.set_extra_args(&job.name, &original_args);
-    let socket = dir.join("qmp.sock");
+    let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, &job.name);
     if let Err(error) = start_result {
         stop_failed_incoming(&client, &job.name, &socket);
         return Err(format!("start incoming VM failed: {error}"));
@@ -322,7 +322,8 @@ pub(crate) fn engine_ready(studio: &Studio) -> bool {
 /// Whether this VM's QEMU process is still alive.
 ///
 /// `reims-ctl` owns the VM and does not expose a TCP QMP port: it starts QEMU
-/// with `-qmp unix:<vm dir>/qmp.sock,...` and records the spawned pid in
+/// with `-qmp unix:<socket>,...` (see [`crate::actions::ctl::qmp_socket_path`])
+/// and records the spawned pid in
 /// `<vm dir>/qemu.pid`. The pidfile is the VM-specific liveness signal; the
 /// legacy TCP probe stays as a fallback for engines that still publish QMP on
 /// the port from `settings.toml`. Replacing a running engine's binaries
@@ -352,7 +353,7 @@ pub(crate) fn vm_is_running(studio: &Studio) -> bool {
 
 /// Path of the QMP socket `reims-ctl` gives this VM's QEMU process.
 pub(crate) fn vm_qmp_socket(studio: &Studio) -> PathBuf {
-    crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name).join("qmp.sock")
+    crate::actions::ctl::qmp_socket_path(&studio.portable_root, &studio.vm_name)
 }
 
 /// The VM text fields of the wizard, parsed into a validated [`VmConfig`].

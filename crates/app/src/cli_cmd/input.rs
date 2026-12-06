@@ -9,8 +9,7 @@ use super::{CmdOutcome, settings};
 /// the socket path itself does not need the port.
 fn qmp_roundtrip(root: &Path, command: &Value) -> Result<Value, String> {
     let _settings = settings(root)?;
-    let socket =
-        crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM).join("qmp.sock");
+    let socket = crate::actions::ctl::qmp_socket_path(root, reims_engine_mgr::DEFAULT_VM);
     let mut reader = crate::qmp::connect_unix(&socket, std::time::Duration::from_secs(5))?;
     crate::qmp::send(&mut reader, command)?;
     crate::qmp::read_reply(&mut reader)

@@ -245,7 +245,7 @@ impl CtlClient {
     /// Asks QEMU to exit over its QMP socket; failures are ignored because
     /// the caller re-checks liveness through the pidfile.
     fn qmp_quit(&self, name: &str) {
-        let socket = ctl_vm_dir(&self.root, name).join("qmp.sock");
+        let socket = qmp_socket_path(&self.root, name);
         if let Ok(mut reader) = crate::qmp::connect_unix(&socket, Duration::from_secs(3)) {
             // QEMU exits on quit; the reply may never arrive.
             let _ = crate::qmp::send(&mut reader, &serde_json::json!({ "execute": "quit" }));
@@ -453,6 +453,136 @@ impl CtlClient {
 /// Folder where `reims-ctl` keeps its own copy of a VM's configuration.
 pub(crate) fn ctl_vm_dir(root: &Path, name: &str) -> PathBuf {
     root.join("reims-ctl").join("vms").join(name)
+}
+
+/// The QMP socket name inside a VM's directory when older `reims-ctl`
+/// builds put it there.
+const OWN_QMP_SOCKET: &str = "qmp.sock";
+
+/// The longest path a Unix socket takes on this host, as `reims-ctl`
+/// bounds it before letting QEMU listen.
+#[cfg(windows)]
+const SOCKET_PATH_MAX: usize = 107;
+#[cfg(not(windows))]
+const SOCKET_PATH_MAX: usize = 103;
+
+/// 16 hex digits of the FNV-1a hash of `bytes`: `reims-ctl`'s socket name
+/// in the runtime directory.
+fn hashed_socket_name(bytes: &[u8]) -> String {
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}.qmp")
+}
+
+/// The user id for the runtime directory fallback, without a libc
+/// dependency: the loginuid on Linux, 0 elsewhere (the XDG runtime
+/// directory is set on any normal Linux login, so the fallback path is
+/// only a best effort there).
+#[cfg(not(windows))]
+fn user_id() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/self/loginuid")
+            && let Ok(uid) = raw.trim().parse::<u32>()
+        {
+            return uid;
+        }
+    }
+    0
+}
+
+/// `reims-ctl`'s runtime directory on this host, mirroring its `paths`.
+fn qmp_runtime_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::temp_dir().join("reims-ctl")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(runtime) =
+            std::env::var_os("XDG_RUNTIME_DIR").filter(|value| Path::new(value).is_absolute())
+        {
+            return PathBuf::from(runtime).join("reims-ctl");
+        }
+        let tmp = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        tmp.join(format!("reims-ctl-{}", user_id()))
+    }
+}
+
+/// The short runtime directory for a socket path that leaves the runtime
+/// directory no room; Windows has no shorter one, as in `reims-ctl`.
+fn qmp_short_runtime_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        qmp_runtime_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(format!("/tmp/reims-ctl-{}", user_id()))
+    }
+}
+
+/// The QMP socket a `reims-ctl` start makes for the VM in `dir`, mirroring
+/// `Vm::qmp_socket_made`: on Windows always outside the VM's directory in
+/// the runtime directory, named by the FNV-1a hash of the canonical
+/// directory (a Unix socket there is a reparse point some filesystems
+/// cannot hold); elsewhere the socket in the directory where its path
+/// fits, else in the runtime directory.
+fn qmp_socket_made(dir: &Path, name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let _ = name;
+        let spelled = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let hashed = hashed_socket_name(spelled.as_os_str().as_encoded_bytes());
+        let in_runtime = qmp_runtime_dir().join(&hashed);
+        if in_runtime.as_os_str().len() <= SOCKET_PATH_MAX {
+            in_runtime
+        } else {
+            qmp_short_runtime_dir().join(hashed)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let own = dir.join(OWN_QMP_SOCKET);
+        if own.as_os_str().len() < 100 {
+            return own;
+        }
+        let named = qmp_runtime_dir().join(format!("{name}.qmp"));
+        if named.as_os_str().len() <= SOCKET_PATH_MAX {
+            return named;
+        }
+        let hashed = hashed_socket_name(name.as_bytes());
+        let in_runtime = qmp_runtime_dir().join(&hashed);
+        if in_runtime.as_os_str().len() <= SOCKET_PATH_MAX {
+            in_runtime
+        } else {
+            qmp_short_runtime_dir().join(hashed)
+        }
+    }
+}
+
+/// The QMP socket of the VM in `dir`: the one a current `reims-ctl` start
+/// makes, or `qmp.sock` in the directory where only that one is there (a
+/// VM an older `reims-ctl` started, still running after an update).
+pub(crate) fn qmp_socket_for_dir(dir: &Path, name: &str) -> PathBuf {
+    let made = qmp_socket_made(dir, name);
+    let earlier = dir.join(OWN_QMP_SOCKET);
+    if made != earlier
+        && std::fs::symlink_metadata(&made).is_err()
+        && std::fs::symlink_metadata(&earlier).is_ok()
+    {
+        earlier
+    } else {
+        made
+    }
+}
+
+/// The QMP socket of `name`'s QEMU under the portable `root`.
+pub(crate) fn qmp_socket_path(root: &Path, name: &str) -> PathBuf {
+    qmp_socket_for_dir(&ctl_vm_dir(root, name), name)
 }
 
 /// Whether the `reims-ctl` registration no longer matches this portable
@@ -670,6 +800,61 @@ mod tests {
             args,
             ["create", "macos-tahoe-arm64", "--ipsw", "latest", "--start"]
         );
+    }
+
+    #[test]
+    fn hashed_socket_name_is_the_fnv1a_hex_of_the_bytes() {
+        assert_eq!(
+            super::hashed_socket_name(b"macos-tahoe"),
+            "bb01bf05fea94c16.qmp"
+        );
+        assert_eq!(super::hashed_socket_name(b""), "cbf29ce484222325.qmp");
+    }
+
+    #[test]
+    fn qmp_socket_prefers_the_made_path_and_falls_back_to_the_old_one() {
+        use super::{OWN_QMP_SOCKET, qmp_socket_for_dir, qmp_socket_made};
+        let dir = std::env::temp_dir().join(format!(
+            "reims-studio-qmp-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |span| span.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("vm dir");
+        let made = qmp_socket_made(&dir, "macos-tahoe");
+        let earlier = dir.join(OWN_QMP_SOCKET);
+        // Neither present: the made path wins.
+        assert_eq!(qmp_socket_for_dir(&dir, "macos-tahoe"), made);
+        // Only the older in-directory socket present: it wins, so a VM an
+        // older reims-ctl started is still reached.
+        std::fs::write(&earlier, b"").expect("earlier socket file");
+        if made != earlier {
+            assert_eq!(qmp_socket_for_dir(&dir, "macos-tahoe"), earlier);
+            // Both present: the made path wins again.
+            if let Some(parent) = made.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&made, b"").expect("made socket file");
+            assert_eq!(qmp_socket_for_dir(&dir, "macos-tahoe"), made);
+            let _ = std::fs::remove_file(&made);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn qmp_socket_made_on_windows_is_outside_the_vm_dir() {
+        use super::qmp_socket_made;
+        let dir = std::env::temp_dir().join("reims-studio-qmp-win-test");
+        let made = qmp_socket_made(&dir, "macos-tahoe");
+        assert!(
+            made.starts_with(std::env::temp_dir().join("reims-ctl")),
+            "{made:?}"
+        );
+        let name = made.file_name().expect("socket name").to_string_lossy();
+        assert_eq!(name.len(), "0123456789abcdef.qmp".len(), "{name}");
+        assert!(name.ends_with(".qmp"), "{name}");
     }
 
     #[test]

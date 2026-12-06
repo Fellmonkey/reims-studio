@@ -63,8 +63,7 @@ pub(super) fn vm_status_outcome(root: &Path) -> CmdOutcome {
 }
 
 fn qmp_query_status(root: &Path) -> Option<String> {
-    let socket =
-        crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM).join("qmp.sock");
+    let socket = crate::actions::ctl::qmp_socket_path(root, reims_engine_mgr::DEFAULT_VM);
     let mut reader = crate::qmp::connect_unix(&socket, std::time::Duration::from_secs(2)).ok()?;
     crate::qmp::send(
         &mut reader,
@@ -160,7 +159,7 @@ pub(super) fn vm_suspend_outcome(root: &Path, _no_args: bool) -> CmdOutcome {
         Err(error) => return CmdOutcome::fail(error),
     };
     let dir = crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM);
-    let socket = dir.join("qmp.sock");
+    let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, reims_engine_mgr::DEFAULT_VM);
     let progress = Arc::new(AtomicU64::new(0));
     match crate::suspend::suspend_to_file(&socket, &dir, &expected, &progress) {
         Ok(info) => CmdOutcome::ok(
