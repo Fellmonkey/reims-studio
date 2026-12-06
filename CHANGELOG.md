@@ -35,6 +35,28 @@ All notable changes to Reims Studio are recorded here. The format follows
   linked), then changelog/compare/previous-release links. The release
   page carries only the platform files and one merged `SHA256SUMS`, which
   the autoupdater verifies against.
+- `--cli` headless surface over the same core: `doctor`, `runtime list|check`,
+  `vm status|start|stop|suspend|resume|discard-suspend`,
+  `installer eject|attach`, `snapshot list|create|restore|delete`, `compact`,
+  `shot <path.png>`, raw `qmp <json>`, `update check`, with `--json`, `--yes`
+  and `--portable`. A running GUI serves commands over a per-portable-folder
+  named pipe (single-instance handoff: a second launch focuses the window);
+  without an instance, commands run in-process.
+- GitHub release autoupdate: startup and periodic checks, a floating progress
+  card with ring, percent and speed, SHA256SUMS-verified download and a
+  helper-script executable swap, with a Settings kill-switch.
+- System tray on Windows and Linux: Open, Start/Stop/Suspend/Resume by VM
+  state, Quit, plus optional close-to-tray minimize.
+- GPU rendering via wgpu with a tiny-skia fallback; the guest preview is
+  downscaled at capture so scrolling stays smooth.
+- Appearance presets (base colour, accent, corner radius) persisted in
+  `ui_settings.toml`; the OS appearance is the default until the user picks.
+- Installer boot guard: booting with the installer image attached asks for
+  confirmation instead of starting the installer over an installed system.
+- Engine manifest capabilities: builds advertise features (e.g. `vm-suspend`)
+  and the launcher gates suspend/resume on them.
+- The launcher adopts a VM that is already running (started externally or
+  before a restart) and relaxes its idle tick from 250 ms to 1 s.
 
 ### Fixed
 
@@ -46,6 +68,22 @@ All notable changes to Reims Studio are recorded here. The format follows
   Linux release smoke-tests the extracted tarball.
 - Snapshots card: chain/creation/age/size/usage table, naming, restore/delete
   confirmations; live progress in compaction/suspend toasts.
+- Engine switches no longer recreate `disk.qcow2` or reset `OVMF_VARS.fd`.
+- Stale `reims-ctl` registrations (portable folder moved, engine changed,
+  installer mismatch) are recreated before start instead of pointing at dead
+  paths.
+- The recorded engine is remembered across catalog misses and refreshes;
+  `--check` verifies the recorded engine instead of the cached channel build.
+- Installer eject preserves the live OVMF variables and clears the installer
+  badge immediately; VM stop uses an 8 s ACPI grace then QMP `quit` instead of
+  the 90 s ctl timeout.
+- Suspend snapshots are sealed and validated by semantic fingerprint
+  (RAM/vCPUs/resolution/graphics/disk bus and engine/QEMU revisions), not the
+  volatile ctl config; resume restores the `-L` firmware path.
+- Engines page scrolls instead of clipping the detail card; engine changelog
+  containers are bounded.
+- Engine factory: a channel's first publish can start from an empty catalog;
+  pinned upstream revisions (reims-vgpu, QEMU Windows/Linux) bumped.
 
 ## [0.1.1] - 2026-12-05
 
