@@ -302,6 +302,11 @@ finding-engine-not-ready = Engine bundle not ready yet: { $error }
 finding-reims-util-no-answer = Bundled, but --version did not answer.
 finding-reims-util-missing = Missing: the macOS installer cannot be prepared.
 finding-ambrosia-warning = arm64 firmware is not cached; an arm64 VM's first start downloads it.
+finding-vm-suspend-ok = Suspend is ready: capture-replay is probed empirically at VM start and kept only where it copies exactly.
+finding-vm-suspend-engine = This engine does not advertise vm-suspend; suspend to disk is unavailable.
+finding-vm-suspend-opted-out = Suspend is disabled by METAL2VULKAN_CAPTURE_REPLAY=0 in the environment.
+finding-vm-suspend-forced = METAL2VULKAN_CAPTURE_REPLAY=1 forces capture-replay without the probe; a divergent driver can corrupt textures.
+finding-vm-suspend-gpu-unknown = No probed GPU yet: suspend exactness is decided by the engine's empirical probe at VM start.
 finding-vm-memory-warning = VM memory '{ $ram }' is not a number; advice assumes { $default } MiB.
 
 # --- Doctor panel chrome ---

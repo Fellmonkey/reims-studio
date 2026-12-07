@@ -317,6 +317,11 @@ finding-engine-not-ready = حزمة المحرك غير جاهزة بعد: { $er
 finding-reims-util-no-answer = مرفق، لكن --version لم يستجب.
 finding-reims-util-missing = مفقود: لا يمكن تجهيز مثبّت macOS بدونه.
 finding-ambrosia-warning = البرنامج الثابت لـ arm64 غير مخزّن مؤقتًا؛ سينزّله أول تشغيل لجهاز arm64 الظاهري.
+finding-vm-suspend-ok = الإيقاف المؤقت جاهز: يتم اختبار capture-replay تجريبيًا عند بدء الجهاز الظاهري ولا يتم تفعيله إلا حيث يكون النسخ دقيقًا.
+finding-vm-suspend-engine = هذا المحرك لا يعلن دعم vm-suspend؛ الإيقاف المؤقت مع حفظ الحالة على القرص غير متاح.
+finding-vm-suspend-opted-out = الإيقاف المؤقت معطّل بواسطة METAL2VULKAN_CAPTURE_REPLAY=0 في البيئة.
+finding-vm-suspend-forced = يفرض METAL2VULKAN_CAPTURE_REPLAY=1 وضع capture-replay دون الاختبار؛ وقد يتلف برنامج التشغيل الذي ينسخ بصورة خاطئة الخامات.
+finding-vm-suspend-gpu-unknown = لم يتم فحص وحدة GPU بعد: دقة الإيقاف المؤقت يقررها الاختبار التجريبي للمحرك عند بدء الجهاز الظاهري.
 finding-vm-memory-warning = ذاكرة الجهاز الظاهري «{ $ram }» ليست رقمًا؛ تنطلق التوصيات من { $default } ميغابايت.
 
 # --- Doctor panel chrome ---

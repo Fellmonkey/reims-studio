@@ -609,8 +609,13 @@ mod tests {
         std::fs::write(&settings, "theme = \"dark\"\n").expect("write fixture");
         assert_eq!(load_ui_prefs(directory.path()).language, None);
 
+        // follow_system off for the round-trip, as in
+        // tray_minimize_defaults_on_and_round_trips: with it on, load
+        // re-resolves the mode from the OS and the equality would only hold
+        // on machines whose OS theme matches the default (dark).
         let russian = UiPrefs {
             language: Some(crate::i18n::Locale::RUSSIAN),
+            follow_system: false,
             ..UiPrefs::default()
         };
         save_ui_prefs(directory.path(), &russian).expect("save prefs");

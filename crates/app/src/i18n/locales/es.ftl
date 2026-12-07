@@ -298,6 +298,11 @@ finding-engine-not-ready = El paquete del motor aún no está listo: { $error }
 finding-reims-util-no-answer = Incluido, pero --version no respondió.
 finding-reims-util-missing = Falta: no se puede preparar el instalador de macOS.
 finding-ambrosia-warning = El firmware arm64 no está almacenado en la caché; el primer arranque de una VM arm64 lo descarga.
+finding-vm-suspend-ok = La suspensión está lista: capture-replay se comprueba empíricamente al iniciar la VM y solo se conserva donde la copia es exacta.
+finding-vm-suspend-engine = Este motor no anuncia vm-suspend; la suspensión a disco no está disponible.
+finding-vm-suspend-opted-out = La suspensión está desactivada por METAL2VULKAN_CAPTURE_REPLAY=0 en el entorno.
+finding-vm-suspend-forced = METAL2VULKAN_CAPTURE_REPLAY=1 fuerza capture-replay sin la comprobación; un controlador que copia mal puede corromper las texturas.
+finding-vm-suspend-gpu-unknown = Aún no se ha probado ninguna GPU: la exactitud de la suspensión la decide la comprobación empírica del motor al iniciar la VM.
 finding-vm-memory-warning = La memoria de la VM «{ $ram }» no es un número; los consejos asumen { $default } MiB.
 
 # --- Doctor panel chrome ---

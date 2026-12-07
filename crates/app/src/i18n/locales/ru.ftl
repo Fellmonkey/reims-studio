@@ -305,6 +305,11 @@ finding-engine-not-ready = Пакет движка ещё не готов: { $er
 finding-reims-util-no-answer = В комплекте, но --version не ответил.
 finding-reims-util-missing = Отсутствует: установщик macOS нельзя подготовить.
 finding-ambrosia-warning = Прошивка arm64 не закэширована; первый запуск arm64 ВМ скачает её.
+finding-vm-suspend-ok = Пауза готова: capture-replay проверяется практическим тестом при старте ВМ и включается только там, где копирование точно.
+finding-vm-suspend-engine = Этот движок не поддерживает vm-suspend; пауза с сохранением состояния на диск недоступна.
+finding-vm-suspend-opted-out = Пауза отключена переменной окружения METAL2VULKAN_CAPTURE_REPLAY=0.
+finding-vm-suspend-forced = METAL2VULKAN_CAPTURE_REPLAY=1 принудительно включает capture-replay без проверки; драйвер, который копирует с ошибками, может исказить текстуры.
+finding-vm-suspend-gpu-unknown = GPU ещё не проверен: пригодность паузы решает практическая проверка движка при старте ВМ.
 finding-vm-memory-warning = Память ВМ «{ $ram }» — не число; советы исходят из { $default } МиБ.
 
 # --- Doctor panel chrome ---

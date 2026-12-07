@@ -280,7 +280,7 @@ pub fn localize_digits(text: &str) -> String {
 /// Formats messages for one locale, falling back to English per key.
 ///
 /// Bundles are built once per language switch ([`Translator::new`]) and
-/// kept in [`crate::state::LocaleState`]; view code only ever formats
+/// kept in `crate::state::LocaleState`; view code only ever formats
 /// through the active translator, so a switch re-renders every migrated
 /// string on the next frame — no restart, no stale file cache.
 pub struct Translator {

@@ -43,9 +43,8 @@ impl Area {
                 Self::Host
             }
             "whpx" | "hyperv_hypervisor" | "whpx_reset" => Self::Windows,
-            "color_depth" | "wgpu" | "vulkan" | "vulkan_ge_13" | "gpu" | "wayland_nvidia" => {
-                Self::Graphics
-            }
+            "color_depth" | "wgpu" | "vulkan" | "vulkan_ge_13" | "gpu" | "wayland_nvidia"
+            | "vm-suspend" => Self::Graphics,
             "kernel" | "kvm" | "udmabuf" | "vm.max_map_count" | "lru_gen min_ttl_ms" | "usb"
             | "amd_debug_kernel" => Self::Linux,
             "audio" => Self::Audio,
@@ -417,6 +416,9 @@ fn area_header<'a>(
     row![glyph, text(group.area.title(tr)).size(14.0), status]
         .spacing(layout::GAP_SM)
         .align_y(iced::Alignment::Center)
+        // The chevron sits at the row's right edge on every section, whatever
+        // the status beside the title happens to be.
+        .push(iced::widget::Space::new().width(Length::Fill))
         .push(chevron)
         .width(Length::Fill)
         .padding(2)
@@ -458,6 +460,7 @@ mod tests {
         assert_eq!(Area::of("virtualization"), Area::Host);
         assert_eq!(Area::of("whpx_reset"), Area::Windows);
         assert_eq!(Area::of("vulkan_ge_13"), Area::Graphics);
+        assert_eq!(Area::of("vm-suspend"), Area::Graphics);
         assert_eq!(Area::of("kvm"), Area::Linux);
         assert_eq!(Area::of("audio"), Area::Audio);
         assert_eq!(Area::of("unknown_new_check"), Area::Other);

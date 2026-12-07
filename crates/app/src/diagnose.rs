@@ -305,25 +305,41 @@ pub(crate) fn diagnose(root: &Path, ram: &str) -> Diagnosis {
             }),
         });
     }
-    let ambrosia = root
-        .join("reims-ctl-data")
-        .join("ambrosia")
-        .join("ambrosia-0.1.3.bin");
-    report.findings.push(Finding {
-        code: "ambrosia",
-        level: if ambrosia.is_file() {
-            Level::Ok
-        } else {
-            Level::Warning
-        },
-        variant: "",
-        params: Vec::new(),
-        message: if ambrosia.is_file() {
-            String::from("arm64 firmware is cached; arm64 VMs start offline.")
-        } else {
-            String::from("arm64 firmware is not cached; an arm64 VM's first start downloads it.")
-        },
-    });
+    // The arm64 firmware only matters where arm64 guests can run at all: on
+    // an x86-64 build there is no arm64 platform to start one on (the only
+    // engines shipped are x86-64), so the check is not even reported there.
+    if cfg!(target_arch = "aarch64") {
+        let ambrosia = root
+            .join("reims-ctl-data")
+            .join("ambrosia")
+            .join("ambrosia-0.1.3.bin");
+        report.findings.push(Finding {
+            code: "ambrosia",
+            level: if ambrosia.is_file() {
+                Level::Ok
+            } else {
+                Level::Warning
+            },
+            variant: "",
+            params: Vec::new(),
+            message: if ambrosia.is_file() {
+                String::from("arm64 firmware is cached; arm64 VMs start offline.")
+            } else {
+                String::from(
+                    "arm64 firmware is not cached; an arm64 VM's first start downloads it.",
+                )
+            },
+        });
+    }
+    if let Some(engine_id) = &tools {
+        let capture_override = std::env::var_os("METAL2VULKAN_CAPTURE_REPLAY")
+            .map(|value| value.to_string_lossy().into_owned());
+        report.findings.push(suspend_finding(
+            crate::vm::engine_supports_suspend(root, engine_id),
+            capture_override.as_deref(),
+            gpu.answered && !gpu.gpus.is_empty(),
+        ));
+    }
     if planned_memory.is_none() {
         report.findings.push(Finding {
             code: "vm-memory",
@@ -440,4 +456,84 @@ pub(crate) fn apply_post_install(studio: &mut Studio) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+/// The Doctor's suspend finding, from the same facts the suspend path gates on.
+///
+/// Exactness is never table-driven: where capture-replay is safe is measured by the
+/// engine's own empirical probe (five guarded copies through a capture-replay
+/// allocation) when a VM starts, and this finding only reports the preconditions
+/// that probe needs — an engine advertising `vm-suspend`, a probed GPU, and no
+/// environment override short-circuiting the probe either way.
+fn suspend_finding(supports: bool, capture_override: Option<&str>, gpu_probed: bool) -> Finding {
+    let (level, variant, message): (Level, &'static str, &'static str) = if !supports {
+        (
+            Level::Warning,
+            "engine",
+            "This engine does not advertise vm-suspend; suspend to disk is unavailable.",
+        )
+    } else {
+        match capture_override {
+            Some("0") => (
+                Level::Warning,
+                "opted-out",
+                "Suspend is disabled by METAL2VULKAN_CAPTURE_REPLAY=0 in the environment.",
+            ),
+            Some("1") => (
+                Level::Warning,
+                "forced",
+                "METAL2VULKAN_CAPTURE_REPLAY=1 forces capture-replay without the probe; a divergent driver can corrupt textures.",
+            ),
+            _ if gpu_probed => (
+                Level::Ok,
+                "",
+                "Suspend is ready: capture-replay is probed empirically at VM start and kept only where it copies exactly.",
+            ),
+            _ => (
+                Level::Warning,
+                "gpu-unknown",
+                "No probed GPU yet: suspend exactness is decided by the engine's empirical probe at VM start.",
+            ),
+        }
+    };
+    Finding {
+        code: "vm-suspend",
+        level,
+        variant,
+        params: Vec::new(),
+        message: String::from(message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::suspend_finding;
+    use reims_platform::Level;
+
+    #[test]
+    fn suspend_needs_an_engine_that_advertises_it() {
+        let finding = suspend_finding(false, None, true);
+        assert_eq!(finding.code, "vm-suspend");
+        assert_eq!(finding.level, Level::Warning);
+        assert_eq!(finding.variant, "engine");
+    }
+
+    #[test]
+    fn suspend_reports_both_environment_overrides() {
+        assert_eq!(suspend_finding(true, Some("0"), true).variant, "opted-out");
+        assert_eq!(suspend_finding(true, Some("1"), true).variant, "forced");
+        assert_eq!(suspend_finding(true, Some("0"), true).level, Level::Warning);
+    }
+
+    #[test]
+    fn suspend_passes_only_with_a_probed_gpu_and_no_override() {
+        let ready = suspend_finding(true, None, true);
+        assert_eq!(ready.level, Level::Ok);
+        assert_eq!(ready.variant, "");
+        assert_eq!(suspend_finding(true, None, false).variant, "gpu-unknown");
+        assert_eq!(
+            suspend_finding(true, Some("anything-else"), true).level,
+            Level::Ok
+        );
+    }
 }
