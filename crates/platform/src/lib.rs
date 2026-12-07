@@ -34,15 +34,35 @@
 //! ```
 
 pub mod adapter;
+// `clipboard`, `guest_window` and `monitors` are crate-internal modules:
+// external callers use the crate-root re-exports below and no in-workspace
+// crate reaches through these module paths, so they stay `pub(crate)`.
+pub(crate) mod clipboard;
 pub mod cpu;
+pub(crate) mod guest_window;
 pub mod metrics;
+pub(crate) mod monitors;
 pub mod preflight;
 
 pub use adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
+// The pure clipboard codecs (build_hdrop/parse_hdrop/dib_to_png/png_to_dib/
+// rgba_to_dib) stay module-internal: nothing outside this crate uses them,
+// and a crate-root re-export would be dead surface.
+pub use clipboard::{
+    clipboard_sequence, read_clipboard_files, read_clipboard_image_png, write_clipboard_files,
+    write_clipboard_png,
+};
 pub use cpu::{AffinityMode, AffinityPlan, CpuTopology, tune_qemu_process};
+pub use guest_window::{
+    GuestWindowHandle, client_size, find_guest_window, forget_saved_window_style,
+    resize_preserving_aspect, set_borderless,
+};
 pub use metrics::{
     HostMetrics, VmMetrics, find_qemu_pid, free_bytes_at, process_created_at,
     qemu_process_is_alive, sample, sample_vm,
+};
+pub use monitors::{
+    MonitorInfo, ResolutionAdvice, enumerate_monitors, pick_target_monitor, recommend_resolution,
 };
 pub use preflight::{
     AudioInput, Finding, GpuInput, GpuSelection, HostInput, Level, LinuxInput, PreflightDoctor,
