@@ -11,6 +11,7 @@ use iced::widget::{Space, column, container, row, text};
 use iced::{Length, Theme};
 use shadcn_iced::Mode;
 
+use crate::state::KeyMod;
 use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
@@ -18,6 +19,9 @@ use crate::ui::widgets::language_picker::{PickerOpts, view as language_picker};
 use crate::ui::widgets::{dropdown_list, dropdown_trigger, enum_tabs, field, masonry, wide};
 use crate::ui::{format, tokens};
 use crate::{Field, Message, Stage, Studio, catalog, selected};
+use reims_core::prelude::KeymapConfig;
+use reims_core::prelude::KeymapPreset;
+use reims_core::prelude::ModTarget;
 use reims_platform::Level;
 use shadcn_iced::theme::{Accent, BaseColor, Radius};
 
@@ -34,6 +38,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 (12.0, host_checks(studio, theme)),
                 (8.0, host_tuning(studio, theme)),
                 (9.0, ports(studio, theme)),
+                (10.0, keymap_card(studio, theme)),
                 (4.0, maintenance(studio, theme)),
             ],
         ),]
@@ -569,6 +574,166 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .spacing(tokens::GAP_MD)
                 .width(Length::Fill),
         ),
+    )
+}
+
+/// The keymap the settings controls show: the saved VM's when one is
+/// loaded, else the wizard form's (the same choice the form handler
+/// makes), so the card never disagrees with what a row edit starts from.
+fn shown_keymap(studio: &Studio) -> KeymapConfig {
+    studio
+        .vm_config
+        .as_ref()
+        .map_or(studio.form.keymap, |config| config.keymap)
+}
+
+/// [`Message::SetKeymapMod`] constructors, one per row, so each row's tabs
+/// can name its row with a plain function pointer for `enum_tabs`.
+fn set_keymap_ctrl(target: ModTarget) -> Message {
+    Message::SetKeymapMod(KeyMod::Ctrl, target)
+}
+
+fn set_keymap_alt(target: ModTarget) -> Message {
+    Message::SetKeymapMod(KeyMod::Alt, target)
+}
+
+fn set_keymap_super(target: ModTarget) -> Message {
+    Message::SetKeymapMod(KeyMod::Super, target)
+}
+
+/// One labelled modifier row: a muted label over its target tabs.
+fn keymap_row<'a>(
+    studio: &'a Studio,
+    theme: &'a Theme,
+    label_key: &'static str,
+    selected: ModTarget,
+    options: &[(ModTarget, &'static str)],
+    on: fn(ModTarget) -> Message,
+) -> Ui<'a> {
+    let labels: Vec<String> = options
+        .iter()
+        .map(|(_, label_key)| studio.locale.tr(label_key))
+        .collect();
+    // `enum_tabs` takes a plain fn pointer, but each row's index->target
+    // mapping depends on this row's options, so build the tabs directly.
+    let mut tabs = shadcn_iced::tabs::tabs(selected, on);
+    for ((target, _), label) in options.iter().zip(labels) {
+        tabs = tabs.tab(*target, label);
+    }
+    let tabs: Ui<'_> = tabs.into();
+    column![t::muted(theme, studio.locale.tr(label_key)), tabs]
+        .spacing(tokens::GAP_XS)
+        .into()
+}
+
+/// The guest-side name of one qcode in the live preview.
+fn guest_key_name(qcode: &str) -> String {
+    match qcode {
+        "meta_l" | "meta_r" => String::from("⌘ Cmd"),
+        "ctrl" | "ctrl_r" => String::from("Ctrl"),
+        "alt" | "alt_r" => String::from("Option"),
+        "shift" | "shift_r" => String::from("Shift"),
+        "spc" => String::from("Space"),
+        "ret" => String::from("Return"),
+        "esc" => String::from("Esc"),
+        other => other.to_owned(),
+    }
+}
+
+/// One preview line: the typed chord and what the current keymap sends
+/// for it, parsed exactly as the CLI `key` command parses it.
+fn keymap_preview(studio: &Studio, chord: &str, from: &str) -> String {
+    let to = match crate::qmp::parse_key_chord(chord, shown_keymap(studio)) {
+        Ok(keys) => keys
+            .iter()
+            .map(|key| guest_key_name(key))
+            .collect::<Vec<_>>()
+            .join("+"),
+        Err(_) => String::from("—"),
+    };
+    studio.locale.tr_args(
+        "settings-keymap-preview",
+        &crate::i18n::make_args([
+            ("from", crate::i18n::str_arg(from)),
+            ("to", crate::i18n::owned_arg(to)),
+        ]),
+    )
+}
+
+/// Keyboard shortcuts: the VM's per-modifier keymap for chords sent to
+/// the guest (CLI `key` and the guest-setup typer). A preset sets every
+/// row; touching one row flips the preset label to Custom.
+fn keymap_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    let keymap = shown_keymap(studio);
+    t::card_headed(
+        studio.locale.rtl(),
+        tr.tr("settings-keymap-eyebrow"),
+        tr.tr("settings-keymap-title"),
+        "vm.toml",
+        column![
+            column![
+                t::muted(theme, tr.tr("settings-keymap-preset")),
+                enum_tabs(
+                    vec![
+                        tr.tr("settings-keymap-preset-raw"),
+                        tr.tr("settings-keymap-preset-mac"),
+                        tr.tr("settings-keymap-preset-custom"),
+                    ],
+                    keymap.preset(),
+                    |index| match index {
+                        0 => KeymapPreset::Raw,
+                        1 => KeymapPreset::Mac,
+                        _ => KeymapPreset::Custom,
+                    },
+                    Message::SetKeymapPreset,
+                ),
+            ]
+            .spacing(tokens::GAP_XS),
+            keymap_row(
+                studio,
+                theme,
+                "settings-keymap-ctrl",
+                keymap.ctrl,
+                &[
+                    (ModTarget::Ctrl, "settings-keymap-target-ctrl"),
+                    (ModTarget::Meta, "settings-keymap-target-meta"),
+                ],
+                set_keymap_ctrl,
+            ),
+            keymap_row(
+                studio,
+                theme,
+                "settings-keymap-alt",
+                keymap.alt,
+                &[
+                    (ModTarget::Alt, "settings-keymap-target-alt"),
+                    (ModTarget::Ctrl, "settings-keymap-target-ctrl"),
+                ],
+                set_keymap_alt,
+            ),
+            keymap_row(
+                studio,
+                theme,
+                "settings-keymap-super",
+                keymap.super_key,
+                &[
+                    (ModTarget::Meta, "settings-keymap-target-meta"),
+                    (ModTarget::None, "settings-keymap-target-none"),
+                ],
+                set_keymap_super,
+            ),
+            column![
+                t::muted(theme, tr.tr("settings-keymap-shift")),
+                t::muted(theme, tr.tr("settings-keymap-shift-fixed")),
+            ]
+            .spacing(tokens::GAP_XS),
+            t::muted(theme, keymap_preview(studio, "ctrl+c", "Ctrl+C")),
+            t::muted(theme, keymap_preview(studio, "alt+space", "Alt+Space")),
+            t::muted(theme, tr.tr("settings-keymap-note")),
+        ]
+        .spacing(tokens::GAP_MD)
+        .into(),
     )
 }
 

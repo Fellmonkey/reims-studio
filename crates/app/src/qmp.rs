@@ -5,6 +5,10 @@
 //! fallback for engines that still publish QMP over TCP. This module owns
 //! the connection, greeting and reply framing; callers own the commands
 //! they send (`screendump`, migration, `quit`, …) over one connection.
+//!
+//! It also owns the one spelling table for key chords: both the CLI `key`
+//! command and the guest-bootstrap typer spell chords through
+//! [`parse_key_chord`], so `cmd+c` means Cmd+C everywhere.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -171,5 +175,282 @@ pub(crate) fn expect_success(reply: serde_json::Value) -> Result<(), String> {
     match reply.get("error") {
         Some(error) => Err(format!("QMP rejected the command: {error}")),
         None => Ok(()),
+    }
+}
+
+/// The guest qcode for one modifier target, side-aware: the bare (left)
+/// spellings map `Meta` to `meta_l`, the explicit right-side tokens
+/// (`ctrl_r`, `alt_r`) keep their side (`Meta` → `meta_r`). `None` drops
+/// the modifier from the chord.
+fn target_qcode(target: reims_core::prelude::ModTarget, right: bool) -> Option<&'static str> {
+    use reims_core::prelude::ModTarget;
+    match (target, right) {
+        (ModTarget::None, _) => None,
+        (ModTarget::Ctrl, false) => Some("ctrl"),
+        (ModTarget::Ctrl, true) => Some("ctrl_r"),
+        (ModTarget::Alt, false) => Some("alt"),
+        (ModTarget::Alt, true) => Some("alt_r"),
+        (ModTarget::Meta, false) => Some("meta_l"),
+        (ModTarget::Meta, true) => Some("meta_r"),
+    }
+}
+
+/// Parses one key chord (`ctrl+c`, `cmd+space`) into QEMU qcode names,
+/// applying the VM's per-modifier [`KeymapConfig`](reims_core::prelude::KeymapConfig).
+///
+/// Order: each `+`-separated part is trimmed and lowercased, friendly
+/// aliases resolve to their modifier *group* (`control` joins `ctrl`,
+/// `option`/`opt` join `alt`, and `cmd`/`command`/`meta`/`super`/`win` —
+/// spellings of the same physical host key — join the Super group), then
+/// each group is mapped through the config. A target of `None` drops the
+/// token. Explicit `meta_l`/`meta_r` tokens name the guest key directly
+/// and pass through unmapped, as do `shift`/`shift_r` (Shift means the
+/// same on both sides) and every non-modifier key. A chord left empty by
+/// the mapping is an error, as is an empty part (`ctrl++alt`).
+///
+/// # Errors
+///
+/// Returns why the chord is unusable: an empty part, or nothing left
+/// after the keymap dropped every key.
+pub(crate) fn parse_key_chord(
+    chord: &str,
+    keymap: reims_core::prelude::KeymapConfig,
+) -> Result<Vec<String>, String> {
+    let mut keys = Vec::new();
+    for part in chord.split('+') {
+        let normalized = part.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err(format!("empty key in chord '{chord}'"));
+        }
+        // Non-modifier keys — and the pass-through spellings `meta_l`,
+        // `meta_r`, `shift`, `shift_r` — keep their normalized name; QEMU
+        // judges anything it does not know.
+        let mapped: Option<&str> = match normalized.as_str() {
+            "ctrl" | "control" => target_qcode(keymap.ctrl, false),
+            "ctrl_r" => target_qcode(keymap.ctrl, true),
+            "alt" | "option" | "opt" => target_qcode(keymap.alt, false),
+            "alt_r" => target_qcode(keymap.alt, true),
+            "super" | "win" | "cmd" | "command" | "meta" => target_qcode(keymap.super_key, false),
+            "escape" => Some("esc"),
+            "enter" | "return" => Some("ret"),
+            "space" => Some("spc"),
+            other => {
+                keys.push(other.to_owned());
+                continue;
+            }
+        };
+        if let Some(qcode) = mapped {
+            keys.push(qcode.to_owned());
+        }
+    }
+    if keys.is_empty() {
+        return Err(format!(
+            "key chord '{chord}' is empty after the keymap mapping"
+        ));
+    }
+    Ok(keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_key_chord;
+    use reims_core::prelude::{KeymapConfig, ModTarget};
+
+    fn chord(text: &str, keymap: KeymapConfig) -> Vec<String> {
+        parse_key_chord(text, keymap).expect("chord parses")
+    }
+
+    #[test]
+    fn raw_keymap_keeps_host_modifiers_and_spells_cmd_as_meta_l() {
+        let raw = KeymapConfig::raw();
+        for spelling in ["cmd+c", "meta+c", "command+c", "super+c", "win+c"] {
+            assert_eq!(chord(spelling, raw), ["meta_l", "c"], "{spelling}");
+        }
+        assert_eq!(chord("option+c", raw), ["alt", "c"]);
+        assert_eq!(chord("ctrl+c", raw), ["ctrl", "c"]);
+        assert_eq!(chord("ctrl+alt+delete", raw), ["ctrl", "alt", "delete"]);
+        assert_eq!(chord("CTRL+C", raw), ["ctrl", "c"]);
+        assert_eq!(chord("ctrl + c", raw), ["ctrl", "c"]);
+        assert!(parse_key_chord("ctrl++alt", raw).is_err());
+    }
+
+    #[test]
+    fn macos_keymap_sends_host_ctrl_as_guest_cmd() {
+        let mac = KeymapConfig::macos();
+        assert_eq!(chord("ctrl+c", mac), ["meta_l", "c"]);
+        assert_eq!(chord("ctrl+alt+delete", mac), ["meta_l", "alt", "delete"]);
+        assert_eq!(chord("ctrl_r+c", mac), ["meta_r", "c"]);
+        assert_eq!(chord("cmd+c", mac), ["meta_l", "c"]);
+        // An explicit guest-side meta token is never remapped.
+        assert_eq!(chord("meta_r+c", mac), ["meta_r", "c"]);
+    }
+
+    #[test]
+    fn per_modifier_targets_remap_or_drop_their_group() {
+        let mut custom = KeymapConfig::raw();
+        custom.alt = ModTarget::Ctrl;
+        custom.super_key = ModTarget::None;
+        assert_eq!(chord("option+c", custom), ["ctrl", "c"]);
+        assert_eq!(chord("alt_r+c", custom), ["ctrl_r", "c"]);
+        assert_eq!(chord("cmd+c", custom), ["c"]);
+        assert!(parse_key_chord("win", custom).is_err());
+        assert_eq!(chord("shift+cmd+a", custom), ["shift", "a"]);
+    }
+
+    /// Finds a bundled `qemu-system-x86_64` for the real-QEMU proof: the
+    /// `REIMS_QEMU_BIN` override first, then the first
+    /// `engines/<id>/bin/qemu-system-x86_64(.exe)` under the repo root
+    /// (two levels up from this crate). `None` skips the test on machines
+    /// without an engine bundle, mirroring the other presence-gated tests.
+    fn bundled_qemu() -> Option<std::path::PathBuf> {
+        if let Some(explicit) = std::env::var_os("REIMS_QEMU_BIN") {
+            let path = std::path::PathBuf::from(explicit);
+            return path.is_file().then_some(path);
+        }
+        let binary = if cfg!(windows) {
+            "qemu-system-x86_64.exe"
+        } else {
+            "qemu-system-x86_64"
+        };
+        let engines = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("engines");
+        let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(&engines)
+            .ok()?
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.path().join("bin").join(binary))
+            .filter(|path| path.is_file())
+            .collect();
+        found.sort();
+        found.into_iter().next()
+    }
+
+    /// Reads QMP lines until a command reply (`return`/`error`) arrives,
+    /// skipping asynchronous events, like [`super::read_reply`] does for
+    /// a socket — but over the child's stdout.
+    fn read_reply(reader: &mut std::io::BufReader<std::process::ChildStdout>) -> serde_json::Value {
+        use std::io::BufRead as _;
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).expect("qemu stdout");
+            assert!(read > 0, "qemu closed the QMP stdio connection");
+            let value: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("qemu reply is JSON");
+            if value.get("return").is_some() || value.get("error").is_some() {
+                return value;
+            }
+        }
+    }
+
+    /// Sends one command to the child QEMU and returns its reply.
+    fn command(
+        stdin: &mut std::process::ChildStdin,
+        reader: &mut std::io::BufReader<std::process::ChildStdout>,
+        command: &serde_json::Value,
+    ) -> serde_json::Value {
+        use std::io::Write as _;
+        writeln!(stdin, "{command}").expect("write to qemu");
+        stdin.flush().expect("flush to qemu");
+        read_reply(reader)
+    }
+
+    /// Proves the parser's output against a real bundled QEMU: the chords
+    /// it builds for `cmd+c` (raw keymap) and `ctrl+c` (macOS keymap) are
+    /// accepted by `send-key` on a headless machine with no guest OS.
+    ///
+    /// Honest limit: this proves QEMU accepts and forwards the chord to
+    /// its keyboard device. It does not prove a booted macOS performs
+    /// Copy — that needs a real guest, which CI does not have.
+    #[test]
+    #[ignore = "needs a bundled qemu-system binary under engines/ (or REIMS_QEMU_BIN)"]
+    fn real_qemu_accepts_parsed_key_chords() {
+        use std::io::BufReader;
+        let Some(qemu) = bundled_qemu() else {
+            return;
+        };
+        let mut child = std::process::Command::new(&qemu)
+            .args([
+                "-display",
+                "none",
+                "-qmp",
+                "stdio",
+                "-machine",
+                "none",
+                "-m",
+                "16",
+                "-nodefaults",
+                "-no-reboot",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn qemu");
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut reader = BufReader::new(child.stdout.take().expect("qemu stdout"));
+
+        // The greeting is one line before any reply is read.
+        {
+            use std::io::BufRead as _;
+            let mut greeting = String::new();
+            reader.read_line(&mut greeting).expect("qemu greeting");
+            assert!(greeting.contains("\"QMP\""), "{greeting}");
+        }
+        let hello = command(
+            &mut stdin,
+            &mut reader,
+            &serde_json::json!({ "execute": "qmp_capabilities" }),
+        );
+        assert!(hello.get("return").is_some(), "{hello}");
+
+        // The schema is why the parser spells Cmd as meta_l: this QEMU's
+        // QKeyCode enum has meta_l/meta_r and no bare "meta".
+        let schema = command(
+            &mut stdin,
+            &mut reader,
+            &serde_json::json!({ "execute": "query-qmp-schema" }),
+        );
+        let schema_text = schema.to_string();
+        assert!(schema_text.contains("\"meta_l\""), "schema lists meta_l");
+        assert!(
+            !schema_text.contains("\"meta\""),
+            "schema must not list a bare meta qcode"
+        );
+
+        for (label, keys) in [
+            (
+                "cmd+c (raw)",
+                parse_key_chord("cmd+c", KeymapConfig::raw()).expect("raw chord"),
+            ),
+            (
+                "ctrl+c (mac)",
+                parse_key_chord("ctrl+c", KeymapConfig::macos()).expect("mac chord"),
+            ),
+        ] {
+            let reply = command(
+                &mut stdin,
+                &mut reader,
+                &serde_json::json!({
+                    "execute": "send-key",
+                    "arguments": {
+                        "keys": keys
+                            .iter()
+                            .map(|key| serde_json::json!({ "type": "qcode", "data": key }))
+                            .collect::<Vec<_>>(),
+                        "hold-time": 100,
+                    },
+                }),
+            );
+            assert!(reply.get("return").is_some(), "{label} rejected: {reply}");
+        }
+
+        let _ = command(
+            &mut stdin,
+            &mut reader,
+            &serde_json::json!({ "execute": "quit" }),
+        );
+        drop(stdin);
+        let status = child.wait().expect("qemu exits");
+        assert!(status.success(), "qemu status {status}");
     }
 }

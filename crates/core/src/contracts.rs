@@ -891,6 +891,138 @@ impl Validate for GuestForward {
     }
 }
 
+/// What a host modifier becomes in the guest, for one row of
+/// [`KeymapConfig`].
+///
+/// The guest is always macOS, where Copy is Cmd+C, not Ctrl+C — a Windows
+/// or Linux host user naming `ctrl+c` almost always means the copy shortcut,
+/// while automation naming it may mean a literal Ctrl (a terminal's SIGINT,
+/// `ctrl+alt+delete`). The mapping is therefore per modifier, not one global
+/// profile: each host modifier group can keep its meaning, borrow another
+/// modifier's, or be dropped. Serialized as the QEMU-facing name (`meta`
+/// means the `meta_l` qcode); friendly spellings (`cmd`, `option`, …) are
+/// normalized by the chord parser before this mapping applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModTarget {
+    /// The guest's Ctrl.
+    Ctrl,
+    /// The guest's Alt (Option on a macOS keyboard).
+    Alt,
+    /// The guest's Cmd (QEMU `meta_l`).
+    Meta,
+    /// The modifier is dropped from the chord.
+    None,
+}
+
+/// Which preset a [`KeymapConfig`] currently equals, for the settings UI:
+/// the raw defaults, the macOS-shortcuts preset, or anything in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeymapPreset {
+    /// Every modifier keeps its host meaning (Ctrl→Ctrl, Alt→Alt, ⌘→⌘).
+    Raw,
+    /// The host's Ctrl acts as the guest's Cmd; Alt stays Option.
+    Mac,
+    /// Some modifier row diverges from both presets.
+    Custom,
+}
+
+/// Per-modifier mapping for host key chords sent to the guest (the CLI
+/// `key` command and the guest-setup typer). Shift is not mapped: it means
+/// the same thing on both sides and passes through untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct KeymapConfig {
+    /// What `ctrl`/`control` becomes in the guest.
+    pub ctrl: ModTarget,
+    /// What `alt`/`option`/`opt` becomes in the guest.
+    pub alt: ModTarget,
+    /// What the Windows/Super key — and the `cmd`/`command`/`meta`/`win`
+    /// spellings, which name the same physical key on a host keyboard —
+    /// becomes in the guest.
+    #[serde(rename = "super")]
+    pub super_key: ModTarget,
+}
+
+impl Default for KeymapConfig {
+    /// The raw preset: every modifier keeps its host meaning.
+    fn default() -> Self {
+        Self::raw()
+    }
+}
+
+impl KeymapConfig {
+    /// The raw preset: Ctrl→Ctrl, Alt→Alt, Super→Cmd.
+    #[must_use]
+    pub const fn raw() -> Self {
+        Self {
+            ctrl: ModTarget::Ctrl,
+            alt: ModTarget::Alt,
+            super_key: ModTarget::Meta,
+        }
+    }
+
+    /// The macOS-shortcuts preset: Ctrl→Cmd, Alt→Option, Super→Cmd, so a
+    /// Windows host's `ctrl+c` copies in the guest.
+    #[must_use]
+    pub const fn macos() -> Self {
+        Self {
+            ctrl: ModTarget::Meta,
+            alt: ModTarget::Alt,
+            super_key: ModTarget::Meta,
+        }
+    }
+
+    /// Whether this is the raw preset (the serde skip test: a default
+    /// keymap writes nothing into `vm.toml`).
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(
+            (self.ctrl, self.alt, self.super_key),
+            (ModTarget::Ctrl, ModTarget::Alt, ModTarget::Meta)
+        )
+    }
+
+    /// Whether this is exactly the macOS-shortcuts preset.
+    #[must_use]
+    pub const fn is_macos(&self) -> bool {
+        matches!(
+            (self.ctrl, self.alt, self.super_key),
+            (ModTarget::Meta, ModTarget::Alt, ModTarget::Meta)
+        )
+    }
+
+    /// The preset this configuration currently equals, for the settings UI.
+    #[must_use]
+    pub const fn preset(&self) -> KeymapPreset {
+        if self.is_default() {
+            KeymapPreset::Raw
+        } else if self.is_macos() {
+            KeymapPreset::Mac
+        } else {
+            KeymapPreset::Custom
+        }
+    }
+
+    /// The preset named by a CLI `--keymap` value (`raw` or `mac`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractError::UnknownVariant`] for any other spelling.
+    pub fn from_preset_name(value: &str) -> Result<Self, ContractError> {
+        // The flag is user-typed, so it forgives case and padding; the serde
+        // spellings inside `vm.toml` stay exact.
+        match value.trim().to_ascii_lowercase().as_str() {
+            "raw" => Ok(Self::raw()),
+            "mac" => Ok(Self::macos()),
+            _ => Err(ContractError::UnknownVariant {
+                field: "keymap",
+                value: value.to_owned(),
+            }),
+        }
+    }
+}
+
 /// Virtual machine configuration stored in `vm.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -932,6 +1064,12 @@ pub struct VmConfig {
     /// guest's keyboard, so it is never done unasked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_guest_setup: bool,
+    /// How host key chords map onto guest keycodes for the CLI `key` command
+    /// ([`KeymapConfig`]). The default — and what a `vm.toml` written before
+    /// this field existed reads — is the raw mapping; the macOS preset maps
+    /// the host's Ctrl onto the guest's Cmd.
+    #[serde(default, skip_serializing_if = "KeymapConfig::is_default")]
+    pub keymap: KeymapConfig,
     /// `OpenCore` `ScanPolicy`: `983811` during install, `983299` afterwards.
     pub scan_policy: u32,
 }
@@ -955,6 +1093,7 @@ impl VmConfig {
             usb_devices: Vec::new(),
             forwards: Vec::new(),
             auto_guest_setup: false,
+            keymap: KeymapConfig::default(),
             scan_policy: SCAN_POLICY_INSTALL,
         }
     }
@@ -1315,6 +1454,41 @@ mod tests {
         let raw = toml::to_string(&config).expect("serialize vm config");
         let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
         assert_eq!(parsed, config);
+    }
+
+    /// A keymap a VM was given is saved and read back under its
+    /// `[keymap]` table; the default keymap writes nothing, and a
+    /// `vm.toml` predating the field reads as the raw preset.
+    #[test]
+    fn vm_config_keymap_round_trips_and_defaults() {
+        use crate::contracts::{KeymapConfig, KeymapPreset, ModTarget};
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.keymap = KeymapConfig::macos();
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        assert!(raw.contains("keymap"), "{raw}");
+        assert!(raw.contains("ctrl = \"meta\""), "{raw}");
+        assert!(raw.contains("super = \"meta\""), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, config);
+        assert!(parsed.keymap.is_macos());
+        assert_eq!(parsed.keymap.preset(), KeymapPreset::Mac);
+
+        let plain = VmConfig::new("macos-tahoe");
+        let raw = toml::to_string(&plain).expect("serialize vm config");
+        assert!(!raw.contains("keymap"), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed.keymap, KeymapConfig::default());
+        assert_eq!(parsed.keymap.preset(), KeymapPreset::Raw);
+
+        let mut custom = KeymapConfig::raw();
+        custom.alt = ModTarget::Ctrl;
+        assert_eq!(custom.preset(), KeymapPreset::Custom);
+        assert_eq!(
+            KeymapConfig::from_preset_name(" MAC ").expect("preset name"),
+            KeymapConfig::macos()
+        );
+        assert!(KeymapConfig::from_preset_name("bogus").is_err());
     }
 
     /// Forwards a VM was given are saved and read back, spell themselves as QEMU's

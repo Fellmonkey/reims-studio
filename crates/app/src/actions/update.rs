@@ -203,6 +203,8 @@ fn domain(message: &Message) -> Domain {
         | Message::ToggleSmbForward(_)
         | Message::ToggleScreenSharingForward(_)
         | Message::ToggleAutoGuestSetup(_)
+        | Message::SetKeymapPreset(_)
+        | Message::SetKeymapMod(..)
         | Message::AddPresetForward(_)
         | Message::RemoveForward(_)
         | Message::CycleForwardBind(_)
@@ -379,6 +381,11 @@ mod reducer {
         let _ = update(&mut studio, Message::ToggleSmbForward(true));
         let _ = update(&mut studio, Message::ToggleAutoGuestSetup(true));
 
+        let _ = update(
+            &mut studio,
+            Message::SetKeymapPreset(reims_core::prelude::KeymapPreset::Mac),
+        );
+
         let config = crate::vm::vm_config(&studio).expect("config");
         assert_eq!(
             config.forwards,
@@ -388,6 +395,46 @@ mod reducer {
             ]
         );
         assert!(config.auto_guest_setup);
+        assert!(config.keymap.is_macos());
+    }
+
+    #[test]
+    fn dashboard_keymap_edits_save_vm_toml() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let mut studio = boot_with_root(root);
+        let vm_dir = root.join("vms").join(&studio.vm_name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let path = vm_dir.join("vm.toml");
+        let config = VmConfig::new(studio.vm_name.clone());
+        fsutil::write_toml(&path, &config).expect("vm.toml");
+        studio.vm_config = Some(config);
+
+        let _ = update(
+            &mut studio,
+            Message::SetKeymapPreset(reims_core::prelude::KeymapPreset::Mac),
+        );
+        assert_eq!(studio.status.tone, Tone::Success);
+        let saved: VmConfig = load_toml(&path).expect("rewritten vm.toml");
+        assert!(saved.keymap.is_macos());
+
+        let _ = update(
+            &mut studio,
+            Message::SetKeymapMod(
+                crate::state::KeyMod::Alt,
+                reims_core::prelude::ModTarget::Ctrl,
+            ),
+        );
+        let saved: VmConfig = load_toml(&path).expect("rewritten vm.toml");
+        assert_eq!(saved.keymap.alt, reims_core::prelude::ModTarget::Ctrl);
+        assert_eq!(
+            saved.keymap.preset(),
+            reims_core::prelude::KeymapPreset::Custom
+        );
+        assert_eq!(
+            studio.form.keymap.preset(),
+            reims_core::prelude::KeymapPreset::Custom
+        );
     }
 
     #[test]
@@ -950,6 +997,11 @@ mod reducer {
             Message::ToggleSmbForward(false),
             Message::ToggleScreenSharingForward(true),
             Message::ToggleAutoGuestSetup(false),
+            Message::SetKeymapPreset(reims_core::prelude::KeymapPreset::Mac),
+            Message::SetKeymapMod(
+                crate::state::KeyMod::Ctrl,
+                reims_core::prelude::ModTarget::Meta,
+            ),
             Message::AddPresetForward(0),
             Message::RemoveForward(0),
             Message::CycleForwardBind(0),
@@ -1100,6 +1152,8 @@ mod reducer {
             | Message::ToggleSmbForward(_)
             | Message::ToggleScreenSharingForward(_)
             | Message::ToggleAutoGuestSetup(_)
+            | Message::SetKeymapPreset(_)
+            | Message::SetKeymapMod(..)
             | Message::AddPresetForward(_)
             | Message::RemoveForward(_)
             | Message::CycleForwardBind(_)

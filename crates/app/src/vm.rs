@@ -19,6 +19,7 @@ use crate::suspend;
 use iced::Task;
 use reims_core::prelude::EngineManifest;
 use reims_core::prelude::GuestForward;
+use reims_core::prelude::KeymapConfig;
 use reims_core::prelude::Validate;
 use reims_core::prelude::VmConfig;
 use reims_core::prelude::load_json;
@@ -388,6 +389,7 @@ pub(crate) struct VmForm<'a> {
     pub(crate) resolution: &'a str,
     pub(crate) forwards: &'a [GuestForward],
     pub(crate) auto_guest_setup: bool,
+    pub(crate) keymap: KeymapConfig,
     /// Locale for the validation sentences this parse can fail with.
     pub(crate) locale: crate::i18n::Locale,
 }
@@ -437,6 +439,7 @@ impl VmForm<'_> {
         let mut config = VmConfig::new(self.name.to_owned());
         config.forwards = self.forwards.to_vec();
         config.auto_guest_setup = self.auto_guest_setup;
+        config.keymap = self.keymap;
         config.ram_mib = ram;
         config.vcpus = vcpus;
         config.resolution.width = width
@@ -464,6 +467,7 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         resolution: &studio.form.resolution,
         forwards: &forwards,
         auto_guest_setup: studio.form.auto_guest_setup,
+        keymap: studio.form.keymap,
         locale: studio.locale.active,
     }
     .config()
@@ -506,6 +510,7 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
             studio.form.forward_screen_sharing,
         ),
         auto_guest_setup: studio.form.auto_guest_setup,
+        keymap: studio.form.keymap,
         engine_id,
         locale: studio.locale.active,
     })
@@ -519,6 +524,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         resolution: &job.resolution,
         forwards: &job.forwards,
         auto_guest_setup: job.auto_guest_setup,
+        keymap: job.keymap,
         locale: job.locale,
     }
     .config()?;
@@ -772,6 +778,19 @@ pub(crate) fn set_vm_forwards(studio: &mut Studio, forwards: Vec<GuestForward>) 
     let path = vm_toml(&studio.portable_root, &studio.vm_name);
     let mut config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
     config.forwards = forwards;
+    config.validate()?;
+    fsutil::write_toml(&path, &config)?;
+    studio.vm_config = Some(config);
+    Ok(())
+}
+
+/// Replaces the VM's keymap and saves it as [`set_vm_forwards`] saves the
+/// forwards. It applies to the next CLI `key` command — the keymap is read
+/// from `vm.toml` per invocation, so no restart is needed.
+pub(crate) fn set_vm_keymap(studio: &mut Studio, keymap: KeymapConfig) -> AppResult<()> {
+    let path = vm_toml(&studio.portable_root, &studio.vm_name);
+    let mut config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
+    config.keymap = keymap;
     config.validate()?;
     fsutil::write_toml(&path, &config)?;
     studio.vm_config = Some(config);

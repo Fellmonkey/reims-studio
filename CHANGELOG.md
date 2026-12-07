@@ -43,6 +43,17 @@ All notable changes to Reims Studio are recorded here. The format follows
   reports about itself. A VM may also opt in to having the one-time
   guest-tools setup typed into the guest automatically at the
   installed system's first start, instead of a manual copy-paste.
+- macOS-style guest key chords: the CLI `key` command now accepts
+  `cmd`/`command`/`meta`/`super`/`win` (sent as ⌘) and `option` (sent as
+  ⌥) spellings — trimmed and case-insensitive — instead of letting QEMU
+  reject the chord. A per-VM keymap (`keymap` in `vm.toml`, edited in
+  Settings → Keyboard shortcuts with per-modifier remapping and a live
+  preview, or per-invocation via `--keymap mac`) makes the host's Ctrl
+  send Cmd to the macOS guest; the default stays raw. Acceptance by the
+  bundled QEMU is pinned by an ignored real-QEMU test, and the chords
+  were verified against a booted macOS guest (Spotlight, copy via
+  Cmd+C). Interactive typing in the QEMU display window is unaffected:
+  that path belongs to the engine's display layer, not the launcher.
 
 ## [0.2.1] - 2026-12-06
 

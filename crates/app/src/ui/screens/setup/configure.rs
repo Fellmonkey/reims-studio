@@ -13,6 +13,7 @@ use crate::{Field, InstallerKind, Message, Studio, catalog, selected};
 use iced::widget::{checkbox, column, row, slider, text};
 use iced::{Length, Theme};
 use reims_core::prelude::EngineRelease;
+use reims_core::prelude::KeymapPreset;
 
 /// Minimum guest RAM, in MiB; below this macOS refuses to feel usable.
 const MIN_RAM_MIB: u64 = 2048;
@@ -145,6 +146,23 @@ fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         checkbox(studio.form.auto_guest_setup)
             .label(tr.tr("cfg-auto-tools"))
             .on_toggle(Message::ToggleAutoGuestSetup),
+        column![
+            t::body(theme, tr.tr("cfg-keymap-title")),
+            widgets::enum_tabs(
+                vec![tr.tr("cfg-keymap-raw"), tr.tr("cfg-keymap-mac")],
+                match studio.form.keymap.preset() {
+                    KeymapPreset::Mac => KeymapPreset::Mac,
+                    _ => KeymapPreset::Raw,
+                },
+                |index| match index {
+                    0 => KeymapPreset::Raw,
+                    _ => KeymapPreset::Mac,
+                },
+                Message::SetKeymapPreset,
+            ),
+            t::muted(theme, tr.tr("cfg-keymap-note")),
+        ]
+        .spacing(tokens::GAP_XS),
         t::muted(theme, tr.tr("cfg-network-note")),
     ]
     .spacing(tokens::GAP_XS)

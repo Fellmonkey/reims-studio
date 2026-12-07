@@ -58,6 +58,8 @@ fn handle_line(root: &Path, focus_requested: &AtomicBool, line: &str) -> String 
     let flags = crate::cli_cmd::Flags {
         json: request.json,
         yes: request.yes,
+        keymap: request.keymap,
+        keymap_invalid: request.keymap_invalid,
     };
     let outcome = crate::cli_cmd::execute(root, &request.cmd, &request.args, &flags);
     Response {

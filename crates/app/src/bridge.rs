@@ -402,18 +402,25 @@ fn type_text(
 pub(crate) fn type_bootstrap_into_guest(socket: &Path, command: &str) -> Result<(), String> {
     let mut reader = crate::qmp::connect_unix(socket, std::time::Duration::from_secs(5))
         .map_err(|error| format!("connecting to the guest QMP socket: {error}"))?;
-    // Spotlight is Cmd+Space, but QEMU builds differ in the meta key name
-    // (some reject "meta" outright). Try the known spellings in order until
-    // one is accepted; a rejected combo presses nothing.
+    // Spotlight is Cmd+Space. The shared chord parser spells Cmd as
+    // `meta_l` — the only bare-meta spelling QEMU accepts (its QKeyCode
+    // enum has meta_l/meta_r, no "meta"; verified against the bundled
+    // engine). Keep the right-side and F4 fallbacks for builds whose
+    // keyboard device answers only those; a rejected combo presses
+    // nothing.
     let mut last_error = String::new();
     let mut opened = false;
-    for keys in [
-        &["meta", "spc"][..],
-        &["meta_l", "spc"][..],
-        &["meta_r", "spc"][..],
-        &["f4"][..],
-    ] {
-        match press_keys(&mut reader, keys) {
+    let mut candidates: Vec<Vec<String>> = Vec::new();
+    for spelling in ["cmd+spc", "meta_r+spc", "f4"] {
+        if let Ok(keys) =
+            crate::qmp::parse_key_chord(spelling, reims_core::prelude::KeymapConfig::raw())
+        {
+            candidates.push(keys);
+        }
+    }
+    for keys in &candidates {
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        match press_keys(&mut reader, &refs) {
             Ok(()) => {
                 opened = true;
                 break;

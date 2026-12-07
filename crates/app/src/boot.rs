@@ -484,6 +484,7 @@ pub(crate) fn boot_from(
                 forward_smb: false,
                 forward_screen_sharing: false,
                 auto_guest_setup: false,
+            keymap: reims_core::prelude::KeymapConfig::default(),
                 post_install_applied: false,
                 vm_created: false,
                 modal: None,

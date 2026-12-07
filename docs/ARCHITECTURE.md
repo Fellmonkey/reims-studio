@@ -63,7 +63,7 @@ Host probe results are described by the `host_profiles/<fingerprint>.toml` contr
 
 The VM uses `q35`, `max-ram-below-4g=1G`, UTC RTC with host clock, `threads=1`, non-empty OVMF code and variable-store files, `ide.0` for OpenCore, `ide.1` for the installer and NVMe at `addr=0xa` for the system disk.
 
-Safe Mode (`vmware-svga`, 1080p maximum) isolates boot-chain faults. `lavapipe` isolates GPU-driver faults. The guest frame buffer is released with the engine process; the launcher does not capture or grab keyboard input.
+Safe Mode (`vmware-svga`, 1080p maximum) isolates boot-chain faults. `lavapipe` isolates GPU-driver faults. The guest frame buffer is released with the engine process; the launcher does not capture or grab keyboard input. Key chords the launcher itself sends — the CLI `key` command and the one-time guest-setup typer — go through one parser (`qmp.rs`): spellings from both platforms (`cmd`/`meta`/`super`/`win`, `option`, `control`, any case, padded with spaces) normalize to the QEMU qcodes this build accepts (`meta_l`/`meta_r` — QEMU has no bare `meta`), and a per-VM keymap (`keymap` in `vm.toml`: what Ctrl, Alt/Option and the Windows/Super key each become in the guest, with Raw and macOS-shortcuts presets) remaps modifier groups before sending; the CLI `--keymap raw|mac` flag overrides the saved keymap for one invocation. Interactive typing in the QEMU display window is untouched by all of this — it is the engine's display layer, and the launcher does not grab keyboard input.
 
 VM processes are owned by `reims-ctl` from the engine bundle. The launcher starts, stops and inspects a VM through that CLI and does not keep a QMP client or a process supervisor of its own.
 

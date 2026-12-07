@@ -33,6 +33,12 @@ pub(crate) struct Request {
     /// Destructive-operation confirmation (`--yes`).
     #[serde(default)]
     pub yes: bool,
+    /// Explicit `--keymap` preset for the `key` command, when given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keymap: Option<reims_core::prelude::KeymapConfig>,
+    /// `--keymap` carried a value that is neither preset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keymap_invalid: bool,
 }
 
 /// The reply to a [`Request`].
@@ -63,6 +69,8 @@ impl Request {
             args,
             json,
             yes,
+            keymap: None,
+            keymap_invalid: false,
         }
     }
 

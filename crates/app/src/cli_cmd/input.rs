@@ -2,7 +2,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{CmdOutcome, settings};
+use reims_core::prelude::KeymapConfig;
+
+use super::{CmdOutcome, Flags, settings};
 
 /// One QMP round-trip against the running VM. Requires a readable settings
 /// file up front so misuse (wrong portable root) fails before touching QEMU;
@@ -44,36 +46,44 @@ pub(super) fn qmp_outcome(root: &Path, args: &[String]) -> CmdOutcome {
     }
 }
 
-/// Parses one key chord (`ctrl+alt+delete`) into a QMP `send-key` command.
-/// A few friendly aliases map to their QKeyCode names; anything else is
-/// passed through for QEMU to judge.
-pub(super) fn key_chord_command(chord: &str) -> Result<Value, String> {
-    let mut keys = Vec::new();
-    for part in chord.split('+') {
-        if part.is_empty() {
-            return Err(format!("empty key in chord '{chord}'"));
-        }
-        let qcode = match part {
-            "enter" | "return" => "ret",
-            "escape" => "esc",
-            "space" => "spc",
-            other => other,
-        };
-        keys.push(json!({ "type": "qcode", "data": qcode }));
-    }
+/// Builds the QMP `send-key` command for one chord under `keymap` (see
+/// [`crate::qmp::parse_key_chord`] for the spellings). The hold time
+/// matches the guest-setup typer's, so a fast Cmd chord is not released
+/// before the guest polls the keyboard.
+pub(super) fn key_chord_command(chord: &str, keymap: KeymapConfig) -> Result<Value, String> {
+    let keys = crate::qmp::parse_key_chord(chord, keymap)?;
     Ok(json!({
         "execute": "send-key",
-        "arguments": { "keys": keys },
+        "arguments": {
+            "keys": keys
+                .iter()
+                .map(|key| json!({ "type": "qcode", "data": key }))
+                .collect::<Vec<_>>(),
+            "hold-time": 100,
+        },
     }))
 }
 
-pub(super) fn key_outcome(root: &Path, args: &[String]) -> CmdOutcome {
-    if args.is_empty() {
-        return CmdOutcome::usage("key requires a key chord, e.g.: key esc | key ctrl+alt+delete");
+/// The keymap a `key` command runs under: the `--keymap` flag when given,
+/// else the VM's saved keymap, else the raw default. An unreadable
+/// `vm.toml` falls back to raw rather than failing the key send.
+fn resolve_keymap(root: &Path, flags: &Flags) -> KeymapConfig {
+    if let Some(keymap) = flags.keymap {
+        return keymap;
     }
+    super::vm_config(root).map_or_else(|_| KeymapConfig::default(), |config| config.keymap)
+}
+
+pub(super) fn key_outcome(root: &Path, args: &[String], flags: &Flags) -> CmdOutcome {
+    if args.is_empty() {
+        return CmdOutcome::usage(
+            "key requires a key chord, e.g.: key esc | key ctrl+alt+delete | key cmd+c",
+        );
+    }
+    let keymap = resolve_keymap(root, flags);
     let mut commands = Vec::new();
     for chord in args {
-        match key_chord_command(chord) {
+        match key_chord_command(chord, keymap) {
             Ok(command) => commands.push(command),
             Err(error) => return CmdOutcome::usage(error),
         }

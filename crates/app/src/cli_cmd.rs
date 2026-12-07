@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use reims_core::prelude::{Channel, Settings as StudioSettings, VmConfig, load_toml};
+use reims_core::prelude::{Channel, KeymapConfig, Settings as StudioSettings, VmConfig, load_toml};
 
 mod capture;
 mod doctor;
@@ -28,6 +28,11 @@ pub(crate) struct Flags {
     pub json: bool,
     /// Confirm a destructive operation (snapshot restore/delete).
     pub yes: bool,
+    /// Explicit `--keymap` preset for the `key` command; overrides the
+    /// VM's saved keymap when given.
+    pub keymap: Option<KeymapConfig>,
+    /// `--keymap` carried a value that is neither `raw` nor `mac`.
+    pub keymap_invalid: bool,
 }
 
 /// Result of one CLI command: process exit code plus structured data.
@@ -74,10 +79,17 @@ impl CmdOutcome {
 /// in-process. Returns the process exit code.
 pub(crate) fn run_cli(arguments: &[String]) -> i32 {
     let (root, path, args, flags) = parse_cli(arguments);
+    if flags.keymap_invalid {
+        let outcome = CmdOutcome::usage("--keymap requires a value: raw or mac");
+        print_outcome(&flags, outcome.data.clone(), Some(&outcome.human));
+        return outcome.code;
+    }
     // A live GUI instance owns the VM lifecycle state; ask it first so
     // status/start/stop/suspend agree with the window the user sees.
-    let request =
+    let mut request =
         crate::pipe_proto::Request::new(&path_strs(&path), args.clone(), flags.json, flags.yes);
+    request.keymap = flags.keymap;
+    request.keymap_invalid = flags.keymap_invalid;
     if let Some(response) = crate::pipe_proto::try_request(&root, &request) {
         if response.ok {
             print_outcome(&flags, response.data.unwrap_or(Value::Null), None);
@@ -111,9 +123,11 @@ fn path_strs(path: &[String]) -> Vec<&str> {
 
 /// Splits `--cli` arguments into `(portable root, command path, args, flags)`.
 ///
-/// `--portable <dir>`, `--json` and `--yes` are accepted anywhere;
-/// everything else is positional: command words first, then the trailing
-/// arguments for the command (see [`split_command`]).
+/// `--portable <dir>`, `--json`, `--yes` and `--keymap <raw|mac>` are
+/// accepted anywhere; everything else is positional: command words first,
+/// then the trailing arguments for the command (see [`split_command`]). A
+/// `--keymap` value that is neither preset sets `keymap_invalid` instead
+/// of failing here, so the caller can answer with a usage error.
 pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<String>, Flags) {
     let mut root: Option<PathBuf> = None;
     let mut flags = Flags::default();
@@ -123,10 +137,17 @@ pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<Stri
         match arg.as_str() {
             "--json" => flags.json = true,
             "--yes" | "-y" => flags.yes = true,
+            "--keymap" => match iter.next() {
+                Some(value) => apply_keymap(&mut flags, value),
+                None => flags.keymap_invalid = true,
+            },
             "--portable" => {
                 if let Some(value) = iter.next() {
                     root = Some(PathBuf::from(value));
                 }
+            }
+            other if other.starts_with("--keymap=") => {
+                apply_keymap(&mut flags, other.trim_start_matches("--keymap="));
             }
             other if other.starts_with("--portable=") => {
                 root = Some(PathBuf::from(other.trim_start_matches("--portable=")));
@@ -141,6 +162,15 @@ pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<Stri
         args,
         flags,
     )
+}
+
+/// Records one `--keymap` value on the flags, marking the parse invalid
+/// when it names neither preset.
+fn apply_keymap(flags: &mut Flags, value: &str) {
+    match KeymapConfig::from_preset_name(value) {
+        Ok(keymap) => flags.keymap = Some(keymap),
+        Err(_) => flags.keymap_invalid = true,
+    }
 }
 
 /// Splits collected positionals into `(command path, trailing args)`.
@@ -189,6 +219,9 @@ fn split_command(mut positionals: Vec<String>) -> (Vec<String>, Vec<String>) {
 /// remainder. This is the single implementation behind both the pipe
 /// server and direct `--cli` runs, so behavior cannot drift between them.
 pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Flags) -> CmdOutcome {
+    if flags.keymap_invalid {
+        return CmdOutcome::usage("--keymap requires a value: raw or mac");
+    }
     let cmd: Vec<&str> = path.iter().map(String::as_str).collect();
     match cmd.as_slice() {
         [] | ["help"] | ["--help"] | ["-h"] => help_outcome(),
@@ -217,7 +250,7 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["compact"] | ["disk", "compact"] => snapshot::compact_outcome(root),
         ["shot", ..] => capture::shot_outcome(root, args),
         ["qmp", ..] => input::qmp_outcome(root, args),
-        ["key", ..] => input::key_outcome(root, args),
+        ["key", ..] => input::key_outcome(root, args, flags),
         ["type", ..] => input::type_outcome(root, args),
         ["click", ..] => input::pointer_outcome(root, args, true),
         ["mouse", ..] => input::pointer_outcome(root, args, false),
@@ -232,7 +265,7 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
 
 /// Usage text shared by `help` and unknown-command errors.
 pub(crate) const HELP: &str = "\
-Usage: reims-studio --cli [--json] [--yes] [--portable <dir>] <command>
+Usage: reims-studio --cli [--json] [--yes] [--keymap <raw|mac>] [--portable <dir>] <command>
 
   version                 name, version, recorded engine and channel
   doctor                  host checks (exit 1 when a blocker is found)
@@ -250,7 +283,8 @@ Usage: reims-studio --cli [--json] [--yes] [--portable <dir>] <command>
   compact                 rewrite the disk without freed clusters
   shot <path.png>         QMP screendump of the running VM saved as PNG
   qmp <json>              send one raw QMP command line and print the reply
-  key <chord>             send a key chord (esc, ctrl+alt+delete), repeatable
+  key <chord>             send a key chord (esc, cmd+c, ctrl+alt+delete), repeatable
+                          --keymap mac sends the host Ctrl as guest Cmd
   type <text>             type text into the guest, key by key
   click <x> <y>           absolute pointer press/release at (x, y)
   mouse <x> <y>           absolute pointer move to (x, y)
@@ -299,6 +333,7 @@ mod tests {
     use super::input::{drag_commands, key_chord_command, pointer_commands, type_commands};
     use crate::cli_cmd::Flags;
     use crate::cli_cmd::parse_cli;
+    use reims_core::prelude::KeymapConfig;
     use std::path::PathBuf;
 
     #[test]
@@ -435,15 +470,68 @@ mod tests {
 
     #[test]
     fn key_chord_parses_aliases_and_rejects_empty_parts() {
-        let command = key_chord_command("ctrl+enter").expect("chord");
-        let keys: Vec<&str> = command["arguments"]["keys"]
-            .as_array()
-            .expect("keys")
-            .iter()
-            .map(|key| key["data"].as_str().expect("qcode"))
-            .collect();
-        assert_eq!(keys, ["ctrl", "ret"]);
-        assert!(key_chord_command("ctrl++alt").is_err());
+        let raw = KeymapConfig::raw();
+        let mac = KeymapConfig::macos();
+        let keys_of = |chord: &str, keymap: KeymapConfig| -> Vec<String> {
+            let command = key_chord_command(chord, keymap).expect("chord");
+            assert_eq!(
+                command["arguments"]["hold-time"], 100,
+                "key chords hold like the guest-setup typer's"
+            );
+            command["arguments"]["keys"]
+                .as_array()
+                .expect("keys")
+                .iter()
+                .map(|key| key["data"].as_str().expect("qcode").to_owned())
+                .collect()
+        };
+        assert_eq!(keys_of("ctrl+enter", raw), ["ctrl", "ret"]);
+        // Every spelling of the host's Cmd key reaches the guest as meta_l
+        // under the raw keymap; QEMU has no bare "meta" qcode.
+        for spelling in ["cmd+c", "meta+c", "command+c", "super+c", "win+c"] {
+            assert_eq!(keys_of(spelling, raw), ["meta_l", "c"], "{spelling}");
+        }
+        assert_eq!(keys_of("option+c", raw), ["alt", "c"]);
+        assert_eq!(keys_of("CTRL+C", raw), ["ctrl", "c"]);
+        assert_eq!(keys_of("ctrl + c", raw), ["ctrl", "c"]);
+        // Raw keeps the historical payload byte-identical.
+        assert_eq!(keys_of("ctrl+alt+delete", raw), ["ctrl", "alt", "delete"]);
+        // The macOS preset sends the host Ctrl as the guest's Cmd.
+        assert_eq!(keys_of("ctrl+c", mac), ["meta_l", "c"]);
+        assert_eq!(keys_of("ctrl+alt+delete", mac), ["meta_l", "alt", "delete"]);
+        assert!(key_chord_command("ctrl++alt", raw).is_err());
+    }
+
+    #[test]
+    fn parses_keymap_flag_and_rejects_bad_values() {
+        let (_, path, args, flags) = parse_cli(&[
+            String::from("--keymap"),
+            String::from("mac"),
+            String::from("key"),
+            String::from("ctrl+c"),
+        ]);
+        assert_eq!(path, ["key"]);
+        assert_eq!(args, ["ctrl+c"]);
+        assert_eq!(flags.keymap, Some(KeymapConfig::macos()));
+        assert!(!flags.keymap_invalid);
+
+        let (_, _, _, flags) = parse_cli(&[
+            String::from("key"),
+            String::from("--keymap=bogus"),
+            String::from("ctrl+c"),
+        ]);
+        assert_eq!(flags.keymap, None);
+        assert!(flags.keymap_invalid);
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let outcome = execute(
+            directory.path(),
+            &["key".to_owned()],
+            &[String::from("ctrl+c")],
+            &flags,
+        );
+        assert_eq!(outcome.code, 2);
+        assert!(outcome.human.contains("--keymap"), "{}", outcome.human);
     }
 
     #[test]
@@ -487,5 +575,119 @@ mod tests {
             &Flags::default(),
         );
         assert_eq!(outcome.code, 2);
+    }
+
+    #[cfg(unix)]
+    fn bind_fake_qmp_socket(
+        path: &std::path::Path,
+    ) -> std::io::Result<std::os::unix::net::UnixListener> {
+        std::os::unix::net::UnixListener::bind(path)
+    }
+
+    #[cfg(windows)]
+    fn bind_fake_qmp_socket(path: &std::path::Path) -> std::io::Result<uds_windows::UnixListener> {
+        uds_windows::UnixListener::bind(path)
+    }
+
+    /// Regression `local/069`: a `cmd+c` chord (and a `ctrl+c` under a
+    /// macOS keymap saved in `vm.toml`) reaches the fake QMP peer as
+    /// exactly `send-key [meta_l, c]` with the 100 ms hold, instead of
+    /// the bare `cmd`/`ctrl` spellings QEMU rejects or sends as Ctrl.
+    #[test]
+    fn fake_qmp_cmd_chord_sends_meta_l_with_hold_time() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{Arc, Mutex};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        let socket = crate::actions::ctl::qmp_socket_path(root, reims_engine_mgr::DEFAULT_VM);
+        if let Some(parent) = socket.parent() {
+            std::fs::create_dir_all(parent).expect("socket dir");
+        }
+        let listener = bind_fake_qmp_socket(&socket).expect("fake qmp listener");
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_captured = captured.clone();
+        // One connection per `key` invocation, two invocations below.
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().expect("accept qmp");
+                let mut reader = BufReader::new(stream);
+                reader
+                    .get_mut()
+                    .write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11}}}}\n")
+                    .expect("greeting");
+                reader.get_mut().flush().expect("flush greeting");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).expect("read command") == 0 {
+                        break;
+                    }
+                    let request: serde_json::Value =
+                        serde_json::from_str(line.trim()).expect("valid QMP command");
+                    let is_key = request["execute"] == "send-key";
+                    if is_key {
+                        server_captured.lock().expect("captured lock").push(request);
+                    }
+                    reader
+                        .get_mut()
+                        .write_all(b"{\"return\":{}}\n")
+                        .expect("reply");
+                    reader.get_mut().flush().expect("flush reply");
+                    if is_key {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let outcome = execute(
+            root,
+            &["key".to_owned()],
+            &[String::from("cmd+c")],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+
+        // The macOS preset saved with the VM turns a later ctrl+c into
+        // the same Cmd+C on the wire, with no flag on the command line.
+        let vm_dir = root.join("vms").join(reims_engine_mgr::DEFAULT_VM);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        std::fs::write(
+            vm_dir.join("vm.toml"),
+            "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+             disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+             audio = true\nverbose = false\nhidpi = \"1x\"\n\
+             mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+             [resolution]\nwidth = 1920\nheight = 1080\n\n\
+             [keymap]\nctrl = \"meta\"\nalt = \"alt\"\nsuper = \"meta\"\n",
+        )
+        .expect("vm.toml");
+        let outcome = execute(
+            root,
+            &["key".to_owned()],
+            &[String::from("ctrl+c")],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+
+        server.join().expect("fake qmp server");
+        let captured = captured.lock().expect("captured lock");
+        assert_eq!(captured.len(), 2, "{captured:?}");
+        for request in captured.iter() {
+            let keys: Vec<&str> = request["arguments"]["keys"]
+                .as_array()
+                .expect("keys")
+                .iter()
+                .map(|key| key["data"].as_str().expect("qcode"))
+                .collect();
+            assert_eq!(keys, ["meta_l", "c"], "{request}");
+            assert_eq!(request["arguments"]["hold-time"], 100, "{request}");
+        }
+        let _ = std::fs::remove_file(&socket);
     }
 }

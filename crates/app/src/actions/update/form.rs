@@ -2,10 +2,11 @@
 
 use iced::Task;
 
+use crate::state::KeyMod;
 use crate::ui::theme::Notice;
 use crate::ui::toast::Kind as ToastKind;
-use crate::{Message, Studio, apply_edit, save_settings, set_vm_forwards};
-use reims_core::prelude::{ForwardBind, ForwardProtocol, GuestForward};
+use crate::{Message, Studio, apply_edit, save_settings, set_vm_forwards, set_vm_keymap};
+use reims_core::prelude::{ForwardBind, ForwardProtocol, GuestForward, KeymapConfig, KeymapPreset};
 
 /// The forwards the cached VM config currently holds, loading it first
 /// when the dashboard reaches the editor before anything else did.
@@ -40,6 +41,41 @@ fn apply_forwards(studio: &mut Studio, forwards: Vec<GuestForward>) {
     }
 }
 
+/// The keymap the UI is showing: the saved VM's when one is loaded (the
+/// form boots at the raw default even for a VM saved with another
+/// keymap), else the wizard form's.
+fn current_keymap(studio: &Studio) -> KeymapConfig {
+    studio
+        .vm_config
+        .as_ref()
+        .map_or(studio.form.keymap, |config| config.keymap)
+}
+
+/// Applies a keymap choice to the form and, when a VM contract already
+/// exists (the Settings page), writes it into `vm.toml` at once — the
+/// CLI `key` command reads the saved keymap per invocation. In the
+/// wizard there is no contract yet, so the form value alone rides the
+/// creation job, exactly like `auto_guest_setup`.
+fn apply_keymap(studio: &mut Studio, keymap: KeymapConfig) {
+    studio.form.keymap = keymap;
+    if studio.vm_config.is_none() {
+        return;
+    }
+    match set_vm_keymap(studio, keymap) {
+        Ok(()) => {
+            studio.status = Notice::success(studio.locale.tr("act-keymap-saved"));
+            studio.push_log(studio.locale.tr("act-keymap-saved-log"));
+        }
+        Err(error) => {
+            studio.status = Notice::error(studio.locale.tr_args(
+                "act-keymap-not-saved",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
+            ));
+            studio.push_log(studio.locale.tr("act-keymap-save-failed-log"));
+        }
+    }
+}
+
 /// Settings form edits and persistence.
 pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
@@ -61,6 +97,27 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::ToggleAutoGuestSetup(on) => {
             studio.form.auto_guest_setup = on;
+            Task::none()
+        }
+        Message::SetKeymapPreset(preset) => {
+            let keymap = match preset {
+                KeymapPreset::Raw => KeymapConfig::raw(),
+                KeymapPreset::Mac => KeymapConfig::macos(),
+                // Custom is a label for a diverged keymap, not a choice:
+                // picking its tab changes no row.
+                KeymapPreset::Custom => current_keymap(studio),
+            };
+            apply_keymap(studio, keymap);
+            Task::none()
+        }
+        Message::SetKeymapMod(kind, target) => {
+            let mut keymap = current_keymap(studio);
+            match kind {
+                KeyMod::Ctrl => keymap.ctrl = target,
+                KeyMod::Alt => keymap.alt = target,
+                KeyMod::Super => keymap.super_key = target,
+            }
+            apply_keymap(studio, keymap);
             Task::none()
         }
         Message::ForwardDraftHost(value) => {

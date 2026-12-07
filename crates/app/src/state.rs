@@ -9,7 +9,10 @@ use crate::update_check;
 use iced::Theme;
 use reims_core::prelude::Channel;
 use reims_core::prelude::EngineRelease;
+use reims_core::prelude::KeymapConfig;
+use reims_core::prelude::KeymapPreset;
 use reims_core::prelude::LogBuffer;
+use reims_core::prelude::ModTarget;
 use reims_core::prelude::VmConfig;
 use reims_platform::HostMetrics;
 use reims_platform::PreflightReport;
@@ -191,6 +194,8 @@ pub(crate) struct VmCreateJob {
     /// Type the guest-tools bootstrap automatically at the installed
     /// system's first start.
     pub(crate) auto_guest_setup: bool,
+    /// Per-modifier mapping for host key chords sent to the guest.
+    pub(crate) keymap: KeymapConfig,
     pub(crate) engine_id: String,
     /// Locale captured at job creation, for worker-thread error wording.
     pub(crate) locale: crate::i18n::Locale,
@@ -407,6 +412,9 @@ pub(crate) struct VmFormState {
     /// Type the guest-tools bootstrap automatically at the first start of the
     /// installed system, instead of leaving it to a manual copy-paste.
     pub(crate) auto_guest_setup: bool,
+    /// Per-modifier mapping for host key chords sent to the guest, as
+    /// chosen in the wizard (preset) or Settings (per-modifier rows).
+    pub(crate) keymap: KeymapConfig,
     pub(crate) post_install_applied: bool,
     /// The VM exists; the user still has to perform the Recovery steps.
     pub(crate) vm_created: bool,
@@ -854,6 +862,18 @@ pub(crate) enum Field {
     SnapshotName,
 }
 
+/// One host modifier row of the keymap settings: which physical key group
+/// a [`Message::SetKeymapMod`] edit controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyMod {
+    /// The Ctrl key group.
+    Ctrl,
+    /// The Alt/Option key group.
+    Alt,
+    /// The Windows/Super key group (also spelled Cmd on the host side).
+    Super,
+}
+
 /// Messages produced by widgets and subscriptions.
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
@@ -913,6 +933,13 @@ pub(crate) enum Message {
     ToggleScreenSharingForward(bool),
     /// Type the guest-tools bootstrap automatically at the first start.
     ToggleAutoGuestSetup(bool),
+    /// Apply a whole keymap preset (Raw or macOS shortcuts) to the form
+    /// and, when a VM already exists, to its saved config. The Custom tab
+    /// sends this too and changes nothing: it only labels a keymap whose
+    /// rows diverge from both presets.
+    SetKeymapPreset(KeymapPreset),
+    /// Set one modifier row of the keymap to a new guest target.
+    SetKeymapMod(KeyMod, ModTarget),
     /// Add one preset forward (0 SSH, 1 file sharing, 2 Screen Sharing).
     AddPresetForward(usize),
     /// Remove the forward at this index from the VM's configuration.
