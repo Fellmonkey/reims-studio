@@ -4007,7 +4007,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reims-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "regex",
@@ -4021,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "reims-engine-mgr"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "reims-core",
  "sha2",
@@ -4033,7 +4033,7 @@ dependencies = [
 
 [[package]]
 name = "reims-guest-bridge"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "reims-core",
  "tempfile",
@@ -4043,7 +4043,7 @@ dependencies = [
 
 [[package]]
 name = "reims-platform"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "reims-core",
  "sysinfo",
@@ -4053,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "reims-studio"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ash",
  "embed-resource",
@@ -4086,7 +4086,7 @@ dependencies = [
 
 [[package]]
 name = "reims-testkit"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "reims-core",
  "serde",
@@ -5360,7 +5360,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vk-gpu-select"
-version = "0.2.1"
+version = "0.3.0"
 
 [[package]]
 name = "vswhom"
