@@ -34,6 +34,8 @@ fn main() {
             format!("1 ICON \"{out}/app.ico\"\n1 24 \"{out}/app.manifest\"\n"),
         )
         .expect("write app.rc");
-        embed_resource::compile(&rc_path, embed_resource::NONE);
+        embed_resource::compile(&rc_path, embed_resource::NONE)
+            .manifest_optional()
+            .expect("embed app resources");
     }
 }
