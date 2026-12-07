@@ -78,6 +78,7 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
             }
         }
         Message::InstallEngine | Message::RetryInstall => start_install(studio),
+        Message::InstallEngineUpdate => super::engine_update::on_install_engine_update(studio),
         Message::CancelInstall => {
             if studio.engine_install.installing {
                 studio.engine_install.cancel.store(true, Ordering::Relaxed);
@@ -109,6 +110,10 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
                     ));
                 }
             }
+            // A banner-started download applies itself now (or parks in
+            // ReadyToApply while the VM runs/is suspended); a failure
+            // clears the pending flag and keeps the retry path above.
+            super::engine_update::finish_pending_engine_update(studio, &engine_id, ok);
             let toast = finish_action(studio, ActionKind::Install, outcome);
             if ok {
                 studio.toasts.retitle(

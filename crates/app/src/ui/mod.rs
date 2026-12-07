@@ -31,7 +31,7 @@ use crate::update_check::{UpdateState, ring_fraction};
 use crate::{Message, Modal, Studio};
 
 /// Persisted appearance choices: mode, base color, accent and radius.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UiPrefs {
     /// Dark or light.
     pub mode: Mode,
@@ -54,6 +54,10 @@ pub struct UiPrefs {
     /// Explicit interface language, or `None` to follow the system
     /// language (re-resolved at every launch, like the theme).
     pub language: Option<crate::i18n::Locale>,
+    /// Engine channels whose updates the user subscribes to, persisted as
+    /// the comma-separated `engine_update_channels` string. Absent from
+    /// the file means Master only; an empty string means no offers.
+    pub engine_update_channels: Vec<reims_core::prelude::Channel>,
 }
 
 impl Default for UiPrefs {
@@ -67,6 +71,7 @@ impl Default for UiPrefs {
             autoupdate: true,
             tray_minimize: true,
             language: None,
+            engine_update_channels: vec![reims_core::prelude::Channel::Master],
         }
     }
 }
@@ -80,6 +85,56 @@ struct UiPreferences {
     autoupdate: Option<bool>,
     tray_minimize: Option<bool>,
     language: Option<String>,
+    engine_update_channels: Option<String>,
+}
+
+/// Engine channels in subscription order: the canonical order the
+/// `engine_update_channels` preference is written and read back in.
+pub(crate) const ENGINE_UPDATE_CHANNEL_ORDER: [reims_core::prelude::Channel; 3] = [
+    reims_core::prelude::Channel::Master,
+    reims_core::prelude::Channel::Development,
+    reims_core::prelude::Channel::Patched,
+];
+
+/// Parses the comma-separated `engine_update_channels` preference.
+///
+/// Absent means the default subscription (Master only); a present-but-empty
+/// string means the user unsubscribed from everything. Unknown tokens are
+/// ignored and the result is deduplicated into canonical channel order.
+pub(crate) fn parse_engine_update_channels(raw: Option<&str>) -> Vec<reims_core::prelude::Channel> {
+    use std::str::FromStr;
+    let Some(raw) = raw else {
+        return vec![reims_core::prelude::Channel::Master];
+    };
+    let mut subscribed = Vec::new();
+    for token in raw.split(',') {
+        let token = token.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        if let Ok(channel) = reims_core::prelude::Channel::from_str(&token)
+            && !subscribed.contains(&channel)
+        {
+            subscribed.push(channel);
+        }
+    }
+    ENGINE_UPDATE_CHANNEL_ORDER
+        .iter()
+        .copied()
+        .filter(|channel| subscribed.contains(channel))
+        .collect()
+}
+
+/// Formats a channel subscription as the canonical comma-separated string
+/// stored in `engine_update_channels` (empty when subscribed to nothing).
+pub(crate) fn format_engine_update_channels(channels: &[reims_core::prelude::Channel]) -> String {
+    ENGINE_UPDATE_CHANNEL_ORDER
+        .iter()
+        .copied()
+        .filter(|channel| channels.contains(channel))
+        .map(|channel| channel.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Reads the persisted appearance preferences; missing or unknown values
@@ -94,6 +149,7 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         autoupdate: None,
         tray_minimize: None,
         language: None,
+        engine_update_channels: None,
     });
     let (mode, follow_system) = match stored.theme.as_deref() {
         Some("light") => (Mode::Light, false),
@@ -143,6 +199,9 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
             .language
             .as_deref()
             .and_then(crate::i18n::Locale::from_tag),
+        engine_update_channels: parse_engine_update_channels(
+            stored.engine_update_channels.as_deref(),
+        ),
     }
 }
 
@@ -221,11 +280,12 @@ pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), Stri
     crate::fsutil::write_atomic(
         &root.join("ui_settings.toml"),
         format!(
-            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_minimize = {}\n{language_line}",
+            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_minimize = {}\nengine_update_channels = \"{}\"\n{language_line}",
             prefs.base.name(),
             prefs.radius.to_string().to_lowercase(),
             prefs.autoupdate,
-            prefs.tray_minimize
+            prefs.tray_minimize,
+            format_engine_update_channels(&prefs.engine_update_channels)
         )
         .as_bytes(),
     )
@@ -575,7 +635,7 @@ mod tests {
         save_ui_prefs(directory.path(), &light).expect("save prefs");
         assert_eq!(
             std::fs::read_to_string(directory.path().join("ui_settings.toml")).expect("read"),
-            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\n"
+            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\nengine_update_channels = \"master\"\n"
         );
         assert_eq!(load_ui_prefs(directory.path()), light);
 
@@ -588,6 +648,10 @@ mod tests {
             autoupdate: false,
             tray_minimize: false,
             language: None,
+            engine_update_channels: vec![
+                reims_core::prelude::Channel::Master,
+                reims_core::prelude::Channel::Development,
+            ],
         };
         save_ui_prefs(directory.path(), &custom).expect("save prefs");
         assert_eq!(load_ui_prefs(directory.path()), custom);
@@ -648,5 +712,60 @@ mod tests {
         let raw = std::fs::read_to_string(&settings).expect("read prefs");
         assert!(raw.contains("tray_minimize = false"), "{raw}");
         assert_eq!(load_ui_prefs(directory.path()), off);
+    }
+
+    #[test]
+    fn engine_update_channels_default_master_and_round_trip() {
+        use reims_core::prelude::Channel;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let settings = directory.path().join("ui_settings.toml");
+        // Absent from a pre-existing file: Master only.
+        std::fs::write(&settings, "theme = \"dark\"\n").expect("write fixture");
+        assert_eq!(
+            load_ui_prefs(directory.path()).engine_update_channels,
+            vec![Channel::Master]
+        );
+        // Present but empty: subscribed to nothing (offers off).
+        std::fs::write(&settings, "engine_update_channels = \"\"\n").expect("write fixture");
+        assert_eq!(
+            load_ui_prefs(directory.path()).engine_update_channels,
+            Vec::<Channel>::new()
+        );
+        // Unknown tokens ignored, duplicates/whitespace/case normalised,
+        // output in canonical channel order.
+        std::fs::write(
+            &settings,
+            "engine_update_channels = \" Patched, master ,patched,nope\"\n",
+        )
+        .expect("write fixture");
+        assert_eq!(
+            load_ui_prefs(directory.path()).engine_update_channels,
+            vec![Channel::Master, Channel::Patched]
+        );
+
+        let custom = UiPrefs {
+            follow_system: false,
+            engine_update_channels: vec![Channel::Development, Channel::Master],
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &custom).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(
+            raw.contains("engine_update_channels = \"master,development\""),
+            "{raw}"
+        );
+        assert_eq!(
+            load_ui_prefs(directory.path()).engine_update_channels,
+            vec![Channel::Master, Channel::Development]
+        );
+
+        let none = UiPrefs {
+            follow_system: false,
+            engine_update_channels: Vec::new(),
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &none).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(raw.contains("engine_update_channels = \"\""), "{raw}");
     }
 }

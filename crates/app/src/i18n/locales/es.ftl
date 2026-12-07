@@ -84,6 +84,18 @@ update-retry = Reintentar
 update-cancel = Cancelar
 update-collapse = Contraer tarjeta de actualización
 update-dismiss = Descartar actualización
+engine-update-available = Actualización del motor disponible
+engine-update-available-body = Una compilación de motor { $channel } más reciente, { $new }, está disponible. Esta VM usa { $current }.
+engine-update-ready-body = La compilación de motor { $channel } { $new } está descargada y lista para aplicarse.
+engine-update-install = Actualizar motor
+engine-update-apply = Aplicar actualización
+engine-update-view = Ver compilación
+engine-update-dismiss = Descartar actualización del motor
+engine-update-collapse = Contraer el aviso de actualización del motor
+engine-update-expand = Expandir el aviso de actualización del motor
+engine-update-meta = Compilada el { $date } · { $size }
+engine-update-running-note = La VM está en ejecución: primero termina la descarga; la aplicación espera a que se detenga.
+engine-update-suspended-note = Esta VM tiene un estado suspendido: resúmelo o descártalo antes de aplicar el nuevo motor.
 
 # --- Doctor fix help modal ---
 
@@ -110,6 +122,11 @@ appearance-accent-none = ninguno
 appearance-radius = Radio de esquinas
 appearance-autoupdate = Comprobar actualizaciones automáticamente
 appearance-autoupdate-note = Desde GitHub Releases; al instalarlos se reinicia el lanzador.
+engine-updates-title = Actualizaciones del motor
+engine-updates-note = Ofrecer compilaciones de motor más recientes de los canales seleccionados. Hoy solo se publica Master; los demás canales surtirán efecto cuando publiquen. Desmarcar todos los canales desactiva las ofertas de actualización del motor.
+engine-channel-master = Master
+engine-channel-development = Development
+engine-channel-patched = Patched
 appearance-tray = Minimizar a la bandeja del sistema al cerrar la ventana
 appearance-tray-note = Cerrar la ventana mantiene el lanzador en ejecución en la bandeja del sistema.
 appearance-on = Sí
@@ -699,6 +716,7 @@ ep-summary-body = Un motor es un paquete compilado por la CI: los controladores 
 ep-build-docs = Documentación de compilación
 ep-builds-title = Compilaciones publicadas
 ep-badge-active = Activa
+ep-badge-newer = Hay una más reciente
 ep-row-meta = { $date } · { $size } · macOS { $range }
 ep-undated = sin fecha
 ep-none-title = Ninguna compilación seleccionada
@@ -1026,6 +1044,11 @@ act-update-install-failed-log = la instalación de la actualización falló: { $
 act-autoupdate-on = Comprobaciones automáticas de actualizaciones activadas.
 act-autoupdate-off = Comprobaciones automáticas de actualizaciones desactivadas.
 act-autoupdate-not-saved = El ajuste de comprobación de actualizaciones no se guardó: { $error }
+act-engine-update-available-log = actualización del motor disponible: { $new } (en uso: { $current })
+act-engine-update-check-failed-log = la comprobación del catálogo de motores falló: { $error }
+act-engine-autoupdate-not-saved = La suscripción a actualizaciones del motor no se guardó: { $error }
+act-engine-channel-subscribed = Actualizaciones del motor desde { $channel } activadas.
+act-engine-channel-unsubscribed = Actualizaciones del motor desde { $channel } desactivadas.
 
 # --- Boot ---
 

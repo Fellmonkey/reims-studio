@@ -753,6 +753,73 @@ pub(crate) struct UpdateUiState {
     pub(crate) cancel: Arc<AtomicBool>,
 }
 
+/// Engine build on offer in the dashboard banner, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EngineUpdateState {
+    /// No newer subscribed build than the recorded engine.
+    Idle,
+    /// A newer subscribed build was found; applying it is one click away.
+    Available {
+        /// Build that can be downloaded/applied.
+        candidate: EngineRelease,
+        /// Engine id the VM is currently recorded to use.
+        current_id: String,
+    },
+    /// The candidate is downloaded but could not be applied yet because
+    /// the VM is running or suspended; applying waits for a stopped VM.
+    ReadyToApply {
+        /// Downloaded build waiting to be applied.
+        candidate: EngineRelease,
+    },
+}
+
+impl EngineUpdateState {
+    /// Build currently on offer, when any variant carries one.
+    pub(crate) fn candidate(&self) -> Option<&EngineRelease> {
+        match self {
+            Self::Idle => None,
+            Self::Available { candidate, .. } | Self::ReadyToApply { candidate } => Some(candidate),
+        }
+    }
+}
+
+/// Engine-update prompt state: subscription, fetched extra catalogs and
+/// the offer shown on the dashboard, mirroring [`UpdateUiState`] for the
+/// launcher itself. Download progress itself stays in `EngineInstallState`.
+pub(crate) struct EngineUpdateUiState {
+    pub(crate) state: EngineUpdateState,
+    /// Whether the dashboard banner is expanded (versus its slim row).
+    pub(crate) banner_open: bool,
+    /// Engine id the user dismissed; suppressed until a newer build is seen.
+    pub(crate) dismissed_engine_id: Option<String>,
+    /// When the last extra-catalog fetch started, gating single-flight.
+    pub(crate) last_check: Option<std::time::Instant>,
+    /// Whether an extra-catalog fetch is already in flight.
+    pub(crate) check_pending: bool,
+    /// Channels whose engine updates are offered, from `ui_settings.toml`
+    /// (`engine_update_channels`). Absent means Master only.
+    pub(crate) subscribed: Vec<Channel>,
+    /// Fetched catalogs for subscribed channels other than the studio's
+    /// current catalog channel, merged with `Studio.engines` only for
+    /// evaluation so the Engine page selection UI is undisturbed.
+    pub(crate) catalogs: Vec<EngineRelease>,
+    /// Candidate engine id to apply automatically once its download
+    /// finishes, set only by the banner's update action.
+    pub(crate) pending_apply: Option<String>,
+}
+
+impl EngineUpdateUiState {
+    /// Whether `channel`'s engine updates are currently offered.
+    pub(crate) fn subscribes(&self, channel: Channel) -> bool {
+        self.subscribed.contains(&channel)
+    }
+
+    /// Whether this exact engine id was dismissed by the user.
+    pub(crate) fn is_dismissed(&self, engine_id: &str) -> bool {
+        self.dismissed_engine_id.as_deref() == Some(engine_id)
+    }
+}
+
 /// System-tray presence and the single-instance pipe focus flag.
 pub(crate) struct TrayState {
     /// Minimize to the tray instead of quitting when the window closes,
@@ -810,6 +877,7 @@ pub(crate) struct Studio {
     pub(crate) theme: ThemeState,
     pub(crate) locale: LocaleState,
     pub(crate) update: UpdateUiState,
+    pub(crate) engine_update: EngineUpdateUiState,
     pub(crate) tray: TrayState,
 }
 
@@ -1145,6 +1213,19 @@ pub(crate) enum Message {
     ToggleUpdateCard,
     /// Enable or disable the periodic update check.
     SetAutoUpdate(bool),
+    /// Result of fetching subscribed channels' catalogs beyond the current
+    /// catalog channel, used only to evaluate engine update offers.
+    EngineCatalogsRefreshed(Result<Vec<EngineRelease>, String>),
+    /// Hide the engine update banner until a newer build is found.
+    DismissEngineUpdate,
+    /// Expand or collapse the engine update banner.
+    ToggleEngineUpdateBanner,
+    /// Open the candidate build on the Engine page.
+    ViewEngineUpdate,
+    /// Download (if needed) and apply the offered engine build.
+    InstallEngineUpdate,
+    /// Subscribe or unsubscribe one channel's engine updates.
+    SetEngineUpdateChannel(Channel, bool),
     /// Show/focus the main window (tray Open item or tray icon click).
     TrayOpen,
     /// The window's close button was requested; intercepted so the

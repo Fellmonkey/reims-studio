@@ -12,6 +12,7 @@ mod autoupdate;
 mod bridge;
 mod catalog;
 mod doctor;
+pub(crate) mod engine_update;
 mod form;
 mod install;
 mod shell;
@@ -20,6 +21,7 @@ mod telemetry;
 mod tick;
 mod vm;
 
+pub(crate) use engine_update::{engine_catalogs_task, evaluate_engine_update};
 pub(crate) use snapshots::list_snapshots_task;
 
 /// Which handler owns a message.
@@ -70,6 +72,7 @@ fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
         autoupdate: studio.update.autoupdate,
         tray_minimize: studio.tray.minimize,
         language: studio.locale.stored(),
+        engine_update_channels: studio.engine_update.subscribed.clone(),
     }
 }
 
@@ -142,16 +145,22 @@ fn domain(message: &Message) -> Domain {
         Message::RefreshCatalog
         | Message::CatalogFetched(_)
         | Message::CatalogBootRefreshed(_)
+        | Message::EngineCatalogsRefreshed(_)
         | Message::SelectEngine(_)
         | Message::ApplyEngine
         | Message::Channel(_)
         | Message::CopyEngineUrl
-        | Message::OpenRelease => Domain::Catalog,
+        | Message::OpenRelease
+        | Message::DismissEngineUpdate
+        | Message::ToggleEngineUpdateBanner
+        | Message::ViewEngineUpdate
+        | Message::SetEngineUpdateChannel(..) => Domain::Catalog,
         Message::PrepareInstaller
         | Message::RetryInstaller
         | Message::InstallerKind(_)
         | Message::InstallerPrepared(_)
         | Message::InstallEngine
+        | Message::InstallEngineUpdate
         | Message::RetryInstall
         | Message::CancelInstall
         | Message::EngineInstalled { .. } => Domain::Install,
@@ -585,7 +594,7 @@ mod reducer {
             .expect("ui_settings.toml");
         assert_eq!(
             raw,
-            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\n"
+            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\nengine_update_channels = \"master\"\n"
         );
         assert_eq!(studio.status.tone, Tone::Success);
 
@@ -762,6 +771,390 @@ mod reducer {
         );
     }
 
+    fn engine_release_at(
+        id: &str,
+        channel: Channel,
+        built_at: &str,
+    ) -> reims_core::prelude::EngineRelease {
+        let mut engine = reims_testkit::release();
+        engine.engine_id = String::from(id);
+        engine.channel = channel;
+        engine.built_at = Some(String::from(built_at));
+        engine
+    }
+
+    /// Writes a minimal valid bundle plus `engine.id`, the way a previous
+    /// session's provisioning left them on disk.
+    fn record_engine(root: &std::path::Path, vm_name: &str, id: &str, channel: Channel) {
+        let bundle = root.join("engines").join(id);
+        let firmware = bundle.join("firmware");
+        std::fs::create_dir_all(&firmware).expect("bundle firmware dir");
+        let mut manifest = reims_testkit::manifest();
+        manifest.engine_id = String::from(id);
+        manifest.channel = channel;
+        manifest.video_prop_name = None;
+        manifest.ovmf_code_size = 1;
+        manifest.va_driver_name = None;
+        manifest.va_drivers_relpath = None;
+        manifest.files =
+            std::collections::BTreeMap::from([(String::from("bin/qemu"), "a".repeat(64))]);
+        manifest.guest_kexts = Vec::new();
+        std::fs::write(
+            bundle.join("manifest.json"),
+            serde_json::to_string(&manifest).expect("manifest json"),
+        )
+        .expect("write manifest");
+        std::fs::write(firmware.join("OpenCore.qcow2"), b"opencore").expect("opencode");
+        std::fs::write(firmware.join("OVMF_VARS.fd"), b"vars").expect("ovmf vars");
+        let vm_dir = root.join("vms").join(vm_name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        std::fs::write(vm_dir.join("engine.id"), format!("{id}\n")).expect("engine.id");
+        let config = VmConfig::new(vm_name);
+        fsutil::write_toml(&vm_dir.join("vm.toml"), &config).expect("vm.toml");
+    }
+
+    #[test]
+    fn engine_update_offer_dismiss_and_reoffer_on_newer_build() {
+        use crate::state::EngineUpdateState;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let vm_name = studio.vm_name.clone();
+        let old = engine_release_at(
+            "win64-master-20261201T000000Z",
+            Channel::Master,
+            "2026-12-01T00:00:00Z",
+        );
+        let newer = engine_release_at(
+            "win64-master-20261202T000000Z",
+            Channel::Master,
+            "2026-12-02T00:00:00Z",
+        );
+        record_engine(directory.path(), &vm_name, &old.engine_id, Channel::Master);
+
+        let _ = update(
+            &mut studio,
+            Message::CatalogBootRefreshed(Ok(vec![old.clone(), newer.clone()])),
+        );
+        assert!(
+            matches!(&studio.engine_update.state, EngineUpdateState::Available { candidate, current_id } if candidate.engine_id == newer.engine_id && current_id == &old.engine_id),
+            "a newer mastered build is offered against the recorded engine"
+        );
+        assert!(studio.engine_update.banner_open);
+
+        let _ = update(&mut studio, Message::DismissEngineUpdate);
+        assert!(matches!(
+            studio.engine_update.state,
+            EngineUpdateState::Idle
+        ));
+        assert_eq!(
+            studio.engine_update.dismissed_engine_id.as_deref(),
+            Some(newer.engine_id.as_str())
+        );
+
+        // The same build stays suppressed after a fresh catalog...
+        let _ = update(
+            &mut studio,
+            Message::CatalogBootRefreshed(Ok(vec![old.clone(), newer.clone()])),
+        );
+        assert!(matches!(
+            studio.engine_update.state,
+            EngineUpdateState::Idle
+        ));
+
+        // ...but a strictly newer build re-offers.
+        let newest = engine_release_at(
+            "win64-master-20261203T000000Z",
+            Channel::Master,
+            "2026-12-03T00:00:00Z",
+        );
+        let _ = update(
+            &mut studio,
+            Message::CatalogBootRefreshed(Ok(vec![old, newer.clone(), newest.clone()])),
+        );
+        assert!(
+            matches!(&studio.engine_update.state, EngineUpdateState::Available { candidate, .. } if candidate.engine_id == newest.engine_id)
+        );
+    }
+
+    #[test]
+    fn engine_update_subscription_persists_and_gates_offers() {
+        use crate::state::EngineUpdateState;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let vm_name = studio.vm_name.clone();
+        let old = engine_release_at(
+            "win64-master-20261201T000000Z",
+            Channel::Master,
+            "2026-12-01T00:00:00Z",
+        );
+        let dev_newer = engine_release_at(
+            "win64-development-20261202T000000Z",
+            Channel::Development,
+            "2026-12-02T00:00:00Z",
+        );
+        record_engine(directory.path(), &vm_name, &old.engine_id, Channel::Master);
+        assert_eq!(studio.engine_update.subscribed, vec![Channel::Master]);
+
+        // Default Master-only subscription: a development build, however
+        // new, is not offered (no master-fallback trap in reverse).
+        let _ = update(
+            &mut studio,
+            Message::CatalogBootRefreshed(Ok(vec![old.clone(), dev_newer.clone()])),
+        );
+        assert!(matches!(
+            studio.engine_update.state,
+            EngineUpdateState::Idle
+        ));
+
+        let _ = update(
+            &mut studio,
+            Message::SetEngineUpdateChannel(Channel::Development, true),
+        );
+        assert!(matches!(
+            &studio.engine_update.state,
+            EngineUpdateState::Available { candidate, .. } if candidate.engine_id == dev_newer.engine_id
+        ));
+        let raw = std::fs::read_to_string(directory.path().join("ui_settings.toml"))
+            .expect("ui_settings.toml");
+        assert!(
+            raw.contains("engine_update_channels = \"master,development\""),
+            "{raw}"
+        );
+        assert_eq!(
+            crate::ui::load_ui_prefs(directory.path()).engine_update_channels,
+            vec![Channel::Master, Channel::Development]
+        );
+
+        // Another toggle must not clobber the subscription.
+        let _ = update(&mut studio, Message::SetTheme(Mode::Light));
+        let raw = std::fs::read_to_string(directory.path().join("ui_settings.toml"))
+            .expect("ui_settings.toml");
+        assert!(
+            raw.contains("engine_update_channels = \"master,development\""),
+            "{raw}"
+        );
+
+        // Unsubscribing everything hides the offer and persists empty.
+        let _ = update(
+            &mut studio,
+            Message::SetEngineUpdateChannel(Channel::Development, false),
+        );
+        let _ = update(
+            &mut studio,
+            Message::SetEngineUpdateChannel(Channel::Master, false),
+        );
+        assert!(matches!(
+            studio.engine_update.state,
+            EngineUpdateState::Idle
+        ));
+        assert!(studio.engine_update.subscribed.is_empty());
+        let raw = std::fs::read_to_string(directory.path().join("ui_settings.toml"))
+            .expect("ui_settings.toml");
+        assert!(raw.contains("engine_update_channels = \"\""), "{raw}");
+    }
+
+    #[test]
+    fn engine_update_applies_when_stopped_and_waits_when_running_or_suspended() {
+        use crate::state::EngineUpdateState;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let vm_name = studio.vm_name.clone();
+        let old = engine_release_at(
+            "win64-master-20261201T000000Z",
+            Channel::Master,
+            "2026-12-01T00:00:00Z",
+        );
+        let newer = engine_release_at(
+            "win64-master-20261202T000000Z",
+            Channel::Master,
+            "2026-12-02T00:00:00Z",
+        );
+        record_engine(directory.path(), &vm_name, &old.engine_id, Channel::Master);
+        record_engine(
+            directory.path(),
+            &vm_name,
+            &newer.engine_id,
+            Channel::Master,
+        );
+        // record_engine wrote engine.id for the newer bundle last; restore
+        // the recorded (old) engine the catalog evaluation reads.
+        let vm_dir = directory.path().join("vms").join(&vm_name);
+        std::fs::write(vm_dir.join("engine.id"), format!("{}\n", old.engine_id))
+            .expect("engine.id");
+
+        let _ = update(
+            &mut studio,
+            Message::CatalogBootRefreshed(Ok(vec![old.clone(), newer.clone()])),
+        );
+        assert!(matches!(
+            studio.engine_update.state,
+            EngineUpdateState::Available { .. }
+        ));
+
+        // Running VM: applying is refused into ReadyToApply, engine.id
+        // still records the old build.
+        studio.vm.liveness_override = Some(true);
+        let _ = update(&mut studio, Message::InstallEngineUpdate);
+        assert!(matches!(
+            studio.engine_update.state,
+            EngineUpdateState::ReadyToApply { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(vm_dir.join("engine.id"))
+                .expect("engine.id")
+                .trim(),
+            old.engine_id
+        );
+
+        // Stopped VM: the same action applies and clears the offer.
+        studio.vm.liveness_override = Some(false);
+        let _ = update(&mut studio, Message::InstallEngineUpdate);
+        assert!(matches!(
+            studio.engine_update.state,
+            EngineUpdateState::Idle
+        ));
+        assert_eq!(
+            std::fs::read_to_string(vm_dir.join("engine.id"))
+                .expect("engine.id")
+                .trim(),
+            newer.engine_id
+        );
+        assert!(
+            studio.status.text.contains(&newer.engine_id),
+            "{}",
+            studio.status.text
+        );
+
+        // Suspended VM: a fresh offer (next build) parks in ReadyToApply.
+        let newest = engine_release_at(
+            "win64-master-20261203T000000Z",
+            Channel::Master,
+            "2026-12-03T00:00:00Z",
+        );
+        record_engine(
+            directory.path(),
+            &vm_name,
+            &newest.engine_id,
+            Channel::Master,
+        );
+        std::fs::write(vm_dir.join("engine.id"), format!("{}\n", newer.engine_id))
+            .expect("engine.id");
+        let _ = update(
+            &mut studio,
+            Message::CatalogBootRefreshed(Ok(vec![old, newer.clone(), newest.clone()])),
+        );
+        studio.suspend.info = Some(crate::test_support::suspended_info(&studio));
+        let _ = update(&mut studio, Message::InstallEngineUpdate);
+        assert!(matches!(
+            studio.engine_update.state,
+            EngineUpdateState::ReadyToApply { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(vm_dir.join("engine.id"))
+                .expect("engine.id")
+                .trim(),
+            newer.engine_id
+        );
+    }
+
+    #[test]
+    fn engine_update_download_finish_applies_the_pending_candidate() {
+        use crate::state::EngineUpdateState;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let vm_name = studio.vm_name.clone();
+        let old = engine_release_at(
+            "win64-master-20261201T000000Z",
+            Channel::Master,
+            "2026-12-01T00:00:00Z",
+        );
+        let newer = engine_release_at(
+            "win64-master-20261202T000000Z",
+            Channel::Master,
+            "2026-12-02T00:00:00Z",
+        );
+        record_engine(directory.path(), &vm_name, &old.engine_id, Channel::Master);
+        let _ = update(
+            &mut studio,
+            Message::CatalogBootRefreshed(Ok(vec![old.clone(), newer.clone()])),
+        );
+
+        // The banner action starts the download; the task itself is not
+        // executed here — simulate its unpack by writing the bundle.
+        let _ = update(&mut studio, Message::InstallEngineUpdate);
+        assert!(studio.engine_install.installing);
+        assert_eq!(
+            studio.engine_update.pending_apply.as_deref(),
+            Some(newer.engine_id.as_str())
+        );
+        record_engine(
+            directory.path(),
+            &vm_name,
+            &newer.engine_id,
+            Channel::Master,
+        );
+        let vm_dir = directory.path().join("vms").join(&vm_name);
+        std::fs::write(vm_dir.join("engine.id"), format!("{}\n", old.engine_id))
+            .expect("engine.id");
+
+        let _ = update(
+            &mut studio,
+            Message::EngineInstalled {
+                engine_id: newer.engine_id.clone(),
+                result: Ok(()),
+            },
+        );
+        assert!(matches!(
+            studio.engine_update.state,
+            EngineUpdateState::Idle
+        ));
+        assert_eq!(
+            std::fs::read_to_string(vm_dir.join("engine.id"))
+                .expect("engine.id")
+                .trim(),
+            newer.engine_id
+        );
+    }
+
+    #[test]
+    fn engine_update_failed_download_keeps_the_offer_without_pending_apply() {
+        use crate::state::EngineUpdateState;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let vm_name = studio.vm_name.clone();
+        let old = engine_release_at(
+            "win64-master-20261201T000000Z",
+            Channel::Master,
+            "2026-12-01T00:00:00Z",
+        );
+        let newer = engine_release_at(
+            "win64-master-20261202T000000Z",
+            Channel::Master,
+            "2026-12-02T00:00:00Z",
+        );
+        record_engine(directory.path(), &vm_name, &old.engine_id, Channel::Master);
+        let _ = update(
+            &mut studio,
+            Message::CatalogBootRefreshed(Ok(vec![old, newer.clone()])),
+        );
+        let _ = update(&mut studio, Message::InstallEngineUpdate);
+        assert!(studio.engine_update.pending_apply.is_some());
+
+        let _ = update(
+            &mut studio,
+            Message::EngineInstalled {
+                engine_id: newer.engine_id.clone(),
+                result: Err(String::from("network down")),
+            },
+        );
+        assert!(studio.engine_update.pending_apply.is_none());
+        assert!(studio.engine_install.failed);
+        assert!(matches!(
+            &studio.engine_update.state,
+            EngineUpdateState::Available { candidate, .. } if candidate.engine_id == newer.engine_id
+        ));
+    }
+
     #[test]
     fn set_language_switches_translator_and_persists_the_choice() {
         let directory = tempfile::tempdir().expect("temp dir");
@@ -910,6 +1303,11 @@ mod reducer {
             Message::AckWarnings(false),
             Message::CatalogFetched(Err(String::from("x"))),
             Message::CatalogBootRefreshed(Err(String::from("x"))),
+            Message::EngineCatalogsRefreshed(Err(String::from("x"))),
+            Message::DismissEngineUpdate,
+            Message::ToggleEngineUpdateBanner,
+            Message::ViewEngineUpdate,
+            Message::SetEngineUpdateChannel(Channel::Master, true),
             Message::RefreshCatalog,
             Message::SelectEngine(0),
             Message::ApplyEngine,
@@ -986,6 +1384,7 @@ mod reducer {
             },
             Message::CreateArmVm,
             Message::InstallEngine,
+            Message::InstallEngineUpdate,
             Message::CancelInstall,
             Message::RetryInstall,
             Message::EngineInstalled {
@@ -1091,16 +1490,22 @@ mod reducer {
             Message::RefreshCatalog
             | Message::CatalogFetched(_)
             | Message::CatalogBootRefreshed(_)
+            | Message::EngineCatalogsRefreshed(_)
             | Message::SelectEngine(_)
             | Message::ApplyEngine
             | Message::Channel(_)
             | Message::CopyEngineUrl
-            | Message::OpenRelease => Domain::Catalog,
+            | Message::OpenRelease
+            | Message::DismissEngineUpdate
+            | Message::ToggleEngineUpdateBanner
+            | Message::ViewEngineUpdate
+            | Message::SetEngineUpdateChannel(..) => Domain::Catalog,
             Message::PrepareInstaller
             | Message::RetryInstaller
             | Message::InstallerKind(_)
             | Message::InstallerPrepared(_)
             | Message::InstallEngine
+            | Message::InstallEngineUpdate
             | Message::RetryInstall
             | Message::CancelInstall
             | Message::EngineInstalled { .. } => Domain::Install,

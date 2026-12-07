@@ -84,6 +84,18 @@ update-retry = Tentar de novo
 update-cancel = Cancelar
 update-collapse = Recolher cartão de atualização
 update-dismiss = Dispensar atualização
+engine-update-available = Atualização do motor disponível
+engine-update-available-body = Uma compilação de motor { $channel } mais recente, { $new }, está disponível. Esta VM usa { $current }.
+engine-update-ready-body = A compilação de motor { $channel } { $new } foi baixada e está pronta para ser aplicada.
+engine-update-install = Atualizar motor
+engine-update-apply = Aplicar atualização
+engine-update-view = Ver compilação
+engine-update-dismiss = Dispensar atualização do motor
+engine-update-collapse = Recolher o aviso de atualização do motor
+engine-update-expand = Expandir o aviso de atualização do motor
+engine-update-meta = Compilada em { $date } · { $size }
+engine-update-running-note = A VM está em execução: o download termina primeiro; a aplicação aguarda a parada.
+engine-update-suspended-note = Esta VM tem um estado suspenso: retome-o ou descarte-o antes de aplicar o novo motor.
 
 # --- Doctor fix help modal ---
 
@@ -110,6 +122,11 @@ appearance-accent-none = nenhum
 appearance-radius = Raio dos cantos
 appearance-autoupdate = Verificar atualizações automaticamente
 appearance-autoupdate-note = Do GitHub Releases; a instalação reinicia o programa.
+engine-updates-title = Atualizações do motor
+engine-updates-note = Oferecer compilações de motor mais recentes dos canais selecionados. Hoje apenas o Master é publicado; os outros canais passam a valer quando publicarem. Desmarcar todos os canais desativa as ofertas de atualização do motor.
+engine-channel-master = Master
+engine-channel-development = Development
+engine-channel-patched = Patched
 appearance-tray = Minimizar para a bandeja ao fechar a janela
 appearance-tray-note = Fechar a janela mantém o programa em execução na bandeja do sistema.
 appearance-on = Ligado
@@ -703,6 +720,7 @@ ep-summary-body = Um motor é um pacote compilado pela CI: os drivers do sistema
 ep-build-docs = Documentação de compilação
 ep-builds-title = Compilações publicadas
 ep-badge-active = Ativo
+ep-badge-newer = Há uma mais recente
 ep-row-meta = { $date } · { $size } · macOS { $range }
 ep-undated = sem data
 ep-none-title = Nenhuma compilação selecionada
@@ -1030,6 +1048,11 @@ act-update-install-failed-log = a instalação da atualização falhou: { $error
 act-autoupdate-on = Verificações automáticas de atualização ativadas.
 act-autoupdate-off = Verificações automáticas de atualização desativadas.
 act-autoupdate-not-saved = A configuração de verificação de atualizações não foi salva: { $error }
+act-engine-update-available-log = atualização do motor disponível: { $new } (atual: { $current })
+act-engine-update-check-failed-log = a verificação do catálogo de motores falhou: { $error }
+act-engine-autoupdate-not-saved = A assinatura de atualizações do motor não foi salva: { $error }
+act-engine-channel-subscribed = Atualizações do motor de { $channel } ativadas.
+act-engine-channel-unsubscribed = Atualizações do motor de { $channel } desativadas.
 
 # --- Boot ---
 

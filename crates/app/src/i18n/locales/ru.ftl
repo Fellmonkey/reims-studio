@@ -85,6 +85,18 @@ update-retry = Повторить
 update-cancel = Отмена
 update-collapse = Свернуть карточку обновления
 update-dismiss = Закрыть уведомление об обновлении
+engine-update-available = Доступно обновление движка
+engine-update-available-body = Доступна более новая сборка движка { $channel } { $new }. Эта ВМ использует { $current }.
+engine-update-ready-body = Сборка движка { $channel } { $new } скачана и готова к применению.
+engine-update-install = Обновить движок
+engine-update-apply = Применить обновление
+engine-update-view = Посмотреть сборку
+engine-update-dismiss = Отклонить обновление движка
+engine-update-collapse = Свернуть баннер обновления движка
+engine-update-expand = Развернуть баннер обновления движка
+engine-update-meta = Собрана { $date } · { $size }
+engine-update-running-note = ВМ запущена: сначала завершится скачивание, применение — после остановки.
+engine-update-suspended-note = У этой ВМ есть сохранённое состояние: возобновите или отбросьте его перед применением нового движка.
 
 # --- Doctor fix help modal ---
 
@@ -111,6 +123,11 @@ appearance-accent-none = нет
 appearance-radius = Скругление углов
 appearance-autoupdate = Проверять обновления автоматически
 appearance-autoupdate-note = С GitHub Releases; установка перезапустит программу.
+engine-updates-title = Обновления движка
+engine-updates-note = Предлагать более новые сборки движка из выбранных каналов. Сегодня публикуется только Master; другие каналы начнут действовать, когда появятся публикации. Сняв все каналы, вы отключите предложения обновлений движка.
+engine-channel-master = Master
+engine-channel-development = Development
+engine-channel-patched = Patched
 appearance-tray = Сворачивать в область уведомлений при закрытии окна
 appearance-tray-note = Закрытие окна оставит программу работать в области уведомлений.
 appearance-on = Вкл
@@ -710,6 +727,7 @@ ep-summary-body = Движок — это пакет, собранный CI: г�
 ep-build-docs = Документация сборки
 ep-builds-title = Опубликованные сборки
 ep-badge-active = Активна
+ep-badge-newer = Есть новее
 ep-row-meta = { $date } · { $size } · macOS { $range }
 ep-undated = без даты
 ep-none-title = Сборка не выбрана
@@ -1039,6 +1057,11 @@ act-update-install-failed-log = установка обновления не у�
 act-autoupdate-on = Автоматическая проверка обновлений включена.
 act-autoupdate-off = Автоматическая проверка обновлений выключена.
 act-autoupdate-not-saved = Настройка проверки обновлений не сохранена: { $error }
+act-engine-update-available-log = доступно обновление движка: { $new } (используется { $current })
+act-engine-update-check-failed-log = проверка каталога движков не удалась: { $error }
+act-engine-autoupdate-not-saved = Подписка на обновления движка не сохранена: { $error }
+act-engine-channel-subscribed = Обновления движка из канала { $channel } включены.
+act-engine-channel-unsubscribed = Обновления движка из канала { $channel } выключены.
 
 # --- Boot ---
 

@@ -84,6 +84,18 @@ update-retry = إعادة المحاولة
 update-cancel = إلغاء
 update-collapse = طيّ بطاقة التحديث
 update-dismiss = تجاهل التحديث
+engine-update-available = تحديث المحرك متاح
+engine-update-available-body = إصدار محرك { $channel } أحدث، { $new }، متاح. يستخدم هذا الجهاز الظاهري { $current }.
+engine-update-ready-body = تم تنزيل إصدار المحرك { $channel } { $new } وهو جاهز للتطبيق.
+engine-update-install = تحديث المحرك
+engine-update-apply = تطبيق التحديث
+engine-update-view = عرض الإصدار
+engine-update-dismiss = تجاهل تحديث المحرك
+engine-update-collapse = طيّ شريط تحديث المحرك
+engine-update-expand = توسيع شريط تحديث المحرك
+engine-update-meta = بُني في { $date } · { $size }
+engine-update-running-note = الجهاز الظاهري يعمل: ينتهي التنزيل أولًا، ويُطبَّق التحديث بعد الإيقاف.
+engine-update-suspended-note = لهذا الجهاز الظاهري حالة معلّقة: استأنفها أو تخلَّص منها قبل تطبيق المحرك الجديد.
 
 # --- Doctor fix help modal ---
 
@@ -110,6 +122,11 @@ appearance-accent-none = لا شيء
 appearance-radius = نصف قطر الزوايا
 appearance-autoupdate = التحقق من التحديثات تلقائيًا
 appearance-autoupdate-note = من إصدارات GitHub؛ سيعيد التثبيت تشغيل البرنامج.
+engine-updates-title = تحديثات المحرك
+engine-updates-note = تقديم إصدارات محرك أحدث من القنوات المحددة. اليوم يُنشر Master فقط؛ وستصبح القنوات الأخرى فعّالة عند نشرها. إلغاء تحديد كل القنوات يعطّل عروض تحديث المحرك.
+engine-channel-master = Master
+engine-channel-development = Development
+engine-channel-patched = Patched
 appearance-tray = تصغير النافذة إلى منطقة الإعلامات عند إغلاقها
 appearance-tray-note = إغلاق النافذة يُبقي البرنامج قيد التشغيل في منطقة الإعلامات.
 appearance-on = مفعّل
@@ -771,6 +788,7 @@ ep-summary-body = المحرك حزمة يُجمّعها CI: برامج تشغي
 ep-build-docs = وثائق التجميع
 ep-builds-title = الإصدارات المنشورة
 ep-badge-active = نشط
+ep-badge-newer = يوجد إصدار أحدث
 ep-row-meta = { $date } · { $size } · macOS { $range }
 ep-undated = بلا تاريخ
 ep-none-title = لم يُختر أي إصدار
@@ -1112,6 +1130,11 @@ act-update-install-failed-log = فشل تثبيت التحديث: { $error }
 act-autoupdate-on = فحوصات التحديث التلقائية مفعّلة.
 act-autoupdate-off = فحوصات التحديث التلقائية معطّلة.
 act-autoupdate-not-saved = لم يُحفظ إعداد فحص التحديثات: { $error }
+act-engine-update-available-log = تحديث المحرك متاح: { $new } (الحالي: { $current })
+act-engine-update-check-failed-log = فشل التحقق من كتالوج المحركات: { $error }
+act-engine-autoupdate-not-saved = لم تُحفظ اشتراكات تحديث المحرك: { $error }
+act-engine-channel-subscribed = تحديثات المحرك من { $channel } مفعّلة.
+act-engine-channel-unsubscribed = تحديثات المحرك من { $channel } معطّلة.
 
 # --- Boot ---
 

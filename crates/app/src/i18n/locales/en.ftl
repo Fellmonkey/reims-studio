@@ -88,6 +88,18 @@ update-retry = Retry
 update-cancel = Cancel
 update-collapse = Collapse update card
 update-dismiss = Dismiss update
+engine-update-available = Engine update available
+engine-update-available-body = Newer { $channel } engine build { $new } is available. This VM uses { $current }.
+engine-update-ready-body = { $channel } engine build { $new } is downloaded and ready to apply.
+engine-update-install = Update engine
+engine-update-apply = Apply update
+engine-update-view = View build
+engine-update-dismiss = Dismiss engine update
+engine-update-collapse = Collapse engine update banner
+engine-update-expand = Expand engine update banner
+engine-update-meta = Built { $date } · { $size }
+engine-update-running-note = The VM is running: download finishes first, applying waits until it is stopped.
+engine-update-suspended-note = This VM has a suspended state: resume or discard it before applying the new engine.
 
 # --- Doctor fix help modal ---
 
@@ -114,6 +126,11 @@ appearance-accent-none = none
 appearance-radius = Corner radius
 appearance-autoupdate = Check for updates automatically
 appearance-autoupdate-note = From GitHub releases; installing restarts the launcher.
+engine-updates-title = Engine updates
+engine-updates-note = Offer newer engine builds from the selected channels. Only Master is published today; other channels take effect when they publish. Unchecking every channel turns engine update offers off.
+engine-channel-master = Master
+engine-channel-development = Development
+engine-channel-patched = Patched
 appearance-tray = Minimize to tray when the window closes
 appearance-tray-note = Closing the window keeps the launcher running in the system tray.
 appearance-on = On
@@ -699,6 +716,7 @@ ep-summary-body = An engine is a CI-built bundle: the reims-vgpu guest drivers a
 ep-build-docs = Build documentation
 ep-builds-title = Published builds
 ep-badge-active = Active
+ep-badge-newer = Newer available
 ep-row-meta = { $date } · { $size } · macOS { $range }
 ep-undated = undated
 ep-none-title = No build selected
@@ -1018,6 +1036,11 @@ act-update-install-failed-log = update install failed: { $error }
 act-autoupdate-on = Automatic update checks on.
 act-autoupdate-off = Automatic update checks off.
 act-autoupdate-not-saved = Update-check setting not saved: { $error }
+act-engine-update-available-log = engine update available: { $new } (using { $current })
+act-engine-update-check-failed-log = engine catalog check failed: { $error }
+act-engine-autoupdate-not-saved = Engine-update subscription not saved: { $error }
+act-engine-channel-subscribed = Engine updates from { $channel } on.
+act-engine-channel-unsubscribed = Engine updates from { $channel } off.
 
 # --- Boot ---
 

@@ -19,6 +19,7 @@ use crate::ui::widgets::language_picker::{PickerOpts, view as language_picker};
 use crate::ui::widgets::{dropdown_list, dropdown_trigger, enum_tabs, field, masonry, wide};
 use crate::ui::{format, tokens};
 use crate::{Field, Message, Stage, Studio, catalog, selected};
+use reims_core::prelude::Channel;
 use reims_core::prelude::KeymapConfig;
 use reims_core::prelude::KeymapPreset;
 use reims_core::prelude::ModTarget;
@@ -129,6 +130,17 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 Message::SetTrayMinimize(!studio.tray.minimize),
                 "appearance-tray-note",
             ),
+            t::divider(),
+            t::body(theme, studio.locale.tr("engine-updates-title")),
+            engine_channel_row(studio, theme, Channel::Master, "engine-channel-master"),
+            engine_channel_row(
+                studio,
+                theme,
+                Channel::Development,
+                "engine-channel-development",
+            ),
+            engine_channel_row(studio, theme, Channel::Patched, "engine-channel-patched"),
+            t::muted(theme, studio.locale.tr("engine-updates-note")),
         ]
         .spacing(tokens::GAP_MD)
         .into(),
@@ -173,6 +185,39 @@ fn toggle_row<'a>(
     ]
     .spacing(tokens::GAP_XS)
     .into()
+}
+
+/// One engine-update channel subscription row: channel name + on/off,
+/// without the per-row note [`toggle_row`] carries (the three channels
+/// share the single explanatory note under the group).
+fn engine_channel_row<'a>(
+    studio: &'a Studio,
+    theme: &'a Theme,
+    channel: Channel,
+    label_key: &'static str,
+) -> Ui<'a> {
+    let on = studio.engine_update.subscribes(channel);
+    let label: Ui<'a> = text(studio.locale.tr(label_key))
+        .size(13.0)
+        .color(shadcn_iced::tokens(theme).palette.muted_foreground)
+        .into();
+    let button: Ui<'a> = t::secondary(
+        studio.locale.tr(if on {
+            "appearance-on"
+        } else {
+            "appearance-off"
+        }),
+        Message::SetEngineUpdateChannel(channel, !on),
+    );
+    let items = if studio.locale.rtl() {
+        vec![button, Space::new().width(Length::Fill).into(), label]
+    } else {
+        vec![label, button]
+    };
+    row(items)
+        .spacing(tokens::GAP_SM)
+        .align_y(iced::Alignment::Center)
+        .into()
 }
 
 /// Base color and accent dropdowns side by side (each collapses to a

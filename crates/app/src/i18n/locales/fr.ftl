@@ -84,6 +84,18 @@ update-retry = Réessayer
 update-cancel = Annuler
 update-collapse = Réduire la carte de mise à jour
 update-dismiss = Ignorer la mise à jour
+engine-update-available = Mise à jour du moteur disponible
+engine-update-available-body = Une compilation de moteur { $channel } plus récente, { $new }, est disponible. Cette VM utilise { $current }.
+engine-update-ready-body = La compilation de moteur { $channel } { $new } est téléchargée et prête à être appliquée.
+engine-update-install = Mettre à jour le moteur
+engine-update-apply = Appliquer la mise à jour
+engine-update-view = Voir la compilation
+engine-update-dismiss = Ignorer la mise à jour du moteur
+engine-update-collapse = Réduire la bannière de mise à jour du moteur
+engine-update-expand = Développer la bannière de mise à jour du moteur
+engine-update-meta = Compilée le { $date } · { $size }
+engine-update-running-note = La VM est en cours d'exécution : le téléchargement se termine d'abord, l'application attend son arrêt.
+engine-update-suspended-note = Cette VM a un état suspendu : reprenez-le ou abandonnez-le avant d'appliquer le nouveau moteur.
 
 # --- Doctor fix help modal ---
 
@@ -110,6 +122,11 @@ appearance-accent-none = aucun
 appearance-radius = Rayon des coins
 appearance-autoupdate = Rechercher les mises à jour automatiquement
 appearance-autoupdate-note = Depuis GitHub Releases ; l'installation redémarrera le lanceur.
+engine-updates-title = Mises à jour du moteur
+engine-updates-note = Proposer les compilations de moteur plus récentes des canaux sélectionnés. Seul Master est publié aujourd'hui ; les autres canaux prendront effet lors de leur publication. Décocher tous les canaux désactive les propositions de mise à jour du moteur.
+engine-channel-master = Master
+engine-channel-development = Development
+engine-channel-patched = Patched
 appearance-tray = Réduire dans la zone de notification à la fermeture
 appearance-tray-note = Fermer la fenêtre garde le lanceur en cours d'exécution dans la zone de notification.
 appearance-on = Oui
@@ -703,6 +720,7 @@ ep-summary-body = Un moteur est un paquet assemblé par la CI : les pilotes du s
 ep-build-docs = Documentation de compilation
 ep-builds-title = Compilations publiées
 ep-badge-active = Active
+ep-badge-newer = Plus récent disponible
 ep-row-meta = { $date } · { $size } · macOS { $range }
 ep-undated = sans date
 ep-none-title = Aucune compilation sélectionnée
@@ -1030,6 +1048,11 @@ act-update-install-failed-log = l'installation de la mise à jour a échoué : {
 act-autoupdate-on = Recherches automatiques de mises à jour activées.
 act-autoupdate-off = Recherches automatiques de mises à jour désactivées.
 act-autoupdate-not-saved = Le réglage de recherche de mises à jour n'a pas été enregistré : { $error }
+act-engine-update-available-log = mise à jour du moteur disponible : { $new } (actuel : { $current })
+act-engine-update-check-failed-log = la vérification du catalogue de moteurs a échoué : { $error }
+act-engine-autoupdate-not-saved = L'abonnement aux mises à jour du moteur n'a pas été enregistré : { $error }
+act-engine-channel-subscribed = Mises à jour du moteur depuis { $channel } activées.
+act-engine-channel-unsubscribed = Mises à jour du moteur depuis { $channel } désactivées.
 
 # --- Boot ---
 

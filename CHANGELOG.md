@@ -54,6 +54,13 @@ All notable changes to Reims Studio are recorded here. The format follows
   were verified against a booted macOS guest (Spotlight, copy via
   Cmd+C). Interactive typing in the QEMU display window is unaffected:
   that path belongs to the engine's display layer, not the launcher.
+- Engine update offers: when a subscribed channel publishes a build
+  newer than the VM's recorded engine, the dashboard offers it —
+  changelog summary, download, and apply after stopping the VM (a
+  running or suspended VM parks the offer as ready-to-apply; older
+  builds are never offered). Settings → Engine updates chooses the
+  subscribed channels, Master on by default (`engine_update_channels`
+  in `ui_settings.toml`), and the Engine page badges the newer build.
 
 ## [0.2.1] - 2026-12-06
 

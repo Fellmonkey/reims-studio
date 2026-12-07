@@ -84,6 +84,18 @@ update-retry = Erneut versuchen
 update-cancel = Abbrechen
 update-collapse = Aktualisierungskarte einklappen
 update-dismiss = Aktualisierung verwerfen
+engine-update-available = Engine-Aktualisierung verfügbar
+engine-update-available-body = Ein neuerer { $channel }-Engine-Build, { $new }, ist verfügbar. Diese VM nutzt { $current }.
+engine-update-ready-body = Der { $channel }-Engine-Build { $new } ist heruntergeladen und bereit zur Übernahme.
+engine-update-install = Engine aktualisieren
+engine-update-apply = Aktualisierung übernehmen
+engine-update-view = Build ansehen
+engine-update-dismiss = Engine-Aktualisierung verwerfen
+engine-update-collapse = Banner zur Engine-Aktualisierung einklappen
+engine-update-expand = Banner zur Engine-Aktualisierung ausklappen
+engine-update-meta = Gebaut am { $date } · { $size }
+engine-update-running-note = Die VM läuft: Der Download wird zuerst abgeschlossen, die Übernahme wartet auf das Stoppen.
+engine-update-suspended-note = Diese VM hat einen Suspend-Zustand: Setzen Sie ihn fort oder verwerfen Sie ihn, bevor Sie die neue Engine übernehmen.
 
 # --- Doctor fix help modal ---
 
@@ -110,6 +122,11 @@ appearance-accent-none = keiner
 appearance-radius = Eckenradius
 appearance-autoupdate = Automatisch nach Aktualisierungen suchen
 appearance-autoupdate-note = Aus GitHub Releases; bei der Installation wird das Programm neu gestartet.
+engine-updates-title = Engine-Aktualisierungen
+engine-updates-note = Neuere Engine-Builds der ausgewählten Kanäle anbieten. Heute wird nur Master veröffentlicht; andere Kanäle wirken erst, wenn sie veröffentlichen. Alle Kanäle abzuwählen deaktiviert Engine-Aktualisierungsvorschläge.
+engine-channel-master = Master
+engine-channel-development = Development
+engine-channel-patched = Patched
 appearance-tray = Beim Schließen in den Infobereich minimieren
 appearance-tray-note = Das Schließen des Fensters lässt das Programm im Infobereich weiterlaufen.
 appearance-on = Ein
@@ -703,6 +720,7 @@ ep-summary-body = Eine Engine ist ein von der CI erstelltes Paket: die Gasttreib
 ep-build-docs = Dokumentation zur Erstellung
 ep-builds-title = Veröffentlichte Versionen
 ep-badge-active = Aktiv
+ep-badge-newer = Neuer verfügbar
 ep-row-meta = { $date } · { $size } · macOS { $range }
 ep-undated = undatiert
 ep-none-title = Keine Version gewählt
@@ -1030,6 +1048,11 @@ act-update-install-failed-log = Die Installation der Aktualisierung ist fehlgesc
 act-autoupdate-on = Automatische Prüfungen auf Aktualisierungen sind aktiviert.
 act-autoupdate-off = Automatische Prüfungen auf Aktualisierungen sind deaktiviert.
 act-autoupdate-not-saved = Die Einstellung für die automatischen Aktualisierungsprüfungen wurde nicht gespeichert: { $error }
+act-engine-update-available-log = Engine-Aktualisierung verfügbar: { $new } (aktuell: { $current })
+act-engine-update-check-failed-log = Engine-Katalogprüfung fehlgeschlagen: { $error }
+act-engine-autoupdate-not-saved = Das Engine-Aktualisierungsabonnement wurde nicht gespeichert: { $error }
+act-engine-channel-subscribed = Engine-Aktualisierungen von { $channel } sind aktiviert.
+act-engine-channel-unsubscribed = Engine-Aktualisierungen von { $channel } sind deaktiviert.
 
 # --- Boot ---
 

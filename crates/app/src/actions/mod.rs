@@ -7,4 +7,6 @@ pub(crate) mod ctl;
 mod update;
 
 pub(crate) use ctl::{CtlClient, CtlReplyKind};
-pub(crate) use update::{list_snapshots_task, update};
+pub(crate) use update::{
+    engine_catalogs_task, evaluate_engine_update, list_snapshots_task, update,
+};

@@ -2,6 +2,7 @@
 
 use iced::{Task, clipboard};
 
+use super::engine_update::evaluate_engine_update;
 use crate::catalog::engine_is_installed;
 use crate::state::Job;
 use crate::ui::theme::Notice;
@@ -9,6 +10,51 @@ use crate::{
     ActionKind, ActionResult, CatalogState, Message, Studio, apply_catalog, catalog, finish_action,
     open_url, provision_vm, read_vm_config, selected, vm_is_running,
 };
+
+/// Applies one downloaded engine build to the VM: reprovisions OpenCore
+/// and firmware through the new bundle and records it in `engine.id`,
+/// preserving the system disk and `OVMF_VARS.fd`. Refuses while the VM
+/// is running or carries a suspended state sealed against the old
+/// engine. Shared by the Engine page's “Use for VM” and the dashboard
+/// engine-update banner so both paths guard and report identically.
+///
+/// # Errors
+///
+/// Returns the localized refusal or provisioning failure to show.
+pub(super) fn apply_engine_to_vm(
+    studio: &mut Studio,
+    engine: &reims_core::prelude::EngineRelease,
+) -> Result<(), String> {
+    if vm_is_running(studio) {
+        return Err(studio.locale.tr("act-stop-vm-engine"));
+    }
+    if studio.suspend.info.is_some() {
+        return Err(studio.locale.tr("engine-update-suspended-note"));
+    }
+    let config = read_vm_config(&studio.portable_root, &studio.vm_name).map_err(|error| {
+        studio.locale.tr_args(
+            "act-no-vm-to-update",
+            &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
+        )
+    })?;
+    studio.installed_engine_id = Some(engine.engine_id.clone());
+    provision_vm(
+        &studio.portable_root,
+        &engine.engine_id,
+        &config,
+        studio.locale.active,
+    )
+    .map_err(|error| error.to_string())?;
+    studio.status = Notice::success(studio.locale.tr_args(
+        "act-vm-now-uses",
+        &crate::i18n::make_args([("id", crate::i18n::str_arg(&engine.engine_id))]),
+    ));
+    studio.logs.push(studio.locale.tr_args(
+        "act-vm-reprovisioned-log",
+        &crate::i18n::make_args([("id", crate::i18n::str_arg(&engine.engine_id))]),
+    ));
+    Ok(())
+}
 
 /// Starts a catalog refresh for the studio's current channel.
 fn catalog_task(studio: &mut Studio) -> Task<Message> {
@@ -39,6 +85,7 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
             let outcome = ActionResult::of(&result);
             apply_catalog(studio, result);
             finish_action(studio, ActionKind::Catalog, outcome);
+            evaluate_engine_update(studio);
             Task::none()
         }
         Message::CatalogBootRefreshed(result) => {
@@ -69,6 +116,7 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
                     ));
                 }
             }
+            evaluate_engine_update(studio);
             Task::none()
         }
         Message::SelectEngine(index) => {
@@ -92,45 +140,13 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
             Task::none()
         }
         Message::ApplyEngine => {
-            if vm_is_running(studio) {
-                studio.status = Notice::error(studio.locale.tr("act-stop-vm-engine"));
-                return Task::none();
-            }
             let Some(engine) = selected(studio).cloned() else {
                 studio.status = Notice::error(studio.locale.tr("act-select-engine-first"));
                 return Task::none();
             };
-            let config = match read_vm_config(&studio.portable_root, &studio.vm_name) {
-                Ok(config) => config,
-                Err(error) => {
-                    studio.status = Notice::error(studio.locale.tr_args(
-                        "act-no-vm-to-update",
-                        &crate::i18n::make_args([(
-                            "error",
-                            crate::i18n::owned_arg(error.to_string()),
-                        )]),
-                    ));
-                    return Task::none();
-                }
-            };
-            studio.installed_engine_id = Some(engine.engine_id.clone());
-            match provision_vm(
-                &studio.portable_root,
-                &engine.engine_id,
-                &config,
-                studio.locale.active,
-            ) {
-                Ok(()) => {
-                    studio.status = Notice::success(studio.locale.tr_args(
-                        "act-vm-now-uses",
-                        &crate::i18n::make_args([("id", crate::i18n::str_arg(&engine.engine_id))]),
-                    ));
-                    studio.logs.push(studio.locale.tr_args(
-                        "act-vm-reprovisioned-log",
-                        &crate::i18n::make_args([("id", crate::i18n::str_arg(&engine.engine_id))]),
-                    ));
-                }
-                Err(error) => studio.status = Notice::error(error.to_string()),
+            match apply_engine_to_vm(studio, &engine) {
+                Ok(()) => evaluate_engine_update(studio),
+                Err(error) => studio.status = Notice::error(error),
             }
             Task::none()
         }
@@ -152,6 +168,7 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
                             crate::i18n::owned_arg(channel.to_string()),
                         )]),
                     ));
+                    evaluate_engine_update(studio);
                     Task::none()
                 }
                 _ => catalog_task(studio),
@@ -185,6 +202,18 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
                 }
             }
             Task::none()
+        }
+        Message::EngineCatalogsRefreshed(result) => {
+            super::engine_update::on_engine_catalogs_refreshed(studio, result)
+        }
+        Message::DismissEngineUpdate => super::engine_update::on_dismiss_engine_update(studio),
+        Message::ToggleEngineUpdateBanner => {
+            studio.engine_update.banner_open = !studio.engine_update.banner_open;
+            Task::none()
+        }
+        Message::ViewEngineUpdate => super::engine_update::on_view_engine_update(studio),
+        Message::SetEngineUpdateChannel(channel, enabled) => {
+            super::engine_update::on_set_engine_update_channel(studio, channel, enabled)
         }
         _ => Task::none(),
     }

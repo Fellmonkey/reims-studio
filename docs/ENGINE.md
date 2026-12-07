@@ -61,6 +61,20 @@ channel cannot produce a catalog error.
   disagree.
 - `v*` tags belong to the launcher release (`.github/workflows/release-app.yml`).
 
+### Engine update offers
+
+The launcher offers a newer engine build on the dashboard only for
+channels the user subscribes to (`engine_update_channels` in
+`ui_settings.toml`; the default subscription is Master only, edited in
+Settings → Engine updates). The candidate is the newest subscribed build
+strictly newer than the VM's recorded engine, compared by `built_at` /
+engine-id timestamp — a build from an unsubscribed channel is never
+offered, and the master catalog fallback never masquerades as another
+channel's update. Because `patched` is unpublished (and fails while
+`patches/` is empty, see Known gaps), subscribing to it currently never
+produces an offer; it will start working unchanged once that channel
+publishes.
+
 ## Targets
 
 | Leg | Runner | Bundle prefix | Notes |

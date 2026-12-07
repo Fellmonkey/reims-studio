@@ -205,6 +205,14 @@ fn build_row<'a>(
     } else if installed {
         badges.push(t::badge(tr.tr("engine-installed"), Tone::Info));
     }
+    if studio
+        .engine_update
+        .state
+        .candidate()
+        .is_some_and(|candidate| candidate.engine_id == engine.engine_id)
+    {
+        badges.push(t::badge(tr.tr("ep-badge-newer"), Tone::Warning));
+    }
     let content: Ui<'a> = column![
         row![
             text(&engine.engine_id).size(14.0).width(Length::Fill),
@@ -272,6 +280,14 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         badges.push(t::badge(tr.tr("engine-installed"), Tone::Success));
     } else {
         badges.push(t::badge(tr.tr("ep-not-installed"), Tone::Warning));
+    }
+    if studio
+        .engine_update
+        .state
+        .candidate()
+        .is_some_and(|candidate| candidate.engine_id == engine.engine_id)
+    {
+        badges.push(t::badge(tr.tr("ep-badge-newer"), Tone::Warning));
     }
 
     let install_control: Ui<'a> = if studio.engine_install.installing {
@@ -352,6 +368,76 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         container(t::scroll_box_dir(studio.locale.rtl(), accordion))
             .height(tokens::LOG_VIEW_H)
             .into()
+    };
+
+    // Offer callout: on the active build it points at the newer candidate;
+    // on the candidate itself (ready to apply) it offers the apply action
+    // the install control below does not have.
+    let update_callout: Option<Ui<'a>> = match &studio.engine_update.state {
+        crate::state::EngineUpdateState::Available {
+            candidate,
+            current_id,
+        } if active && candidate.engine_id != engine.engine_id => Some(
+            column![
+                t::callout(
+                    tr.tr("engine-update-available"),
+                    tr.tr_args(
+                        "engine-update-available-body",
+                        &crate::i18n::make_args([
+                            ("current", crate::i18n::str_arg(current_id)),
+                            ("new", crate::i18n::str_arg(&candidate.engine_id)),
+                            (
+                                "channel",
+                                crate::i18n::owned_arg(candidate.channel.to_string()),
+                            ),
+                        ]),
+                    ),
+                    "arrow-up",
+                ),
+                row![
+                    t::primary_enabled(
+                        tr.tr("engine-update-install"),
+                        (!studio.engine_install.installing).then_some(Message::InstallEngineUpdate),
+                    ),
+                    t::secondary(tr.tr("engine-update-view"), Message::ViewEngineUpdate),
+                ]
+                .spacing(tokens::GAP_SM)
+                .wrap(),
+            ]
+            .spacing(tokens::GAP_XS)
+            .into(),
+        ),
+        crate::state::EngineUpdateState::ReadyToApply { candidate }
+            if candidate.engine_id == engine.engine_id =>
+        {
+            Some(
+                column![
+                    t::callout(
+                        tr.tr("engine-update-available"),
+                        tr.tr_args(
+                            "engine-update-ready-body",
+                            &crate::i18n::make_args([
+                                ("new", crate::i18n::str_arg(&candidate.engine_id)),
+                                (
+                                    "channel",
+                                    crate::i18n::owned_arg(candidate.channel.to_string()),
+                                ),
+                            ]),
+                        ),
+                        "arrow-up",
+                    ),
+                    row![t::primary(
+                        tr.tr("engine-update-apply"),
+                        Message::InstallEngineUpdate
+                    )]
+                    .spacing(tokens::GAP_SM)
+                    .wrap(),
+                ]
+                .spacing(tokens::GAP_XS)
+                .into(),
+            )
+        }
+        _ => None,
     };
 
     t::card_headed(
@@ -460,6 +546,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_SM)
             .wrap(),
+            format::maybe(update_callout),
             format::maybe(summary_view),
             t::muted(theme, tr.tr("engine-history")),
             changelog_view,

@@ -49,7 +49,9 @@ mod vm;
 
 pub use crate::ui::toast::{Kind, Toast};
 
-use crate::actions::{CtlClient, CtlReplyKind, update};
+use crate::actions::{
+    CtlClient, CtlReplyKind, engine_catalogs_task, evaluate_engine_update, update,
+};
 use crate::error::{AppError, AppResult};
 use crate::ui::help::HelpEntry;
 

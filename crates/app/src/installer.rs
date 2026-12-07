@@ -77,6 +77,12 @@ pub(crate) fn start_install(studio: &mut Studio) -> Task<Message> {
         studio.status = Notice::error(studio.locale.tr("act-select-engine-install"));
         return Task::none();
     };
+    start_install_engine(studio, engine)
+}
+
+/// Starts download, verification and unpack of one explicit engine build,
+/// regardless of the catalog selection (the engine update banner's flow).
+pub(crate) fn start_install_engine(studio: &mut Studio, engine: EngineRelease) -> Task<Message> {
     let counter = Arc::new(AtomicU64::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
     studio.engine_install.counter = counter.clone();

@@ -132,6 +132,96 @@ pub(crate) fn recorded_engine_id(root: &Path, vm_name: &str) -> Option<String> {
     manifest.is_file().then_some(engine_id)
 }
 
+/// Fourteen-digit `YYYYMMDDHHMMSS` timestamp key for one build, preferring
+/// the ISO `built_at` published in the index and falling back to the UTC
+/// stamp suffix of a `…-20261202T180000Z` engine id. `None` when neither
+/// side carries a recognisable timestamp.
+fn engine_timestamp_key(built_at: Option<&str>, engine_id: &str) -> Option<String> {
+    if let Some(built_at) = built_at {
+        let digits: String = built_at.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 14 {
+            return Some(digits);
+        }
+    }
+    let suffix = engine_id.rsplit('-').next().unwrap_or_default();
+    let bytes = suffix.as_bytes();
+    if bytes.len() != 16
+        || bytes[8] != b'T'
+        || bytes[15] != b'Z'
+        || !bytes[..8].iter().all(|b| b.is_ascii_digit())
+        || !bytes[9..15].iter().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("{}{}", &suffix[..8], &suffix[9..15]))
+}
+
+/// Orders two builds the way [`host_engines`] sorts the catalog: `built_at`
+/// first (then id), falling back to the timestamp suffix of the engine id.
+/// Returns `None` when neither side is orderable against the other.
+fn build_order_cmp(left: &EngineRelease, right: &EngineRelease) -> Option<std::cmp::Ordering> {
+    if left.engine_id == right.engine_id {
+        return Some(std::cmp::Ordering::Equal);
+    }
+    if let (Some(a), Some(b)) = (&left.built_at, &right.built_at) {
+        return Some(a.cmp(b).then_with(|| left.engine_id.cmp(&right.engine_id)));
+    }
+    if let (Some(a), Some(b)) = (
+        engine_timestamp_key(left.built_at.as_deref(), &left.engine_id),
+        engine_timestamp_key(right.built_at.as_deref(), &right.engine_id),
+    ) {
+        return Some(a.cmp(&b).then_with(|| left.engine_id.cmp(&right.engine_id)));
+    }
+    None
+}
+
+/// Newest subscribed engine build strictly newer than the recorded one.
+///
+/// `engines` is a merged host catalog (current channel plus any fetched
+/// subscription extras); only builds whose channel is in `subscribed` are
+/// candidates, so a master build is never offered as a development update
+/// unless master itself is subscribed. Strictly newer is decided by build
+/// rank against the recorded catalog entry when present, else by the
+/// timestamp suffixes of the ids; when the recorded build cannot be
+/// ordered (legacy ids), nothing is offered — never a downgrade.
+pub(crate) fn latest_engine_update(
+    engines: &[EngineRelease],
+    recorded_id: &str,
+    subscribed: &[Channel],
+) -> Option<EngineRelease> {
+    if subscribed.is_empty() {
+        return None;
+    }
+    let mut best: Option<&EngineRelease> = None;
+    for candidate in engines
+        .iter()
+        .filter(|e| subscribed.contains(&e.channel) && e.engine_id != recorded_id)
+    {
+        best = Some(match best {
+            None => candidate,
+            Some(current) => match build_order_cmp(candidate, current) {
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal) => candidate,
+                Some(std::cmp::Ordering::Less) => current,
+                None if candidate.engine_id > current.engine_id => candidate,
+                None => current,
+            },
+        });
+    }
+    let best = best?;
+    let recorded = engines.iter().find(|e| e.engine_id == recorded_id);
+    let newer = match recorded {
+        Some(recorded) => build_order_cmp(best, recorded) == Some(std::cmp::Ordering::Greater),
+        None => match (
+            engine_timestamp_key(best.built_at.as_deref(), &best.engine_id),
+            engine_timestamp_key(None, recorded_id),
+        ) {
+            (Some(candidate_ts), Some(recorded_ts)) => candidate_ts > recorded_ts,
+            _ => false,
+        },
+    };
+    newer.then(|| best.clone())
+}
+
 /// Index the UI should preselect: the first unpacked build on `channel`, else
 /// the first build on `channel`. Boot and the CLI share this preference so
 /// both surfaces start from the same engine.
@@ -625,6 +715,150 @@ mod tests {
         engine.archive_size = 1;
         engine.url = String::from("https://example.invalid/a.tar.zst");
         engine
+    }
+
+    fn engine_at(id: &str, channel: Channel, built_at: Option<&str>) -> EngineRelease {
+        let mut engine = engine(id, HostOs::current());
+        engine.channel = channel;
+        engine.built_at = built_at.map(ToOwned::to_owned);
+        engine
+    }
+
+    #[test]
+    fn engine_update_offers_only_subscribed_channels_newest_first() {
+        let recorded = engine_at(
+            "win64-development-20261201T000000Z",
+            Channel::Development,
+            Some("2026-12-01T00:00:00Z"),
+        );
+        let master_newer = engine_at(
+            "win64-master-20261203T000000Z",
+            Channel::Master,
+            Some("2026-12-03T00:00:00Z"),
+        );
+        let dev_newer = engine_at(
+            "win64-development-20261202T000000Z",
+            Channel::Development,
+            Some("2026-12-02T00:00:00Z"),
+        );
+        let engines = vec![recorded.clone(), master_newer, dev_newer.clone()];
+        // Master-only subscription offers the master build even though the
+        // recorded build is development: the filter is the subscription.
+        assert_eq!(
+            crate::catalog::latest_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master],
+            )
+            .map(|e| e.engine_id),
+            Some("win64-master-20261203T000000Z".to_owned())
+        );
+        // Development-only must not be handed the master build (master
+        // fallback trap): the newest *development* build wins instead.
+        assert_eq!(
+            crate::catalog::latest_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Development],
+            )
+            .map(|e| e.engine_id),
+            Some(dev_newer.engine_id.clone())
+        );
+        // Both subscribed: the overall newest across channels.
+        assert_eq!(
+            crate::catalog::latest_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master, Channel::Development],
+            )
+            .map(|e| e.engine_id),
+            Some("win64-master-20261203T000000Z".to_owned())
+        );
+        // Unsubscribed from everything: no offers.
+        assert!(crate::catalog::latest_engine_update(&engines, &recorded.engine_id, &[]).is_none());
+        // Patched-only subscription with no patched builds: no offers.
+        assert!(
+            crate::catalog::latest_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Patched]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn engine_update_never_offers_a_downgrade_or_the_recorded_build() {
+        let recorded = engine_at(
+            "win64-master-20261205T000000Z",
+            Channel::Master,
+            Some("2026-12-05T00:00:00Z"),
+        );
+        let older = engine_at(
+            "win64-master-20261201T000000Z",
+            Channel::Master,
+            Some("2026-12-01T00:00:00Z"),
+        );
+        let engines = vec![recorded.clone(), older];
+        assert!(
+            crate::catalog::latest_engine_update(&engines, &recorded.engine_id, &[Channel::Master])
+                .is_none(),
+            "an older build is never an update"
+        );
+        assert!(
+            crate::catalog::latest_engine_update(
+                std::slice::from_ref(&recorded),
+                &recorded.engine_id,
+                &[Channel::Master],
+            )
+            .is_none(),
+            "the recorded build itself is not an update"
+        );
+    }
+
+    #[test]
+    fn engine_update_falls_back_to_id_timestamps_when_recorded_is_absent() {
+        let newer = engine_at(
+            "win64-master-20261203T000000Z",
+            Channel::Master,
+            Some("2026-12-03T00:00:00Z"),
+        );
+        let engines = vec![newer];
+        assert_eq!(
+            crate::catalog::latest_engine_update(
+                &engines,
+                "win64-master-20261201T000000Z",
+                &[Channel::Master],
+            )
+            .map(|e| e.engine_id),
+            Some("win64-master-20261203T000000Z".to_owned())
+        );
+        assert!(
+            crate::catalog::latest_engine_update(
+                &engines,
+                "win64-master-20261209T000000Z",
+                &[Channel::Master],
+            )
+            .is_none(),
+            "a recorded build newer than every candidate is not downgraded"
+        );
+        assert!(
+            crate::catalog::latest_engine_update(&engines, "win64-master-test", &[Channel::Master])
+                .is_none(),
+            "an unorderable recorded id never produces a guessed update"
+        );
+    }
+
+    #[test]
+    fn engine_update_uses_id_order_without_built_at() {
+        let recorded = engine_at("win64-master-20261201T000000Z", Channel::Master, None);
+        let newer = engine_at("win64-master-20261204T000000Z", Channel::Master, None);
+        let engines = vec![recorded.clone(), newer];
+        assert_eq!(
+            crate::catalog::latest_engine_update(&engines, &recorded.engine_id, &[Channel::Master])
+                .map(|e| e.engine_id),
+            Some("win64-master-20261204T000000Z".to_owned())
+        );
     }
 
     #[test]
