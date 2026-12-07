@@ -1,0 +1,1069 @@
+# Reims Studio strings — English source locale.
+#
+# Every key here must exist in every other locale bundle (enforced by the
+# completeness test in `i18n::tests`). Missing keys fall back to this file
+# at runtime, so a partial translation still renders — but CI should stay
+# green only when bundles are complete. See docs/I18N.md.
+
+# --- App chrome ---
+
+nav-exit = Exit
+nav-exit-tooltip = Close Reims Studio
+page-setup = Setup
+page-dashboard = Virtual machine
+page-engine = Engine
+page-settings = Settings
+page-about = About
+action-kind-doctor = Host checks
+action-kind-catalog = Catalog refresh
+action-kind-install = Engine install
+action-kind-vm = VM creation
+action-kind-launch = VM launch
+
+# --- Setup wizard frame ---
+
+setup-title = Set up Reims Studio
+setup-subtitle = Portable macOS VM
+setup-step-of = Step { $current } of { $total }
+step-welcome = Welcome
+step-doctor = Check this PC
+step-engine = Choose an engine
+step-configure = Configure guest
+step-install = Install macOS
+rail-done = Done
+rail-in-progress = In progress
+rail-pending = Pending
+action-back = Back
+action-run-checks = Run checks
+action-continue = Continue
+action-create-vm = Create VM and continue
+action-continue-installer = Continue to macOS installer
+action-open-dashboard = Open dashboard
+
+continue-doctor-running = Host checks are still running.
+continue-doctor-first = Run the host checks first.
+continue-doctor-blockers = Fix the blocking checks first.
+continue-doctor-ack = Acknowledge the advisory findings to continue.
+continue-engine-first = Download and install the selected engine first.
+continue-vm-creating = Creating the VM...
+continue-guest-settings = Finish the guest settings before continuing.
+continue-installer-preparing = Preparing the macOS installer...
+continue-vm-starting = Starting the VM...
+continue-installer-failed = Installer failed. Press Retry installer to try again.
+continue-qemu-waiting = Waiting for QEMU to start...
+continue-vm-failed = The VM failed to start. Press Start VM to try again.
+
+# --- Welcome step and the language picker ---
+
+welcome-title = Welcome to Reims Studio
+welcome-greeting = Hello!
+welcome-body-lead = Run macOS Tahoe on Windows and Linux without building anything.
+welcome-body-detail = The launcher checks your PC, downloads a verified engine, attaches the macOS installer and starts the VM. The only download left to you is macOS itself.
+welcome-body-note = Nothing is downloaded until you choose an engine.
+language-title = Language
+language-subtitle = Choose a language. You can change it later in Settings.
+language-search-placeholder = Search languages…
+language-system = System
+language-follow-system = Use system language
+language-system-unsupported = Your system language ({ $tag }) is not available yet.
+language-no-match = No languages match “{ $query }”.
+language-saved = Language updated.
+language-not-saved = Language not saved: { $error }
+appearance-not-saved = Appearance not saved: { $error }
+
+# --- Floating update card ---
+
+update-available = Update available
+update-pill = Update v{ $version }
+update-available-body = Version { $version } is available. You have v{ $current }.
+update-download = Download
+update-downloading = Downloading v{ $version }
+update-progress = { $done } / { $total } · { $rate }/s
+update-progress-done = { $done } downloaded · { $rate }/s
+update-ready = Update ready
+update-ready-body = Version { $version } is downloaded and verified.
+update-restart-install = Restart to install
+update-failed = Update failed
+update-retry = Retry
+update-cancel = Cancel
+update-collapse = Collapse update card
+update-dismiss = Dismiss update
+
+# --- Doctor fix help modal ---
+
+help-steps = Steps
+help-docs = Official documentation
+help-close = Close
+
+# --- Settings: appearance ---
+
+settings-appearance-eyebrow = Preferences
+settings-appearance-title = Appearance
+appearance-note = Dark and light use the same shadcn tokens, so the layout never shifts.
+appearance-light = Light theme
+appearance-dark = Dark theme
+appearance-system = System theme
+appearance-following = Following your system ({ $mode }).
+appearance-current = Currently { $mode }.
+appearance-mode-light = Light
+appearance-mode-dark = Dark
+appearance-base-color = Base color
+appearance-accent = Accent: { $accent }
+appearance-accent-label = Accent
+appearance-accent-none = none
+appearance-radius = Corner radius
+appearance-autoupdate = Check for updates automatically
+appearance-autoupdate-note = From GitHub releases; installing restarts the launcher.
+appearance-tray = Minimize to tray when the window closes
+appearance-tray-note = Closing the window keeps the launcher running in the system tray.
+appearance-on = On
+appearance-off = Off
+appearance-saved = Appearance saved.
+
+# --- Setup: Doctor step ---
+
+doctor-eyebrow = Diagnostics
+doctor-title = Host checks
+doctor-meta = Real host probes
+doctor-badge-complete = Checks complete
+doctor-badge-not-run = Checks not run
+doctor-checking = Checking this PC...
+doctor-probes-hint = Host probes can take a few seconds.
+doctor-not-run-title = Checks have not run yet.
+doctor-not-run-hint = Press Run checks on the previous step.
+doctor-blockers =
+    { $count ->
+        [one] { $count } blocker
+       *[other] { $count } blockers
+    }
+doctor-warnings =
+    { $count ->
+        [one] { $count } warning
+       *[other] { $count } warnings
+    }
+doctor-passed = { $count } passed
+doctor-apply-fix = Apply fix: { $title }
+doctor-how-to-fix = How to fix this
+doctor-restart = Restart PC
+doctor-restart-confirm = Click again to confirm restart
+doctor-ack-body = Advisory findings need your confirmation to continue.
+doctor-ack-label = I understand the advisory findings
+doctor-best-effort = Some host facts are best-effort; blockers are always enforced.
+doctor-rerun = Re-run checks
+
+# --- Setup: Engine step ---
+
+engine-empty-title = No engine builds yet
+engine-empty-hint = Download the published index from GitHub, then pick a build for this host.
+engine-empty-action = Download from GitHub
+engine-none-channel = No builds published for this channel yet. Refresh from GitHub or pick another channel.
+engine-cancel-download = Cancel download
+engine-download-failed = Download failed
+engine-retry-install = Retry install
+engine-installed = Installed
+engine-download-install = Download and install
+engine-ai-summary = AI summary
+engine-no-changelog = No changelog published yet.
+engine-meta-line = ABI { $abi } · macOS { $range } · { $size }
+kv-channel = Channel
+kv-host = Host
+kv-built = Built
+kv-source-commit = Source commit
+kv-qemu-commit = QEMU commit
+engine-history = Commit history
+engine-copy-url = Copy download URL
+engine-open-release = Open release page
+engine-select-hint = Select a build to see its details.
+engine-eyebrow = Engine selection
+engine-title = Choose an engine
+engine-meta = GitHub release
+engine-refresh = Refresh from GitHub
+engine-source-remote = Source: GitHub release
+engine-source-cached = Source: local cache
+engine-source-none = Source: none
+action-copy = Copy
+channel-help-master = Pinned upstream revision — the default, conservative channel.
+channel-help-development = Newest pinned upstream revisions with the latest WHPX and iGPU fixes (opt-in).
+channel-help-patched = Pinned upstream plus maintainer patches from `patches/*.patch` (opt-in).
+
+# --- Setup: Configure step ---
+
+cfg-eyebrow = Guest
+cfg-title = Configure the VM
+cfg-meta = Defaults work
+cfg-name = Name
+cfg-name-placeholder = vm name
+cfg-version-question = Which macOS version will you install?
+cfg-installer-source = Installer source
+cfg-kind-online = Online
+cfg-kind-offline = Offline
+cfg-kind-custom = Custom image
+cfg-online-note = Downloads Apple's recovery image (~1 GB). The newest macOS release is downloaded during installation.
+cfg-offline-note = Downloads the FULL installer for macOS { $version } (13-20 GB) so the VM installs without a network. The image stays in the portable folder.
+cfg-custom-note = Uses an image you already have. Nothing is downloaded: give a DMG or raw image path below.
+cfg-image-path = Image path
+cfg-created-title = VM created. What to do in macOS Recovery:
+recovery-steps = In macOS Recovery: open Disk Utility, erase the largest QEMU HARDDISK Media (~137 GB) as APFS, quit Disk Utility, then choose Reinstall macOS and select the new Macintosh HD.
+recovery-note = The locked 2.5 GB macOS Base System is the installer itself, not the install target; the ~134 MB disk is OpenCore. The launcher cannot format the guest disk: macOS is not running yet.
+cfg-network-title = Reachable from this PC and your network
+cfg-fwd-ssh = SSH on this PC only (127.0.0.1:2222)
+cfg-fwd-smb = File sharing on your network (port 1445)
+cfg-fwd-screen = Screen Sharing on your network (port 5900)
+cfg-auto-tools = Install guest tools automatically on first boot
+cfg-network-note = Network forwards apply from the next start. A service opened to your network is reachable by every device on it.
+cfg-version-placeholder = Select macOS version
+cfg-version-label = Version
+cfg-version-hint = Versions are limited to what the selected engine supports.
+cfg-ram = RAM
+cfg-gib = { $n } GiB
+cfg-ram-hint = Free host memory ≈ { $free } GiB · recommended { $rec } GiB
+cfg-vcpus = vCPUs
+cfg-vcpus-hint = Host: { $logical } logical / { $physical } physical · recommended { $rec }
+cfg-resolution-placeholder = Select resolution
+cfg-resolution-label = Resolution
+cfg-resolution-recommended = { $res } (recommended)
+cfg-custom = Custom
+cfg-native-hint = Your screen is { $res }; it is marked as recommended.
+cfg-default-hint = 1920x1080 is the recommended default.
+cfg-recommended-badge = Recommended
+
+# --- Setup: Install step ---
+
+install-eyebrow = Guest setup
+install-title = Install macOS
+install-meta = Checklist
+install-host-applied = Host settings applied automatically
+install-host-pending = Host settings pending
+install-auto-body = Everything below was done automatically:
+install-badge-vm = VM created
+install-badge-firmware = Firmware and disk provisioned
+install-badge-idle = Installer not started
+install-badge-preparing = Preparing installer
+install-badge-attached = Installer attached
+install-badge-failed = Installer failed
+install-error = Installer error: { $error }
+install-kind-online = Apple's recovery image is attached as installer.img.
+install-kind-offline = The downloaded full installer is attached as installer.img.
+install-kind-custom = Your image is attached as installer.img.
+install-qemu-running = QEMU running
+install-qemu-failed = QEMU did not start
+install-vm-not-started = VM not started yet
+install-launch-error = Launch error: { $error }
+install-running-note = The macOS installer is running in the VM window.
+install-auto-start-note = The VM starts automatically once the installer is ready.
+install-retry = Retry installer
+install-start-vm = Start VM
+install-offline-note = Offline installs start with the VM network off; it is restored when you eject the installer.
+install-clipboard-note = To enable clipboard sync, once macOS boots, in Terminal:
+
+# --- Doctor findings (re-rendered from code/variant/params) ---
+
+finding-filesystem-fat = FAT32 cannot hold a VM disk; use NTFS, exFAT, ext4 or APFS.
+finding-filesystem-exfat = exFAT needs periodic Compact QCOW2 to reclaim space.
+finding-filesystem-unknown = Unrecognized filesystem { $fs }; portability is unverified.
+finding-memory-warning = Only { $mib } MiB available; below 4096 MiB the guest may run out of memory.
+finding-virtualization-blocker = Enable VT-x or SVM in BIOS or UEFI.
+finding-virtualization-warning = Firmware virtualization could not be confirmed; check VT-x or SVM in BIOS or UEFI.
+finding-whpx-pending-reboot = Reboot to activate WHPX before starting the VM.
+finding-whpx-disabled = Enable Windows Hypervisor Platform in Windows Features, then restart.
+finding-whpx-no-hypervisor = WHPX is on but no hypervisor runs: enable VT-x or AMD-V in the PC's firmware.
+finding-hyperv-hypervisor-blocker = Enable the Microsoft Hyper-V Hypervisor feature and reboot (dism /online /enable-feature /featurename:Microsoft-Hyper-V-Hypervisor /all).
+finding-whpx-reset-warning = This Windows build lacks WHvResetPartition: rebooting macOS restarts the whole VM (cold-reboot workaround).
+finding-color-depth-warning = wgpu is disabled below 24-bit color depth.
+finding-wgpu-warning = The UI stays on tiny-skia at 16-bit color depth.
+finding-kernel-too-old = Linux { $version } is too old: before 7.2 a udmabuf over large pages is malformed and an AMD GPU binds to the wrong guest pages. Install a newer kernel.
+finding-kernel-unparseable = Cannot parse the kernel release.
+finding-kernel-unknown = Kernel release is unknown.
+finding-kvm-blocker = Add the user to the kvm group and check /dev/kvm.
+finding-udmabuf-blocker = Grant read and write access to /dev/udmabuf for AMD guests.
+finding-udmabuf-group = Grant read and write access to /dev/udmabuf for AMD guests. It belongs to group { $group }.
+finding-vulkan-no-loader = No Vulkan loader found; install your GPU driver's Vulkan runtime.
+finding-vulkan-no-vulkaninfo = vulkaninfo is not installed: the GPU list could not be checked.
+finding-vulkan-no-gpu = No Vulkan GPU found; the guest has nothing to render on.
+finding-vulkan-ge-13-below-13 = The GPU offers Vulkan { $version }, below the 1.3 reims-vgpu requires; the VM falls back to VMware SVGA. Update the GPU driver (e.g. Intel Graphics DCH) if the hardware supports it.
+finding-vulkan-ge-13-unknown-version = The GPUs' Vulkan version could not be read; reims-vgpu may be unusable.
+finding-vm-max-map-count-unreadable = Cannot read /proc/sys/vm/max_map_count.
+finding-vm-max-map-count-low = { $count }: on an NVIDIA GPU, past about { $uncopied } MiB of a new VM's { $gib } GiB its buffers are copied, which is slower. Raise it to { $raise } in Host tuning.
+finding-lru-gen-min-ttl-ms-guard-on = { $value }: where the kernel cannot keep the pages used in the last { $value } ms in memory it kills a process, which can be QEMU even with RAM free. 0 turns this off; Host tuning applies it.
+finding-usb-warning = USB devices other than hubs need upstream's udev rule and kvm group; Host tuning applies them.
+finding-audio-disabled = Audio is disabled; Safari and YouTube may report an error.
+finding-audio-no-output = No output device: VMs run without sound.
+finding-audio-no-input = No recording device (a microphone): VMs record silence.
+finding-desktop-windowed =
+    { $count ->
+        [one] { $count } VM opens a window but this is no desktop session: start it from one, or make it headless.
+       *[other] { $count } VMs open windows but this is no desktop session: start them from one, or make them headless.
+    }
+finding-desktop-warning = No desktop session; headless VMs still run.
+finding-gpu-fallback-layer = Identical GPU IDs or an old loader need vk-gpu-select via VK_ADD_LAYER_PATH.
+finding-gpu-blocked-elevation = Run the launcher without elevation: the loader ignores layers under UAC.
+finding-gpu-icd-none = The ICD probe found no physical GPU.
+finding-engine-not-ready = Engine bundle not ready yet: { $error }
+finding-reims-util-no-answer = Bundled, but --version did not answer.
+finding-reims-util-missing = Missing: the macOS installer cannot be prepared.
+finding-ambrosia-warning = arm64 firmware is not cached; an arm64 VM's first start downloads it.
+finding-vm-memory-warning = VM memory '{ $ram }' is not a number; advice assumes { $default } MiB.
+
+# --- Doctor panel chrome ---
+
+doctor-area-host = Host and system
+doctor-area-windows = Windows / WHPX
+doctor-area-graphics = Graphics
+doctor-area-linux = Linux kernel and devices
+doctor-area-audio = Audio
+doctor-area-other = Other checks
+doctor-panel-total = { $total } checks grouped by area; open a section for details.
+doctor-area-all-passed =
+    { $count ->
+        [one] All 1 check passed.
+       *[other] All { $count } checks passed.
+    }
+doctor-area-more-passed = { $count } more checks passed.
+
+# --- Verdict / installer badges (ui/format) ---
+
+verdict-not-run = checks not run
+verdict-ready = host ready
+verdict-blockers =
+    { $count ->
+        [one] host has 1 blocker
+       *[other] host has { $count } blockers
+    }
+verdict-ready-warnings =
+    { $count ->
+        [one] host ready with 1 warning
+       *[other] host ready with { $count } warnings
+    }
+installer-badge-idle = Installer not prepared
+installer-badge-failed = Installer: { $error }
+
+# --- Telemetry meters ---
+
+tel-meter-memory = Memory
+tel-meter-processor = Processor
+tel-meter-storage = Storage
+tel-measuring = Measuring the host…
+tel-ram-rss = Guest RSS { $rss } · { $res } reserved · { $avail } available
+tel-ram-running = Guest { $guest } reserved · { $avail } available to the host
+tel-ram-planned = { $avail } available of { $total } · guest planned { $res }
+tel-cpu-guest = Guest { $pct }% of a core · host load { $load }% across { $n } logical CPUs
+tel-cpu-running = { $vcpus } guest vCPUs · { $load }% total load across { $n } logical CPUs
+tel-cpu-planned = { $n } logical CPUs · guest planned { $vcpus } vCPUs
+tel-storage-caption = { $guest } guest disk · { $free } free on { $mount }
+seg-vm-rss = VM RSS
+seg-guest = Guest
+seg-system = System
+seg-free = Free
+seg-vm = VM
+seg-busy = Busy
+seg-idle = Idle
+seg-vm-disk = VM disk
+seg-other = Other
+tel-eyebrow = Resources
+tel-title = Host and guest
+tel-meta = Live sample
+
+# --- Dashboard ---
+
+dash-state-failed = failed: { $error }
+dash-state-running = running
+dash-state-suspended = suspended
+dash-state-stopped = stopped
+dash-uptime-line = Uptime { $time }
+dash-uptime-s = { $s }s
+dash-uptime-m = { $m }m { $s }s
+dash-uptime-h = { $h }h { $m }m
+dash-unknown = unknown
+snap-age-just-now = just now
+snap-age-min = { $n } min ago
+snap-age-hours = { $n } h ago
+snap-age-yesterday = yesterday
+snap-age-days = { $n } d ago
+snap-age-months = { $n } mo ago
+snap-age-years = { $n } y ago
+dash-engine-recorded = { $id } (recorded for this VM)
+dash-engine-none = No engine selected — open the Engines page.
+dash-engine-channel = { $id } · { $channel } channel
+kv-engine = Engine
+dash-kv-display = Display
+dash-kv-suspend = Suspend / resume
+dash-suspend-supported = supported
+dash-suspend-needs = needs vm-suspend engine
+dash-suspend-supported-engine = supported by this engine build
+dash-suspend-needs-engine = needs a vm-suspend capable engine (Engines page)
+dash-machine-eyebrow = Machine
+dash-machine-title = macOS guest
+dash-installer-callout-title = macOS installer attached
+dash-installer-callout-body = This VM will boot the macOS installer (Recovery), not the installed system. Eject the installer to start your Mac.
+dash-eject-installer = Eject installer
+dash-suspended-title = VM suspended
+dash-suspended-body = Saved { $when } · { $size } · { $ram } MiB RAM · { $vcpus } vCPUs · { $res }. Resume to continue, or discard the saved state.
+dash-saved-line = Saved { $when } · { $size } · resume to continue where you left off
+dash-start-hint = Start the VM to see its live screen.
+dash-bridge-healthy = Bridge healthy
+dash-bridge-unreachable = Bridge unreachable
+act-start-vm = Start VM
+act-stop-vm = Stop VM
+act-suspend-vm = Suspend VM
+act-resume-vm = Resume VM
+dash-stop = Stop
+dash-tip-snapshot = Snapshot (VM must be stopped)
+dash-suspend = Suspend
+dash-tip-discard = Discard suspend state
+dash-tip-qmp = Refresh QMP status
+dash-tip-prepare-installer = Prepare macOS installer
+dash-boot-installer-title = Boot the installer instead of your Mac?
+dash-boot-installer-desc = The installer is still attached and your disk already uses { $usage }. Starting now will boot the macOS installer (Recovery), not the installed system.
+dash-not-now = Not now
+dash-boot-installer-action = Boot installer
+dash-already-in-use = already in use
+dash-restore-title = Restore snapshot { $name }?
+dash-restore-desc = The current disk state will be replaced by this snapshot. Changes made since it was taken will be lost. This cannot be undone.
+dash-restore-action = Restore disk
+dash-delete-title = Delete snapshot { $name }?
+dash-delete-desc = This restore point will be removed permanently. The live disk does not change.
+dash-delete-action = Delete snapshot
+dash-snap-eyebrow = Snapshots
+dash-snap-title = Restore points
+dash-snap-intro = Restore replaces the current disk state. Snapshots cover disk.qcow2 only.
+dash-snap-not-loaded = Snapshots not loaded
+dash-snap-not-loaded-hint = Refresh to list the restore points of this VM.
+dash-refresh-list = Refresh list
+dash-snap-list-failed = Could not list snapshots
+dash-snap-summary =
+    { $used } used of { $total } · { $count ->
+        [one] { $count } snapshot
+       *[other] { $count } snapshots
+    } · chain order is creation order (#1 oldest)
+dash-snap-none = No snapshots yet.
+snap-col-name = Name
+snap-col-created = Created
+snap-col-age = Age
+snap-col-vm-state = VM state
+snap-col-actions = Actions
+dash-snap-caption = Internal qcow2 snapshots share clusters with the live disk.
+dash-snap-latest = Latest
+dash-snap-with-state = with VM state · { $size }
+dash-snap-disk-only = disk only
+dash-restore = Restore
+dash-delete = Delete
+dash-snap-compact-hint = Delete the snapshots above to compact the disk.
+dash-snap-name-ph = optional name (auto by default)
+dash-snap-take = Take snapshot
+dash-snap-compact = Compact disk
+dash-net-title = Network
+dash-net-none = No forwarded ports.
+dash-fwd-file-sharing = File sharing
+dash-fwd-custom-net = Custom (your network)
+dash-fwd-custom-pc = Custom (this PC)
+dash-fwd-line = { $label }: { $addr } → guest:{ $port }
+dash-scope-pc = This PC only
+dash-scope-net = Your network
+dash-remove = Remove
+dash-add-ssh = Add SSH
+dash-add-file-sharing = Add file sharing
+dash-add-screen-sharing = Add Screen Sharing
+dash-host-port = Host port
+dash-guest-port = Guest port
+dash-every-interface = Every interface
+dash-add-forward = Add forward
+dash-net-note = Changes apply at the next start. Forwards on every interface are reachable from any device on your network.
+dash-net-firewall-note = Your firewall may ask to allow QEMU on private networks for these. Allow private only — no forward is needed for this host alone to reach the guest, and none is asked while this section holds no every-interface forward.
+dash-bridge-running = Bridge running
+dash-bridge-starts = Starts with the VM
+dash-clip-active = Clipboard sync active
+dash-clip-active-hint = Copy on either side — it appears on the other.
+dash-clip-needs-setup = Clipboard needs one-time guest setup
+dash-clip-setup-hint = Run the command below once in the guest Terminal. After that, copy/paste syncs automatically both ways.
+dash-clip-stopped-hint = Clipboard sync starts with the VM; the one-time guest setup command is below.
+dash-tools-intro = Clipboard sync and file transfer over the guest's private network.
+dash-tools-clipboard = Clipboard
+dash-copy-command = Copy command
+dash-type-into-guest = Type into guest automatically
+dash-guest-network = Guest network
+dash-tools-share-title = Shared folder
+dash-kv-on-this-pc = On this PC
+dash-share-mount-note = Mounted in macOS at ~/ReimsShare.
+dash-kv-incoming = Incoming
+dash-share-incoming-note = In macOS they appear in ~/ReimsShare/incoming.
+dash-open-share = Open shared folder
+dash-open-incoming = Open incoming folder
+dash-kv-guest-url = Guest URL
+dash-bridge-portal-note = Bridge portal inside macOS (clipboard and files).
+dash-kv-dav = WebDAV address in macOS
+dash-dav-note = Shared-folder address inside macOS; the guest agent mounts it automatically.
+dash-tools-eyebrow = Guest tools
+dash-tools-title = Files and clipboard
+dash-insp-no-vm-toml = no vm.toml found
+dash-insp-cpu = { $l } logical / { $p } physical
+dash-insp-not-sampled = not sampled yet
+dash-insp-qmp-no-reply = no reply yet
+dash-insp-qmp-not-queried = not queried
+act-yes = yes
+act-no = no
+dash-kv-graphics = Graphics
+dash-kv-disk = Disk
+dash-kv-cpu = CPU
+dash-kv-qmp = QMP
+dash-kv-suspended = Suspended
+dash-insp-eyebrow = Inspector
+dash-insp-title = Session details
+dash-log-hide = Hide launcher log
+dash-log-show = Show launcher log
+dash-log-empty = No entries yet.
+dash-log-pause = Pause
+dash-log-resume = Resume
+dash-log-latest = Latest
+dash-log-copy = Copy page
+dash-log-title = Launcher log
+dash-preview-waiting = Waiting for the first live frame…
+dash-preview-stopped-tip = VM is stopped
+dash-preview-no-frame = No live frame yet
+dash-preview-error = Preview unavailable: { $error }
+dash-preview-live = Live preview · QMP screendump
+dash-preview-last = Last frame · kept while the VM is stopped
+dash-preview-starts = Last frame · starts with the VM
+dash-preview-title = Live preview
+
+# --- Catalog line ---
+
+catalog-line = { $id } · { $os } · { $channel } · { $size } · macOS { $range }
+month-1 = Jan
+month-2 = Feb
+month-3 = Mar
+month-4 = Apr
+month-5 = May
+month-6 = Jun
+month-7 = Jul
+month-8 = Aug
+month-9 = Sep
+month-10 = Oct
+month-11 = Nov
+month-12 = Dec
+
+# --- Host fixes (localized at display by code/variant/params) ---
+
+fix-whpx-title = Windows Hypervisor Platform
+fix-whpx-done = Already enabled. VMs run on WHPX.
+fix-whpx-pending = Windows will ask for administrator rights; restart after enabling.
+fix-udmabuf-title = Load udmabuf
+fix-udmabuf-detail = The guest's memory reaches the GPU through /dev/udmabuf; without it the guest can crash at 4K.
+fix-kvm-title = Add this user to kvm
+fix-kvm-detail = Log in again after this change for /dev/kvm access.
+fix-vm-max-map-count-title = Raise vm.max_map_count
+fix-vm-max-map-count-detail = Current { $current }, want at least { $want }: on an NVIDIA GPU the guest's views are otherwise copied.
+fix-lru-gen-min-ttl-ms-title = Disable MGLRU thrashing guard
+fix-lru-gen-min-ttl-ms-detail = min_ttl_ms is { $value }: the kernel can kill QEMU with RAM still free. 0 turns the guard off.
+fix-usb-title = USB passthrough rule
+fix-usb-detail = Lets QEMU open the host's USB devices without root; relog or replug applies it.
+fix-restart-title = Restart PC
+fix-restart-detail = Restart so the new host settings take effect.
+
+# --- Toast finish ---
+
+toast-done = { $label } done
+toast-failed = { $label } failed
+act-completed-in = Completed in { $ms } ms
+
+# --- Tray ---
+
+tray-open = Open Reims Studio
+tray-quit = Quit
+
+# --- Fix-help modal entries ---
+
+help-generic-title = How to fix this finding
+help-generic-description = This check needs a change outside the launcher. Follow the description shown with the finding.
+help-generic-step-1 = Read the finding text above carefully.
+help-generic-step-2 = Apply the recommended change on the host.
+help-generic-step-3 = Press Re-run checks in Doctor to verify the result.
+help-generic-doc-1 = Upstream installer scripts
+help-virtualization-title = Enable hardware virtualization
+help-virtualization-description = VT-x (Intel) or AMD-V/SVM must be on in the PC firmware. Reims Studio cannot change firmware settings for you.
+help-virtualization-step-1 = Save your work, then restart the PC.
+help-virtualization-step-2 = Enter firmware setup with Del, F2, F10 or Esc during the first boot screen.
+help-virtualization-step-3 = Find Advanced / CPU Configuration / Northbridge and enable Intel Virtualization Technology (VT-x) or AMD-V / SVM.
+help-virtualization-step-4 = Save and exit. Let Windows boot normally.
+help-virtualization-step-5 = Open Reims Studio again and press Re-run checks in Doctor.
+help-virtualization-doc-1 = Microsoft: enable virtualization
+help-virtualization-doc-2 = Intel: VT-x support article
+help-virtualization-doc-3 = AMD: AMD-V
+help-whpx-title = Enable Windows Hypervisor Platform
+help-whpx-description = WHPX is the feature Windows uses to run QEMU VMs. The launcher can enable it, but Windows will ask for administrator rights and a restart is required.
+help-whpx-step-1 = Press Apply fix under this finding.
+help-whpx-step-2 = Confirm the Windows administrator (UAC) prompt. Reims Studio never elevates silently.
+help-whpx-step-3 = When the launcher offers Restart PC, click it twice to confirm, or restart Windows yourself.
+help-whpx-step-4 = After the restart, open Reims Studio and press Re-run checks.
+help-whpx-doc-1 = Microsoft: WHPX API overview
+help-whpx-doc-2 = Microsoft: enable Hyper-V
+help-whpx-doc-3 = Upstream install.ps1 (reference)
+help-vulkan-title = Install a Vulkan-capable GPU driver
+help-vulkan-description = The guest renders through your GPU's Vulkan driver. Without it the VM has nothing to draw on.
+help-vulkan-step-1 = Install the latest driver from NVIDIA, AMD or Intel for your GPU.
+help-vulkan-step-2 = Reboot if the installer asks for it.
+help-vulkan-step-3 = Optional: install the Vulkan SDK to get vulkaninfo, which lets Doctor list your GPUs.
+help-vulkan-step-4 = Press Re-run checks in Doctor. A missing vulkaninfo tool alone is no longer an error.
+help-vulkan-doc-1 = Khronos: Vulkan SDK
+help-vulkan-doc-2 = Vulkan hardware database
+help-vulkan-doc-3 = Upstream install-ctl.sh (reference)
+
+# --- About page ---
+
+about-title = macOS on Windows and Linux
+about-body = A portable launcher for running macOS in QEMU with OpenCore, a guest clipboard bridge and a live screen preview. No installer, no registry keys: everything lives in the folder next to the executable.
+about-install-eyebrow = Installation
+about-install-title = This portable folder
+about-meta-paths = paths
+about-kv-root = Root
+about-kv-settings = Settings
+about-kv-vm-state = VM state
+about-kv-bridge = Bridge
+about-bridge-healthy = healthy
+about-bridge-unreachable = unreachable
+about-bridge-not-running = not running
+about-kv-suspend = Suspend
+about-suspend-supported = supported by this engine
+about-suspend-not-supported = not supported by this engine
+about-kv-theme = Theme
+about-open-folder = Open portable folder
+about-copy-diagnostics = Copy diagnostics
+about-no-engine = No engine selected
+about-diagnostics =
+    Reims Studio { $version }
+    host: { $host } ({ $arch })
+    portable root: { $root }
+    engine: { $engine }
+    VM: { $vm }
+    RAM: { $ram } MiB · vCPUs: { $vcpus }
+    suspend capable: { $suspend }
+about-hl-eyebrow = What you can do
+about-hl-title = Highlights
+about-meta-features = features
+about-hl-lifecycle = VM lifecycle
+about-hl-lifecycle-desc = Start, stop, suspend and resume through the bundled reims-ctl; the launcher never builds its own QEMU command.
+about-hl-snapshots = Snapshots
+about-hl-snapshots-desc = Internal disk restore points with a dated table, restore confirmation, and in-place QCOW2 compaction.
+about-hl-guest-tools = Guest tools
+about-hl-guest-tools-desc = Bidirectional clipboard sync and a WebDAV shared folder mounted in macOS at ~/ReimsShare; drop files onto this window to send them.
+about-hl-diagnostics = Diagnostics
+about-hl-diagnostics-desc = Live QMP screen preview, host checks with guided fixes, and copyable diagnostics for bug reports.
+about-hl-portable = Portable
+about-hl-portable-desc = No installer and no registry keys: engines, VMs, settings and caches live in this folder and move with it.
+about-docs-eyebrow = Documentation
+about-docs-title = Guides in this repository
+about-meta-docs = docs
+about-docs-body = Quick start, architecture, engine builds and troubleshooting — the same pages the other screens link to, in one place.
+about-doc-quick-start = Quick start
+about-doc-architecture = Architecture
+about-doc-engine-builds = Engine builds
+about-doc-troubleshooting = Troubleshooting
+about-doc-ui-style = UI style
+about-doc-changelog = Changelog
+about-project-eyebrow = Project
+about-project-title = Links and support
+about-project-body = Source, release notes and the issue tracker live on GitHub.
+about-repository = Repository
+about-releases = Releases
+about-report-issue = Report an issue
+about-credits-eyebrow = Credits
+about-credits-title = Built on open source
+about-meta-upstream = upstream
+about-credits-body = iced 0.14 and shadcn-iced for the interface, QEMU for the emulator, OpenCore for the boot loader, and the reims-vgpu fork for the virtual GPU.
+about-credits-body2 = Engines are built by this repository's CI from steelbrain/reims-vgpu (guest drivers and GPU) and steelbrain/qemu-reims-vgpu (the patched QEMU). The launcher itself never compiles an engine.
+about-credit-vgpu = reims-vgpu (drivers)
+about-credit-qemu = qemu-reims-vgpu (QEMU fork)
+about-credit-pins = Engine pins & build doc
+about-trademark = macOS is a trademark of Apple Inc. Reims Studio ships no Apple software.
+
+# --- Engine page ---
+
+ep-summary-title = Active build & provenance
+ep-summary-meta = whose build is this?
+ep-kv-active = Active for the VM
+ep-kv-installed-here = Installed here
+ep-kv-catalog = Catalog
+ep-no-engine = no engine installed yet
+ep-src-remote = GitHub release (fresh)
+ep-src-cached = local cache (offline copy)
+ep-src-empty = not downloaded yet
+ep-summary-body = An engine is a CI-built bundle: the reims-vgpu guest drivers and virtual GPU (steelbrain/reims-vgpu) plus the patched QEMU (steelbrain/qemu-reims-vgpu). This launcher never compiles an engine; it downloads, verifies and selects one.
+ep-build-docs = Build documentation
+ep-builds-title = Published builds
+ep-badge-active = Active
+ep-row-meta = { $date } · { $size } · macOS { $range }
+ep-undated = undated
+ep-none-title = No build selected
+ep-detail-empty-title = Nothing to show yet
+ep-detail-empty-hint = Refresh the catalog from GitHub, then pick a build on the left.
+ep-active-vm = Active for the VM
+ep-not-installed = Not installed
+ep-ready = Ready to use
+ep-use-for-vm = Use for the VM
+ep-detail-title = Selected build
+ep-detail-meta = Details and release notes
+ep-provenance = Provenance — pinned upstream revisions this bundle was built from:
+ep-kv-archive = Archive
+ep-kv-qemu-fork = QEMU fork
+ep-release-page = Release page
+
+# --- Settings: remaining cards ---
+
+set-engine-title = Active build
+set-engine-meta = Browse and install on the Engine page
+set-engine-none-line = No engine selected yet.
+set-ready-vm = Ready for the VM
+set-manage-engines = Manage engines
+set-checks-meta = Runs automatically on every launch
+set-no-report = No report yet.
+set-probes-busy = Host probes run in the background; the window stays usable.
+set-probes-pending = Host probes run in the background and report here when they finish.
+set-last-run = Last run: { $when }
+ago-not-run = not run yet
+set-checking = Checking…
+set-run-checks = Run host checks
+set-blockers-note = Blockers are always enforced; warnings are advisory.
+set-tuning-eyebrow = Host tuning
+set-tuning-title = Optional system changes
+set-tuning-meta = Elevation required
+set-no-tweaks = No host tweaks were proposed by the last check.
+set-fix-all = Fix all possible
+set-fix-all-note = Applies each quick fix in turn; your OS asks for administrator rights per step.
+set-applied = Applied
+set-needs-attention = Needs attention
+set-apply-elevation = Apply with elevation
+set-ports-eyebrow = Advanced
+set-ports-title = Ports and GPU
+set-bridge-port = Bridge port
+set-qmp-port = QMP port
+set-vulkan-gpu = Vulkan GPU
+set-gpu-placeholder = 10de:2204 (blank = host default)
+set-ports-note = Change ports only when another program already owns the default.
+set-save-settings = Save settings
+set-render-command = Render QEMU command
+set-maint-eyebrow = Maintenance
+set-maint-title = Setup and folders
+set-maint-meta = Rarely needed
+set-maint-body = Rerunning setup walks through the wizard again without deleting the VM.
+set-rerun-setup = Rerun setup
+set-create-arm = Create arm64 VM
+
+# --- Actions: shell / tray / settings form ---
+
+act-setup-incomplete = Setup is not complete yet: the VM must start successfully.
+act-setup-complete = Setup complete. You can now use the dashboard.
+act-setup-flag-written = setup_done.flag not written: { $error }
+act-setup-complete-log = setup complete
+act-setup-flag-removed = setup_done.flag not removed: { $error }
+act-opened-doc = Opened documentation: { $url }
+act-browser-failed = Browser could not start: { $error }
+act-copied = Copied to the clipboard.
+act-opened-path = Opened { $path }
+act-could-not-open = Could not open { $path }: { $error }
+act-log-paused = log paused
+act-log-resumed = log resumed
+act-cancelling-update = Cancelling the update download...
+act-window-minimized-log = window close requested; minimized to the system tray instead of exiting
+act-tray-minimize-on = Closing the window will minimize to the tray.
+act-tray-minimize-off = Closing the window will quit the launcher.
+act-tray-not-saved = Tray setting not saved: { $error }
+act-creating-vm = Creating VM
+act-writing-vm = Writing { $name } and its OpenCore image
+act-vm-not-created = VM not created
+act-forward-saved = Forward saved — it applies at the next start.
+act-forwards-saved-log = VM forwards saved
+act-forward-not-saved = Forward not saved: { $error }
+act-forwards-save-failed-log = saving forwards failed: { $error }
+act-forward-exists = That forward is already there.
+act-remove-forward-log = removed forward { $hostfwd }
+act-forward-ports-invalid = A forward's ports are numbers from 1 to 65535.
+act-settings-saved-status = Settings saved to settings.toml.
+act-settings-saved-log = settings saved
+act-settings-saved-title = Settings saved
+act-settings-not-saved-status = Settings not saved: { $error }
+act-settings-not-saved-title = Settings not saved
+
+# --- Actions: Doctor ---
+
+act-doctor-fresh = Host checks are fresh; no need to re-run.
+act-applying-fix = Applying { $title }...
+act-fix-queue-restart-left = All quick fixes are applied; restart-required changes stay manual.
+act-no-quick-fixes = No quick fixes are pending.
+act-fix-applied-status = { $label } applied. { $output }
+act-done-word = Done.
+act-fix-applied-log = host fix applied: { $label }
+act-restart-required-log = a restart is required for the new setting
+act-fix-rerunning = Fix applied. Re-running host checks...
+act-no-restart-pending = No restart is pending.
+act-restart-confirm = Click Restart PC again to confirm the restart.
+act-restart-requested = Restart requested. The PC will reboot.
+act-all-quick-applied = All quick fixes applied.
+act-applying-fix-elevation = Applying { $title } — your OS will ask for administrator rights.
+act-checking-title = Checking this PC
+act-checking-desc = Probing the host, GPU and installed tools
+act-doctor-done-log = Pre-Flight checks completed with host probes
+act-doctor-complete = Host checks complete. Review the results below.
+act-no-autofix-virtualization = Enable VT-x or AMD-V in the PC's firmware (BIOS/UEFI) setup, save and restart. This cannot be changed from Windows.
+act-no-autofix-vulkan = Install your GPU driver's Vulkan runtime (or the Vulkan SDK tools for diagnostics). A GPU is required for the guest's window.
+act-no-autofix-generic = This finding has no automatic fix; follow its description.
+act-guest-network-not-restored = guest network not restored: { $error }
+
+# --- Actions: catalog & install ---
+
+act-catalog-downloading = Downloading the engine catalog from GitHub...
+act-refreshing-engines = Refreshing engines
+act-downloading-index = Downloading the release index
+act-catalog-refreshed-log = catalog refreshed in background: { $count } build(s)
+act-catalog-refresh-failed-log = background catalog refresh failed (keeping cache): { $error }
+act-engine-selected = Selected engine { $id }
+act-engine-selected-log = selected engine { $id }
+act-stop-vm-engine = Stop the VM before changing its engine build.
+act-select-engine-first = Select an engine first.
+act-no-vm-to-update = No VM to update: { $error }
+act-vm-now-uses = VM now uses { $id }
+act-vm-reprovisioned-log = VM reprovisioned with { $id }
+act-channel-cached = Engine channel: { $channel } (local cache)
+act-select-engine-url = Select an engine before copying its URL.
+act-opened-release = Opened release page: { $url }
+act-no-release-url = This engine has no release page URL.
+act-catalog-loaded =
+    { $count ->
+        [one] Loaded 1 engine build from GitHub release.
+       *[other] Loaded { $count } engine builds from GitHub release.
+    }
+act-catalog-log = catalog: { $count } build(s)
+act-offline-cached = Offline — showing cached catalog. { $error }
+act-catalog-unavailable = Catalog unavailable: { $error }
+act-catalog-refresh-failed = catalog refresh failed: { $error }
+act-select-engine-install = Select an engine before installing it.
+act-downloading-engine = Downloading { $id }...
+act-installing-engine = Installing engine
+act-downloading = Downloading { $id }
+act-remove-installer-failed = Could not remove the old installer: { $error }
+act-vm-registered-starting = VM registered in reims-ctl; starting it...
+act-starting-vm = Starting VM
+act-registering-launching = Registering and launching QEMU
+act-installer-failed-status = Installer failed: { $error }
+act-installer-failed = Installer failed
+act-installer-prep-failed-log = installer preparation failed: { $error }
+act-cancelling-download = Cancelling the download...
+act-engine-installed-status = Engine downloaded, verified and installed.
+act-engine-installed-log = engine installed
+act-engine-install-failed = Engine install failed: { $error }
+act-engine-install-failed-log = engine install failed: { $error }
+act-engine-installed-title = Engine installed
+act-engine-install-failed-title = Engine install failed
+act-downloading-installer = Downloading the macOS { $version } installer...
+act-preparing-installer = Preparing macOS installer
+act-starting-download = Starting download...
+
+# --- Actions: VM lifecycle ---
+
+act-vm-saved-log = VM { $name } saved: { $ram } MiB, { $vcpus } vCPUs
+act-host-settings-applied-log = host OpenCore settings applied automatically
+act-host-settings-failed-log = host OpenCore settings failed: { $error }
+act-vm-created-title = VM created
+act-vm-created-desc = { $name } · { $ram } MiB, { $vcpus } vCPUs
+act-vm-not-created-status = VM not created: { $error }
+act-eject-suspended-first = Resume or discard the suspend state before ejecting the installer.
+act-installer-ejected = Installer ejected for the next VM start.
+act-installer-ejected-log = installer ejected from the VM
+act-eject-failed = Could not eject installer: { $error }
+act-command-rendered = QEMU command rendered; see logs.
+act-command-failed = Command failed: { $error }
+act-vm-started-title = VM started
+act-qemu-running-installer = QEMU is running with the macOS installer attached.
+act-vm-resumed-msg = VM resumed from its saved state
+act-vm-did-not-start-status = VM did not start: { $error }
+act-vm-did-not-start = VM did not start
+act-snap-list-failed-log = snapshot list failed: { $error }
+act-suspended-status = VM suspended · { $size } saved
+act-suspend-failed = Suspend failed: { $error }
+act-resume-failed = Resume failed: { $error }
+act-compacted-status = Disk compacted: { $reclaimed } reclaimed ({ $before } -> { $after })
+act-compaction-failed = Disk compaction failed: { $error }
+act-snap-failed = Snapshot { $verb } failed: { $error }
+act-snap-verb-create = created
+act-snap-verb-restore = restored
+act-snap-verb-delete = deleted
+act-snap-working-create = Creating snapshot
+act-snap-working-restore = Restoring snapshot
+act-snap-working-delete = Deleting snapshot
+snap-op-create = snapshot { $tag } created
+snap-op-restore = snapshot { $tag } restored
+snap-op-delete = snapshot { $tag } deleted
+act-snap-name-required = snapshot name is required
+act-snap-name-too-long = snapshot name must be 64 characters or fewer
+act-snap-name-invalid = snapshot name contains invalid characters
+act-arm-created = arm64 VM created; see logs for its status.
+ctl-label-stop = VM stop
+ctl-label-status = VM status
+ctl-label-arm = arm64 VM
+ctl-success-stop = VM stopped
+ctl-success-status = VM status
+ctl-success-arm = arm64 VM
+act-ctl-reply = { $label }: { $reply }
+act-ctl-failed = { $label } failed: { $error }
+act-arm-needs-host = arm64 VMs need an arm64 Mac or a Linux host.
+act-install-engine-first = Install an engine first.
+act-no-arm-ctl = This engine bundle has no reims-ctl for arm64 VMs.
+act-creating-arm = Creating the arm64 VM with reims-ctl...
+act-qemu-not-found = QEMU process not found yet; host tuning skipped
+act-host-tuning-failed-log = host tuning failed: { $error }
+act-screen-blank-log = screen dump was blank; the last preview frame is kept
+act-flag-cleared-log = ui_booting.flag cleared after 3s
+act-flag-not-cleared-log = ui_booting.flag not cleared: { $error }
+act-qemu-stopped-unexpectedly = QEMU stopped unexpectedly; the preview keeps the last frame.
+act-qemu-gone-log = QEMU process is gone; the VM is no longer running
+act-vm-adopted-log = Adopted the already-running VM
+
+# --- Actions: snapshots / suspend ---
+
+act-no-engine-snapshots = No engine selected for snapshots.
+act-resume-first-snapshots = Resume or discard the suspend state before changing snapshots.
+act-stop-vm-snapshots = Stop the VM before changing snapshots.
+act-suspend-unsupported = This engine build cannot suspend the guest: it does not advertise the vm-suspend capability.
+act-suspend-space = Not enough free space to suspend: need about { $need } free, only { $free } available.
+act-suspending-vm = Suspending VM
+act-saving-guest-state = Saving guest state to disk
+act-no-engine-resume = No engine selected to resume the VM.
+act-resuming-vm = Resuming VM
+act-restoring-state = Restoring saved guest state
+act-suspend-discarded = Suspend state discarded.
+act-suspend-discarded-log = suspend state discarded
+act-discard-failed = Could not discard suspend state: { $error }
+act-discard-failed-log = discard suspend failed: { $error }
+act-resume-first-compact = Resume or discard the suspend state before compacting the disk.
+act-stop-vm-compact = Stop the VM before compacting its disk.
+act-no-engine-compact = No engine selected for disk compaction.
+act-compacting-disk = Compacting disk
+act-compacting-desc = Rebuilding disk.qcow2 without deleted blocks
+
+# --- Actions: bridge ---
+
+act-bridge-stopped-log = guest bridge service stopped
+act-bridge-failed-status = Guest bridge failed: { $error }
+act-bridge-failed-log = guest bridge failed: { $error }
+act-clipboard-pushed-log = host clipboard pushed to the guest
+act-clipboard-push-failed-log = clipboard push failed: { $error }
+act-clipboard-applied-log = applied { $count } clipboard bytes from the guest
+act-start-vm-first-typing = Start the VM first — the setup command goes into the guest.
+act-typing-setup = Typing the guest setup command via QMP — watch the guest screen…
+act-setup-typed = Setup command typed into the guest. Clipboard sync starts once the agent connects.
+act-bootstrap-typed-log = guest bootstrap typed via QMP
+act-typing-failed = Could not type into the guest (details in the launcher log). Copy the command manually instead.
+act-bootstrap-typing-failed-log = guest bootstrap typing failed: { $error }
+act-drop-copy-failed = Could not copy the dropped file: { $error }
+act-drop-copy-failed-log = drop copy failed: { $error }
+act-bridge-port-invalid-log = guest bridge not started: bridge port is invalid
+act-bridge-started-log = guest bridge service started in the launcher process
+act-files-copied =
+    { $count ->
+        [one] 1 file copied to ReimsShare/incoming
+       *[other] { $count } files copied to ReimsShare/incoming
+    }
+act-drop-gone = { $path } no longer exists
+act-drop-create-folder = cannot create the incoming folder: { $error }
+act-drop-read = cannot read { $path }: { $error }
+act-drop-create = cannot create { $path }: { $error }
+act-drop-list = cannot list { $path }: { $error }
+act-drop-list-folder = cannot list the dropped folder: { $error }
+act-drop-copy = cannot copy { $path }: { $error }
+
+# --- Actions: self-update ---
+
+act-update-dismissed-log = update v{ $version } was dismissed; staying quiet
+act-update-available-log = update available: v{ $version }
+act-update-check-none-log = update check: no newer release for this system
+act-update-check-failed-log = update check failed: { $error }
+act-downloading-update-log = downloading update v{ $version }
+act-update-downloaded-log = update v{ $version } downloaded and verified: { $path }
+act-update-no-candidate = update download finished without a candidate
+act-update-downloaded-status = Update downloaded and verified.
+act-update-cancelled-log = update download cancelled
+act-update-download-failed-log = update download failed: { $error }
+act-update-download-failed-status = Update download failed: { $error }
+act-update-staged-log = update staged ({ $script }); restarting to install
+act-update-install-failed-status = Update install failed: { $error }
+act-update-install-failed-log = update install failed: { $error }
+act-autoupdate-on = Automatic update checks on.
+act-autoupdate-off = Automatic update checks off.
+act-autoupdate-not-saved = Update-check setting not saved: { $error }
+
+# --- Boot ---
+
+boot-settings-recreated-failed = settings.toml could not be recreated: { $error }
+boot-settings-invalid-backup = settings.toml was invalid; backup kept at { $path }
+boot-folder-unavailable = portable folder unavailable: { $error }
+boot-settings-not-written = settings.toml not written: { $error }
+act-boot-started-log = Reims Studio started on { $backend }
+act-boot-channel-log = engine channel: { $channel }
+act-boot-settings-present-log = default settings.toml is present
+act-boot-catalog-count-log = { $count } engine build(s) available locally
+act-boot-catalog-unavailable-log = local catalog unavailable: { $error }
+act-boot-catalog-loaded = Local engine catalog loaded.
+act-boot-no-catalog = No local catalog yet. Choose an engine to download it.
+act-boot-language-log = language: { $tag } (system: { $system })
+
+# --- Progress detail ---
+
+act-progress-downloaded = { $done } downloaded
+act-progress-line = { $pct }% · { $done } / { $total }
+
+# --- Installer worker errors ---
+
+inst-no-engine = no engine selected for the installer
+inst-cannot-run-util = cannot run reims-util: { $error }
+inst-cannot-read-progress = cannot read reims-util progress
+inst-cannot-read-output = cannot read reims-util output: { $error }
+inst-cannot-wait = cannot wait for reims-util: { $error }
+inst-exited = reims-util exited with { $status }
+inst-no-image = reims-util produced no installer image
+inst-no-binary = engine bundle has no reims-util binary
+inst-image-not-found = installer image not found: { $path }
+inst-convert-cannot = cannot convert the installer: { $error }
+inst-convert-failed = installer conversion failed: { $error }
+act-vm-start-task-failed = VM start task failed: { $error }
+vm-invalid-ram = invalid RAM: { $error }
+vm-invalid-vcpus = invalid vCPU count: { $error }
+vm-resolution-format = resolution must be WIDTHxHEIGHT
+vm-invalid-width = invalid width
+vm-invalid-height = invalid height
+vm-no-engine-selected = no installed engine selected
+
+# --- Sync worker errors (vm/disk/snapshot/bridge) ---
+
+disk-only-qcow2 = only qcow2 disks can be compacted (found { $format })
+disk-unknown-format = unknown format
+disk-overlay = cannot compact a linked overlay disk; compact the base VM instead
+disk-snapshots-first =
+    { $count ->
+        [one] delete the { $count } snapshot first; compaction would discard it
+       *[other] delete the { $count } snapshots first; compaction would discard them
+    }
+disk-space = not enough free space to compact safely: need about { $need } free, only { $free } available
+disk-img-run = cannot run qemu-img: { $error }
+disk-img-info = qemu-img info failed: { $error }
+disk-convert-run = cannot run qemu-img convert: { $error }
+disk-convert-no-pipe = qemu-img convert gave no stdout pipe
+disk-convert-output = qemu-img convert output failed: { $error }
+disk-convert-wait = qemu-img convert failed: { $error }
+disk-convert-failed = qemu-img convert (compact) failed: { $detail }
+disk-check-run = cannot run qemu-img check: { $error }
+disk-check-failed = compacted image failed its integrity check: { $detail }
+disk-aside = cannot set the original disk aside: { $error }
+disk-install = cannot install the compacted disk: { $error }
+img-no-binary = engine bundle has no qemu-img binary
+img-no-disk = the VM has no disk.qcow2
+vm-start-incoming = start incoming VM failed: { $error }
+vm-restore-args = restore VM start arguments failed: { $error }
+vm-kexts-list = cannot list guest kexts: { $error }
+vm-util-opencore-failed = reims-util opencore failed: { $detail }
+vm-firmware-missing = engine bundle is missing firmware/{ $name }
+vm-disk-create-run = cannot create system disk: { $error }
+vm-disk-create-failed = cannot create system disk: { $detail }
+clip-write-failed = bridge clipboard write failed: { $error }
+clip-read-failed = bridge clipboard read failed: { $error }
+clip-body-failed = bridge clipboard body failed: { $error }
+clip-network-read-failed = bridge network read failed: { $error }
+clip-network-body-failed = bridge network body failed: { $error }
+snap-op-failed = qemu-img snapshot { $flag } failed: { $detail }

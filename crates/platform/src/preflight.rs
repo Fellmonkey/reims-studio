@@ -93,8 +93,20 @@ pub struct Finding {
     pub code: &'static str,
     /// Severity of the result.
     pub level: Level,
-    /// User-facing explanation in English.
+    /// User-facing explanation in English. This stays the canonical
+    /// rendering for logs and the CLI; the UI may re-render the same
+    /// check from `variant`/`params` in the active locale (see
+    /// `reims_studio::ui::doctor`), so the two never drift apart in
+    /// structure — only in language.
     pub message: String,
+    /// Sub-variant of this code+level with its own wording (for example
+    /// the three WHPX blockers), or empty when code+level already
+    /// identifies the text. Together with `params` this is everything a
+    /// localized rendering needs; the English `message` above is the
+    /// fallback when no translation exists.
+    pub variant: &'static str,
+    /// Interpolation values for the localized rendering, by name.
+    pub params: Vec<(String, String)>,
 }
 
 impl Finding {
@@ -103,6 +115,26 @@ impl Finding {
             code,
             level,
             message: message.into(),
+            variant: "",
+            params: Vec::new(),
+        }
+    }
+
+    /// A finding whose wording has variants under one code, or carries
+    /// interpolation values for a localized rendering.
+    fn keyed(
+        code: &'static str,
+        level: Level,
+        variant: &'static str,
+        message: impl Into<String>,
+        params: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            code,
+            level,
+            message: message.into(),
+            variant,
+            params,
         }
     }
 }
@@ -552,10 +584,12 @@ fn color_depth_rule(input: &PreflightInput, context: &mut CheckContext) {
 fn kernel_rule(input: &PreflightInput, context: &mut CheckContext) {
     match &input.linux.kernel_release {
         Some(release) => context.push(kernel_check(release)),
-        None => context.push(Finding::new(
+        None => context.push(Finding::keyed(
             "kernel",
             Level::Blocker,
+            "unknown",
             "Kernel release is unknown.",
+            Vec::new(),
         )),
     }
 }
@@ -592,24 +626,30 @@ fn udmabuf_rule(input: &PreflightInput, context: &mut CheckContext) {
 /// list and an empty one each need a different answer.
 fn vulkan_rule(input: &PreflightInput, context: &mut CheckContext) {
     if !input.vulkan.vulkan_loader {
-        context.push(Finding::new(
+        context.push(Finding::keyed(
             "vulkan",
             Level::Blocker,
+            "no-loader",
             "No Vulkan loader found; install your GPU driver's Vulkan runtime.",
+            Vec::new(),
         ));
     } else if !input.vulkan.vulkan_probed {
         // A missing vulkaninfo tool is not a missing GPU. Do not block a
         // user whose driver is fine just because the SDK tool is absent.
-        context.push(Finding::new(
+        context.push(Finding::keyed(
             "vulkan",
             Level::Warning,
+            "no-vulkaninfo",
             "vulkaninfo is not installed: the GPU list could not be checked.",
+            Vec::new(),
         ));
     } else if input.vulkan.gpu_count == 0 {
-        context.push(Finding::new(
+        context.push(Finding::keyed(
             "vulkan",
             Level::Blocker,
+            "no-gpu",
             "No Vulkan GPU found; the guest has nothing to render on.",
+            Vec::new(),
         ));
     } else {
         context.push(Finding::new(
@@ -629,20 +669,24 @@ fn vulkan_rule(input: &PreflightInput, context: &mut CheckContext) {
                     .vulkan_min_version
                     .map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"))
                     .unwrap_or_else(|| String::from("an unknown version"));
-                context.push(Finding::new(
+                context.push(Finding::keyed(
                     "vulkan_ge_13",
                     Level::Warning,
+                    "below-13",
                     format!(
                         "The GPU offers Vulkan {version}, below the 1.3 reims-vgpu \
                          requires; the VM falls back to VMware SVGA. Update the GPU \
                          driver (e.g. Intel Graphics DCH) if the hardware supports it."
                     ),
+                    vec![(String::from("version"), version)],
                 ));
             }
-            None => context.push(Finding::new(
+            None => context.push(Finding::keyed(
                 "vulkan_ge_13",
                 Level::Warning,
+                "unknown-version",
                 "The GPUs' Vulkan version could not be read; reims-vgpu may be unusable.",
+                Vec::new(),
             )),
         }
     }
@@ -697,23 +741,29 @@ fn amd_debug_rule(input: &PreflightInput, context: &mut CheckContext) {
 
 fn filesystem_check(label: &str) -> Finding {
     match label.to_ascii_uppercase().as_str() {
-        "FAT32" | "FAT16" | "FAT" | "VFAT" => Finding::new(
+        "FAT32" | "FAT16" | "FAT" | "VFAT" => Finding::keyed(
             "filesystem",
             Level::Blocker,
+            "fat",
             "FAT32 cannot hold a VM disk; use NTFS, exFAT, ext4 or APFS.",
+            Vec::new(),
         ),
-        "EXFAT" => Finding::new(
+        "EXFAT" => Finding::keyed(
             "filesystem",
             Level::Warning,
+            "exfat",
             "exFAT needs periodic Compact QCOW2 to reclaim space.",
+            Vec::new(),
         ),
         "NTFS" | "EXT4" | "APFS" => {
             Finding::new("filesystem", Level::Ok, "Filesystem is supported.")
         }
-        other => Finding::new(
+        other => Finding::keyed(
             "filesystem",
             Level::Warning,
+            "unknown",
             format!("Unrecognized filesystem {other}; portability is unverified."),
+            vec![(String::from("fs"), other.to_owned())],
         ),
     }
 }
@@ -724,12 +774,14 @@ fn memory_check(available_mib: u64) -> Finding {
     } else {
         // Low RAM degrades the guest, but it does not make a VM impossible:
         // keep the finding advisory so the user can acknowledge and proceed.
-        Finding::new(
+        Finding::keyed(
             "memory",
             Level::Warning,
+            "",
             format!(
                 "Only {available_mib} MiB available; below 4096 MiB the guest may run out of memory."
             ),
+            vec![(String::from("mib"), available_mib.to_string())],
         )
     }
 }
@@ -737,20 +789,26 @@ fn memory_check(available_mib: u64) -> Finding {
 fn whpx_check(state: WhpxState) -> Finding {
     match state {
         WhpxState::Active => Finding::new("whpx", Level::Ok, "WHPX is active."),
-        WhpxState::PendingReboot => Finding::new(
+        WhpxState::PendingReboot => Finding::keyed(
             "whpx",
             Level::Blocker,
+            "pending-reboot",
             "Reboot to activate WHPX before starting the VM.",
+            Vec::new(),
         ),
-        WhpxState::Disabled => Finding::new(
+        WhpxState::Disabled => Finding::keyed(
             "whpx",
             Level::Blocker,
+            "disabled",
             "Enable Windows Hypervisor Platform in Windows Features, then restart.",
+            Vec::new(),
         ),
-        WhpxState::NoHypervisor => Finding::new(
+        WhpxState::NoHypervisor => Finding::keyed(
             "whpx",
             Level::Blocker,
+            "no-hypervisor",
             "WHPX is on but no hypervisor runs: enable VT-x or AMD-V in the PC's firmware.",
+            Vec::new(),
         ),
     }
 }
@@ -790,14 +848,22 @@ fn kernel_check(release: &str) -> Finding {
             Level::Ok,
             format!("Linux {major}.{minor} can run a VM on reims-vgpu's GPU."),
         ),
-        Some((major, minor)) => Finding::new(
+        Some((major, minor)) => Finding::keyed(
             "kernel",
             Level::Blocker,
+            "too-old",
             format!(
                 "Linux {major}.{minor} is too old: before 7.2 a udmabuf over large pages is malformed and an AMD GPU binds to the wrong guest pages. Install a newer kernel."
             ),
+            vec![(String::from("version"), format!("{major}.{minor}"))],
         ),
-        None => Finding::new("kernel", Level::Blocker, "Cannot parse the kernel release."),
+        None => Finding::keyed(
+            "kernel",
+            Level::Blocker,
+            "unparseable",
+            "Cannot parse the kernel release.",
+            Vec::new(),
+        ),
     }
 }
 
@@ -811,22 +877,34 @@ pub fn map_count_target(memory_mib: u64) -> (u64, u64) {
 /// Upstream's map-count note: only a speed-up on NVIDIA where udmabuf works.
 fn map_count_check(input: &PreflightInput) -> Finding {
     let Some(count) = input.linux.vm_max_map_count else {
-        return Finding::new(
+        return Finding::keyed(
             "vm.max_map_count",
             Level::Warning,
+            "unreadable",
             "Cannot read /proc/sys/vm/max_map_count.",
+            Vec::new(),
         );
     };
     let (want, raise) = map_count_target(input.gpu.planned_memory_mib);
     if input.gpu.nvidia_gpu && input.linux.udmabuf_accessible && count < want {
         let uncopied = count.saturating_sub(24_576) / 256;
-        Finding::new(
+        Finding::keyed(
             "vm.max_map_count",
             Level::Warning,
+            "low",
             format!(
                 "{count}: on an NVIDIA GPU, past about {uncopied} MiB of a new VM's {} GiB its buffers are copied, which is slower. Raise it to {raise} in Host tuning.",
                 input.gpu.planned_memory_mib / 1024
             ),
+            vec![
+                (String::from("count"), count.to_string()),
+                (String::from("uncopied"), uncopied.to_string()),
+                (
+                    String::from("gib"),
+                    (input.gpu.planned_memory_mib / 1024).to_string(),
+                ),
+                (String::from("raise"), raise.to_string()),
+            ],
         )
     } else {
         Finding::new(
@@ -846,12 +924,14 @@ fn min_ttl_check(ms: Option<u64>) -> Finding {
             Level::Ok,
             String::from("0: the thrashing guard is off."),
         ),
-        Some(value) => Finding::new(
+        Some(value) => Finding::keyed(
             "lru_gen min_ttl_ms",
             Level::Warning,
+            "guard-on",
             format!(
                 "{value}: where the kernel cannot keep the pages used in the last {value} ms in memory it kills a process, which can be QEMU even with RAM free. 0 turns this off; Host tuning applies it."
             ),
+            vec![(String::from("value"), value.to_string())],
         ),
         None => Finding::new(
             "lru_gen min_ttl_ms",
@@ -879,24 +959,30 @@ fn usb_check(input: &PreflightInput) -> Finding {
 
 fn sound_check(input: &PreflightInput) -> Finding {
     if !input.audio.audio_enabled {
-        return Finding::new(
+        return Finding::keyed(
             "audio",
             Level::Warning,
+            "disabled",
             "Audio is disabled; Safari and YouTube may report an error.",
+            Vec::new(),
         );
     }
     if !input.audio.sound_output {
-        return Finding::new(
+        return Finding::keyed(
             "audio",
             Level::Warning,
+            "no-output",
             "No output device: VMs run without sound.",
+            Vec::new(),
         );
     }
     if !input.audio.sound_input {
-        return Finding::new(
+        return Finding::keyed(
             "audio",
             Level::Warning,
+            "no-input",
             "No recording device (a microphone): VMs record silence.",
+            Vec::new(),
         );
     }
     Finding::new("audio", Level::Ok, "Output and recording devices found.")
@@ -911,13 +997,15 @@ fn desktop_check(input: &PreflightInput) -> Finding {
         );
     }
     if input.host.windowed_vms > 0 {
-        Finding::new(
+        Finding::keyed(
             "desktop",
             Level::Blocker,
+            "windowed",
             format!(
                 "{} VM(s) open a window but this is no desktop session: start them from one, or make them headless.",
                 input.host.windowed_vms
             ),
+            vec![(String::from("count"), input.host.windowed_vms.to_string())],
         )
     } else {
         Finding::new(
@@ -949,15 +1037,19 @@ fn gpu_check(selection: GpuSelection) -> Finding {
             Level::Ok,
             "Select the GPU with VK_LOADER_DEVICE_SELECT and the host loader variable.",
         ),
-        GpuSelection::FallbackLayer => Finding::new(
+        GpuSelection::FallbackLayer => Finding::keyed(
             "gpu",
             Level::Warning,
+            "fallback-layer",
             "Identical GPU IDs or an old loader need vk-gpu-select via VK_ADD_LAYER_PATH.",
+            Vec::new(),
         ),
-        GpuSelection::BlockedByElevation => Finding::new(
+        GpuSelection::BlockedByElevation => Finding::keyed(
             "gpu",
             Level::Blocker,
+            "blocked-elevation",
             "Run the launcher without elevation: the loader ignores layers under UAC.",
+            Vec::new(),
         ),
     }
 }

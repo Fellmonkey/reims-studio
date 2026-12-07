@@ -1,0 +1,1174 @@
+# Reims Studio — العربية.
+# نفس مجموعة المفاتيح في en.ftl (يفرض اختبار الاكتمال التطابق).
+
+# --- App chrome ---
+
+nav-exit = خروج
+nav-exit-tooltip = إغلاق Reims Studio
+page-setup = الإعداد
+page-dashboard = الجهاز الظاهري
+page-engine = المحرك
+page-settings = الإعدادات
+page-about = حول البرنامج
+action-kind-doctor = فحص المضيف
+action-kind-catalog = تحديث الكتالوج
+action-kind-install = تثبيت المحرك
+action-kind-vm = إنشاء الجهاز الظاهري
+action-kind-launch = تشغيل الجهاز الظاهري
+
+# --- Setup wizard frame ---
+
+setup-title = إعداد Reims Studio
+setup-subtitle = جهاز ظاهري محمول بنظام macOS
+setup-step-of = الخطوة { $current } من { $total }
+step-welcome = مرحبًا
+step-doctor = فحص هذا الجهاز
+step-engine = اختيار محرك
+step-configure = تكوين نظام الضيف
+step-install = تثبيت macOS
+rail-done = تم
+rail-in-progress = قيد التنفيذ
+rail-pending = في الانتظار
+action-back = رجوع
+action-run-checks = تشغيل الفحوصات
+action-continue = متابعة
+action-create-vm = إنشاء الجهاز الظاهري والمتابعة
+action-continue-installer = المتابعة إلى مثبّت macOS
+action-open-dashboard = فتح لوحة التحكم
+
+continue-doctor-running = فحوصات المضيف ما زالت قيد التشغيل.
+continue-doctor-first = شغّل فحوصات المضيف أولًا.
+continue-doctor-blockers = أصلح المشكلات الحاجبة أولًا.
+continue-doctor-ack = أكّد النتائج التحذيرية للمتابعة.
+continue-engine-first = نزّل وثبّت المحرك المحدد أولًا.
+continue-vm-creating = جارٍ إنشاء الجهاز الظاهري…
+continue-guest-settings = أكمل إعدادات نظام الضيف قبل المتابعة.
+continue-installer-preparing = جارٍ تجهيز مثبّت macOS…
+continue-vm-starting = جارٍ تشغيل الجهاز الظاهري…
+continue-installer-failed = فشل المثبّت. اضغط «إعادة محاولة المثبّت» للمحاولة مرة أخرى.
+continue-qemu-waiting = في انتظار بدء QEMU…
+continue-vm-failed = لم يبدأ الجهاز الظاهري. اضغط «تشغيل الجهاز الظاهري» للمحاولة مرة أخرى.
+
+# --- Welcome step and the language picker ---
+
+welcome-title = مرحبًا بك في Reims Studio
+welcome-greeting = مرحبًا!
+welcome-body-lead = شغّل macOS Tahoe على Windows وLinux دون بناء أي شيء.
+welcome-body-detail = يتحقق البرنامج من جهازك، وينزّل محركًا موثّقًا، ويرفق مثبّت macOS، ويشغّل الجهاز الظاهري. الشيء الوحيد الذي ستحتاج إلى تنزيله بنفسك هو macOS.
+welcome-body-note = لا يُنزَّل شيء حتى تختار محركًا.
+language-title = اللغة
+language-subtitle = اختر لغة. يمكنك تغييرها لاحقًا من الإعدادات.
+language-search-placeholder = ابحث في اللغات…
+language-system = النظام
+language-follow-system = لغة النظام
+language-system-unsupported = لغة نظامك ({ $tag }) غير متاحة بعد.
+language-no-match = لا توجد لغات تطابق «{ $query }».
+language-saved = تم تحديث اللغة.
+language-not-saved = لم تُحفظ اللغة: { $error }
+appearance-not-saved = لم يُحفظ المظهر: { $error }
+
+# --- Floating update card ---
+
+update-available = تحديث متاح
+update-pill = التحديث v{ $version }
+update-available-body = الإصدار { $version } متاح. لديك v{ $current }.
+update-download = تنزيل
+update-downloading = جارٍ تنزيل v{ $version }
+update-progress = { $done } / { $total } · { $rate }/ث
+update-progress-done = تم تنزيل { $done } · { $rate }/ث
+update-ready = التحديث جاهز
+update-ready-body = تم تنزيل الإصدار { $version } والتحقق منه.
+update-restart-install = أعد التشغيل للتثبيت
+update-failed = فشل التحديث
+update-retry = إعادة المحاولة
+update-cancel = إلغاء
+update-collapse = طيّ بطاقة التحديث
+update-dismiss = تجاهل التحديث
+
+# --- Doctor fix help modal ---
+
+help-steps = الخطوات
+help-docs = الوثائق الرسمية
+help-close = إغلاق
+
+# --- Settings: appearance ---
+
+settings-appearance-eyebrow = التفضيلات
+settings-appearance-title = المظهر
+appearance-note = يشترك الوضعان الداكن والفاتح في متغيرات التصميم نفسها من shadcn، لذلك لا يتغير التخطيط فجأة أبدًا.
+appearance-light = السمة الفاتحة
+appearance-dark = السمة الداكنة
+appearance-system = سمة النظام
+appearance-following = تتبع السمة الحالية سمة نظامك ({ $mode }).
+appearance-current = حاليًا: { $mode }.
+appearance-mode-light = فاتحة
+appearance-mode-dark = داكنة
+appearance-base-color = اللون الأساسي
+appearance-accent = اللمسة: { $accent }
+appearance-accent-label = اللمسة
+appearance-accent-none = لا شيء
+appearance-radius = نصف قطر الزوايا
+appearance-autoupdate = التحقق من التحديثات تلقائيًا
+appearance-autoupdate-note = من إصدارات GitHub؛ سيعيد التثبيت تشغيل البرنامج.
+appearance-tray = تصغير النافذة إلى منطقة الإعلامات عند إغلاقها
+appearance-tray-note = إغلاق النافذة يُبقي البرنامج قيد التشغيل في منطقة الإعلامات.
+appearance-on = مفعّل
+appearance-off = معطّل
+appearance-saved = حُفظ المظهر.
+
+# --- Setup: Doctor step ---
+
+doctor-eyebrow = التشخيص
+doctor-title = فحص المضيف
+doctor-meta = فحوصات حقيقية للمضيف
+doctor-badge-complete = اكتملت الفحوصات
+doctor-badge-not-run = لم تُشغَّل الفحوصات
+doctor-checking = جارٍ فحص هذا الجهاز...
+doctor-probes-hint = قد تستغرق فحوصات المضيف بضع ثوانٍ.
+doctor-not-run-title = لم تُشغَّل الفحوصات بعد.
+doctor-not-run-hint = اضغط «تشغيل الفحوصات» في الخطوة السابقة.
+doctor-blockers =
+    { $count ->
+        [zero] لا عوائق
+        [one] عائق واحد
+        [two] عائقان
+        [few] { $count } عوائق
+        [many] { $count } عائقًا
+       *[other] { $count } عائق
+    }
+doctor-warnings =
+    { $count ->
+        [zero] لا تحذيرات
+        [one] تحذير واحد
+        [two] تحذيران
+        [few] { $count } تحذيرات
+        [many] { $count } تحذيرًا
+       *[other] { $count } تحذير
+    }
+doctor-passed =
+    { $count ->
+        [zero] لا فحوصات ناجحة
+        [one] فحص واحد ناجح
+        [two] فحصان ناجحان
+        [few] { $count } فحوصات ناجحة
+        [many] { $count } فحصًا ناجحًا
+       *[other] { $count } فحص ناجح
+    }
+doctor-apply-fix = تطبيق الإصلاح: { $title }
+doctor-how-to-fix = كيفية الإصلاح
+doctor-restart = إعادة تشغيل الجهاز
+doctor-restart-confirm = انقر مرة أخرى لتأكيد إعادة التشغيل
+doctor-ack-body = تحتاج النتائج التحذيرية إلى تأكيدك للمتابعة.
+doctor-ack-label = أفهم النتائج التحذيرية
+doctor-best-effort = بعض المعلومات عن المضيف تقريبية؛ وتُطبَّق العوائق دائمًا.
+doctor-rerun = إعادة تشغيل الفحوصات
+
+# --- Setup: Engine step ---
+
+engine-empty-title = لا توجد إصدارات للمحرك بعد
+engine-empty-hint = نزّل الفهرس المنشور من GitHub، ثم اختر إصدارًا لهذا المضيف.
+engine-empty-action = التنزيل من GitHub
+engine-none-channel = لا توجد إصدارات منشورة لهذه القناة بعد. حدّث من GitHub أو اختر قناة أخرى.
+engine-cancel-download = إلغاء التنزيل
+engine-download-failed = فشل التنزيل
+engine-retry-install = إعادة محاولة التثبيت
+engine-installed = تم التثبيت
+engine-download-install = تنزيل وتثبيت
+engine-ai-summary = ملخص الذكاء الاصطناعي
+engine-no-changelog = لم يُنشر سجل تغييرات بعد.
+engine-meta-line = ABI { $abi } · macOS { $range } · { $size }
+kv-channel = القناة
+kv-host = المضيف
+kv-built = تاريخ الإنشاء
+kv-source-commit = نسخة محفوظة من المصدر
+kv-qemu-commit = نسخة محفوظة من QEMU
+engine-history = سجل النسخ المحفوظة
+engine-copy-url = نسخ رابط التنزيل
+engine-open-release = فتح صفحة إصدارات GitHub
+engine-select-hint = اختر إصدارًا لعرض تفاصيله.
+engine-eyebrow = اختيار المحرك
+engine-title = اختيار محرك
+engine-meta = إصدار GitHub
+engine-refresh = التحديث من GitHub
+engine-source-remote = المصدر: إصدار GitHub
+engine-source-cached = المصدر: نسخة محلية مخزّنة
+engine-source-none = المصدر: لا شيء
+action-copy = نسخ
+channel-help-master = إصدار مثبت من المشروع الأصلي — القناة الافتراضية المحافظة.
+channel-help-development = أحدث إصدارات المشروع الأصلي المثبتة، مع أحدث إصلاحات WHPX وiGPU (عند الطلب).
+channel-help-patched = المشروع الأصلي المثبت بالإضافة إلى تصحيحات القائم على صيانته من `patches/*.patch` (عند الطلب).
+
+# --- Setup: Configure step ---
+
+cfg-eyebrow = نظام الضيف
+cfg-title = تكوين الجهاز الظاهري
+cfg-meta = القيم الافتراضية تعمل
+cfg-name = الاسم
+cfg-name-placeholder = اسم الجهاز الظاهري
+cfg-version-question = أي إصدار من macOS ستثبّت؟
+cfg-installer-source = مصدر المثبّت
+cfg-kind-online = عبر الإنترنت
+cfg-kind-offline = دون اتصال
+cfg-kind-custom = صورة مخصصة
+cfg-online-note = يُنزِّل صورة الاسترداد من Apple (~1 غيغابايت). يُنزَّل أحدث إصدار من macOS أثناء التثبيت.
+cfg-offline-note = يُنزِّل مثبّت macOS { $version } الكامل (13-20 غيغابايت) حتى يُثبَّت الجهاز الظاهري دون شبكة. وتبقى الصورة في المجلد المحمول.
+cfg-custom-note = يستخدم صورة لديك مسبقًا. لا يُنزَّل شيء: حدّد أدناه مسارًا لصورة DMG أو صورة غير معالجة.
+cfg-image-path = مسار الصورة
+cfg-created-title = أُنشئ الجهاز الظاهري. ما يجب فعله في استرداد macOS:
+recovery-steps = في استرداد macOS: افتح «أداة القرص»، وهيّئ أكبر QEMU HARDDISK Media (~137 غيغابايت) بصيغة APFS، ثم اخرج من «أداة القرص»، واختر «إعادة تثبيت macOS» و«Macintosh HD» الجديد.
+recovery-note = قرص «macOS Base System» المقفل بحجم 2.5 غيغابايت هو المثبّت نفسه، وليس هدف التثبيت؛ والقرص بحجم ~134 ميغابايت هو OpenCore. لا يستطيع البرنامج تهيئة قرص نظام الضيف: لم يبدأ تشغيل macOS بعد.
+cfg-network-title = قابل للوصول من هذا الجهاز وشبكتك
+cfg-fwd-ssh = SSH على هذا الجهاز فقط (127.0.0.1:2222)
+cfg-fwd-smb = مشاركة الملفات على شبكتك (المنفذ 1445)
+cfg-fwd-screen = مشاركة الشاشة على شبكتك (المنفذ 5900)
+cfg-auto-tools = تثبيت أدوات نظام الضيف تلقائيًا عند أول تشغيل
+cfg-network-note = تُطبَّق إعادة توجيهات الشبكة بدءًا من التشغيل التالي. الخدمة المفتوحة على شبكتك قابلة للوصول من أي جهاز على تلك الشبكة.
+cfg-version-placeholder = اختيار إصدار macOS
+cfg-version-label = الإصدار
+cfg-version-hint = الإصدارات المتاحة تعتمد على ما يدعمه المحرك المحدد.
+cfg-ram = الذاكرة
+cfg-gib = { $n } غيغابايت
+cfg-ram-hint = ذاكرة المضيف الحرة ≈ { $free } غيغابايت · موصى به { $rec } غيغابايت
+cfg-vcpus = وحدات المعالجة الافتراضية
+cfg-vcpus-hint = المضيف: { $logical } منطقية / { $physical } فعلية · موصى به { $rec }
+cfg-resolution-placeholder = اختيار الدقة
+cfg-resolution-label = الدقة
+cfg-resolution-recommended = { $res } (موصى بها)
+cfg-custom = مخصصة
+cfg-native-hint = شاشتك هي { $res}؛ وهي موسومة كمُوصى بها.
+cfg-default-hint = 1920x1080 هي القيمة الافتراضية المُوصى بها.
+cfg-recommended-badge = موصى به
+
+# --- Setup: Install step ---
+
+install-eyebrow = إعداد نظام الضيف
+install-title = تثبيت macOS
+install-meta = قائمة التحقق
+install-host-applied = طُبّقت إعدادات المضيف تلقائيًا
+install-host-pending = إعدادات المضيف قيد الانتظار
+install-auto-body = كل ما يلي تم تلقائيًا:
+install-badge-vm = أُنشئ الجهاز الظاهري
+install-badge-firmware = البرنامج الثابت والقرص مُهيّآن
+install-badge-idle = لم يبدأ المثبّت
+install-badge-preparing = جارٍ تجهيز المثبّت
+install-badge-attached = أُرفق المثبّت
+install-badge-failed = فشل المثبّت
+install-error = خطأ المثبّت: { $error }
+install-kind-online = صورة الاسترداد من Apple مرفقة بالاسم installer.img.
+install-kind-offline = المثبّت الكامل المنزَّل مرفق بالاسم installer.img.
+install-kind-custom = صورتك مرفقة بالاسم installer.img.
+install-qemu-running = QEMU يعمل
+install-qemu-failed = لم يبدأ QEMU
+install-vm-not-started = لم يبدأ الجهاز الظاهري بعد
+install-launch-error = خطأ التشغيل: { $error }
+install-running-note = مثبّت macOS يعمل في نافذة الجهاز الظاهري.
+install-auto-start-note = يبدأ الجهاز الظاهري تلقائيًا بمجرد جاهزية المثبّت.
+install-retry = إعادة محاولة المثبّت
+install-start-vm = تشغيل الجهاز الظاهري
+install-offline-note = تبدأ التثبيتات دون اتصال مع تعطيل شبكة الجهاز الظاهري؛ وتُستعاد الشبكة عند إخراج المثبّت.
+install-clipboard-note = لتفعيل مزامنة الحافظة، نفّذ الأمر التالي في الطرفية عند بدء تشغيل macOS:
+
+# --- Doctor findings (re-rendered from code/variant/params) ---
+
+finding-filesystem-fat = لا يستطيع FAT32 استيعاب قرص جهاز ظاهري؛ استخدم NTFS أو exFAT أو ext4 أو APFS.
+finding-filesystem-exfat = يحتاج exFAT إلى ضغط QCOW2 دوري لاستعادة المساحة.
+finding-filesystem-unknown = نظام الملفات { $fs } غير معروف؛ قابلية النقل غير مؤكدة.
+finding-memory-warning = تتوفر { $mib } ميغابايت فقط؛ ودون 4096 ميغابايت قد تنفد ذاكرة الضيف.
+finding-virtualization-blocker = فعّل VT-x أو SVM في BIOS أو UEFI.
+finding-virtualization-warning = تعذّر تأكيد تفعيل المحاكاة الافتراضية في البرنامج الثابت؛ تحقق من VT-x أو SVM في BIOS أو UEFI.
+finding-whpx-pending-reboot = أعد التشغيل لتفعيل WHPX قبل بدء الجهاز الظاهري.
+finding-whpx-disabled = فعّل Windows Hypervisor Platform في ميزات Windows، ثم أعد التشغيل.
+finding-whpx-no-hypervisor = WHPX مفعّل لكن لا يعمل أي مشرف افتراضي: فعّل VT-x أو AMD-V في البرنامج الثابت.
+finding-hyperv-hypervisor-blocker = فعّل ميزة Microsoft Hyper-V Hypervisor وأعد التشغيل (dism /online /enable-feature /featurename:Microsoft-Hyper-V-Hypervisor /all).
+finding-whpx-reset-warning = يفتقر هذا الإصدار من Windows إلى WHvResetPartition: تؤدي إعادة تشغيل macOS إلى إعادة تشغيل الجهاز الظاهري كله (إعادة تشغيل باردة كحل بديل).
+finding-color-depth-warning = wgpu معطّل عند عمق لون أقل من 24 بت.
+finding-wgpu-warning = ما تزال الواجهة تستخدم tiny-skia عند عمق لون 16 بت.
+finding-kernel-too-old = Linux { $version } قديم جدًا: في الإصدارات السابقة للإصدار 7.2 يتكوّن udmabuf عبر صفحات كبيرة بصورة مشوهة، وترتبط وحدة GPU من AMD بصفحات خاطئة من نظام الضيف. ثبّت نواة أحدث.
+finding-kernel-unparseable = لا يمكن تفسير إصدار النواة.
+finding-kernel-unknown = إصدار النواة مجهول.
+finding-kvm-blocker = أضف المستخدم إلى مجموعة kvm وتحقق من /dev/kvm.
+finding-udmabuf-blocker = امنح حق القراءة والكتابة في /dev/udmabuf لضيوف AMD.
+finding-udmabuf-group = امنح حق القراءة والكتابة في /dev/udmabuf لضيوف AMD. وينتمي المستخدم إلى مجموعة { $group }.
+finding-vulkan-no-loader = لم يتم العثور على برنامج تحميل Vulkan؛ ثبّت بيئة تشغيل Vulkan لبرنامج تشغيل وحدة GPU الخاصة بك.
+finding-vulkan-no-vulkaninfo = vulkaninfo غير مثبّت: تعذّر التحقق من قائمة وحدات GPU.
+finding-vulkan-no-gpu = لم يتم العثور على وحدة GPU متوافقة مع Vulkan؛ ليس لدى نظام الضيف ما يُنشئ به الصورة.
+finding-vulkan-ge-13-below-13 = توفر وحدة GPU إصدار Vulkan { $version }، وهو أقل من 1.3 الذي يتطلبه reims-vgpu؛ يعود الجهاز الظاهري إلى VMware SVGA. حدّث برنامج تشغيل وحدة GPU (مثل Intel Graphics DCH) إن كان الجهاز يدعم هذا الإصدار.
+finding-vulkan-ge-13-unknown-version = تعذّرت قراءة إصدار Vulkan لوحدات GPU؛ قد يصبح reims-vgpu غير قابل للاستخدام.
+finding-vm-max-map-count-unreadable = لا يمكن قراءة /proc/sys/vm/max_map_count.
+finding-vm-max-map-count-low = { $count }: على وحدة GPU من NVIDIA، بعد حوالي { $uncopied } ميغابايت من { $gib } غيغابايت لجهاز ظاهري جديد، تُنسخ المخازن المؤقتة للجهاز الظاهري، وهو أمر أبطأ. ارفع القيمة إلى { $raise } في إعدادات المضيف.
+finding-lru-gen-min-ttl-ms-guard-on = { $value }: عندما لا تتمكن النواة من الاحتفاظ في الذاكرة بالصفحات المستخدمة خلال آخر { $value } مللي ثانية، فإنها تنهي عملية قد تكون QEMU حتى مع توفر ذاكرة حرة. القيمة 0 تُعطّل هذا السلوك؛ وتطبّقه إعدادات المضيف.
+finding-usb-warning = تحتاج أجهزة USB باستثناء الموزعات إلى قاعدة udev الخاصة بالمشروع الأصلي ومجموعة kvm؛ وتطبّق إعدادات المضيف كليهما.
+finding-audio-disabled = الصوت معطّل؛ قد يعرض Safari وYouTube خطأً.
+finding-audio-no-output = لا يوجد جهاز إخراج: تعمل الأجهزة الظاهرية دون صوت.
+finding-audio-no-input = لا يوجد جهاز تسجيل (ميكروفون): تسجّل الأجهزة الظاهرية الصمت.
+finding-desktop-windowed =
+    { $count ->
+        [one] تفتح آلة افتراضية واحدة نافذة، لكن هذه ليست جلسة سطح مكتب: شغّلها من جلسة سطح مكتب، أو اجعلها دون وحدة تحكم رسومية.
+        [two] تفتح آلتان افتراضيتان نافذة، لكن هذه ليست جلسة سطح مكتب: شغّلهما من جلسة سطح مكتب، أو اجعلهما دون وحدة تحكم رسومية.
+        [few] تفتح { $count } آلات افتراضية نافذة، لكن هذه ليست جلسة سطح مكتب: شغّلهن من جلسة سطح مكتب، أو اجعلهن دون وحدة تحكم رسومية.
+        [many] تفتح { $count } آلة افتراضية نافذة، لكن هذه ليست جلسة سطح مكتب: شغّلها من جلسة سطح مكتب، أو اجعلها دون وحدة تحكم رسومية.
+       *[other] تفتح { $count } آلة افتراضية نافذة، لكن هذه ليست جلسة سطح مكتب: شغّلها من جلسة سطح مكتب، أو اجعلها دون وحدة تحكم رسومية.
+    }
+finding-desktop-warning = لا توجد جلسة سطح مكتب؛ تعمل الأجهزة الظاهرية دون وحدة تحكم رسومية رغم ذلك.
+finding-gpu-fallback-layer = يحتاج برنامج تحميل قديم أو معرّفات GPU متطابقة إلى vk-gpu-select عبر VK_ADD_LAYER_PATH.
+finding-gpu-blocked-elevation = شغّل البرنامج دون صلاحيات المسؤول: يتجاهل برنامج التحميل الطبقات عند التشغيل بصلاحيات UAC.
+finding-gpu-icd-none = لم يعثر فحص ICD على أي وحدة GPU فعلية.
+finding-engine-not-ready = حزمة المحرك غير جاهزة بعد: { $error }
+finding-reims-util-no-answer = مرفق، لكن --version لم يستجب.
+finding-reims-util-missing = مفقود: لا يمكن تجهيز مثبّت macOS بدونه.
+finding-ambrosia-warning = البرنامج الثابت لـ arm64 غير مخزّن مؤقتًا؛ سينزّله أول تشغيل لجهاز arm64 الظاهري.
+finding-vm-memory-warning = ذاكرة الجهاز الظاهري «{ $ram }» ليست رقمًا؛ تنطلق التوصيات من { $default } ميغابايت.
+
+# --- Doctor panel chrome ---
+
+doctor-area-host = المضيف والنظام
+doctor-area-windows = Windows / WHPX
+doctor-area-graphics = الرسوميات
+doctor-area-linux = نواة Linux والأجهزة
+doctor-area-audio = الصوت
+doctor-area-other = فحوصات أخرى
+doctor-panel-total = عدد الفحوصات { $total }، مصنّفة حسب المنطقة؛ افتح قسمًا لعرض التفاصيل.
+doctor-area-all-passed =
+    { $count ->
+        [zero] لم ينجح أي فحص.
+        [one] نجح فحص واحد.
+        [two] نجح فحصان.
+        [few] نجحت { $count } فحوصات.
+        [many] نجح { $count } فحصًا.
+       *[other] نجح { $count } فحص.
+    }
+doctor-area-more-passed =
+    { $count ->
+        [zero] لم ينجح أي فحص إضافي.
+        [one] نجح فحص إضافي واحد.
+        [two] نجح فحصان إضافيان.
+        [few] نجحت { $count } فحوصات إضافية.
+        [many] نجح { $count } فحصًا إضافيًا.
+       *[other] نجح { $count } فحص إضافي.
+    }
+
+# --- Verdict / installer badges (ui/format) ---
+
+verdict-not-run = لم تُشغَّل الفحوصات
+verdict-ready = المضيف جاهز
+verdict-blockers =
+    { $count ->
+        [one] لدى المضيف عائق واحد
+        [two] لدى المضيف عائقان
+        [few] لدى المضيف { $count } عوائق
+        [many] لدى المضيف { $count } عائقًا
+       *[other] لدى المضيف { $count } عائق
+    }
+verdict-ready-warnings =
+    { $count ->
+        [one] المضيف جاهز مع تحذير واحد
+        [two] المضيف جاهز مع تحذيرين
+        [few] المضيف جاهز مع { $count } تحذيرات
+        [many] المضيف جاهز مع { $count } تحذيرًا
+       *[other] المضيف جاهز مع { $count } تحذير
+    }
+installer-badge-idle = المثبّت غير مجهّز
+installer-badge-failed = المثبّت: { $error }
+
+# --- Telemetry meters ---
+
+tel-meter-memory = الذاكرة
+tel-meter-processor = المعالج
+tel-meter-storage = التخزين
+tel-measuring = جارٍ قياس المضيف…
+tel-ram-rss = RSS نظام الضيف { $rss } · محجوز { $res } · متاح { $avail }
+tel-ram-running = محجوز لنظام الضيف { $guest } · متاح للمضيف { $avail }
+tel-ram-planned = متاح { $avail } من { $total } · مخطط لنظام الضيف { $res }
+tel-cpu-guest = نظام الضيف { $pct }% من نواة · حمل المضيف { $load }% على { $n } وحدات معالجة منطقية
+tel-cpu-running = { $vcpus } وحدة افتراضية لنظام الضيف · حمل كلي { $load }% على { $n } وحدات معالجة منطقية
+tel-cpu-planned = { $n } وحدات معالجة منطقية · مخطط لنظام الضيف { $vcpus } وحدة افتراضية
+tel-storage-caption = { $guest } قرص نظام الضيف · { $free } حرة على { $mount }
+seg-vm-rss = RSS الجهاز الظاهري
+seg-guest = الضيف
+seg-system = النظام
+seg-free = حر
+seg-vm = الجهاز الظاهري
+seg-busy = مشغول
+seg-idle = خامل
+seg-vm-disk = قرص الجهاز الظاهري
+seg-other = آخر
+tel-eyebrow = الموارد
+tel-title = المضيف ونظام الضيف
+tel-meta = قياسات فورية
+
+# --- Dashboard ---
+
+dash-state-failed = فشل: { $error }
+dash-state-running = يعمل
+dash-state-suspended = موقوف مؤقتًا
+dash-state-stopped = متوقف
+dash-uptime-line = يعمل منذ { $time }
+dash-uptime-s = { $s } ث
+dash-uptime-m = { $m } د { $s } ث
+dash-uptime-h = { $h } س { $m } د
+dash-unknown = مجهول
+snap-age-just-now = الآن للتو
+snap-age-min =
+    { $n ->
+        [one] قبل دقيقة واحدة
+        [two] قبل دقيقتين
+        [few] قبل { $n } دقائق
+        [many] قبل { $n } دقيقةً
+       *[other] قبل { $n } دقيقة
+    }
+snap-age-hours =
+    { $n ->
+        [one] قبل ساعة واحدة
+        [two] قبل ساعتين
+        [few] قبل { $n } ساعات
+        [many] قبل { $n } ساعةً
+       *[other] قبل { $n } ساعة
+    }
+snap-age-yesterday = أمس
+snap-age-days =
+    { $n ->
+        [one] قبل يوم واحد
+        [two] قبل يومين
+        [few] قبل { $n } أيام
+        [many] قبل { $n } يومًا
+       *[other] قبل { $n } يوم
+    }
+snap-age-months =
+    { $n ->
+        [one] قبل شهر واحد
+        [two] قبل شهرين
+        [few] قبل { $n } أشهر
+        [many] قبل { $n } شهرًا
+       *[other] قبل { $n } شهر
+    }
+snap-age-years =
+    { $n ->
+        [one] قبل سنة واحدة
+        [two] قبل سنتين
+        [few] قبل { $n } سنوات
+        [many] قبل { $n } سنةً
+       *[other] قبل { $n } سنة
+    }
+dash-engine-recorded = { $id } (مسجّل لهذا الجهاز الظاهري)
+dash-engine-none = لم يُختر أي محرك — افتح صفحة المحركات.
+dash-engine-channel = { $id } · القناة { $channel }
+kv-engine = المحرك
+dash-kv-display = العرض
+dash-kv-suspend = إيقاف مؤقت / استئناف
+dash-suspend-supported = مدعوم
+dash-suspend-needs = يتطلب محرك vm-suspend
+dash-suspend-supported-engine = مدعوم من إصدار المحرك هذا
+dash-suspend-needs-engine = يتطلب محركًا قادرًا على vm-suspend (صفحة المحركات)
+dash-machine-eyebrow = الجهاز
+dash-machine-title = نظام macOS الضيف
+dash-installer-callout-title = مثبّت macOS مرفق
+dash-installer-callout-body = سيبدأ هذا الجهاز الظاهري التشغيل بمثبّت macOS (الاسترداد)، وليس بالنظام المثبّت. أخرج المثبّت لبدء تشغيل Mac الخاص بك.
+dash-eject-installer = إخراج المثبّت
+dash-suspended-title = الجهاز الظاهري موقوف مؤقتًا
+dash-suspended-body = حُفظ { $when } · { $size } · ذاكرة { $ram } ميغابايت · { $vcpus } وحدة افتراضية · { $res }. استأنف للمتابعة أو تخلَّ عن الحالة المحفوظة.
+dash-saved-line = حُفظ { $when } · { $size } · استأنف للمتابعة من حيث توقفت
+dash-start-hint = شغّل الجهاز الظاهري لرؤية شاشة نظام الضيف مباشرةً.
+dash-bridge-healthy = الجسر يعمل بصورة سليمة
+dash-bridge-unreachable = لا يمكن الوصول إلى الجسر
+act-start-vm = تشغيل الجهاز الظاهري
+act-stop-vm = إيقاف الجهاز الظاهري
+act-suspend-vm = إيقاف الجهاز الظاهري مؤقتًا
+act-resume-vm = استئناف الجهاز الظاهري
+dash-stop = إيقاف
+dash-tip-snapshot = لقطة (يجب إيقاف الجهاز الظاهري)
+dash-suspend = إيقاف مؤقت
+dash-tip-discard = التخلي عن حالة الإيقاف المؤقت
+dash-tip-qmp = تحديث حالة QMP
+dash-tip-prepare-installer = تجهيز مثبّت macOS
+dash-boot-installer-title = بدء تشغيل المثبّت بدلًا من Mac الخاص بك؟
+dash-boot-installer-desc = ما زال المثبّت مرفقًا وقرصك يستخدم { $usage } بالفعل. سيبدأ الجهاز الظاهري الآن بمثبّت macOS (الاسترداد)، وليس بالنظام المثبّت.
+dash-not-now = ليس الآن
+dash-boot-installer-action = تشغيل المثبّت
+dash-already-in-use = مستخدم بالفعل
+dash-restore-title = استعادة اللقطة { $name }؟
+dash-restore-desc = ستُستبدل حالة القرص الحالية بهذه اللقطة. ستفقد التغييرات التي أُجريت منذ أخذها. لا يمكن التراجع عن هذه العملية.
+dash-restore-action = استعادة القرص
+dash-delete-title = حذف اللقطة { $name }؟
+dash-delete-desc = ستُحذف نقطة الاستعادة هذه نهائيًا. ولن يتغير القرص النشط.
+dash-delete-action = حذف اللقطة
+dash-snap-eyebrow = اللقطات
+dash-snap-title = نقاط الاستعادة
+dash-snap-intro = تستبدل الاستعادة حالة القرص الحالية. وتغطي اللقطات disk.qcow2 فقط.
+dash-snap-not-loaded = لم تُحمَّل اللقطات
+dash-snap-not-loaded-hint = حدّث لعرض نقاط استعادة هذا الجهاز الظاهري.
+dash-refresh-list = تحديث القائمة
+dash-snap-list-failed = تعذّر سرد اللقطات
+dash-snap-summary =
+    مستخدم { $used } من { $total } · { $count ->
+        [zero] لا لقطات
+        [one] لقطة واحدة
+        [two] لقطتان
+        [few] { $count } لقطات
+        [many] { $count } لقطةً
+       *[other] { $count } لقطة
+    } · ترتيب السلسلة هو ترتيب الإنشاء (#1 الأقدم)
+dash-snap-none = لا توجد لقطات بعد.
+snap-col-name = الاسم
+snap-col-created = أُنشئت
+snap-col-age = العمر
+snap-col-vm-state = حالة الجهاز الظاهري
+snap-col-actions = الإجراءات
+dash-snap-caption = تتشارك لقطات qcow2 الداخلية العناقيد مع القرص النشط.
+dash-snap-latest = الأحدث
+dash-snap-with-state = مع حالة الجهاز الظاهري · { $size }
+dash-snap-disk-only = قرص فقط
+dash-restore = استعادة
+dash-delete = حذف
+dash-snap-compact-hint = احذف اللقطات أعلاه لضغط القرص.
+dash-snap-name-ph = اسم اختياري (تلقائي افتراضيًا)
+dash-snap-take = إنشاء لقطة
+dash-snap-compact = ضغط القرص
+dash-net-title = الشبكة
+dash-net-none = لا توجد منافذ مُعاد توجيهها.
+dash-fwd-file-sharing = مشاركة الملفات
+dash-fwd-custom-net = مخصص (شبكتك)
+dash-fwd-custom-pc = مخصص (هذا الجهاز)
+dash-fwd-line = { $label }: { $addr } ← الضيف: { $port }
+dash-scope-pc = هذا الجهاز فقط
+dash-scope-net = شبكتك
+dash-remove = إزالة
+dash-add-ssh = إضافة SSH
+dash-add-file-sharing = إضافة مشاركة الملفات
+dash-add-screen-sharing = إضافة مشاركة الشاشة
+dash-host-port = منفذ المضيف
+dash-guest-port = منفذ نظام الضيف
+dash-every-interface = كل الواجهات
+dash-add-forward = إضافة إعادة توجيه
+dash-net-note = ستسري التغييرات بدءًا من التشغيل التالي. إعادات التوجيه على كل الواجهات قابلة للوصول من أي جهاز على شبكتك.
+dash-net-firewall-note = قد يطلب جدار الحماية السماح لـ QEMU على الشبكات الخاصة لهذه الإعادات. اسمح بالشبكات الخاصة فقط: لا حاجة إلى أي إعادة توجيه لكي يصل هذا المضيف إلى نظام الضيف، ولن يُطلب أي منها ما دام هذا القسم لا يحتوي على إعادة توجيه إلى كل الواجهات.
+dash-bridge-running = الجسر قيد التشغيل
+dash-bridge-starts = يبدأ الجسر مع بدء الجهاز الظاهري
+dash-clip-active = مزامنة الحافظة نشطة
+dash-clip-active-hint = انسخ على جانب: سيظهر النص على الجانب الآخر.
+dash-clip-needs-setup = تحتاج الحافظة إلى إعداد لمرة واحدة في نظام الضيف
+dash-clip-setup-hint = شغّل الأمر أدناه مرة واحدة في طرفية نظام الضيف. بعدها يتزامن النسخ واللصق تلقائيًا في الاتجاهين.
+dash-clip-stopped-hint = تبدأ مزامنة الحافظة مع الجهاز الظاهري؛ يوجد أمر الإعداد لمرة واحدة لنظام الضيف أدناه.
+dash-tools-intro = مزامنة الحافظة ونقل الملفات عبر شبكة نظام الضيف الخاصة.
+dash-tools-clipboard = الحافظة
+dash-copy-command = نسخ الأمر
+dash-type-into-guest = الكتابة تلقائيًا في نظام الضيف
+dash-guest-network = شبكة نظام الضيف
+dash-tools-share-title = المجلد المشترك
+dash-kv-on-this-pc = على هذا الجهاز
+dash-share-mount-note = يُركَّب في macOS عند ~/ReimsShare.
+dash-kv-incoming = الواردة
+dash-share-incoming-note = في macOS، تظهر في ~/ReimsShare/incoming.
+dash-open-share = فتح المجلد المشترك
+dash-open-incoming = فتح مجلد الواردة
+dash-kv-guest-url = URL نظام الضيف
+dash-bridge-portal-note = بوابة الجسر في macOS (الحافظة والملفات).
+dash-kv-dav = عنوان WebDAV في macOS
+dash-dav-note = عنوان المجلد المشترك في macOS؛ يركّبه وكيل نظام الضيف تلقائيًا.
+dash-tools-eyebrow = أدوات نظام الضيف
+dash-tools-title = الملفات والحافظة
+dash-insp-no-vm-toml = لا يوجد vm.toml
+dash-insp-cpu = { $l } منطقية / { $p } فعلية
+dash-insp-not-sampled = لم تُقَس بعد
+dash-insp-qmp-no-reply = لا رد حتى الآن
+dash-insp-qmp-not-queried = لم يتم الاستعلام بعد
+act-yes = نعم
+act-no = لا
+dash-kv-graphics = الرسوميات
+dash-kv-disk = القرص
+dash-kv-cpu = المعالج
+dash-kv-qmp = QMP
+dash-kv-suspended = موقوفة مؤقتًا
+dash-insp-eyebrow = أداة الفحص
+dash-insp-title = تفاصيل الجلسة
+dash-log-hide = إخفاء سجل البرنامج
+dash-log-show = إظهار سجل البرنامج
+dash-log-empty = لا توجد إدخالات بعد.
+dash-log-pause = إيقاف مؤقت
+dash-log-resume = استئناف
+dash-log-latest = الأحدث
+dash-log-copy = نسخ الصفحة
+dash-log-title = سجل البرنامج
+dash-preview-waiting = في انتظار أول إطار مباشر…
+dash-preview-stopped-tip = الجهاز الظاهري متوقف
+dash-preview-no-frame = لا إطار مباشر بعد
+dash-preview-error = المعاينة غير متاحة: { $error }
+dash-preview-live = معاينة حية · لقطة شاشة QMP
+dash-preview-last = آخر إطار · محفوظ بينما الجهاز الظاهري متوقف
+dash-preview-starts = آخر إطار · يظهر عند بدء الجهاز الظاهري
+dash-preview-title = المعاينة الحية
+
+# --- Catalog line ---
+
+catalog-line = { $id } · { $os } · { $channel } · { $size } · macOS { $range }
+month-1 = ينا
+month-2 = فبر
+month-3 = مار
+month-4 = أبر
+month-5 = ماي
+month-6 = يون
+month-7 = يول
+month-8 = أغس
+month-9 = سبت
+month-10 = أكت
+month-11 = نوف
+month-12 = ديس
+
+# --- Host fixes (localized at display by code/variant/params) ---
+
+fix-whpx-title = Windows Hypervisor Platform
+fix-whpx-done = مفعّل بالفعل. تعمل الأجهزة الظاهرية بـ WHPX.
+fix-whpx-pending = سيطلب Windows حقوق المسؤول؛ أعد التشغيل بعد التفعيل.
+fix-udmabuf-title = تحميل وحدة udmabuf
+fix-udmabuf-detail = تصل ذاكرة نظام الضيف إلى وحدة GPU عبر /dev/udmabuf؛ وبدون هذا الجهاز قد يتعطل نظام الضيف عند دقة 4K.
+fix-kvm-title = إضافة هذا المستخدم إلى kvm
+fix-kvm-detail = سجّل الدخول مرة أخرى بعد هذا التغيير للوصول إلى /dev/kvm.
+fix-vm-max-map-count-title = رفع vm.max_map_count
+fix-vm-max-map-count-detail = القيمة الحالية { $current }؛ والمطلوب على الأقل { $want }: على وحدة GPU من NVIDIA تُنسخ مناطق عرض نظام الضيف لولا ذلك.
+fix-lru-gen-min-ttl-ms-title = تعطيل حماية MGLRU
+fix-lru-gen-min-ttl-ms-detail = min_ttl_ms هو { $value }: يمكن للنواة إنهاء QEMU حتى مع بقاء ذاكرة حرة. القيمة 0 تُعطّل الحماية.
+fix-usb-title = قاعدة الوصول المباشر عبر USB
+fix-usb-detail = تتيح لـ QEMU فتح أجهزة USB الخاصة بالمضيف دون صلاحيات الجذر؛ يلزم إعادة تسجيل الدخول أو إعادة توصيل الجهاز لتطبيقها.
+fix-restart-title = إعادة تشغيل الجهاز
+fix-restart-detail = أعد التشغيل لتدخل إعدادات المضيف الجديدة حيّز التنفيذ.
+
+# --- Toast finish ---
+
+toast-done = { $label } — تم
+toast-failed = { $label } — فشل
+act-completed-in = اكتمل في { $ms } مللي ثانية
+
+# --- Tray ---
+
+tray-open = فتح Reims Studio
+tray-quit = خروج
+
+# --- Fix-help modal entries ---
+
+help-generic-title = كيفية إصلاح هذه المشكلة المكتشفة
+help-generic-description = يحتاج هذا الفحص إلى تغيير خارج البرنامج. اتبع الوصف المعروض مع المشكلة.
+help-generic-step-1 = اقرأ نص المشكلة أعلاه بعناية.
+help-generic-step-2 = طبّق التغيير المُوصى به على المضيف.
+help-generic-step-3 = اضغط «إعادة تشغيل الفحوصات» في Doctor للتحقق من النتيجة.
+help-generic-doc-1 = ملفات تثبيت المشروع الأصلي
+help-virtualization-title = تفعيل المحاكاة الافتراضية باستخدام الأجهزة
+help-virtualization-description = يجب أن يكون VT-x (Intel) أو AMD-V/SVM مفعّلًا في البرنامج الثابت. لا يستطيع Reims Studio تغيير إعدادات البرنامج الثابت عنك.
+help-virtualization-step-1 = احفظ عملك، ثم أعد تشغيل الجهاز.
+help-virtualization-step-2 = ادخل إلى إعداد البرنامج الثابت باستخدام Del أو F2 أو F10 أو Esc عند ظهور أول شاشة بدء تشغيل.
+help-virtualization-step-3 = ابحث عن Advanced / CPU Configuration / Northbridge وفعّل Intel Virtualization Technology (VT-x) أو AMD-V / SVM.
+help-virtualization-step-4 = احفظ واخرج. دع Windows يبدأ تشغيله بشكل طبيعي.
+help-virtualization-step-5 = افتح Reims Studio مرة أخرى واضغط «إعادة تشغيل الفحوصات» في Doctor.
+help-virtualization-doc-1 = Microsoft: تفعيل المحاكاة الافتراضية
+help-virtualization-doc-2 = Intel: مقالة دعم VT-x
+help-virtualization-doc-3 = AMD: AMD-V
+help-whpx-title = تفعيل Windows Hypervisor Platform
+help-whpx-description = WHPX هو الميزة التي يستخدمها Windows لتشغيل الأجهزة الافتراضية في QEMU. يستطيع البرنامج تفعيلها، لكن Windows سيطلب حقوق المسؤول وستلزم إعادة التشغيل.
+help-whpx-step-1 = اضغط «تطبيق الإصلاح» تحت هذه المشكلة.
+help-whpx-step-2 = أكّد طلب صلاحيات مسؤول Windows (UAC). لا يرفع Reims Studio صلاحياته بصمت أبدًا.
+help-whpx-step-3 = عندما يعرض البرنامج «إعادة تشغيل الجهاز»، انقر مرتين للتأكيد، أو أعد تشغيل Windows بنفسك.
+help-whpx-step-4 = بعد إعادة التشغيل، افتح Reims Studio واضغط «إعادة تشغيل الفحوصات».
+help-whpx-doc-1 = Microsoft: نظرة عامة على WHPX API
+help-whpx-doc-2 = Microsoft: تفعيل Hyper-V
+help-whpx-doc-3 = install.ps1 من المشروع الأصلي (مرجع)
+help-vulkan-title = تثبيت برنامج تشغيل وحدة GPU يدعم Vulkan
+help-vulkan-description = يُنشئ نظام الضيف الصورة عبر برنامج تشغيل Vulkan لوحدة GPU الخاصة بك. وبدونه لا يجد الجهاز الظاهري ما يرسم به.
+help-vulkan-step-1 = ثبّت أحدث برنامج تشغيل من NVIDIA أو AMD أو Intel لوحدة GPU الخاصة بك.
+help-vulkan-step-2 = أعد التشغيل إن طلب المثبّت ذلك.
+help-vulkan-step-3 = اختياريًا: ثبّت حزمة Vulkan SDK للحصول على vulkaninfo، الذي يتيح لـ Doctor سرد وحدات GPU الخاصة بك.
+help-vulkan-step-4 = اضغط «إعادة تشغيل الفحوصات» في Doctor. وإذا غابت أداة vulkaninfo وحدها، فهذا لم يعد خطأً.
+help-vulkan-doc-1 = Khronos: حزمة Vulkan SDK
+help-vulkan-doc-2 = قاعدة بيانات أجهزة Vulkan
+help-vulkan-doc-3 = install-ctl.sh من المشروع الأصلي (مرجع)
+
+# --- About page ---
+
+about-title = macOS على Windows وLinux
+about-body = برنامج محمول لتشغيل macOS في QEMU مع OpenCore وجسر لحافظة نظام الضيف ومعاينة مباشرة للشاشة. بدون مثبت وبدون مفاتيح تسجيل: يوجد كل شيء في المجلد المجاور للملف التنفيذي.
+about-install-eyebrow = التثبيت
+about-install-title = هذا المجلد المحمول
+about-meta-paths = المسارات
+about-kv-root = المجلد الجذر
+about-kv-settings = الإعدادات
+about-kv-vm-state = حالة الجهاز الظاهري
+about-kv-bridge = الجسر
+about-bridge-healthy = يعمل بصورة سليمة
+about-bridge-unreachable = لا يمكن الوصول إليه
+about-bridge-not-running = لا يعمل حاليًا
+about-kv-suspend = الإيقاف المؤقت
+about-suspend-supported = مدعوم من هذا المحرك
+about-suspend-not-supported = غير مدعوم من هذا المحرك
+about-kv-theme = السمة
+about-open-folder = فتح المجلد المحمول
+about-copy-diagnostics = نسخ التشخيص
+about-no-engine = لم يُختر أي محرك
+about-diagnostics =
+    Reims Studio { $version }
+    المضيف: { $host } ({ $arch })
+    المجلد الجذر المحمول: { $root }
+    المحرك: { $engine }
+    الجهاز الظاهري: { $vm }
+    الذاكرة: { $ram } ميغابايت · وحدات افتراضية: { $vcpus }
+    الإيقاف المؤقت ممكن: { $suspend }
+about-hl-eyebrow = ما يمكنك فعله
+about-hl-title = أبرز الميزات
+about-meta-features = الميزات
+about-hl-lifecycle = دورة حياة الجهاز الظاهري
+about-hl-lifecycle-desc = التشغيل والإيقاف والإيقاف المؤقت والاستئناف عبر reims-ctl المرفق؛ لا يبني البرنامج أبدًا أمر QEMU الخاص بالبرنامج.
+about-hl-snapshots = اللقطات
+about-hl-snapshots-desc = نقاط استعادة داخلية للقرص مع جدول يتضمن التواريخ وتأكيد استعادة وضغط QCOW2 دون نسخ القرص.
+about-hl-guest-tools = أدوات نظام الضيف
+about-hl-guest-tools-desc = مزامنة حافظة في الاتجاهين ومجلد مشترك WebDAV يُركَّب في macOS في المسار ~/ReimsShare؛ اسحب الملفات إلى هذه النافذة لإرسالها.
+about-hl-diagnostics = التشخيص
+about-hl-diagnostics-desc = معاينة مباشرة لشاشة QMP وفحوصات المضيف مع إصلاحات موجّهة وتشخيص قابل للنسخ لتقارير الأخطاء.
+about-hl-portable = محمول
+about-hl-portable-desc = بدون مثبت وبدون مفاتيح تسجيل: توجد المحركات والأجهزة الظاهرية والإعدادات وذواكر التخزين المؤقت في هذا المجلد وتنتقل معه.
+about-docs-eyebrow = الوثائق
+about-docs-title = أدلة في هذا المستودع
+about-meta-docs = docs
+about-docs-body = البدء السريع والبنية المعمارية وإصدارات المحرك واستكشاف الأخطاء: الصفحات نفسها التي تربط إليها الشاشات الأخرى، في مكان واحد.
+about-doc-quick-start = البدء السريع
+about-doc-architecture = البنية المعمارية
+about-doc-engine-builds = إصدارات المحرك
+about-doc-troubleshooting = استكشاف الأخطاء
+about-doc-ui-style = أسلوب الواجهة
+about-doc-changelog = سجل التغييرات
+about-project-eyebrow = المشروع
+about-project-title = الروابط والدعم
+about-project-body = توجد المصادر وملاحظات الإصدار ومتتبع المشكلات على GitHub.
+about-repository = المستودع
+about-releases = الإصدارات
+about-report-issue = الإبلاغ عن مشكلة
+about-credits-eyebrow = الاعتمادات
+about-credits-title = بُني على برمجيات مفتوحة المصدر
+about-meta-upstream = المشروع الأصلي
+about-credits-body = iced 0.14 وshadcn-iced للواجهة، وQEMU للمحاكي، وOpenCore لبرنامج بدء التشغيل، وتفرّع reims-vgpu لوحدة GPU الافتراضية.
+about-credits-body2 = يُجمّع CI هذا المستودع المحركات من steelbrain/reims-vgpu (برامج تشغيل نظام الضيف ووحدة GPU) وsteelbrain/qemu-reims-vgpu (QEMU مع التعديلات المدمجة). ولا يبني البرنامج نفسه محركًا أبدًا.
+about-credit-vgpu = reims-vgpu (برامج التشغيل)
+about-credit-qemu = qemu-reims-vgpu (تفرّع QEMU)
+about-credit-pins = الإصدارات المثبتة للمحرك ووثيقة التجميع
+about-trademark = macOS علامة تجارية لشركة Apple Inc. لا يتضمن Reims Studio أي برنامج من Apple.
+
+# --- Engine page ---
+
+ep-summary-title = الإصدار النشط ومصدره
+ep-summary-meta = من أين جاء هذا الإصدار؟
+ep-kv-active = نشط للجهاز الظاهري
+ep-kv-installed-here = مثبّتة هنا
+ep-kv-catalog = الكتالوج
+ep-no-engine = لم يُثبَّت أي محرك بعد
+ep-src-remote = إصدار GitHub (محدّث)
+ep-src-cached = نسخة مخزّنة محليًا (دون اتصال)
+ep-src-empty = لم يُنزَّل بعد
+ep-summary-body = المحرك حزمة يُجمّعها CI: برامج تشغيل نظام الضيف الخاصة بـ reims-vgpu ووحدة GPU الافتراضية (steelbrain/reims-vgpu)، بالإضافة إلى QEMU مع التعديلات المدمجة (steelbrain/qemu-reims-vgpu). لا يبني هذا البرنامج محركًا أبدًا؛ فهو ينزّله ويتحقق منه ويختاره.
+ep-build-docs = وثائق التجميع
+ep-builds-title = الإصدارات المنشورة
+ep-badge-active = نشط
+ep-row-meta = { $date } · { $size } · macOS { $range }
+ep-undated = بلا تاريخ
+ep-none-title = لم يُختر أي إصدار
+ep-detail-empty-title = لا شيء لعرضه بعد
+ep-detail-empty-hint = حدّث الكتالوج من GitHub، ثم اختر إصدارًا على اليسار.
+ep-active-vm = نشط للجهاز الظاهري
+ep-not-installed = غير مثبّت
+ep-ready = جاهز للاستخدام
+ep-use-for-vm = استخدم للجهاز الظاهري
+ep-detail-title = الإصدار المحدد
+ep-detail-meta = التفاصيل وملاحظات الإصدار
+ep-provenance = المصدر — إصدارات المشروع الأصلي المثبتة التي جُمعت منها هذه الحزمة:
+ep-kv-archive = الأرشيف
+ep-kv-qemu-fork = تفرّع QEMU
+ep-release-page = صفحة إصدارات GitHub
+
+# --- Settings: remaining cards ---
+
+set-engine-title = الإصدار النشط
+set-engine-meta = تصفح وثبّت من صفحة المحرك
+set-engine-none-line = لم يُختر أي محرك بعد.
+set-ready-vm = جاهز للجهاز الظاهري
+set-manage-engines = إدارة المحركات
+set-checks-meta = تعمل تلقائيًا عند كل تشغيل
+set-no-report = لا تقرير بعد.
+set-probes-busy = تعمل فحوصات المضيف في الخلفية؛ وتبقى النافذة قابلة للاستخدام.
+set-probes-pending = تعمل فحوصات المضيف في الخلفية وتظهر هنا عند الانتهاء.
+set-last-run = آخر تشغيل: { $when }
+ago-not-run = لم تُشغَّل بعد
+set-checking = جارٍ الفحص…
+set-run-checks = تشغيل فحوصات المضيف
+set-blockers-note = تُطبَّق العوائق دائمًا؛ والتحذيرات استشارية.
+set-tuning-eyebrow = ضبط إعدادات المضيف
+set-tuning-title = تغييرات نظام اختيارية
+set-tuning-meta = يلزم رفع الصلاحيات
+set-no-tweaks = لم يقترح آخر فحص أي تعديلات على المضيف.
+set-fix-all = إصلاح كل ما أمكن
+set-fix-all-note = يطبّق كل إصلاح سريع على التوالي؛ سيطلب نظامك حقوق المسؤول في كل خطوة.
+set-applied = طُبّق
+set-needs-attention = يحتاج انتباهًا
+set-apply-elevation = التطبيق مع رفع الصلاحيات
+set-ports-eyebrow = متقدم
+set-ports-title = المنافذ ووحدة GPU
+set-bridge-port = منفذ الجسر
+set-qmp-port = منفذ QMP
+set-vulkan-gpu = وحدة GPU متوافقة مع Vulkan
+set-gpu-placeholder = 10de:2204 (فارغ = القيمة الافتراضية للمضيف)
+set-ports-note = غيّر المنافذ فقط عندما يستخدم برنامج آخر المنفذ الافتراضي بالفعل.
+set-save-settings = حفظ الإعدادات
+set-render-command = عرض أمر QEMU
+set-maint-eyebrow = الصيانة
+set-maint-title = الإعداد والمجلدات
+set-maint-meta = نادرًا ما يلزم
+set-maint-body = تؤدي إعادة تنفيذ الإعداد إلى عرض المعالج مجددًا دون حذف الجهاز الظاهري.
+set-rerun-setup = إعادة تنفيذ الإعداد
+set-create-arm = إنشاء جهاز arm64 الظاهري
+
+# --- Actions: shell / tray / settings form ---
+
+act-setup-incomplete = الإعداد غير مكتمل بعد: يجب أن يبدأ الجهاز الظاهري بنجاح.
+act-setup-complete = اكتمل الإعداد. يمكنك الآن استخدام لوحة التحكم.
+act-setup-flag-written = تعذّر كتابة setup_done.flag: { $error }
+act-setup-complete-log = اكتمل الإعداد
+act-setup-flag-removed = تعذّر حذف setup_done.flag: { $error }
+act-opened-doc = فُتحت الوثائق: { $url }
+act-browser-failed = تعذّر بدء المتصفح: { $error }
+act-copied = نُسخ إلى الحافظة.
+act-opened-path = فتح { $path }
+act-could-not-open = تعذّر فتح { $path }: { $error }
+act-log-paused = أُوقف السجل مؤقتًا
+act-log-resumed = استؤنف السجل
+act-cancelling-update = جارٍ إلغاء تنزيل التحديث…
+act-window-minimized-log = طُلب إغلاق النافذة؛ صُغّرت إلى منطقة الإعلامات بدل الخروج
+act-tray-minimize-on = سيؤدي إغلاق النافذة إلى تصغيرها إلى منطقة الإعلامات.
+act-tray-minimize-off = سيؤدي إغلاق النافذة إلى إغلاق البرنامج.
+act-tray-not-saved = لم يُحفظ إعداد منطقة الإعلامات: { $error }
+act-creating-vm = جارٍ إنشاء الجهاز الظاهري
+act-writing-vm = جارٍ كتابة { $name } وصورة OpenCore المرتبطة
+act-vm-not-created = لم يُنشأ الجهاز الظاهري
+act-forward-saved = حُفظت إعادة التوجيه — ستُطبَّق عند بدء التشغيل التالي.
+act-forwards-saved-log = حُفظت إعادة توجيهات الجهاز الظاهري
+act-forward-not-saved = لم تُحفظ إعادة التوجيه: { $error }
+act-forwards-save-failed-log = فشل حفظ إعادة التوجيهات: { $error }
+act-forward-exists = إعادة التوجيه تلك موجودة بالفعل.
+act-remove-forward-log = أُزيلت إعادة التوجيه { $hostfwd }
+act-forward-ports-invalid = منافذ إعادة التوجيه أرقام من 1 إلى 65535.
+act-settings-saved-status = حُفظت الإعدادات في settings.toml.
+act-settings-saved-log = حُفظت الإعدادات
+act-settings-saved-title = حُفظت الإعدادات
+act-settings-not-saved-status = لم تُحفظ الإعدادات: { $error }
+act-settings-not-saved-title = لم تُحفظ الإعدادات
+
+# --- Actions: Doctor ---
+
+act-doctor-fresh = ما تزال فحوصات المضيف سارية؛ لا حاجة إلى إعادة التشغيل.
+act-applying-fix = جارٍ تطبيق { $title }…
+act-fix-queue-restart-left = طُبّقت كل الإصلاحات السريعة؛ وتبقى التغييرات التي تتطلب إعادة تشغيل للتطبيق اليدوي.
+act-no-quick-fixes = لا توجد إصلاحات سريعة معلّقة.
+act-fix-applied-status = طُبّق { $label }. { $output }
+act-done-word = تم.
+act-fix-applied-log = طُبّق إصلاح خاص بالمضيف: { $label }
+act-restart-required-log = يلزم إعادة تشغيل لتطبيق إعدادات المضيف الجديدة
+act-fix-rerunning = طُبّق الإصلاح. ويُعاد تشغيل فحوصات المضيف…
+act-no-restart-pending = لا توجد إعادة تشغيل معلّقة.
+act-restart-confirm = انقر «إعادة تشغيل الجهاز» مرة أخرى للتأكيد.
+act-restart-requested = طُلبت إعادة التشغيل. سيُعاد تشغيل الجهاز.
+act-all-quick-applied = طُبّقت كل الإصلاحات السريعة.
+act-applying-fix-elevation = جارٍ تطبيق { $title } — سيطلب نظامك حقوق المسؤول.
+act-checking-title = جارٍ فحص هذا الجهاز
+act-checking-desc = فحص المضيف ووحدة GPU والأدوات المثبتة
+act-doctor-done-log = اكتملت فحوصات Pre-Flight مع فحوصات المضيف
+act-doctor-complete = اكتملت فحوصات المضيف. راجع النتائج في الأسفل.
+act-no-autofix-virtualization = فعّل VT-x أو AMD-V في إعدادات البرنامج الثابت (BIOS/UEFI)، احفظ وأعد التشغيل. لا يمكن تغيير ذلك من Windows.
+act-no-autofix-vulkan = ثبّت بيئة تشغيل Vulkan لبرنامج تشغيل وحدة GPU (أو أدوات حزمة Vulkan SDK للتشخيص). يلزم توفر وحدة GPU لنافذة نظام الضيف.
+act-no-autofix-generic = لا يوجد إصلاح تلقائي لهذه المشكلة المكتشفة؛ اتبع وصفها.
+act-guest-network-not-restored = لم تُستعد شبكة نظام الضيف: { $error }
+
+# --- Actions: catalog & install ---
+
+act-catalog-downloading = جارٍ تنزيل كتالوج المحركات من GitHub…
+act-refreshing-engines = جارٍ تحديث المحركات
+act-downloading-index = جارٍ تنزيل فهرس الإصدار
+act-catalog-refreshed-log =
+    { $count ->
+        [zero] حُدّث الكتالوج في الخلفية: لا إصدارات
+        [one] حُدّث الكتالوج في الخلفية: إصدار واحد
+        [two] حُدّث الكتالوج في الخلفية: إصداران
+        [few] حُدّث الكتالوج في الخلفية: { $count } إصدارات
+        [many] حُدّث الكتالوج في الخلفية: { $count } إصدارًا
+       *[other] حُدّث الكتالوج في الخلفية: { $count } إصدار
+    }
+act-catalog-refresh-failed-log = فشل تحديث الكتالوج في الخلفية (مع إبقاء النسخة المخزّنة): { $error }
+act-engine-selected = اختير المحرك { $id }
+act-engine-selected-log = اختير المحرك { $id }
+act-stop-vm-engine = أوقف الجهاز الظاهري قبل تغيير إصدار محركه.
+act-select-engine-first = اختر محركًا أولًا.
+act-no-vm-to-update = لا جهاز ظاهري للتحديث: { $error }
+act-vm-now-uses = أصبح الجهاز الظاهري يستخدم { $id }
+act-vm-reprovisioned-log = أُعيد تكوين الجهاز الظاهري باستخدام { $id }
+act-channel-cached = قناة المحركات: { $channel } (نسخة محلية)
+act-select-engine-url = اختر محركًا قبل نسخ رابطه.
+act-opened-release = فُتحت صفحة إصدارات GitHub: { $url }
+act-no-release-url = لا يملك هذا المحرك رابطًا لصفحة إصدارات GitHub.
+act-catalog-loaded =
+    { $count ->
+        [one] حُمّل إصدار محرك واحد من إصدار GitHub.
+        [two] حُمّل إصدارا محرك من إصدار GitHub.
+        [few] حُمّلت { $count } إصدارات محرك من إصدار GitHub.
+        [many] حُمّل { $count } إصدار محرك من إصدار GitHub.
+       *[other] حُمّل { $count } إصدار محرك من إصدار GitHub.
+    }
+act-catalog-log =
+    { $count ->
+        [zero] الكتالوج: لا إصدارات
+        [one] الكتالوج: إصدار واحد
+        [two] الكتالوج: إصداران
+        [few] الكتالوج: { $count } إصدارات
+        [many] الكتالوج: { $count } إصدارًا
+       *[other] الكتالوج: { $count } إصدار
+    }
+act-offline-cached = دون اتصال — يُعرض الكتالوج المخزّن. { $error }
+act-catalog-unavailable = الكتالوج غير متاح: { $error }
+act-catalog-refresh-failed = فشل تحديث الكتالوج: { $error }
+act-select-engine-install = اختر محركًا قبل تثبيته.
+act-downloading-engine = جارٍ تنزيل { $id }…
+act-installing-engine = جارٍ تثبيت المحرك
+act-downloading = جارٍ تنزيل { $id }
+act-remove-installer-failed = تعذّر إزالة المثبّت القديم: { $error }
+act-vm-registered-starting = سُجّل الجهاز الظاهري في reims-ctl؛ جارٍ تشغيله…
+act-starting-vm = جارٍ تشغيل الجهاز الظاهري
+act-registering-launching = جارٍ تسجيل QEMU وتشغيله
+act-installer-failed-status = فشل المثبّت: { $error }
+act-installer-failed = فشل المثبّت
+act-installer-prep-failed-log = فشل تجهيز المثبّت: { $error }
+act-cancelling-download = جارٍ إلغاء التنزيل…
+act-engine-installed-status = نُزّل المحرك وتحقق منه وثُبّت.
+act-engine-installed-log = ثُبّت المحرك
+act-engine-install-failed = فشل تثبيت المحرك: { $error }
+act-engine-install-failed-log = فشل تثبيت المحرك: { $error }
+act-engine-installed-title = ثُبّت المحرك
+act-engine-install-failed-title = فشل تثبيت المحرك
+act-downloading-installer = جارٍ تنزيل مثبّت macOS { $version }…
+act-preparing-installer = جارٍ تجهيز مثبّت macOS
+act-starting-download = بدء التنزيل…
+
+# --- Actions: VM lifecycle ---
+
+act-vm-saved-log = حُفظ الجهاز الظاهري { $name }: ذاكرة { $ram } ميغابايت، { $vcpus } وحدة افتراضية
+act-host-settings-applied-log = طُبّقت إعدادات OpenCore للمضيف تلقائيًا
+act-host-settings-failed-log = فشلت إعدادات OpenCore للمضيف: { $error }
+act-vm-created-title = أُنشئ الجهاز الظاهري
+act-vm-created-desc = { $name } · ذاكرة { $ram } ميغابايت، { $vcpus } وحدة افتراضية
+act-vm-not-created-status = لم يُنشأ الجهاز الظاهري: { $error }
+act-eject-suspended-first = استأنف حالة الإيقاف المؤقت أو تخلَّ عنها قبل إخراج المثبّت.
+act-installer-ejected = أُخرج المثبّت لبدء تشغيل الجهاز الظاهري التالي.
+act-installer-ejected-log = أُخرج المثبّت من الجهاز الظاهري
+act-eject-failed = تعذّر إخراج المثبّت: { $error }
+act-command-rendered = أُنشئ أمر QEMU؛ انظر السجلات.
+act-command-failed = فشل الأمر: { $error }
+act-vm-started-title = بُدئ الجهاز الظاهري
+act-qemu-running-installer = يعمل QEMU مع مثبّت macOS مرفق.
+act-vm-resumed-msg = استؤنف الجهاز الظاهري من حالته المحفوظة
+act-vm-did-not-start-status = لم يبدأ الجهاز الظاهري: { $error }
+act-vm-did-not-start = لم يبدأ الجهاز الظاهري
+act-snap-list-failed-log = فشل إنشاء قائمة اللقطات: { $error }
+act-suspended-status = أُوقف الجهاز الظاهري مؤقتًا · حُفظ { $size }
+act-suspend-failed = فشل الإيقاف المؤقت: { $error }
+act-resume-failed = فشل الاستئناف: { $error }
+act-compacted-status = ضُغط القرص: استُعيد { $reclaimed } ({ $before } -> { $after })
+act-compaction-failed = فشل ضغط القرص: { $error }
+act-snap-failed = فشلت اللقطة ({ $verb }): { $error }
+act-snap-verb-create = الإنشاء
+act-snap-verb-restore = الاستعادة
+act-snap-verb-delete = الحذف
+act-snap-working-create = جارٍ إنشاء اللقطة
+act-snap-working-restore = جارٍ استعادة اللقطة
+act-snap-working-delete = جارٍ حذف اللقطة
+snap-op-create = أُنشئت اللقطة { $tag }
+snap-op-restore = استُعيدت اللقطة { $tag }
+snap-op-delete = حُذفت اللقطة { $tag }
+act-snap-name-required = اسم اللقطة مطلوب
+act-snap-name-too-long = يجب أن يكون اسم اللقطة 64 حرفًا أو أقل
+act-snap-name-invalid = يحتوي اسم اللقطة على أحرف غير صالحة
+act-arm-created = أُنشئ جهاز arm64 الظاهري؛ انظر السجلات لحالته.
+ctl-label-stop = إيقاف الجهاز الظاهري
+ctl-label-status = حالة الجهاز الظاهري
+ctl-label-arm = جهاز arm64 الظاهري
+ctl-success-stop = أُوقف الجهاز الظاهري
+ctl-success-status = حالة الجهاز الظاهري
+ctl-success-arm = جهاز arm64 الظاهري
+act-ctl-reply = { $label }: { $reply }
+act-ctl-failed = فشل { $label }: { $error }
+act-arm-needs-host = تحتاج الأجهزة arm64 الظاهرية إلى Mac بـ arm64 أو جهاز Linux كمضيف.
+act-install-engine-first = ثبّت محركًا أولًا.
+act-no-arm-ctl = لا تحتوي حزمة هذا المحرك على reims-ctl لأجهزة arm64 الظاهرية.
+act-creating-arm = جارٍ إنشاء جهاز arm64 الظاهري بـ reims-ctl…
+act-qemu-not-found = لم يُعثر على عملية QEMU بعد؛ تم تخطي ضبط المضيف
+act-host-tuning-failed-log = فشل ضبط المضيف: { $error }
+act-screen-blank-log = كانت لقطة الشاشة فارغة؛ يُحتفظ بآخر إطار معاينة
+act-flag-cleared-log = حُذف ui_booting.flag بعد 3 ثوانٍ
+act-flag-not-cleared-log = تعذّر حذف ui_booting.flag: { $error }
+act-qemu-stopped-unexpectedly = توقف QEMU بشكل غير متوقع؛ تحتفظ المعاينة بآخر إطار.
+act-qemu-gone-log = اختفت عملية QEMU؛ لم يعد الجهاز الظاهري يعمل
+act-vm-adopted-log = تم تبنّي الجهاز الظاهري العامل بالفعل
+
+# --- Actions: snapshots / suspend ---
+
+act-no-engine-snapshots = لم يُختر أي محرك للقطات.
+act-resume-first-snapshots = استأنف حالة الإيقاف المؤقت أو تخلَّ عنها قبل تعديل اللقطات.
+act-stop-vm-snapshots = أوقف الجهاز الظاهري قبل تعديل اللقطات.
+act-suspend-unsupported = لا يستطيع إصدار هذا المحرك إيقاف نظام الضيف مؤقتًا: فهو لا يعلن دعم vm-suspend.
+act-suspend-space = لا توجد مساحة حرة كافية للإيقاف المؤقت: يلزم حوالي { $need } من المساحة الحرة، ومتاح فقط { $free }.
+act-suspending-vm = جارٍ إيقاف الجهاز الظاهري مؤقتًا
+act-saving-guest-state = جارٍ حفظ حالة نظام الضيف على القرص
+act-no-engine-resume = لم يُختر أي محرك لاستئناف الجهاز الظاهري.
+act-resuming-vm = جارٍ استئناف الجهاز الظاهري
+act-restoring-state = جارٍ استعادة حالة نظام الضيف المحفوظة
+act-suspend-discarded = تم التخلي عن حالة الإيقاف المؤقت.
+act-suspend-discarded-log = تم التخلي عن حالة الإيقاف المؤقت
+act-discard-failed = تعذّر التخلي عن حالة الإيقاف المؤقت: { $error }
+act-discard-failed-log = فشل التخلي عن حالة الإيقاف المؤقت: { $error }
+act-resume-first-compact = استأنف حالة الإيقاف المؤقت أو تخلَّ عنها قبل ضغط القرص.
+act-stop-vm-compact = أوقف الجهاز الظاهري قبل ضغط قرصه.
+act-no-engine-compact = لم يُختر أي محرك لضغط القرص.
+act-compacting-disk = جارٍ ضغط القرص
+act-compacting-desc = إعادة بناء disk.qcow2 دون الكتل المحذوفة
+
+# --- Actions: bridge ---
+
+act-bridge-stopped-log = توقفت خدمة جسر نظام الضيف
+act-bridge-failed-status = فشل جسر نظام الضيف: { $error }
+act-bridge-failed-log = فشل جسر نظام الضيف: { $error }
+act-clipboard-pushed-log = أُرسلت حافظة المضيف إلى نظام الضيف
+act-clipboard-push-failed-log = فشل إرسال الحافظة: { $error }
+act-clipboard-applied-log = تطبيق { $count } بايت من حافظة نظام الضيف
+act-start-vm-first-typing = شغّل الجهاز الظاهري أولًا: يُكتب أمر الإعداد في نظام الضيف.
+act-typing-setup = جارٍ كتابة أمر إعداد نظام الضيف عبر QMP — راقب شاشة نظام الضيف…
+act-setup-typed = كُتب أمر الإعداد في نظام الضيف. تبدأ مزامنة الحافظة بمجرد اتصال وكيل نظام الضيف.
+act-bootstrap-typed-log = كُتب تسلسل تهيئة نظام الضيف عبر QMP
+act-typing-failed = تعذّر الكتابة في نظام الضيف (التفاصيل في سجل البرنامج). انسخه يدويًا.
+act-bootstrap-typing-failed-log = فشلت كتابة تسلسل تهيئة نظام الضيف: { $error }
+act-drop-copy-failed = تعذّر نسخ الملف المُفلت: { $error }
+act-drop-copy-failed-log = فشل نسخ الملف المُفلت: { $error }
+act-bridge-port-invalid-log = لم يبدأ جسر نظام الضيف: منفذ الجسر غير صالح
+act-bridge-started-log = بدأت خدمة جسر نظام الضيف في عملية البرنامج
+act-files-copied =
+    { $count ->
+        [one] نُسخ ملف واحد إلى ReimsShare/incoming
+        [two] نُسخ ملفان إلى ReimsShare/incoming
+        [few] نُسخت { $count } ملفات إلى ReimsShare/incoming
+        [many] نُسخ { $count } ملفًا إلى ReimsShare/incoming
+       *[other] نُسخ { $count } ملف إلى ReimsShare/incoming
+    }
+act-drop-gone = { $path } لم يعد موجودًا
+act-drop-create-folder = لا يمكن إنشاء مجلد الواردة: { $error }
+act-drop-read = لا يمكن قراءة { $path }: { $error }
+act-drop-create = لا يمكن إنشاء { $path }: { $error }
+act-drop-list = لا يمكن سرد { $path }: { $error }
+act-drop-list-folder = لا يمكن سرد المجلد المُفلت: { $error }
+act-drop-copy = لا يمكن نسخ { $path }: { $error }
+
+# --- Actions: self-update ---
+
+act-update-dismissed-log = رُفض التحديث v{ $version }؛ ويبقى صامتًا
+act-update-available-log = يتوفر تحديث: v{ $version }
+act-update-check-none-log = فحص التحديثات: لا يوجد إصدار أحدث لهذا النظام
+act-update-check-failed-log = فشل فحص التحديثات: { $error }
+act-downloading-update-log = جارٍ تنزيل التحديث v{ $version }
+act-update-downloaded-log = نُزّل التحديث v{ $version } وتحقق منه: { $path }
+act-update-no-candidate = لم يُنتج تنزيل التحديث أي مرشح
+act-update-downloaded-status = نُزّل التحديث وتحقق منه.
+act-update-cancelled-log = أُلغي تنزيل التحديث
+act-update-download-failed-log = فشل تنزيل التحديث: { $error }
+act-update-download-failed-status = فشل تنزيل التحديث: { $error }
+act-update-staged-log = جُهّز التحديث ({ $script })؛ إعادة التشغيل للتثبيت
+act-update-install-failed-status = فشل تثبيت التحديث: { $error }
+act-update-install-failed-log = فشل تثبيت التحديث: { $error }
+act-autoupdate-on = فحوصات التحديث التلقائية مفعّلة.
+act-autoupdate-off = فحوصات التحديث التلقائية معطّلة.
+act-autoupdate-not-saved = لم يُحفظ إعداد فحص التحديثات: { $error }
+
+# --- Boot ---
+
+boot-settings-recreated-failed = تعذّر إعادة إنشاء settings.toml: { $error }
+boot-settings-invalid-backup = كان settings.toml غير صالح؛ حُفظت نسخة احتياطية في { $path }
+boot-folder-unavailable = المجلد المحمول غير متاح: { $error }
+boot-settings-not-written = تعذّر كتابة settings.toml: { $error }
+act-boot-started-log = بدأ Reims Studio باستخدام { $backend }
+act-boot-channel-log = قناة المحركات: { $channel }
+act-boot-settings-present-log = settings.toml الافتراضي موجود
+act-boot-catalog-count-log =
+    { $count ->
+        [zero] لا إصدارات محرك متاحة محليًا
+        [one] إصدار محرك واحد متاح محليًا
+        [two] إصدارا محرك متاحان محليًا
+        [few] { $count } إصدارات محرك متاحة محليًا
+        [many] { $count } إصدار محرك متاحًا محليًا
+       *[other] { $count } إصدار محرك متاح محليًا
+    }
+act-boot-catalog-unavailable-log = الكتالوج المحلي غير متاح: { $error }
+act-boot-catalog-loaded = حُمّل كتالوج المحركات المحلي.
+act-boot-no-catalog = لا يوجد كتالوج محلي بعد. اختر محركًا للتنزيل.
+act-boot-language-log = اللغة: { $tag } (النظام: { $system })
+
+# --- Progress detail ---
+
+act-progress-downloaded = نُزّل { $done }
+act-progress-line = { $pct }% · { $done } / { $total }
+
+# --- Installer worker errors ---
+
+inst-no-engine = لم يُختر أي محرك للمثبّت
+inst-cannot-run-util = لا يمكن تشغيل reims-util: { $error }
+inst-cannot-read-progress = لا يمكن قراءة تقدّم reims-util
+inst-cannot-read-output = لا يمكن قراءة مخرجات reims-util: { $error }
+inst-cannot-wait = لا يمكن انتظار reims-util: { $error }
+inst-exited = خرج reims-util بـ { $status }
+inst-no-image = لم يُنتج reims-util أي صورة مثبّت
+inst-no-binary = لا تحتوي حزمة المحرك على الملف التنفيذي reims-util
+inst-image-not-found = لم يتم العثور على صورة المثبّت: { $path }
+inst-convert-cannot = لا يمكن تحويل المثبّت: { $error }
+inst-convert-failed = فشل تحويل المثبّت: { $error }
+act-vm-start-task-failed = فشلت مهمة بدء الجهاز الظاهري: { $error }
+vm-invalid-ram = ذاكرة غير صالحة: { $error }
+vm-invalid-vcpus = عدد وحدات افتراضية غير صالح: { $error }
+vm-resolution-format = يجب أن تكون الدقة بالتنسيق العرض×الارتفاع
+vm-invalid-width = عرض غير صالح
+vm-invalid-height = ارتفاع غير صالح
+vm-no-engine-selected = لم يُختر أي محرك مثبت
+
+# --- Sync worker errors (vm/disk/snapshot/bridge) ---
+
+disk-only-qcow2 = لا يمكن ضغط إلا أقراص qcow2 (التنسيق الموجود: { $format })
+disk-unknown-format = تنسيق مجهول
+disk-overlay = لا يمكن ضغط قرص مرتبط بصورة أساسية؛ اضغط الجهاز الظاهري الأساسي بدلًا من ذلك
+disk-snapshots-first =
+    { $count ->
+        [one] احذف اللقطة أولًا؛ سيحذفها الضغط
+        [two] احذف اللقطتين أولًا؛ سيحذفهما الضغط
+        [few] احذف { $count } لقطات أولًا؛ سيحذفها الضغط
+        [many] احذف { $count } لقطةً أولًا؛ سيحذفها الضغط
+       *[other] احذف { $count } لقطة أولًا؛ سيحذفها الضغط
+    }
+disk-space = لا توجد مساحة حرة كافية للضغط بأمان: يلزم حوالي { $need } من المساحة الحرة، ومتاح فقط { $free }
+disk-img-run = لا يمكن تشغيل qemu-img: { $error }
+disk-img-info = فشل qemu-img info: { $error }
+disk-convert-run = لا يمكن تشغيل qemu-img convert: { $error }
+disk-convert-no-pipe = لم يُرجع qemu-img convert قناة إخراج stdout
+disk-convert-output = فشل قراءة مخرجات qemu-img convert: { $error }
+disk-convert-wait = فشل qemu-img convert: { $error }
+disk-convert-failed = فشل qemu-img convert (الضغط): { $detail }
+disk-check-run = لا يمكن تشغيل qemu-img check: { $error }
+disk-check-failed = فشلت الصورة المضغوطة في اجتياز فحص سلامتها: { $detail }
+disk-aside = لا يمكن نقل القرص الأصلي إلى موضع جانبي: { $error }
+disk-install = لا يمكن وضع القرص المضغوط مكانه: { $error }
+img-no-binary = لا تحتوي حزمة المحرك على الملف التنفيذي qemu-img
+img-no-disk = لا يملك الجهاز الظاهري الملف disk.qcow2
+vm-start-incoming = فشل بدء الجهاز الظاهري الوارد: { $error }
+vm-restore-args = فشل استعادة معلمات بدء الجهاز الظاهري: { $error }
+vm-kexts-list = لا يمكن سرد kexts نظام الضيف: { $error }
+vm-util-opencore-failed = فشل reims-util opencore: { $detail }
+vm-firmware-missing = ينقص ملف firmware/{ $name } من حزمة المحرك
+vm-disk-create-run = لا يمكن إنشاء قرص النظام: { $error }
+vm-disk-create-failed = تعذّر إنشاء قرص النظام: { $detail }
+clip-write-failed = فشلت الكتابة في الحافظة عبر الجسر: { $error }
+clip-read-failed = فشلت قراءة الحافظة عبر الجسر: { $error }
+clip-body-failed = فشل محتوى الحافظة المنقول عبر الجسر: { $error }
+clip-network-read-failed = فشلت قراءة الشبكة عبر الجسر: { $error }
+clip-network-body-failed = فشل محتوى الشبكة المنقول عبر الجسر: { $error }
+snap-op-failed = فشل qemu-img snapshot { $flag }: { $detail }

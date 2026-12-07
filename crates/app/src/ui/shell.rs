@@ -16,8 +16,8 @@ use crate::{Message, Page, Studio};
 
 /// One entry of the navigation rail.
 struct NavItem {
-    /// Visible label.
-    label: &'static str,
+    /// Fluent key of the visible label, rendered in the active locale.
+    label_key: &'static str,
     /// Lucide icon name.
     icon: &'static str,
     /// Page that highlights this entry; `None` for plain actions.
@@ -30,25 +30,25 @@ struct NavItem {
 /// is a maintenance action and lives on the Settings page.
 const NAV: [NavItem; 4] = [
     NavItem {
-        label: "Virtual machine",
+        label_key: "page-dashboard",
         icon: "house",
         page: Some(Page::Dashboard),
         action: Message::Stage(Page::Dashboard),
     },
     NavItem {
-        label: "Engine",
+        label_key: "page-engine",
         icon: "cpu",
         page: Some(Page::Engine),
         action: Message::Stage(Page::Engine),
     },
     NavItem {
-        label: "Settings",
+        label_key: "page-settings",
         icon: "settings",
         page: Some(Page::Settings),
         action: Message::Stage(Page::Settings),
     },
     NavItem {
-        label: "About",
+        label_key: "page-about",
         icon: "info",
         page: Some(Page::About),
         action: Message::Stage(Page::About),
@@ -56,37 +56,70 @@ const NAV: [NavItem; 4] = [
 ];
 
 /// Post-setup frame with a labelled rail and a fixed status line.
+///
+/// RTL locales mirror the frame: the rail sits on the right, the title
+/// row reads right-to-left, and the status line hugs the left (the end
+/// side). Pages mirror their own rows through the shared widgets and
+/// `LocaleState::start_align`; text shaping handles the script itself.
 pub(crate) fn frame<'a>(studio: &'a Studio, theme: &Theme, content: Ui<'a>) -> Ui<'a> {
-    column![
-        row![
-            text("Reims Studio").size(20.0),
-            theme::muted(theme, studio.stage.title()),
-        ]
-        .spacing(tokens::GAP_MD)
-        .align_y(iced::Alignment::Center),
-        theme::divider(),
-        row![rail(theme, studio.stage), content]
+    let rtl = studio.locale.rtl();
+    let mut header_items: Vec<Ui<'a>> = vec![
+        text("Reims Studio").size(20.0).into(),
+        theme::muted(theme, studio.stage.title(&studio.locale.translator)),
+    ];
+    if rtl {
+        header_items.reverse();
+    }
+    let body: Ui<'a> = if rtl {
+        row![content, rail(studio, theme)]
             .spacing(tokens::GAP_XL)
-            .height(Length::Fill),
+            .height(Length::Fill)
+            .into()
+    } else {
+        row![rail(studio, theme), content]
+            .spacing(tokens::GAP_XL)
+            .height(Length::Fill)
+            .into()
+    };
+    column![
+        container(
+            row(header_items)
+                .spacing(tokens::GAP_MD)
+                .align_y(iced::Alignment::Center)
+        )
+        .width(Length::Fill)
+        .align_x(if rtl {
+            Horizontal::Right
+        } else {
+            Horizontal::Left
+        }),
+        theme::divider(),
+        body,
         theme::divider(),
         container(theme::feedback_line(
             theme,
+            rtl,
             &studio.status,
             studio.last_action.as_ref()
         ))
         .width(Length::Fill)
-        .align_x(Horizontal::Right),
+        .align_x(if rtl {
+            Horizontal::Left
+        } else {
+            Horizontal::Right
+        }),
     ]
     .spacing(tokens::GAP_LG)
     .height(Length::Fill)
     .into()
 }
 
-/// Renders the navigation rail, highlighting the entry of `current`.
-fn rail<'a>(theme: &Theme, current: Page) -> Ui<'a> {
+/// Renders the navigation rail, highlighting the entry of the current page.
+fn rail<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
+    let current = studio.stage;
     let nav: Vec<Ui<'a>> = NAV
         .iter()
-        .map(|item| rail_button(theme, item, item.page == Some(current)))
+        .map(|item| rail_button(studio, theme, item, item.page == Some(current)))
         .collect();
     // Exit sits at the bottom, apart from navigation, so a mis-click cannot
     // close the launcher while reaching for a page.
@@ -96,47 +129,66 @@ fn rail<'a>(theme: &Theme, current: Page) -> Ui<'a> {
             column(nav).spacing(tokens::GAP_XS).width(Length::Fill)
         ),
         Space::new().height(Length::Fill),
-        exit_button(),
+        exit_button(studio),
     ]
     .spacing(tokens::GAP_XS)
-    .width(Length::Fixed(tokens::RAIL_W))
+    // RTL labels (e.g. "الجهاز الظاهري") are wider than the LTR ones; give
+    // the rail the extra room instead of clipping label starts.
+    .width(Length::Fixed(
+        tokens::RAIL_W + if studio.locale.rtl() { 28.0 } else { 0.0 },
+    ))
     .height(Length::Fill)
     .into()
 }
 
-fn rail_button<'a>(theme: &Theme, item: &NavItem, active: bool) -> Ui<'a> {
+fn rail_button<'a>(studio: &Studio, theme: &Theme, item: &NavItem, active: bool) -> Ui<'a> {
+    let label_text = studio.locale.tr(item.label_key);
     let glyph: Ui<'a> = match Icon::from_name(item.icon) {
         Some(icon) => icon.sized(16).into(),
-        None => text(item.label).size(12.0).into(),
+        None => text(label_text.clone()).size(12.0).into(),
     };
-    let label = text(item.label).size(13.0).width(Length::Fill);
+    // No explicit alignment: right-aligning Arabic Fill text here drew
+    // the label past the tray's right edge, over the icon.
+    let label = text(label_text).size(13.0).width(Length::Fill);
+    let items = if studio.locale.rtl() {
+        vec![label.into(), glyph]
+    } else {
+        vec![glyph, label.into()]
+    };
+    // Extra gap in RTL: the icon's ink advance overlaps the label's first
+    // letter at the shared edge otherwise.
+    let gap = if studio.locale.rtl() {
+        tokens::GAP_MD
+    } else {
+        tokens::GAP_SM
+    };
     theme::selectable_row(
         theme,
         active,
-        row![glyph, label]
-            .spacing(tokens::GAP_SM)
-            .width(Length::Fill)
-            .into(),
+        row(items).spacing(gap).width(Length::Fill).into(),
         item.action.clone(),
     )
 }
 
-fn exit_button<'a>() -> Ui<'a> {
+fn exit_button<'a>(studio: &Studio) -> Ui<'a> {
+    let label = studio.locale.tr("nav-exit");
     let glyph: Ui<'a> = match Icon::from_name("log-out") {
         Some(icon) => icon.sized(16).into(),
-        None => text("Exit").size(12.0).into(),
+        None => text(label.clone()).size(12.0).into(),
     };
-    let button = si_button::Button::new(
-        row![glyph, text("Exit").size(13.0)]
-            .spacing(tokens::GAP_SM)
-            .width(Length::Fill),
-    )
-    .variant(si_button::Variant::Ghost)
-    .width(Length::Fill)
-    .on_press(Message::Exit);
+    let label_el: Ui<'_> = text(label).size(13.0).into();
+    let items = if studio.locale.rtl() {
+        vec![label_el, glyph]
+    } else {
+        vec![glyph, label_el]
+    };
+    let button = si_button::Button::new(row(items).spacing(tokens::GAP_SM).width(Length::Fill))
+        .variant(si_button::Variant::Ghost)
+        .width(Length::Fill)
+        .on_press(Message::Exit);
     theme::hint_side(
         button,
-        "Close Reims Studio",
+        studio.locale.tr("nav-exit-tooltip"),
         shadcn_iced::primitive::Side::Right,
     )
 }
@@ -160,11 +212,12 @@ mod tests {
 
     #[test]
     fn page_titles_are_short_and_distinct() {
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
         let titles = [
-            Page::Dashboard.title(),
-            Page::Engine.title(),
-            Page::Settings.title(),
-            Page::About.title(),
+            Page::Dashboard.title(&tr),
+            Page::Engine.title(&tr),
+            Page::Settings.title(&tr),
+            Page::About.title(&tr),
         ];
         assert!(titles.iter().all(|title| title.len() <= 20));
         for (index, title) in titles.iter().enumerate() {

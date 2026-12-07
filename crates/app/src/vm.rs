@@ -90,11 +90,18 @@ pub(crate) fn start_vm_task(studio: &Studio, register: bool) -> Task<Message> {
         gpu_select: studio.gpu.select.clone(),
         register,
     };
+    let locale = studio.locale.active;
     Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || start_vm_sync(&job)).await {
                 Ok(result) => result,
-                Err(error) => Err(format!("VM start task failed: {error}")),
+                Err(error) => Err(crate::i18n::Translator::new(locale).format_args(
+                    "act-vm-start-task-failed",
+                    Some(&crate::i18n::make_args([(
+                        "error",
+                        crate::i18n::owned_arg(error.to_string()),
+                    )])),
+                )),
             }
         },
         Message::VmStarted,
@@ -227,6 +234,8 @@ pub(crate) struct VmResumeJob {
     pub(crate) engine_id: String,
     pub(crate) expected: suspend::SuspendExpectation,
     pub(crate) progress: Arc<AtomicU64>,
+    /// Locale captured at task start, for worker-thread error wording.
+    pub(crate) locale: crate::i18n::Locale,
 }
 
 pub(crate) fn stop_failed_incoming(client: &CtlClient, name: &str, socket: &Path) {
@@ -263,13 +272,23 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
     let start_result = client.start(&job.name);
     let restore_result = client.set_extra_args(&job.name, &original_args);
     let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, &job.name);
+    let tr = crate::i18n::Translator::new(job.locale);
+    let with_error = |key: &str, error: String| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                "error",
+                crate::i18n::owned_arg(error),
+            )])),
+        )
+    };
     if let Err(error) = start_result {
         stop_failed_incoming(&client, &job.name, &socket);
-        return Err(format!("start incoming VM failed: {error}"));
+        return Err(with_error("vm-start-incoming", error.to_string()));
     }
     if let Err(error) = restore_result {
         stop_failed_incoming(&client, &job.name, &socket);
-        return Err(format!("restore VM start arguments failed: {error}"));
+        return Err(with_error("vm-restore-args", error.to_string()));
     }
     if let Err(error) = suspend::resume_from_file(&socket, &dir, &state, &media, &job.progress) {
         stop_failed_incoming(&client, &job.name, &socket);
@@ -369,6 +388,8 @@ pub(crate) struct VmForm<'a> {
     pub(crate) resolution: &'a str,
     pub(crate) forwards: &'a [GuestForward],
     pub(crate) auto_guest_setup: bool,
+    /// Locale for the validation sentences this parse can fail with.
+    pub(crate) locale: crate::i18n::Locale,
 }
 
 /// The forwards the wizard's three network toggles ask for, in a fixed order:
@@ -391,18 +412,28 @@ pub(crate) fn preset_forwards(ssh: bool, smb: bool, screen_sharing: bool) -> Vec
 impl VmForm<'_> {
     /// Parses and validates the form without touching the disk.
     pub(crate) fn config(&self) -> AppResult<VmConfig> {
+        let tr = crate::i18n::Translator::new(self.locale);
+        let with_error = |key: &str, error: std::num::ParseIntError| {
+            AppError::Invalid(tr.format_args(
+                key,
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.to_string()),
+                )])),
+            ))
+        };
         let ram = self
             .ram
             .parse::<u64>()
-            .map_err(|error| AppError::Invalid(format!("invalid RAM: {error}")))?;
+            .map_err(|error| with_error("vm-invalid-ram", error))?;
         let vcpus = self
             .vcpus
             .parse::<u32>()
-            .map_err(|error| AppError::Invalid(format!("invalid vCPU count: {error}")))?;
+            .map_err(|error| with_error("vm-invalid-vcpus", error))?;
         let (width, height) = self
             .resolution
             .split_once('x')
-            .ok_or_else(|| AppError::Invalid(String::from("resolution must be WIDTHxHEIGHT")))?;
+            .ok_or_else(|| AppError::Invalid(tr.format("vm-resolution-format")))?;
         let mut config = VmConfig::new(self.name.to_owned());
         config.forwards = self.forwards.to_vec();
         config.auto_guest_setup = self.auto_guest_setup;
@@ -410,10 +441,10 @@ impl VmForm<'_> {
         config.vcpus = vcpus;
         config.resolution.width = width
             .parse()
-            .map_err(|_| AppError::Invalid(String::from("invalid width")))?;
+            .map_err(|_| AppError::Invalid(tr.format("vm-invalid-width")))?;
         config.resolution.height = height
             .parse()
-            .map_err(|_| AppError::Invalid(String::from("invalid height")))?;
+            .map_err(|_| AppError::Invalid(tr.format("vm-invalid-height")))?;
         config.validate()?;
         Ok(config)
     }
@@ -433,6 +464,7 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         resolution: &studio.form.resolution,
         forwards: &forwards,
         auto_guest_setup: studio.form.auto_guest_setup,
+        locale: studio.locale.active,
     }
     .config()
 }
@@ -459,7 +491,7 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         .installed_engine_id
         .clone()
         .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
-        .ok_or_else(|| AppError::Invalid(String::from("no installed engine selected")))?;
+        .ok_or_else(|| AppError::Invalid(studio.locale.tr("vm-no-engine-selected")))?;
     Ok(VmCreateJob {
         root: studio.portable_root.clone(),
         name: studio.vm_name.clone(),
@@ -475,6 +507,7 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         ),
         auto_guest_setup: studio.form.auto_guest_setup,
         engine_id,
+        locale: studio.locale.active,
     })
 }
 
@@ -486,6 +519,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         resolution: &job.resolution,
         forwards: &job.forwards,
         auto_guest_setup: job.auto_guest_setup,
+        locale: job.locale,
     }
     .config()?;
 
@@ -495,7 +529,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
     // The bridge token is written here so the install step can inject it into
     // the guest LaunchAgent later.
     std::fs::write(vm_dir.join("bridge.token"), job.token.as_bytes()).map_err(AppError::io)?;
-    provision_vm(&job.root, &job.engine_id, &config)?;
+    provision_vm(&job.root, &job.engine_id, &config, job.locale)?;
     prepare_guest_agent(&job.root, &job.token, &job.bridge_port)?;
     Ok(config)
 }
@@ -512,7 +546,10 @@ pub(crate) fn apply_host_settings_sync(root: &Path, name: &str) -> Result<(), St
 
 /// Guest kexts in the order `set.toml` declares them, which is OpenCore's
 /// Kernel > Add order. Falls back to alphabetical order for older bundles.
-pub(crate) fn kexts_in_order(guest: &Path) -> AppResult<Vec<PathBuf>> {
+pub(crate) fn kexts_in_order(
+    guest: &Path,
+    tr: &crate::i18n::Translator,
+) -> AppResult<Vec<PathBuf>> {
     let set = guest.join("set.toml");
     let mut names = Vec::new();
     if let Ok(text) = std::fs::read_to_string(&set) {
@@ -535,7 +572,15 @@ pub(crate) fn kexts_in_order(guest: &Path) -> AppResult<Vec<PathBuf>> {
         }
     }
     let mut kexts = std::fs::read_dir(guest)
-        .map_err(|error| AppError::Task(format!("cannot list guest kexts: {error}")))?
+        .map_err(|error| {
+            AppError::Task(tr.format_args(
+                "vm-kexts-list",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.to_string()),
+                )])),
+            ))
+        })?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.is_dir() && path.extension().is_some_and(|ext| ext == "kext"))
@@ -597,7 +642,13 @@ pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -
 /// Uses the bundled reims-util to create OpenCore/OVMF for the VM, then the
 /// bundled qemu-img to make its thin system disk. Mirrors upstream
 /// install-ctl.sh: CI only compiles tools, the launcher does setup work.
-pub(crate) fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> AppResult<()> {
+pub(crate) fn provision_vm(
+    root: &Path,
+    engine_id: &str,
+    config: &VmConfig,
+    locale: crate::i18n::Locale,
+) -> AppResult<()> {
+    let tr = crate::i18n::Translator::new(locale);
     let bundle = reims_engine_mgr::engine_dir(root, engine_id);
     let vm_dir = reims_engine_mgr::vm_dir(root, &config.name);
     let util = tool(root, engine_id, Tool::ReimsUtil);
@@ -608,16 +659,25 @@ pub(crate) fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> A
             .current_dir(&vm_dir)
             .args(["opencore", "-o", "OpenCore.qcow2"]);
         let guest = bundle.join("firmware").join("guest");
-        for kext in kexts_in_order(&guest)? {
+        for kext in kexts_in_order(&guest, &tr)? {
             command.arg("--add-kext").arg(kext);
         }
-        let output = command
-            .output()
-            .map_err(|error| AppError::Task(format!("cannot run reims-util: {error}")))?;
+        let output = command.output().map_err(|error| {
+            AppError::Task(tr.format_args(
+                "inst-cannot-run-util",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.to_string()),
+                )])),
+            ))
+        })?;
         if !output.status.success() {
-            return Err(AppError::Task(format!(
-                "reims-util opencore failed: {}",
-                output::stderr(&output)
+            return Err(AppError::Task(tr.format_args(
+                "vm-util-opencore-failed",
+                Some(&crate::i18n::make_args([(
+                    "detail",
+                    crate::i18n::owned_arg(output::stderr(&output)),
+                )])),
             )));
         }
         // The adapter resolves OVMF_CODE.fd inside the engine bundle.
@@ -631,8 +691,12 @@ pub(crate) fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> A
         for name in ["OpenCore.qcow2", "OVMF_VARS.fd"] {
             let source = bundle.join("firmware").join(name);
             if !source.is_file() {
-                return Err(AppError::Invalid(format!(
-                    "engine bundle is missing firmware/{name}"
+                return Err(AppError::Invalid(tr.format_args(
+                    "vm-firmware-missing",
+                    Some(&crate::i18n::make_args([(
+                        "name",
+                        crate::i18n::str_arg(name),
+                    )])),
                 )));
             }
             // Reprovisioning an existing VM (engine switch) must not reset
@@ -660,11 +724,22 @@ pub(crate) fn provision_vm(root: &Path, engine_id: &str, config: &VmConfig) -> A
             .arg(&disk)
             .arg(constants::SYSTEM_DISK_SIZE)
             .output()
-            .map_err(|error| AppError::Task(format!("cannot create system disk: {error}")))?;
+            .map_err(|error| {
+                AppError::Task(tr.format_args(
+                    "vm-disk-create-run",
+                    Some(&crate::i18n::make_args([(
+                        "error",
+                        crate::i18n::owned_arg(error.to_string()),
+                    )])),
+                ))
+            })?;
         if !output.status.success() {
-            return Err(AppError::Task(format!(
-                "cannot create system disk: {}",
-                output::stderr(&output)
+            return Err(AppError::Task(tr.format_args(
+                "vm-disk-create-failed",
+                Some(&crate::i18n::make_args([(
+                    "detail",
+                    crate::i18n::owned_arg(output::stderr(&output)),
+                )])),
             )));
         }
     } else {

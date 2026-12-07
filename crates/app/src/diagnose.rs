@@ -41,10 +41,10 @@ use std::path::Path;
 pub(crate) fn run_doctor(studio: &mut Studio) -> Task<Message> {
     studio.pending_action = Some(Job::start(ActionKind::Doctor));
     studio.doctor.busy = true;
-    studio.status = Notice::info("Checking this PC...");
+    studio.status = Notice::info(studio.locale.tr("doctor-checking"));
     studio.toasts.busy(
-        "Checking this PC",
-        Some(String::from("Probing the host, GPU and installed tools")),
+        studio.locale.tr("act-checking-title"),
+        Some(studio.locale.tr("act-checking-desc")),
     );
     let root = studio.portable_root.clone();
     let ram = studio.form.ram.clone();
@@ -92,11 +92,9 @@ pub(crate) fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, Strin
             studio.metrics.cpu_logical = diagnosis.logical_cpus;
             studio.metrics.cpu_physical = diagnosis.physical_cpus;
             studio.metrics.screen_native = diagnosis.screen_resolution;
-            studio
-                .logs
-                .push("Pre-Flight checks completed with host probes");
+            studio.logs.push(studio.locale.tr("act-doctor-done-log"));
             finish_action(studio, ActionKind::Doctor, ActionResult::Succeeded);
-            studio.status = Notice::info("Host checks complete. Review the results below.");
+            studio.status = Notice::info(studio.locale.tr("act-doctor-complete"));
         }
         Err(error) => {
             studio.doctor.report = None;
@@ -218,6 +216,9 @@ pub(crate) fn diagnose(root: &Path, ram: &str) -> Diagnosis {
             .iter_mut()
             .find(|finding| finding.code == "gpu")
     {
+        if gpu.gpus.is_empty() {
+            finding.variant = "icd-none";
+        }
         finding.message = if gpu.gpus.is_empty() {
             String::from("The ICD probe found no physical GPU.")
         } else {
@@ -247,6 +248,8 @@ pub(crate) fn diagnose(root: &Path, ram: &str) -> Diagnosis {
         finding.message.push_str(" It belongs to group ");
         finding.message.push_str(group);
         finding.message.push('.');
+        finding.variant = "group";
+        finding.params = vec![(String::from("group"), group.clone())];
     }
     report.findings.push(Finding {
         code: "engine",
@@ -254,6 +257,11 @@ pub(crate) fn diagnose(root: &Path, ram: &str) -> Diagnosis {
             Level::Ok
         } else {
             Level::Warning
+        },
+        variant: if engine.is_ok() { "" } else { "not-ready" },
+        params: match &engine {
+            Ok(value) => vec![(String::from("id"), value.engine_id.clone())],
+            Err(error) => vec![(String::from("error"), error.clone())],
         },
         message: match &engine {
             Ok(value) => format!("Engine bundle {} is usable.", value.engine_id),
@@ -265,10 +273,13 @@ pub(crate) fn diagnose(root: &Path, ram: &str) -> Diagnosis {
             report.findings.push(Finding {
                 code: "qemu",
                 level: Level::Ok,
+                variant: "",
+                params: vec![(String::from("version"), version.clone())],
                 message: format!("{version} from the installed bundle."),
             });
         }
         let util = tool(root, engine_id, Tool::ReimsUtil);
+        let util_version = tool_version(&util);
         report.findings.push(Finding {
             code: "reims-util",
             level: if util.is_file() {
@@ -276,7 +287,16 @@ pub(crate) fn diagnose(root: &Path, ram: &str) -> Diagnosis {
             } else {
                 Level::Warning
             },
-            message: tool_version(&util).unwrap_or_else(|| {
+            variant: match &util_version {
+                Some(_) => "",
+                None if util.is_file() => "no-answer",
+                None => "missing",
+            },
+            params: match &util_version {
+                Some(version) => vec![(String::from("version"), version.clone())],
+                None => Vec::new(),
+            },
+            message: util_version.unwrap_or_else(|| {
                 if util.is_file() {
                     String::from("Bundled, but --version did not answer.")
                 } else {
@@ -296,6 +316,8 @@ pub(crate) fn diagnose(root: &Path, ram: &str) -> Diagnosis {
         } else {
             Level::Warning
         },
+        variant: "",
+        params: Vec::new(),
         message: if ambrosia.is_file() {
             String::from("arm64 firmware is cached; arm64 VMs start offline.")
         } else {
@@ -306,6 +328,11 @@ pub(crate) fn diagnose(root: &Path, ram: &str) -> Diagnosis {
         report.findings.push(Finding {
             code: "vm-memory",
             level: Level::Warning,
+            variant: "",
+            params: vec![
+                (String::from("ram"), ram.to_owned()),
+                (String::from("default"), DEFAULT_RAM_MIB.to_string()),
+            ],
             message: format!(
                 "VM memory '{ram}' is not a number; advice assumes {DEFAULT_RAM_MIB} MiB."
             ),
@@ -342,8 +369,12 @@ pub(crate) fn warning_signature(report: &PreflightReport) -> Option<String> {
 
 /// Runs an elevated fix off the UI thread. The UAC/pkexec prompt can wait for
 /// the user indefinitely; blocking `update()` on it froze the whole app.
-pub(crate) fn apply_fix_task(fix: host_setup::HostFix) -> Task<Message> {
-    let label = fix.title.clone();
+pub(crate) fn apply_fix_task(
+    fix: host_setup::HostFix,
+    tr: &crate::i18n::Translator,
+) -> Task<Message> {
+    let label = crate::ui::doctor::localized_fix_title(&fix, tr);
+    let code = fix.code.to_owned();
     let restart = fix.restart;
     let os = HostOs::current();
     Task::perform(
@@ -355,6 +386,7 @@ pub(crate) fn apply_fix_task(fix: host_setup::HostFix) -> Task<Message> {
         },
         move |result| Message::FixApplied {
             label: label.clone(),
+            code: code.clone(),
             result,
             restart,
         },
@@ -371,20 +403,22 @@ pub(crate) fn apply_doctor_fix(studio: &mut Studio, code: &str) -> Task<Message>
         .cloned();
     if let Some(fix) = fix {
         studio.doctor.fix_busy = true;
-        studio.status = Notice::info(format!(
-            "Applying {} — your OS will ask for administrator rights.",
-            fix.title
+        studio.status = Notice::info(studio.locale.tr_args(
+            "act-applying-fix-elevation",
+            &crate::i18n::make_args([(
+                "title",
+                crate::i18n::owned_arg(crate::ui::doctor::localized_fix_title(
+                    &fix,
+                    &studio.locale.translator,
+                )),
+            )]),
         ));
-        return apply_fix_task(fix);
+        return apply_fix_task(fix, &studio.locale.translator);
     }
     studio.status = match code {
-        "virtualization" => Notice::warning(
-            "Enable VT-x or AMD-V in the PC's firmware (BIOS/UEFI) setup, save and restart. This cannot be changed from Windows.",
-        ),
-        "vulkan" => Notice::warning(
-            "Install your GPU driver's Vulkan runtime (or the Vulkan SDK tools for diagnostics). A GPU is required for the guest's window.",
-        ),
-        _ => Notice::info("This finding has no automatic fix; follow its description."),
+        "virtualization" => Notice::warning(studio.locale.tr("act-no-autofix-virtualization")),
+        "vulkan" => Notice::warning(studio.locale.tr("act-no-autofix-vulkan")),
+        _ => Notice::info(studio.locale.tr("act-no-autofix-generic")),
     };
     Task::none()
 }
@@ -399,7 +433,10 @@ pub(crate) fn apply_post_install(studio: &mut Studio) -> AppResult<()> {
         let network = CtlClient::for_studio(studio)
             .and_then(|client| client.run(&["set", &studio.vm_name, "--network", "true"]));
         if let Err(error) = network {
-            studio.push_log(format!("guest network not restored: {error}"));
+            studio.push_log(studio.locale.tr_args(
+                "act-guest-network-not-restored",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
+            ));
         }
     }
     Ok(())

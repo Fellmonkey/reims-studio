@@ -37,11 +37,14 @@ use crate::{Message, Studio};
 )]
 pub(crate) enum TrayItem {
     /// Show/focus the launcher window.
-    Open,
+    Open {
+        /// Menu label, in the locale active when the model was built.
+        label: String,
+    },
     /// The single VM lifecycle action for the current VM state.
     VmAction {
-        /// Menu label, e.g. `Start VM`.
-        label: &'static str,
+        /// Menu label, e.g. `Start VM`, in the active locale.
+        label: String,
         /// Whether the action may run now (a suspend/resume migration in
         /// flight disables it).
         enabled: bool,
@@ -51,7 +54,10 @@ pub(crate) enum TrayItem {
     /// Visual separator between the VM action and Quit.
     Separator,
     /// Quit the launcher for real.
-    Quit,
+    Quit {
+        /// Menu label, in the active locale.
+        label: String,
+    },
 }
 
 /// A tray interaction, translated to an existing `Message` by
@@ -75,38 +81,43 @@ pub(crate) enum TrayEvent {
 /// Start. Any suspend/resume migration in flight (`suspend_busy`)
 /// disables the action.
 pub(crate) fn tray_menu_model(studio: &Studio) -> Vec<TrayItem> {
+    let tr = &studio.locale;
     let vm_action = if studio.suspend.info.is_some() {
         TrayItem::VmAction {
-            label: "Resume VM",
+            label: tr.tr("act-resume-vm"),
             enabled: !studio.suspend.busy,
             message: Message::ResumeVm,
         }
     } else if studio.vm.launched {
         if studio.suspend.supported {
             TrayItem::VmAction {
-                label: "Suspend VM",
+                label: tr.tr("act-suspend-vm"),
                 enabled: !studio.suspend.busy,
                 message: Message::SuspendVm,
             }
         } else {
             TrayItem::VmAction {
-                label: "Stop VM",
+                label: tr.tr("act-stop-vm"),
                 enabled: !studio.suspend.busy,
                 message: Message::StopVm,
             }
         }
     } else {
         TrayItem::VmAction {
-            label: "Start VM",
+            label: tr.tr("act-start-vm"),
             enabled: !studio.suspend.busy,
             message: Message::StartVm,
         }
     };
     vec![
-        TrayItem::Open,
+        TrayItem::Open {
+            label: tr.tr("tray-open"),
+        },
         vm_action,
         TrayItem::Separator,
-        TrayItem::Quit,
+        TrayItem::Quit {
+            label: tr.tr("tray-quit"),
+        },
     ]
 }
 
@@ -116,14 +127,22 @@ pub(crate) fn tray_menu_signature(items: &[TrayItem]) -> String {
     let mut signature = String::new();
     for item in items {
         match item {
-            TrayItem::Open => signature.push_str("open\n"),
+            TrayItem::Open { label } => {
+                signature.push_str("open:");
+                signature.push_str(label);
+                signature.push('\n');
+            }
             TrayItem::VmAction { label, enabled, .. } => {
                 signature.push_str("vm:");
                 signature.push_str(label);
                 signature.push_str(if *enabled { ":on\n" } else { ":off\n" });
             }
             TrayItem::Separator => signature.push_str("separator\n"),
-            TrayItem::Quit => signature.push_str("quit\n"),
+            TrayItem::Quit { label } => {
+                signature.push_str("quit:");
+                signature.push_str(label);
+                signature.push('\n');
+            }
         }
     }
     signature
@@ -223,22 +242,17 @@ mod platform {
         let menu = muda::Menu::new();
         for item in items {
             match item {
-                TrayItem::Open => {
-                    let _ = menu.append(&muda::MenuItem::with_id(
-                        ID_OPEN,
-                        "Open Reims Studio",
-                        true,
-                        None,
-                    ));
+                TrayItem::Open { label } => {
+                    let _ = menu.append(&muda::MenuItem::with_id(ID_OPEN, label, true, None));
                 }
                 TrayItem::VmAction { label, enabled, .. } => {
-                    let _ = menu.append(&muda::MenuItem::with_id(ID_VM, *label, *enabled, None));
+                    let _ = menu.append(&muda::MenuItem::with_id(ID_VM, label, *enabled, None));
                 }
                 TrayItem::Separator => {
                     let _ = menu.append(&muda::PredefinedMenuItem::separator());
                 }
-                TrayItem::Quit => {
-                    let _ = menu.append(&muda::MenuItem::with_id(ID_QUIT, "Quit", true, None));
+                TrayItem::Quit { label } => {
+                    let _ = menu.append(&muda::MenuItem::with_id(ID_QUIT, label, true, None));
                 }
             }
         }
@@ -420,12 +434,12 @@ mod platform {
             self.items
                 .iter()
                 .map(|item| match item {
-                    TrayItem::Open => self.standard("Open Reims Studio", true, TrayEvent::Open),
+                    TrayItem::Open { label } => self.standard(label, true, TrayEvent::Open),
                     TrayItem::VmAction { label, enabled, .. } => {
                         self.standard(label, *enabled, TrayEvent::VmAction)
                     }
                     TrayItem::Separator => ksni::MenuItem::Separator,
-                    TrayItem::Quit => self.standard("Quit", true, TrayEvent::Quit),
+                    TrayItem::Quit { label } => self.standard(label, true, TrayEvent::Quit),
                 })
                 .collect()
         }
@@ -529,13 +543,13 @@ mod tests {
     use crate::tray::tray_menu_signature;
 
     /// The single VM action of a model, with its label/enabled/message.
-    fn vm_action(items: &[TrayItem]) -> (&'static str, bool, &Message) {
+    fn vm_action(items: &[TrayItem]) -> (String, bool, &Message) {
         match items.get(1) {
             Some(TrayItem::VmAction {
                 label,
                 enabled,
                 message,
-            }) => (label, *enabled, message),
+            }) => (label.clone(), *enabled, message),
             other => panic!("expected a VM action at index 1, got {other:?}"),
         }
     }
@@ -543,14 +557,15 @@ mod tests {
     /// The fixed frame around the VM action: Open, action, separator, Quit.
     fn assert_frame(items: &[TrayItem]) {
         assert_eq!(items.len(), 4, "{items:?}");
-        assert!(matches!(items.first(), Some(TrayItem::Open)));
+        assert!(matches!(items.first(), Some(TrayItem::Open { .. })));
         assert!(matches!(items.get(2), Some(TrayItem::Separator)));
-        assert!(matches!(items.get(3), Some(TrayItem::Quit)));
+        assert!(matches!(items.get(3), Some(TrayItem::Quit { .. })));
     }
 
     #[test]
     fn tray_menu_model_stopped_vm_offers_start_vm() {
-        let (_directory, studio) = test_studio();
+        let (_directory, mut studio) = test_studio();
+        studio.locale.set_explicit(crate::i18n::Locale::ENGLISH);
         let items = tray_menu_model(&studio);
         assert_frame(&items);
         let (label, enabled, message) = vm_action(&items);

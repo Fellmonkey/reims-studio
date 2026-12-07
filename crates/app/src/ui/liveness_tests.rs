@@ -46,7 +46,14 @@ fn a_live_qemu_keeps_the_running_badge_for_the_whole_session() {
     // two seconds and turned a running VM into "stopped" on the first one.
     tick(&mut studio, 40);
     assert!(studio.vm.launched);
-    assert_eq!(dashboard::state(&studio).0, "running");
+    assert_eq!(
+        dashboard::state(
+            &studio,
+            &crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH)
+        )
+        .0,
+        "running"
+    );
     let actions = dashboard::actions(&studio);
     assert!(actions.stop && actions.status);
     assert!(!actions.start && !actions.snapshot);
@@ -59,18 +66,39 @@ fn a_single_missed_probe_does_not_flip_the_badge() {
     start_vm(&mut studio);
     studio.vm.liveness_override = Some(true);
     tick(&mut studio, 8);
-    assert_eq!(dashboard::state(&studio).0, "running");
+    assert_eq!(
+        dashboard::state(
+            &studio,
+            &crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH)
+        )
+        .0,
+        "running"
+    );
 
     // One failed check after the grace period is a probe hiccup, not a crash.
     studio.vm.liveness_override = Some(false);
     tick(&mut studio, 8);
     assert!(studio.vm.launched, "first miss must not stop the VM");
-    assert_eq!(dashboard::state(&studio).0, "running");
+    assert_eq!(
+        dashboard::state(
+            &studio,
+            &crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH)
+        )
+        .0,
+        "running"
+    );
 
     // The next consecutive miss is the real "QEMU is gone" signal.
     tick(&mut studio, 8);
     assert!(!studio.vm.launched);
-    assert_eq!(dashboard::state(&studio).0, "stopped");
+    assert_eq!(
+        dashboard::state(
+            &studio,
+            &crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH)
+        )
+        .0,
+        "stopped"
+    );
     let actions = dashboard::actions(&studio);
     assert!(actions.start && actions.snapshot);
     assert!(!actions.stop && !actions.status);

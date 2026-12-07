@@ -30,6 +30,7 @@ mod gpu_probe;
 mod host_facts;
 mod host_setup;
 mod http;
+pub mod i18n;
 mod installer;
 mod output;
 mod pipe_proto;
@@ -118,7 +119,13 @@ mod provision_tests {
         std::fs::write(vm_dir.join("disk.qcow2"), b"installed-system").expect("disk");
         std::fs::write(vm_dir.join("OVMF_VARS.fd"), b"vm-vars").expect("vm vars");
 
-        provision_vm(&root, "win64-test-1", &VmConfig::new("testvm")).expect("provision");
+        provision_vm(
+            &root,
+            "win64-test-1",
+            &VmConfig::new("testvm"),
+            crate::i18n::Locale::ENGLISH,
+        )
+        .expect("provision");
 
         assert_eq!(
             std::fs::read(vm_dir.join("disk.qcow2")).expect("disk"),
@@ -138,7 +145,13 @@ mod provision_tests {
 
         // create_vm makes the VM directory before provisioning; mirror that.
         std::fs::create_dir_all(root.join("vms").join("freshvm")).expect("fresh vm dir");
-        provision_vm(&root, "win64-test-1", &VmConfig::new("freshvm")).expect("provision");
+        provision_vm(
+            &root,
+            "win64-test-1",
+            &VmConfig::new("freshvm"),
+            crate::i18n::Locale::ENGLISH,
+        )
+        .expect("provision");
         assert!(
             root.join("vms").join("freshvm").join("disk.qcow2").exists(),
             "a fresh VM still gets a system disk"

@@ -7,25 +7,32 @@
 use reims_platform::{Level, PreflightReport};
 
 use crate::InstallerState;
+use crate::i18n::Translator;
 use crate::ui::element::Ui;
 use crate::ui::theme::Tone;
 use crate::ui::widgets;
 
 /// Dashboard verdict and its tone; blockers outrank warnings.
-pub(crate) fn verdict(report: Option<&PreflightReport>) -> (String, Tone) {
+pub(crate) fn verdict(report: Option<&PreflightReport>, tr: &Translator) -> (String, Tone) {
+    let count = |key: &str, value: usize| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                "count",
+                crate::i18n::num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
+            )])),
+        )
+    };
     let Some(report) = report else {
-        return (String::from("checks not run"), Tone::Warning);
+        return (tr.format("verdict-not-run"), Tone::Warning);
     };
     let (blockers, warnings, _) = report.counts();
     if blockers > 0 {
-        (format!("host has {blockers} blocker(s)"), Tone::Error)
+        (count("verdict-blockers", blockers), Tone::Error)
     } else if warnings > 0 {
-        (
-            format!("host ready with {warnings} warning(s)"),
-            Tone::Warning,
-        )
+        (count("verdict-ready-warnings", warnings), Tone::Warning)
     } else {
-        (String::from("host ready"), Tone::Success)
+        (tr.format("verdict-ready"), Tone::Success)
     }
 }
 
@@ -35,12 +42,21 @@ pub(crate) fn bytes(bytes: u64) -> String {
 }
 
 /// Badge text and tone for the installer state, in the dashboard wording.
-pub(crate) fn badge_for(installer: &InstallerState) -> (String, Tone) {
+pub(crate) fn badge_for(installer: &InstallerState, tr: &Translator) -> (String, Tone) {
     match installer {
-        InstallerState::Ready => (String::from("Installer attached"), Tone::Success),
-        InstallerState::Failed(error) => (format!("Installer: {error}"), Tone::Error),
+        InstallerState::Ready => (tr.format("install-badge-attached"), Tone::Success),
+        InstallerState::Failed(error) => (
+            tr.format_args(
+                "installer-badge-failed",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.clone()),
+                )])),
+            ),
+            Tone::Error,
+        ),
         InstallerState::Downloading(message) => (message.clone(), Tone::Warning),
-        InstallerState::Idle => (String::from("Installer not prepared"), Tone::Warning),
+        InstallerState::Idle => (tr.format("installer-badge-idle"), Tone::Warning),
     }
 }
 
@@ -89,6 +105,8 @@ mod tests {
                 .map(|(index, level)| Finding {
                     code: "test",
                     level: *level,
+                    variant: "",
+                    params: Vec::new(),
                     message: format!("finding {index}"),
                 })
                 .collect(),
@@ -100,18 +118,19 @@ mod tests {
 
     #[test]
     fn blockers_outrank_warnings_and_success_needs_a_clean_report() {
-        assert_eq!(verdict(None).0, "checks not run");
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        assert_eq!(verdict(None, &tr).0, "checks not run");
         assert_eq!(
-            verdict(Some(&report(&[]))),
+            verdict(Some(&report(&[])), &tr),
             (String::from("host ready"), Tone::Success)
         );
         assert_eq!(
-            verdict(Some(&report(&[Level::Ok, Level::Warning]))),
-            (String::from("host ready with 1 warning(s)"), Tone::Warning)
+            verdict(Some(&report(&[Level::Ok, Level::Warning])), &tr),
+            (String::from("host ready with 1 warning"), Tone::Warning)
         );
         assert_eq!(
-            verdict(Some(&report(&[Level::Warning, Level::Blocker]))),
-            (String::from("host has 1 blocker(s)"), Tone::Error)
+            verdict(Some(&report(&[Level::Warning, Level::Blocker])), &tr),
+            (String::from("host has 1 blocker"), Tone::Error)
         );
     }
 
@@ -133,20 +152,21 @@ mod tests {
 
     #[test]
     fn every_installer_state_has_a_badge() {
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
         assert_eq!(
-            badge_for(&InstallerState::Ready),
+            badge_for(&InstallerState::Ready, &tr),
             (String::from("Installer attached"), Tone::Success)
         );
         assert_eq!(
-            badge_for(&InstallerState::Idle),
+            badge_for(&InstallerState::Idle, &tr),
             (String::from("Installer not prepared"), Tone::Warning)
         );
         assert_eq!(
-            badge_for(&InstallerState::Downloading(String::from("Fetching"))),
+            badge_for(&InstallerState::Downloading(String::from("Fetching")), &tr),
             (String::from("Fetching"), Tone::Warning)
         );
         assert_eq!(
-            badge_for(&InstallerState::Failed(String::from("bad image"))),
+            badge_for(&InstallerState::Failed(String::from("bad image")), &tr),
             (String::from("Installer: bad image"), Tone::Error)
         );
     }

@@ -32,10 +32,16 @@ pub(crate) fn set_portable_env(command: &mut Command, root: &Path) {
 pub struct HostFix {
     /// Doctor finding this fix belongs to.
     pub code: &'static str,
-    /// Short name shown in the UI.
+    /// Short name shown in the UI (English; the UI re-renders it from
+    /// `code`/`variant`/`params` when a translation exists).
     pub title: String,
     /// Why the fix matters, and what happens after it.
     pub detail: String,
+    /// Detail sub-variant (the WHPX fix reads differently once enabled),
+    /// or empty when code alone identifies the text.
+    pub variant: &'static str,
+    /// Interpolation values for the localized detail rendering.
+    pub params: Vec<(String, String)>,
     /// Command run with elevated privileges.
     pub command: String,
     /// Whether the desired state is already present.
@@ -84,6 +90,8 @@ fn whpx_fix() -> HostFix {
         } else {
             String::from("Windows will ask for administrator rights; restart after enabling.")
         },
+        variant: if done { "done" } else { "pending" },
+        params: Vec::new(),
         command,
         done,
         restart: true,
@@ -126,6 +134,8 @@ fn linux_fixes_for(memory_mib: u64, state: &LinuxState) -> Vec<HostFix> {
         detail: String::from(
             "The guest's memory reaches the GPU through /dev/udmabuf; without it the guest can crash at 4K.",
         ),
+        variant: "",
+        params: Vec::new(),
         command: String::from(
             "modprobe udmabuf && printf 'udmabuf\\n' > /etc/modules-load.d/reims-studio.conf",
         ),
@@ -138,6 +148,8 @@ fn linux_fixes_for(memory_mib: u64, state: &LinuxState) -> Vec<HostFix> {
             code: "kvm",
             title: String::from("Add this user to kvm"),
             detail: String::from("Log in again after this change for /dev/kvm access."),
+            variant: "",
+            params: Vec::new(),
             command: String::from("usermod -aG kvm \"$USER\""),
             done: false,
             restart: false,
@@ -153,6 +165,11 @@ fn linux_fixes_for(memory_mib: u64, state: &LinuxState) -> Vec<HostFix> {
             detail: format!(
                 "Current {maps}, want at least {want}: on an NVIDIA GPU the guest's views are otherwise copied."
             ),
+            variant: "",
+            params: vec![
+                (String::from("current"), maps.to_string()),
+                (String::from("want"), want.to_string()),
+            ],
             command: format!(
                 "sysctl -w vm.max_map_count={raise} && printf 'vm.max_map_count={raise}\\n' > /etc/sysctl.d/99-reims-studio.conf"
             ),
@@ -169,6 +186,8 @@ fn linux_fixes_for(memory_mib: u64, state: &LinuxState) -> Vec<HostFix> {
             detail: format!(
                 "min_ttl_ms is {min_ttl}: the kernel can kill QEMU with RAM still free. 0 turns the guard off."
             ),
+            variant: "",
+            params: vec![(String::from("value"), min_ttl.to_string())],
             command: format!(
                 "printf 0 > {MIN_TTL_FILE} && printf '{MIN_TTL_TMPFILES}\\n' > /etc/tmpfiles.d/reims-studio-min-ttl.conf"
             ),
@@ -184,6 +203,8 @@ fn linux_fixes_for(memory_mib: u64, state: &LinuxState) -> Vec<HostFix> {
             detail: String::from(
                 "Lets QEMU open the host's USB devices without root; relog or replug applies it.",
             ),
+            variant: "",
+            params: Vec::new(),
             command: format!(
                 "printf '# reims-studio: USB devices for VMs\\n%s\\n' '{UDEV_RULE}' > {UDEV_FILE} && udevadm control --reload && udevadm trigger --subsystem-match=usb"
             ),
@@ -213,6 +234,8 @@ pub fn restart_host(os: HostOs) -> Result<(), String> {
         code: "restart",
         title: String::from("Restart PC"),
         detail: String::from("Restart so the new host settings take effect."),
+        variant: "",
+        params: Vec::new(),
         command,
         done: false,
         restart: false,

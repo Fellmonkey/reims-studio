@@ -41,18 +41,30 @@ pub(super) fn on_update_check_finished(
     match result {
         Ok(Some(candidate)) => {
             if update_check::is_dismissed(&candidate, studio.update.dismissed_version.as_deref()) {
-                studio.push_log(format!(
-                    "update v{} was dismissed; staying quiet",
-                    candidate.version
+                studio.push_log(studio.locale.tr_args(
+                    "act-update-dismissed-log",
+                    &crate::i18n::make_args([(
+                        "version",
+                        crate::i18n::str_arg(&candidate.version),
+                    )]),
                 ));
             } else if studio.update.state.is_checkable() {
-                studio.push_log(format!("update available: v{}", candidate.version));
+                studio.push_log(studio.locale.tr_args(
+                    "act-update-available-log",
+                    &crate::i18n::make_args([(
+                        "version",
+                        crate::i18n::str_arg(&candidate.version),
+                    )]),
+                ));
                 studio.update.state = UpdateState::Available { candidate };
                 studio.update.card_open = false;
             }
         }
-        Ok(None) => studio.push_log("update check: no newer release for this system"),
-        Err(error) => studio.push_log(format!("update check failed: {error}")),
+        Ok(None) => studio.push_log(studio.locale.tr("act-update-check-none-log")),
+        Err(error) => studio.push_log(studio.locale.tr_args(
+            "act-update-check-failed-log",
+            &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+        )),
     }
     Task::none()
 }
@@ -77,7 +89,10 @@ pub(super) fn on_download_update(studio: &mut Studio) -> Task<Message> {
         candidate: candidate.clone(),
     };
     studio.update.card_open = true;
-    studio.push_log(format!("downloading update v{}", candidate.version));
+    studio.push_log(studio.locale.tr_args(
+        "act-downloading-update-log",
+        &crate::i18n::make_args([("version", crate::i18n::str_arg(&candidate.version))]),
+    ));
     let cache_dir = update_check::cache_update_dir(&studio.portable_root);
     let downloaded = studio.update.downloaded.clone();
     let total = studio.update.total.clone();
@@ -112,23 +127,25 @@ pub(super) fn on_update_download_finished(
         Ok(path) => {
             let Some(candidate) = candidate else {
                 studio.update.state = UpdateState::Failed {
-                    message: String::from("update download finished without a candidate"),
+                    message: studio.locale.tr("act-update-no-candidate"),
                     candidate: None,
                 };
                 studio.update.card_open = true;
                 return Task::none();
             };
-            studio.push_log(format!(
-                "update v{} downloaded and verified: {}",
-                candidate.version,
-                path.display()
+            studio.push_log(studio.locale.tr_args(
+                "act-update-downloaded-log",
+                &crate::i18n::make_args([
+                    ("version", crate::i18n::str_arg(&candidate.version)),
+                    ("path", crate::i18n::owned_arg(path.display().to_string())),
+                ]),
             ));
             studio.update.state = UpdateState::Ready { candidate, path };
             studio.update.card_open = true;
-            studio.status = Notice::success("Update downloaded and verified.");
+            studio.status = Notice::success(studio.locale.tr("act-update-downloaded-status"));
         }
         Err(error) if error == update_check::CANCELLED_MESSAGE => {
-            studio.push_log("update download cancelled");
+            studio.push_log(studio.locale.tr("act-update-cancelled-log"));
             studio.update.downloaded.store(0, Ordering::Relaxed);
             studio.update.state = candidate.map_or(UpdateState::Idle, |candidate| {
                 UpdateState::Available { candidate }
@@ -136,8 +153,14 @@ pub(super) fn on_update_download_finished(
             studio.update.card_open = true;
         }
         Err(error) => {
-            studio.push_log(format!("update download failed: {error}"));
-            studio.status = Notice::error(format!("Update download failed: {error}"));
+            studio.push_log(studio.locale.tr_args(
+                "act-update-download-failed-log",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+            ));
+            studio.status = Notice::error(studio.locale.tr_args(
+                "act-update-download-failed-status",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+            ));
             studio.update.state = UpdateState::Failed {
                 message: error,
                 candidate,
@@ -159,16 +182,25 @@ pub(super) fn on_install_update(studio: &mut Studio) -> Task<Message> {
     let cache_dir = update_check::cache_update_dir(&studio.portable_root);
     match update_check::prepare_install(&path, &cache_dir) {
         Ok(script) => {
-            studio.push_log(format!(
-                "update staged ({}); restarting to install",
-                script.display()
+            studio.push_log(studio.locale.tr_args(
+                "act-update-staged-log",
+                &crate::i18n::make_args([(
+                    "script",
+                    crate::i18n::owned_arg(script.display().to_string()),
+                )]),
             ));
             studio.update.state = UpdateState::Idle;
             Task::done(Message::Exit)
         }
         Err(error) => {
-            studio.push_log(format!("update install failed: {error}"));
-            studio.status = Notice::error(format!("Update install failed: {error}"));
+            studio.push_log(studio.locale.tr_args(
+                "act-update-install-failed-log",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+            ));
+            studio.status = Notice::error(studio.locale.tr_args(
+                "act-update-install-failed-status",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+            ));
             studio.update.state = UpdateState::Failed {
                 message: error,
                 candidate,
@@ -213,13 +245,17 @@ pub(super) fn on_set_autoupdate(studio: &mut Studio, enabled: bool) -> Task<Mess
     let prefs = current_ui_prefs(studio);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         Ok(()) => {
-            studio.status = Notice::success(format!(
-                "Automatic update checks {}.",
-                if enabled { "on" } else { "off" }
-            ));
+            studio.status = Notice::success(studio.locale.tr(if enabled {
+                "act-autoupdate-on"
+            } else {
+                "act-autoupdate-off"
+            }));
         }
         Err(error) => {
-            studio.status = Notice::error(format!("Update-check setting not saved: {error}"));
+            studio.status = Notice::error(studio.locale.tr_args(
+                "act-autoupdate-not-saved",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+            ));
         }
     }
     Task::none()

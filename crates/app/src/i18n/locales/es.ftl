@@ -1,0 +1,1081 @@
+# Reims Studio — español.
+# Mismo conjunto de claves que en.ftl (la prueba de integridad lo exige).
+
+# --- App chrome ---
+
+nav-exit = Salir
+nav-exit-tooltip = Cerrar Reims Studio
+page-setup = Configuración
+page-dashboard = Máquina virtual
+page-engine = Motor
+page-settings = Ajustes
+page-about = Acerca de
+action-kind-doctor = Comprobación del equipo
+action-kind-catalog = Actualización del catálogo
+action-kind-install = Instalación del motor
+action-kind-vm = Creación de la VM
+action-kind-launch = Arranque de la VM
+
+# --- Setup wizard frame ---
+
+setup-title = Configurar Reims Studio
+setup-subtitle = VM portátil con macOS
+setup-step-of = Paso { $current } de { $total }
+step-welcome = Bienvenido
+step-doctor = Comprobar este equipo
+step-engine = Elegir un motor
+step-configure = Configurar el sistema invitado
+step-install = Instalar macOS
+rail-done = Hecho
+rail-in-progress = En curso
+rail-pending = Pendiente
+action-back = Atrás
+action-run-checks = Ejecutar comprobaciones
+action-continue = Continuar
+action-create-vm = Crear VM y continuar
+action-continue-installer = Continuar al instalador de macOS
+action-open-dashboard = Abrir el panel
+
+continue-doctor-running = Las comprobaciones del equipo aún están en curso.
+continue-doctor-first = Ejecuta primero las comprobaciones del equipo.
+continue-doctor-blockers = Corrige primero los problemas bloqueantes.
+continue-doctor-ack = Confirma los hallazgos de advertencia para continuar.
+continue-engine-first = Descarga e instala primero el motor seleccionado.
+continue-vm-creating = Creando la VM…
+continue-guest-settings = Termina los ajustes del sistema invitado antes de continuar.
+continue-installer-preparing = Preparando el instalador de macOS…
+continue-vm-starting = Arrancando la máquina virtual…
+continue-installer-failed = El instalador falló. Pulsa Reintentar instalador para intentarlo de nuevo.
+continue-qemu-waiting = Esperando a que arranque QEMU…
+continue-vm-failed = La VM no arrancó. Pulsa Iniciar VM para intentarlo de nuevo.
+
+# --- Welcome step and the language picker ---
+
+welcome-title = Bienvenido a Reims Studio
+welcome-greeting = ¡Hola!
+welcome-body-lead = Ejecuta macOS Tahoe en Windows y Linux sin compilar nada.
+welcome-body-detail = El lanzador comprueba tu equipo, descarga un motor verificado, adjunta el instalador de macOS y arranca la VM. La única descarga que debes hacer tú es macOS en sí.
+welcome-body-note = No se descarga nada hasta que elijas un motor.
+language-title = Idioma
+language-subtitle = Elige un idioma. Puedes cambiarlo luego en los Ajustes.
+language-search-placeholder = Buscar idiomas…
+language-system = Sistema
+language-follow-system = Idioma del sistema
+language-system-unsupported = Tu idioma del sistema ({ $tag }) aún no está disponible.
+language-no-match = Ningún idioma coincide con «{ $query }».
+language-saved = Idioma actualizado.
+language-not-saved = El idioma no se guardó: { $error }
+appearance-not-saved = La apariencia no se guardó: { $error }
+
+# --- Floating update card ---
+
+update-available = Actualización disponible
+update-pill = Actualización v{ $version }
+update-available-body = La versión { $version } está disponible. Tienes la v{ $current }.
+update-download = Descargar
+update-downloading = Descargando v{ $version }
+update-progress = { $done } / { $total } · { $rate }/s
+update-progress-done = { $done } descargados · { $rate }/s
+update-ready = Actualización lista
+update-ready-body = La versión { $version } está descargada y verificada.
+update-restart-install = Reiniciar para instalar
+update-failed = La actualización falló
+update-retry = Reintentar
+update-cancel = Cancelar
+update-collapse = Contraer tarjeta de actualización
+update-dismiss = Descartar actualización
+
+# --- Doctor fix help modal ---
+
+help-steps = Pasos
+help-docs = Documentación oficial
+help-close = Cerrar
+
+# --- Settings: appearance ---
+
+settings-appearance-eyebrow = Preferencias
+settings-appearance-title = Apariencia
+appearance-note = Los modos oscuro y claro comparten las mismas variables de diseño de shadcn, por lo que el diseño nunca cambia bruscamente.
+appearance-light = Tema claro
+appearance-dark = Tema oscuro
+appearance-system = Tema del sistema
+appearance-following = Se sigue el tema de tu sistema ({ $mode }).
+appearance-current = Actualmente: { $mode }.
+appearance-mode-light = Claro
+appearance-mode-dark = Oscuro
+appearance-base-color = Color base
+appearance-accent = Acento: { $accent }
+appearance-accent-label = Acento
+appearance-accent-none = ninguno
+appearance-radius = Radio de esquinas
+appearance-autoupdate = Comprobar actualizaciones automáticamente
+appearance-autoupdate-note = Desde GitHub Releases; al instalarlos se reinicia el lanzador.
+appearance-tray = Minimizar a la bandeja del sistema al cerrar la ventana
+appearance-tray-note = Cerrar la ventana mantiene el lanzador en ejecución en la bandeja del sistema.
+appearance-on = Sí
+appearance-off = No
+appearance-saved = Apariencia guardada.
+
+# --- Setup: Doctor step ---
+
+doctor-eyebrow = Diagnóstico
+doctor-title = Comprobación del equipo
+doctor-meta = Comprobaciones reales del equipo
+doctor-badge-complete = Comprobaciones completas
+doctor-badge-not-run = Comprobaciones no ejecutadas
+doctor-checking = Comprobando este equipo...
+doctor-probes-hint = Las comprobaciones del equipo pueden tardar unos segundos.
+doctor-not-run-title = Las comprobaciones aún no se han ejecutado.
+doctor-not-run-hint = Pulsa Ejecutar comprobaciones en el paso anterior.
+doctor-blockers =
+    { $count ->
+        [one] { $count } bloqueo
+       *[other] { $count } bloqueos
+    }
+doctor-warnings =
+    { $count ->
+        [one] { $count } aviso
+       *[other] { $count } avisos
+    }
+doctor-passed = { $count } superados
+doctor-apply-fix = Aplicar corrección: { $title }
+doctor-how-to-fix = Cómo corregirlo
+doctor-restart = Reiniciar el equipo
+doctor-restart-confirm = Haz clic otra vez para confirmar el reinicio
+doctor-ack-body = Los hallazgos de aviso necesitan tu confirmación para continuar.
+doctor-ack-label = Entiendo los hallazgos de aviso
+doctor-best-effort = Algunos datos del equipo son aproximados; los bloqueos siempre se aplican.
+doctor-rerun = Volver a comprobar
+
+# --- Setup: Engine step ---
+
+engine-empty-title = Aún no hay compilaciones del motor
+engine-empty-hint = Descarga el índice publicado desde GitHub y luego elige una compilación para este equipo.
+engine-empty-action = Descargar desde GitHub
+engine-none-channel = Aún no se ha publicado ninguna compilación para este canal. Actualiza desde GitHub o elige otro canal.
+engine-cancel-download = Cancelar descarga
+engine-download-failed = La descarga falló
+engine-retry-install = Reintentar instalación
+engine-installed = Instalado
+engine-download-install = Descargar e instalar
+engine-ai-summary = Resumen de IA
+engine-no-changelog = Aún no se ha publicado el registro de cambios.
+engine-meta-line = ABI { $abi } · macOS { $range } · { $size }
+kv-channel = Canal
+kv-host = Equipo anfitrión
+kv-built = Compilado
+kv-source-commit = Versión guardada de origen
+kv-qemu-commit = Versión guardada de QEMU
+engine-history = Historial de versiones guardadas
+engine-copy-url = Copiar URL de descarga
+engine-open-release = Abrir la página de GitHub Releases
+engine-select-hint = Selecciona una compilación para ver sus detalles.
+engine-eyebrow = Selección del motor
+engine-title = Elegir un motor
+engine-meta = Versión publicada en GitHub
+engine-refresh = Actualizar desde GitHub
+engine-source-remote = Origen: versión publicada en GitHub
+engine-source-cached = Origen: caché local
+engine-source-none = Origen: ninguno
+action-copy = Copiar
+channel-help-master = Revisión fijada del proyecto original — el canal predeterminado y conservador.
+channel-help-development = Revisiones fijadas más recientes del proyecto original, con las últimas correcciones de WHPX e iGPU (bajo solicitud).
+channel-help-patched = Proyecto original fijado más correcciones del mantenedor procedentes de `patches/*.patch` (bajo solicitud).
+
+# --- Setup: Configure step ---
+
+cfg-eyebrow = Invitado
+cfg-title = Configurar la VM
+cfg-meta = Los valores predeterminados funcionan
+cfg-name = Nombre
+cfg-name-placeholder = nombre de la VM
+cfg-version-question = ¿Qué versión de macOS vas a instalar?
+cfg-installer-source = Origen del instalador
+cfg-kind-online = En línea
+cfg-kind-offline = Sin conexión
+cfg-kind-custom = Imagen personalizada
+cfg-online-note = Descarga la imagen de recuperación de Apple (~1 GB). La versión más reciente de macOS se descarga durante la instalación.
+cfg-offline-note = Descarga el instalador COMPLETO de macOS { $version } (13-20 GB) para que la VM se instale sin red. La imagen permanece en la carpeta portátil.
+cfg-custom-note = Usa una imagen que ya tienes. No se descarga nada: indica abajo la ruta a un DMG o a una imagen sin procesar.
+cfg-image-path = Ruta de la imagen
+cfg-created-title = VM creada. Qué hacer en Recuperación de macOS:
+recovery-steps = En Recuperación de macOS: abre Utilidad de Discos, borra el disco QEMU HARDDISK Media más grande (~137 GB) como APFS, sal de Utilidad de Discos y elige Reinstalar macOS y el nuevo Macintosh HD.
+recovery-note = El macOS Base System bloqueado de 2,5 GB es el instalador en sí, no el destino de la instalación; el disco de ~134 MB es OpenCore. El lanzador no puede formatear el disco del invitado: macOS aún no está en ejecución.
+cfg-network-title = Accesible desde este equipo y tu red
+cfg-fwd-ssh = SSH solo en este equipo (127.0.0.1:2222)
+cfg-fwd-smb = Compartición de archivos en tu red (puerto 1445)
+cfg-fwd-screen = Screen Sharing en tu red (puerto 5900)
+cfg-auto-tools = Instalar herramientas del invitado automáticamente en el primer arranque
+cfg-network-note = Los reenvíos de red se aplicarán a partir del siguiente arranque. Un servicio abierto a tu red es accesible desde cualquier dispositivo de dicha red.
+cfg-version-placeholder = Selecciona la versión de macOS
+cfg-version-label = Versión
+cfg-version-hint = Las versiones disponibles dependen de lo que admite el motor seleccionado.
+cfg-ram = RAM
+cfg-gib = { $n } GiB
+cfg-ram-hint = Memoria libre del equipo ≈ { $free } GiB · recomendado { $rec } GiB
+cfg-vcpus = vCPUs
+cfg-vcpus-hint = Equipo anfitrión: { $logical } lógicas / { $physical } físicas · recomendado { $rec }
+cfg-resolution-placeholder = Selecciona la resolución
+cfg-resolution-label = Resolución
+cfg-resolution-recommended = { $res } (recomendada)
+cfg-custom = Personalizada
+cfg-native-hint = Tu pantalla es { $res }; está marcada como recomendada.
+cfg-default-hint = 1920x1080 es el valor recomendado predeterminado.
+cfg-recommended-badge = Recomendado
+
+# --- Setup: Install step ---
+
+install-eyebrow = Configuración del invitado
+install-title = Instalar macOS
+install-meta = Lista de verificación
+install-host-applied = Ajustes del equipo anfitrión aplicados automáticamente
+install-host-pending = Ajustes del equipo anfitrión pendientes
+install-auto-body = Todo lo siguiente se hizo automáticamente:
+install-badge-vm = VM creada
+install-badge-firmware = Firmware y disco preparados
+install-badge-idle = Instalador no iniciado
+install-badge-preparing = Preparando el instalador
+install-badge-attached = Instalador adjunto
+install-badge-failed = El instalador falló
+install-error = Error del instalador: { $error }
+install-kind-online = La imagen de recuperación de Apple está adjunta como installer.img.
+install-kind-offline = El instalador completo descargado está adjunto como installer.img.
+install-kind-custom = Tu imagen está adjunta como installer.img.
+install-qemu-running = QEMU en ejecución
+install-qemu-failed = QEMU no arrancó
+install-vm-not-started = La VM aún no ha arrancado
+install-launch-error = Error de arranque: { $error }
+install-running-note = El instalador de macOS se está ejecutando en la ventana de la VM.
+install-auto-start-note = La VM arranca automáticamente cuando el instalador está listo.
+install-retry = Reintentar instalador
+install-start-vm = Iniciar VM
+install-offline-note = Las instalaciones sin conexión arrancan con la red de la VM desactivada; se restaura al expulsar el instalador.
+install-clipboard-note = Para activar la sincronización del portapapeles, ejecuta en Terminal cuando macOS haya arrancado:
+
+# --- Doctor findings (re-rendered from code/variant/params) ---
+
+finding-filesystem-fat = FAT32 no puede contener un disco de VM; usa NTFS, exFAT, ext4 o APFS.
+finding-filesystem-exfat = exFAT necesita una compactación QCOW2 periódica para recuperar espacio.
+finding-filesystem-unknown = Sistema de archivos { $fs } no reconocido; portabilidad no verificada.
+finding-memory-warning = Solo hay { $mib } MiB disponibles; por debajo de 4096 MiB, al invitado puede faltarle memoria.
+finding-virtualization-blocker = Activa VT-x o SVM en la BIOS o UEFI.
+finding-virtualization-warning = No se pudo confirmar la virtualización del firmware; comprueba VT-x o SVM en la BIOS o UEFI.
+finding-whpx-pending-reboot = Reinicia para activar WHPX antes de arrancar la VM.
+finding-whpx-disabled = Activa Windows Hypervisor Platform en Características de Windows y reinicia.
+finding-whpx-no-hypervisor = WHPX está activo pero no corre ningún hipervisor: activa VT-x o AMD-V en el firmware del equipo.
+finding-hyperv-hypervisor-blocker = Activa la característica Microsoft Hyper-V Hypervisor y reinicia (dism /online /enable-feature /featurename:Microsoft-Hyper-V-Hypervisor /all).
+finding-whpx-reset-warning = Esta compilación de Windows carece de WHvResetPartition: reiniciar macOS reinicia toda la VM (reinicio en frío).
+finding-color-depth-warning = wgpu está desactivado por debajo de 24 bits de profundidad de color.
+finding-wgpu-warning = La interfaz permanece en tiny-skia con profundidad de color de 16 bits.
+finding-kernel-too-old = Linux { $version } es demasiado antiguo: en las versiones anteriores a la 7.2, un udmabuf sobre páginas grandes se forma incorrectamente y una GPU AMD se asocia a páginas incorrectas del invitado. Instala un núcleo más nuevo.
+finding-kernel-unparseable = No se puede interpretar la versión del núcleo.
+finding-kernel-unknown = Se desconoce la versión del núcleo.
+finding-kvm-blocker = Añade el usuario al grupo kvm y comprueba /dev/kvm.
+finding-udmabuf-blocker = Concede acceso de lectura y escritura a /dev/udmabuf para invitados con AMD.
+finding-udmabuf-group = Concede acceso de lectura y escritura a /dev/udmabuf para invitados con AMD. Pertenece al grupo { $group }.
+finding-vulkan-no-loader = No se encontró el cargador Vulkan; instala el entorno de ejecución de Vulkan para el controlador de tu GPU.
+finding-vulkan-no-vulkaninfo = vulkaninfo no está instalado: no se pudo comprobar la lista de GPU.
+finding-vulkan-no-gpu = No se encontró una GPU compatible con Vulkan; el invitado no tiene con qué generar la imagen.
+finding-vulkan-ge-13-below-13 = La GPU ofrece Vulkan { $version }, por debajo de la versión 1.3 que requiere reims-vgpu; la VM recurre a VMware SVGA. Actualiza el controlador de la GPU (p. ej. Intel Graphics DCH) si el hardware lo admite.
+finding-vulkan-ge-13-unknown-version = No se pudo leer la versión de Vulkan de las GPU; reims-vgpu puede quedar inutilizable.
+finding-vm-max-map-count-unreadable = No se puede leer /proc/sys/vm/max_map_count.
+finding-vm-max-map-count-low = { $count }: en una GPU NVIDIA, después de aproximadamente { $uncopied } MiB de los { $gib } GiB de una VM nueva, sus búferes se copian, lo que es más lento. Eleva el valor a { $raise } en los ajustes del equipo anfitrión.
+finding-lru-gen-min-ttl-ms-guard-on = { $value }: cuando el núcleo no puede mantener en memoria las páginas usadas durante los últimos { $value } ms, termina un proceso, que puede ser QEMU incluso con RAM libre. El valor 0 lo desactiva; los ajustes del equipo anfitrión lo aplican.
+finding-usb-warning = Los dispositivos USB que no son concentradores necesitan la regla udev del proyecto original y el grupo kvm; la configuración del equipo anfitrión aplica ambos requisitos.
+finding-audio-disabled = El audio está desactivado; Safari y YouTube pueden mostrar un error.
+finding-audio-no-output = Sin dispositivo de salida: las VM funcionan sin sonido.
+finding-audio-no-input = Sin dispositivo de grabación (micrófono): las VM graban silencio.
+finding-desktop-windowed =
+    { $count ->
+        [one] { $count } VM abre una ventana, pero esto no es una sesión de escritorio: arráncala desde una sesión de escritorio o ejecútala sin consola gráfica.
+       *[other] { $count } VMs abren una ventana, pero esto no es una sesión de escritorio: arráncalas desde una sesión de escritorio o ejecútalas sin consola gráfica.
+    }
+finding-desktop-warning = Sin sesión de escritorio; las VM sin consola gráfica siguen funcionando.
+finding-gpu-fallback-layer = Los ID de GPU idénticos o un cargador antiguo necesitan vk-gpu-select mediante VK_ADD_LAYER_PATH.
+finding-gpu-blocked-elevation = Ejecuta el lanzador sin elevación: el cargador ignora las capas cuando se ejecuta con UAC.
+finding-gpu-icd-none = La comprobación ICD no encontró ninguna GPU física.
+finding-engine-not-ready = El paquete del motor aún no está listo: { $error }
+finding-reims-util-no-answer = Incluido, pero --version no respondió.
+finding-reims-util-missing = Falta: no se puede preparar el instalador de macOS.
+finding-ambrosia-warning = El firmware arm64 no está almacenado en la caché; el primer arranque de una VM arm64 lo descarga.
+finding-vm-memory-warning = La memoria de la VM «{ $ram }» no es un número; los consejos asumen { $default } MiB.
+
+# --- Doctor panel chrome ---
+
+doctor-area-host = Equipo y sistema
+doctor-area-windows = Windows / WHPX
+doctor-area-graphics = Gráficos
+doctor-area-linux = Núcleo de Linux y dispositivos
+doctor-area-audio = Audio
+doctor-area-other = Otras comprobaciones
+doctor-panel-total = { $total } comprobaciones agrupadas por área; abre una sección para ver detalles.
+doctor-area-all-passed =
+    { $count ->
+        [one] Superada 1 comprobación.
+       *[other] Superadas las { $count } comprobaciones.
+    }
+doctor-area-more-passed =
+    { $count ->
+        [one] 1 comprobación más superada.
+       *[other] { $count } comprobaciones más superadas.
+    }
+
+# --- Verdict / installer badges (ui/format) ---
+
+verdict-not-run = comprobaciones no ejecutadas
+verdict-ready = equipo listo
+verdict-blockers =
+    { $count ->
+        [one] el equipo tiene 1 bloqueo
+       *[other] el equipo tiene { $count } bloqueos
+    }
+verdict-ready-warnings =
+    { $count ->
+        [one] equipo listo con 1 aviso
+       *[other] equipo listo con { $count } avisos
+    }
+installer-badge-idle = Instalador no preparado
+installer-badge-failed = Instalador: { $error }
+
+# --- Telemetry meters ---
+
+tel-meter-memory = Memoria
+tel-meter-processor = Procesador
+tel-meter-storage = Almacenamiento
+tel-measuring = Midiendo el equipo…
+tel-ram-rss = RSS del invitado { $rss } · { $res } reservados · { $avail } disponibles
+tel-ram-running = { $guest } reservados al invitado · { $avail } disponibles para el equipo
+tel-ram-planned = { $avail } disponibles de { $total } · { $res } planeados para el invitado
+tel-cpu-guest = Invitado { $pct }% de un núcleo · carga del equipo { $load }% en { $n } CPU lógicas
+tel-cpu-running = { $vcpus } vCPU del invitado · { $load }% de carga total en { $n } CPU lógicas
+tel-cpu-planned = { $n } CPU lógicas · { $vcpus } vCPU planeadas para el invitado
+tel-storage-caption = { $guest } de disco del invitado · { $free } libres en { $mount }
+seg-vm-rss = RSS de la VM
+seg-guest = Invitado
+seg-system = Sistema
+seg-free = Libre
+seg-vm = VM
+seg-busy = Ocupado
+seg-idle = Inactivo
+seg-vm-disk = Disco de la VM
+seg-other = Otro
+tel-eyebrow = Recursos
+tel-title = Equipo e invitado
+tel-meta = Muestra en vivo
+
+# --- Dashboard ---
+
+dash-state-failed = falló: { $error }
+dash-state-running = en ejecución
+dash-state-suspended = suspendida
+dash-state-stopped = detenida
+dash-uptime-line = En marcha { $time }
+dash-uptime-s = { $s } s
+dash-uptime-m = { $m } min { $s } s
+dash-uptime-h = { $h } h { $m } min
+dash-unknown = desconocido
+snap-age-just-now = ahora mismo
+snap-age-min = hace { $n } min
+snap-age-hours = hace { $n } h
+snap-age-yesterday = ayer
+snap-age-days = hace { $n } d
+snap-age-months = hace { $n } meses
+snap-age-years = hace { $n } años
+dash-engine-recorded = { $id } (registrado para esta VM)
+dash-engine-none = Ningún motor seleccionado — abre la página Motores.
+dash-engine-channel = { $id } · canal { $channel }
+kv-engine = Motor
+dash-kv-display = Pantalla
+dash-kv-suspend = Suspender / reanudar
+dash-suspend-supported = compatible
+dash-suspend-needs = necesita un motor con vm-suspend
+dash-suspend-supported-engine = compatible con esta compilación del motor
+dash-suspend-needs-engine = necesita un motor capaz de vm-suspend (página Motores)
+dash-machine-eyebrow = Máquina
+dash-machine-title = macOS invitado
+dash-installer-callout-title = Instalador de macOS adjunto
+dash-installer-callout-body = Esta VM arrancará el instalador de macOS (Recuperación), no el sistema instalado. Expulsa el instalador para iniciar tu Mac.
+dash-eject-installer = Expulsar instalador
+dash-suspended-title = VM suspendida
+dash-suspended-body = Guardado { $when } · { $size } · { $ram } MiB de RAM · { $vcpus } vCPU · { $res }. Reanuda para continuar, o descarta el estado guardado.
+dash-saved-line = Guardado { $when } · { $size } · reanuda para continuar donde lo dejaste
+dash-start-hint = Inicia la VM para ver su pantalla en vivo.
+dash-bridge-healthy = Puente operativo
+dash-bridge-unreachable = Puente inalcanzable
+act-start-vm = Iniciar VM
+act-stop-vm = Detener VM
+act-suspend-vm = Suspender VM
+act-resume-vm = Reanudar VM
+dash-stop = Detener
+dash-tip-snapshot = Instantánea (la VM debe estar detenida)
+dash-suspend = Suspender
+dash-tip-discard = Descartar estado de suspensión
+dash-tip-qmp = Actualizar estado QMP
+dash-tip-prepare-installer = Preparar instalador de macOS
+dash-boot-installer-title = ¿Arrancar el instalador en lugar de tu Mac?
+dash-boot-installer-desc = El instalador sigue adjunto y tu disco ya usa { $usage }. Arrancar ahora arrancará el instalador de macOS (Recuperación), no el sistema instalado.
+dash-not-now = Ahora no
+dash-boot-installer-action = Arrancar instalador
+dash-already-in-use = ya en uso
+dash-restore-title = ¿Restaurar la instantánea { $name }?
+dash-restore-desc = El estado actual del disco se reemplazará por esta instantánea. Los cambios posteriores se perderán. Esto no se puede deshacer.
+dash-restore-action = Restaurar disco
+dash-delete-title = ¿Eliminar la instantánea { $name }?
+dash-delete-desc = Este punto de restauración se eliminará permanentemente. El disco activo no cambia.
+dash-delete-action = Eliminar instantánea
+dash-snap-eyebrow = Instantáneas
+dash-snap-title = Puntos de restauración
+dash-snap-intro = Al restaurar se reemplaza el estado actual del disco. Las instantáneas cubren únicamente disk.qcow2.
+dash-snap-not-loaded = Instantáneas no cargadas
+dash-snap-not-loaded-hint = Actualiza para listar los puntos de restauración de esta VM.
+dash-refresh-list = Actualizar lista
+dash-snap-list-failed = No se pudieron listar las instantáneas
+dash-snap-summary =
+    { $used } usados de { $total } · { $count ->
+        [one] { $count } instantánea
+       *[other] { $count } instantáneas
+    } · el orden de la cadena es el de creación (#1 la más antigua)
+dash-snap-none = Aún no hay instantáneas.
+snap-col-name = Nombre
+snap-col-created = Creada
+snap-col-age = Edad
+snap-col-vm-state = Estado de la VM
+snap-col-actions = Acciones
+dash-snap-caption = Las instantáneas qcow2 internas comparten clústeres con el disco activo.
+dash-snap-latest = La más reciente
+dash-snap-with-state = con estado de la VM · { $size }
+dash-snap-disk-only = solo disco
+dash-restore = Restaurar
+dash-delete = Eliminar
+dash-snap-compact-hint = Elimina las instantáneas de arriba para compactar el disco.
+dash-snap-name-ph = nombre opcional (automático por defecto)
+dash-snap-take = Crear instantánea
+dash-snap-compact = Compactar disco
+dash-net-title = Red
+dash-net-none = Sin puertos reenviados.
+dash-fwd-file-sharing = Compartición de archivos
+dash-fwd-custom-net = Personalizado (tu red)
+dash-fwd-custom-pc = Personalizado (este equipo)
+dash-fwd-line = { $label }: { $addr } → invitado:{ $port }
+dash-scope-pc = Solo este equipo
+dash-scope-net = Tu red
+dash-remove = Quitar
+dash-add-ssh = Añadir SSH
+dash-add-file-sharing = Añadir compartición de archivos
+dash-add-screen-sharing = Añadir Screen Sharing
+dash-host-port = Puerto del equipo anfitrión
+dash-guest-port = Puerto del invitado
+dash-every-interface = Todas las interfaces
+dash-add-forward = Añadir reenvío
+dash-net-note = Los cambios se aplicarán a partir del siguiente arranque. Los reenvíos en todas las interfaces son accesibles desde cualquier dispositivo de tu red.
+dash-net-firewall-note = Tu cortafuegos puede pedir permiso para QEMU en redes privadas para estos reenvíos. Permite solo las privadas: no hace falta ningún reenvío para que este equipo anfitrión alcance al invitado, y no se solicitará ninguno mientras esta sección no contenga reenvíos a todas las interfaces.
+dash-bridge-running = Puente en funcionamiento
+dash-bridge-starts = Se inicia con la VM
+dash-clip-active = Sincronización del portapapeles activa
+dash-clip-active-hint = Copia en un lado — aparece en el otro.
+dash-clip-needs-setup = El portapapeles necesita una configuración única en el sistema invitado
+dash-clip-setup-hint = Ejecuta una vez el comando siguiente en la Terminal del sistema invitado. Después, el texto copiado y pegado se sincroniza automáticamente en ambos sentidos.
+dash-clip-stopped-hint = La sincronización del portapapeles comienza con la VM; el comando de configuración única del sistema invitado está más abajo.
+dash-tools-intro = Sincronización del portapapeles y transferencia de archivos por la red privada del invitado.
+dash-tools-clipboard = Portapapeles
+dash-copy-command = Copiar comando
+dash-type-into-guest = Escribir automáticamente en el sistema invitado
+dash-guest-network = Red del sistema invitado
+dash-tools-share-title = Carpeta compartida
+dash-kv-on-this-pc = En este equipo
+dash-share-mount-note = Montado en macOS en ~/ReimsShare.
+dash-kv-incoming = Entrantes
+dash-share-incoming-note = En macOS aparecen en ~/ReimsShare/incoming.
+dash-open-share = Abrir carpeta compartida
+dash-open-incoming = Abrir carpeta de entrantes
+dash-kv-guest-url = URL del invitado
+dash-bridge-portal-note = Portal del puente dentro de macOS (portapapeles y archivos).
+dash-kv-dav = Dirección WebDAV en macOS
+dash-dav-note = Dirección de la carpeta compartida en macOS; el agente del sistema invitado la monta automáticamente.
+dash-tools-eyebrow = Herramientas del invitado
+dash-tools-title = Archivos y portapapeles
+dash-insp-no-vm-toml = sin vm.toml
+dash-insp-cpu = { $l } lógicas / { $p } físicas
+dash-insp-not-sampled = aún no se ha medido
+dash-insp-qmp-no-reply = aún no ha respondido
+dash-insp-qmp-not-queried = aún no consultado
+act-yes = sí
+act-no = no
+dash-kv-graphics = Gráficos
+dash-kv-disk = Disco
+dash-kv-cpu = CPU
+dash-kv-qmp = QMP
+dash-kv-suspended = Suspendida
+dash-insp-eyebrow = Inspector
+dash-insp-title = Detalles de la sesión
+dash-log-hide = Ocultar registro del lanzador
+dash-log-show = Mostrar registro del lanzador
+dash-log-empty = Aún sin entradas.
+dash-log-pause = Pausar
+dash-log-resume = Reanudar
+dash-log-latest = Última
+dash-log-copy = Copiar página
+dash-log-title = Registro del lanzador
+dash-preview-waiting = Esperando el primer fotograma en vivo…
+dash-preview-stopped-tip = La VM está detenida
+dash-preview-no-frame = Todavía no hay fotograma en vivo
+dash-preview-error = Vista previa no disponible: { $error }
+dash-preview-live = Vista previa en vivo · captura de pantalla QMP
+dash-preview-last = Último fotograma · se conserva mientras la VM está detenida
+dash-preview-starts = Último fotograma · se inicia con la VM
+dash-preview-title = Vista previa en vivo
+
+# --- Catalog line ---
+
+catalog-line = { $id } · { $os } · { $channel } · { $size } · macOS { $range }
+month-1 = ene.
+month-2 = feb.
+month-3 = mar.
+month-4 = abr.
+month-5 = may.
+month-6 = jun.
+month-7 = jul.
+month-8 = ago.
+month-9 = sept.
+month-10 = oct.
+month-11 = nov.
+month-12 = dic.
+
+# --- Host fixes (localized at display by code/variant/params) ---
+
+fix-whpx-title = Windows Hypervisor Platform
+fix-whpx-done = Ya activado. Las VM funcionan en WHPX.
+fix-whpx-pending = Windows pedirá derechos de administrador; reinicia tras activarlo.
+fix-udmabuf-title = Cargar udmabuf
+fix-udmabuf-detail = La memoria del invitado llega a la GPU a través de /dev/udmabuf; sin él, el invitado puede fallar con resolución 4K.
+fix-kvm-title = Añadir este usuario a kvm
+fix-kvm-detail = Vuelve a iniciar sesión tras este cambio para acceder a /dev/kvm.
+fix-vm-max-map-count-title = Subir vm.max_map_count
+fix-vm-max-map-count-detail = Valor actual { $current }; se necesita al menos { $want }: en una GPU NVIDIA, de lo contrario se copian las vistas del invitado.
+fix-lru-gen-min-ttl-ms-title = Desactivar la protección MGLRU
+fix-lru-gen-min-ttl-ms-detail = min_ttl_ms es { $value }: el núcleo puede terminar QEMU incluso con RAM libre. El valor 0 desactiva la protección.
+fix-usb-title = Regla de paso USB
+fix-usb-detail = Permite que QEMU abra los dispositivos USB del equipo anfitrión sin privilegios de root; el cambio se aplica al volver a iniciar sesión o al reconectar el dispositivo.
+fix-restart-title = Reiniciar el equipo
+fix-restart-detail = Reinicia para que los nuevos ajustes del equipo anfitrión surtan efecto.
+
+# --- Toast finish ---
+
+toast-done = { $label } — hecho
+toast-failed = { $label } — falló
+act-completed-in = Completado en { $ms } ms
+
+# --- Tray ---
+
+tray-open = Abrir Reims Studio
+tray-quit = Salir
+
+# --- Fix-help modal entries ---
+
+help-generic-title = Cómo corregir este hallazgo
+help-generic-description = Esta comprobación necesita un cambio fuera del lanzador. Sigue la descripción mostrada junto al hallazgo.
+help-generic-step-1 = Lee atentamente el texto del hallazgo anterior.
+help-generic-step-2 = Aplica el cambio recomendado en el equipo anfitrión.
+help-generic-step-3 = Pulsa Volver a comprobar en Doctor para verificar el resultado.
+help-generic-doc-1 = Guiones de instalación del proyecto original
+help-virtualization-title = Activar la virtualización por hardware
+help-virtualization-description = VT-x (Intel) o AMD-V/SVM deben estar activados en el firmware del equipo. Reims Studio no puede cambiar los ajustes del firmware por ti.
+help-virtualization-step-1 = Guarda tu trabajo y luego reinicia el equipo.
+help-virtualization-step-2 = Entra en la configuración del firmware con Supr, F2, F10 o Esc al aparecer la primera pantalla de arranque.
+help-virtualization-step-3 = Busca Advanced / CPU Configuration / Northbridge y activa Intel Virtualization Technology (VT-x) o AMD-V / SVM.
+help-virtualization-step-4 = Guarda y sal. Deja que Windows arranque normalmente.
+help-virtualization-step-5 = Abre Reims Studio de nuevo y pulsa Volver a comprobar en Doctor.
+help-virtualization-doc-1 = Microsoft: activar la virtualización
+help-virtualization-doc-2 = Intel: artículo de soporte VT-x
+help-virtualization-doc-3 = AMD: AMD-V
+help-whpx-title = Activar Windows Hypervisor Platform
+help-whpx-description = WHPX es la función que Windows usa para ejecutar VM QEMU. El lanzador puede activarla, pero Windows pedirá derechos de administrador y hará falta un reinicio.
+help-whpx-step-1 = Pulsa Aplicar corrección bajo este hallazgo.
+help-whpx-step-2 = Confirma el mensaje de administrador de Windows (UAC). Reims Studio nunca eleva privilegios en silencio.
+help-whpx-step-3 = Cuando el lanzador ofrezca Reiniciar el equipo, haz clic dos veces para confirmar, o reinicia Windows tú mismo.
+help-whpx-step-4 = Tras el reinicio, abre Reims Studio y pulsa Volver a comprobar.
+help-whpx-doc-1 = Microsoft: vista general de la API WHPX
+help-whpx-doc-2 = Microsoft: activar Hyper-V
+help-whpx-doc-3 = install.ps1 del proyecto original (referencia)
+help-vulkan-title = Instalar un controlador de GPU con Vulkan
+help-vulkan-description = El invitado genera la imagen mediante el controlador Vulkan de tu GPU. Sin él, la VM no tiene con qué dibujar.
+help-vulkan-step-1 = Instala el controlador más reciente de NVIDIA, AMD o Intel para tu GPU.
+help-vulkan-step-2 = Reinicia si el instalador lo pide.
+help-vulkan-step-3 = Opcional: instala el SDK de Vulkan para obtener vulkaninfo, que permite a Doctor listar tus GPU.
+help-vulkan-step-4 = Pulsa Volver a comprobar en Doctor. Que solo falte la herramienta vulkaninfo ya no es un error.
+help-vulkan-doc-1 = Khronos: SDK de Vulkan
+help-vulkan-doc-2 = Base de datos de hardware con Vulkan
+help-vulkan-doc-3 = install-ctl.sh del proyecto original (referencia)
+
+# --- About page ---
+
+about-title = macOS en Windows y Linux
+about-body = Un lanzador portátil para ejecutar macOS en QEMU con OpenCore, un puente para el portapapeles del sistema invitado y una vista previa en vivo de la pantalla. Sin instalador ni claves de registro: todo se encuentra en la carpeta situada junto al ejecutable.
+about-install-eyebrow = Instalación
+about-install-title = Esta carpeta portátil
+about-meta-paths = rutas
+about-kv-root = Raíz
+about-kv-settings = Ajustes
+about-kv-vm-state = Estado de la VM
+about-kv-bridge = Puente
+about-bridge-healthy = operativo
+about-bridge-unreachable = inalcanzable
+about-bridge-not-running = no está en funcionamiento
+about-kv-suspend = Suspensión
+about-suspend-supported = compatible con este motor
+about-suspend-not-supported = no compatible con este motor
+about-kv-theme = Tema
+about-open-folder = Abrir carpeta portátil
+about-copy-diagnostics = Copiar diagnóstico
+about-no-engine = Ningún motor seleccionado
+about-diagnostics =
+    Reims Studio { $version }
+    equipo anfitrión: { $host } ({ $arch })
+    carpeta portátil: { $root }
+    motor: { $engine }
+    VM: { $vm }
+    RAM: { $ram } MiB · vCPU: { $vcpus }
+    suspensión posible: { $suspend }
+about-hl-eyebrow = Qué puedes hacer
+about-hl-title = Destacados
+about-meta-features = características
+about-hl-lifecycle = Ciclo de vida de la VM
+about-hl-lifecycle-desc = Iniciar, detener, suspender y reanudar mediante el reims-ctl incluido; el lanzador nunca construye su propio comando QEMU.
+about-hl-snapshots = Instantáneas
+about-hl-snapshots-desc = Puntos de restauración internos del disco, con una tabla con fechas, confirmación de restauración y compactación QCOW2 sin copiar el disco.
+about-hl-guest-tools = Herramientas del invitado
+about-hl-guest-tools-desc = Sincronización bidireccional del portapapeles y una carpeta compartida WebDAV montada en macOS en ~/ReimsShare; suelta archivos sobre esta ventana para enviarlos.
+about-hl-diagnostics = Diagnóstico
+about-hl-diagnostics-desc = Capturas de pantalla QMP en vivo, comprobaciones del equipo con correcciones guiadas y un diagnóstico copiable para informes de errores.
+about-hl-portable = Portátil
+about-hl-portable-desc = Sin instalador ni claves de registro: motores, VM, ajustes y cachés se almacenan en esta carpeta y se mueven con ella.
+about-docs-eyebrow = Documentación
+about-docs-title = Guías en este repositorio
+about-meta-docs = docs
+about-docs-body = Inicio rápido, arquitectura, compilaciones del motor y resolución de problemas: las mismas páginas a las que enlazan las demás pantallas, en un único lugar.
+about-doc-quick-start = Inicio rápido
+about-doc-architecture = Arquitectura
+about-doc-engine-builds = Compilaciones del motor
+about-doc-troubleshooting = Resolución de problemas
+about-doc-ui-style = Estilo de la interfaz
+about-doc-changelog = Registro de cambios
+about-project-eyebrow = Proyecto
+about-project-title = Enlaces y soporte
+about-project-body = El código, las notas de versión y el rastreador de incidencias están en GitHub.
+about-repository = Repositorio
+about-releases = Releases
+about-report-issue = Informar de un problema
+about-credits-eyebrow = Créditos
+about-credits-title = Construido sobre código abierto
+about-meta-upstream = proyecto original
+about-credits-body = iced 0.14 y shadcn-iced para la interfaz, QEMU para el emulador, OpenCore para el cargador de arranque y la bifurcación reims-vgpu para la GPU virtual.
+about-credits-body2 = La CI de este repositorio compila los motores desde steelbrain/reims-vgpu (controladores del invitado y GPU) y steelbrain/qemu-reims-vgpu (QEMU con correcciones incorporadas). El lanzador en sí nunca compila un motor.
+about-credit-vgpu = reims-vgpu (controladores)
+about-credit-qemu = qemu-reims-vgpu (bifurcación de QEMU)
+about-credit-pins = Versiones fijadas del motor y documento de compilación
+about-trademark = macOS es una marca de Apple Inc. Reims Studio no incluye software de Apple.
+
+# --- Engine page ---
+
+ep-summary-title = Compilación activa y procedencia
+ep-summary-meta = ¿de quién es esta compilación?
+ep-kv-active = Activa para la VM
+ep-kv-installed-here = Instaladas aquí
+ep-kv-catalog = Catálogo
+ep-no-engine = aún sin motor instalado
+ep-src-remote = Versión de GitHub (actualizada)
+ep-src-cached = caché local (copia sin conexión)
+ep-src-empty = aún no descargado
+ep-summary-body = Un motor es un paquete compilado por la CI: los controladores del sistema invitado de reims-vgpu y la GPU virtual (steelbrain/reims-vgpu), además de QEMU con correcciones incorporadas (steelbrain/qemu-reims-vgpu). Este lanzador nunca compila un motor; lo descarga, lo comprueba y lo selecciona.
+ep-build-docs = Documentación de compilación
+ep-builds-title = Compilaciones publicadas
+ep-badge-active = Activa
+ep-row-meta = { $date } · { $size } · macOS { $range }
+ep-undated = sin fecha
+ep-none-title = Ninguna compilación seleccionada
+ep-detail-empty-title = Aún nada que mostrar
+ep-detail-empty-hint = Actualiza el catálogo desde GitHub y luego elige una compilación a la izquierda.
+ep-active-vm = Activa para la VM
+ep-not-installed = No instalada
+ep-ready = Lista para usar
+ep-use-for-vm = Usar para la VM
+ep-detail-title = Compilación seleccionada
+ep-detail-meta = Detalles y notas de versión
+ep-provenance = Procedencia — revisiones fijadas del proyecto original a partir de las cuales se compiló este paquete:
+ep-kv-archive = Archivo
+ep-kv-qemu-fork = Bifurcación de QEMU
+ep-release-page = Página de GitHub Releases
+
+# --- Settings: remaining cards ---
+
+set-engine-title = Compilación activa
+set-engine-meta = Explora e instala en la página Motor
+set-engine-none-line = Aún no hay motor seleccionado.
+set-ready-vm = Lista para la VM
+set-manage-engines = Gestionar motores
+set-checks-meta = Se ejecutan automáticamente en cada arranque
+set-no-report = Aún sin informe.
+set-probes-busy = Las comprobaciones del equipo se ejecutan en segundo plano; la ventana sigue disponible.
+set-probes-pending = Las comprobaciones del equipo se ejecutan en segundo plano y aparecerán aquí cuando terminen.
+set-last-run = Última ejecución: { $when }
+ago-not-run = aún no ejecutado
+set-checking = Comprobando…
+set-run-checks = Ejecutar comprobaciones del equipo
+set-blockers-note = Los bloqueos siempre se aplican; los avisos son orientativos.
+set-tuning-eyebrow = Ajustes del equipo anfitrión
+set-tuning-title = Cambios opcionales del sistema
+set-tuning-meta = Se requiere elevación
+set-no-tweaks = La última comprobación no propuso ajustes del equipo anfitrión.
+set-fix-all = Corregir todo lo posible
+set-fix-all-note = Aplica cada corrección rápida por turno; tu sistema operativo pedirá derechos de administrador en cada paso.
+set-applied = Aplicada
+set-needs-attention = Necesita atención
+set-apply-elevation = Aplicar con elevación
+set-ports-eyebrow = Avanzado
+set-ports-title = Puertos y GPU
+set-bridge-port = Puerto del puente
+set-qmp-port = Puerto QMP
+set-vulkan-gpu = GPU compatible con Vulkan
+set-gpu-placeholder = 10de:2204 (vacío = valor predeterminado del equipo anfitrión)
+set-ports-note = Cambia los puertos solo si otro programa ya ocupa el predeterminado.
+set-save-settings = Guardar ajustes
+set-render-command = Generar el comando QEMU
+set-maint-eyebrow = Mantenimiento
+set-maint-title = Configuración y carpetas
+set-maint-meta = Rara vez necesario
+set-maint-body = Al volver a ejecutar la configuración, el asistente se muestra de nuevo sin borrar la VM.
+set-rerun-setup = Volver a ejecutar la configuración
+set-create-arm = Crear VM arm64
+
+# --- Actions: shell / tray / settings form ---
+
+act-setup-incomplete = La configuración aún no está completa: la VM debe arrancar con éxito.
+act-setup-complete = Configuración completa. Ya puedes usar el panel.
+act-setup-flag-written = no se pudo escribir setup_done.flag: { $error }
+act-setup-complete-log = configuración completa
+act-setup-flag-removed = no se pudo eliminar setup_done.flag: { $error }
+act-opened-doc = Documentación abierta: { $url }
+act-browser-failed = El navegador no pudo arrancar: { $error }
+act-copied = Copiado al portapapeles.
+act-opened-path = Abierto { $path }
+act-could-not-open = No se pudo abrir { $path }: { $error }
+act-log-paused = registro en pausa
+act-log-resumed = registro reanudado
+act-cancelling-update = Cancelando la descarga de la actualización…
+act-window-minimized-log = cierre de ventana solicitado; minimizado en la bandeja del sistema en lugar de salir
+act-tray-minimize-on = Cerrar la ventana minimizará en la bandeja del sistema.
+act-tray-minimize-off = Cerrar la ventana cerrará el lanzador.
+act-tray-not-saved = El ajuste de la bandeja del sistema no se guardó: { $error }
+act-creating-vm = Creando VM
+act-writing-vm = Escribiendo { $name } y su imagen OpenCore
+act-vm-not-created = VM no creada
+act-forward-saved = Reenvío guardado: se aplicará a partir del siguiente arranque.
+act-forwards-saved-log = reenvíos de la VM guardados
+act-forward-not-saved = El reenvío no se guardó: { $error }
+act-forwards-save-failed-log = falló el guardado de los reenvíos: { $error }
+act-forward-exists = Ese reenvío ya existe.
+act-remove-forward-log = reenvío eliminado { $hostfwd }
+act-forward-ports-invalid = Los puertos de un reenvío son números de 1 a 65535.
+act-settings-saved-status = Ajustes guardados en settings.toml.
+act-settings-saved-log = ajustes guardados
+act-settings-saved-title = Ajustes guardados
+act-settings-not-saved-status = Los ajustes no se guardaron: { $error }
+act-settings-not-saved-title = Ajustes no guardados
+
+# --- Actions: Doctor ---
+
+act-doctor-fresh = Las comprobaciones del equipo siguen siendo actuales; no hace falta repetirlas.
+act-applying-fix = Aplicando { $title }…
+act-fix-queue-restart-left = Todas las correcciones rápidas están aplicadas; los cambios que requieren reinicio quedan pendientes de aplicación manual.
+act-no-quick-fixes = No hay correcciones rápidas pendientes.
+act-fix-applied-status = { $label } aplicado. { $output }
+act-done-word = Hecho.
+act-fix-applied-log = corrección del equipo anfitrión aplicada: { $label }
+act-restart-required-log = hace falta un reinicio para aplicar los nuevos ajustes del equipo anfitrión
+act-fix-rerunning = Corrección aplicada. Se están repitiendo las comprobaciones…
+act-no-restart-pending = No hay reinicio pendiente.
+act-restart-confirm = Haz clic en Reiniciar el equipo otra vez para confirmar.
+act-restart-requested = Reinicio solicitado. El equipo se reiniciará.
+act-all-quick-applied = Todas las correcciones rápidas aplicadas.
+act-applying-fix-elevation = Aplicando { $title }: tu sistema operativo pedirá derechos de administrador.
+act-checking-title = Comprobando este equipo
+act-checking-desc = Comprobando el equipo, la GPU y las herramientas instaladas
+act-doctor-done-log = Comprobaciones Pre-Flight completadas con las comprobaciones del equipo
+act-doctor-complete = Comprobaciones del equipo completas. Revisa los resultados más abajo.
+act-no-autofix-virtualization = Activa VT-x o AMD-V en la configuración del firmware del equipo (BIOS/UEFI), guarda y reinicia. Esto no se puede cambiar desde Windows.
+act-no-autofix-vulkan = Instala el entorno de ejecución de Vulkan para el controlador de tu GPU (o las herramientas del SDK de Vulkan para diagnóstico). Se necesita una GPU para la ventana del sistema invitado.
+act-no-autofix-generic = Este hallazgo no tiene corrección automática; sigue su descripción.
+act-guest-network-not-restored = no se restauró la red del sistema invitado: { $error }
+
+# --- Actions: catalog & install ---
+
+act-catalog-downloading = Descargando el catálogo de motores desde GitHub…
+act-refreshing-engines = Actualizando motores
+act-downloading-index = Descargando el índice de la versión publicada
+act-catalog-refreshed-log =
+    { $count ->
+        [one] catálogo actualizado en segundo plano: 1 compilación
+       *[other] catálogo actualizado en segundo plano: { $count } compilaciones
+    }
+act-catalog-refresh-failed-log = la actualización en segundo plano del catálogo falló (se conserva la caché): { $error }
+act-engine-selected = Motor seleccionado { $id }
+act-engine-selected-log = motor seleccionado { $id }
+act-stop-vm-engine = Detén la VM antes de cambiar su compilación de motor.
+act-select-engine-first = Selecciona primero un motor.
+act-no-vm-to-update = Sin VM que actualizar: { $error }
+act-vm-now-uses = La VM ahora usa { $id }
+act-vm-reprovisioned-log = VM reconfigurada con { $id }
+act-channel-cached = Canal de motores: { $channel } (caché local)
+act-select-engine-url = Selecciona un motor antes de copiar su URL.
+act-opened-release = Página de GitHub Releases abierta: { $url }
+act-no-release-url = Este motor no tiene URL de la página de GitHub Releases.
+act-catalog-loaded =
+    { $count ->
+        [one] Cargada 1 compilación de motor desde la versión publicada en GitHub.
+       *[other] Cargadas { $count } compilaciones de motor desde la versión publicada en GitHub.
+    }
+act-catalog-log =
+    { $count ->
+        [one] catálogo: 1 compilación
+       *[other] catálogo: { $count } compilaciones
+    }
+act-offline-cached = Sin conexión — mostrando el catálogo en caché. { $error }
+act-catalog-unavailable = Catálogo no disponible: { $error }
+act-catalog-refresh-failed = la actualización del catálogo falló: { $error }
+act-select-engine-install = Selecciona un motor antes de instalarlo.
+act-downloading-engine = Descargando { $id }…
+act-installing-engine = Instalando motor
+act-downloading = Descargando { $id }
+act-remove-installer-failed = No se pudo eliminar el instalador antiguo: { $error }
+act-vm-registered-starting = VM registrada en reims-ctl; arrancándola…
+act-starting-vm = Arrancando VM
+act-registering-launching = Registrando y lanzando QEMU
+act-installer-failed-status = El instalador falló: { $error }
+act-installer-failed = El instalador falló
+act-installer-prep-failed-log = la preparación del instalador falló: { $error }
+act-cancelling-download = Cancelando la descarga…
+act-engine-installed-status = Motor descargado, verificado e instalado.
+act-engine-installed-log = motor instalado
+act-engine-install-failed = La instalación del motor falló: { $error }
+act-engine-install-failed-log = la instalación del motor falló: { $error }
+act-engine-installed-title = Motor instalado
+act-engine-install-failed-title = La instalación del motor falló
+act-downloading-installer = Descargando el instalador de macOS { $version }…
+act-preparing-installer = Preparando el instalador de macOS
+act-starting-download = Iniciando descarga…
+
+# --- Actions: VM lifecycle ---
+
+act-vm-saved-log = VM { $name } guardada: { $ram } MiB, { $vcpus } vCPU
+act-host-settings-applied-log = ajustes de OpenCore del equipo anfitrión aplicados automáticamente
+act-host-settings-failed-log = fallaron los ajustes de OpenCore del equipo anfitrión: { $error }
+act-vm-created-title = VM creada
+act-vm-created-desc = { $name } · { $ram } MiB, { $vcpus } vCPU
+act-vm-not-created-status = La VM no se creó: { $error }
+act-eject-suspended-first = Reanuda o descarta el estado de suspensión antes de expulsar el instalador.
+act-installer-ejected = Instalador expulsado para el siguiente arranque de la VM.
+act-installer-ejected-log = instalador expulsado de la VM
+act-eject-failed = No se pudo expulsar el instalador: { $error }
+act-command-rendered = Comando QEMU generado; revisa los registros.
+act-command-failed = El comando falló: { $error }
+act-vm-started-title = VM arrancada
+act-qemu-running-installer = QEMU se está ejecutando con el instalador de macOS adjunto.
+act-vm-resumed-msg = VM reanudada desde su estado guardado
+act-vm-did-not-start-status = La VM no arrancó: { $error }
+act-vm-did-not-start = La VM no arrancó
+act-snap-list-failed-log = la lista de instantáneas falló: { $error }
+act-suspended-status = VM suspendida · { $size } guardados
+act-suspend-failed = La suspensión falló: { $error }
+act-resume-failed = La reanudación falló: { $error }
+act-compacted-status = Disco compactado: { $reclaimed } recuperados ({ $before } -> { $after })
+act-compaction-failed = La compactación del disco falló: { $error }
+act-snap-failed = La instantánea ({ $verb }) falló: { $error }
+act-snap-verb-create = creación
+act-snap-verb-restore = restauración
+act-snap-verb-delete = eliminación
+act-snap-working-create = Creando instantánea
+act-snap-working-restore = Restaurando instantánea
+act-snap-working-delete = Eliminando instantánea
+snap-op-create = instantánea { $tag } creada
+snap-op-restore = instantánea { $tag } restaurada
+snap-op-delete = instantánea { $tag } eliminada
+act-snap-name-required = se requiere el nombre de la instantánea
+act-snap-name-too-long = el nombre de la instantánea debe tener como máximo 64 caracteres
+act-snap-name-invalid = el nombre de la instantánea contiene caracteres inválidos
+act-arm-created = VM arm64 creada; ver los registros para su estado.
+ctl-label-stop = Detención de la VM
+ctl-label-status = Estado de la VM
+ctl-label-arm = VM arm64
+ctl-success-stop = VM detenida
+ctl-success-status = Estado de la VM
+ctl-success-arm = VM arm64
+act-ctl-reply = { $label }: { $reply }
+act-ctl-failed = { $label } falló: { $error }
+act-arm-needs-host = Las VM arm64 necesitan un Mac con arm64 o un equipo Linux como anfitrión.
+act-install-engine-first = Instala primero un motor.
+act-no-arm-ctl = Este paquete de motor no contiene reims-ctl para las VM arm64.
+act-creating-arm = Creando la VM arm64 con reims-ctl…
+act-qemu-not-found = Proceso QEMU aún no encontrado; se omitió el ajuste del equipo anfitrión
+act-host-tuning-failed-log = falló el ajuste del equipo anfitrión: { $error }
+act-screen-blank-log = la captura de pantalla estaba en blanco; se conserva el último fotograma
+act-flag-cleared-log = ui_booting.flag borrado tras 3 s
+act-flag-not-cleared-log = no se pudo borrar ui_booting.flag: { $error }
+act-qemu-stopped-unexpectedly = QEMU se detuvo inesperadamente; la vista previa conserva el último fotograma.
+act-qemu-gone-log = El proceso QEMU desapareció; la VM ya no está en ejecución
+act-vm-adopted-log = VM ya en ejecución adoptada
+
+# --- Actions: snapshots / suspend ---
+
+act-no-engine-snapshots = Ningún motor seleccionado para instantáneas.
+act-resume-first-snapshots = Reanuda o descarta el estado de suspensión antes de modificar las instantáneas.
+act-stop-vm-snapshots = Detén la VM antes de modificar las instantáneas.
+act-suspend-unsupported = Esta compilación del motor no puede suspender el sistema invitado: no declara compatibilidad con vm-suspend.
+act-suspend-space = Espacio libre insuficiente para suspender: se necesitan unos { $need } de espacio libre y solo hay { $free }.
+act-suspending-vm = Suspendiendo VM
+act-saving-guest-state = Guardando el estado del sistema invitado en disco
+act-no-engine-resume = Ningún motor seleccionado para reanudar la VM.
+act-resuming-vm = Reanudando VM
+act-restoring-state = Restaurando el estado guardado del sistema invitado
+act-suspend-discarded = Estado de suspensión descartado.
+act-suspend-discarded-log = estado de suspensión descartado
+act-discard-failed = No se pudo descartar el estado de suspensión: { $error }
+act-discard-failed-log = falló el descarte del estado de suspensión: { $error }
+act-resume-first-compact = Reanuda o descarta el estado de suspensión antes de compactar el disco.
+act-stop-vm-compact = Detén la VM antes de compactar su disco.
+act-no-engine-compact = Ningún motor seleccionado para la compactación del disco.
+act-compacting-disk = Compactando disco
+act-compacting-desc = Reconstruyendo disk.qcow2 sin bloques eliminados
+
+# --- Actions: bridge ---
+
+act-bridge-stopped-log = servicio de puente del sistema invitado detenido
+act-bridge-failed-status = El puente del sistema invitado falló: { $error }
+act-bridge-failed-log = el puente del sistema invitado falló: { $error }
+act-clipboard-pushed-log = portapapeles del equipo anfitrión enviado al sistema invitado
+act-clipboard-push-failed-log = falló el envío del portapapeles: { $error }
+act-clipboard-applied-log = { $count } bytes del portapapeles aplicados desde el sistema invitado
+act-start-vm-first-typing = Inicia primero la VM: el comando de configuración se escribe en el sistema invitado.
+act-typing-setup = Escribiendo el comando de configuración del sistema invitado mediante QMP; observa la pantalla del sistema invitado…
+act-setup-typed = Comando de configuración escrito en el sistema invitado. La sincronización del portapapeles comienza cuando se conecte el agente del sistema invitado.
+act-bootstrap-typed-log = secuencia inicial del sistema invitado introducida mediante QMP
+act-typing-failed = No se pudo escribir en el sistema invitado (detalles en el registro del lanzador). Copia el comando manualmente.
+act-bootstrap-typing-failed-log = falló la introducción de la secuencia inicial del sistema invitado: { $error }
+act-drop-copy-failed = No se pudo copiar el archivo soltado: { $error }
+act-drop-copy-failed-log = la copia del archivo soltado falló: { $error }
+act-bridge-port-invalid-log = puente del sistema invitado no iniciado: puerto del puente no válido
+act-bridge-started-log = servicio de puente del sistema invitado iniciado en el proceso del lanzador
+act-files-copied =
+    { $count ->
+        [one] 1 archivo copiado a ReimsShare/incoming
+       *[other] { $count } archivos copiados a ReimsShare/incoming
+    }
+act-drop-gone = { $path } ya no existe
+act-drop-create-folder = no se puede crear la carpeta de entrantes: { $error }
+act-drop-read = no se puede leer { $path }: { $error }
+act-drop-create = no se puede crear { $path }: { $error }
+act-drop-list = no se puede listar { $path }: { $error }
+act-drop-list-folder = no se puede listar la carpeta soltada: { $error }
+act-drop-copy = no se puede copiar { $path }: { $error }
+
+# --- Actions: self-update ---
+
+act-update-dismissed-log = actualización v{ $version } descartada; silencio
+act-update-available-log = actualización disponible: v{ $version }
+act-update-check-none-log = comprobación de actualizaciones: no hay versión más nueva para este sistema
+act-update-check-failed-log = la comprobación de actualizaciones falló: { $error }
+act-downloading-update-log = descargando actualización v{ $version }
+act-update-downloaded-log = actualización v{ $version } descargada y verificada: { $path }
+act-update-no-candidate = la descarga de la actualización terminó sin candidato
+act-update-downloaded-status = Actualización descargada y verificada.
+act-update-cancelled-log = descarga de la actualización cancelada
+act-update-download-failed-log = la descarga de la actualización falló: { $error }
+act-update-download-failed-status = La descarga de la actualización falló: { $error }
+act-update-staged-log = actualización preparada ({ $script }); se reiniciará para instalarla
+act-update-install-failed-status = La instalación de la actualización falló: { $error }
+act-update-install-failed-log = la instalación de la actualización falló: { $error }
+act-autoupdate-on = Comprobaciones automáticas de actualizaciones activadas.
+act-autoupdate-off = Comprobaciones automáticas de actualizaciones desactivadas.
+act-autoupdate-not-saved = El ajuste de comprobación de actualizaciones no se guardó: { $error }
+
+# --- Boot ---
+
+boot-settings-recreated-failed = no se pudo volver a crear settings.toml: { $error }
+boot-settings-invalid-backup = settings.toml no era válido; se guardó una copia de seguridad en { $path }
+boot-folder-unavailable = carpeta portátil no disponible: { $error }
+boot-settings-not-written = no se pudo escribir settings.toml: { $error }
+act-boot-started-log = Reims Studio arrancó con { $backend }
+act-boot-channel-log = canal de motores: { $channel }
+act-boot-settings-present-log = settings.toml predeterminado presente
+act-boot-catalog-count-log =
+    { $count ->
+        [one] 1 compilación de motor disponible localmente
+       *[other] { $count } compilaciones de motor disponibles localmente
+    }
+act-boot-catalog-unavailable-log = catálogo local no disponible: { $error }
+act-boot-catalog-loaded = Catálogo local de motores cargado.
+act-boot-no-catalog = Aún no hay catálogo local. Elige un motor para descargarlo.
+act-boot-language-log = idioma: { $tag } (sistema: { $system })
+
+# --- Progress detail ---
+
+act-progress-downloaded = { $done } descargados
+act-progress-line = { $pct }% · { $done } / { $total }
+
+# --- Installer worker errors ---
+
+inst-no-engine = ningún motor seleccionado para el instalador
+inst-cannot-run-util = no se puede ejecutar reims-util: { $error }
+inst-cannot-read-progress = no se puede leer el progreso de reims-util
+inst-cannot-read-output = no se puede leer la salida de reims-util: { $error }
+inst-cannot-wait = no se puede esperar a reims-util: { $error }
+inst-exited = reims-util terminó con { $status }
+inst-no-image = reims-util no produjo ninguna imagen de instalador
+inst-no-binary = el paquete del motor no contiene el ejecutable reims-util
+inst-image-not-found = no se encontró la imagen del instalador: { $path }
+inst-convert-cannot = no se puede convertir el instalador: { $error }
+inst-convert-failed = la conversión del instalador falló: { $error }
+act-vm-start-task-failed = La tarea de arranque de la VM falló: { $error }
+vm-invalid-ram = RAM inválida: { $error }
+vm-invalid-vcpus = número de vCPU inválido: { $error }
+vm-resolution-format = la resolución debe tener el formato ANCHO×ALTO
+vm-invalid-width = anchura inválida
+vm-invalid-height = altura inválida
+vm-no-engine-selected = no hay ningún motor instalado seleccionado
+
+# --- Sync worker errors (vm/disk/snapshot/bridge) ---
+
+disk-only-qcow2 = solo los discos qcow2 pueden compactarse (formato encontrado: { $format })
+disk-unknown-format = formato desconocido
+disk-overlay = no se puede compactar un disco vinculado a una imagen base; compacta la VM base
+disk-snapshots-first =
+    { $count ->
+        [one] elimina primero la instantánea; la compactación la descartaría
+       *[other] elimina primero las { $count } instantáneas; la compactación las descartaría
+    }
+disk-space = espacio libre insuficiente para compactar con seguridad: se necesitan unos { $need } de espacio libre y solo hay { $free }
+disk-img-run = no se puede ejecutar qemu-img: { $error }
+disk-img-info = qemu-img info falló: { $error }
+disk-convert-run = no se puede ejecutar qemu-img convert: { $error }
+disk-convert-no-pipe = qemu-img convert no devolvió un canal de salida
+disk-convert-output = la salida de qemu-img convert falló: { $error }
+disk-convert-wait = qemu-img convert falló: { $error }
+disk-convert-failed = qemu-img convert (compactación) falló: { $detail }
+disk-check-run = no se puede ejecutar qemu-img check: { $error }
+disk-check-failed = la imagen compactada no superó su comprobación de integridad: { $detail }
+disk-aside = no se puede mover a un lado el disco original: { $error }
+disk-install = no se puede instalar el disco compactado: { $error }
+img-no-binary = el paquete del motor no contiene el ejecutable qemu-img
+img-no-disk = la VM no tiene disk.qcow2
+vm-start-incoming = falló el arranque de la VM entrante: { $error }
+vm-restore-args = falló la restauración de los argumentos de arranque de la VM: { $error }
+vm-kexts-list = no se pueden listar los kexts del sistema invitado: { $error }
+vm-util-opencore-failed = falló reims-util opencore: { $detail }
+vm-firmware-missing = en el paquete del motor falta firmware/{ $name }
+vm-disk-create-run = no se puede crear el disco del sistema: { $error }
+vm-disk-create-failed = no se pudo crear el disco del sistema: { $detail }
+clip-write-failed = la escritura del portapapeles del puente falló: { $error }
+clip-read-failed = la lectura del portapapeles del puente falló: { $error }
+clip-body-failed = falló el contenido del portapapeles transmitido por el puente: { $error }
+clip-network-read-failed = falló la lectura de red del puente: { $error }
+clip-network-body-failed = falló el contenido recibido por red a través del puente: { $error }
+snap-op-failed = qemu-img snapshot { $flag } falló: { $detail }

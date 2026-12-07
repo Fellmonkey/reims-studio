@@ -10,7 +10,7 @@ use super::autoupdate::{
 };
 use super::list_snapshots_task;
 use super::tick::on_tick;
-use super::{apply_ui_prefs, current_ui_prefs, next_accent};
+use super::{apply_ui_prefs, current_ui_prefs};
 use crate::state::Job;
 use crate::ui::theme::Notice;
 use crate::ui::toast::Kind as ToastKind;
@@ -72,17 +72,42 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::SetUiBase(base) => {
             studio.theme.base = base;
+            studio.theme.open_dropdown = None;
             apply_ui_prefs(studio);
             Task::none()
         }
-        Message::CycleUiAccent => {
-            studio.theme.accent = next_accent(studio.theme.accent);
+        Message::SetUiAccent(accent) => {
+            studio.theme.accent = accent;
+            studio.theme.open_dropdown = None;
             apply_ui_prefs(studio);
+            Task::none()
+        }
+        Message::ToggleDropdown(dropdown) => {
+            studio.theme.open_dropdown = if studio.theme.open_dropdown == Some(dropdown) {
+                None
+            } else {
+                Some(dropdown)
+            };
             Task::none()
         }
         Message::SetUiRadius(radius) => {
             studio.theme.radius = radius;
             apply_ui_prefs(studio);
+            Task::none()
+        }
+        Message::SetLanguage(locale) => {
+            studio.locale.set_explicit(locale);
+            studio.theme.open_dropdown = None;
+            save_locale_prefs(studio);
+            Task::none()
+        }
+        Message::SetLanguageSystem => {
+            studio.locale.set_follow_system();
+            save_locale_prefs(studio);
+            Task::none()
+        }
+        Message::LanguageQuery(query) => {
+            studio.locale.query = query;
             Task::none()
         }
         Message::SetupNext => on_setup_next(studio),
@@ -96,8 +121,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::FinishSetup => {
             if !setup_succeeded(studio) {
-                studio.status =
-                    Notice::error("Setup is not complete yet: the VM must start successfully.");
+                studio.status = Notice::error(studio.locale.tr("act-setup-incomplete"));
                 return Task::none();
             }
             let flag = studio.portable_root.join("setup_done.flag");
@@ -105,12 +129,15 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
                 && std::fs::create_dir_all(parent).is_ok()
                 && let Err(error) = std::fs::write(&flag, b"done")
             {
-                studio.push_log(format!("setup_done.flag not written: {error}"));
+                studio.push_log(studio.locale.tr_args(
+                    "act-setup-flag-written",
+                    &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
+                ));
             }
             studio.stage = Stage::Dashboard;
             studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
-            studio.status = Notice::success("Setup complete. You can now use the dashboard.");
-            studio.push_log("setup complete");
+            studio.status = Notice::success(studio.locale.tr("act-setup-complete"));
+            studio.push_log(studio.locale.tr("act-setup-complete-log"));
             Task::none()
         }
         Message::RerunSetup => {
@@ -118,7 +145,10 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             if let Err(error) = std::fs::remove_file(&flag)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                studio.push_log(format!("setup_done.flag not removed: {error}"));
+                studio.push_log(studio.locale.tr_args(
+                    "act-setup-flag-removed",
+                    &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
+                ));
             }
             studio.stage = Stage::Setup(SetupStep::Welcome);
             Task::none()
@@ -126,24 +156,41 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::OpenDoc(url) => {
             match open_url(&url) {
                 Ok(()) => {
-                    studio.status = Notice::success(format!("Opened documentation: {url}"));
+                    studio.status = Notice::success(studio.locale.tr_args(
+                        "act-opened-doc",
+                        &crate::i18n::make_args([("url", crate::i18n::str_arg(&url))]),
+                    ));
                 }
                 Err(error) => {
-                    studio.status = Notice::error(format!("Browser could not start: {error}"));
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-browser-failed",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+                    ));
                 }
             }
             Task::none()
         }
         Message::CopyLogs => clipboard::write(studio.logs.page(studio.log_page, LOG_LINES)),
         Message::CopyText(value) => {
-            studio.status = Notice::success("Copied to the clipboard.");
+            studio.status = Notice::success(studio.locale.tr("act-copied"));
             clipboard::write(value)
         }
         Message::OpenPath(path) => {
             match crate::open_url(&path) {
-                Ok(()) => studio.status = Notice::success(format!("Opened {path}")),
+                Ok(()) => {
+                    studio.status = Notice::success(studio.locale.tr_args(
+                        "act-opened-path",
+                        &crate::i18n::make_args([("path", crate::i18n::str_arg(&path))]),
+                    ));
+                }
                 Err(error) => {
-                    studio.status = Notice::error(format!("Could not open {path}: {error}"));
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-could-not-open",
+                        &crate::i18n::make_args([
+                            ("path", crate::i18n::str_arg(&path)),
+                            ("error", crate::i18n::owned_arg(error)),
+                        ]),
+                    ));
                 }
             }
             Task::none()
@@ -158,11 +205,11 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::Pause => {
             studio.paused = !studio.paused;
-            studio.push_log(if studio.paused {
-                "log paused"
+            studio.push_log(studio.locale.tr(if studio.paused {
+                "act-log-paused"
             } else {
-                "log resumed"
-            });
+                "act-log-resumed"
+            }));
             Task::none()
         }
         Message::Exit => {
@@ -176,7 +223,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::CancelUpdateDownload => {
             if studio.update.state.is_downloading() {
                 studio.update.cancel.store(true, Ordering::Relaxed);
-                studio.status = Notice::warning("Cancelling the update download...");
+                studio.status = Notice::warning(studio.locale.tr("act-cancelling-update"));
             }
             Task::none()
         }
@@ -200,10 +247,26 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
 /// real through the normal Exit message.
 fn on_window_close_requested(studio: &mut Studio, id: iced::window::Id) -> Task<Message> {
     if studio.tray.minimize {
-        studio.push_log("window close requested; minimized to the system tray instead of exiting");
+        studio.push_log(studio.locale.tr("act-window-minimized-log"));
         iced::window::minimize(id, true)
     } else {
         Task::done(Message::Exit)
+    }
+}
+
+/// Persists the locale choice through the same single prefs builder every
+/// other toggle uses, then confirms in the *new* language — the status
+/// line is the first proof the switch took effect.
+fn save_locale_prefs(studio: &mut Studio) {
+    let prefs = current_ui_prefs(studio);
+    match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
+        Ok(()) => studio.status = Notice::success(studio.locale.tr("language-saved")),
+        Err(error) => {
+            studio.status = Notice::error(studio.locale.tr_args(
+                "language-not-saved",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+            ));
+        }
     }
 }
 
@@ -213,14 +276,17 @@ fn on_set_tray_minimize(studio: &mut Studio, enabled: bool) -> Task<Message> {
     let prefs = current_ui_prefs(studio);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         Ok(()) => {
-            studio.status = Notice::success(if enabled {
-                "Closing the window will minimize to the tray."
+            studio.status = Notice::success(studio.locale.tr(if enabled {
+                "act-tray-minimize-on"
             } else {
-                "Closing the window will quit the launcher."
-            });
+                "act-tray-minimize-off"
+            }));
         }
         Err(error) => {
-            studio.status = Notice::error(format!("Tray setting not saved: {error}"));
+            studio.status = Notice::error(studio.locale.tr_args(
+                "act-tray-not-saved",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+            ));
         }
     }
     Task::none()
@@ -252,16 +318,21 @@ fn on_setup_next(studio: &mut Studio) -> Task<Message> {
                 Err(error) => {
                     let error = error.to_string();
                     studio.status = Notice::error(error.clone());
-                    studio
-                        .toasts
-                        .push("VM not created", Some(error), ToastKind::Error);
+                    studio.toasts.push(
+                        studio.locale.tr("act-vm-not-created"),
+                        Some(error),
+                        ToastKind::Error,
+                    );
                     return Task::none();
                 }
             };
             studio.pending_action = Some(Job::start(ActionKind::Vm));
             studio.toasts.busy(
-                "Creating VM",
-                Some(format!("Writing {} and its OpenCore image", job.name)),
+                studio.locale.tr("act-creating-vm"),
+                Some(studio.locale.tr_args(
+                    "act-writing-vm",
+                    &crate::i18n::make_args([("name", crate::i18n::str_arg(&job.name))]),
+                )),
             );
             return Task::perform(
                 async move {

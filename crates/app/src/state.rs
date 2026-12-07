@@ -20,6 +20,7 @@ use shadcn_iced::theme::Radius;
 pub(crate) const TICKS_TO_CLEAR_SENTINEL: u64 = 12;
 use crate::CtlReplyKind;
 use crate::HelpEntry;
+use crate::i18n::{Locale, Translator};
 use crate::ui::theme::Notice;
 use crate::ui::theme::Tone;
 use crate::ui::toast::Store;
@@ -56,14 +57,17 @@ impl SetupStep {
         Self::Configure,
         Self::Install,
     ];
-    /// Short titles shown above the progress bar.
-    pub(crate) const TITLES: [&'static str; 5] = [
-        "Welcome",
-        "Check this PC",
-        "Choose an engine",
-        "Configure guest",
-        "Install macOS",
-    ];
+    /// Short title shown above the progress bar, in the active locale.
+    pub(crate) fn title(self, tr: &Translator) -> String {
+        let key = match self {
+            Self::Welcome => "step-welcome",
+            Self::Doctor => "step-doctor",
+            Self::Engine => "step-engine",
+            Self::Configure => "step-configure",
+            Self::Install => "step-install",
+        };
+        tr.format(key)
+    }
 
     pub(crate) fn index(self) -> usize {
         match self {
@@ -119,15 +123,16 @@ pub(crate) enum Page {
 pub(crate) type Stage = Page;
 
 impl Page {
-    /// Short title shown in the window header.
-    pub(crate) const fn title(self) -> &'static str {
-        match self {
-            Self::Setup(_) => "Setup",
-            Self::Dashboard => "Virtual machine",
-            Self::Engine => "Engine",
-            Self::Settings => "Settings",
-            Self::About => "About",
-        }
+    /// Short title shown in the window header, in the active locale.
+    pub(crate) fn title(self, tr: &Translator) -> String {
+        let key = match self {
+            Self::Setup(_) => "page-setup",
+            Self::Dashboard => "page-dashboard",
+            Self::Engine => "page-engine",
+            Self::Settings => "page-settings",
+            Self::About => "page-about",
+        };
+        tr.format(key)
     }
 }
 
@@ -158,15 +163,16 @@ pub(crate) enum ActionKind {
 }
 
 impl ActionKind {
-    /// Label used in the completion badge.
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Doctor => "Host checks",
-            Self::Catalog => "Catalog refresh",
-            Self::Install => "Engine install",
-            Self::Vm => "VM creation",
-            Self::Launch => "VM launch",
-        }
+    /// Label used in the completion badge, in the active locale.
+    pub(crate) fn label(self, tr: &Translator) -> String {
+        let key = match self {
+            Self::Doctor => "action-kind-doctor",
+            Self::Catalog => "action-kind-catalog",
+            Self::Install => "action-kind-install",
+            Self::Vm => "action-kind-vm",
+            Self::Launch => "action-kind-launch",
+        };
+        tr.format(key)
     }
 }
 
@@ -186,6 +192,8 @@ pub(crate) struct VmCreateJob {
     /// system's first start.
     pub(crate) auto_guest_setup: bool,
     pub(crate) engine_id: String,
+    /// Locale captured at job creation, for worker-thread error wording.
+    pub(crate) locale: crate::i18n::Locale,
 }
 
 /// Everything the background Doctor run learned about this host.
@@ -373,6 +381,9 @@ impl<T> Job<T> {
 pub(crate) struct ActionFeedback {
     /// Which action completed.
     pub(crate) kind: ActionKind,
+    /// Its label, formatted in the locale active when it finished — the
+    /// badge is a historical record, not live chrome.
+    pub(crate) label: String,
     /// Wall-clock duration in milliseconds.
     pub(crate) elapsed_ms: u128,
     /// Whether the action succeeded.
@@ -569,6 +580,130 @@ pub(crate) struct MetricsState {
     pub(crate) vm_busy: bool,
 }
 
+/// Interface language: the active locale, its translator and where the
+/// choice came from. Mirrors [`ThemeState`]: no stored choice means
+/// "follow the system", re-resolved at every launch, and an explicit pick
+/// (welcome step or Settings) persists in `ui_settings.toml`.
+pub(crate) struct LocaleState {
+    /// Locale every migrated string renders in right now.
+    pub(crate) active: Locale,
+    /// Fluent bundle chain for `active` (English fallback included).
+    pub(crate) translator: Translator,
+    /// No stored choice yet: `active` tracks the system language.
+    pub(crate) follow_system: bool,
+    /// Raw OS tag (`"ru-RU"`), shown when the system language is not
+    /// shipped yet.
+    pub(crate) system_tag: Option<String>,
+    /// Shipped locale matching `system_tag`, if any — the picker's
+    /// "System" badge target and the follow-system resolution.
+    pub(crate) system_locale: Option<Locale>,
+    /// Language-picker search text; only rendered once the registry
+    /// outgrows a scroll-free list (see the picker component).
+    pub(crate) query: String,
+}
+
+impl LocaleState {
+    /// Resolves the boot locale from the stored preference (if any) and
+    /// the OS language, in that priority order.
+    pub(crate) fn resolve(stored: Option<Locale>) -> Self {
+        let system_tag = crate::i18n::detect_system_tag();
+        let (active, system_locale) = crate::i18n::resolve(stored, system_tag.as_deref());
+        Self {
+            translator: Translator::new(active),
+            active,
+            follow_system: stored.is_none(),
+            system_tag,
+            system_locale,
+            query: String::new(),
+        }
+    }
+
+    /// Test seam: renders in `locale` without turning the pick into a
+    /// stored choice, so preference-file assertions keep their
+    /// follow-the-system shape.
+    #[cfg(test)]
+    pub(crate) fn pin(&mut self, locale: Locale) {
+        self.active = locale;
+        self.translator = Translator::new(locale);
+    }
+
+    /// Applies an explicit user pick and rebuilds the translator, so the
+    /// very next frame renders in the new language.
+    pub(crate) fn set_explicit(&mut self, locale: Locale) {
+        self.active = locale;
+        self.follow_system = false;
+        self.translator = Translator::new(locale);
+    }
+
+    /// Returns to the system language (or the English fallback when the
+    /// system language is not shipped).
+    pub(crate) fn set_follow_system(&mut self) {
+        self.follow_system = true;
+        self.active = self.system_locale.unwrap_or_default();
+        self.translator = Translator::new(self.active);
+    }
+
+    /// The preference worth persisting: `None` while following the
+    /// system, exactly like the theme's `follow_system`.
+    pub(crate) fn stored(&self) -> Option<Locale> {
+        if self.follow_system {
+            None
+        } else {
+            Some(self.active)
+        }
+    }
+
+    /// Whether the active locale lays out right-to-left. Frame containers
+    /// (rail/sidebar side, footer order) and per-widget rows mirror on
+    /// this; text alignment mirrors on [`Self::start_align`]. Text shaping
+    /// itself is the renderer's bidi handling.
+    pub(crate) fn rtl(&self) -> bool {
+        self.active.is_rtl()
+    }
+
+    /// The reading-start alignment for the active locale: right in RTL,
+    /// left otherwise. Paragraphs and headings align to it.
+    pub(crate) fn start_align(&self) -> iced::alignment::Horizontal {
+        if self.rtl() {
+            iced::alignment::Horizontal::Right
+        } else {
+            iced::alignment::Horizontal::Left
+        }
+    }
+
+    /// Rewrites ASCII digits in already-formatted text to the active
+    /// locale's numeral system (no-op for ASCII-digit locales). For
+    /// strings built outside the translator (step numbers, percents).
+    pub(crate) fn digits(&self, text: &str) -> String {
+        if self.active.uses_local_digits() {
+            crate::i18n::localize_digits(text)
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// Formats one message key in the active locale.
+    pub(crate) fn tr(&self, key: &str) -> String {
+        self.translator.format(key)
+    }
+
+    /// Formats one message key with `{ $arg }` placeables.
+    pub(crate) fn tr_args(&self, key: &str, args: &fluent_bundle::FluentArgs<'_>) -> String {
+        self.translator.format_args(key, Some(args))
+    }
+}
+
+/// Which appearance dropdown (if any) is expanded in the Settings card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dropdown {
+    /// Interface language.
+    Language,
+    /// Base color preset.
+    Base,
+    /// Accent color preset.
+    Accent,
+}
+
 /// Appearance chosen in Settings and persisted in `ui_settings.toml`.
 pub(crate) struct ThemeState {
     pub(crate) mode: Mode,
@@ -583,6 +718,8 @@ pub(crate) struct ThemeState {
     pub(crate) follow_system: bool,
     /// Last known window width in pixels; drives wide/narrow layouts.
     pub(crate) viewport_w: f32,
+    /// Currently expanded appearance dropdown, if any.
+    pub(crate) open_dropdown: Option<Dropdown>,
 }
 
 /// GitHub-release autoupdate shown by the floating update card.
@@ -663,6 +800,7 @@ pub(crate) struct Studio {
     pub(crate) doctor: DoctorUiState,
     pub(crate) metrics: MetricsState,
     pub(crate) theme: ThemeState,
+    pub(crate) locale: LocaleState,
     pub(crate) update: UpdateUiState,
     pub(crate) tray: TrayState,
 }
@@ -735,10 +873,18 @@ pub(crate) enum Message {
     SystemModeDetected(Mode),
     /// Switch the base color preset.
     SetUiBase(BaseColor),
-    /// Cycle to the next accent preset (wrapping through none).
-    CycleUiAccent,
+    /// Switch the accent preset from its dropdown (`None` = follow base).
+    SetUiAccent(Option<Accent>),
+    /// Expand or collapse one appearance dropdown.
+    ToggleDropdown(Dropdown),
     /// Switch the corner radius preset.
     SetUiRadius(Radius),
+    /// Switch the interface language to an explicit pick.
+    SetLanguage(Locale),
+    /// Follow the OS language instead of a stored choice.
+    SetLanguageSystem,
+    /// Language-picker search text.
+    LanguageQuery(String),
     /// Advance in the setup flow.
     SetupNext,
     /// Go back one setup step.
@@ -818,7 +964,11 @@ pub(crate) enum Message {
     ApplyHostFix(usize),
     /// Result of an elevated fix running on a background task.
     FixApplied {
+        /// Localized fix title, for the status line.
         label: String,
+        /// Finding code of the fix; the handler marks completion by code,
+        /// never by comparing display text.
+        code: String,
         result: Result<String, String>,
         restart: bool,
     },
@@ -998,16 +1148,26 @@ pub(crate) fn finish_action(studio: &mut Studio, kind: ActionKind, outcome: Acti
             .elapsed()
             .map_or(0, |elapsed| elapsed.as_millis()),
     };
+    let label = kind.label(&studio.locale.translator);
     studio.last_action = Some(ActionFeedback {
         kind,
+        label: label.clone(),
         elapsed_ms,
         ok: outcome == ActionResult::Succeeded,
     });
     let load = match outcome {
-        ActionResult::Succeeded => Load::Ready(format!("Completed in {elapsed_ms} ms")),
+        ActionResult::Succeeded => Load::Ready(studio.locale.tr_args(
+            "act-completed-in",
+            &crate::i18n::make_args([(
+                "ms",
+                crate::i18n::num_arg(u64::try_from(elapsed_ms).unwrap_or(u64::MAX)),
+            )]),
+        )),
         ActionResult::Failed => Load::Failed(studio.status.text.clone()),
     };
-    studio.toasts.finish(load, kind.label())
+    studio
+        .toasts
+        .finish(load, &label, &studio.locale.translator)
 }
 
 impl Studio {

@@ -19,13 +19,9 @@ pub(crate) const CHANNELS: [Channel; 3] = [Channel::Master, Channel::Development
 /// Tab labels, in the same order as [`CHANNELS`].
 pub(crate) const CHANNEL_LABELS: [&str; CHANNELS.len()] = ["master", "development", "patched"];
 
-/// One-line description of each channel, in the same order as [`CHANNELS`].
-pub(crate) const CHANNEL_HELP: [&str; CHANNELS.len()] = [
-    "Pinned upstream revision — the default, conservative channel.",
-    "Newest pinned upstream revisions with the latest WHPX and iGPU fixes (opt-in).",
-    "Pinned upstream plus maintainer patches from `patches/*.patch` (opt-in).",
-];
-
+/// One-line descriptions of each channel live in the bundles
+/// (`channel-help-master` etc.); this module only orders the tabs.
+///
 /// Shortens a revision for display; canonical hashes stay copyable in full.
 /// Deliberately unlike `catalog::short_sha` (8 chars plus an ellipsis for
 /// commit entries): revisions here are truncated bare at nine characters.
@@ -40,13 +36,17 @@ pub(crate) fn channel_at(index: usize) -> Channel {
 
 /// Renders the engine page.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     if studio.engines.is_empty() {
-        return t::scroll_box(t::empty_state(
-            "No engine builds yet",
-            "Download the published index from GitHub, then pick a build for this host.",
-            "Refresh from GitHub",
-            Message::RefreshCatalog,
-        ));
+        return t::scroll_box_dir(
+            studio.locale.rtl(),
+            t::empty_state(
+                tr.tr("engine-empty-title"),
+                tr.tr("engine-empty-hint"),
+                tr.tr("engine-refresh"),
+                Message::RefreshCatalog,
+            ),
+        );
     }
     let builds = build_list(studio, theme);
     let detail = detail(studio, theme);
@@ -65,7 +65,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .width(Length::Fill)
             .into()
     };
-    t::scroll_box(
+    t::scroll_box_dir(
+        studio.locale.rtl(),
         column![summary(studio, theme), body,]
             .spacing(tokens::GAP_LG)
             .width(Length::Fill),
@@ -75,43 +76,50 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 /// Top strip: which engine the VM runs now, where engines come from, and what
 /// the channels mean — the context the old page made users infer.
 fn summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let active = studio
         .installed_engine_id
         .as_deref()
-        .unwrap_or("no engine installed yet");
+        .map_or_else(|| tr.tr("ep-no-engine"), ToOwned::to_owned);
     let installed = studio
         .engines
         .iter()
         .filter(|engine| crate::catalog::engine_is_installed(&studio.portable_root, engine))
         .count();
-    let source = match studio.catalog_state {
-        CatalogState::Remote => "GitHub release (fresh)",
-        CatalogState::Cached => "local cache (offline copy)",
-        CatalogState::Empty => "not downloaded yet",
-    };
+    let source = tr.tr(match studio.catalog_state {
+        CatalogState::Remote => "ep-src-remote",
+        CatalogState::Cached => "ep-src-cached",
+        CatalogState::Empty => "ep-src-empty",
+    });
     t::card_headed(
-        "Engine",
-        "Active build & provenance",
-        "whose build is this?",
+        studio.locale.rtl(),
+        tr.tr("page-engine"),
+        tr.tr("ep-summary-title"),
+        tr.tr("ep-summary-meta"),
         column![
             row![
-                widgets::kv(theme, "Active for the VM", active.to_owned()),
-                widgets::kv(theme, "Channel", studio.channel.to_string()),
-                widgets::kv(theme, "Installed here", format!("{installed}")),
-                widgets::kv(theme, "Catalog", source),
+                widgets::kv(theme, studio.locale.rtl(), tr.tr("ep-kv-active"), active),
+                widgets::kv(
+                    theme,
+                    studio.locale.rtl(),
+                    tr.tr("kv-channel"),
+                    studio.channel.to_string()
+                ),
+                widgets::kv(
+                    theme,
+                    studio.locale.rtl(),
+                    tr.tr("ep-kv-installed-here"),
+                    format!("{installed}")
+                ),
+                widgets::kv(theme, studio.locale.rtl(), tr.tr("ep-kv-catalog"), source),
             ]
             .spacing(tokens::GAP_LG)
             .wrap(),
-            t::muted(
-                theme,
-                "An engine is a CI-built bundle: the reims-vgpu guest drivers and virtual GPU \
-                 (steelbrain/reims-vgpu) plus the patched QEMU (steelbrain/qemu-reims-vgpu). \
-                 This launcher never compiles an engine; it downloads, verifies and selects one.",
-            ),
+            t::muted(theme, tr.tr("ep-summary-body")),
             row![
-                t::secondary("Refresh from GitHub", Message::RefreshCatalog),
+                t::secondary(tr.tr("engine-refresh"), Message::RefreshCatalog),
                 t::secondary(
-                    "Build documentation",
+                    tr.tr("ep-build-docs"),
                     Message::OpenDoc(
                         "https://github.com/Fellmonkey/reims-studio/blob/main/docs/ENGINE.md"
                             .to_owned(),
@@ -128,17 +136,18 @@ fn summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// Left column: channel tabs, catalog source and one row per build.
 fn build_list<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let channel_tabs = widgets::enum_tabs(
-        &CHANNEL_LABELS,
+        widgets::labels_vec(&CHANNEL_LABELS),
         studio.channel,
         channel_at,
         Message::Channel,
     );
-    let source = match studio.catalog_state {
-        CatalogState::Remote => "Source: GitHub release",
-        CatalogState::Cached => "Source: local cache",
-        CatalogState::Empty => "Source: none",
-    };
+    let source = tr.tr(match studio.catalog_state {
+        CatalogState::Remote => "engine-source-remote",
+        CatalogState::Cached => "engine-source-cached",
+        CatalogState::Empty => "engine-source-none",
+    });
     let rows: Vec<Ui<'a>> = studio
         .engines
         .iter()
@@ -147,30 +156,29 @@ fn build_list<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .map(|(index, engine)| build_row(studio, theme, index, engine))
         .collect();
     let rows: Ui<'a> = if rows.is_empty() {
-        t::muted(
-            theme,
-            "No builds published for this channel yet. Refresh from GitHub or pick another channel.",
-        )
+        t::muted(theme, tr.tr("engine-none-channel"))
     } else {
         t::list_tray(
             theme,
             column(rows).spacing(tokens::GAP_XS).width(Length::Fill),
         )
     };
-    let channel_index = CHANNELS
-        .iter()
-        .position(|channel| *channel == studio.channel)
-        .unwrap_or(0);
+    let channel_help = tr.tr(match studio.channel {
+        Channel::Master => "channel-help-master",
+        Channel::Development => "channel-help-development",
+        Channel::Patched => "channel-help-patched",
+    });
     t::card_headed(
-        "Engine",
-        "Published builds",
-        "GitHub release",
+        studio.locale.rtl(),
+        tr.tr("page-engine"),
+        tr.tr("ep-builds-title"),
+        tr.tr("engine-meta"),
         column![
             channel_tabs,
-            t::muted(theme, CHANNEL_HELP[channel_index]),
+            t::muted(theme, channel_help),
             rows,
             row![
-                t::secondary("Refresh from GitHub", Message::RefreshCatalog),
+                t::secondary(tr.tr("engine-refresh"), Message::RefreshCatalog),
                 t::muted(theme, source),
             ]
             .spacing(tokens::GAP_SM)
@@ -190,11 +198,12 @@ fn build_row<'a>(
 ) -> Ui<'a> {
     let installed = crate::catalog::engine_is_installed(&studio.portable_root, engine);
     let active = studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str());
+    let tr = &studio.locale;
     let mut badges: Vec<Ui<'a>> = Vec::new();
     if active {
-        badges.push(t::badge("Active", Tone::Success));
+        badges.push(t::badge(tr.tr("ep-badge-active"), Tone::Success));
     } else if installed {
-        badges.push(t::badge("Installed", Tone::Info));
+        badges.push(t::badge(tr.tr("engine-installed"), Tone::Info));
     }
     let content: Ui<'a> = column![
         row![
@@ -205,16 +214,26 @@ fn build_row<'a>(
         .align_y(iced::Alignment::Center),
         t::muted(
             theme,
-            format!(
-                "{} · {} · macOS {}",
-                engine
-                    .built_at
-                    .as_deref()
-                    .map(catalog::human_date)
-                    .unwrap_or_else(|| String::from("undated")),
-                format::bytes(engine.archive_size),
-                engine.supported_macos_range
-            )
+            tr.tr_args(
+                "ep-row-meta",
+                &crate::i18n::make_args([
+                    (
+                        "date",
+                        crate::i18n::owned_arg(
+                            engine
+                                .built_at
+                                .as_deref()
+                                .map(|built| catalog::human_date(built, &tr.translator))
+                                .unwrap_or_else(|| tr.tr("ep-undated")),
+                        )
+                    ),
+                    (
+                        "size",
+                        crate::i18n::owned_arg(format::bytes(engine.archive_size))
+                    ),
+                    ("range", crate::i18n::str_arg(&engine.supported_macos_range)),
+                ]),
+            ),
         ),
     ]
     .spacing(2)
@@ -229,15 +248,17 @@ fn build_row<'a>(
 
 /// Right column: everything about the selected build.
 fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let Some(engine) = selected(studio) else {
         return t::card_headed(
-            "Engine",
-            "No build selected",
-            "GitHub release",
+            studio.locale.rtl(),
+            tr.tr("page-engine"),
+            tr.tr("ep-none-title"),
+            tr.tr("engine-meta"),
             t::empty_state(
-                "Nothing to show yet",
-                "Refresh the catalog from GitHub, then pick a build on the left.",
-                "Refresh from GitHub",
+                tr.tr("ep-detail-empty-title"),
+                tr.tr("ep-detail-empty-hint"),
+                tr.tr("engine-refresh"),
                 Message::RefreshCatalog,
             ),
         );
@@ -246,11 +267,11 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let active = studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str());
     let mut badges: Vec<Ui<'a>> = vec![t::badge(engine.channel.to_string(), Tone::Info)];
     if active {
-        badges.push(t::badge("Active for the VM", Tone::Success));
+        badges.push(t::badge(tr.tr("ep-active-vm"), Tone::Success));
     } else if installed {
-        badges.push(t::badge("Installed", Tone::Success));
+        badges.push(t::badge(tr.tr("engine-installed"), Tone::Success));
     } else {
-        badges.push(t::badge("Not installed", Tone::Warning));
+        badges.push(t::badge(tr.tr("ep-not-installed"), Tone::Warning));
     }
 
     let install_control: Ui<'a> = if studio.engine_install.installing {
@@ -259,25 +280,25 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 studio.engine_install.downloaded,
                 studio.engine_install.total
             ),
-            t::secondary("Cancel download", Message::CancelInstall),
+            t::secondary(tr.tr("engine-cancel-download"), Message::CancelInstall),
         ]
         .spacing(tokens::GAP_SM)
         .into()
     } else if studio.engine_install.failed {
         column![
-            t::badge("Download failed", Tone::Error),
-            t::primary("Retry install", Message::RetryInstall),
+            t::badge(tr.tr("engine-download-failed"), Tone::Error),
+            t::primary(tr.tr("engine-retry-install"), Message::RetryInstall),
         ]
         .spacing(tokens::GAP_SM)
         .into()
     } else if installed {
-        t::badge("Ready to use", Tone::Success)
+        t::badge(tr.tr("ep-ready"), Tone::Success)
     } else {
-        t::primary("Download and install", Message::InstallEngine)
+        t::primary(tr.tr("engine-download-install"), Message::InstallEngine)
     };
 
     let use_for_vm = t::primary_enabled(
-        "Use for the VM",
+        tr.tr("ep-use-for-vm"),
         (installed && !active).then_some(Message::ApplyEngine),
     );
 
@@ -292,9 +313,12 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .and_then(catalog::changelog_summary)
         .map(|summary| {
             column![
-                t::badge("AI summary", Tone::Success),
-                container(t::scroll_box(text(summary).size(12.0).width(Length::Fill)))
-                    .height(tokens::LOG_VIEW_H),
+                t::badge(tr.tr("engine-ai-summary"), Tone::Success),
+                container(t::scroll_box_dir(
+                    studio.locale.rtl(),
+                    text(summary).size(12.0).width(Length::Fill)
+                ))
+                .height(tokens::LOG_VIEW_H),
             ]
             .spacing(tokens::GAP_XS)
             .into()
@@ -307,7 +331,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             Some(raw) => container(text(raw).size(12.0).width(Length::Fill))
                 .height(tokens::LOG_VIEW_H)
                 .into(),
-            None => t::muted(theme, "No changelog published yet."),
+            None => t::muted(theme, tr.tr("engine-no-changelog")),
         }
     } else {
         let mut accordion = shadcn_iced::accordion::accordion().bordered(true);
@@ -316,7 +340,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 format!(
                     "{} · {}",
                     catalog::short_sha(&entry.sha),
-                    catalog::human_date(&entry.date)
+                    catalog::human_date(&entry.date, &tr.translator)
                 ),
                 column![
                     text(entry.subject).size(13.0).width(Length::Fill),
@@ -325,15 +349,16 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .spacing(tokens::GAP_XS),
             );
         }
-        container(t::scroll_box(accordion))
+        container(t::scroll_box_dir(studio.locale.rtl(), accordion))
             .height(tokens::LOG_VIEW_H)
             .into()
     };
 
     t::card_headed(
-        "Engine",
-        "Selected build",
-        "Details and release notes",
+        studio.locale.rtl(),
+        tr.tr("page-engine"),
+        tr.tr("ep-detail-title"),
+        tr.tr("ep-detail-meta"),
         column![
             row![
                 text(&engine.engine_id).size(18.0).width(Length::Fill),
@@ -342,58 +367,82 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
             .wrap(),
-            t::muted(
-                theme,
-                "Provenance — pinned upstream revisions this bundle was built from:",
-            ),
-            row![
-                widgets::kv_cell(theme, "Host", engine.os.to_string()),
-                widgets::kv_cell(theme, "ABI", engine.abi_version.to_string()),
-            ]
-            .spacing(tokens::GAP_LG),
-            row![
-                widgets::kv_cell(theme, "macOS", engine.supported_macos_range.clone()),
-                widgets::kv_cell(theme, "Archive", format::bytes(engine.archive_size)),
-            ]
-            .spacing(tokens::GAP_LG),
+            t::muted(theme, tr.tr("ep-provenance")),
             row![
                 widgets::kv_cell(
                     theme,
-                    "Built",
-                    engine
-                        .built_at
-                        .as_deref()
-                        .map(catalog::human_date)
-                        .unwrap_or_else(|| String::from("unknown")),
+                    studio.locale.rtl(),
+                    tr.tr("kv-host"),
+                    engine.os.to_string()
                 ),
                 widgets::kv_cell(
                     theme,
+                    studio.locale.rtl(),
+                    "ABI",
+                    engine.abi_version.to_string()
+                ),
+            ]
+            .spacing(tokens::GAP_LG),
+            row![
+                widgets::kv_cell(
+                    theme,
+                    studio.locale.rtl(),
+                    "macOS",
+                    engine.supported_macos_range.clone()
+                ),
+                widgets::kv_cell(
+                    theme,
+                    studio.locale.rtl(),
+                    tr.tr("ep-kv-archive"),
+                    format::bytes(engine.archive_size),
+                ),
+            ]
+            .spacing(tokens::GAP_LG),
+            row![
+                widgets::kv_cell(
+                    theme,
+                    studio.locale.rtl(),
+                    tr.tr("kv-built"),
+                    engine
+                        .built_at
+                        .as_deref()
+                        .map(|built| catalog::human_date(built, &tr.translator))
+                        .unwrap_or_else(|| tr.tr("dash-unknown")),
+                ),
+                widgets::kv_cell(
+                    theme,
+                    studio.locale.rtl(),
                     "reims-vgpu",
                     engine
                         .source_revision
                         .as_deref()
                         .map(short_revision)
-                        .unwrap_or_else(|| String::from("unknown")),
+                        .unwrap_or_else(|| tr.tr("dash-unknown")),
                 ),
             ]
             .spacing(tokens::GAP_LG),
             row![
                 widgets::kv_cell(
                     theme,
-                    "QEMU fork",
+                    studio.locale.rtl(),
+                    tr.tr("ep-kv-qemu-fork"),
                     engine
                         .qemu_revision
                         .as_deref()
                         .map(short_revision)
-                        .unwrap_or_else(|| String::from("unknown")),
+                        .unwrap_or_else(|| tr.tr("dash-unknown")),
                 ),
                 row![
                     widgets::kv(
                         theme,
+                        studio.locale.rtl(),
                         "SHA-256",
                         engine.archive_sha256.chars().take(16).collect::<String>(),
                     ),
-                    t::secondary("Copy", Message::CopyText(engine.archive_sha256.clone())),
+                    t::secondary(
+                        tr.tr("action-copy"),
+                        Message::CopyText(engine.archive_sha256.clone()),
+                    ),
                 ]
                 .spacing(tokens::GAP_SM)
                 .width(Length::FillPortion(1)),
@@ -402,13 +451,17 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             row![
                 install_control,
                 use_for_vm,
-                t::icon_action("copy", "Copy download URL", Some(Message::CopyEngineUrl)),
-                t::secondary("Release page", Message::OpenRelease),
+                t::icon_action(
+                    "copy",
+                    tr.tr("engine-copy-url"),
+                    Some(Message::CopyEngineUrl),
+                ),
+                t::secondary(tr.tr("ep-release-page"), Message::OpenRelease),
             ]
             .spacing(tokens::GAP_SM)
             .wrap(),
             format::maybe(summary_view),
-            t::muted(theme, "Commit history"),
+            t::muted(theme, tr.tr("engine-history")),
             changelog_view,
         ]
         .spacing(tokens::GAP_SM)
@@ -418,7 +471,6 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::ui::screens::engine::CHANNEL_HELP;
     use crate::ui::screens::engine::CHANNEL_LABELS;
     use crate::ui::screens::engine::CHANNELS;
     use crate::ui::screens::engine::channel_at;
@@ -432,7 +484,6 @@ mod tests {
             "2d9abe049"
         );
         assert_eq!(short_revision("abc"), "abc");
-        assert_eq!(CHANNEL_HELP.len(), CHANNELS.len());
     }
 
     #[test]

@@ -20,7 +20,10 @@ pub(super) fn on_telemetry(studio: &mut Studio, message: Message) -> Task<Messag
         Message::VmTuningDone(result) => {
             match result {
                 Ok(text) => studio.push_log(&text),
-                Err(error) => studio.push_log(format!("host tuning failed: {error}")),
+                Err(error) => studio.push_log(studio.locale.tr_args(
+                    "act-host-tuning-failed-log",
+                    &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+                )),
             }
             Task::none()
         }
@@ -28,7 +31,7 @@ pub(super) fn on_telemetry(studio: &mut Studio, message: Message) -> Task<Messag
             studio.preview.busy = false;
             studio.preview.error = None;
             if frame.blank {
-                studio.push_log("screen dump was blank; the last preview frame is kept");
+                studio.push_log(studio.locale.tr("act-screen-blank-log"));
             } else {
                 studio.preview.frame = Some(frame);
             }

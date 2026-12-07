@@ -21,6 +21,9 @@ ureq.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+fluent-bundle.workspace = true
+unic-langid.workspace = true
+sys-locale.workspace = true
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
 # Decodes the bundled app icon PNG for the system tray.
 image = { version = "0.25", default-features = false, features = ["png"] }

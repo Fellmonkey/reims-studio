@@ -19,33 +19,54 @@ use iced::alignment::Vertical;
 use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
 
-pub(crate) const RECOVERY_STEPS: &str = "In macOS Recovery: open Disk Utility, erase the largest QEMU HARDDISK Media (~137 GB) as APFS, quit Disk Utility, then choose Reinstall macOS and select the new Macintosh HD.";
-pub(crate) const RECOVERY_NOTE: &str = "The locked 2.5 GB macOS Base System is the installer itself, not the install target; the ~134 MB disk is OpenCore. The launcher cannot format the guest disk: macOS is not running yet.";
-
 /// Label of the primary forward button on the current step.
-pub(crate) fn forward_label(step: SetupStep, vm_created: bool) -> &'static str {
-    match step {
-        SetupStep::Welcome => "Run checks",
-        SetupStep::Doctor | SetupStep::Engine => "Continue",
-        SetupStep::Configure if vm_created => "Continue to macOS installer",
-        SetupStep::Configure => "Create VM and continue",
-        SetupStep::Install => "Open dashboard",
-    }
+///
+/// Recovery checklist wording lives in the bundles (`recovery-steps`,
+/// `recovery-note`); the English bundle is the source its tests assert on.
+pub(crate) fn forward_label(
+    step: SetupStep,
+    vm_created: bool,
+    tr: &crate::i18n::Translator,
+) -> String {
+    let key = match step {
+        SetupStep::Welcome => "action-run-checks",
+        SetupStep::Doctor | SetupStep::Engine => "action-continue",
+        SetupStep::Configure if vm_created => "action-continue-installer",
+        SetupStep::Configure => "action-create-vm",
+        SetupStep::Install => "action-open-dashboard",
+    };
+    tr.format(key)
 }
 
 /// Renders the current setup step.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a> {
+    let rtl = studio.locale.rtl();
     let index = step.index();
     let number = index + 1;
+    let start_align = if rtl {
+        iced::alignment::Horizontal::Right
+    } else {
+        iced::alignment::Horizontal::Left
+    };
+    let start_row = |content: Ui<'a>| container(content).width(Length::Fill).align_x(start_align);
     let sidebar = container(
         column![
-            text("Set up Reims Studio").size(19.0),
-            t::muted(theme, "Portable macOS VM"),
+            start_row(text(studio.locale.tr("setup-title")).size(19.0).into()),
+            start_row(t::muted(theme, studio.locale.tr("setup-subtitle"))),
             t::divider(),
-            rail::view(index),
+            rail::view(index, &studio.locale.translator),
             iced::widget::Space::new().height(Length::Fill),
             t::steps(number, SetupStep::ALL.len()),
-            t::muted(theme, format!("Step {number} of {}", SetupStep::ALL.len()),),
+            start_row(t::muted(
+                theme,
+                studio.locale.tr_args(
+                    "setup-step-of",
+                    &crate::i18n::make_args([
+                        ("current", crate::i18n::num_arg(number as u64)),
+                        ("total", crate::i18n::num_arg(SetupStep::ALL.len() as u64)),
+                    ]),
+                ),
+            )),
         ]
         .spacing(tokens::GAP_LG),
     )
@@ -67,17 +88,23 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
     let (allowed, reason) = can_continue(studio, step);
     let mut controls: Vec<Ui<'a>> = Vec::new();
     if step.previous().is_some() {
-        controls.push(t::secondary("Back", Message::SetupBack));
+        controls.push(t::secondary(
+            studio.locale.tr("action-back"),
+            Message::SetupBack,
+        ));
     }
     if step == SetupStep::Install {
         controls.push(t::primary_enabled(
-            "Open dashboard",
+            studio.locale.tr("action-open-dashboard"),
             allowed.then_some(Message::FinishSetup),
         ));
-        controls.push(t::secondary("Settings", Message::Stage(Page::Settings)));
+        controls.push(t::secondary(
+            studio.locale.tr("page-settings"),
+            Message::Stage(Page::Settings),
+        ));
     } else {
         controls.push(t::primary_enabled(
-            forward_label(step, studio.form.vm_created),
+            forward_label(step, studio.form.vm_created, &studio.locale.translator),
             allowed.then_some(Message::SetupNext),
         ));
     }
@@ -94,12 +121,29 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
             crate::InstallerState::Downloading(_)
         );
     let reason_view: Ui<'a> = format::maybe((!allowed && !busy).then(|| t::muted(theme, reason)));
-    let footer = row![
-        row(controls).spacing(tokens::GAP_MD),
-        container(reason_view).width(Length::Fill),
-    ]
-    .spacing(tokens::GAP_XL)
-    .align_y(Vertical::Center);
+    // RTL mirrors the footer: the primary action sits at the left (the
+    // reading end), Back at the right start, and the disabled-reason
+    // fills from the right-aligned start side.
+    let footer: Ui<'a> = if rtl {
+        controls.reverse();
+        row![
+            container(reason_view)
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Right),
+            row(controls).spacing(tokens::GAP_MD),
+        ]
+        .spacing(tokens::GAP_XL)
+        .align_y(Vertical::Center)
+        .into()
+    } else {
+        row![
+            row(controls).spacing(tokens::GAP_MD),
+            container(reason_view).width(Length::Fill),
+        ]
+        .spacing(tokens::GAP_XL)
+        .align_y(Vertical::Center)
+        .into()
+    };
 
     let main = column![
         container(body).width(Length::Fill).height(Length::Fill),
@@ -108,21 +152,28 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
     ]
     .spacing(tokens::GAP_LG)
     .height(Length::Fill);
-    row![sidebar, main]
-        .spacing(tokens::GAP_XL)
-        .height(Length::Fill)
-        .into()
+    if rtl {
+        row![main, sidebar]
+            .spacing(tokens::GAP_XL)
+            .height(Length::Fill)
+            .into()
+    } else {
+        row![sidebar, main]
+            .spacing(tokens::GAP_XL)
+            .height(Length::Fill)
+            .into()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::SetupStep;
-    use crate::ui::screens::setup::RECOVERY_NOTE;
-    use crate::ui::screens::setup::RECOVERY_STEPS;
+    use crate::i18n::{Locale, Translator};
     use crate::ui::screens::setup::forward_label;
 
     #[test]
     fn forward_labels_follow_the_step_table() {
+        let tr = Translator::new(Locale::ENGLISH);
         let cases = [
             (SetupStep::Welcome, "Run checks"),
             (SetupStep::Doctor, "Continue"),
@@ -131,29 +182,31 @@ mod tests {
             (SetupStep::Install, "Open dashboard"),
         ];
         for (step, label) in cases {
-            assert_eq!(forward_label(step, false), label, "{step:?}");
+            assert_eq!(forward_label(step, false, &tr), label, "{step:?}");
         }
         assert_eq!(
-            forward_label(SetupStep::Configure, true),
+            forward_label(SetupStep::Configure, true, &tr),
             "Continue to macOS installer"
         );
         // Only the Configure step reacts to an existing VM; the others are stable.
         for (step, label) in cases {
             if step != SetupStep::Configure {
-                assert_eq!(forward_label(step, true), label, "{step:?}");
+                assert_eq!(forward_label(step, true, &tr), label, "{step:?}");
             }
         }
     }
 
     #[test]
     fn recovery_steps_mention_disk_utility() {
+        let tr = Translator::new(Locale::ENGLISH);
+        let steps = tr.format("recovery-steps");
         for phrase in ["Disk Utility", "APFS", "Reinstall macOS"] {
             assert!(
-                RECOVERY_STEPS.contains(phrase),
+                steps.contains(phrase),
                 "the Recovery checklist no longer mentions {phrase:?}"
             );
         }
-        assert!(!RECOVERY_STEPS.is_empty());
-        assert!(RECOVERY_NOTE.contains("installer"));
+        assert!(!steps.is_empty());
+        assert!(tr.format("recovery-note").contains("installer"));
     }
 }

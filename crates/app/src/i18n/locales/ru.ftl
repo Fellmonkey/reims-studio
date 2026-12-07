@@ -1,0 +1,1092 @@
+# Reims Studio strings — Russian locale.
+# Every key here must exist in en.ftl and vice versa (enforced by tests).
+# See docs/I18N.md for how to add a language.
+
+# --- App chrome ---
+
+nav-exit = Выход
+nav-exit-tooltip = Закрыть Reims Studio
+page-setup = Настройка
+page-dashboard = Виртуальная машина
+page-engine = Движок
+page-settings = Настройки
+page-about = О программе
+action-kind-doctor = Проверка ПК
+action-kind-catalog = Обновление каталога
+action-kind-install = Установка движка
+action-kind-vm = Создание ВМ
+action-kind-launch = Запуск ВМ
+
+# --- Setup wizard frame ---
+
+setup-title = Настройка Reims Studio
+setup-subtitle = Портативная ВМ с macOS
+setup-step-of = Шаг { $current } из { $total }
+step-welcome = Добро пожаловать
+step-doctor = Проверка ПК
+step-engine = Выбор движка
+step-configure = Настройка гостя
+step-install = Установка macOS
+rail-done = Готово
+rail-in-progress = В процессе
+rail-pending = Ожидает
+action-back = Назад
+action-run-checks = Запустить проверку
+action-continue = Продолжить
+action-create-vm = Создать ВМ и продолжить
+action-continue-installer = Продолжить к установщику macOS
+action-open-dashboard = Открыть панель
+
+continue-doctor-running = Проверка ПК ещё выполняется.
+continue-doctor-first = Сначала запустите проверку ПК.
+continue-doctor-blockers = Сначала устраните блокирующие проблемы.
+continue-doctor-ack = Подтвердите предупреждения, чтобы продолжить.
+continue-engine-first = Сначала загрузите и установите выбранный движок.
+continue-vm-creating = Создание ВМ…
+continue-guest-settings = Завершите настройки гостя, чтобы продолжить.
+continue-installer-preparing = Подготовка установщика macOS…
+continue-vm-starting = Запуск виртуальной машины…
+continue-installer-failed = Не удалось подготовить установщик. Нажмите «Повторить», чтобы попробовать снова.
+continue-qemu-waiting = Ожидание запуска QEMU…
+continue-vm-failed = Виртуальная машина не запустилась. Нажмите «Запустить ВМ», чтобы попробовать снова.
+
+# --- Welcome step and the language picker ---
+
+welcome-title = Добро пожаловать в Reims Studio
+welcome-greeting = Привет!
+welcome-body-lead = Запускайте macOS Tahoe на Windows и Linux — без сборки чего-либо.
+welcome-body-detail = Программа проверит ваш ПК, загрузит проверенный движок, подключит установщик macOS и запустит виртуальную машину. Единственная загрузка, которая останется за вами, — сама macOS.
+welcome-body-note = Ничего не загружается, пока вы не выберете движок.
+language-title = Язык
+language-subtitle = Выберите язык. Позже его можно изменить в настройках.
+language-search-placeholder = Поиск языков…
+language-system = Системный
+language-follow-system = Системный язык
+language-system-unsupported = Системный язык ({ $tag }) пока недоступен.
+language-no-match = Языки не найдены: «{ $query }».
+language-saved = Язык обновлён.
+language-not-saved = Язык не сохранён: { $error }
+appearance-not-saved = Внешний вид не сохранён: { $error }
+
+# --- Floating update card ---
+
+update-available = Доступно обновление
+update-pill = Обновление v{ $version }
+update-available-body = Версия { $version } уже доступна. У вас v{ $current }.
+update-download = Загрузить
+update-downloading = Загрузка v{ $version }
+update-progress = { $done } / { $total } · { $rate }/s
+update-progress-done = Загружено { $done } · { $rate }/s
+update-ready = Обновление готово
+update-ready-body = Версия { $version } загружена и проверена.
+update-restart-install = Перезапустить для установки
+update-failed = Обновление не удалось
+update-retry = Повторить
+update-cancel = Отмена
+update-collapse = Свернуть карточку обновления
+update-dismiss = Закрыть уведомление об обновлении
+
+# --- Doctor fix help modal ---
+
+help-steps = Шаги
+help-docs = Официальная документация
+help-close = Закрыть
+
+# --- Settings: appearance ---
+
+settings-appearance-eyebrow = Предпочтения
+settings-appearance-title = Внешний вид
+appearance-note = Тёмная и светлая темы используют одни токены shadcn, поэтому вёрстка не «прыгает».
+appearance-light = Светлая тема
+appearance-dark = Тёмная тема
+appearance-system = Системная тема
+appearance-following = Следует за системой ({ $mode }).
+appearance-current = Сейчас: { $mode }.
+appearance-mode-light = Светлая
+appearance-mode-dark = Тёмная
+appearance-base-color = Базовый цвет
+appearance-accent = Акцент: { $accent }
+appearance-accent-label = Акцент
+appearance-accent-none = нет
+appearance-radius = Скругление углов
+appearance-autoupdate = Проверять обновления автоматически
+appearance-autoupdate-note = С GitHub Releases; установка перезапустит программу.
+appearance-tray = Сворачивать в область уведомлений при закрытии окна
+appearance-tray-note = Закрытие окна оставит программу работать в области уведомлений.
+appearance-on = Вкл
+appearance-off = Выкл
+appearance-saved = Внешний вид сохранён.
+
+# --- Setup: Doctor step ---
+
+doctor-eyebrow = Диагностика
+doctor-title = Проверка ПК
+doctor-meta = Реальные проверки системы
+doctor-badge-complete = Проверка завершена
+doctor-badge-not-run = Проверка не запущена
+doctor-checking = Проверка этого ПК…
+doctor-probes-hint = Проверки системы могут занять несколько секунд.
+doctor-not-run-title = Проверка ещё не запускалась.
+doctor-not-run-hint = Нажмите «Запустить проверку» на предыдущем шаге.
+doctor-blockers =
+    { $count ->
+        [one] { $count } блокер
+        [few] { $count } блока
+        [many] { $count } блокеров
+       *[other] { $count } блока
+    }
+doctor-warnings =
+    { $count ->
+        [one] { $count } предупреждение
+        [few] { $count } предупреждения
+        [many] { $count } предупреждений
+       *[other] { $count } предупреждения
+    }
+doctor-passed = Пройдено: { $count }
+doctor-apply-fix = Применить исправление: { $title }
+doctor-how-to-fix = Как исправить
+doctor-restart = Перезагрузить ПК
+doctor-restart-confirm = Нажмите ещё раз для подтверждения
+doctor-ack-body = Предупреждения требуют вашего подтверждения, чтобы продолжить.
+doctor-ack-label = Я понимаю предупреждения
+doctor-best-effort = Некоторые факты о системе получены приблизительно; блокирующие проблемы учитываются всегда.
+doctor-rerun = Повторить проверку
+
+# --- Setup: Engine step ---
+
+engine-empty-title = Сборок движка пока нет
+engine-empty-hint = Загрузите опубликованный индекс с GitHub, затем выберите сборку для этого ПК.
+engine-empty-action = Загрузить с GitHub
+engine-none-channel = Для этого канала сборок пока нет. Обновите список с GitHub или выберите другой канал.
+engine-cancel-download = Отменить загрузку
+engine-download-failed = Загрузка не удалась
+engine-retry-install = Повторить установку
+engine-installed = Установлен
+engine-download-install = Загрузить и установить
+engine-ai-summary = Краткий обзор (ИИ)
+engine-no-changelog = Журнал изменений пока не опубликован.
+engine-meta-line = ABI { $abi } · macOS { $range } · { $size }
+kv-channel = Канал
+kv-host = Хост
+kv-built = Собран
+kv-source-commit = Коммит исходного кода
+kv-qemu-commit = Коммит QEMU
+engine-history = История коммитов
+engine-copy-url = Копировать URL загрузки
+engine-open-release = Открыть страницу релиза
+engine-select-hint = Выберите сборку, чтобы увидеть подробности.
+engine-eyebrow = Выбор движка
+engine-title = Выберите движок
+engine-meta = Релиз на GitHub
+engine-refresh = Обновить с GitHub
+engine-source-remote = Источник: релиз на GitHub
+engine-source-cached = Источник: локальный кэш
+engine-source-none = Источник: отсутствует
+action-copy = Копировать
+channel-help-master = Зафиксированная ревизия вышестоящего проекта — канал по умолчанию.
+channel-help-development = Новейшие ревизии вышестоящего проекта с последними исправлениями WHPX и iGPU (по запросу).
+channel-help-patched = Зафиксированный вышестоящий проект плюс исправления сопровождающего из `patches/*.patch` (по запросу).
+
+# --- Setup: Configure step ---
+
+cfg-eyebrow = Гость
+cfg-title = Настройка виртуальной машины
+cfg-meta = Значения по умолчанию подойдут
+cfg-name = Имя
+cfg-name-placeholder = имя ВМ
+cfg-version-question = Какую версию macOS вы будете устанавливать?
+cfg-installer-source = Источник установщика
+cfg-kind-online = Через сеть
+cfg-kind-offline = Без сети
+cfg-kind-custom = Своё изображение
+cfg-online-note = Загружает восстановительный образ Apple (~1 ГБ). Новейшая версия macOS скачивается уже во время установки.
+cfg-offline-note = Загружает ПОЛНЫЙ установщик macOS { $version } (13–20 ГБ), чтобы ВМ устанавливалась без сети. Образ остаётся в портативной папке.
+cfg-custom-note = Использует уже имеющееся у вас изображение. Ничего не загружается: укажите ниже путь к DMG или необработанному образу.
+cfg-image-path = Путь к образу
+cfg-created-title = ВМ создана. Что делать в macOS Recovery:
+recovery-steps = В macOS Recovery: откройте «Дисковую утилиту», сотрите самый большой QEMU HARDDISK Media (~137 ГБ) в APFS, закройте «Дисковую утилиту», затем выберите «Переустановить macOS» и новый Macintosh HD.
+recovery-note = Заблокированная macOS Base System на 2,5 ГБ — это сам установщик, а не цель установки; диск на ~134 МБ — это OpenCore. Программа не может отформатировать диск гостя: macOS ещё не запущена.
+cfg-network-title = Доступно с этого ПК и вашей сети
+cfg-fwd-ssh = SSH только с этого ПК (127.0.0.1:2222)
+cfg-fwd-smb = Общий доступ к файлам в вашей сети (порт 1445)
+cfg-fwd-screen = Общий экран в вашей сети (порт 5900)
+cfg-auto-tools = Устанавливать гостевые инструменты автоматически при первом запуске
+cfg-network-note = Перенаправления сети применяются со следующего запуска. Служба, открытая в вашу сеть, доступна любому устройству в ней.
+cfg-version-placeholder = Выберите версию macOS
+cfg-version-label = Версия
+cfg-version-hint = Версии ограничены тем, что поддерживает выбранный движок.
+cfg-ram = ОЗУ
+cfg-gib = { $n } ГБ
+cfg-ram-hint = Свободная память хоста ≈ { $free } ГБ · рекомендуется { $rec } ГБ
+cfg-vcpus = vCPU
+cfg-vcpus-hint = Хост: { $logical } логических / { $physical } физических · рекомендуется { $rec }
+cfg-resolution-placeholder = Выберите разрешение
+cfg-resolution-label = Разрешение
+cfg-resolution-recommended = { $res } (рекомендуется)
+cfg-custom = Своё
+cfg-native-hint = Ваш экран: { $res }; он отмечен как рекомендуемый.
+cfg-default-hint = 1920x1080 — рекомендуемое значение по умолчанию.
+cfg-recommended-badge = Рекомендуется
+
+# --- Setup: Install step ---
+
+install-eyebrow = Настройка гостя
+install-title = Установка macOS
+install-meta = Контрольный список
+install-host-applied = Настройки хоста применены автоматически
+install-host-pending = Настройки хоста ещё не применены
+install-auto-body = Всё ниже выполнено автоматически:
+install-badge-vm = ВМ создана
+install-badge-firmware = Прошивка и диск подготовлены
+install-badge-idle = Установщик не запущен
+install-badge-preparing = Подготовка установщика
+install-badge-attached = Установщик подключён
+install-badge-failed = Установщик не удалось подготовить
+install-error = Ошибка установщика: { $error }
+install-kind-online = Восстановительный образ Apple подключён как installer.img.
+install-kind-offline = Загруженный полный установщик подключён как installer.img.
+install-kind-custom = Ваше изображение подключено как installer.img.
+install-qemu-running = QEMU запущен
+install-qemu-failed = QEMU не запустился
+install-vm-not-started = ВМ ещё не запущена
+install-launch-error = Ошибка запуска: { $error }
+install-running-note = Установщик macOS работает в окне виртуальной машины.
+install-auto-start-note = ВМ запустится автоматически, когда установщик будет готов.
+install-retry = Повторить установщик
+install-start-vm = Запустить ВМ
+install-offline-note = Установка без сети стартует с отключённой сетью ВМ; она восстановится после извлечения установщика.
+install-clipboard-note = Чтобы включить синхронизацию буфера обмена, после загрузки macOS выполните в Terminal:
+
+# --- Doctor findings (re-rendered from code/variant/params) ---
+
+finding-filesystem-fat = FAT32 не может вместить диск ВМ; используйте NTFS, exFAT, ext4 или APFS.
+finding-filesystem-exfat = exFAT требует периодического Compact QCOW2 для освобождения места.
+finding-filesystem-unknown = Неизвестная файловая система { $fs }; переносимость не проверена.
+finding-memory-warning = Доступно только { $mib } МиБ; ниже 4096 МиБ гостю может не хватить памяти.
+finding-virtualization-blocker = Включите VT-x или SVM в BIOS или UEFI.
+finding-virtualization-warning = Не удалось подтвердить виртуализацию в прошивке; проверьте VT-x или SVM в BIOS или UEFI.
+finding-whpx-pending-reboot = Перезагрузите ПК, чтобы активировать WHPX, прежде чем запускать ВМ.
+finding-whpx-disabled = Включите Windows Hypervisor Platform в компонентах Windows, затем перезагрузите ПК.
+finding-whpx-no-hypervisor = WHPX включён, но гипервизор не работает: включите VT-x или AMD-V в прошивке ПК.
+finding-hyperv-hypervisor-blocker = Включите компонент Microsoft Hyper-V Hypervisor и перезагрузите ПК (dism /online /enable-feature /featurename:Microsoft-Hyper-V-Hypervisor /all).
+finding-whpx-reset-warning = Эта сборка Windows не поддерживает WHvResetPartition: перезагрузка macOS перезапустит всю ВМ (холодная перезагрузка).
+finding-color-depth-warning = wgpu отключён при глубине цвета ниже 24 бит.
+finding-wgpu-warning = Интерфейс остаётся на tiny-skia при глубине цвета 16 бит.
+finding-kernel-too-old = Linux { $version } слишком стар: до 7.2 udmabuf на больших страницах повреждён, и AMD GPU привязывается к неверным страницам гостя. Установите новое ядро.
+finding-kernel-unparseable = Не удаётся разобрать версию ядра.
+finding-kernel-unknown = Версия ядра неизвестна.
+finding-kvm-blocker = Добавьте пользователя в группу kvm и проверьте /dev/kvm.
+finding-udmabuf-blocker = Дайте доступ на чтение и запись к /dev/udmabuf для гостей с AMD.
+finding-udmabuf-group = Дайте доступ на чтение и запись к /dev/udmabuf для гостей с AMD. Он принадлежит группе { $group }.
+finding-vulkan-no-loader = Загрузчик Vulkan не найден; установите среду выполнения Vulkan для драйвера вашей видеокарты.
+finding-vulkan-no-vulkaninfo = vulkaninfo не установлен: список GPU проверить не удалось.
+finding-vulkan-no-gpu = Vulkan GPU не найден; гостю не на чем отображать графику.
+finding-vulkan-ge-13-below-13 = GPU предлагает Vulkan { $version } — ниже 1.3, требуемого reims-vgpu; ВМ откатится на VMware SVGA. Обновите драйвер GPU (например, Intel Graphics DCH), если оборудование это поддерживает.
+finding-vulkan-ge-13-unknown-version = Не удалось прочитать версию Vulkan у GPU; reims-vgpu может оказаться непригодным.
+finding-vm-max-map-count-unreadable = Не удаётся прочитать /proc/sys/vm/max_map_count.
+finding-vm-max-map-count-low = { $count }: на NVIDIA GPU после примерно { $uncopied } МиБ новой ВМ объёмом { $gib } ГБ её буферы копируются — это медленнее. Поднимите до { $raise } в настройках хоста.
+finding-lru-gen-min-ttl-ms-guard-on = { $value }: если ядро не может удержать в памяти страницы последних { $value } мс, оно убивает процесс — это может быть QEMU даже при свободной ОЗУ. 0 отключает этот механизм; настройка хоста применяет его.
+finding-usb-warning = USB-устройствам, кроме концентраторов, нужны udev-правило вышестоящего проекта и группа kvm; настройка хоста применяет их.
+finding-audio-disabled = Аудио отключено; Safari и YouTube могут сообщать об ошибке.
+finding-audio-no-output = Нет устройства вывода: ВМ работают без звука.
+finding-audio-no-input = Нет устройства записи (микрофона): ВМ записывают тишину.
+finding-desktop-windowed =
+    { $count ->
+        [one] { $count } ВМ открывает окно, но это не сессия рабочего стола: запустите её из такой сессии или сделайте безоконной.
+        [few] { $count } ВМ открывают окно, но это не сессия рабочего стола: запустите их из такой сессии или сделайте безоконными.
+        [many] { $count } ВМ открывают окно, но это не сессия рабочего стола: запустите их из такой сессии или сделайте безоконными.
+       *[other] { $count } ВМ открывают окно, но это не сессия рабочего стола: запустите их из такой сессии или сделайте безоконными.
+    }
+finding-desktop-warning = Нет сессии рабочего стола; безоконные ВМ всё равно работают.
+finding-gpu-fallback-layer = Одинаковые ID GPU или старый загрузчик требуют vk-gpu-select через VK_ADD_LAYER_PATH.
+finding-gpu-blocked-elevation = Запускайте программу без повышения прав: загрузчик игнорирует слои под UAC.
+finding-gpu-icd-none = Проверка ICD не нашла физического GPU.
+finding-engine-not-ready = Пакет движка ещё не готов: { $error }
+finding-reims-util-no-answer = В комплекте, но --version не ответил.
+finding-reims-util-missing = Отсутствует: установщик macOS нельзя подготовить.
+finding-ambrosia-warning = Прошивка arm64 не закэширована; первый запуск arm64 ВМ скачает её.
+finding-vm-memory-warning = Память ВМ «{ $ram }» — не число; советы исходят из { $default } МиБ.
+
+# --- Doctor panel chrome ---
+
+doctor-area-host = Хост и система
+doctor-area-windows = Windows / WHPX
+doctor-area-graphics = Графика
+doctor-area-linux = Ядро Linux и устройства
+doctor-area-audio = Аудио
+doctor-area-other = Прочие проверки
+doctor-panel-total = Проверок: { $total }; сгруппированы по областям — откройте раздел для подробностей.
+doctor-area-all-passed =
+    { $count ->
+        [one] Пройдена 1 проверка.
+        [few] Пройдены { $count } проверки.
+        [many] Пройдены { $count } проверок.
+       *[other] Пройдены { $count } проверки.
+    }
+doctor-area-more-passed =
+    { $count ->
+        [one] Пройдена ещё 1 проверка.
+        [few] Пройдено ещё { $count } проверки.
+        [many] Пройдено ещё { $count } проверок.
+       *[other] Пройдено ещё { $count } проверки.
+    }
+
+# --- Verdict / installer badges (ui/format) ---
+
+verdict-not-run = проверка не запускалась
+verdict-ready = хост готов
+verdict-blockers = Блокеров: { $count }
+verdict-ready-warnings = Хост готов, предупреждений: { $count }
+installer-badge-idle = Установщик не подготовлен
+installer-badge-failed = Установщик: { $error }
+
+# --- Telemetry meters ---
+
+tel-meter-memory = Память
+tel-meter-processor = Процессор
+tel-meter-storage = Хранилище
+tel-measuring = Измерение хоста…
+tel-ram-rss = RSS гостя { $rss } · зарезервировано { $res } · доступно { $avail }
+tel-ram-running = Зарезервировано гостю { $guest } · доступно хосту { $avail }
+tel-ram-planned = Доступно { $avail } из { $total } · гостю запланировано { $res }
+tel-cpu-guest = Гость: { $pct }% ядра · загрузка хоста { $load }% на { $n } логических CPU
+tel-cpu-running = { $vcpus } vCPU гостя · загрузка { $load }% на { $n } логических CPU
+tel-cpu-planned = { $n } логических CPU · гостю запланировано { $vcpus } vCPU
+tel-storage-caption = Диск гостя { $guest } · свободно { $free } на { $mount }
+seg-vm-rss = RSS ВМ
+seg-guest = Гость
+seg-system = Система
+seg-free = Свободно
+seg-vm = ВМ
+seg-busy = Занято
+seg-idle = Простаивает
+seg-vm-disk = Диск ВМ
+seg-other = Прочее
+tel-eyebrow = Ресурсы
+tel-title = Хост и гость
+tel-meta = Текущие значения
+
+# --- Dashboard ---
+
+dash-state-failed = ошибка: { $error }
+dash-state-running = работает
+dash-state-suspended = приостановлена
+dash-state-stopped = остановлена
+dash-uptime-line = Работает уже { $time }
+dash-uptime-s = { $s } с
+dash-uptime-m = { $m } мин { $s } с
+dash-uptime-h = { $h } ч { $m } мин
+dash-unknown = неизвестно
+snap-age-just-now = только что
+snap-age-min =
+    { $n ->
+        [one] { $n } минуту назад
+        [few] { $n } минуты назад
+        [many] { $n } минут назад
+       *[other] { $n } минуты назад
+    }
+snap-age-hours = { $n } ч назад
+snap-age-yesterday = вчера
+snap-age-days = { $n } дн назад
+snap-age-months = { $n } мес назад
+snap-age-years = { $n } г назад
+dash-engine-recorded = { $id } (записан для этой ВМ)
+dash-engine-none = Движок не выбран — откройте страницу движков.
+dash-engine-channel = { $id } · канал { $channel }
+kv-engine = Движок
+dash-kv-display = Дисплей
+dash-kv-suspend = Пауза / возобновление
+dash-suspend-supported = поддерживается
+dash-suspend-needs = нужен движок с vm-suspend
+dash-suspend-supported-engine = поддерживается этой сборкой движка
+dash-suspend-needs-engine = нужен движок с поддержкой vm-suspend (страница движков)
+dash-machine-eyebrow = Машина
+dash-machine-title = Гость macOS
+dash-installer-callout-title = Подключён установщик macOS
+dash-installer-callout-body = Эта ВМ загрузит установщик macOS (Recovery), а не установленную систему. Извлеките установщик, чтобы запустить ваш Mac.
+dash-eject-installer = Извлечь установщик
+dash-suspended-title = ВМ приостановлена
+dash-suspended-body = Сохранено { $when } · { $size } · { $ram } МиБ ОЗУ · { $vcpus } vCPU · { $res }. Возобновите, чтобы продолжить, или отбросьте сохранённое состояние.
+dash-saved-line = Сохранено { $when } · { $size } · возобновите, чтобы продолжить с этого места
+dash-start-hint = Запустите ВМ, чтобы увидеть её живой экран.
+dash-bridge-healthy = Мост исправен
+dash-bridge-unreachable = Мост недоступен
+act-start-vm = Запустить ВМ
+act-stop-vm = Остановить ВМ
+act-suspend-vm = Приостановить ВМ
+act-resume-vm = Возобновить ВМ
+dash-stop = Остановить
+dash-tip-snapshot = Снимок (ВМ должна быть остановлена)
+dash-suspend = Приостановить
+dash-tip-discard = Отбросить состояние паузы
+dash-tip-qmp = Обновить статус QMP
+dash-tip-prepare-installer = Подготовить установщик macOS
+dash-boot-installer-title = Загрузить установщик вместо вашего Mac?
+dash-boot-installer-desc = Установщик всё ещё подключён, а диск уже занимает { $usage }. Запуск сейчас загрузит установщик macOS (Recovery), а не установленную систему.
+dash-not-now = Не сейчас
+dash-boot-installer-action = Загрузить установщик
+dash-already-in-use = уже занято
+dash-restore-title = Восстановить снимок { $name }?
+dash-restore-desc = Текущее состояние диска будет заменено этим снимком. Изменения с момента его создания будут потеряны. Отменить нельзя.
+dash-restore-action = Восстановить диск
+dash-delete-title = Удалить снимок { $name }?
+dash-delete-desc = Эта точка восстановления будет удалена навсегда. Живой диск не изменится.
+dash-delete-action = Удалить снимок
+dash-snap-eyebrow = Снимки
+dash-snap-title = Точки восстановления
+dash-snap-intro = Восстановление заменяет текущее состояние диска. Снимки покрывают только disk.qcow2.
+dash-snap-not-loaded = Снимки не загружены
+dash-snap-not-loaded-hint = Обновите список, чтобы увидеть точки восстановления этой ВМ.
+dash-refresh-list = Обновить список
+dash-snap-list-failed = Не удалось получить список снимков
+dash-snap-summary =
+    Занято { $used } из { $total } · { $count ->
+        [one] { $count } снимок
+        [few] { $count } снимка
+        [many] { $count } снимков
+       *[other] { $count } снимка
+    } · порядок цепочки — по созданию (#1 самый старый)
+dash-snap-none = Снимков пока нет.
+snap-col-name = Имя
+snap-col-created = Создан
+snap-col-age = Возраст
+snap-col-vm-state = Состояние ВМ
+snap-col-actions = Действия
+dash-snap-caption = Внутренние qcow2-снимки имеют общие кластеры с живым диском.
+dash-snap-latest = Последний
+dash-snap-with-state = с состоянием ВМ · { $size }
+dash-snap-disk-only = только диск
+dash-restore = Восстановить
+dash-delete = Удалить
+dash-snap-compact-hint = Удалите снимки выше, чтобы уплотнить диск.
+dash-snap-name-ph = необязательное имя (по умолчанию — авто)
+dash-snap-take = Создать снимок
+dash-snap-compact = Уплотнить диск
+dash-net-title = Сеть
+dash-net-none = Перенаправленных портов нет.
+dash-fwd-file-sharing = Общий доступ к файлам
+dash-fwd-custom-net = Своё (ваша сеть)
+dash-fwd-custom-pc = Своё (этот ПК)
+dash-fwd-line = { $label }: { $addr } → гость:{ $port }
+dash-scope-pc = Только этот ПК
+dash-scope-net = Ваша сеть
+dash-remove = Убрать
+dash-add-ssh = Добавить SSH
+dash-add-file-sharing = Добавить общий доступ к файлам
+dash-add-screen-sharing = Добавить общий экран
+dash-host-port = Порт хоста
+dash-guest-port = Порт гостя
+dash-every-interface = Все интерфейсы
+dash-add-forward = Добавить перенаправление
+dash-net-note = Изменения применяются со следующего запуска. Перенаправления на всех интерфейсах доступны любому устройству в вашей сети.
+dash-net-firewall-note = Брандмауэр может попросить разрешить QEMU в частных сетях для этих перенаправлений. Разрешайте только частные — перенаправление не нужно, чтобы этот хост достиг гостя, и запрос не появится, пока в этом разделе нет перенаправлений на все интерфейсы.
+dash-bridge-running = Мост работает
+dash-bridge-starts = Запускается с ВМ
+dash-clip-active = Синхронизация буфера активна
+dash-clip-active-hint = Копируйте на любой стороне — появится на другой.
+dash-clip-needs-setup = Буферу нужна однократная настройка в госте
+dash-clip-setup-hint = Выполните команду ниже один раз в Terminal гостя. После этого копирование и вставка будут синхронизироваться в обе стороны автоматически.
+dash-clip-stopped-hint = Синхронизация буфера начинается с ВМ; команда однократной настройки гостя — ниже.
+dash-tools-intro = Синхронизация буфера и передача файлов по приватной сети гостя.
+dash-tools-clipboard = Буфер обмена
+dash-copy-command = Копировать команду
+dash-type-into-guest = Вводить в гостя автоматически
+dash-guest-network = Сеть гостя
+dash-tools-share-title = Общая папка
+dash-kv-on-this-pc = На этом ПК
+dash-share-mount-note = В macOS монтируется в ~/ReimsShare.
+dash-kv-incoming = Входящие
+dash-share-incoming-note = В macOS они появляются в ~/ReimsShare/incoming.
+dash-open-share = Открыть общую папку
+dash-open-incoming = Открыть папку входящих
+dash-kv-guest-url = URL гостя
+dash-bridge-portal-note = Портал моста внутри macOS (буфер обмена и файлы).
+dash-kv-dav = Адрес WebDAV в macOS
+dash-dav-note = Адрес общей папки внутри macOS; гостевой агент монтирует его автоматически.
+dash-tools-eyebrow = Гостевые инструменты
+dash-tools-title = Файлы и буфер обмена
+dash-insp-no-vm-toml = vm.toml не найден
+dash-insp-cpu = { $l } логических / { $p } физических
+dash-insp-not-sampled = ещё не замерено
+dash-insp-qmp-no-reply = ещё нет ответа
+dash-insp-qmp-not-queried = ещё не запрашивался
+act-yes = да
+act-no = нет
+dash-kv-graphics = Графика
+dash-kv-disk = Диск
+dash-kv-cpu = CPU
+dash-kv-qmp = QMP
+dash-kv-suspended = Приостановлена
+dash-insp-eyebrow = Инспектор
+dash-insp-title = Детали сессии
+dash-log-hide = Скрыть журнал программы
+dash-log-show = Показать журнал программы
+dash-log-empty = Записей пока нет.
+dash-log-pause = Пауза
+dash-log-resume = Продолжить
+dash-log-latest = Последняя
+dash-log-copy = Копировать страницу
+dash-log-title = Журнал программы
+dash-preview-waiting = Ожидание первого живого кадра…
+dash-preview-stopped-tip = ВМ остановлена
+dash-preview-no-frame = Живого кадра пока нет
+dash-preview-error = Предварительный просмотр недоступен: { $error }
+dash-preview-live = Живой предварительный просмотр · снимок экрана QMP
+dash-preview-last = Последний кадр · сохраняется при остановленной ВМ
+dash-preview-starts = Последний кадр · запускается с ВМ
+dash-preview-title = Предварительный просмотр
+
+# --- Catalog line ---
+
+catalog-line = { $id } · { $os } · { $channel } · { $size } · macOS { $range }
+month-1 = янв
+month-2 = фев
+month-3 = мар
+month-4 = апр
+month-5 = мая
+month-6 = июн
+month-7 = июл
+month-8 = авг
+month-9 = сен
+month-10 = окт
+month-11 = ноя
+month-12 = дек
+
+# --- Host fixes (localized at display by code/variant/params) ---
+
+fix-whpx-title = Windows Hypervisor Platform
+fix-whpx-done = Уже включено. ВМ работают на WHPX.
+fix-whpx-pending = Windows запросит права администратора; после включения перезагрузитесь.
+fix-udmabuf-title = Загрузить udmabuf
+fix-udmabuf-detail = Память гостя достигает GPU через /dev/udmabuf; без него гость может падать на 4K.
+fix-kvm-title = Добавить этого пользователя в kvm
+fix-kvm-detail = Войдите снова после этого изменения для доступа к /dev/kvm.
+fix-vm-max-map-count-title = Поднять vm.max_map_count
+fix-vm-max-map-count-detail = Сейчас { $current }, нужно минимум { $want }: на NVIDIA GPU иначе буферы гостя копируются.
+fix-lru-gen-min-ttl-ms-title = Отключить MGLRU thrashing guard
+fix-lru-gen-min-ttl-ms-detail = min_ttl_ms = { $value }: ядро может убить QEMU при свободной ОЗУ. 0 отключает механизм.
+fix-usb-title = Правило USB passthrough
+fix-usb-detail = Позволяет QEMU открывать USB-устройства хоста без root; применяется после перелогина или переподключения.
+fix-restart-title = Перезагрузить ПК
+fix-restart-detail = Перезагрузите ПК, чтобы новые настройки хоста вступили в силу.
+
+# --- Toast finish ---
+
+toast-done = { $label } — готово
+toast-failed = { $label } — не удалось
+act-completed-in = Выполнено за { $ms } мс
+
+# --- Tray ---
+
+tray-open = Открыть Reims Studio
+tray-quit = Выйти
+
+# --- Fix-help modal entries ---
+
+help-generic-title = Как исправить эту проблему
+help-generic-description = Эту проверку нужно исправлять вне программы. Следуйте описанию у самой проблемы.
+help-generic-step-1 = Внимательно прочитайте текст проблемы выше.
+help-generic-step-2 = Примените рекомендованное изменение на хосте.
+help-generic-step-3 = Нажмите «Повторить проверку» в Doctor, чтобы проверить результат.
+help-generic-doc-1 = Скрипты установщика вышестоящего проекта
+help-virtualization-title = Включить аппаратную виртуализацию
+help-virtualization-description = VT-x (Intel) или AMD-V/SVM должны быть включены в прошивке ПК. Reims Studio не может изменить настройки прошивки за вас.
+help-virtualization-step-1 = Сохраните работу, затем перезагрузите ПК.
+help-virtualization-step-2 = Войдите в настройку прошивки клавишей Del, F2, F10 или Esc на первом экране загрузки.
+help-virtualization-step-3 = Найдите Advanced / CPU Configuration / Northbridge и включите Intel Virtualization Technology (VT-x) или AMD-V / SVM.
+help-virtualization-step-4 = Сохраните и выйдите. Дайте Windows загрузиться обычно.
+help-virtualization-step-5 = Снова откройте Reims Studio и нажмите «Повторить проверку» в Doctor.
+help-virtualization-doc-1 = Microsoft: включение виртуализации
+help-virtualization-doc-2 = Intel: статья о поддержке VT-x
+help-virtualization-doc-3 = AMD: AMD-V
+help-whpx-title = Включить Windows Hypervisor Platform
+help-whpx-description = WHPX — компонент Windows для запуска ВМ QEMU. Программа может включить его, но Windows запросит права администратора и потребуется перезагрузка.
+help-whpx-step-1 = Нажмите «Применить исправление» у этой проблемы.
+help-whpx-step-2 = Подтвердите запрос администратора Windows (UAC). Reims Studio никогда не повышает права молча.
+help-whpx-step-3 = Когда программа предложит перезагрузить ПК, нажмите дважды для подтверждения или перезагрузите Windows сами.
+help-whpx-step-4 = После перезагрузки откройте Reims Studio и нажмите «Повторить проверку».
+help-whpx-doc-1 = Microsoft: обзор WHPX API
+help-whpx-doc-2 = Microsoft: включение Hyper-V
+help-whpx-doc-3 = install.ps1 вышестоящего проекта (справочно)
+help-vulkan-title = Установить драйвер GPU с поддержкой Vulkan
+help-vulkan-description = Гость отрисовывается через драйвер Vulkan вашего GPU. Без него ВМ нечем отображать графику.
+help-vulkan-step-1 = Установите najnowsший драйвер NVIDIA, AMD или Intel для вашего GPU.
+help-vulkan-step-2 = Перезагрузитесь, если установщик попросит.
+help-vulkan-step-3 = По желанию: установите Vulkan SDK ради vulkaninfo — с ним Doctor сможет перечислить ваши GPU.
+help-vulkan-step-4 = Нажмите «Повторить проверку» в Doctor. Отсутствие одного только vulkaninfo больше не ошибка.
+help-vulkan-doc-1 = Khronos: Vulkan SDK
+help-vulkan-doc-2 = База данных оборудования Vulkan
+help-vulkan-doc-3 = install-ctl.sh вышестоящего проекта (справочно)
+
+# --- About page ---
+
+about-title = macOS на Windows и Linux
+about-body = Портативная программа для запуска macOS в QEMU с OpenCore, мостом буфера обмена гостя и живым предварительным просмотром экрана. Без установщика и ключей реестра: всё живёт в папке рядом с исполняемым файлом.
+about-install-eyebrow = Установка
+about-install-title = Эта портативная папка
+about-meta-paths = пути
+about-kv-root = Корень
+about-kv-settings = Настройки
+about-kv-vm-state = Состояние ВМ
+about-kv-bridge = Мост
+about-bridge-healthy = исправен
+about-bridge-unreachable = недоступен
+about-bridge-not-running = не работает
+about-kv-suspend = Пауза
+about-suspend-supported = поддерживается этим движком
+about-suspend-not-supported = не поддерживается этим движком
+about-kv-theme = Тема
+about-open-folder = Открыть портативную папку
+about-copy-diagnostics = Копировать диагностику
+about-no-engine = Движок не выбран
+about-diagnostics =
+    Reims Studio { $version }
+    хост: { $host } ({ $arch })
+    портативная папка: { $root }
+    движок: { $engine }
+    ВМ: { $vm }
+    ОЗУ: { $ram } МиБ · vCPU: { $vcpus }
+    пауза возможна: { $suspend }
+about-hl-eyebrow = Что вы можете делать
+about-hl-title = Возможности
+about-meta-features = возможности
+about-hl-lifecycle = Жизненный цикл ВМ
+about-hl-lifecycle-desc = Запуск, остановка, пауза и возобновление через поставляемый reims-ctl; программа никогда не строит свою команду QEMU.
+about-hl-snapshots = Снимки
+about-hl-snapshots-desc = Внутренние точки восстановления диска с датированной таблицей, подтверждением восстановления и уплотнением QCOW2 на месте.
+about-hl-guest-tools = Гостевые инструменты
+about-hl-guest-tools-desc = Двунаправленная синхронизация буфера обмена и общая папка WebDAV, монтируемая в macOS в ~/ReimsShare; перетаскивайте файлы на это окно для отправки.
+about-hl-diagnostics = Диагностика
+about-hl-diagnostics-desc = Живой предварительный просмотр экрана QMP, проверки хоста с пошаговыми исправлениями и копируемая диагностика для сообщений об ошибках.
+about-hl-portable = Портативность
+about-hl-portable-desc = Без установщика и ключей реестра: движки, ВМ, настройки и временные данные живут в этой папке и перемещаются с ней.
+about-docs-eyebrow = Документация
+about-docs-title = Руководства в этом репозитории
+about-meta-docs = docs
+about-docs-body = Быстрый старт, архитектура, сборки движков и устранение неполадок — те же страницы, на которые ссылаются другие экраны, в одном месте.
+about-doc-quick-start = Быстрый старт
+about-doc-architecture = Архитектура
+about-doc-engine-builds = Сборки движков
+about-doc-troubleshooting = Устранение неполадок
+about-doc-ui-style = Стиль интерфейса
+about-doc-changelog = Журнал изменений
+about-project-eyebrow = Проект
+about-project-title = Ссылки и поддержка
+about-project-body = Исходники, заметки о релизах и сообщения о проблемах — на GitHub.
+about-repository = Репозиторий
+about-releases = Релизы
+about-report-issue = Сообщить о проблеме
+about-credits-eyebrow = Благодарности
+about-credits-title = Собрано на открытом ПО
+about-meta-upstream = вышестоящий проект
+about-credits-body = iced 0.14 и shadcn-iced для интерфейса, QEMU для эмулятора, OpenCore для загрузчика и ответвление reims-vgpu для виртуального GPU.
+about-credits-body2 = Движки собирает CI этого репозитория из steelbrain/reims-vgpu (гостевые драйверы и GPU) и steelbrain/qemu-reims-vgpu (QEMU с исправлениями). Сама программа никогда не компилирует движок.
+about-credit-vgpu = reims-vgpu (драйверы)
+about-credit-qemu = qemu-reims-vgpu (ответвление QEMU)
+about-credit-pins = Закрепления движков и документ сборки
+about-trademark = macOS — товарный знак Apple Inc. Reims Studio не поставляет ПО Apple.
+
+# --- Engine page ---
+
+ep-summary-title = Активная сборка и происхождение
+ep-summary-meta = чья это сборка?
+ep-kv-active = Активен для ВМ
+ep-kv-installed-here = Установлено здесь
+ep-kv-catalog = Каталог
+ep-no-engine = движок ещё не установлен
+ep-src-remote = Релиз на GitHub (свежий)
+ep-src-cached = локальный кэш (офлайн-копия)
+ep-src-empty = ещё не загружен
+ep-summary-body = Движок — это пакет, собранный CI: гостевые драйверы reims-vgpu и виртуальный GPU (steelbrain/reims-vgpu) плюс QEMU с исправлениями (steelbrain/qemu-reims-vgpu). Эта программа никогда не компилирует движок; она загружает, проверяет и выбирает его.
+ep-build-docs = Документация сборки
+ep-builds-title = Опубликованные сборки
+ep-badge-active = Активна
+ep-row-meta = { $date } · { $size } · macOS { $range }
+ep-undated = без даты
+ep-none-title = Сборка не выбрана
+ep-detail-empty-title = Показывать нечего
+ep-detail-empty-hint = Обновите каталог с GitHub, затем выберите сборку слева.
+ep-active-vm = Активна для ВМ
+ep-not-installed = Не установлена
+ep-ready = Готова к использованию
+ep-use-for-vm = Использовать для ВМ
+ep-detail-title = Выбранная сборка
+ep-detail-meta = Детали и заметки к релизу
+ep-provenance = Происхождение — закреплённые ревизии вышестоящего проекта, из которых собран этот пакет:
+ep-kv-archive = Архив
+ep-kv-qemu-fork = Форк QEMU
+ep-release-page = Страница релиза
+
+# --- Settings: remaining cards ---
+
+set-engine-title = Активная сборка
+set-engine-meta = Обзор и установка на странице движков
+set-engine-none-line = Движок ещё не выбран.
+set-ready-vm = Готова для ВМ
+set-manage-engines = Управлять движками
+set-checks-meta = Запускается автоматически при каждом запуске
+set-no-report = Отчёта пока нет.
+set-probes-busy = Проверки системы идут в фоне; окно остаётся доступным.
+set-probes-pending = Проверки системы идут в фоне и появятся здесь по завершении.
+set-last-run = Последний запуск: { $when }
+ago-not-run = ещё не запускалась
+set-checking = Проверка…
+set-run-checks = Запустить проверку хоста
+set-blockers-note = Блокирующие проблемы учитываются всегда; предупреждения носят рекомендательный характер.
+set-tuning-eyebrow = Настройка хоста
+set-tuning-title = Необязательные изменения системы
+set-tuning-meta = Требуется повышение прав
+set-no-tweaks = Последняя проверка не предложила настроек хоста.
+set-fix-all = Исправить всё возможное
+set-fix-all-note = Применяет каждое быстрое исправление по очереди; ОС будет запрашивать права администратора на каждый шаг.
+set-applied = Применено
+set-needs-attention = Требует внимания
+set-apply-elevation = Применить с повышением прав
+set-ports-eyebrow = Дополнительно
+set-ports-title = Порты и GPU
+set-bridge-port = Порт моста
+set-qmp-port = Порт QMP
+set-vulkan-gpu = Vulkan GPU
+set-gpu-placeholder = 10de:2204 (пусто = хост по умолчанию)
+set-ports-note = Меняйте порты, только если другой программе уже принадлежит порт по умолчанию.
+set-save-settings = Сохранить настройки
+set-render-command = Показать команду QEMU
+set-maint-eyebrow = Обслуживание
+set-maint-title = Настройка и папки
+set-maint-meta = Редко нужно
+set-maint-body = Повторный запуск мастера настройки не удаляет ВМ.
+set-rerun-setup = Повторить настройку
+set-create-arm = Создать arm64 ВМ
+
+# --- Actions: shell / tray / settings form ---
+
+act-setup-incomplete = Настройка ещё не завершена: ВМ должна успешно запуститься.
+act-setup-complete = Настройка завершена. Теперь можно пользоваться панелью.
+act-setup-flag-written = setup_done.flag не записан: { $error }
+act-setup-complete-log = настройка завершена
+act-setup-flag-removed = setup_done.flag не удалён: { $error }
+act-opened-doc = Открыта документация: { $url }
+act-browser-failed = Не удалось запустить браузер: { $error }
+act-copied = Скопировано в буфер обмена.
+act-opened-path = Открыто: { $path }
+act-could-not-open = Не удалось открыть { $path }: { $error }
+act-log-paused = журнал поставлен на паузу
+act-log-resumed = журнал возобновлён
+act-cancelling-update = Отмена загрузки обновления…
+act-window-minimized-log = запрошено закрытие окна; окно свёрнуто в область уведомлений вместо выхода
+act-tray-minimize-on = Закрытие окна будет сворачивать в область уведомлений.
+act-tray-minimize-off = Закрытие окна будет завершать программу.
+act-tray-not-saved = Настройка области уведомлений не сохранена: { $error }
+act-creating-vm = Создание ВМ
+act-writing-vm = Запись { $name } и её OpenCore-образа
+act-vm-not-created = ВМ не создана
+act-forward-saved = Перенаправление сохранено — применится со следующего запуска.
+act-forwards-saved-log = перенаправления ВМ сохранены
+act-forward-not-saved = Перенаправление не сохранено: { $error }
+act-forwards-save-failed-log = сохранение перенаправлений не удалось: { $error }
+act-forward-exists = Такое перенаправление уже есть.
+act-remove-forward-log = убрано перенаправление { $hostfwd }
+act-forward-ports-invalid = Порты перенаправления — числа от 1 до 65535.
+act-settings-saved-status = Настройки сохранены в settings.toml.
+act-settings-saved-log = настройки сохранены
+act-settings-saved-title = Настройки сохранены
+act-settings-not-saved-status = Настройки не сохранены: { $error }
+act-settings-not-saved-title = Настройки не сохранены
+
+# --- Actions: Doctor ---
+
+act-doctor-fresh = Проверка ПК ещё свежая; повтор не нужен.
+act-applying-fix = Применение: { $title }…
+act-fix-queue-restart-left = Все быстрые исправления применены; изменения с перезагрузкой остаются вручную.
+act-no-quick-fixes = Ожидающих быстрых исправлений нет.
+act-fix-applied-status = { $label } применено. { $output }
+act-done-word = Готово.
+act-fix-applied-log = исправление хоста применено: { $label }
+act-restart-required-log = для новой настройки требуется перезагрузка
+act-fix-rerunning = Исправление применено. Повторная проверка ПК…
+act-no-restart-pending = Перезагрузка не ожидается.
+act-restart-confirm = Нажмите «Перезагрузить ПК» ещё раз для подтверждения.
+act-restart-requested = Перезагрузка запрошена. ПК перезагрузится.
+act-all-quick-applied = Все быстрые исправления применены.
+act-applying-fix-elevation = Применение: { $title } — ОС запросит права администратора.
+act-checking-title = Проверка этого ПК
+act-checking-desc = Проверки хоста, GPU и установленных инструментов
+act-doctor-done-log = Проверки Pre-Flight завершены с проверками хоста
+act-doctor-complete = Проверка ПК завершена. Просмотрите результаты ниже.
+act-no-autofix-virtualization = Включите VT-x или AMD-V в настройке прошивки ПК (BIOS/UEFI), сохраните и перезагрузитесь. Из Windows это не изменить.
+act-no-autofix-vulkan = Установите рантайм Vulkan драйвера GPU (или инструменты Vulkan SDK для диагностики). GPU нужен для окна гостя.
+act-no-autofix-generic = У этой проблемы нет автоматического исправления; следуйте её описанию.
+act-guest-network-not-restored = сеть гостя не восстановлена: { $error }
+
+# --- Actions: catalog & install ---
+
+act-catalog-downloading = Загрузка каталога движков с GitHub…
+act-refreshing-engines = Обновление движков
+act-downloading-index = Загрузка индекса релиза
+act-catalog-refreshed-log =
+    { $count ->
+        [one] каталог обновлён в фоне: { $count } сборка
+        [few] каталог обновлён в фоне: { $count } сборки
+        [many] каталог обновлён в фоне: { $count } сборок
+       *[other] каталог обновлён в фоне: { $count } сборки
+    }
+act-catalog-refresh-failed-log = фоновое обновление каталога не удалось (сохраняется кэш): { $error }
+act-engine-selected = Выбран движок { $id }
+act-engine-selected-log = выбран движок { $id }
+act-stop-vm-engine = Остановите ВМ перед сменой сборки движка.
+act-select-engine-first = Сначала выберите движок.
+act-no-vm-to-update = Нечего обновлять: { $error }
+act-vm-now-uses = ВМ теперь использует { $id }
+act-vm-reprovisioned-log = ВМ перенастроена на { $id }
+act-channel-cached = Канал движков: { $channel } (локальный кэш)
+act-select-engine-url = Выберите движок перед копированием его URL.
+act-opened-release = Открыта страница релиза: { $url }
+act-no-release-url = У этого движка нет URL страницы релиза.
+act-catalog-loaded =
+    { $count ->
+        [one] Загружена 1 сборка движка из релиза на GitHub.
+        [few] Загружено { $count } сборки движка из релиза на GitHub.
+        [many] Загружено { $count } сборок движка из релиза на GitHub.
+       *[other] Загружено { $count } сборки движка из релиза на GitHub.
+    }
+act-catalog-log = каталог: { $count } сборок
+act-offline-cached = Без сети — показан закэшированный каталог. { $error }
+act-catalog-unavailable = Каталог недоступен: { $error }
+act-catalog-refresh-failed = обновление каталога не удалось: { $error }
+act-select-engine-install = Выберите движок перед его установкой.
+act-downloading-engine = Загрузка { $id }…
+act-installing-engine = Установка движка
+act-downloading = Загрузка { $id }
+act-remove-installer-failed = Не удалось удалить старый установщик: { $error }
+act-vm-registered-starting = ВМ зарегистрирована в reims-ctl; запуск…
+act-starting-vm = Запуск ВМ
+act-registering-launching = Регистрация и запуск QEMU
+act-installer-failed-status = Не удалось подготовить установщик: { $error }
+act-installer-failed = Не удалось подготовить установщик
+act-installer-prep-failed-log = подготовка установщика не удалась: { $error }
+act-cancelling-download = Отмена загрузки…
+act-engine-installed-status = Движок загружен, проверен и установлен.
+act-engine-installed-log = движок установлен
+act-engine-install-failed = Установка движка не удалась: { $error }
+act-engine-install-failed-log = установка движка не удалась: { $error }
+act-engine-installed-title = Движок установлен
+act-engine-install-failed-title = Установка движка не удалась
+act-downloading-installer = Загрузка установщика macOS { $version }…
+act-preparing-installer = Подготовка установщика macOS
+act-starting-download = Начало загрузки…
+
+# --- Actions: VM lifecycle ---
+
+act-vm-saved-log = ВМ { $name } сохранена: { $ram } МиБ, { $vcpus } vCPU
+act-host-settings-applied-log = настройки OpenCore хоста применены автоматически
+act-host-settings-failed-log = настройки OpenCore хоста не применены: { $error }
+act-vm-created-title = ВМ создана
+act-vm-created-desc = { $name } · { $ram } МиБ, { $vcpus } vCPU
+act-vm-not-created-status = ВМ не создана: { $error }
+act-eject-suspended-first = Возобновите или отбросьте состояние паузы перед извлечением установщика.
+act-installer-ejected = Установщик извлечён для следующего запуска ВМ.
+act-installer-ejected-log = установщик извлечён из ВМ
+act-eject-failed = Не удалось извлечь установщик: { $error }
+act-command-rendered = Команда QEMU готова; см. журнал.
+act-command-failed = Команда не выполнилась: { $error }
+act-vm-started-title = ВМ запущена
+act-qemu-running-installer = QEMU работает с подключённым установщиком macOS.
+act-vm-resumed-msg = ВМ возобновлена из сохранённого состояния
+act-vm-did-not-start-status = ВМ не запустилась: { $error }
+act-vm-did-not-start = ВМ не запустилась
+act-snap-list-failed-log = список снимков не получен: { $error }
+act-suspended-status = ВМ приостановлена · сохранено { $size }
+act-suspend-failed = Пауза не удалась: { $error }
+act-resume-failed = Возобновление не удалось: { $error }
+act-compacted-status = Диск уплотнён: освобождено { $reclaimed } ({ $before } -> { $after })
+act-compaction-failed = Уплотнение диска не удалось: { $error }
+act-snap-failed = Снимок ({ $verb }) не удался: { $error }
+act-snap-verb-create = создание
+act-snap-verb-restore = восстановление
+act-snap-verb-delete = удаление
+act-snap-working-create = Создание снимка
+act-snap-working-restore = Восстановление снимка
+act-snap-working-delete = Удаление снимка
+snap-op-create = снимок { $tag } создан
+snap-op-restore = снимок { $tag } восстановлен
+snap-op-delete = снимок { $tag } удалён
+act-snap-name-required = нужно имя снимка
+act-snap-name-too-long = имя снимка — не более 64 символов
+act-snap-name-invalid = имя снимка содержит недопустимые символы
+act-arm-created = arm64 ВМ создана; её статус — в журнале.
+ctl-label-stop = Остановка ВМ
+ctl-label-status = Статус ВМ
+ctl-label-arm = arm64 ВМ
+ctl-success-stop = ВМ остановлена
+ctl-success-status = Статус ВМ
+ctl-success-arm = arm64 ВМ
+act-ctl-reply = { $label }: { $reply }
+act-ctl-failed = { $label } не удалось: { $error }
+act-arm-needs-host = arm64 ВМ нужны arm64 Mac или Linux-хост.
+act-install-engine-first = Сначала установите движок.
+act-no-arm-ctl = В этом пакете движка нет reims-ctl для arm64 ВМ.
+act-creating-arm = Создание arm64 ВМ через reims-ctl…
+act-qemu-not-found = Процесс QEMU ещё не найден; настройка хоста пропущена
+act-host-tuning-failed-log = настройка хоста не удалась: { $error }
+act-screen-blank-log = дамп экрана пустой; сохранён последний кадр предварительного просмотра
+act-flag-cleared-log = ui_booting.flag очищен через 3 с
+act-flag-not-cleared-log = ui_booting.flag не очищен: { $error }
+act-qemu-stopped-unexpectedly = QEMU остановился неожиданно; предварительный просмотр хранит последний кадр.
+act-qemu-gone-log = Процесс QEMU исчез; ВМ больше не работает
+act-vm-adopted-log = Подхвачена уже работающая ВМ
+
+# --- Actions: snapshots / suspend ---
+
+act-no-engine-snapshots = Движок не выбран для снимков.
+act-resume-first-snapshots = Возобновите или отбросьте состояние паузы перед изменением снимков.
+act-stop-vm-snapshots = Остановите ВМ перед изменением снимков.
+act-suspend-unsupported = Эта сборка движка не может приостановить гостя: она не заявляет возможность vm-suspend.
+act-suspend-space = Недостаточно свободного места для паузы: нужно около { $need }, доступно только { $free }.
+act-suspending-vm = Приостановка ВМ
+act-saving-guest-state = Сохранение состояния гостя на диск
+act-no-engine-resume = Движок не выбран для возобновления ВМ.
+act-resuming-vm = Возобновление ВМ
+act-restoring-state = Восстановление сохранённого состояния гостя
+act-suspend-discarded = Состояние паузы отброшено.
+act-suspend-discarded-log = состояние паузы отброшено
+act-discard-failed = Не удалось отбросить состояние паузы: { $error }
+act-discard-failed-log = отброс состояния паузы не удался: { $error }
+act-resume-first-compact = Возобновите или отбросьте состояние паузы перед уплотнением диска.
+act-stop-vm-compact = Остановите ВМ перед уплотнением диска.
+act-no-engine-compact = Движок не выбран для уплотнения диска.
+act-compacting-disk = Уплотнение диска
+act-compacting-desc = Пересборка disk.qcow2 без удалённых блоков
+
+# --- Actions: bridge ---
+
+act-bridge-stopped-log = гостевой мост остановлен
+act-bridge-failed-status = Гостевой мост не удался: { $error }
+act-bridge-failed-log = гостевой мост не удался: { $error }
+act-clipboard-pushed-log = буфер обмена хоста отправлен гостю
+act-clipboard-push-failed-log = отправка буфера не удалась: { $error }
+act-clipboard-applied-log = применено { $count } байт буфера от гостя
+act-start-vm-first-typing = Сначала запустите ВМ — команда настройки вводится в гостя.
+act-typing-setup = Ввод команды настройки гостя через QMP — смотрите экран гостя…
+act-setup-typed = Команда настройки введена в гостя. Синхронизация буфера начнётся после подключения агента.
+act-bootstrap-typed-log = начальная команда гостя введена через QMP
+act-typing-failed = Не удалось ввести команду в гостя (подробности в журнале программы). Скопируйте команду вручную.
+act-bootstrap-typing-failed-log = ввод начальной команды гостя не удался: { $error }
+act-drop-copy-failed = Не удалось скопировать перетащенный файл: { $error }
+act-drop-copy-failed-log = копирование перетащенного не удалось: { $error }
+act-bridge-port-invalid-log = гостевой мост не запущен: неверный порт моста
+act-bridge-started-log = гостевой мост запущен в процессе программы
+act-files-copied =
+    { $count ->
+        [one] 1 файл скопирован в ReimsShare/incoming
+        [few] { $count } файла скопировано в ReimsShare/incoming
+        [many] { $count } файлов скопировано в ReimsShare/incoming
+       *[other] { $count } файла скопировано в ReimsShare/incoming
+    }
+act-drop-gone = { $path } больше не существует
+act-drop-create-folder = не удаётся создать папку входящих: { $error }
+act-drop-read = не удаётся прочитать { $path }: { $error }
+act-drop-create = не удаётся создать { $path }: { $error }
+act-drop-list = не удаётся перечислить { $path }: { $error }
+act-drop-list-folder = не удаётся перечислить перетащенную папку: { $error }
+act-drop-copy = не удаётся скопировать { $path }: { $error }
+
+# --- Actions: self-update ---
+
+act-update-dismissed-log = обновление v{ $version } отклонено; молчим
+act-update-available-log = доступно обновление: v{ $version }
+act-update-check-none-log = проверка обновлений: для этой системы нового релиза нет
+act-update-check-failed-log = проверка обновлений не удалась: { $error }
+act-downloading-update-log = загрузка обновления v{ $version }
+act-update-downloaded-log = обновление v{ $version } загружено и проверено: { $path }
+act-update-no-candidate = загрузка обновления завершена без кандидата
+act-update-downloaded-status = Обновление загружено и проверено.
+act-update-cancelled-log = загрузка обновления отменена
+act-update-download-failed-log = загрузка обновления не удалась: { $error }
+act-update-download-failed-status = Загрузка обновления не удалась: { $error }
+act-update-staged-log = обновление подготовлено ({ $script }); перезапуск для установки
+act-update-install-failed-status = Установка обновления не удалась: { $error }
+act-update-install-failed-log = установка обновления не удалась: { $error }
+act-autoupdate-on = Автоматическая проверка обновлений включена.
+act-autoupdate-off = Автоматическая проверка обновлений выключена.
+act-autoupdate-not-saved = Настройка проверки обновлений не сохранена: { $error }
+
+# --- Boot ---
+
+boot-settings-recreated-failed = Не удалось пересоздать settings.toml: { $error }
+boot-settings-invalid-backup = settings.toml был неверен; резервная копия сохранена в { $path }
+boot-folder-unavailable = портативная папка недоступна: { $error }
+boot-settings-not-written = Не удалось записать settings.toml: { $error }
+act-boot-started-log = Reims Studio запущен на { $backend }
+act-boot-channel-log = канал движков: { $channel }
+act-boot-settings-present-log = settings.toml по умолчанию на месте
+act-boot-catalog-count-log = локально доступно сборок движка: { $count }
+act-boot-catalog-unavailable-log = локальный каталог недоступен: { $error }
+act-boot-catalog-loaded = Локальный каталог движков загружен.
+act-boot-no-catalog = Локального каталога пока нет. Выберите движок для загрузки.
+act-boot-language-log = язык: { $tag } (система: { $system })
+
+# --- Progress detail ---
+
+act-progress-downloaded = Загружено { $done }
+act-progress-line = { $pct }% · { $done } / { $total }
+
+# --- Installer worker errors ---
+
+inst-no-engine = движок не выбран для установщика
+inst-cannot-run-util = не удаётся запустить reims-util: { $error }
+inst-cannot-read-progress = не удаётся прочитать прогресс reims-util
+inst-cannot-read-output = не удаётся прочитать вывод reims-util: { $error }
+inst-cannot-wait = не удаётся дождаться reims-util: { $error }
+inst-exited = reims-util завершился со статусом { $status }
+inst-no-image = reims-util не создал образ установщика
+inst-no-binary = в пакете движка нет исполняемого файла reims-util
+inst-image-not-found = образ установщика не найден: { $path }
+inst-convert-cannot = не удаётся преобразовать установщик: { $error }
+inst-convert-failed = преобразование установщика не удалось: { $error }
+act-vm-start-task-failed = Задача запуска ВМ не удалась: { $error }
+vm-invalid-ram = неверная ОЗУ: { $error }
+vm-invalid-vcpus = неверное число vCPU: { $error }
+vm-resolution-format = разрешение должно быть вида WIDTHxHEIGHT
+vm-invalid-width = неверная ширина
+vm-invalid-height = неверная высота
+vm-no-engine-selected = установленный движок не выбран
+
+# --- Sync worker errors (vm/disk/snapshot/bridge) ---
+
+disk-only-qcow2 = уплотнять можно только диски qcow2 (найдено: { $format })
+disk-unknown-format = неизвестный формат
+disk-overlay = нельзя уплотнять диск, связанный с родительским образом; уплотните базовую ВМ
+disk-snapshots-first =
+    { $count ->
+        [one] сначала удалите { $count } снимок; уплотнение отбросит его
+        [few] сначала удалите { $count } снимка; уплотнение отбросит их
+        [many] сначала удалите { $count } снимков; уплотнение отбросит их
+       *[other] сначала удалите { $count } снимка; уплотнение отбросит их
+    }
+disk-space = недостаточно свободного места для безопасного уплотнения: нужно около { $need } свободного, доступно только { $free }
+disk-img-run = не удаётся запустить qemu-img: { $error }
+disk-img-info = qemu-img info не удался: { $error }
+disk-convert-run = не удаётся запустить qemu-img convert: { $error }
+disk-convert-no-pipe = qemu-img convert не предоставил канал вывода
+disk-convert-output = вывод qemu-img convert не удался: { $error }
+disk-convert-wait = qemu-img convert не удался: { $error }
+disk-convert-failed = qemu-img convert (уплотнение) не удался: { $detail }
+disk-check-run = не удаётся запустить qemu-img check: { $error }
+disk-check-failed = уплотнённый образ не прошёл проверку целостности: { $detail }
+disk-aside = не удаётся отложить исходный диск в сторону: { $error }
+disk-install = не удаётся установить уплотнённый диск: { $error }
+img-no-binary = в пакете движка нет исполняемого файла qemu-img
+img-no-disk = у ВМ нет disk.qcow2
+vm-start-incoming = запуск входящей ВМ не удался: { $error }
+vm-restore-args = не удалось восстановить стартовые аргументы ВМ: { $error }
+vm-kexts-list = не удаётся перечислить гостевые kexts: { $error }
+vm-util-opencore-failed = reims-util opencore не удался: { $detail }
+vm-firmware-missing = в пакете движка отсутствует firmware/{ $name }
+vm-disk-create-run = не удаётся создать системный диск: { $error }
+vm-disk-create-failed = не удалось создать системный диск: { $detail }
+clip-write-failed = запись буфера обмена моста не удалась: { $error }
+clip-read-failed = чтение буфера обмена моста не удалось: { $error }
+clip-body-failed = тело буфера обмена моста не удалось: { $error }
+clip-network-read-failed = чтение сети моста не удалось: { $error }
+clip-network-body-failed = тело сети моста не удалось: { $error }
+snap-op-failed = qemu-img snapshot { $flag } не удался: { $detail }

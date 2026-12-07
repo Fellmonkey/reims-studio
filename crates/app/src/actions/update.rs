@@ -69,6 +69,7 @@ fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
         radius: studio.theme.radius,
         autoupdate: studio.update.autoupdate,
         tray_minimize: studio.tray.minimize,
+        language: studio.locale.stored(),
     }
 }
 
@@ -77,27 +78,14 @@ fn apply_ui_prefs(studio: &mut Studio) {
     let prefs = current_ui_prefs(studio);
     studio.theme.theme = crate::ui::theme_for(&prefs);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
-        Ok(()) => studio.status = Notice::success("Appearance saved."),
+        Ok(()) => studio.status = Notice::success(studio.locale.tr("appearance-saved")),
         Err(error) => {
-            studio.status = Notice::error(format!("Appearance not saved: {error}"));
+            studio.status = Notice::error(studio.locale.tr_args(
+                "appearance-not-saved",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+            ));
         }
     }
-}
-
-/// The accent after `current` in cycle order (none, then every preset).
-fn next_accent(current: Option<shadcn_iced::theme::Accent>) -> Option<shadcn_iced::theme::Accent> {
-    let all = shadcn_iced::theme::Accent::ALL;
-    let position = |accent: Option<shadcn_iced::theme::Accent>| -> usize {
-        match accent {
-            None => 0,
-            Some(accent) => all
-                .iter()
-                .position(|candidate| *candidate == accent)
-                .map_or(0, |index| index + 1),
-        }
-    };
-    let next = (position(current) + 1) % (all.len() + 1);
-    if next == 0 { None } else { Some(all[next - 1]) }
 }
 
 /// Exhaustive routing table: a new message cannot be forgotten here.
@@ -111,8 +99,12 @@ fn domain(message: &Message) -> Domain {
         | Message::SetThemeSystem
         | Message::SystemModeDetected(_)
         | Message::SetUiBase(_)
-        | Message::CycleUiAccent
+        | Message::SetUiAccent(_)
+        | Message::ToggleDropdown(_)
         | Message::SetUiRadius(_)
+        | Message::SetLanguage(_)
+        | Message::SetLanguageSystem
+        | Message::LanguageQuery(_)
         | Message::SetupNext
         | Message::SetupBack
         | Message::FinishSetup
@@ -295,6 +287,8 @@ mod reducer {
             findings: vec![Finding {
                 code: "gpu",
                 level: Level::Warning,
+                variant: "",
+                params: Vec::new(),
                 message: String::from("no ICD answered"),
             }],
             disable_video_decode: false,
@@ -475,6 +469,8 @@ mod reducer {
             code: "whpx",
             title: String::from("Enable WHPX"),
             detail: String::from("detail"),
+            variant: "",
+            params: Vec::new(),
             command: String::from("command"),
             done: false,
             restart: false,
@@ -483,6 +479,7 @@ mod reducer {
             &mut studio,
             Message::FixApplied {
                 label: String::from("Enable WHPX"),
+                code: String::from("whpx"),
                 result: Ok(String::from("feature enabled")),
                 restart: false,
             },
@@ -505,6 +502,8 @@ mod reducer {
             code: "whpx",
             title: String::from("Enable WHPX"),
             detail: String::from("detail"),
+            variant: "",
+            params: Vec::new(),
             command: String::from("command"),
             done: false,
             restart: true,
@@ -513,6 +512,7 @@ mod reducer {
             &mut studio,
             Message::FixApplied {
                 label: String::from("Enable WHPX"),
+                code: String::from("whpx"),
                 result: Ok(String::new()),
                 restart: true,
             },
@@ -551,8 +551,11 @@ mod reducer {
         assert_eq!(prefs.base, shadcn_iced::theme::BaseColor::Mauve);
         assert_eq!(prefs.mode, Mode::Light);
 
-        let _ = update(&mut studio, Message::CycleUiAccent);
-        assert_ne!(studio.theme.accent, Some(shadcn_iced::theme::Accent::Blue));
+        let _ = update(
+            &mut studio,
+            Message::SetUiAccent(Some(shadcn_iced::theme::Accent::Amber)),
+        );
+        assert_eq!(studio.theme.accent, Some(shadcn_iced::theme::Accent::Amber));
 
         let _ = update(
             &mut studio,
@@ -713,6 +716,36 @@ mod reducer {
     }
 
     #[test]
+    fn set_language_switches_translator_and_persists_the_choice() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        studio.locale.set_explicit(crate::i18n::Locale::ENGLISH);
+
+        let _ = update(
+            &mut studio,
+            Message::SetLanguage(crate::i18n::Locale::RUSSIAN),
+        );
+        assert_eq!(studio.locale.active, crate::i18n::Locale::RUSSIAN);
+        assert!(!studio.locale.follow_system);
+        assert_eq!(
+            crate::ui::load_ui_prefs(directory.path()).language,
+            Some(crate::i18n::Locale::RUSSIAN)
+        );
+        // The confirmation itself is already in the new language.
+        assert_eq!(studio.locale.tr("language-saved"), "Язык обновлён.");
+        assert_eq!(studio.status.text, "Язык обновлён.");
+        assert_eq!(studio.status.tone, Tone::Success);
+
+        // Following the system again drops the stored choice and must
+        // not clobber the theme toggle saved before it.
+        let _ = update(&mut studio, Message::SetTheme(Mode::Light));
+        let _ = update(&mut studio, Message::SetLanguageSystem);
+        assert!(studio.locale.follow_system);
+        assert_eq!(crate::ui::load_ui_prefs(directory.path()).language, None);
+        assert_eq!(crate::ui::load_ui_prefs(directory.path()).mode, Mode::Light);
+    }
+
+    #[test]
     fn set_tray_minimize_persists_the_preference() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = boot_with_root(directory.path());
@@ -803,8 +836,12 @@ mod reducer {
                 height: 800.0,
             }),
             Message::SetUiBase(shadcn_iced::theme::BaseColor::Zinc),
-            Message::CycleUiAccent,
+            Message::SetUiAccent(Some(shadcn_iced::theme::Accent::Blue)),
+            Message::ToggleDropdown(crate::state::Dropdown::Base),
             Message::SetUiRadius(shadcn_iced::theme::Radius::Default),
+            Message::SetLanguage(crate::i18n::Locale::RUSSIAN),
+            Message::SetLanguageSystem,
+            Message::LanguageQuery(String::from("ru")),
             Message::SetupNext,
             Message::SetupBack,
             Message::FinishSetup,
@@ -842,6 +879,7 @@ mod reducer {
             Message::ApplyHostFix(0),
             Message::FixApplied {
                 label: String::from("Enable WHPX"),
+                code: String::from("whpx"),
                 result: Ok(String::new()),
                 restart: false,
             },
@@ -958,8 +996,12 @@ mod reducer {
             | Message::SetThemeSystem
             | Message::SystemModeDetected(_)
             | Message::SetUiBase(_)
-            | Message::CycleUiAccent
+            | Message::SetUiAccent(_)
+            | Message::ToggleDropdown(_)
             | Message::SetUiRadius(_)
+            | Message::SetLanguage(_)
+            | Message::SetLanguageSystem
+            | Message::LanguageQuery(_)
             | Message::SetupNext
             | Message::SetupBack
             | Message::FinishSetup

@@ -58,15 +58,6 @@ impl SnapshotOp {
             Self::Delete => "deleted",
         }
     }
-
-    /// Gerund used in progress toasts, e.g. `Restoring snapshot`.
-    pub(crate) const fn working(self) -> &'static str {
-        match self {
-            Self::Create => "Creating snapshot",
-            Self::Restore => "Restoring snapshot",
-            Self::Delete => "Deleting snapshot",
-        }
-    }
 }
 
 /// Trims and validates a snapshot tag.
@@ -79,20 +70,23 @@ impl SnapshotOp {
 ///
 /// Returns a human-readable reason when the tag is empty, too long or contains
 /// a forbidden character.
-pub(crate) fn validate_snapshot_name(name: &str) -> Result<String, String> {
+pub(crate) fn validate_snapshot_name(
+    name: &str,
+    tr: &crate::i18n::Translator,
+) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err(String::from("snapshot name is required"));
+        return Err(tr.format("act-snap-name-required"));
     }
     if name.chars().count() > 64 {
-        return Err(String::from("snapshot name must be 64 characters or fewer"));
+        return Err(tr.format("act-snap-name-too-long"));
     }
     if name.chars().any(|character| {
         character < '\u{20}'
             || character == '\u{7f}'
             || matches!(character, '"' | '\'' | '`' | '\\')
     }) {
-        return Err(String::from("snapshot name contains invalid characters"));
+        return Err(tr.format("act-snap-name-invalid"));
     }
     Ok(name.to_owned())
 }
@@ -117,23 +111,42 @@ pub(crate) fn snapshot_command(img: &Path, disk: &Path, op: SnapshotOp, tag: &st
 ///
 /// Returns the tool failure when `qemu-img` is missing or refuses to read the
 /// image.
-pub(crate) fn list_snapshots(img: &Path, disk: &Path) -> AppResult<SnapshotList> {
-    ensure_tools(img, disk)?;
+pub(crate) fn list_snapshots(
+    img: &Path,
+    disk: &Path,
+    locale: crate::i18n::Locale,
+) -> AppResult<SnapshotList> {
+    let tr = crate::i18n::Translator::new(locale);
+    let info_err = |value: String| {
+        AppError::Task(tr.format_args(
+            "disk-img-info",
+            Some(&crate::i18n::make_args([(
+                "error",
+                crate::i18n::owned_arg(value),
+            )])),
+        ))
+    };
+    ensure_tools(img, disk, &tr)?;
     let mut command = Command::new(img);
     output::no_console_window(&mut command);
     let output = command
         .args(["info", "--force-share", "--output=json"])
         .arg(disk)
         .output()
-        .map_err(|error| AppError::Task(format!("cannot run qemu-img: {error}")))?;
+        .map_err(|error| {
+            AppError::Task(tr.format_args(
+                "disk-img-run",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.to_string()),
+                )])),
+            ))
+        })?;
     if !output.status.success() {
-        return Err(AppError::Task(format!(
-            "qemu-img info failed: {}",
-            output::detail(&output)
-        )));
+        return Err(info_err(output::detail(&output)));
     }
     let info = crate::qimg::parse_qcow2_info(&output.stdout)
-        .map_err(|error| AppError::Task(format!("qemu-img info failed: {error}")))?;
+        .map_err(|error| info_err(error.to_string()))?;
     Ok(SnapshotList {
         snapshots: info.snapshots,
         disk_actual_bytes: info.actual_bytes,
@@ -153,19 +166,42 @@ pub(crate) fn run_snapshot_op(
     disk: &Path,
     op: SnapshotOp,
     tag: &str,
+    locale: crate::i18n::Locale,
 ) -> AppResult<String> {
-    ensure_tools(img, disk)?;
-    let tag = validate_snapshot_name(tag).map_err(AppError::Invalid)?;
+    let tr = crate::i18n::Translator::new(locale);
+    ensure_tools(img, disk, &tr)?;
+    let tag = validate_snapshot_name(tag, &tr).map_err(AppError::Invalid)?;
     let output = snapshot_command(img, disk, op, &tag)
         .output()
-        .map_err(|error| AppError::Task(format!("cannot run qemu-img: {error}")))?;
+        .map_err(|error| {
+            AppError::Task(tr.format_args(
+                "disk-img-run",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.to_string()),
+                )])),
+            ))
+        })?;
     if output.status.success() {
-        Ok(format!("snapshot {tag} {}", op.verb()))
+        let key = match op {
+            SnapshotOp::Create => "snap-op-create",
+            SnapshotOp::Restore => "snap-op-restore",
+            SnapshotOp::Delete => "snap-op-delete",
+        };
+        Ok(tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                "tag",
+                crate::i18n::str_arg(&tag),
+            )])),
+        ))
     } else {
-        Err(AppError::Task(format!(
-            "qemu-img snapshot {} failed: {}",
-            op.flag(),
-            output::detail(&output)
+        Err(AppError::Task(tr.format_args(
+            "snap-op-failed",
+            Some(&crate::i18n::make_args([
+                ("flag", crate::i18n::str_arg(op.flag())),
+                ("detail", crate::i18n::owned_arg(output::detail(&output))),
+            ])),
         )))
     }
 }
@@ -225,15 +261,16 @@ mod tests {
 
     #[test]
     fn snapshot_names_are_trimmed_and_bounded() {
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
         assert_eq!(
-            validate_snapshot_name("  keep-me  ").expect("valid"),
+            validate_snapshot_name("  keep-me  ", &tr).expect("valid"),
             "keep-me"
         );
-        assert!(validate_snapshot_name("").is_err());
-        assert!(validate_snapshot_name("   ").is_err());
-        assert!(validate_snapshot_name(&"x".repeat(65)).is_err());
-        assert!(validate_snapshot_name("bad\"name").is_err());
-        assert!(validate_snapshot_name("bad\\name").is_err());
-        assert!(validate_snapshot_name("bad\nname").is_err());
+        assert!(validate_snapshot_name("", &tr).is_err());
+        assert!(validate_snapshot_name("   ", &tr).is_err());
+        assert!(validate_snapshot_name(&"x".repeat(65), &tr).is_err());
+        assert!(validate_snapshot_name("bad\"name", &tr).is_err());
+        assert!(validate_snapshot_name("bad\\name", &tr).is_err());
+        assert!(validate_snapshot_name("bad\nname", &tr).is_err());
     }
 }

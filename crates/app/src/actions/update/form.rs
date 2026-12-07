@@ -24,12 +24,18 @@ fn current_forwards(studio: &mut Studio) -> Vec<GuestForward> {
 fn apply_forwards(studio: &mut Studio, forwards: Vec<GuestForward>) {
     match set_vm_forwards(studio, forwards) {
         Ok(()) => {
-            studio.status = Notice::success("Forward saved — it applies at the next start.");
-            studio.push_log("VM forwards saved");
+            studio.status = Notice::success(studio.locale.tr("act-forward-saved"));
+            studio.push_log(studio.locale.tr("act-forwards-saved-log"));
         }
         Err(error) => {
-            studio.status = Notice::error(format!("Forward not saved: {error}"));
-            studio.push_log(format!("saving forwards failed: {error}"));
+            studio.status = Notice::error(studio.locale.tr_args(
+                "act-forward-not-saved",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
+            ));
+            studio.push_log(studio.locale.tr_args(
+                "act-forwards-save-failed-log",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
+            ));
         }
     }
 }
@@ -84,7 +90,7 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
                 .iter()
                 .any(|forward| forward.hostfwd() == preset.hostfwd())
             {
-                studio.status = Notice::info("That forward is already there.");
+                studio.status = Notice::info(studio.locale.tr("act-forward-exists"));
             } else {
                 forwards.push(preset);
                 apply_forwards(studio, forwards);
@@ -95,7 +101,13 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
             let mut forwards = current_forwards(studio);
             if forwards.get(index).is_some() {
                 let removed = forwards.remove(index);
-                studio.push_log(format!("removed forward {}", removed.hostfwd()));
+                studio.push_log(studio.locale.tr_args(
+                    "act-remove-forward-log",
+                    &crate::i18n::make_args([(
+                        "hostfwd",
+                        crate::i18n::owned_arg(removed.hostfwd()),
+                    )]),
+                ));
                 apply_forwards(studio, forwards);
             }
             Task::none()
@@ -133,7 +145,7 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
                     apply_forwards(studio, forwards);
                 }
                 _ => {
-                    studio.status = Notice::error("A forward's ports are numbers from 1 to 65535.");
+                    studio.status = Notice::error(studio.locale.tr("act-forward-ports-invalid"));
                 }
             }
             Task::none()
@@ -141,16 +153,24 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::SaveSettings => {
             match save_settings(studio) {
                 Ok(()) => {
-                    studio.status = Notice::success("Settings saved to settings.toml.");
-                    studio.push_log("settings saved");
-                    studio
-                        .toasts
-                        .push("Settings saved", None, ToastKind::Success);
+                    studio.status = Notice::success(studio.locale.tr("act-settings-saved-status"));
+                    studio.push_log(studio.locale.tr("act-settings-saved-log"));
+                    studio.toasts.push(
+                        studio.locale.tr("act-settings-saved-title"),
+                        None,
+                        ToastKind::Success,
+                    );
                 }
                 Err(error) => {
-                    studio.status = Notice::error(format!("Settings not saved: {error}"));
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-settings-not-saved-status",
+                        &crate::i18n::make_args([(
+                            "error",
+                            crate::i18n::owned_arg(error.to_string()),
+                        )]),
+                    ));
                     studio.toasts.push(
-                        "Settings not saved",
+                        studio.locale.tr("act-settings-not-saved-title"),
                         Some(error.to_string()),
                         ToastKind::Error,
                     );

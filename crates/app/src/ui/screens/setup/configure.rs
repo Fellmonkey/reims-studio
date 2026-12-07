@@ -45,10 +45,16 @@ const DEFAULT_RESOLUTION: &str = "1920x1080";
 
 /// Renders the guest configuration card.
 pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let engine = selected(studio);
     let macos_select = macos_select(studio, engine, theme);
+    let kind_labels = vec![
+        tr.tr("cfg-kind-online"),
+        tr.tr("cfg-kind-offline"),
+        tr.tr("cfg-kind-custom"),
+    ];
     let installer_tabs = widgets::enum_tabs(
-        &["Online", "Offline", "Custom image"],
+        kind_labels,
         studio.installer.kind,
         |index| match index {
             0 => InstallerKind::Online,
@@ -63,31 +69,35 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let network = network_presets(studio, theme);
 
     let mut body = column![
-        field("Name", &studio.vm_name, "vm name", |value| {
-            Message::Edit(Field::VmName, value)
-        }),
-        t::body(theme, "Which macOS version will you install?"),
+        field(
+            studio.locale.rtl(),
+            tr.tr("cfg-name"),
+            &studio.vm_name,
+            tr.tr("cfg-name-placeholder"),
+            |value| { Message::Edit(Field::VmName, value) }
+        ),
+        t::body(theme, tr.tr("cfg-version-question")),
         macos_select,
-        t::body(theme, "Installer source"),
+        t::body(theme, tr.tr("cfg-installer-source")),
         installer_tabs,
         t::muted(
             theme,
             match studio.installer.kind {
-                InstallerKind::Online => String::from(
-                    "Downloads Apple's recovery image (~1 GB). The newest macOS release is downloaded during installation.",
+                InstallerKind::Online => tr.tr("cfg-online-note"),
+                InstallerKind::Offline => tr.tr_args(
+                    "cfg-offline-note",
+                    &crate::i18n::make_args([(
+                        "version",
+                        crate::i18n::str_arg(&studio.form.macos_version)
+                    )]),
                 ),
-                InstallerKind::Offline => format!(
-                    "Downloads the FULL installer for macOS {} (13-20 GB) so the VM installs without a network. The image stays in the portable folder.",
-                    studio.form.macos_version
-                ),
-                InstallerKind::Custom => String::from(
-                    "Uses an image you already have. Nothing is downloaded: give a DMG or raw image path below.",
-                ),
+                InstallerKind::Custom => tr.tr("cfg-custom-note"),
             }
         ),
         format::maybe((studio.installer.kind == InstallerKind::Custom).then(|| {
             field(
-                "Image path",
+                studio.locale.rtl(),
+                tr.tr("cfg-image-path"),
                 &studio.installer.source,
                 "C:\\path\\to\\installer.dmg",
                 |value| Message::Edit(Field::InstallerSource, value),
@@ -103,36 +113,39 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
     if studio.form.vm_created {
         body = body
-            .push(t::body(theme, "VM created. What to do in macOS Recovery:"))
-            .push(t::body(theme, super::RECOVERY_STEPS))
-            .push(t::muted(theme, super::RECOVERY_NOTE));
+            .push(t::body(theme, tr.tr("cfg-created-title")))
+            .push(t::body(theme, tr.tr("recovery-steps")))
+            .push(t::muted(theme, tr.tr("recovery-note")));
     }
-    t::card_headed("Guest", "Configure the VM", "Defaults work", body.into())
+    t::card_headed(
+        studio.locale.rtl(),
+        tr.tr("cfg-eyebrow"),
+        tr.tr("cfg-title"),
+        tr.tr("cfg-meta"),
+        body.into(),
+    )
 }
 
 /// Reachable guest services: the three preset forwards. SSH stays on this
 /// host alone; file sharing and Screen Sharing bind every interface, so any
 /// device on the host's network can reach them at the forwarded port.
 fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     column![
-        t::body(theme, "Reachable from this PC and your network"),
+        t::body(theme, tr.tr("cfg-network-title")),
         checkbox(studio.form.forward_ssh)
-            .label("SSH on this PC only (127.0.0.1:2222)")
+            .label(tr.tr("cfg-fwd-ssh"))
             .on_toggle(Message::ToggleSshForward),
         checkbox(studio.form.forward_smb)
-            .label("File sharing on your network (port 1445)")
+            .label(tr.tr("cfg-fwd-smb"))
             .on_toggle(Message::ToggleSmbForward),
         checkbox(studio.form.forward_screen_sharing)
-            .label("Screen Sharing on your network (port 5900)")
+            .label(tr.tr("cfg-fwd-screen"))
             .on_toggle(Message::ToggleScreenSharingForward),
         checkbox(studio.form.auto_guest_setup)
-            .label("Install guest tools automatically on first boot")
+            .label(tr.tr("cfg-auto-tools"))
             .on_toggle(Message::ToggleAutoGuestSetup),
-        t::muted(
-            theme,
-            "Network forwards apply from the next start. A service opened to your \
-             network is reachable by every device on it."
-        ),
+        t::muted(theme, tr.tr("cfg-network-note")),
     ]
     .spacing(tokens::GAP_XS)
     .into()
@@ -144,12 +157,13 @@ fn macos_select<'a>(
     engine: Option<&EngineRelease>,
     theme: &'a Theme,
 ) -> Ui<'a> {
+    let tr = &studio.locale;
     let mut select =
         shadcn_iced::select::select(Some(studio.form.macos_version.clone()), |value| {
             Message::Edit(Field::MacVersion, value)
         })
-        .placeholder("Select macOS version")
-        .label("Version");
+        .placeholder(tr.tr("cfg-version-placeholder"))
+        .label(tr.tr("cfg-version-label"));
     let mut added = 0;
     for version in ["26.4", "26.5", "27.0", "27.1", "27.2"] {
         if engine.is_none_or(|engine| catalog::supports_macos(engine, version)) {
@@ -167,15 +181,9 @@ fn macos_select<'a>(
             select = select.option(String::from(base), format!("macOS {base}"));
         }
     }
-    column![
-        select,
-        t::muted(
-            theme,
-            "Versions are limited to what the selected engine supports."
-        )
-    ]
-    .spacing(tokens::GAP_XS)
-    .into()
+    column![select, t::muted(theme, tr.tr("cfg-version-hint"))]
+        .spacing(tokens::GAP_XS)
+        .into()
 }
 
 /// RAM slider from 2 GiB up to the host's free memory minus headroom.
@@ -211,15 +219,22 @@ fn ram_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     .width(Length::Fill)
     .into();
 
+    let tr = &studio.locale;
     slider_block(
+        studio,
         theme,
-        "RAM",
-        format!("{} GiB", human_gib(current)),
+        tr.tr("cfg-ram"),
+        tr.tr_args(
+            "cfg-gib",
+            &crate::i18n::make_args([("n", crate::i18n::num_arg(human_gib(current)))]),
+        ),
         control,
-        format!(
-            "Free host memory ≈ {} GiB · recommended {} GiB",
-            human_gib(available),
-            human_gib(recommended)
+        tr.tr_args(
+            "cfg-ram-hint",
+            &crate::i18n::make_args([
+                ("free", crate::i18n::num_arg(human_gib(available))),
+                ("rec", crate::i18n::num_arg(human_gib(recommended))),
+            ]),
         ),
         current == recommended,
     )
@@ -257,12 +272,21 @@ fn cpu_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     .width(Length::Fill)
     .into();
 
+    let tr = &studio.locale;
     slider_block(
+        studio,
         theme,
-        "vCPUs",
+        tr.tr("cfg-vcpus"),
         current.to_string(),
         control,
-        format!("Host: {logical} logical / {physical} physical · recommended {recommended_cpus}"),
+        tr.tr_args(
+            "cfg-vcpus-hint",
+            &crate::i18n::make_args([
+                ("logical", crate::i18n::num_arg(logical as u64)),
+                ("physical", crate::i18n::num_arg(physical as u64)),
+                ("rec", crate::i18n::num_arg(recommended_cpus as u64)),
+            ]),
+        ),
         current as usize == recommended_cpus,
     )
 }
@@ -274,14 +298,18 @@ fn resolution_picker<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .screen_native
         .map(|(w, h)| format!("{w}x{h}"));
     let recommended = native.as_deref().unwrap_or(DEFAULT_RESOLUTION);
+    let tr = &studio.locale;
     let mut select = shadcn_iced::select::select(Some(studio.form.resolution.clone()), |value| {
         Message::Edit(Field::Resolution, value)
     })
-    .placeholder("Select resolution")
-    .label("Resolution");
+    .placeholder(tr.tr("cfg-resolution-placeholder"))
+    .label(tr.tr("cfg-resolution-label"));
     for width in RESOLUTIONS {
         let label = if width == recommended {
-            format!("{width} (recommended)")
+            tr.tr_args(
+                "cfg-resolution-recommended",
+                &crate::i18n::make_args([("res", crate::i18n::str_arg(width))]),
+            )
         } else {
             width.to_owned()
         };
@@ -291,7 +319,8 @@ fn resolution_picker<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let mut items: Vec<Ui<'a>> = vec![select.into()];
     if !is_standard {
         items.push(field(
-            "Custom",
+            studio.locale.rtl(),
+            tr.tr("cfg-custom"),
             &studio.form.resolution,
             "1920x1080",
             |value| Message::Edit(Field::Resolution, value),
@@ -300,8 +329,11 @@ fn resolution_picker<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     items.push(t::muted(
         theme,
         match &native {
-            Some(native) => format!("Your screen is {native}; it is marked as recommended."),
-            None => "1920x1080 is the recommended default.".to_owned(),
+            Some(native) => tr.tr_args(
+                "cfg-native-hint",
+                &crate::i18n::make_args([("res", crate::i18n::str_arg(native))]),
+            ),
+            None => tr.tr("cfg-default-hint"),
         },
     ));
     column(items).spacing(tokens::GAP_XS).into()
@@ -309,18 +341,21 @@ fn resolution_picker<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// A labelled slider with its current value and a hint line.
 fn slider_block<'a>(
+    studio: &Studio,
     theme: &'a Theme,
-    label: &'static str,
+    label: impl Into<String>,
     value: String,
     control: Ui<'a>,
     hint: String,
     recommended: bool,
 ) -> Ui<'a> {
     let value_row = row![
-        text(label).size(13.0).width(Length::Fixed(tokens::LABEL_W)),
+        text(label.into())
+            .size(13.0)
+            .width(Length::Fixed(tokens::LABEL_W)),
         text(value).size(13.0),
         if recommended {
-            t::badge("Recommended", t::Tone::Success)
+            t::badge(studio.locale.tr("cfg-recommended-badge"), t::Tone::Success)
         } else {
             widgets::placeholder()
         },

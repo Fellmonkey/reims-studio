@@ -53,16 +53,17 @@ impl Area {
         }
     }
 
-    /// Title shown in the section header.
-    pub(crate) fn title(self) -> &'static str {
-        match self {
-            Self::Host => "Host and system",
-            Self::Windows => "Windows / WHPX",
-            Self::Graphics => "Graphics",
-            Self::Linux => "Linux kernel and devices",
-            Self::Audio => "Audio",
-            Self::Other => "Other checks",
-        }
+    /// Title shown in the section header, in the active locale.
+    pub(crate) fn title(self, tr: &crate::i18n::Translator) -> String {
+        let key = match self {
+            Self::Host => "doctor-area-host",
+            Self::Windows => "doctor-area-windows",
+            Self::Graphics => "doctor-area-graphics",
+            Self::Linux => "doctor-area-linux",
+            Self::Audio => "doctor-area-audio",
+            Self::Other => "doctor-area-other",
+        };
+        tr.format(key)
     }
 
     /// Lucide icon name for the section header.
@@ -148,10 +149,78 @@ fn group(report: &PreflightReport) -> Vec<AreaGroup<'_>> {
     groups
 }
 
+/// The finding's text in the active locale: re-rendered from its
+/// code/variant/params when the bundle has that key, otherwise the
+/// platform's English rendering (the fallback for untranslated checks).
+pub(crate) fn localized_message(finding: &Finding, tr: &crate::i18n::Translator) -> String {
+    let slug = finding.code.replace(['.', ' '], "-");
+    let key = if finding.variant.is_empty() {
+        let level = match finding.level {
+            Level::Ok => "ok",
+            Level::Warning => "warning",
+            Level::Blocker => "blocker",
+        };
+        format!("finding-{slug}-{level}")
+    } else {
+        format!("finding-{slug}-{}", finding.variant)
+    };
+    if !tr.has(&key) {
+        return finding.message.clone();
+    }
+    let args = crate::i18n::make_args(
+        finding
+            .params
+            .iter()
+            .map(|(name, value)| (name.as_str(), crate::i18n::owned_arg(value.clone())))
+            .collect::<Vec<_>>(),
+    );
+    tr.format_args(&key, Some(&args))
+}
+
+/// A host fix's title in the active locale, re-rendered from its code
+/// when the bundle has `fix-<code>-title`, else the producer's English.
+pub(crate) fn localized_fix_title(
+    fix: &crate::host_setup::HostFix,
+    tr: &crate::i18n::Translator,
+) -> String {
+    let slug = fix.code.replace(['.', ' '], "-");
+    let key = format!("fix-{slug}-title");
+    if tr.has(&key) {
+        tr.format(&key)
+    } else {
+        fix.title.clone()
+    }
+}
+
+/// A host fix's detail in the active locale (`fix-<code>-detail`, or
+/// `fix-<code>-<variant>` for state-dependent wording), else English.
+pub(crate) fn localized_fix_detail(
+    fix: &crate::host_setup::HostFix,
+    tr: &crate::i18n::Translator,
+) -> String {
+    let slug = fix.code.replace(['.', ' '], "-");
+    let key = if fix.variant.is_empty() {
+        format!("fix-{slug}-detail")
+    } else {
+        format!("fix-{slug}-{}", fix.variant)
+    };
+    if !tr.has(&key) {
+        return fix.detail.clone();
+    }
+    let args = crate::i18n::make_args(
+        fix.params
+            .iter()
+            .map(|(name, value)| (name.as_str(), crate::i18n::owned_arg(value.clone())))
+            .collect::<Vec<_>>(),
+    );
+    tr.format_args(&key, Some(&args))
+}
+
 /// Renders the whole Doctor panel: a summary strip, a status bar and one
 /// collapsible section per area.
 pub(crate) fn panel<'a>(
     theme: &Theme,
+    tr: &crate::i18n::Translator,
     report: &'a PreflightReport,
     action: &impl Fn(&Finding) -> Option<Ui<'a>>,
 ) -> Ui<'a> {
@@ -160,12 +229,12 @@ pub(crate) fn panel<'a>(
     let groups = group(report);
 
     let mut items: Vec<Ui<'a>> = Vec::with_capacity(groups.len() + 2);
-    items.push(summary(theme, blockers, warnings, passed, total));
+    items.push(summary(theme, tr, blockers, warnings, passed, total));
     if total > 0 {
         items.push(status_bar(theme, blockers, warnings, passed, total));
     }
     for group in &groups {
-        items.push(area_section(theme, group, action));
+        items.push(area_section(theme, tr, group, action));
     }
     column(items).spacing(layout::GAP_SM).into()
 }
@@ -173,22 +242,38 @@ pub(crate) fn panel<'a>(
 /// Badges for the overall verdict plus a hint for the collapsible sections.
 fn summary<'a>(
     theme: &Theme,
+    tr: &crate::i18n::Translator,
     blockers: usize,
     warnings: usize,
     passed: usize,
     total: usize,
 ) -> Ui<'a> {
+    let count = |key: &str, value: usize| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                "count",
+                crate::i18n::num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
+            )])),
+        )
+    };
     let badges: Vec<Ui<'a>> = vec![
-        t::badge(format!("{blockers} blockers"), Tone::Error),
-        t::badge(format!("{warnings} warnings"), Tone::Warning),
-        t::badge(format!("{passed} passed"), Tone::Success),
+        t::badge(count("doctor-blockers", blockers), Tone::Error),
+        t::badge(count("doctor-warnings", warnings), Tone::Warning),
+        t::badge(count("doctor-passed", passed), Tone::Success),
     ];
     let badges_row: Ui<'a> = row(badges).spacing(layout::GAP_SM).into();
     column![
         badges_row,
         t::muted(
             theme,
-            format!("{total} checks grouped by area; open a section for details."),
+            tr.format_args(
+                "doctor-panel-total",
+                Some(&crate::i18n::make_args([(
+                    "total",
+                    crate::i18n::num_arg(u64::try_from(total).unwrap_or(u64::MAX))
+                )])),
+            ),
         ),
     ]
     .spacing(layout::GAP_2XS)
@@ -249,12 +334,22 @@ fn status_bar<'a>(
 /// One collapsible area: problems when opened, a "passed" summary otherwise.
 fn area_section<'a>(
     theme: &Theme,
+    tr: &crate::i18n::Translator,
     group: &AreaGroup<'a>,
     action: &impl Fn(&Finding) -> Option<Ui<'a>>,
 ) -> Ui<'a> {
-    let header = |expanded: bool| area_header(theme, group, expanded);
+    let header = |expanded: bool| area_header(theme, tr, group, expanded);
+    let count = |key: &str, value: usize| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                "count",
+                crate::i18n::num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
+            )])),
+        )
+    };
     let content: Ui<'a> = if group.problems.is_empty() {
-        t::muted(theme, format!("All {} checks passed.", group.passed))
+        t::muted(theme, count("doctor-area-all-passed", group.passed))
     } else {
         let rows: Vec<Ui<'a>> = group
             .problems
@@ -262,9 +357,10 @@ fn area_section<'a>(
             .map(|finding| {
                 widgets::finding_row(
                     theme,
+                    tr.locale().is_rtl(),
                     finding.code,
                     finding.level,
-                    finding.message.clone(),
+                    localized_message(finding, tr),
                     action(finding),
                 )
             })
@@ -273,7 +369,7 @@ fn area_section<'a>(
         if group.passed > 0 {
             items.push(t::muted(
                 theme,
-                format!("{} more checks passed.", group.passed),
+                count("doctor-area-more-passed", group.passed),
             ));
         }
         column(items).spacing(layout::GAP_XS).into()
@@ -283,18 +379,32 @@ fn area_section<'a>(
 }
 
 /// Section header: icon, title, worst-severity badge and a chevron.
-fn area_header<'a>(theme: &Theme, group: &AreaGroup<'a>, expanded: bool) -> Ui<'a> {
+fn area_header<'a>(
+    theme: &Theme,
+    tr: &crate::i18n::Translator,
+    group: &AreaGroup<'a>,
+    expanded: bool,
+) -> Ui<'a> {
     let glyph: Ui<'a> = match Icon::from_name(group.area.icon()) {
         Some(icon) => icon.sized(15).into(),
         // Never the title: the title is rendered right next to the glyph.
         None => text("•").size(15.0).into(),
     };
+    let count = |key: &str, value: usize| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                "count",
+                crate::i18n::num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
+            )])),
+        )
+    };
     let status: Ui<'a> = if group.blockers() > 0 {
-        t::badge(format!("{} blockers", group.blockers()), Tone::Error)
+        t::badge(count("doctor-blockers", group.blockers()), Tone::Error)
     } else if group.warnings() > 0 {
-        t::badge(format!("{} warnings", group.warnings()), Tone::Warning)
+        t::badge(count("doctor-warnings", group.warnings()), Tone::Warning)
     } else {
-        t::muted(theme, format!("{} passed", group.passed))
+        t::muted(theme, count("doctor-passed", group.passed))
     };
     let chevron: Ui<'a> = match Icon::from_name(if expanded {
         "chevron-down"
@@ -304,7 +414,7 @@ fn area_header<'a>(theme: &Theme, group: &AreaGroup<'a>, expanded: bool) -> Ui<'
         Some(icon) => icon.sized(14).into(),
         None => text(if expanded { "▾" } else { "▸" }).size(12.0).into(),
     };
-    row![glyph, text(group.area.title()).size(14.0), status]
+    row![glyph, text(group.area.title(tr)).size(14.0), status]
         .spacing(layout::GAP_SM)
         .align_y(iced::Alignment::Center)
         .push(chevron)
@@ -325,6 +435,8 @@ mod tests {
         Finding {
             code,
             level,
+            variant: "",
+            params: Vec::new(),
             message: format!("{code} message"),
         }
     }

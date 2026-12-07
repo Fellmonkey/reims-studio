@@ -192,6 +192,7 @@ pub(super) fn vm_resume_outcome(root: &Path) -> CmdOutcome {
         engine_id,
         expected,
         progress: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        locale: crate::i18n::Locale::ENGLISH,
     };
     match crate::resume_vm_sync(&job) {
         Ok(()) => CmdOutcome::ok(

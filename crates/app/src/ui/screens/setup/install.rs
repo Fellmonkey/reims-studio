@@ -10,87 +10,97 @@ use iced::widget::column;
 
 /// Renders the install checklist card.
 pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let host_state = if studio.form.post_install_applied {
-        t::badge("Host settings applied automatically", Tone::Success)
+        t::badge(tr.tr("install-host-applied"), Tone::Success)
     } else {
-        t::badge("Host settings pending", Tone::Warning)
+        t::badge(tr.tr("install-host-pending"), Tone::Warning)
     };
     t::card_headed(
-        "Guest setup",
-        "Install macOS",
-        "Checklist",
+        studio.locale.rtl(),
+        tr.tr("install-eyebrow"),
+        tr.tr("install-title"),
+        tr.tr("install-meta"),
         column![
-            t::body(theme, "Everything below was done automatically:"),
-            t::badge("VM created", Tone::Success),
-            t::badge("Firmware and disk provisioned", Tone::Success),
+            t::body(theme, tr.tr("install-auto-body")),
+            t::badge(tr.tr("install-badge-vm"), Tone::Success),
+            t::badge(tr.tr("install-badge-firmware"), Tone::Success),
             match &studio.installer.state {
-                crate::InstallerState::Idle => t::badge("Installer not started", Tone::Warning),
-                crate::InstallerState::Downloading(_) => {
-                    t::badge("Preparing installer", Tone::Warning)
+                crate::InstallerState::Idle => {
+                    t::badge(tr.tr("install-badge-idle"), Tone::Warning)
                 }
-                crate::InstallerState::Ready => t::badge("Installer attached", Tone::Success),
-                crate::InstallerState::Failed(_) => t::badge("Installer failed", Tone::Error),
+                crate::InstallerState::Downloading(_) => {
+                    t::badge(tr.tr("install-badge-preparing"), Tone::Warning)
+                }
+                crate::InstallerState::Ready => {
+                    t::badge(tr.tr("install-badge-attached"), Tone::Success)
+                }
+                crate::InstallerState::Failed(_) => {
+                    t::badge(tr.tr("install-badge-failed"), Tone::Error)
+                }
             },
             format::maybe(
-                (matches!(studio.installer.state, crate::InstallerState::Downloading(_))
-                    && studio.installer.progress > 0)
+                (matches!(
+                    studio.installer.state,
+                    crate::InstallerState::Downloading(_)
+                ) && studio.installer.progress > 0)
                     .then(|| t::bytes(studio.installer.progress, studio.installer.progress_total)),
             ),
             if let crate::InstallerState::Failed(error) = &studio.installer.state {
-                t::muted(theme, format!("Installer error: {error}"))
+                t::muted(
+                    theme,
+                    tr.tr_args(
+                        "install-error",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    ),
+                )
             } else {
                 t::muted(
                     theme,
-                    match studio.installer.kind {
-                        crate::InstallerKind::Online => {
-                            "Apple's recovery image is attached as installer.img."
-                        }
-                        crate::InstallerKind::Offline => {
-                            "The downloaded full installer is attached as installer.img."
-                        }
-                        crate::InstallerKind::Custom => "Your image is attached as installer.img.",
-                    },
+                    tr.tr(match studio.installer.kind {
+                        crate::InstallerKind::Online => "install-kind-online",
+                        crate::InstallerKind::Offline => "install-kind-offline",
+                        crate::InstallerKind::Custom => "install-kind-custom",
+                    }),
                 )
             },
             host_state,
             if studio.vm.launched {
-                t::badge("QEMU running", Tone::Success)
+                t::badge(tr.tr("install-qemu-running"), Tone::Success)
             } else if studio.vm.launch_error.is_some() {
-                t::badge("QEMU did not start", Tone::Error)
+                t::badge(tr.tr("install-qemu-failed"), Tone::Error)
             } else {
-                t::badge("VM not started yet", Tone::Warning)
+                t::badge(tr.tr("install-vm-not-started"), Tone::Warning)
             },
             if let Some(error) = &studio.vm.launch_error {
-                t::muted(theme, format!("Launch error: {error}"))
-            } else if studio.installer.state.ready() {
-                t::muted(theme, "The macOS installer is running in the VM window.")
-            } else {
                 t::muted(
                     theme,
-                    "The VM starts automatically once the installer is ready.",
+                    tr.tr_args(
+                        "install-launch-error",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    ),
                 )
+            } else if studio.installer.state.ready() {
+                t::muted(theme, tr.tr("install-running-note"))
+            } else {
+                t::muted(theme, tr.tr("install-auto-start-note"))
             },
             format::maybe(
                 matches!(studio.installer.state, crate::InstallerState::Failed(_))
-                    .then(|| t::secondary("Retry installer", Message::RetryInstaller))
+                    .then(|| t::secondary(tr.tr("install-retry"), Message::RetryInstaller))
                     .or_else(|| {
-                        studio.vm.launch_error
+                        studio
+                            .vm
+                            .launch_error
                             .is_some()
-                            .then(|| t::secondary("Start VM", Message::StartVm))
+                            .then(|| t::secondary(tr.tr("install-start-vm"), Message::StartVm))
                     }),
             ),
             format::maybe(
-                (studio.installer.kind == crate::InstallerKind::Offline).then(|| {
-                    t::muted(
-                        theme,
-                        "Offline installs start with the VM network off; it is restored when you eject the installer.",
-                    )
-                }),
+                (studio.installer.kind == crate::InstallerKind::Offline)
+                    .then(|| t::muted(theme, tr.tr("install-offline-note"))),
             ),
-            t::muted(
-                theme,
-                "To enable clipboard sync, once macOS boots, in Terminal:"
-            ),
+            t::muted(theme, tr.tr("install-clipboard-note")),
             t::code(
                 theme,
                 format!(

@@ -11,13 +11,30 @@ use std::path::Path;
 ///
 /// Returns a human-readable reason when the source is missing or cannot be
 /// copied.
-pub(crate) fn copy_dropped_file(source: &Path, share_dir: &Path) -> Result<String, String> {
+pub(crate) fn copy_dropped_file(
+    source: &Path,
+    share_dir: &Path,
+    tr: &crate::i18n::Translator,
+) -> Result<String, String> {
     if !source.exists() {
-        return Err(format!("{} no longer exists", source.display()));
+        return Err(tr.format_args(
+            "act-drop-gone",
+            Some(&crate::i18n::make_args([(
+                "path",
+                crate::i18n::owned_arg(source.display().to_string()),
+            )])),
+        ));
     }
     let incoming = share_dir.join("incoming");
-    std::fs::create_dir_all(&incoming)
-        .map_err(|error| format!("cannot create the incoming folder: {error}"))?;
+    std::fs::create_dir_all(&incoming).map_err(|error| {
+        tr.format_args(
+            "act-drop-create-folder",
+            Some(&crate::i18n::make_args([(
+                "error",
+                crate::i18n::owned_arg(error.to_string()),
+            )])),
+        )
+    })?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -31,32 +48,55 @@ pub(crate) fn copy_dropped_file(source: &Path, share_dir: &Path) -> Result<Strin
         destination = incoming.join(format!("{stamp}-{collision}-{file_name}"));
         collision += 1;
     }
-    let count = copy_recursive(source, &destination)?;
-    Ok(match count {
-        1 => String::from("1 file copied to ReimsShare/incoming"),
-        _ => format!("{count} files copied to ReimsShare/incoming"),
-    })
+    let count = copy_recursive(source, &destination, tr)?;
+    Ok(tr.format_args(
+        "act-files-copied",
+        Some(&crate::i18n::make_args([(
+            "count",
+            crate::i18n::num_arg(count),
+        )])),
+    ))
 }
 
-pub(crate) fn copy_recursive(source: &Path, destination: &Path) -> Result<u64, String> {
-    let metadata = std::fs::metadata(source)
-        .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
+pub(crate) fn copy_recursive(
+    source: &Path,
+    destination: &Path,
+    tr: &crate::i18n::Translator,
+) -> Result<u64, String> {
+    let path_err = |key: &str, path: &Path, error: std::io::Error| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([
+                ("path", crate::i18n::owned_arg(path.display().to_string())),
+                ("error", crate::i18n::owned_arg(error.to_string())),
+            ])),
+        )
+    };
+    let metadata =
+        std::fs::metadata(source).map_err(|error| path_err("act-drop-read", source, error))?;
     if metadata.is_dir() {
         std::fs::create_dir_all(destination)
-            .map_err(|error| format!("cannot create {}: {error}", destination.display()))?;
+            .map_err(|error| path_err("act-drop-create", destination, error))?;
         let mut count = 0;
-        let entries = std::fs::read_dir(source)
-            .map_err(|error| format!("cannot list {}: {error}", source.display()))?;
+        let entries =
+            std::fs::read_dir(source).map_err(|error| path_err("act-drop-list", source, error))?;
         for entry in entries {
-            let entry =
-                entry.map_err(|error| format!("cannot list the dropped folder: {error}"))?;
-            count += copy_recursive(&entry.path(), &destination.join(entry.file_name()))?;
+            let entry = entry.map_err(|error| {
+                tr.format_args(
+                    "act-drop-list-folder",
+                    Some(&crate::i18n::make_args([(
+                        "error",
+                        crate::i18n::owned_arg(error.to_string()),
+                    )])),
+                )
+            })?;
+            count += copy_recursive(&entry.path(), &destination.join(entry.file_name()), tr)?;
         }
         Ok(count)
     } else {
         std::fs::copy(source, destination)
             .map(|_| 1)
-            .map_err(|error| format!("cannot copy {}: {error}", source.display()))
+            .map_err(|error| path_err("act-drop-copy", source, error))
     }
 }
 
@@ -71,7 +111,7 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
         return Task::none();
     }
     let Ok(port) = studio.form.bridge_port.trim().parse::<u16>() else {
-        studio.push_log("guest bridge not started: bridge port is invalid");
+        studio.push_log(studio.locale.tr("act-bridge-port-invalid-log"));
         return Task::none();
     };
     let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
@@ -85,7 +125,7 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     studio.bridge.stop = Some(stop);
     studio.bridge.healthy = true;
-    studio.push_log("guest bridge service started in the launcher process");
+    studio.push_log(studio.locale.tr("act-bridge-started-log"));
     Task::perform(
         async move {
             let server = reims_guest_bridge::serve(config);
@@ -115,7 +155,12 @@ pub(crate) fn stop_bridge(studio: &mut Studio) {
 }
 
 /// Pushes host clipboard text to the guest through the loopback bridge.
-pub(crate) fn post_clipboard(port: u16, token: &str, text: &str) -> Result<(), String> {
+pub(crate) fn post_clipboard(
+    port: u16,
+    token: &str,
+    text: &str,
+    tr: &crate::i18n::Translator,
+) -> Result<(), String> {
     let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
     let url = format!("http://127.0.0.1:{port}/clipboard");
     agent
@@ -123,25 +168,47 @@ pub(crate) fn post_clipboard(port: u16, token: &str, text: &str) -> Result<(), S
         .header("Authorization", format!("Bearer {token}"))
         .send(text.to_owned())
         .map(|_| ())
-        .map_err(|error| format!("bridge clipboard write failed: {error}"))
+        .map_err(|error| {
+            tr.format_args(
+                "clip-write-failed",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.to_string()),
+                )])),
+            )
+        })
 }
 
 /// Reads the current guest clipboard text through the loopback bridge.
-pub(crate) fn guest_clipboard_task(port: u16, token: String) -> Task<Message> {
+pub(crate) fn guest_clipboard_task(
+    port: u16,
+    token: String,
+    locale: crate::i18n::Locale,
+) -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
+                let tr = crate::i18n::Translator::new(locale);
+                let with_error = |key: &str, error: String| {
+                    tr.format_args(
+                        key,
+                        Some(&crate::i18n::make_args([(
+                            "error",
+                            crate::i18n::owned_arg(error),
+                        )])),
+                    )
+                };
                 let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
                 let url = format!("http://127.0.0.1:{port}/clipboard");
                 let mut response = agent
                     .get(&url)
                     .header("Authorization", format!("Bearer {token}"))
                     .call()
-                    .map_err(|error| format!("bridge clipboard read failed: {error}"))?;
+                    .map_err(|error| with_error("clip-read-failed", error.to_string()))?;
                 response
                     .body_mut()
                     .read_to_string()
-                    .map_err(|error| format!("bridge clipboard body failed: {error}"))
+                    .map_err(|error| with_error("clip-body-failed", error.to_string()))
             })
             .await
             .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
@@ -152,21 +219,35 @@ pub(crate) fn guest_clipboard_task(port: u16, token: String) -> Task<Message> {
 
 /// Reads the guest agent's network report through the loopback bridge: its
 /// interface addresses and default gateway, as text lines the agent posts.
-pub(crate) fn guest_network_task(port: u16, token: String) -> Task<Message> {
+pub(crate) fn guest_network_task(
+    port: u16,
+    token: String,
+    locale: crate::i18n::Locale,
+) -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
+                let tr = crate::i18n::Translator::new(locale);
+                let with_error = |key: &str, error: String| {
+                    tr.format_args(
+                        key,
+                        Some(&crate::i18n::make_args([(
+                            "error",
+                            crate::i18n::owned_arg(error),
+                        )])),
+                    )
+                };
                 let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
                 let url = format!("http://127.0.0.1:{port}/network");
                 let mut response = agent
                     .get(&url)
                     .header("Authorization", format!("Bearer {token}"))
                     .call()
-                    .map_err(|error| format!("bridge network read failed: {error}"))?;
+                    .map_err(|error| with_error("clip-network-read-failed", error.to_string()))?;
                 response
                     .body_mut()
                     .read_to_string()
-                    .map_err(|error| format!("bridge network body failed: {error}"))
+                    .map_err(|error| with_error("clip-network-body-failed", error.to_string()))
             })
             .await
             .unwrap_or_else(|error| Err(format!("network task failed: {error}")))

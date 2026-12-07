@@ -73,7 +73,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.network_report = None;
             studio.bridge.auto_setup_tried = false;
             studio.bridge.agent_active = false;
-            studio.push_log("guest bridge service stopped");
+            studio.push_log(studio.locale.tr("act-bridge-stopped-log"));
             Task::none()
         }
         Message::BridgeExited(Err(error)) => {
@@ -84,8 +84,14 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.network_report = None;
             studio.bridge.auto_setup_tried = false;
             studio.bridge.agent_active = false;
-            studio.status = Notice::warning(format!("Guest bridge failed: {error}"));
-            studio.push_log(format!("guest bridge failed: {error}"));
+            studio.status = Notice::warning(studio.locale.tr_args(
+                "act-bridge-failed-status",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+            ));
+            studio.push_log(studio.locale.tr_args(
+                "act-bridge-failed-log",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+            ));
             Task::none()
         }
         Message::BridgeHealth(healthy) => {
@@ -106,28 +112,39 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             if let Some(value) = text.filter(|_| changed) {
                 studio.bridge.clipboard_local = value.clone();
                 studio.bridge.clipboard_remote = value.clone();
+                let locale = studio.locale.active;
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || post_clipboard(port, &token, &value))
-                            .await
-                            .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
+                        tokio::task::spawn_blocking(move || {
+                            post_clipboard(
+                                port,
+                                &token,
+                                &value,
+                                &crate::i18n::Translator::new(locale),
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
                     },
                     Message::ClipboardPosted,
                 )
             } else {
-                guest_clipboard_task(port, token)
+                guest_clipboard_task(port, token, studio.locale.active)
             }
         }
         Message::ClipboardPosted(result) => {
             match result {
-                Ok(()) => studio.push_log("host clipboard pushed to the guest"),
-                Err(error) => studio.push_log(format!("clipboard push failed: {error}")),
+                Ok(()) => studio.push_log(studio.locale.tr("act-clipboard-pushed-log")),
+                Err(error) => studio.push_log(studio.locale.tr_args(
+                    "act-clipboard-push-failed-log",
+                    &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+                )),
             }
             let Some((port, token)) = bridge_credentials(studio) else {
                 studio.bridge.clipboard_pending = false;
                 return Task::none();
             };
-            guest_clipboard_task(port, token)
+            guest_clipboard_task(port, token, studio.locale.active)
         }
         Message::GuestClipboardRead(result) => {
             studio.bridge.clipboard_pending = false;
@@ -140,9 +157,12 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             {
                 return Task::none();
             }
-            studio.push_log(format!(
-                "applied {} clipboard bytes from the guest",
-                text.len()
+            studio.push_log(studio.locale.tr_args(
+                "act-clipboard-applied-log",
+                &crate::i18n::make_args([(
+                    "count",
+                    crate::i18n::num_arg(u64::try_from(text.len()).unwrap_or(u64::MAX)),
+                )]),
             ));
             studio.bridge.clipboard_remote = text.clone();
             studio.bridge.clipboard_local = text.clone();
@@ -163,38 +183,42 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
         Message::ClipboardWritten => Task::none(),
         Message::TypeGuestSetup => {
             if !studio.vm.launched {
-                studio.status =
-                    Notice::error("Start the VM first — the setup command goes into the guest.");
+                studio.status = Notice::error(studio.locale.tr("act-start-vm-first-typing"));
                 return Task::none();
             }
-            studio.status =
-                Notice::info("Typing the guest setup command via QMP — watch the guest screen…");
+            studio.status = Notice::info(studio.locale.tr("act-typing-setup"));
             type_guest_setup_task(studio)
         }
         Message::GuestSetupTyped(result) => {
             match result {
                 Ok(()) => {
-                    studio.status = Notice::success(
-                        "Setup command typed into the guest. Clipboard sync starts once the agent connects.",
-                    );
-                    studio.push_log("guest bootstrap typed via QMP");
+                    studio.status = Notice::success(studio.locale.tr("act-setup-typed"));
+                    studio.push_log(studio.locale.tr("act-bootstrap-typed-log"));
                 }
                 Err(error) => {
-                    studio.status = Notice::error(
-                        "Could not type into the guest (details in the launcher log). Copy the command manually instead.",
-                    );
-                    studio.push_log(format!("guest bootstrap typing failed: {error}"));
+                    studio.status = Notice::error(studio.locale.tr("act-typing-failed"));
+                    studio.push_log(studio.locale.tr_args(
+                        "act-bootstrap-typing-failed-log",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    ));
                 }
             }
             Task::none()
         }
         Message::FileDropped(path) => {
             let share = studio.portable_root.join("share");
+            let locale = studio.locale.active;
             Task::perform(
                 async move {
-                    tokio::task::spawn_blocking(move || crate::copy_dropped_file(&path, &share))
-                        .await
-                        .unwrap_or_else(|error| Err(format!("drop task failed: {error}")))
+                    tokio::task::spawn_blocking(move || {
+                        crate::copy_dropped_file(
+                            &path,
+                            &share,
+                            &crate::i18n::Translator::new(locale),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("drop task failed: {error}")))
                 },
                 Message::FilesDropped,
             )
@@ -206,9 +230,14 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     studio.push_log(summary);
                 }
                 Err(error) => {
-                    studio.status =
-                        Notice::error(format!("Could not copy the dropped file: {error}"));
-                    studio.push_log(format!("drop copy failed: {error}"));
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-drop-copy-failed",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    ));
+                    studio.push_log(studio.locale.tr_args(
+                        "act-drop-copy-failed-log",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+                    ));
                 }
             }
             Task::none()

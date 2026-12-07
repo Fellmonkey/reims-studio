@@ -43,8 +43,8 @@ pub(crate) struct Segment {
 /// A labelled, multi-state resource bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Meter {
-    /// Card title.
-    pub title: &'static str,
+    /// Card title, in the active locale.
+    pub title: String,
     /// Lucide icon name.
     pub icon: &'static str,
     /// Human-readable detail below the title.
@@ -71,11 +71,28 @@ pub(crate) enum Unit {
 /// Builds the three meters from cached state. Pure: no I/O, no allocations
 /// beyond the labels, so layout and numbers can be tested without a window.
 pub(crate) fn meters(studio: &Studio) -> Vec<Meter> {
+    let tr = &studio.locale;
     let Some(metrics) = &studio.metrics.host else {
+        let caption = tr.tr("tel-measuring");
         return vec![
-            pending("Memory", "memory-stick", Unit::Mib),
-            pending("Processor", "cpu", Unit::Percent),
-            pending("Storage", "hard-drive", Unit::Bytes),
+            pending(
+                tr.tr("tel-meter-memory"),
+                "memory-stick",
+                Unit::Mib,
+                caption.clone(),
+            ),
+            pending(
+                tr.tr("tel-meter-processor"),
+                "cpu",
+                Unit::Percent,
+                caption.clone(),
+            ),
+            pending(
+                tr.tr("tel-meter-storage"),
+                "hard-drive",
+                Unit::Bytes,
+                caption,
+            ),
         ];
     };
     let running = studio.vm.launched;
@@ -119,51 +136,76 @@ pub(crate) fn meters(studio: &Studio) -> Vec<Meter> {
         metrics.tracked_file_bytes,
     );
 
+    let args = |pairs: Vec<(&'static str, String)>| {
+        crate::i18n::make_args(
+            pairs
+                .into_iter()
+                .map(|(name, value)| (name, crate::i18n::owned_arg(value)))
+                .collect::<Vec<_>>(),
+        )
+    };
     let ram_caption = if let Some(sample) = vm {
-        format!(
-            "Guest RSS {} · {} reserved · {} available",
-            mib(sample.rss_mib),
-            mib(reserved_mib),
-            mib(available_mib)
+        tr.tr_args(
+            "tel-ram-rss",
+            &args(vec![
+                ("rss", mib(sample.rss_mib)),
+                ("res", mib(reserved_mib)),
+                ("avail", mib(available_mib)),
+            ]),
         )
     } else if running {
-        format!(
-            "Guest {} reserved · {} available to the host",
-            mib(guest_ram),
-            mib(available_mib)
+        tr.tr_args(
+            "tel-ram-running",
+            &args(vec![
+                ("guest", mib(guest_ram)),
+                ("avail", mib(available_mib)),
+            ]),
         )
     } else {
-        format!(
-            "{} available of {} · guest planned {}",
-            mib(available_mib),
-            mib(total_mib),
-            mib(reserved_mib)
+        tr.tr_args(
+            "tel-ram-planned",
+            &args(vec![
+                ("avail", mib(available_mib)),
+                ("total", mib(total_mib)),
+                ("res", mib(reserved_mib)),
+            ]),
         )
     };
 
     let cpu_caption = if vm.is_some() {
-        format!(
-            "Guest {}% of a core · host load {}% across {} logical CPUs",
-            guest_cpu, host_busy_pct, metrics.logical_cpus
+        tr.tr_args(
+            "tel-cpu-guest",
+            &args(vec![
+                ("pct", guest_cpu.to_string()),
+                ("load", host_busy_pct.to_string()),
+                ("n", metrics.logical_cpus.to_string()),
+            ]),
         )
     } else if running {
-        format!(
-            "{} guest vCPUs · {}% total load across {} logical CPUs",
-            parse_count(&studio.form.vcpus).min(logical),
-            host_busy_pct,
-            metrics.logical_cpus
+        tr.tr_args(
+            "tel-cpu-running",
+            &args(vec![
+                (
+                    "vcpus",
+                    parse_count(&studio.form.vcpus).min(logical).to_string(),
+                ),
+                ("load", host_busy_pct.to_string()),
+                ("n", metrics.logical_cpus.to_string()),
+            ]),
         )
     } else {
-        format!(
-            "{} logical CPUs · guest planned {} vCPUs",
-            metrics.logical_cpus,
-            parse_count(&studio.form.vcpus)
+        tr.tr_args(
+            "tel-cpu-planned",
+            &args(vec![
+                ("n", metrics.logical_cpus.to_string()),
+                ("vcpus", parse_count(&studio.form.vcpus).to_string()),
+            ]),
         )
     };
 
     vec![
         Meter {
-            title: "Memory",
+            title: tr.tr("tel-meter-memory"),
             icon: "memory-stick",
             caption: ram_caption,
             unit: Unit::Mib,
@@ -172,13 +214,17 @@ pub(crate) fn meters(studio: &Studio) -> Vec<Meter> {
                 guest_ram,
                 system_ram,
                 free_ram,
-                if vm.is_some() { "VM RSS" } else { "Guest" },
-                "System",
-                "Free",
+                if vm.is_some() {
+                    tr.tr("seg-vm-rss")
+                } else {
+                    tr.tr("seg-guest")
+                },
+                tr.tr("seg-system"),
+                tr.tr("seg-free"),
             ),
         },
         Meter {
-            title: "Processor",
+            title: tr.tr("tel-meter-processor"),
             icon: "cpu",
             caption: cpu_caption,
             unit: Unit::Percent,
@@ -187,19 +233,25 @@ pub(crate) fn meters(studio: &Studio) -> Vec<Meter> {
                 guest_cpu,
                 system_cpu,
                 free_cpu,
-                if vm.is_some() { "VM" } else { "Guest" },
-                "Busy",
-                "Idle",
+                if vm.is_some() {
+                    tr.tr("seg-vm")
+                } else {
+                    tr.tr("seg-guest")
+                },
+                tr.tr("seg-busy"),
+                tr.tr("seg-idle"),
             ),
         },
         Meter {
-            title: "Storage",
+            title: tr.tr("tel-meter-storage"),
             icon: "hard-drive",
-            caption: format!(
-                "{} guest disk · {} free on {}",
-                raw_bytes(metrics.tracked_file_bytes),
-                raw_bytes(metrics.volume_free_bytes),
-                metrics.volume_mount
+            caption: tr.tr_args(
+                "tel-storage-caption",
+                &args(vec![
+                    ("guest", raw_bytes(metrics.tracked_file_bytes)),
+                    ("free", raw_bytes(metrics.volume_free_bytes)),
+                    ("mount", metrics.volume_mount.clone()),
+                ]),
             ),
             unit: Unit::Bytes,
             total: disk_total(metrics.volume_total_bytes, metrics.volume_free_bytes),
@@ -207,20 +259,20 @@ pub(crate) fn meters(studio: &Studio) -> Vec<Meter> {
                 guest_disk,
                 system_disk,
                 free_disk,
-                "VM disk",
-                "Other",
-                "Free",
+                tr.tr("seg-vm-disk"),
+                tr.tr("seg-other"),
+                tr.tr("seg-free"),
             ),
         },
     ]
 }
 
 /// A meter with no data yet: the layout stays identical while sampling.
-fn pending(title: &'static str, icon: &'static str, unit: Unit) -> Meter {
+fn pending(title: String, icon: &'static str, unit: Unit, caption: String) -> Meter {
     Meter {
         title,
         icon,
-        caption: String::from("Measuring the host…"),
+        caption,
         unit,
         total: 0,
         segments: Vec::new(),
@@ -247,9 +299,9 @@ fn segments(
     guest: u64,
     system: u64,
     free: u64,
-    guest_label: &str,
-    system_label: &str,
-    free_label: &str,
+    guest_label: String,
+    system_label: String,
+    free_label: String,
 ) -> Vec<Segment> {
     [
         (SegmentKind::Guest, guest_label, guest),
@@ -257,11 +309,7 @@ fn segments(
         (SegmentKind::Free, free_label, free),
     ]
     .into_iter()
-    .map(|(kind, label, value)| Segment {
-        kind,
-        label: String::from(label),
-        value,
-    })
+    .map(|(kind, label, value)| Segment { kind, label, value })
     .collect()
 }
 
@@ -299,30 +347,63 @@ fn color(kind: SegmentKind, palette: shadcn_iced::Tokens) -> Color {
 /// Renders all meters as one card, with a bar and a legend per resource.
 pub(crate) fn card<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
     let list = meters(studio);
-    let rows: Vec<Ui<'a>> = list.iter().map(|meter| meter_row(meter, theme)).collect();
+    let rows: Vec<Ui<'a>> = list
+        .iter()
+        .map(|meter| meter_row(meter, theme, studio.locale.rtl()))
+        .collect();
     t::card_headed(
-        "Resources",
-        "Host and guest",
-        "Live sample",
+        studio.locale.rtl(),
+        studio.locale.tr("tel-eyebrow"),
+        studio.locale.tr("tel-title"),
+        studio.locale.tr("tel-meta"),
         t::inset_panel(theme, Column::with_children(rows).spacing(layout::GAP_MD)),
     )
 }
 
-fn meter_row<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
+fn meter_row<'a>(meter: &Meter, theme: &Theme, rtl: bool) -> Ui<'a> {
     let glyph: Ui<'a> = match Icon::from_name(meter.icon) {
         Some(icon) => icon.sized(15).into(),
-        None => text(meter.title).size(12.0).into(),
+        None => text(meter.title.clone()).size(12.0).into(),
     };
-    let header: Ui<'a> = row![
-        glyph,
-        text(meter.title).size(13.0),
-        text(meter.caption.clone())
-            .size(12.0)
-            .color(tokens(theme).palette.muted_foreground),
-    ]
-    .spacing(layout::GAP_SM)
-    .align_y(iced::Alignment::Center)
-    .into();
+    let caption_text: Ui<'a> = text(meter.caption.clone())
+        .size(12.0)
+        .color(tokens(theme).palette.muted_foreground)
+        .width(Length::Fill)
+        .into();
+    // Right inset in RTL absorbs the Arabic draw-vs-measure overshoot
+    // that pushed caption lines past the panel's right border.
+    let caption: Ui<'a> = if rtl {
+        container(caption_text)
+            .width(Length::Fill)
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 16.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .into()
+    } else {
+        caption_text
+    };
+    // In RTL the caption drops below the title row: beside the title it
+    // overflowed the narrow card (long Arabic captions are single lines
+    // wider than the remaining row space).
+    let header: Ui<'a> = if rtl {
+        Column::with_children([
+            row![glyph, text(meter.title.clone()).size(13.0)]
+                .spacing(layout::GAP_SM)
+                .align_y(iced::Alignment::Center)
+                .into(),
+            caption,
+        ])
+        .spacing(layout::GAP_2XS)
+        .into()
+    } else {
+        row![glyph, text(meter.title.clone()).size(13.0), caption,]
+            .spacing(layout::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .into()
+    };
     let legend: Vec<Ui<'a>> = meter
         .segments
         .iter()
@@ -471,7 +552,12 @@ mod tests {
     fn a_stopped_guest_reserves_no_memory_or_cpu() {
         // The live branch is driven by meters(); the non-running branch keeps
         // the guest segment at zero.
-        let stopped = pending("Memory", "x", Unit::Mib);
+        let stopped = pending(
+            String::from("Memory"),
+            "x",
+            Unit::Mib,
+            String::from("Measuring the host…"),
+        );
         assert_eq!(stopped.total, 0);
         assert!(stopped.segments.is_empty());
     }
@@ -479,6 +565,7 @@ mod tests {
     #[test]
     fn real_vm_metrics_feed_the_guest_segments() {
         let (_directory, mut studio) = test_studio();
+        studio.locale.set_explicit(crate::i18n::Locale::ENGLISH);
         studio.metrics.host = Some(reims_platform::HostMetrics {
             total_memory_mib: 16_384,
             available_memory_mib: 9_000,

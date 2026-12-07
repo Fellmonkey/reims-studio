@@ -42,76 +42,71 @@ pub(crate) fn apply_edit(studio: &mut Studio, field: Field, value: String) {
 }
 
 /// Returns whether a setup step may advance and why it may not.
-pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, &'static str) {
+pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
+    let tr = |key: &str| studio.locale.tr(key);
     match step {
-        SetupStep::Welcome => (true, ""),
+        SetupStep::Welcome => (true, String::new()),
         SetupStep::Doctor
             if studio
                 .pending_action
                 .as_ref()
                 .is_some_and(|job| job.kind == ActionKind::Doctor) =>
         {
-            (false, "Host checks are still running.")
+            (false, tr("continue-doctor-running"))
         }
         SetupStep::Doctor => match &studio.doctor.report {
-            None => (false, "Run the host checks first."),
-            Some(report) if report.has_blocker() => (false, "Fix the blocking checks first."),
+            None => (false, tr("continue-doctor-first")),
+            Some(report) if report.has_blocker() => (false, tr("continue-doctor-blockers")),
             Some(report) => match warning_signature(report) {
                 Some(signature)
                     if studio.doctor.warning_signature.as_deref() != Some(signature.as_str()) =>
                 {
-                    (false, "Acknowledge the advisory findings to continue.")
+                    (false, tr("continue-doctor-ack"))
                 }
-                _ => (true, ""),
+                _ => (true, String::new()),
             },
         },
         SetupStep::Engine => {
             if engine_ready(studio) {
-                (true, "")
+                (true, String::new())
             } else {
-                (false, "Download and install the selected engine first.")
+                (false, tr("continue-engine-first"))
             }
         }
         SetupStep::Configure => {
             if studio.form.vm_created {
-                (true, "")
+                (true, String::new())
             } else if studio
                 .pending_action
                 .as_ref()
                 .is_some_and(|job| job.kind == ActionKind::Vm)
             {
-                (false, "Creating the VM...")
+                (false, tr("continue-vm-creating"))
             } else {
                 let version = studio.form.macos_version.trim();
                 let version_ok = !version.is_empty()
                     && selected(studio)
                         .is_some_and(|engine| catalog::supports_macos(engine, version));
                 if version_ok && vm_config(studio).is_ok() {
-                    (true, "")
+                    (true, String::new())
                 } else {
-                    (false, "Finish the guest settings before continuing.")
+                    (false, tr("continue-guest-settings"))
                 }
             }
         }
         SetupStep::Install => {
             if matches!(studio.installer.state, InstallerState::Downloading(_)) {
-                (false, "Preparing the macOS installer...")
+                (false, tr("continue-installer-preparing"))
             } else if studio.pending_action.is_some() {
-                (false, "Starting the VM...")
+                (false, tr("continue-vm-starting"))
             } else if !studio.installer.state.ready() {
-                (
-                    false,
-                    "Installer failed. Press Retry installer to try again.",
-                )
+                (false, tr("continue-installer-failed"))
             } else if !studio.vm.launched {
-                (false, "Waiting for QEMU to start...")
+                (false, tr("continue-qemu-waiting"))
             } else if studio.vm.launch_error.is_some() {
-                (
-                    false,
-                    "The VM failed to start. Press Start VM to try again.",
-                )
+                (false, tr("continue-vm-failed"))
             } else {
-                (true, "")
+                (true, String::new())
             }
         }
     }
@@ -152,9 +147,26 @@ pub(crate) fn save_settings(studio: &Studio) -> AppResult<()> {
 }
 
 /// Human progress line for a toast, e.g. `42% · 1 MiB / 3 MiB`.
-pub(crate) fn progress_detail(done: u64, total: u64) -> String {
+pub(crate) fn progress_detail(done: u64, total: u64, tr: &crate::i18n::Translator) -> String {
     done.saturating_mul(100).checked_div(total).map_or_else(
-        || format!("{} downloaded", size(done)),
-        |percent| format!("{percent}% · {} / {}", size(done), size(total)),
+        || {
+            tr.format_args(
+                "act-progress-downloaded",
+                Some(&crate::i18n::make_args([(
+                    "done",
+                    crate::i18n::owned_arg(size(done)),
+                )])),
+            )
+        },
+        |percent| {
+            tr.format_args(
+                "act-progress-line",
+                Some(&crate::i18n::make_args([
+                    ("pct", crate::i18n::num_arg(percent)),
+                    ("done", crate::i18n::owned_arg(size(done))),
+                    ("total", crate::i18n::owned_arg(size(total))),
+                ])),
+            )
+        },
     )
 }

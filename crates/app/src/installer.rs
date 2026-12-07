@@ -30,13 +30,15 @@ pub(crate) fn apply_catalog(studio: &mut Studio, result: Result<Vec<EngineReleas
             studio.selected_engine =
                 catalog::preferred_engine_index(&engines, &studio.portable_root, studio.channel);
             studio.catalog_state = CatalogState::Remote;
-            studio.status = Notice::success(format!(
-                "Loaded {} engine build(s) from GitHub release.",
-                engines.len()
+            let count = u64::try_from(engines.len()).unwrap_or(u64::MAX);
+            studio.status = Notice::success(studio.locale.tr_args(
+                "act-catalog-loaded",
+                &crate::i18n::make_args([("count", crate::i18n::num_arg(count))]),
             ));
-            studio
-                .logs
-                .push(format!("catalog: {} build(s)", engines.len()));
+            studio.logs.push(studio.locale.tr_args(
+                "act-catalog-log",
+                &crate::i18n::make_args([("count", crate::i18n::num_arg(count))]),
+            ));
             studio.engines = engines;
         }
         Err(error) => {
@@ -50,21 +52,29 @@ pub(crate) fn apply_catalog(studio: &mut Studio, result: Result<Vec<EngineReleas
                         studio.channel,
                     );
                     studio.catalog_state = CatalogState::Cached;
-                    studio.status =
-                        Notice::warning(format!("Offline — showing cached catalog. {error}"));
+                    studio.status = Notice::warning(studio.locale.tr_args(
+                        "act-offline-cached",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    ));
                 }
                 Err(_) => {
-                    studio.status = Notice::error(format!("Catalog unavailable: {error}"));
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-catalog-unavailable",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    ));
                 }
             }
-            studio.push_log(format!("catalog refresh failed: {error}"));
+            studio.push_log(studio.locale.tr_args(
+                "act-catalog-refresh-failed",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+            ));
         }
     }
 }
 
 pub(crate) fn start_install(studio: &mut Studio) -> Task<Message> {
     let Some(engine) = selected(studio).cloned() else {
-        studio.status = Notice::error("Select an engine before installing it.");
+        studio.status = Notice::error(studio.locale.tr("act-select-engine-install"));
         return Task::none();
     };
     let counter = Arc::new(AtomicU64::new(0));
@@ -76,10 +86,16 @@ pub(crate) fn start_install(studio: &mut Studio) -> Task<Message> {
     studio.engine_install.installing = true;
     studio.engine_install.failed = false;
     studio.pending_action = Some(Job::start(ActionKind::Install));
-    studio.status = Notice::info(format!("Downloading {}...", engine.engine_id));
+    studio.status = Notice::info(studio.locale.tr_args(
+        "act-downloading-engine",
+        &crate::i18n::make_args([("id", crate::i18n::str_arg(&engine.engine_id))]),
+    ));
     studio.toasts.busy(
-        "Installing engine",
-        Some(format!("Downloading {}", engine.engine_id)),
+        studio.locale.tr("act-installing-engine"),
+        Some(studio.locale.tr_args(
+            "act-downloading",
+            &crate::i18n::make_args([("id", crate::i18n::str_arg(&engine.engine_id))]),
+        )),
     );
     let root = studio.portable_root.clone();
     let engine_id = engine.engine_id.clone();
@@ -132,14 +148,14 @@ pub(crate) fn installer_version(version: &str) -> String {
 /// Starts the automatic installer download on a background task so the GUI
 /// stays responsive while Apple's recovery image is fetched and converted.
 pub(crate) fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
-    studio.status = Notice::info(format!(
-        "Downloading the macOS {} installer...",
-        studio.form.macos_version
+    studio.status = Notice::info(studio.locale.tr_args(
+        "act-downloading-installer",
+        &crate::i18n::make_args([("version", crate::i18n::str_arg(&studio.form.macos_version))]),
     ));
     studio.installer.state = InstallerState::Downloading(studio.status.text.clone());
     studio.toasts.busy(
-        "Preparing macOS installer",
-        Some(String::from("Starting download...")),
+        studio.locale.tr("act-preparing-installer"),
+        Some(studio.locale.tr("act-starting-download")),
     );
     studio.installer.done = Arc::new(AtomicU64::new(0));
     studio.installer.total = Arc::new(AtomicU64::new(0));
@@ -164,11 +180,13 @@ pub(crate) fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
     let custom = studio.installer.source.clone();
     let installers = studio.portable_root.join("installers");
     let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    let locale = studio.locale.active;
     Task::perform(
         async move {
             let outcome = tokio::task::spawn_blocking(move || {
+                let tr = crate::i18n::Translator::new(locale);
                 let (Some(util), Some(img)) = (util, img) else {
-                    return Err(String::from("no engine selected for the installer"));
+                    return Err(tr.format("inst-no-engine"));
                 };
                 prepare_installer_sync(InstallerJob {
                     util: &util,
@@ -181,6 +199,7 @@ pub(crate) fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
                     vm_dir: &vm_dir,
                     done: &done_counter,
                     total: &total_counter,
+                    tr: &tr,
                 })
             })
             .await;
@@ -206,6 +225,9 @@ pub(crate) struct InstallerJob<'a> {
     pub(crate) vm_dir: &'a Path,
     pub(crate) done: &'a AtomicU64,
     pub(crate) total: &'a AtomicU64,
+    /// Translator for the job's authored error sentences (built from the
+    /// locale captured when the task started).
+    pub(crate) tr: &'a crate::i18n::Translator,
 }
 
 /// Runs `reims-util --json` to completion, forwarding progress and returning
@@ -214,21 +236,31 @@ pub(crate) fn run_with_progress(
     command: &mut Command,
     done: &AtomicU64,
     total: &AtomicU64,
+    tr: &crate::i18n::Translator,
 ) -> Result<PathBuf, String> {
+    let err = |key: &str, value: String| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                "error",
+                crate::i18n::owned_arg(value),
+            )])),
+        )
+    };
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     let mut child = command
         .spawn()
-        .map_err(|error| format!("cannot run reims-util: {error}"))?;
+        .map_err(|error| err("inst-cannot-run-util", error.to_string()))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| String::from("cannot read reims-util progress"))?;
+        .ok_or_else(|| tr.format("inst-cannot-read-progress"))?;
     let mut image = None;
     let mut failure = None;
     for line in std::io::BufReader::new(stdout).lines() {
-        let line = line.map_err(|error| format!("cannot read reims-util output: {error}"))?;
+        let line = line.map_err(|error| err("inst-cannot-read-output", error.to_string()))?;
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
@@ -259,14 +291,20 @@ pub(crate) fn run_with_progress(
     }
     let status = child
         .wait()
-        .map_err(|error| format!("cannot wait for reims-util: {error}"))?;
+        .map_err(|error| err("inst-cannot-wait", error.to_string()))?;
     if let Some(message) = failure {
         return Err(message);
     }
     if !status.success() {
-        return Err(format!("reims-util exited with {status}"));
+        return Err(tr.format_args(
+            "inst-exited",
+            Some(&crate::i18n::make_args([(
+                "status",
+                crate::i18n::owned_arg(status.to_string()),
+            )])),
+        ));
     }
-    image.ok_or_else(|| String::from("reims-util produced no installer image"))
+    image.ok_or_else(|| tr.format("inst-no-image"))
 }
 
 pub(crate) fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String> {
@@ -281,18 +319,28 @@ pub(crate) fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String
         vm_dir,
         done,
         total,
+        tr,
     } = job;
+    let not_found = |path: &Path| {
+        tr.format_args(
+            "inst-image-not-found",
+            Some(&crate::i18n::make_args([(
+                "path",
+                crate::i18n::owned_arg(path.display().to_string()),
+            )])),
+        )
+    };
     let dst = vm_dir.join("installer.img");
     if dst.is_file() && std::fs::metadata(&dst).is_ok_and(|meta| meta.len() > 0) {
         return Ok(());
     }
     if !util.is_file() {
-        return Err(String::from("engine bundle has no reims-util binary"));
+        return Err(tr.format("inst-no-binary"));
     }
     let source = if kind == InstallerKind::Custom {
         let path = PathBuf::from(custom);
         if !path.is_file() {
-            return Err(format!("installer image not found: {}", path.display()));
+            return Err(not_found(&path));
         }
         path
     } else {
@@ -314,10 +362,10 @@ pub(crate) fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String
             .args([subcommand, requested])
             .arg("-o")
             .arg(installers);
-        run_with_progress(&mut command, done, total)?
+        run_with_progress(&mut command, done, total, tr)?
     };
     if !source.is_file() {
-        return Err(format!("installer image not found: {}", source.display()));
+        return Err(not_found(&source));
     }
     let part = vm_dir.join("installer.img.part");
     if is_udif_dmg(&source)? {
@@ -327,13 +375,22 @@ pub(crate) fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String
             .arg(&source)
             .arg(&part);
         host_setup::no_console_window(&mut convert);
-        let result = convert
-            .output()
-            .map_err(|error| format!("cannot convert the installer: {error}"))?;
+        let result = convert.output().map_err(|error| {
+            tr.format_args(
+                "inst-convert-cannot",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.to_string()),
+                )])),
+            )
+        })?;
         if !result.status.success() {
-            return Err(format!(
-                "installer conversion failed: {}",
-                output::stderr(&result)
+            return Err(tr.format_args(
+                "inst-convert-failed",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(output::stderr(&result)),
+                )])),
             ));
         }
     } else {

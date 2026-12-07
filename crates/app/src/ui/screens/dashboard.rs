@@ -109,15 +109,24 @@ pub(crate) fn installer_boot_warning(studio: &Studio) -> bool {
 
 /// Status badge shown next to the VM name. Kept pure so UI tests can assert
 /// the exact text the dashboard renders after each state change.
-pub(crate) fn state(studio: &Studio) -> (String, t::Tone) {
+pub(crate) fn state(studio: &Studio, tr: &crate::i18n::Translator) -> (String, t::Tone) {
     if let Some(error) = &studio.vm.launch_error {
-        (format!("failed: {error}"), t::Tone::Error)
+        (
+            tr.format_args(
+                "dash-state-failed",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.clone()),
+                )])),
+            ),
+            t::Tone::Error,
+        )
     } else if studio.vm.launched {
-        (String::from("running"), t::Tone::Success)
+        (tr.format("dash-state-running"), t::Tone::Success)
     } else if studio.suspend.info.is_some() {
-        (String::from("suspended"), t::Tone::Warning)
+        (tr.format("dash-state-suspended"), t::Tone::Warning)
     } else {
-        (String::from("stopped"), t::Tone::Info)
+        (tr.format("dash-state-stopped"), t::Tone::Info)
     }
 }
 
@@ -131,237 +140,349 @@ fn page_position(page: usize) -> f32 {
 }
 
 /// Human-readable uptime, clamped to whole minutes after the first hour.
-fn uptime(since: Instant) -> String {
+fn uptime(since: Instant, tr: &crate::i18n::Translator) -> String {
     let seconds = since.elapsed().as_secs();
+    let num = |key: &str, pairs: &[(&str, u64)]| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args(
+                pairs
+                    .iter()
+                    .map(|(name, value)| (*name, crate::i18n::num_arg(*value)))
+                    .collect::<Vec<_>>(),
+            )),
+        )
+    };
     if seconds < 60 {
-        format!("{seconds}s")
+        num("dash-uptime-s", &[("s", seconds)])
     } else if seconds < 3600 {
-        format!("{}m {}s", seconds / 60, seconds % 60)
+        num("dash-uptime-m", &[("m", seconds / 60), ("s", seconds % 60)])
     } else {
-        format!("{}h {}m", seconds / 3600, (seconds / 60) % 60)
+        num(
+            "dash-uptime-h",
+            &[("h", seconds / 3600), ("m", (seconds / 60) % 60)],
+        )
     }
 }
 
 /// Human-readable age of a snapshot; pure so the table stays testable.
-pub(crate) fn snapshot_age_label(created_unix: i64, now_unix: i64) -> String {
+pub(crate) fn snapshot_age_label(
+    created_unix: i64,
+    now_unix: i64,
+    tr: &crate::i18n::Translator,
+) -> String {
+    let num = |key: &str, value: u64| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                "n",
+                crate::i18n::num_arg(value),
+            )])),
+        )
+    };
     if created_unix <= 0 {
-        return String::from("unknown");
+        return tr.format("dash-unknown");
     }
     let diff = (now_unix - created_unix).max(0);
+    let diff = u64::try_from(diff).unwrap_or(0);
     if diff < 60 {
-        String::from("just now")
+        tr.format("snap-age-just-now")
     } else if diff < 3_600 {
-        format!("{} min ago", diff / 60)
+        num("snap-age-min", diff / 60)
     } else if diff < 86_400 {
-        format!("{} h ago", diff / 3_600)
+        num("snap-age-hours", diff / 3_600)
     } else {
         let days = diff / 86_400;
         if days == 1 {
-            String::from("yesterday")
+            tr.format("snap-age-yesterday")
         } else if days < 30 {
-            format!("{days} d ago")
+            num("snap-age-days", days)
         } else if days < 365 {
-            format!("{} mo ago", days / 30)
+            num("snap-age-months", days / 30)
         } else {
-            format!("{} y ago", days / 365)
+            num("snap-age-years", days / 365)
         }
     }
 }
 
 /// Renders the VM home screen.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let engine_line = selected(studio).map_or_else(
         || match studio.installed_engine_id.as_deref() {
-            Some(id) => format!("{id} (recorded for this VM)"),
-            None => String::from("No engine selected — open the Engines page."),
+            Some(id) => tr.tr_args(
+                "dash-engine-recorded",
+                &crate::i18n::make_args([("id", crate::i18n::str_arg(id))]),
+            ),
+            None => tr.tr("dash-engine-none"),
         },
-        |engine| format!("{} · {} channel", engine.engine_id, engine.channel),
+        |engine| {
+            tr.tr_args(
+                "dash-engine-channel",
+                &crate::i18n::make_args([
+                    ("id", crate::i18n::str_arg(&engine.engine_id)),
+                    (
+                        "channel",
+                        crate::i18n::owned_arg(engine.channel.to_string()),
+                    ),
+                ]),
+            )
+        },
     );
     // Machine specs: two-column kv pairs on wide windows, a plain stack on
     // narrow ones, so long values (engine id, suspend note) always fit.
     let specs: Ui<'a> = if widgets::wide(studio) {
         column![
             row![
-                widgets::kv_cell(theme, "RAM", format!("{} MiB", studio.form.ram)),
-                widgets::kv_cell(theme, "vCPUs", studio.form.vcpus.to_string()),
+                widgets::kv_cell(
+                    theme,
+                    studio.locale.rtl(),
+                    "RAM",
+                    format!("{} MiB", studio.form.ram)
+                ),
+                widgets::kv_cell(
+                    theme,
+                    studio.locale.rtl(),
+                    "vCPUs",
+                    studio.form.vcpus.to_string()
+                ),
             ]
             .spacing(tokens::GAP_LG),
             row![
-                widgets::kv_cell(theme, "Display", studio.form.resolution.clone()),
                 widgets::kv_cell(
                     theme,
-                    "Suspend / resume",
+                    studio.locale.rtl(),
+                    tr.tr("dash-kv-display"),
+                    studio.form.resolution.clone()
+                ),
+                widgets::kv_cell(
+                    theme,
+                    studio.locale.rtl(),
+                    tr.tr("dash-kv-suspend"),
                     if studio.suspend.supported {
-                        String::from("supported")
+                        tr.tr("dash-suspend-supported")
                     } else {
-                        String::from("needs vm-suspend engine")
+                        tr.tr("dash-suspend-needs")
                     },
                 ),
             ]
             .spacing(tokens::GAP_LG),
-            widgets::kv(theme, "Engine", engine_line),
+            widgets::kv(theme, studio.locale.rtl(), tr.tr("kv-engine"), engine_line),
         ]
         .spacing(tokens::GAP_SM)
         .into()
     } else {
         column![
-            widgets::kv(theme, "RAM", format!("{} MiB", studio.form.ram)),
-            widgets::kv(theme, "vCPUs", studio.form.vcpus.to_string()),
-            widgets::kv(theme, "Display", studio.form.resolution.clone()),
-            widgets::kv(theme, "Engine", engine_line),
             widgets::kv(
                 theme,
-                "Suspend / resume",
+                studio.locale.rtl(),
+                "RAM",
+                format!("{} MiB", studio.form.ram)
+            ),
+            widgets::kv(
+                theme,
+                studio.locale.rtl(),
+                "vCPUs",
+                studio.form.vcpus.to_string()
+            ),
+            widgets::kv(
+                theme,
+                studio.locale.rtl(),
+                tr.tr("dash-kv-display"),
+                studio.form.resolution.clone()
+            ),
+            widgets::kv(theme, studio.locale.rtl(), tr.tr("kv-engine"), engine_line),
+            widgets::kv(
+                theme,
+                studio.locale.rtl(),
+                tr.tr("dash-kv-suspend"),
                 if studio.suspend.supported {
-                    String::from("supported by this engine build")
+                    tr.tr("dash-suspend-supported-engine")
                 } else {
-                    String::from("needs a vm-suspend capable engine (Engines page)")
+                    tr.tr("dash-suspend-needs-engine")
                 },
             ),
         ]
         .spacing(tokens::GAP_SM)
         .into()
     };
-    let (verdict, verdict_tone) = format::verdict(studio.doctor.report.as_ref());
-    let (installer_text, installer_tone) = format::badge_for(&studio.installer.state);
+    let (verdict, verdict_tone) =
+        format::verdict(studio.doctor.report.as_ref(), &studio.locale.translator);
+    let (installer_text, installer_tone) =
+        format::badge_for(&studio.installer.state, &studio.locale.translator);
     let enabled = actions(studio);
-    let (state, state_tone) = state(studio);
+    let (state_text, state_tone) = state(studio, &tr.translator);
     let machine_card: Ui<'a> = t::card_headed(
-                    "Machine",
-                    "macOS guest",
-                    "",
+        studio.locale.rtl(),
+        tr.tr("dash-machine-eyebrow"),
+        tr.tr("dash-machine-title"),
+        "",
+        column![
+            // One callout slot: the installer warning and the
+            // suspended notice are mutually exclusive (the
+            // warning requires no suspended state), so a single
+            // `maybe` keeps the absent-state spacing unchanged.
+            format::maybe(if installer_boot_warning(studio) {
+                Some(
                     column![
-                        // One callout slot: the installer warning and the
-                        // suspended notice are mutually exclusive (the
-                        // warning requires no suspended state), so a single
-                        // `maybe` keeps the absent-state spacing unchanged.
-                        format::maybe(if installer_boot_warning(studio) {
-                            Some(
-                                column![
-                                    t::callout(
-                                        "macOS installer attached",
-                                        "This VM will boot the macOS installer (Recovery), not the installed system. Eject the installer to start your Mac.",
-                                        "info",
-                                    ),
-                                    row![t::secondary(
-                                        "Eject installer",
-                                        Message::EjectInstaller
-                                    )],
-                                ]
-                                .spacing(tokens::GAP_XS)
-                                .into(),
-                            )
-                        } else {
-                            studio.suspend.info.as_ref().map(|info| {
-                                t::callout(
-                                    "VM suspended",
-                                    format!(
-                                        "Saved {} · {} · {} MiB RAM · {} vCPUs · {}. Resume to continue, or discard the saved state.",
-                                        crate::suspend::format_unix_label(info.created_at_unix),
-                                        crate::ui::format::bytes(info.vmstate_size),
-                                        info.ram_mib,
-                                        info.vcpus,
-                                        info.resolution,
-                                    ),
-                                    "pause",
-                                )
-                            })
-                        }),
-                        row![
-                            text(&studio.vm_name).size(20.0),
-                            t::badge(state, state_tone),
-                        ]
-                        .spacing(tokens::GAP_MD)
-                        .align_y(iced::Alignment::Center),
-                        t::muted(
-                            theme,
-                            match studio.vm.started_at {
-                                Some(started) if studio.vm.launched => {
-                                    format!("Uptime {}", uptime(started))
-                                }
-                                _ if let Some(info) = &studio.suspend.info => format!(
-                                    "Saved {} · {} · resume to continue where you left off",
-                                    crate::suspend::format_unix_label(info.created_at_unix),
-                                    crate::ui::format::bytes(info.vmstate_size),
-                                ),
-                                _ => String::from("Start the VM to see its live screen."),
-                            },
+                        t::callout(
+                            tr.tr("dash-installer-callout-title"),
+                            tr.tr("dash-installer-callout-body"),
+                            "info",
                         ),
-                        t::inset_panel(theme, specs),
-                        row![
-                            t::badge(verdict, verdict_tone),
-                            t::badge(installer_text, installer_tone),
-                            // The bridge only runs with the VM; a red badge
-                            // while stopped would read as a fault it is not.
-                            if studio.vm.launched || studio.bridge.healthy {
-                                if studio.bridge.healthy {
-                                    t::badge("Bridge healthy", t::Tone::Success)
-                                } else {
-                                    t::badge("Bridge unreachable", t::Tone::Error)
-                                }
-                            } else {
-                                format::maybe(None::<Ui<'a>>)
-                            },
-                        ]
-                        .spacing(tokens::GAP_XS)
-                        .wrap(),
-                        row![
-                            t::primary_icon(
-                                if enabled.resume {
-                                    "Resume VM"
-                                } else if enabled.stop {
-                                    "Stop"
-                                } else {
-                                    "Start VM"
-                                },
-                                if enabled.stop { "square" } else { "play" },
-                                if enabled.resume {
-                                    Some(Message::ResumeVm)
-                                } else if enabled.stop {
-                                    Some(Message::StopVm)
-                                } else if enabled.start {
-                                    Some(Message::StartVm)
-                                } else {
-                                    None
-                                },
-                            ),
-                            t::icon_action(
-                                "camera",
-                                "Snapshot (VM must be stopped)",
-                                enabled.snapshot.then_some(Message::SnapshotVm),
-                            ),
-                            t::secondary_icon(
-                                "Suspend",
-                                "pause",
-                                enabled.suspend.then_some(Message::SuspendVm),
-                            ),
-                            t::icon_action(
-                                "trash-2",
-                                "Discard suspend state",
-                                enabled.discard.then_some(Message::DiscardSuspend),
-                            ),
-                            t::icon_action(
-                                "refresh-cw",
-                                "Refresh QMP status",
-                                enabled.status.then_some(Message::VmStatus),
-                            ),
-                            t::secondary_icon(
-                                "Eject installer",
-                                "hard-drive-download",
-                                enabled.eject.then_some(Message::EjectInstaller),
-                            ),
-                            t::icon_action(
-                                "download",
-                                "Prepare macOS installer",
-                                (!studio.installer.state.ready() && enabled.snapshot)
-                                    .then_some(Message::PrepareInstaller),
-                            ),
-                        ]
-                        .spacing(tokens::GAP_XS)
-                        .wrap(),
+                        row![t::secondary(
+                            tr.tr("dash-eject-installer"),
+                            Message::EjectInstaller
+                        )],
                     ]
-                    .spacing(tokens::GAP_SM)
+                    .spacing(tokens::GAP_XS)
                     .into(),
+                )
+            } else {
+                studio.suspend.info.as_ref().map(|info| {
+                    t::callout(
+                        tr.tr("dash-suspended-title"),
+                        tr.tr_args(
+                            "dash-suspended-body",
+                            &crate::i18n::make_args([
+                                (
+                                    "when",
+                                    crate::i18n::owned_arg(crate::suspend::format_unix_label(
+                                        info.created_at_unix,
+                                    )),
+                                ),
+                                (
+                                    "size",
+                                    crate::i18n::owned_arg(crate::ui::format::bytes(
+                                        info.vmstate_size,
+                                    )),
+                                ),
+                                ("ram", crate::i18n::num_arg(info.ram_mib)),
+                                ("vcpus", crate::i18n::num_arg(u64::from(info.vcpus))),
+                                ("res", crate::i18n::str_arg(&info.resolution)),
+                            ]),
+                        ),
+                        "pause",
+                    )
+                })
+            }),
+            {
+                let name_el: Ui<'a> = text(&studio.vm_name).size(20.0).into();
+                let badge_el: Ui<'a> = t::badge(state_text, state_tone);
+                let items = if studio.locale.rtl() {
+                    vec![badge_el, name_el]
+                } else {
+                    vec![name_el, badge_el]
+                };
+                row(items)
+                    .spacing(tokens::GAP_MD)
+                    .align_y(iced::Alignment::Center)
+            },
+            t::muted(
+                theme,
+                match studio.vm.started_at {
+                    Some(started) if studio.vm.launched => tr.tr_args(
+                        "dash-uptime-line",
+                        &crate::i18n::make_args([(
+                            "time",
+                            crate::i18n::owned_arg(uptime(started, &tr.translator)),
+                        )]),
+                    ),
+                    _ if let Some(info) = &studio.suspend.info => tr.tr_args(
+                        "dash-saved-line",
+                        &crate::i18n::make_args([
+                            (
+                                "when",
+                                crate::i18n::owned_arg(crate::suspend::format_unix_label(
+                                    info.created_at_unix,
+                                ),)
+                            ),
+                            (
+                                "size",
+                                crate::i18n::owned_arg(
+                                    crate::ui::format::bytes(info.vmstate_size,)
+                                )
+                            ),
+                        ]),
+                    ),
+                    _ => tr.tr("dash-start-hint"),
+                },
+            ),
+            t::inset_panel(theme, specs),
+            row![
+                t::badge(verdict, verdict_tone),
+                t::badge(installer_text, installer_tone),
+                // The bridge only runs with the VM; a red badge
+                // while stopped would read as a fault it is not.
+                if studio.vm.launched || studio.bridge.healthy {
+                    if studio.bridge.healthy {
+                        t::badge(tr.tr("dash-bridge-healthy"), t::Tone::Success)
+                    } else {
+                        t::badge(tr.tr("dash-bridge-unreachable"), t::Tone::Error)
+                    }
+                } else {
+                    format::maybe(None::<Ui<'a>>)
+                },
+            ]
+            .spacing(tokens::GAP_XS)
+            .wrap(),
+            row![
+                t::primary_icon(
+                    if enabled.resume {
+                        tr.tr("act-resume-vm")
+                    } else if enabled.stop {
+                        tr.tr("dash-stop")
+                    } else {
+                        tr.tr("act-start-vm")
+                    },
+                    if enabled.stop { "square" } else { "play" },
+                    if enabled.resume {
+                        Some(Message::ResumeVm)
+                    } else if enabled.stop {
+                        Some(Message::StopVm)
+                    } else if enabled.start {
+                        Some(Message::StartVm)
+                    } else {
+                        None
+                    },
+                ),
+                t::icon_action(
+                    "camera",
+                    tr.tr("dash-tip-snapshot"),
+                    enabled.snapshot.then_some(Message::SnapshotVm),
+                ),
+                t::secondary_icon(
+                    tr.tr("dash-suspend"),
+                    "pause",
+                    enabled.suspend.then_some(Message::SuspendVm),
+                ),
+                t::icon_action(
+                    "trash-2",
+                    tr.tr("dash-tip-discard"),
+                    enabled.discard.then_some(Message::DiscardSuspend),
+                ),
+                t::icon_action(
+                    "refresh-cw",
+                    tr.tr("dash-tip-qmp"),
+                    enabled.status.then_some(Message::VmStatus),
+                ),
+                t::secondary_icon(
+                    tr.tr("dash-eject-installer"),
+                    "hard-drive-download",
+                    enabled.eject.then_some(Message::EjectInstaller),
+                ),
+                t::icon_action(
+                    "download",
+                    tr.tr("dash-tip-prepare-installer"),
+                    (!studio.installer.state.ready() && enabled.snapshot)
+                        .then_some(Message::PrepareInstaller),
+                ),
+            ]
+            .spacing(tokens::GAP_XS)
+            .wrap(),
+        ]
+        .spacing(tokens::GAP_SM)
+        .into(),
     );
     // On extra-wide windows the right column packs cards masonry-style
     // (each column stacks at natural heights); otherwise they stack.
@@ -369,6 +490,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let right_items: Vec<Ui<'a>> = if paired {
         vec![widgets::masonry(
             true,
+            studio.locale.rtl(),
             vec![
                 (34.0, machine_card),
                 (85.0, guest_tools(studio, theme)),
@@ -402,7 +524,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ]
         .spacing(tokens::GAP_MD)
         .width(Length::Fixed(404.0)),
-        t::scroll_box(
+        t::scroll_box_dir(
+            studio.locale.rtl(),
             column(right_items)
                 .spacing(tokens::GAP_MD)
                 .width(Length::Fill),
@@ -416,43 +539,53 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
         let disk_usage = match &studio.snapshots.list {
             Load::Ready(list) => crate::ui::format::bytes(list.disk_actual_bytes),
-            _ => String::from("already in use"),
+            _ => tr.tr("dash-already-in-use"),
         };
         return shadcn_iced::alert_dialog::alert_dialog(base, true)
-            .title("Boot the installer instead of your Mac?")
-            .description(format!(
-                "The installer is still attached and your disk already uses {disk_usage}. Starting now will boot the macOS installer (Recovery), not the installed system."
+            .title(tr.tr("dash-boot-installer-title"))
+            .description(tr.tr_args(
+                "dash-boot-installer-desc",
+                &crate::i18n::make_args([("usage", crate::i18n::owned_arg(disk_usage))]),
             ))
             // Escape/backdrop also sends the cancel message, so it must only
             // dismiss: ejecting on Escape would surprise. Eject stays one
             // click away on the callout behind this dialog.
-            .cancel("Not now", Message::CancelStartConfirm)
-            .action("Boot installer", Message::ConfirmInstallerBoot)
+            .cancel(tr.tr("dash-not-now"), Message::CancelStartConfirm)
+            .action(
+                tr.tr("dash-boot-installer-action"),
+                Message::ConfirmInstallerBoot,
+            )
             .into();
     }
     match &studio.snapshots.confirm {
-        Some(crate::SnapshotConfirm::Restore(name)) => shadcn_iced::alert_dialog::alert_dialog(
-            base,
-            true,
-        )
-        .title(format!("Restore snapshot {name}?"))
-        .description(
-            "The current disk state will be replaced by this snapshot. Changes made since it was taken will be lost. This cannot be undone.",
-        )
-        .cancel("Cancel", Message::CancelSnapshotConfirm)
-        .destructive_action("Restore disk", Message::RestoreSnapshot(name.clone()))
-        .into(),
-        Some(crate::SnapshotConfirm::Delete(name)) => shadcn_iced::alert_dialog::alert_dialog(
-            base,
-            true,
-        )
-        .title(format!("Delete snapshot {name}?"))
-        .description(
-            "This restore point will be removed permanently. The live disk does not change.",
-        )
-        .cancel("Cancel", Message::CancelSnapshotConfirm)
-        .destructive_action("Delete snapshot", Message::DeleteSnapshot(name.clone()))
-        .into(),
+        Some(crate::SnapshotConfirm::Restore(name)) => {
+            shadcn_iced::alert_dialog::alert_dialog(base, true)
+                .title(tr.tr_args(
+                    "dash-restore-title",
+                    &crate::i18n::make_args([("name", crate::i18n::str_arg(name))]),
+                ))
+                .description(tr.tr("dash-restore-desc"))
+                .cancel(tr.tr("update-cancel"), Message::CancelSnapshotConfirm)
+                .destructive_action(
+                    tr.tr("dash-restore-action"),
+                    Message::RestoreSnapshot(name.clone()),
+                )
+                .into()
+        }
+        Some(crate::SnapshotConfirm::Delete(name)) => {
+            shadcn_iced::alert_dialog::alert_dialog(base, true)
+                .title(tr.tr_args(
+                    "dash-delete-title",
+                    &crate::i18n::make_args([("name", crate::i18n::str_arg(name))]),
+                ))
+                .description(tr.tr("dash-delete-desc"))
+                .cancel(tr.tr("update-cancel"), Message::CancelSnapshotConfirm)
+                .destructive_action(
+                    tr.tr("dash-delete-action"),
+                    Message::DeleteSnapshot(name.clone()),
+                )
+                .into()
+        }
         None => base,
     }
 }
@@ -470,16 +603,14 @@ fn snapshots_card<'a>(
 ) -> Ui<'a> {
     use crate::state::Load;
 
+    let tr = &studio.locale;
     let busy = studio.snapshots.busy;
-    let mut items: Vec<Ui<'a>> = vec![t::muted(
-        theme,
-        "Restore replaces the current disk state. Snapshots cover disk.qcow2 only.",
-    )];
+    let mut items: Vec<Ui<'a>> = vec![t::muted(theme, tr.tr("dash-snap-intro"))];
     match &studio.snapshots.list {
         Load::Idle => items.push(t::empty_state(
-            "Snapshots not loaded",
-            "Refresh to list the restore points of this VM.",
-            "Refresh list",
+            tr.tr("dash-snap-not-loaded"),
+            tr.tr("dash-snap-not-loaded-hint"),
+            tr.tr("dash-refresh-list"),
             Message::ListSnapshots,
         )),
         Load::Loading { .. } => {
@@ -487,33 +618,55 @@ fn snapshots_card<'a>(
             items.push(t::skeleton_block(34.0));
         }
         Load::Failed(error) => items.push(t::callout_destructive(
-            "Could not list snapshots",
+            tr.tr("dash-snap-list-failed"),
             error.clone(),
             "alert-circle",
         )),
         Load::Ready(list) => {
             items.push(t::muted(
                 theme,
-                format!(
-                    "{} used of {} · {} snapshot{} · chain order is creation order (#1 oldest)",
-                    crate::ui::format::bytes(list.disk_actual_bytes),
-                    crate::ui::format::bytes(list.disk_virtual_bytes),
-                    list.snapshots.len(),
-                    if list.snapshots.len() == 1 { "" } else { "s" },
+                tr.tr_args(
+                    "dash-snap-summary",
+                    &crate::i18n::make_args([
+                        (
+                            "used",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(
+                                list.disk_actual_bytes,
+                            )),
+                        ),
+                        (
+                            "total",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(
+                                list.disk_virtual_bytes,
+                            )),
+                        ),
+                        (
+                            "count",
+                            crate::i18n::num_arg(
+                                u64::try_from(list.snapshots.len()).unwrap_or(u64::MAX),
+                            ),
+                        ),
+                    ]),
                 ),
             ));
             if list.snapshots.is_empty() {
-                items.push(t::muted(theme, "No snapshots yet."));
+                items.push(t::muted(theme, tr.tr("dash-snap-none")));
             } else {
                 let can_change = enabled.snapshot && !busy;
                 let now_unix = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_secs() as i64);
-                let mut table = shadcn_iced::table::table([
-                    "#", "Name", "Created", "Age", "VM state", "Actions",
-                ])
-                .widths(if paired {
-                    [
+                let rtl = studio.locale.rtl();
+                let mut headers = vec![
+                    String::from("#"),
+                    tr.tr("snap-col-name"),
+                    tr.tr("snap-col-created"),
+                    tr.tr("snap-col-age"),
+                    tr.tr("snap-col-vm-state"),
+                    tr.tr("snap-col-actions"),
+                ];
+                let mut widths: Vec<Length> = if paired {
+                    vec![
                         Length::Fixed(30.0),
                         Length::Fill,
                         Length::Fixed(122.0),
@@ -522,7 +675,7 @@ fn snapshots_card<'a>(
                         Length::Fixed(152.0),
                     ]
                 } else {
-                    [
+                    vec![
                         Length::Fixed(36.0),
                         Length::Fill,
                         Length::Fixed(165.0),
@@ -530,12 +683,18 @@ fn snapshots_card<'a>(
                         Length::Fixed(95.0),
                         Length::Fixed(185.0),
                     ]
-                })
-                .caption("Internal qcow2 snapshots share clusters with the live disk.");
+                };
+                if rtl {
+                    headers.reverse();
+                    widths.reverse();
+                }
+                let mut table = shadcn_iced::table::table(headers)
+                    .widths(widths)
+                    .caption(tr.tr("dash-snap-caption"));
                 for (index, snapshot) in list.snapshots.iter().enumerate() {
                     let mut name_items: Vec<Ui<'a>> = vec![t::body(theme, snapshot.name.clone())];
                     if index == 0 {
-                        name_items.push(t::badge("Latest", t::Tone::Success));
+                        name_items.push(t::badge(tr.tr("dash-snap-latest"), t::Tone::Success));
                     }
                     let name_cell: Ui<'a> = column![
                         row(name_items)
@@ -544,42 +703,54 @@ fn snapshots_card<'a>(
                         t::muted(
                             theme,
                             if snapshot.vm_state_bytes > 0 {
-                                format!(
-                                    "with VM state · {}",
-                                    crate::ui::format::bytes(snapshot.vm_state_bytes)
+                                tr.tr_args(
+                                    "dash-snap-with-state",
+                                    &crate::i18n::make_args([(
+                                        "size",
+                                        crate::i18n::owned_arg(crate::ui::format::bytes(
+                                            snapshot.vm_state_bytes,
+                                        )),
+                                    )]),
                                 )
                             } else {
-                                String::from("disk only")
+                                tr.tr("dash-snap-disk-only")
                             },
                         ),
                     ]
                     .spacing(tokens::GAP_2XS)
                     .into();
-                    let actions_cell: Ui<'a> = row![
-                        t::secondary_enabled(
-                            "Restore",
-                            can_change.then(|| Message::AskRestoreSnapshot(snapshot.name.clone())),
-                        ),
-                        t::destructive_enabled(
-                            "Delete",
-                            can_change.then(|| Message::AskDeleteSnapshot(snapshot.name.clone())),
-                        ),
-                    ]
-                    .spacing(tokens::GAP_XS)
-                    .into();
-                    table = table.row(vec![
+                    let restore_btn: Ui<'a> = t::secondary_enabled(
+                        tr.tr("dash-restore"),
+                        can_change.then(|| Message::AskRestoreSnapshot(snapshot.name.clone())),
+                    );
+                    let delete_btn: Ui<'a> = t::destructive_enabled(
+                        tr.tr("dash-delete"),
+                        can_change.then(|| Message::AskDeleteSnapshot(snapshot.name.clone())),
+                    );
+                    let action_items = if rtl {
+                        vec![delete_btn, restore_btn]
+                    } else {
+                        vec![restore_btn, delete_btn]
+                    };
+                    let actions_cell: Ui<'a> = row(action_items).spacing(tokens::GAP_XS).into();
+                    let mut cells = vec![
                         shadcn_iced::table::Cell::Text(format!("#{}", snapshot.id)),
                         shadcn_iced::table::Cell::Element(name_cell),
                         shadcn_iced::table::Cell::Text(snapshot.created_label.clone()),
                         shadcn_iced::table::Cell::Text(snapshot_age_label(
                             snapshot.created_at_unix,
                             now_unix,
+                            &tr.translator,
                         )),
                         shadcn_iced::table::Cell::Text(crate::ui::format::bytes(
                             snapshot.vm_state_bytes,
                         )),
                         shadcn_iced::table::Cell::Element(actions_cell),
-                    ]);
+                    ];
+                    if rtl {
+                        cells.reverse();
+                    }
+                    table = table.row(cells);
                 }
                 items.push(table.into());
             }
@@ -588,19 +759,17 @@ fn snapshots_card<'a>(
     let has_snapshots =
         matches!(&studio.snapshots.list, Load::Ready(list) if !list.snapshots.is_empty());
     if has_snapshots {
-        items.push(t::muted(
-            theme,
-            "Delete the snapshots above to compact the disk.",
-        ));
+        items.push(t::muted(theme, tr.tr("dash-snap-compact-hint")));
     }
     let compactable = enabled.snapshot
         && !busy
         && matches!(&studio.snapshots.list, Load::Ready(list) if list.snapshots.is_empty());
     items.push(
         container(widgets::field(
-            "Name",
+            studio.locale.rtl(),
+            tr.tr("cfg-name"),
             &studio.snapshots.name,
-            "optional name (auto by default)",
+            tr.tr("dash-snap-name-ph"),
             |value| Message::Edit(crate::Field::SnapshotName, value),
         ))
         .width(Length::Fixed(420.0))
@@ -609,19 +778,26 @@ fn snapshots_card<'a>(
     items.push(
         row![
             t::secondary_enabled(
-                "Take snapshot",
+                tr.tr("dash-snap-take"),
                 (enabled.snapshot && !busy).then_some(Message::SnapshotVm),
             ),
-            t::secondary_enabled("Compact disk", compactable.then_some(Message::CompactDisk),),
-            t::secondary_enabled("Refresh list", (!busy).then_some(Message::ListSnapshots),),
+            t::secondary_enabled(
+                tr.tr("dash-snap-compact"),
+                compactable.then_some(Message::CompactDisk),
+            ),
+            t::secondary_enabled(
+                tr.tr("dash-refresh-list"),
+                (!busy).then_some(Message::ListSnapshots),
+            ),
         ]
         .spacing(tokens::GAP_SM)
         .wrap()
         .into(),
     );
     t::card_headed(
-        "Snapshots",
-        "Restore points",
+        studio.locale.rtl(),
+        tr.tr("dash-snap-eyebrow"),
+        tr.tr("dash-snap-title"),
         "",
         column(items).spacing(tokens::GAP_SM).into(),
     )
@@ -639,18 +815,21 @@ fn primary_lan_ipv4() -> Option<String> {
 
 /// The name a forward is shown under: the service it is one of the presets
 /// for, or custom where the user made it.
-fn forward_label(forward: &reims_core::prelude::GuestForward) -> &'static str {
+fn forward_label(
+    forward: &reims_core::prelude::GuestForward,
+    tr: &crate::i18n::Translator,
+) -> String {
     use reims_core::prelude::{ForwardBind, GuestForward};
     if *forward == GuestForward::ssh_loopback() {
-        "SSH"
+        String::from("SSH")
     } else if *forward == GuestForward::smb_lan() {
-        "File sharing"
+        tr.format("dash-fwd-file-sharing")
     } else if *forward == GuestForward::screen_sharing_lan() {
-        "Screen Sharing"
+        String::from("Screen Sharing")
     } else if forward.bind == ForwardBind::All {
-        "Custom (your network)"
+        tr.format("dash-fwd-custom-net")
     } else {
-        "Custom (this PC)"
+        tr.format("dash-fwd-custom-pc")
     }
 }
 
@@ -665,10 +844,11 @@ fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .as_ref()
         .map(|config| config.forwards.clone())
         .unwrap_or_default();
+    let tr = &studio.locale;
     let lan_ip = primary_lan_ipv4();
-    let mut rows: Vec<Ui<'a>> = vec![t::muted(theme, "Network")];
+    let mut rows: Vec<Ui<'a>> = vec![t::muted(theme, tr.tr("dash-net-title"))];
     if forwards.is_empty() {
-        rows.push(t::muted(theme, "No forwarded ports."));
+        rows.push(t::muted(theme, tr.tr("dash-net-none")));
     }
     for (index, forward) in forwards.iter().enumerate() {
         let reachable = match forward.bind {
@@ -678,23 +858,29 @@ fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 None => format!("this PC:{}", forward.host_port),
             },
         };
-        let scope = match forward.bind {
-            ForwardBind::Loopback => "This PC only",
-            ForwardBind::All => "Your network",
-        };
+        let scope = tr.tr(match forward.bind {
+            ForwardBind::Loopback => "dash-scope-pc",
+            ForwardBind::All => "dash-scope-net",
+        });
         rows.push(raised_row(
             theme,
             row![
                 t::body(
                     theme,
-                    format!(
-                        "{}: {reachable} → guest:{}",
-                        forward_label(forward),
-                        forward.guest_port
+                    tr.tr_args(
+                        "dash-fwd-line",
+                        &crate::i18n::make_args([
+                            (
+                                "label",
+                                crate::i18n::owned_arg(forward_label(forward, &tr.translator,))
+                            ),
+                            ("addr", crate::i18n::owned_arg(reachable)),
+                            ("port", crate::i18n::num_arg(u64::from(forward.guest_port))),
+                        ]),
                     )
                 ),
                 t::secondary(scope, Message::CycleForwardBind(index)),
-                t::secondary("Remove", Message::RemoveForward(index)),
+                t::secondary(tr.tr("dash-remove"), Message::RemoveForward(index)),
             ]
             .spacing(tokens::GAP_XS)
             .wrap()
@@ -702,9 +888,13 @@ fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ));
     }
     let presets = [
-        (0usize, "Add SSH", GuestForward::ssh_loopback()),
-        (1, "Add file sharing", GuestForward::smb_lan()),
-        (2, "Add Screen Sharing", GuestForward::screen_sharing_lan()),
+        (0usize, tr.tr("dash-add-ssh"), GuestForward::ssh_loopback()),
+        (1, tr.tr("dash-add-file-sharing"), GuestForward::smb_lan()),
+        (
+            2,
+            tr.tr("dash-add-screen-sharing"),
+            GuestForward::screen_sharing_lan(),
+        ),
     ];
     let mut preset_buttons: Vec<Ui<'a>> = Vec::new();
     for (kind, label, preset) in presets {
@@ -716,13 +906,15 @@ fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         rows.push(row(preset_buttons).spacing(tokens::GAP_SM).wrap().into());
     }
     rows.push(widgets::field(
-        "Host port",
+        studio.locale.rtl(),
+        tr.tr("dash-host-port"),
         &studio.bridge.forward_draft_host,
         "8080",
         Message::ForwardDraftHost,
     ));
     rows.push(widgets::field(
-        "Guest port",
+        studio.locale.rtl(),
+        tr.tr("dash-guest-port"),
         &studio.bridge.forward_draft_guest,
         "80",
         Message::ForwardDraftGuest,
@@ -733,30 +925,20 @@ fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .label("UDP")
                 .on_toggle(Message::ForwardDraftUdp),
             checkbox(studio.bridge.forward_draft_all)
-                .label("Every interface")
+                .label(tr.tr("dash-every-interface"))
                 .on_toggle(Message::ForwardDraftAll),
-            t::secondary("Add forward", Message::AddForward),
+            t::secondary(tr.tr("dash-add-forward"), Message::AddForward),
         ]
         .spacing(tokens::GAP_SM)
         .wrap()
         .into(),
     );
-    rows.push(t::muted(
-        theme,
-        "Changes apply at the next start. Forwards on every interface are \
-         reachable from any device on your network.",
-    ));
+    rows.push(t::muted(theme, tr.tr("dash-net-note")));
     if forwards
         .iter()
         .any(|forward| forward.bind == ForwardBind::All)
     {
-        rows.push(t::muted(
-            theme,
-            "Your firewall may ask to allow QEMU on private networks for \
-             these. Allow private only — no forward is needed for this \
-             host alone to reach the guest, and none is asked while this \
-             section holds no every-interface forward.",
-        ));
+        rows.push(t::muted(theme, tr.tr("dash-net-firewall-note")));
     }
     t::inset_panel(theme, column(rows).spacing(tokens::GAP_XS))
 }
@@ -800,59 +982,54 @@ fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let bridge_url = format!("http://{}:{bridge_port}", crate::constants::SLIRP_GATEWAY);
     let dav_url = format!("{bridge_url}/dav");
     let bootstrap = format!("curl -fsS {bridge_url}/bootstrap | sh");
+    let tr = &studio.locale;
     let (bridge_state, bridge_tone) = if studio.vm.launched && studio.bridge.healthy {
-        ("Bridge running", t::Tone::Success)
+        (tr.tr("dash-bridge-running"), t::Tone::Success)
     } else if studio.vm.launched {
-        ("Bridge unreachable", t::Tone::Warning)
+        (tr.tr("dash-bridge-unreachable"), t::Tone::Warning)
     } else {
-        ("Starts with the VM", t::Tone::Info)
+        (tr.tr("dash-bridge-starts"), t::Tone::Info)
     };
     // Clipboard block: what sync needs from the guest, stated plainly.
     // The agent proves itself by pushing guest-originated text
     // (`agent_active`); until then the one-time Terminal setup is shown.
     let clipboard_status: Ui<'a> = if studio.bridge.agent_active {
         row![
-            t::badge("Clipboard sync active", t::Tone::Success),
-            t::muted(theme, "Copy on either side — it appears on the other."),
+            t::badge(tr.tr("dash-clip-active"), t::Tone::Success),
+            t::muted(theme, tr.tr("dash-clip-active-hint")),
         ]
         .spacing(tokens::GAP_XS)
         .wrap()
         .into()
     } else if studio.vm.launched && studio.bridge.healthy {
         column![
-            t::badge("Clipboard needs one-time guest setup", t::Tone::Warning),
-            t::muted(
-                theme,
-                "Run the command below once in the guest Terminal. After that, copy/paste syncs automatically both ways."
-            ),
+            t::badge(tr.tr("dash-clip-needs-setup"), t::Tone::Warning),
+            t::muted(theme, tr.tr("dash-clip-setup-hint")),
         ]
         .spacing(tokens::GAP_XS)
         .into()
     } else {
-        t::muted(
-            theme,
-            "Clipboard sync starts with the VM; the one-time guest setup command is below.",
-        )
+        t::muted(theme, tr.tr("dash-clip-stopped-hint"))
     };
     let network = network_editor(studio, theme);
     let body: Ui<'a> = column![
         row![
             t::badge(bridge_state, bridge_tone),
-            t::muted(
-                theme,
-                "Clipboard sync and file transfer over the guest's private network."
-            ),
+            t::muted(theme, tr.tr("dash-tools-intro")),
         ]
         .spacing(tokens::GAP_XS)
         .wrap(),
-        t::muted(theme, "Clipboard"),
+        t::muted(theme, tr.tr("dash-tools-clipboard")),
         clipboard_status,
         format::maybe((!studio.bridge.agent_active).then(|| t::code(theme, bootstrap.clone()))),
         format::maybe((!studio.bridge.agent_active).then(|| {
             row![
-                t::secondary("Copy command", Message::CopyText(bootstrap.clone())),
+                t::secondary(
+                    tr.tr("dash-copy-command"),
+                    Message::CopyText(bootstrap.clone())
+                ),
                 t::secondary_enabled(
-                    "Type into guest automatically",
+                    tr.tr("dash-type-into-guest"),
                     studio.vm.launched.then_some(Message::TypeGuestSetup),
                 ),
             ]
@@ -863,64 +1040,96 @@ fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         network,
         format::maybe(studio.bridge.network_report.as_ref().map(|report| {
             let lines = report.trim().replace('\n', " · ");
-            column![t::muted(theme, "Guest network"), t::muted(theme, lines),]
-                .spacing(tokens::GAP_XS)
-                .into()
+            column![
+                t::muted(theme, tr.tr("dash-guest-network")),
+                t::muted(theme, lines),
+            ]
+            .spacing(tokens::GAP_XS)
+            .into()
         })),
         t::divider(),
-        t::muted(theme, "Shared folder"),
-        widgets::kv(theme, "On this PC", share.clone()),
-        t::muted(theme, "Mounted in macOS at ~/ReimsShare."),
-        widgets::kv(theme, "Incoming", incoming.clone()),
-        t::muted(theme, "In macOS they appear in ~/ReimsShare/incoming."),
+        t::muted(theme, tr.tr("dash-tools-share-title")),
+        widgets::kv(
+            theme,
+            studio.locale.rtl(),
+            tr.tr("dash-kv-on-this-pc"),
+            share.clone()
+        ),
+        t::muted(theme, tr.tr("dash-share-mount-note")),
+        widgets::kv(
+            theme,
+            studio.locale.rtl(),
+            tr.tr("dash-kv-incoming"),
+            incoming.clone()
+        ),
+        t::muted(theme, tr.tr("dash-share-incoming-note")),
         row![
-            t::secondary("Open shared folder", Message::OpenPath(share)),
-            t::secondary("Open incoming folder", Message::OpenPath(incoming)),
+            t::secondary(tr.tr("dash-open-share"), Message::OpenPath(share)),
+            t::secondary(tr.tr("dash-open-incoming"), Message::OpenPath(incoming)),
         ]
         .spacing(tokens::GAP_SM)
         .wrap(),
-        widgets::kv(theme, "Guest URL", bridge_url),
-        t::muted(theme, "Bridge portal inside macOS (clipboard and files)."),
-        widgets::kv(theme, "WebDAV address in macOS", dav_url),
-        t::muted(
+        widgets::kv(
             theme,
-            "Shared-folder address inside macOS; the guest agent mounts it automatically."
+            studio.locale.rtl(),
+            tr.tr("dash-kv-guest-url"),
+            bridge_url
         ),
+        t::muted(theme, tr.tr("dash-bridge-portal-note")),
+        widgets::kv(theme, studio.locale.rtl(), tr.tr("dash-kv-dav"), dav_url),
+        t::muted(theme, tr.tr("dash-dav-note")),
     ]
     .spacing(tokens::GAP_SM)
     .into();
-    t::card_headed("Guest tools", "Files and clipboard", "", body)
+    t::card_headed(
+        studio.locale.rtl(),
+        tr.tr("dash-tools-eyebrow"),
+        tr.tr("dash-tools-title"),
+        "",
+        body,
+    )
 }
 
 /// Session details that are cheap to show and expensive to dig out by hand.
 fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let graphics = studio.vm_config.as_ref().map_or_else(
-        || String::from("no vm.toml found"),
+        || tr.tr("dash-insp-no-vm-toml"),
         |config| format!("{:?}", config.graphics),
     );
     let disk = studio.vm_config.as_ref().map_or_else(
-        || String::from("unknown"),
+        || tr.tr("dash-unknown"),
         |config| format!("{:?}", config.disk_bus),
     );
     let cpu = studio.metrics.host.as_ref().map_or_else(
-        || String::from("not sampled yet"),
+        || tr.tr("dash-insp-not-sampled"),
         |metrics| {
-            format!(
-                "{} logical / {} physical",
-                metrics.logical_cpus,
-                metrics.physical_cpus.unwrap_or(0)
+            tr.tr_args(
+                "dash-insp-cpu",
+                &crate::i18n::make_args([
+                    (
+                        "l",
+                        crate::i18n::num_arg(u64::try_from(metrics.logical_cpus).unwrap_or(0)),
+                    ),
+                    (
+                        "p",
+                        crate::i18n::num_arg(
+                            u64::try_from(metrics.physical_cpus.unwrap_or(0)).unwrap_or(0),
+                        ),
+                    ),
+                ]),
             )
         },
     );
     let qmp = studio.vm.status.clone().unwrap_or_else(|| {
         if studio.vm.launched {
-            String::from("no reply yet")
+            tr.tr("dash-insp-qmp-no-reply")
         } else {
-            String::from("not queried")
+            tr.tr("dash-insp-qmp-not-queried")
         }
     });
     let suspended = studio.suspend.info.as_ref().map_or_else(
-        || String::from("no"),
+        || tr.tr("act-no"),
         |info| {
             format!(
                 "{} · {}",
@@ -932,33 +1141,54 @@ fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let specs: Ui<'a> = if widgets::wide(studio) {
         column![
             row![
-                widgets::kv_cell(theme, "Graphics", graphics),
-                widgets::kv_cell(theme, "Disk", disk),
+                widgets::kv_cell(
+                    theme,
+                    studio.locale.rtl(),
+                    tr.tr("dash-kv-graphics"),
+                    graphics
+                ),
+                widgets::kv_cell(theme, studio.locale.rtl(), tr.tr("dash-kv-disk"), disk),
             ]
             .spacing(tokens::GAP_LG),
             row![
-                widgets::kv_cell(theme, "CPU", cpu),
-                widgets::kv_cell(theme, "QMP", qmp),
+                widgets::kv_cell(theme, studio.locale.rtl(), tr.tr("dash-kv-cpu"), cpu),
+                widgets::kv_cell(theme, studio.locale.rtl(), tr.tr("dash-kv-qmp"), qmp),
             ]
             .spacing(tokens::GAP_LG),
-            widgets::kv(theme, "Suspended", suspended),
+            widgets::kv(
+                theme,
+                studio.locale.rtl(),
+                tr.tr("dash-kv-suspended"),
+                suspended
+            ),
         ]
         .spacing(tokens::GAP_XS)
         .into()
     } else {
         column![
-            widgets::kv(theme, "Graphics", graphics),
-            widgets::kv(theme, "Disk", disk),
-            widgets::kv(theme, "CPU", cpu),
-            widgets::kv(theme, "QMP", qmp),
-            widgets::kv(theme, "Suspended", suspended),
+            widgets::kv(
+                theme,
+                studio.locale.rtl(),
+                tr.tr("dash-kv-graphics"),
+                graphics
+            ),
+            widgets::kv(theme, studio.locale.rtl(), tr.tr("dash-kv-disk"), disk),
+            widgets::kv(theme, studio.locale.rtl(), tr.tr("dash-kv-cpu"), cpu),
+            widgets::kv(theme, studio.locale.rtl(), tr.tr("dash-kv-qmp"), qmp),
+            widgets::kv(
+                theme,
+                studio.locale.rtl(),
+                tr.tr("dash-kv-suspended"),
+                suspended
+            ),
         ]
         .spacing(tokens::GAP_XS)
         .into()
     };
     t::card_headed(
-        "Inspector",
-        "Session details",
+        studio.locale.rtl(),
+        tr.tr("dash-insp-eyebrow"),
+        tr.tr("dash-insp-title"),
         "vm.toml",
         t::inset_panel(theme, specs),
     )
@@ -967,6 +1197,7 @@ fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 /// The launcher log is a troubleshooting tool, not home-screen content: it
 /// stays collapsed to one line until the user asks for the full buffer.
 fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let toggle = t::icon_action(
         if studio.show_logs {
             "chevron-up"
@@ -974,14 +1205,14 @@ fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             "chevron-down"
         },
         if studio.show_logs {
-            "Hide launcher log"
+            tr.tr("dash-log-hide")
         } else {
-            "Show launcher log"
+            tr.tr("dash-log-show")
         },
         Some(Message::ToggleLogs),
     );
     let summary = if studio.logs.is_empty() {
-        String::from("No entries yet.")
+        tr.tr("dash-log-empty")
     } else {
         studio.logs.page(studio.logs.len() - 1, 1)
     };
@@ -1003,11 +1234,16 @@ fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 // collapsed the whole column's layout.
                 t::list_tray(
                     theme,
-                    container(t::scroll_box(
+                    container(t::scroll_box_dir(
+                        studio.locale.rtl(),
                         text(studio.logs.page(log_page, crate::LOG_LINES))
                             .size(12.0)
                             .font(iced::Font::MONOSPACE)
-                            .width(Length::Fill),
+                            .width(Length::Fill)
+                            // Log lines are LTR data (commands, paths,
+                            // timestamps) even in an RTL locale; left
+                            // alignment keeps their bidi order sane.
+                            .align_x(iced::alignment::Horizontal::Left),
                     ))
                     .height(Length::Fixed(220.0))
                     .width(Length::Fill),
@@ -1018,14 +1254,22 @@ fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     Message::LogPage,
                 ),
                 widgets::action_bar(
+                    studio.locale.rtl(),
                     Vec::new(),
                     vec![
                         t::secondary(
-                            if studio.paused { "Resume" } else { "Pause" },
+                            tr.tr(if studio.paused {
+                                "dash-log-resume"
+                            } else {
+                                "dash-log-pause"
+                            }),
                             Message::Pause
                         ),
-                        t::secondary("Latest", Message::LogPage(page_position(last_page))),
-                        t::secondary("Copy page", Message::CopyLogs),
+                        t::secondary(
+                            tr.tr("dash-log-latest"),
+                            Message::LogPage(page_position(last_page)),
+                        ),
+                        t::secondary(tr.tr("dash-log-copy"), Message::CopyLogs),
                     ],
                 ),
             ]
@@ -1033,11 +1277,27 @@ fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .into(),
         );
     }
-    t::card("Launcher log", column(items).spacing(tokens::GAP_SM).into())
+    t::card(
+        studio.locale.rtl(),
+        tr.tr("dash-log-title"),
+        column(items).spacing(tokens::GAP_SM).into(),
+    )
+}
+
+/// The monitor-art SVG handle, parsed once for the process.
+///
+/// Minting the handle per frame made the renderer treat the bezel as a
+/// new image on every redraw — the same flashing the welcome banner had.
+fn monitor_handle() -> iced::widget::svg::Handle {
+    static HANDLE: std::sync::OnceLock<iced::widget::svg::Handle> = std::sync::OnceLock::new();
+    HANDLE
+        .get_or_init(|| iced::widget::svg::Handle::from_memory(MONITOR))
+        .clone()
 }
 
 /// Monitor art with the live screen layered inside its display rectangle.
 fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> Ui<'a> {
+    let tr = &studio.locale;
     let screen: Ui<'_> = match &studio.preview.frame {
         Some(frame) => Image::new(frame.handle.clone())
             .width(Length::Fill)
@@ -1045,7 +1305,7 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
             .into(),
         None => {
             let content: Ui<'_> = if studio.vm.launched {
-                column![t::muted(theme, "Waiting for the first live frame…")]
+                column![t::muted(theme, tr.tr("dash-preview-waiting"))]
                     .spacing(tokens::GAP_XS)
                     .align_x(iced::Alignment::Center)
                     .into()
@@ -1053,10 +1313,10 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
                 column![
                     t::icon_action(
                         "monitor-off",
-                        "VM is stopped",
+                        tr.tr("dash-preview-stopped-tip"),
                         enabled.start.then_some(Message::StartVm),
                     ),
-                    t::muted(theme, "No live frame yet"),
+                    t::muted(theme, tr.tr("dash-preview-no-frame")),
                 ]
                 .spacing(tokens::GAP_XS)
                 .align_x(iced::Alignment::Center)
@@ -1077,7 +1337,7 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
     let screen_width = MONITOR_SIZE * SCREEN_W;
     let screen_height = MONITOR_SIZE * SCREEN_H;
     let bezel = container(
-        Svg::new(iced::widget::svg::Handle::from_memory(MONITOR))
+        Svg::new(monitor_handle())
             .width(MONITOR_SIZE)
             .height(MONITOR_SIZE),
     )
@@ -1094,18 +1354,25 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
     let caption = if studio.vm.launched
         && let Some(error) = &studio.preview.error
     {
-        t::muted(theme, format!("Preview unavailable: {error}"))
+        t::muted(
+            theme,
+            tr.tr_args(
+                "dash-preview-error",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+            ),
+        )
     } else if studio.vm.launched {
-        t::muted(theme, "Live preview · QMP screendump")
+        t::muted(theme, tr.tr("dash-preview-live"))
     } else if studio.preview.frame.is_some() {
-        t::muted(theme, "Last frame · kept while the VM is stopped")
+        t::muted(theme, tr.tr("dash-preview-last"))
     } else {
-        t::muted(theme, "Last frame · starts with the VM")
+        t::muted(theme, tr.tr("dash-preview-starts"))
     };
     // Shrink-wrapped: the card's own height is the monitor art plus caption,
     // never the leftover height of the surrounding column.
     container(t::card(
-        "Live preview",
+        studio.locale.rtl(),
+        tr.tr("dash-preview-title"),
         column![
             container(
                 Stack::with_children([bezel.into(), overlay.into()])
@@ -1158,24 +1425,32 @@ mod tests {
 
     #[test]
     fn uptime_has_readable_units() {
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
         let now = Instant::now();
-        assert_eq!(uptime(now), "0s");
-        assert_eq!(uptime(now - std::time::Duration::from_secs(75)), "1m 15s");
-        assert_eq!(uptime(now - std::time::Duration::from_secs(3725)), "1h 2m");
+        assert_eq!(uptime(now, &tr), "0s");
+        assert_eq!(
+            uptime(now - std::time::Duration::from_secs(75), &tr),
+            "1m 15s"
+        );
+        assert_eq!(
+            uptime(now - std::time::Duration::from_secs(3725), &tr),
+            "1h 2m"
+        );
     }
 
     #[test]
     fn snapshot_age_labels_are_human_readable() {
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
         let now = 1_700_000_000;
-        assert_eq!(snapshot_age_label(0, now), "unknown");
-        assert_eq!(snapshot_age_label(now, now), "just now");
-        assert_eq!(snapshot_age_label(now - 300, now), "5 min ago");
-        assert_eq!(snapshot_age_label(now - 7_200, now), "2 h ago");
-        assert_eq!(snapshot_age_label(now - 86_400, now), "yesterday");
-        assert_eq!(snapshot_age_label(now - 10 * 86_400, now), "10 d ago");
-        assert_eq!(snapshot_age_label(now - 90 * 86_400, now), "3 mo ago");
-        assert_eq!(snapshot_age_label(now - 800 * 86_400, now), "2 y ago");
-        assert_eq!(snapshot_age_label(now + 50, now), "just now");
+        assert_eq!(snapshot_age_label(0, now, &tr), "unknown");
+        assert_eq!(snapshot_age_label(now, now, &tr), "just now");
+        assert_eq!(snapshot_age_label(now - 300, now, &tr), "5 min ago");
+        assert_eq!(snapshot_age_label(now - 7_200, now, &tr), "2 h ago");
+        assert_eq!(snapshot_age_label(now - 86_400, now, &tr), "yesterday");
+        assert_eq!(snapshot_age_label(now - 10 * 86_400, now, &tr), "10 d ago");
+        assert_eq!(snapshot_age_label(now - 90 * 86_400, now, &tr), "3 mo ago");
+        assert_eq!(snapshot_age_label(now - 800 * 86_400, now, &tr), "2 y ago");
+        assert_eq!(snapshot_age_label(now + 50, now, &tr), "just now");
     }
 
     #[test]

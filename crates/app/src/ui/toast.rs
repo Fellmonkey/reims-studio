@@ -269,13 +269,27 @@ impl Store {
     /// `Ready` becomes a success toast carrying its description; `Failed`
     /// becomes an error toast carrying the reason. A load that is still
     /// running has no result, so it is treated as a failure without text.
-    pub(crate) fn finish(&mut self, outcome: Load<String>, label: &str) -> u64 {
+    pub(crate) fn finish(
+        &mut self,
+        outcome: Load<String>,
+        label: &str,
+        tr: &crate::i18n::Translator,
+    ) -> u64 {
         self.clear_busy();
+        let title = |key: &str| {
+            tr.format_args(
+                key,
+                Some(&crate::i18n::make_args([(
+                    "label",
+                    crate::i18n::str_arg(label),
+                )])),
+            )
+        };
         if let Some(detail) = outcome.ready().cloned() {
-            return self.push(format!("{label} done"), Some(detail), Kind::Success);
+            return self.push(title("toast-done"), Some(detail), Kind::Success);
         }
         let detail = outcome.failed().map(str::to_owned);
-        self.push(format!("{label} failed"), detail, Kind::Error)
+        self.push(title("toast-failed"), detail, Kind::Error)
     }
 
     /// The id of the tracked busy toast, if one is showing.
@@ -341,6 +355,7 @@ fn view<'a>(
     toast: &Toast,
     title_color: iced::Color,
     muted_color: iced::Color,
+    rtl: bool,
 ) -> Element<'a, Action<Message>> {
     let kind = toast.kind;
     let icon: Element<'a, Action<Message>> = if kind == Kind::Loading {
@@ -353,6 +368,11 @@ fn view<'a>(
             .unwrap_or_else(|| iced::widget::Space::new().into())
     };
 
+    let start = if rtl {
+        Horizontal::Right
+    } else {
+        Horizontal::Left
+    };
     let mut body = Column::new();
     if !toast.title.is_empty() {
         body = body.push(
@@ -360,6 +380,7 @@ fn view<'a>(
                 .size(style::text::SM)
                 .line_height(style::text::leading(style::text::SM))
                 .font(font::medium())
+                .align_x(start)
                 .style(foreground(title_color)),
         );
     }
@@ -368,6 +389,7 @@ fn view<'a>(
             text(description.clone())
                 .size(style::text::SM)
                 .line_height(style::text::leading(style::text::SM))
+                .align_x(start)
                 .style(move |_theme| text::Style {
                     color: Some(muted_color),
                 }),
@@ -381,16 +403,24 @@ fn view<'a>(
         .text_color(|theme: &Theme| tokens(theme).palette.muted_foreground)
         .on_press(Action::Dismiss);
 
-    let content = container(
+    let row = if rtl {
+        Row::new()
+            .push(close)
+            .push(body)
+            .push(icon)
+            .spacing(tokens::GAP_LG)
+            .align_y(Alignment::Center)
+    } else {
         Row::new()
             .push(icon)
             .push(body)
             .push(close)
             .spacing(tokens::GAP_LG)
-            .align_y(Alignment::Center),
-    )
-    .padding(tokens::TOAST_PADDING)
-    .width(Length::Fill);
+            .align_y(Alignment::Center)
+    };
+    let content = container(row)
+        .padding(tokens::TOAST_PADDING)
+        .width(Length::Fill);
     let repaint = Canvas::new(RepaintAll)
         .width(Length::Fill)
         .height(Length::Fill);
@@ -438,12 +468,14 @@ fn motion() -> Motion {
     }
 }
 
-/// Renders the store's toasts over `base` in the top-right corner.
+/// Renders the store's toasts over `base` in the top corner at the
+/// reading-start side (top-right in LTR, top-left in RTL).
 pub fn toaster<'a>(
     base: impl Into<Element<'a, Message>>,
     store: &Store,
     on_close: impl Fn(u64) -> Message + 'a,
     theme: &Theme,
+    rtl: bool,
 ) -> Element<'a, Message> {
     let t = tokens(theme);
     let title_color = t.palette.popover_foreground;
@@ -453,15 +485,20 @@ pub fn toaster<'a>(
         .items()
         .iter()
         .map(|toast| {
-            stack::Toast::new(toast.id, view(toast, title_color, muted_color))
+            stack::Toast::new(toast.id, view(toast, title_color, muted_color, rtl))
                 .duration(duration(toast.kind))
         })
         .collect();
+    let swipe = if rtl {
+        Direction::Left
+    } else {
+        Direction::Right
+    };
     let stack = stack::Toaster::new(stack_toasts, on_close)
         .gap(tokens::TOAST_GAP)
         .visible(tokens::TOAST_VISIBLE)
         .expand(true)
-        .swipe_directions([Direction::Up, Direction::Right])
+        .swipe_directions([Direction::Up, swipe])
         .motion(motion())
         .hotkey(None::<Hotkey>)
         .surface(surface);
@@ -469,7 +506,11 @@ pub fn toaster<'a>(
         .backdrop(None)
         .modal(false)
         .animation(layer::Animation::None)
-        .align_x(Horizontal::Right)
+        .align_x(if rtl {
+            Horizontal::Left
+        } else {
+            Horizontal::Right
+        })
         .align_y(Vertical::Top)
         .padding(tokens::TOAST_EDGE_PADDING)
         .into()
@@ -567,11 +608,13 @@ mod tests {
 
     #[test]
     fn finish_turns_the_busy_toast_into_a_result() {
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
         let mut store = Store::default();
         store.busy("Installing engine", Some(String::from("Downloading")));
         let id = store.finish(
             Load::Ready(String::from("Completed in 5 ms")),
             "Engine install",
+            &tr,
         );
         let toast = store
             .items()
@@ -584,7 +627,11 @@ mod tests {
         assert_eq!(store.busy_id(), None);
 
         store.busy("Installing engine", None);
-        let id = store.finish(Load::Failed(String::from("no network")), "Engine install");
+        let id = store.finish(
+            Load::Failed(String::from("no network")),
+            "Engine install",
+            &tr,
+        );
         let toast = store
             .items()
             .iter()

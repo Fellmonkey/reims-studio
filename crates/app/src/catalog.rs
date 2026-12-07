@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::fsutil;
+use crate::i18n::Translator;
 use reims_core::prelude::{
-    Channel, EngineIndex, EngineManifest, EngineRelease, HostOs, MONTH_ABBR, Validate, load_json,
-    parse_json, size,
+    Channel, EngineIndex, EngineManifest, EngineRelease, HostOs, Validate, load_json, parse_json,
+    size,
 };
 use reims_engine_mgr::{DEFAULT_VM, engine_dir, unpack_tar_zst, verify_archive, vm_dir};
 
@@ -303,20 +304,27 @@ fn host_os_label() -> &'static str {
 }
 
 /// Returns the compact one-line label used by the engine picker.
-pub fn line(engine: &EngineRelease) -> String {
-    format!(
-        "{}  ·  {}  ·  {}  ·  {}  ·  macOS {}",
-        engine.engine_id,
-        host_os_label(),
-        engine.channel,
-        size(engine.archive_size),
-        engine.supported_macos_range
+pub fn line(engine: &EngineRelease, tr: &Translator) -> String {
+    tr.format_args(
+        "catalog-line",
+        Some(&crate::i18n::make_args([
+            ("id", crate::i18n::str_arg(&engine.engine_id)),
+            ("os", crate::i18n::str_arg(host_os_label())),
+            (
+                "channel",
+                crate::i18n::owned_arg(engine.channel.to_string()),
+            ),
+            ("size", crate::i18n::owned_arg(size(engine.archive_size))),
+            ("range", crate::i18n::str_arg(&engine.supported_macos_range)),
+        ])),
     )
 }
 
 /// Formats an ISO-8601 timestamp into a short human date: `2026-11-27T...`
-/// becomes `27 Nov 2026`. Unparseable input is returned unchanged.
-pub fn human_date(iso: &str) -> String {
+/// becomes `27 Nov 2026` in English. Unparseable input is returned
+/// unchanged. The month abbreviation follows the translator's locale;
+/// headless callers pass an English translator to keep CLI output stable.
+pub fn human_date(iso: &str, tr: &Translator) -> String {
     let date = iso.split('T').next().unwrap_or(iso);
     let mut parts = date.split('-');
     let year = parts.next().unwrap_or("");
@@ -324,7 +332,7 @@ pub fn human_date(iso: &str) -> String {
     let day = parts.next().unwrap_or("");
     match month.parse::<usize>() {
         Ok(index) if (1..=12).contains(&index) => {
-            format!("{} {} {}", day, MONTH_ABBR[index - 1], year)
+            format!("{} {} {}", day, tr.format(&format!("month-{index}")), year)
         }
         _ => date.to_owned(),
     }

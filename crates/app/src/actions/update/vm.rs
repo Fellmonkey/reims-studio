@@ -35,8 +35,8 @@ fn begin_start_vm(studio: &mut Studio) -> Task<Message> {
     }
     studio.pending_action = Some(Job::start(ActionKind::Launch));
     studio.toasts.busy(
-        "Starting VM",
-        Some(String::from("Registering and launching QEMU")),
+        studio.locale.tr("act-starting-vm"),
+        Some(studio.locale.tr("act-registering-launching")),
     );
     start_vm_task(studio, false)
 }
@@ -50,26 +50,30 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             match result {
                 Ok((config, host_settings_error)) => {
                     studio.vm_config = Some(config.clone());
-                    studio.push_log(format!(
-                        "VM {} saved: {} MiB, {} vCPUs",
-                        config.name, config.ram_mib, config.vcpus
-                    ));
+                    let vm_args = || {
+                        crate::i18n::make_args([
+                            ("name", crate::i18n::str_arg(&config.name)),
+                            ("ram", crate::i18n::num_arg(config.ram_mib)),
+                            ("vcpus", crate::i18n::num_arg(u64::from(config.vcpus))),
+                        ])
+                    };
+                    studio.push_log(studio.locale.tr_args("act-vm-saved-log", &vm_args()));
                     match host_settings_error {
                         None => {
                             studio.form.post_install_applied = true;
-                            studio.push_log("host OpenCore settings applied automatically");
+                            studio.push_log(studio.locale.tr("act-host-settings-applied-log"));
                         }
                         Some(error) => {
-                            studio.push_log(format!("host OpenCore settings failed: {error}"));
+                            studio.push_log(studio.locale.tr_args(
+                                "act-host-settings-failed-log",
+                                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+                            ));
                         }
                     }
                     studio.toasts.retitle(
                         toast,
-                        "VM created",
-                        Some(format!(
-                            "{} · {} MiB, {} vCPUs",
-                            config.name, config.ram_mib, config.vcpus
-                        )),
+                        studio.locale.tr("act-vm-created-title"),
+                        Some(studio.locale.tr_args("act-vm-created-desc", &vm_args())),
                     );
                     // Stay on step Configure so the Recovery checklist is visible
                     // before the installer starts downloading.
@@ -77,28 +81,39 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     Task::none()
                 }
                 Err(error) => {
-                    studio.status = Notice::error(format!("VM not created: {error}"));
-                    studio.toasts.retitle(toast, "VM not created", Some(error));
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-vm-not-created-status",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    ));
+                    studio.toasts.retitle(
+                        toast,
+                        studio.locale.tr("act-vm-not-created"),
+                        Some(error),
+                    );
                     Task::none()
                 }
             }
         }
         Message::EjectInstaller => {
             if studio.suspend.info.is_some() {
-                studio.status = Notice::error(
-                    "Resume or discard the suspend state before ejecting the installer.",
-                );
+                studio.status = Notice::error(studio.locale.tr("act-eject-suspended-first"));
                 return Task::none();
             }
             match apply_post_install(studio) {
                 Ok(()) => {
                     studio.installer.state = crate::InstallerState::Idle;
                     studio.snapshots.start_confirm_installer = false;
-                    studio.status = Notice::success("Installer ejected for the next VM start.");
-                    studio.push_log("installer ejected from the VM");
+                    studio.status = Notice::success(studio.locale.tr("act-installer-ejected"));
+                    studio.push_log(studio.locale.tr("act-installer-ejected-log"));
                 }
                 Err(error) => {
-                    studio.status = Notice::error(format!("Could not eject installer: {error}"));
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-eject-failed",
+                        &crate::i18n::make_args([(
+                            "error",
+                            crate::i18n::owned_arg(error.to_string()),
+                        )]),
+                    ));
                 }
             }
             Task::none()
@@ -106,10 +121,18 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::BuildCommand => {
             match render_command(studio) {
                 Ok(command) => {
-                    studio.status = Notice::success("QEMU command rendered; see logs.");
+                    studio.status = Notice::success(studio.locale.tr("act-command-rendered"));
                     studio.push_log(command);
                 }
-                Err(error) => studio.status = Notice::error(format!("Command failed: {error}")),
+                Err(error) => {
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-command-failed",
+                        &crate::i18n::make_args([(
+                            "error",
+                            crate::i18n::owned_arg(error.to_string()),
+                        )]),
+                    ));
+                }
             }
             Task::none()
         }
@@ -133,21 +156,25 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             let toast = finish_action(studio, ActionKind::Launch, ActionResult::of(&result));
             match result {
                 Ok(config) => {
-                    studio.toasts.retitle(toast, "VM started", None);
-                    vm_started_effects(
-                        studio,
-                        &config,
-                        "QEMU is running with the macOS installer attached.",
-                    )
+                    studio
+                        .toasts
+                        .retitle(toast, studio.locale.tr("act-vm-started-title"), None);
+                    let message = studio.locale.tr("act-qemu-running-installer");
+                    vm_started_effects(studio, &config, &message)
                 }
                 Err(error) => {
                     studio.vm.launched = false;
                     studio.vm.liveness_misses = 0;
                     studio.vm.launch_error = Some(error.clone());
-                    studio.status = Notice::error(format!("VM did not start: {error}"));
-                    studio
-                        .toasts
-                        .retitle(toast, "VM did not start", Some(error));
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-vm-did-not-start-status",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    ));
+                    studio.toasts.retitle(
+                        toast,
+                        studio.locale.tr("act-vm-did-not-start"),
+                        Some(error),
+                    );
                     Task::none()
                 }
             }
@@ -163,7 +190,10 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     studio.snapshots.list = Load::Ready(list);
                 }
                 Err(error) => {
-                    studio.push_log(format!("snapshot list failed: {error}"));
+                    studio.push_log(studio.locale.tr_args(
+                        "act-snap-list-failed-log",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    ));
                     studio.snapshots.list = Load::Failed(error);
                 }
             }
@@ -196,16 +226,22 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     studio.vm.status = None;
                     studio.metrics.vm = None;
                     studio.preview.error = None;
-                    let text = format!(
-                        "VM suspended · {} saved",
-                        crate::ui::format::bytes(info.vmstate_size)
+                    let text = studio.locale.tr_args(
+                        "act-suspended-status",
+                        &crate::i18n::make_args([(
+                            "size",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(info.vmstate_size)),
+                        )]),
                     );
                     studio.suspend.info = Some(info);
                     studio.status = Notice::success(text.clone());
                     studio.push_log(text);
                 }
                 Err(error) => {
-                    let text = format!("Suspend failed: {error}");
+                    let text = studio.locale.tr_args(
+                        "act-suspend-failed",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    );
                     studio.status = Notice::error(text.clone());
                     studio.push_log(text);
                 }
@@ -221,11 +257,15 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     studio.suspend.info = None;
                     let config = load_vm_config(&studio.portable_root, &studio.vm_name)
                         .unwrap_or_else(|| VmConfig::new(studio.vm_name.clone()));
-                    vm_started_effects(studio, &config, "VM resumed from its saved state")
+                    let message = studio.locale.tr("act-vm-resumed-msg");
+                    vm_started_effects(studio, &config, &message)
                 }
                 Err(error) => {
                     studio.vm.launch_error = Some(error.clone());
-                    let text = format!("Resume failed: {error}");
+                    let text = studio.locale.tr_args(
+                        "act-resume-failed",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    );
                     studio.status = Notice::error(text.clone());
                     studio.push_log(text);
                     Task::none()
@@ -240,18 +280,38 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.toasts.clear_busy();
             match result {
                 Ok(compacted) => {
-                    let text = format!(
-                        "Disk compacted: {} reclaimed ({} -> {})",
-                        crate::ui::format::bytes(compacted.reclaimed_bytes),
-                        crate::ui::format::bytes(compacted.before_bytes),
-                        crate::ui::format::bytes(compacted.after_bytes),
+                    let text = studio.locale.tr_args(
+                        "act-compacted-status",
+                        &crate::i18n::make_args([
+                            (
+                                "reclaimed",
+                                crate::i18n::owned_arg(crate::ui::format::bytes(
+                                    compacted.reclaimed_bytes,
+                                )),
+                            ),
+                            (
+                                "before",
+                                crate::i18n::owned_arg(crate::ui::format::bytes(
+                                    compacted.before_bytes,
+                                )),
+                            ),
+                            (
+                                "after",
+                                crate::i18n::owned_arg(crate::ui::format::bytes(
+                                    compacted.after_bytes,
+                                )),
+                            ),
+                        ]),
                     );
                     studio.status = Notice::success(text.clone());
                     studio.push_log(text);
                     list_snapshots_task(studio)
                 }
                 Err(error) => {
-                    let text = format!("Disk compaction failed: {error}");
+                    let text = studio.locale.tr_args(
+                        "act-compaction-failed",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    );
                     studio.status = Notice::error(text.clone());
                     studio.push_log(text);
                     Task::none()
@@ -272,7 +332,18 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     list_snapshots_task(studio)
                 }
                 Err(error) => {
-                    let text = format!("Snapshot {} failed: {error}", op.verb());
+                    let verb_key = match op {
+                        SnapshotOp::Create => "act-snap-verb-create",
+                        SnapshotOp::Restore => "act-snap-verb-restore",
+                        SnapshotOp::Delete => "act-snap-verb-delete",
+                    };
+                    let text = studio.locale.tr_args(
+                        "act-snap-failed",
+                        &crate::i18n::make_args([
+                            ("verb", crate::i18n::owned_arg(studio.locale.tr(verb_key))),
+                            ("error", crate::i18n::owned_arg(error.clone())),
+                        ]),
+                    );
                     studio.status = Notice::error(text.clone());
                     studio.push_log(text);
                     let _ = name;
@@ -291,13 +362,12 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
 /// and memory priority 5. Runs off the UI thread; failures land in the log.
 fn vm_tuning_task(studio: &Studio) -> Task<Message> {
     let vcpus = studio.form.vcpus.trim().parse::<usize>().unwrap_or(1);
+    let locale = studio.locale.active;
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
                 let Some(pid) = reims_platform::find_qemu_pid() else {
-                    return Err(String::from(
-                        "QEMU process not found yet; host tuning skipped",
-                    ));
+                    return Err(crate::i18n::Translator::new(locale).format("act-qemu-not-found"));
                 };
                 reims_platform::tune_qemu_process(pid, vcpus)
             })
@@ -372,7 +442,7 @@ fn on_vm_command_done(
     if kind == CtlReplyKind::ArmCreate {
         return match result {
             Ok(output) => {
-                studio.status = Notice::success("arm64 VM created; see logs for its status.");
+                studio.status = Notice::success(studio.locale.tr("act-arm-created"));
                 studio.push_log(format!("reims-ctl: {output}"));
                 Task::none()
             }
@@ -398,10 +468,34 @@ fn on_vm_command_done(
                 // is not a preview failure and must not be shown as one.
                 studio.preview.error = None;
             }
-            studio.notify(Tone::Success, format!("{}: {reply}", kind.success_label()));
+            studio.notify(
+                Tone::Success,
+                studio.locale.tr_args(
+                    "act-ctl-reply",
+                    &crate::i18n::make_args([
+                        (
+                            "label",
+                            crate::i18n::owned_arg(kind.success_label(&studio.locale.translator)),
+                        ),
+                        ("reply", crate::i18n::owned_arg(reply)),
+                    ]),
+                ),
+            );
         }
         Err(error) => {
-            studio.notify(Tone::Error, format!("{} failed: {error}", kind.label()));
+            studio.notify(
+                Tone::Error,
+                studio.locale.tr_args(
+                    "act-ctl-failed",
+                    &crate::i18n::make_args([
+                        (
+                            "label",
+                            crate::i18n::owned_arg(kind.label(&studio.locale.translator)),
+                        ),
+                        ("error", crate::i18n::owned_arg(error)),
+                    ]),
+                ),
+            );
         }
     }
     Task::none()
@@ -410,7 +504,7 @@ fn on_vm_command_done(
 /// Creates the arm64 VM with the bundled `reims-ctl` (Linux only).
 fn on_create_arm_vm(studio: &mut Studio) -> Task<Message> {
     if !cfg!(target_os = "linux") {
-        studio.status = Notice::error("arm64 VMs need an arm64 Mac or a Linux host.");
+        studio.status = Notice::error(studio.locale.tr("act-arm-needs-host"));
         return Task::none();
     }
     let Some(engine_id) = studio
@@ -418,19 +512,19 @@ fn on_create_arm_vm(studio: &mut Studio) -> Task<Message> {
         .clone()
         .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
     else {
-        studio.status = Notice::error("Install an engine first.");
+        studio.status = Notice::error(studio.locale.tr("act-install-engine-first"));
         return Task::none();
     };
     let dir = engine_dir(&studio.portable_root, &engine_id).join("bin");
     let ctl = dir.join("reims-ctl");
     let util = dir.join("reims-util");
     if !ctl.is_file() {
-        studio.status = Notice::error("This engine bundle has no reims-ctl for arm64 VMs.");
+        studio.status = Notice::error(studio.locale.tr("act-no-arm-ctl"));
         return Task::none();
     }
     let root = studio.portable_root.clone();
     let name = format!("{}-arm64", studio.vm_name);
-    studio.status = Notice::info("Creating the arm64 VM with reims-ctl...");
+    studio.status = Notice::info(studio.locale.tr("act-creating-arm"));
     let client = CtlClient::at(root.clone(), engine_id);
     Task::perform(
         async move {

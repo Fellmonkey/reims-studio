@@ -31,6 +31,9 @@ pub(super) fn runtime_list_outcome(root: &Path) -> CmdOutcome {
         }
     };
     let recorded = crate::catalog::recorded_engine_id(root, reims_engine_mgr::DEFAULT_VM);
+    // CLI output stays English by decision (docs/I18N.md): dates render
+    // through the English translator like every other headless string.
+    let english = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
     let mut human =
         String::from("ENGINE                                  CHANNEL     INSTALLED  AGE\n");
     let items: Vec<Value> = engines
@@ -46,7 +49,7 @@ pub(super) fn runtime_list_outcome(root: &Path) -> CmdOutcome {
                 engine
                     .built_at
                     .as_deref()
-                    .map(crate::catalog::human_date)
+                    .map(|built| crate::catalog::human_date(built, &english))
                     .unwrap_or_else(|| String::from("undated")),
             ));
             json!({

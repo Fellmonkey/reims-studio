@@ -51,6 +51,9 @@ pub struct UiPrefs {
     /// Minimize to the system tray instead of quitting when the window
     /// closes. Defaults to `true` when the persisted file predates it.
     pub tray_minimize: bool,
+    /// Explicit interface language, or `None` to follow the system
+    /// language (re-resolved at every launch, like the theme).
+    pub language: Option<crate::i18n::Locale>,
 }
 
 impl Default for UiPrefs {
@@ -63,6 +66,7 @@ impl Default for UiPrefs {
             radius: shadcn_iced::theme::Radius::Default,
             autoupdate: true,
             tray_minimize: true,
+            language: None,
         }
     }
 }
@@ -75,6 +79,7 @@ struct UiPreferences {
     radius: Option<String>,
     autoupdate: Option<bool>,
     tray_minimize: Option<bool>,
+    language: Option<String>,
 }
 
 /// Reads the persisted appearance preferences; missing or unknown values
@@ -88,6 +93,7 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         radius: None,
         autoupdate: None,
         tray_minimize: None,
+        language: None,
     });
     let (mode, follow_system) = match stored.theme.as_deref() {
         Some("light") => (Mode::Light, false),
@@ -131,6 +137,12 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         radius,
         autoupdate: stored.autoupdate.unwrap_or(true),
         tray_minimize: stored.tray_minimize.unwrap_or(true),
+        // An unknown or unshipped tag means "follow the system", never a
+        // bundle that does not exist.
+        language: stored
+            .language
+            .as_deref()
+            .and_then(crate::i18n::Locale::from_tag),
     }
 }
 
@@ -201,10 +213,15 @@ pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), Stri
         format!("theme = \"{mode}\"\n")
     };
     let accent = prefs.accent.map_or("none", |accent| accent.name());
+    // Same rule as the theme: following the system stores no choice.
+    let language_line = match prefs.language {
+        Some(locale) => format!("language = \"{}\"\n", locale.tag()),
+        None => String::new(),
+    };
     crate::fsutil::write_atomic(
         &root.join("ui_settings.toml"),
         format!(
-            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_minimize = {}\n",
+            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_minimize = {}\n{language_line}",
             prefs.base.name(),
             prefs.radius.to_string().to_lowercase(),
             prefs.autoupdate,
@@ -246,10 +263,16 @@ pub fn view(studio: &Studio) -> Ui<'_> {
     // whose combination decides what is visible.
     let modal: Ui<'_> = match studio.form.modal {
         None => page,
-        Some(Modal::FixHelp { help }) => fix_help(page, theme, help),
+        Some(Modal::FixHelp { help }) => fix_help(page, studio, theme, help),
     };
     let modal = update_card_overlay(modal, studio, theme);
-    toast::toaster(modal, &studio.toasts, Message::DismissToast, theme)
+    toast::toaster(
+        modal,
+        &studio.toasts,
+        Message::DismissToast,
+        theme,
+        studio.locale.rtl(),
+    )
 }
 
 /// Layers the floating update card in the bottom-right corner, above the
@@ -262,7 +285,11 @@ fn update_card_overlay<'a>(base: Ui<'a>, studio: &Studio, theme: &Theme) -> Ui<'
         .backdrop(None)
         .modal(false)
         .animation(layer::Animation::None)
-        .align_x(Horizontal::Right)
+        .align_x(if studio.locale.rtl() {
+            Horizontal::Left
+        } else {
+            Horizontal::Right
+        })
         .align_y(iced::alignment::Vertical::Bottom)
         .padding(tokens::TOAST_EDGE_PADDING)
         .into()
@@ -277,7 +304,11 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
             .state
             .version()
             .unwrap_or(env!("CARGO_PKG_VERSION"));
-        let mut pill = si_button::button(format!("Update v{version}"))
+        let pill_label = studio.locale.tr_args(
+            "update-pill",
+            &crate::i18n::make_args([("version", crate::i18n::owned_arg(version.to_owned()))]),
+        );
+        let mut pill = si_button::button(pill_label)
             .variant(si_button::Variant::Secondary)
             .on_press(Message::ToggleUpdateCard);
         if let Some(icon) = Icon::from_name("arrow-up") {
@@ -288,16 +319,25 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
     let body: Ui<'a> = match &studio.update.state {
         UpdateState::Idle => text("").into(),
         UpdateState::Available { candidate } => column![
-            update_header("Update available", true),
+            update_header(studio, &studio.locale.tr("update-available"), true),
             t::body(
                 theme,
-                format!(
-                    "Version {} is available. You have v{}.",
-                    candidate.version,
-                    env!("CARGO_PKG_VERSION")
+                studio.locale.tr_args(
+                    "update-available-body",
+                    &crate::i18n::make_args([
+                        ("version", crate::i18n::owned_arg(candidate.version.clone())),
+                        (
+                            "current",
+                            crate::i18n::owned_arg(env!("CARGO_PKG_VERSION").to_owned())
+                        ),
+                    ]),
                 ),
             ),
-            row![t::primary("Download", Message::DownloadUpdate),].spacing(tokens::GAP_SM),
+            row![t::primary(
+                studio.locale.tr("update-download"),
+                Message::DownloadUpdate
+            ),]
+            .spacing(tokens::GAP_SM),
         ]
         .spacing(tokens::GAP_MD)
         .into(),
@@ -306,47 +346,93 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
             let total = studio.update.total.load(Ordering::Relaxed);
             let speed = studio.update.speed.load(Ordering::Relaxed);
             let progress = if total > 0 {
-                format!(
-                    "{} / {} · {}/s",
-                    crate::ui::format::bytes(done),
-                    crate::ui::format::bytes(total),
-                    crate::ui::format::bytes(speed)
+                studio.locale.tr_args(
+                    "update-progress",
+                    &crate::i18n::make_args([
+                        (
+                            "done",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(done)),
+                        ),
+                        (
+                            "total",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(total)),
+                        ),
+                        (
+                            "rate",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(speed)),
+                        ),
+                    ]),
                 )
             } else {
-                format!(
-                    "{} downloaded · {}/s",
-                    crate::ui::format::bytes(done),
-                    crate::ui::format::bytes(speed)
+                studio.locale.tr_args(
+                    "update-progress-done",
+                    &crate::i18n::make_args([
+                        (
+                            "done",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(done)),
+                        ),
+                        (
+                            "rate",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(speed)),
+                        ),
+                    ]),
                 )
             };
-            row![
-                t::progress_ring(ring_fraction(done, total), 56.0),
-                column![
-                    text(format!("Downloading v{}", candidate.version)).size(14.0),
-                    t::muted(theme, progress),
-                    t::secondary("Cancel", Message::CancelUpdateDownload),
-                ]
-                .spacing(tokens::GAP_SM),
+            let ring: Ui<'a> = t::progress_ring(ring_fraction(done, total), 56.0);
+            let labels: Ui<'a> = column![
+                text(studio.locale.tr_args(
+                    "update-downloading",
+                    &crate::i18n::make_args([(
+                        "version",
+                        crate::i18n::owned_arg(candidate.version.clone())
+                    )]),
+                ))
+                .size(14.0)
+                .align_x(studio.locale.start_align()),
+                t::muted(theme, progress),
+                t::secondary(
+                    studio.locale.tr("update-cancel"),
+                    Message::CancelUpdateDownload
+                ),
             ]
-            .spacing(tokens::GAP_MD)
-            .align_y(iced::Alignment::Center)
-            .into()
+            .spacing(tokens::GAP_SM)
+            .align_x(studio.locale.start_align())
+            .into();
+            let items = if studio.locale.rtl() {
+                vec![labels, ring]
+            } else {
+                vec![ring, labels]
+            };
+            row(items)
+                .spacing(tokens::GAP_MD)
+                .align_y(iced::Alignment::Center)
+                .into()
         }
         UpdateState::Ready { candidate, .. } => column![
-            update_header("Update ready", false),
+            update_header(studio, &studio.locale.tr("update-ready"), false),
             t::body(
                 theme,
-                format!("Version {} is downloaded and verified.", candidate.version),
+                studio.locale.tr_args(
+                    "update-ready-body",
+                    &crate::i18n::make_args([(
+                        "version",
+                        crate::i18n::owned_arg(candidate.version.clone())
+                    )]),
+                ),
             ),
-            row![t::primary("Restart to install", Message::InstallUpdate),].spacing(tokens::GAP_SM),
+            row![t::primary(
+                studio.locale.tr("update-restart-install"),
+                Message::InstallUpdate
+            ),]
+            .spacing(tokens::GAP_SM),
         ]
         .spacing(tokens::GAP_MD)
         .into(),
         UpdateState::Failed { message, candidate } => column![
-            update_header("Update failed", true),
+            update_header(studio, &studio.locale.tr("update-failed"), true),
             t::body(theme, message.clone()),
             row![t::primary_enabled(
-                "Retry",
+                studio.locale.tr("update-retry"),
                 candidate.is_some().then_some(Message::DownloadUpdate),
             ),]
             .spacing(tokens::GAP_SM),
@@ -362,7 +448,7 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
 }
 
 /// Card header: title, collapse chevron and (optionally) the dismiss cross.
-fn update_header<'a>(title: &str, dismissible: bool) -> Ui<'a> {
+fn update_header<'a>(studio: &Studio, title: &str, dismissible: bool) -> Ui<'a> {
     let mut items: Vec<Ui<'a>> = vec![
         text(title.to_owned()).size(15.0).into(),
         iced::widget::Space::new()
@@ -371,16 +457,19 @@ fn update_header<'a>(title: &str, dismissible: bool) -> Ui<'a> {
             .into(),
         t::icon_action(
             "chevron-down",
-            "Collapse update card",
+            studio.locale.tr("update-collapse"),
             Some(Message::ToggleUpdateCard),
         ),
     ];
     if dismissible {
         items.push(t::icon_action(
             "x",
-            "Dismiss update",
+            studio.locale.tr("update-dismiss"),
             Some(Message::DismissUpdate),
         ));
+    }
+    if studio.locale.rtl() {
+        items.reverse();
     }
     row(items)
         .spacing(tokens::GAP_SM)
@@ -391,6 +480,7 @@ fn update_header<'a>(title: &str, dismissible: bool) -> Ui<'a> {
 /// A Doctor finding's step-by-step explanation.
 fn fix_help<'a>(
     page: Ui<'a>,
+    studio: &Studio,
     theme: &'a Theme,
     help: &'static crate::ui::help::HelpEntry,
 ) -> Ui<'a> {
@@ -399,42 +489,50 @@ fn fix_help<'a>(
         .iter()
         .enumerate()
         .map(|(index, step)| {
-            row![
-                text(format!("{}.", index + 1)).size(13.0),
-                text(*step).size(14.0),
-            ]
-            .spacing(tokens::GAP_SM)
-            .into()
+            let number: Ui<'a> = text(studio.locale.digits(&format!("{}.", index + 1)))
+                .size(13.0)
+                .into();
+            let body: Ui<'a> = text(studio.locale.tr(step))
+                .size(14.0)
+                .align_x(studio.locale.start_align())
+                .into();
+            let items = if studio.locale.rtl() {
+                vec![body, number]
+            } else {
+                vec![number, body]
+            };
+            row(items).spacing(tokens::GAP_SM).into()
         })
         .collect();
     let mut buttons: Vec<Ui<'a>> = vec![
-        si_button::button("Close")
+        si_button::button(studio.locale.tr("help-close"))
             .variant(si_button::Variant::Outline)
             .on_press(Message::CloseFixHelp)
             .into(),
     ];
     for (label, url) in help.docs {
         buttons.push(
-            si_button::button(*label)
+            si_button::button(studio.locale.tr(label))
                 .variant(si_button::Variant::Ghost)
                 .on_press(Message::OpenDoc((*url).to_owned()))
                 .into(),
         );
     }
     let body: Ui<'a> = column![
-        text("Steps").size(13.0),
+        text(studio.locale.tr("help-steps")).size(13.0),
         theme::list_tray(
             theme,
             column(steps).spacing(tokens::GAP_SM).width(Length::Fill),
         ),
-        text("Official documentation").size(13.0),
+        text(studio.locale.tr("help-docs")).size(13.0),
     ]
     .spacing(tokens::GAP_MD)
     .into();
     widgets::modal(
+        studio.locale.rtl(),
         page,
-        help.title,
-        help.description,
+        studio.locale.tr(help.title_key),
+        studio.locale.tr(help.description_key),
         body,
         buttons,
         Message::CloseFixHelp,
@@ -489,6 +587,7 @@ mod tests {
             radius: shadcn_iced::theme::Radius::Large,
             autoupdate: false,
             tray_minimize: false,
+            language: None,
         };
         save_ui_prefs(directory.path(), &custom).expect("save prefs");
         assert_eq!(load_ui_prefs(directory.path()), custom);
@@ -499,6 +598,29 @@ mod tests {
         )
         .expect("write fixture");
         assert_eq!(load_ui_prefs(directory.path()).mode, Mode::Light);
+    }
+
+    #[test]
+    fn language_defaults_to_system_and_round_trips() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        // No stored choice in a fresh (or pre-language) file: follow system.
+        assert_eq!(load_ui_prefs(directory.path()).language, None);
+        let settings = directory.path().join("ui_settings.toml");
+        std::fs::write(&settings, "theme = \"dark\"\n").expect("write fixture");
+        assert_eq!(load_ui_prefs(directory.path()).language, None);
+
+        let russian = UiPrefs {
+            language: Some(crate::i18n::Locale::RUSSIAN),
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &russian).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(raw.contains("language = \"ru\""), "{raw}");
+        assert_eq!(load_ui_prefs(directory.path()), russian);
+
+        // An unshipped tag is "follow the system", never a phantom bundle.
+        std::fs::write(&settings, "language = \"ja\"\n").expect("write fixture");
+        assert_eq!(load_ui_prefs(directory.path()).language, None);
     }
 
     #[test]

@@ -32,13 +32,14 @@ pub(crate) fn list_snapshots_task(studio: &mut Studio) -> Task<Message> {
     }
     studio.snapshots.list = Load::loading();
     let Some((img, disk)) = snapshot_paths(studio) else {
-        let error = String::from("No engine selected for snapshots.");
+        let error = studio.locale.tr("act-no-engine-snapshots");
         studio.snapshots.list = Load::Failed(error.clone());
         return Task::perform(async move { Err(error) }, Message::SnapshotsListed);
     };
+    let locale = studio.locale.active;
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || list_snapshots(&img, &disk)).await {
+            match tokio::task::spawn_blocking(move || list_snapshots(&img, &disk, locale)).await {
                 Ok(result) => result.map_err(|error| error.to_string()),
                 Err(error) => Err(format!("snapshot list task failed: {error}")),
             }
@@ -67,18 +68,17 @@ pub(super) fn on_snapshot_vm(studio: &mut Studio) -> Task<Message> {
 /// Runs one snapshot operation for the stopped VM, on a worker thread.
 pub(super) fn on_snapshot_op(studio: &mut Studio, op: SnapshotOp, name: String) -> Task<Message> {
     if studio.suspend.info.is_some() {
-        studio.status =
-            Notice::error("Resume or discard the suspend state before changing snapshots.");
+        studio.status = Notice::error(studio.locale.tr("act-resume-first-snapshots"));
         return Task::none();
     }
     if vm_is_running(studio) {
-        studio.status = Notice::error("Stop the VM before changing snapshots.");
+        studio.status = Notice::error(studio.locale.tr("act-stop-vm-snapshots"));
         return Task::none();
     }
     if studio.snapshots.busy {
         return Task::none();
     }
-    let name = match validate_snapshot_name(&name) {
+    let name = match validate_snapshot_name(&name, &studio.locale.translator) {
         Ok(name) => name,
         Err(error) => {
             studio.status = Notice::error(error);
@@ -86,16 +86,27 @@ pub(super) fn on_snapshot_op(studio: &mut Studio, op: SnapshotOp, name: String) 
         }
     };
     let Some((img, disk)) = snapshot_paths(studio) else {
-        studio.status = Notice::error("No engine selected for snapshots.");
+        studio.status = Notice::error(studio.locale.tr("act-no-engine-snapshots"));
         return Task::none();
     };
     studio.snapshots.busy = true;
     studio.snapshots.confirm = None;
-    studio.toasts.busy(op.working(), Some(name.clone()));
+    let working_key = match op {
+        SnapshotOp::Create => "act-snap-working-create",
+        SnapshotOp::Restore => "act-snap-working-restore",
+        SnapshotOp::Delete => "act-snap-working-delete",
+    };
+    studio
+        .toasts
+        .busy(studio.locale.tr(working_key), Some(name.clone()));
     let reply_name = name.clone();
+    let locale = studio.locale.active;
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || run_snapshot_op(&img, &disk, op, &name)).await
+            match tokio::task::spawn_blocking(move || {
+                run_snapshot_op(&img, &disk, op, &name, locale)
+            })
+            .await
             {
                 Ok(result) => result.map_err(|error| error.to_string()),
                 Err(error) => Err(format!("snapshot task failed: {error}")),
@@ -115,9 +126,7 @@ pub(super) fn on_suspend_vm(studio: &mut Studio) -> Task<Message> {
         return Task::none();
     }
     if !studio.suspend.supported {
-        studio.status = Notice::error(
-            "This engine build cannot suspend the guest: it does not advertise the vm-suspend capability.",
-        );
+        studio.status = Notice::error(studio.locale.tr("act-suspend-unsupported"));
         return Task::none();
     }
     let dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
@@ -131,10 +140,18 @@ pub(super) fn on_suspend_vm(studio: &mut Studio) -> Task<Message> {
     if let Some(free) = reims_platform::free_bytes_at(&dir) {
         let need = ram_bytes.saturating_add(1024 * 1024 * 1024);
         if free < need {
-            studio.status = Notice::error(format!(
-                "Not enough free space to suspend: need about {} free, only {} available.",
-                crate::ui::format::bytes(need),
-                crate::ui::format::bytes(free)
+            studio.status = Notice::error(studio.locale.tr_args(
+                "act-suspend-space",
+                &crate::i18n::make_args([
+                    (
+                        "need",
+                        crate::i18n::owned_arg(crate::ui::format::bytes(need)),
+                    ),
+                    (
+                        "free",
+                        crate::i18n::owned_arg(crate::ui::format::bytes(free)),
+                    ),
+                ]),
             ));
             return Task::none();
         }
@@ -145,8 +162,8 @@ pub(super) fn on_suspend_vm(studio: &mut Studio) -> Task<Message> {
     studio.suspend.progress.store(0, Ordering::Relaxed);
     let progress = studio.suspend.progress.clone();
     studio.toasts.busy(
-        "Suspending VM",
-        Some(String::from("Saving guest state to disk")),
+        studio.locale.tr("act-suspending-vm"),
+        Some(studio.locale.tr("act-saving-guest-state")),
     );
     Task::perform(
         async move {
@@ -173,7 +190,7 @@ pub(super) fn on_resume_vm(studio: &mut Studio) -> Task<Message> {
         .clone()
         .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
     else {
-        studio.status = Notice::error("No engine selected to resume the VM.");
+        studio.status = Notice::error(studio.locale.tr("act-no-engine-resume"));
         return Task::none();
     };
     let job = crate::VmResumeJob {
@@ -182,12 +199,13 @@ pub(super) fn on_resume_vm(studio: &mut Studio) -> Task<Message> {
         engine_id,
         expected: crate::suspend_expectation(studio),
         progress: studio.suspend.progress.clone(),
+        locale: studio.locale.active,
     };
     studio.suspend.busy = true;
     studio.suspend.progress.store(0, Ordering::Relaxed);
     studio.toasts.busy(
-        "Resuming VM",
-        Some(String::from("Restoring saved guest state")),
+        studio.locale.tr("act-resuming-vm"),
+        Some(studio.locale.tr("act-restoring-state")),
     );
     Task::perform(
         async move {
@@ -210,12 +228,18 @@ pub(super) fn on_discard_suspend(studio: &mut Studio) -> Task<Message> {
         Ok(()) => {
             studio.suspend.info = None;
             studio.vm.launch_error = None;
-            studio.status = Notice::success("Suspend state discarded.");
-            studio.push_log("suspend state discarded");
+            studio.status = Notice::success(studio.locale.tr("act-suspend-discarded"));
+            studio.push_log(studio.locale.tr("act-suspend-discarded-log"));
         }
         Err(error) => {
-            studio.status = Notice::error(format!("Could not discard suspend state: {error}"));
-            studio.push_log(format!("discard suspend failed: {error}"));
+            studio.status = Notice::error(studio.locale.tr_args(
+                "act-discard-failed",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+            ));
+            studio.push_log(studio.locale.tr_args(
+                "act-discard-failed-log",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+            ));
         }
     }
     Task::none()
@@ -224,19 +248,18 @@ pub(super) fn on_discard_suspend(studio: &mut Studio) -> Task<Message> {
 /// Compacts the stopped VM's disk on a worker thread.
 pub(super) fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
     if studio.suspend.info.is_some() {
-        studio.status =
-            Notice::error("Resume or discard the suspend state before compacting the disk.");
+        studio.status = Notice::error(studio.locale.tr("act-resume-first-compact"));
         return Task::none();
     }
     if vm_is_running(studio) {
-        studio.status = Notice::error("Stop the VM before compacting its disk.");
+        studio.status = Notice::error(studio.locale.tr("act-stop-vm-compact"));
         return Task::none();
     }
     if studio.snapshots.busy {
         return Task::none();
     }
     let Some((img, disk)) = snapshot_paths(studio) else {
-        studio.status = Notice::error("No engine selected for disk compaction.");
+        studio.status = Notice::error(studio.locale.tr("act-no-engine-compact"));
         return Task::none();
     };
     studio.snapshots.busy = true;
@@ -247,13 +270,14 @@ pub(super) fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
         .store(0, Ordering::Relaxed);
     let progress = studio.snapshots.compact_progress.clone();
     studio.toasts.busy(
-        "Compacting disk",
-        Some(String::from("Rebuilding disk.qcow2 without deleted blocks")),
+        studio.locale.tr("act-compacting-disk"),
+        Some(studio.locale.tr("act-compacting-desc")),
     );
+    let locale = studio.locale.active;
     Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || {
-                crate::disk::compact_disk(&img, &disk, &progress)
+                crate::disk::compact_disk(&img, &disk, &progress, locale)
             })
             .await
             {

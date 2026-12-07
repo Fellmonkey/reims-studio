@@ -1,7 +1,7 @@
 //! Engine step: pick a published build, install it and read its changelog.
 
 use crate::ui::element::Ui;
-use crate::ui::screens::engine::{CHANNEL_HELP, CHANNEL_LABELS, CHANNELS, channel_at};
+use crate::ui::screens::engine::{CHANNEL_LABELS, channel_at};
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
 use crate::ui::{format, tokens, widgets};
@@ -12,11 +12,12 @@ use iced::widget::{column, container, row, text};
 
 /// Renders the engine selection card.
 pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     if studio.engines.is_empty() {
         return t::empty_state(
-            "No engine builds yet",
-            "Download the published index from GitHub, then pick a build for this host.",
-            "Download from GitHub",
+            tr.tr("engine-empty-title"),
+            tr.tr("engine-empty-hint"),
+            tr.tr("engine-empty-action"),
             Message::RefreshCatalog,
         );
     }
@@ -25,25 +26,19 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .iter()
         .enumerate()
         .filter(|(_, engine)| engine.channel == studio.channel)
-        .map(|(index, engine)| (index, catalog::line(engine)))
+        .map(|(index, engine)| (index, catalog::line(engine, &tr.translator)))
         .collect();
     let engine_items: Ui<'a> = if filtered.is_empty() {
-        t::muted(
-            theme,
-            "No builds published for this channel yet. Refresh from GitHub or pick another channel.",
-        )
+        t::muted(theme, tr.tr("engine-none-channel"))
     } else {
         widgets::choice_list(
             theme,
+            studio.locale.rtl(),
             filtered,
             studio.selected_engine,
             Message::SelectEngine,
         )
     };
-    let channel_index = CHANNELS
-        .iter()
-        .position(|channel| *channel == studio.channel)
-        .unwrap_or(0);
     let detail: Ui<'a> = match selected(studio) {
         Some(engine) => {
             let installed = crate::catalog::engine_is_installed(&studio.portable_root, engine);
@@ -55,21 +50,21 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         studio.engine_install.downloaded,
                         studio.engine_install.total
                     ),
-                    t::secondary("Cancel download", Message::CancelInstall),
+                    t::secondary(tr.tr("engine-cancel-download"), Message::CancelInstall),
                 ]
                 .spacing(tokens::GAP_SM)
                 .into()
             } else if studio.engine_install.failed {
                 column![
-                    t::badge("Download failed", Tone::Error),
-                    t::primary("Retry install", Message::RetryInstall),
+                    t::badge(tr.tr("engine-download-failed"), Tone::Error),
+                    t::primary(tr.tr("engine-retry-install"), Message::RetryInstall),
                 ]
                 .spacing(tokens::GAP_SM)
                 .into()
             } else if installed {
-                t::badge("Installed", Tone::Success)
+                t::badge(tr.tr("engine-installed"), Tone::Success)
             } else {
-                t::primary("Download and install", Message::InstallEngine)
+                t::primary(tr.tr("engine-download-install"), Message::InstallEngine)
             };
             let entries = engine
                 .changelog
@@ -82,19 +77,23 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .and_then(catalog::changelog_summary)
                 .map(|summary| {
                     column![
-                        t::badge("AI summary", Tone::Success),
-                        container(t::scroll_box(text(summary).size(12.0).width(Length::Fill)))
-                            .height(tokens::LOG_VIEW_H),
+                        t::badge(tr.tr("engine-ai-summary"), Tone::Success),
+                        container(t::scroll_box_dir(
+                            studio.locale.rtl(),
+                            text(summary).size(12.0).width(Length::Fill)
+                        ))
+                        .height(tokens::LOG_VIEW_H),
                     ]
                     .spacing(tokens::GAP_XS)
                     .into()
                 });
             let changelog_view: Ui<'a> = if entries.is_empty() {
                 match engine.changelog.as_deref() {
-                    Some(changelog) => {
-                        t::scroll_box(text(changelog).size(12.0).width(Length::Fill))
-                    }
-                    None => t::muted(theme, "No changelog published yet."),
+                    Some(changelog) => t::scroll_box_dir(
+                        studio.locale.rtl(),
+                        text(changelog).size(12.0).width(Length::Fill),
+                    ),
+                    None => t::muted(theme, tr.tr("engine-no-changelog")),
                 }
             } else {
                 let mut accordion = shadcn_iced::accordion::accordion().bordered(true);
@@ -103,7 +102,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         format!(
                             "{} · {}",
                             catalog::short_sha(&entry.sha),
-                            catalog::human_date(&entry.date)
+                            catalog::human_date(&entry.date, &tr.translator)
                         ),
                         column![
                             text(entry.subject).size(13.0).width(Length::Fill),
@@ -112,43 +111,66 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         .spacing(tokens::GAP_XS),
                     );
                 }
-                t::scroll_box(accordion)
+                t::scroll_box_dir(studio.locale.rtl(), accordion)
             };
             column![
                 text(&engine.engine_id).size(15.0).width(Length::Fill),
                 t::muted(
                     theme,
-                    format!(
-                        "ABI {} · macOS {} · {}",
-                        engine.abi_version,
-                        engine.supported_macos_range,
-                        format::bytes(engine.archive_size)
+                    tr.tr_args(
+                        "engine-meta-line",
+                        &crate::i18n::make_args([
+                            ("abi", crate::i18n::num_arg(u64::from(engine.abi_version))),
+                            ("range", crate::i18n::str_arg(&engine.supported_macos_range)),
+                            (
+                                "size",
+                                crate::i18n::owned_arg(format::bytes(engine.archive_size))
+                            ),
+                        ]),
                     )
                 ),
                 row![
                     column![
-                        widgets::kv(theme, "Channel", engine.channel.to_string()),
-                        widgets::kv(theme, "Host", engine.os.to_string()),
+                        widgets::kv(
+                            theme,
+                            studio.locale.rtl(),
+                            tr.tr("kv-channel"),
+                            engine.channel.to_string()
+                        ),
+                        widgets::kv(
+                            theme,
+                            studio.locale.rtl(),
+                            tr.tr("kv-host"),
+                            engine.os.to_string()
+                        ),
                         format::maybe(engine.built_at.as_deref().map(|built| {
-                            widgets::kv(theme, "Built", catalog::human_date(built))
+                            widgets::kv(
+                                theme,
+                                studio.locale.rtl(),
+                                tr.tr("kv-built"),
+                                catalog::human_date(built, &tr.translator),
+                            )
                         })),
                         format::maybe(engine.source_revision.as_deref().map(|revision| {
                             copy_kv(
+                                studio,
                                 theme,
-                                "Source commit",
+                                tr.tr("kv-source-commit"),
                                 catalog::short_sha(revision),
                                 revision.to_owned(),
                             )
                         })),
                         format::maybe(engine.qemu_revision.as_deref().map(|revision| {
                             copy_kv(
+                                studio,
                                 theme,
-                                "QEMU commit",
+                                tr.tr("kv-qemu-commit"),
                                 catalog::short_sha(revision),
                                 revision.to_owned(),
                             )
                         })),
                         copy_kv(
+                            studio,
                             theme,
                             "SHA-256",
                             engine.archive_sha256.chars().take(16).collect(),
@@ -158,7 +180,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     ]
                     .spacing(tokens::GAP_SM)
                     .width(Length::FillPortion(2)),
-                    column![t::muted(theme, "Commit history"), changelog_view,]
+                    column![t::muted(theme, tr.tr("engine-history")), changelog_view,]
                         .spacing(tokens::GAP_XS)
                         .width(Length::FillPortion(3)),
                 ]
@@ -166,8 +188,12 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .height(Length::Fill),
                 row![
                     install_control,
-                    t::icon_action("copy", "Copy download URL", Some(Message::CopyEngineUrl)),
-                    t::secondary("Open release page", Message::OpenRelease),
+                    t::icon_action(
+                        "copy",
+                        tr.tr("engine-copy-url"),
+                        Some(Message::CopyEngineUrl),
+                    ),
+                    t::secondary(tr.tr("engine-open-release"), Message::OpenRelease),
                 ]
                 .spacing(tokens::GAP_SM)
                 .wrap(),
@@ -175,31 +201,37 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .spacing(tokens::GAP_SM)
             .into()
         }
-        None => t::muted(theme, "Select a build to see its details."),
+        None => t::muted(theme, tr.tr("engine-select-hint")),
     };
+    let channel_help = tr.tr(match studio.channel {
+        reims_core::prelude::Channel::Master => "channel-help-master",
+        reims_core::prelude::Channel::Development => "channel-help-development",
+        reims_core::prelude::Channel::Patched => "channel-help-patched",
+    });
     t::card_headed(
-        "Engine selection",
-        "Choose an engine",
-        "GitHub release",
+        studio.locale.rtl(),
+        tr.tr("engine-eyebrow"),
+        tr.tr("engine-title"),
+        tr.tr("engine-meta"),
         column![
             widgets::enum_tabs(
-                &CHANNEL_LABELS,
+                widgets::labels_vec(&CHANNEL_LABELS),
                 studio.channel,
                 channel_at,
                 Message::Channel,
             ),
-            t::muted(theme, CHANNEL_HELP[channel_index]),
+            t::muted(theme, channel_help),
             engine_items,
             detail,
             row![
-                t::secondary("Refresh from GitHub", Message::RefreshCatalog),
+                t::secondary(tr.tr("engine-refresh"), Message::RefreshCatalog),
                 t::muted(
                     theme,
-                    match studio.catalog_state {
-                        crate::CatalogState::Remote => "Source: GitHub release",
-                        crate::CatalogState::Cached => "Source: local cache",
-                        crate::CatalogState::Empty => "Source: none",
-                    }
+                    tr.tr(match studio.catalog_state {
+                        crate::CatalogState::Remote => "engine-source-remote",
+                        crate::CatalogState::Cached => "engine-source-cached",
+                        crate::CatalogState::Empty => "engine-source-none",
+                    })
                 ),
             ]
             .spacing(tokens::GAP_MD),
@@ -210,10 +242,19 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 }
 
 /// A metadata row with a copy button next to its muted label.
-fn copy_kv<'a>(theme: &'a Theme, label: &'static str, value: String, copy_value: String) -> Ui<'a> {
+fn copy_kv<'a>(
+    studio: &Studio,
+    theme: &'a Theme,
+    label: impl Into<String>,
+    value: String,
+    copy_value: String,
+) -> Ui<'a> {
     row![
-        widgets::kv(theme, label, value),
-        t::secondary("Copy", Message::CopyText(copy_value)),
+        widgets::kv(theme, studio.locale.rtl(), label, value),
+        t::secondary(
+            studio.locale.tr("action-copy"),
+            Message::CopyText(copy_value)
+        ),
     ]
     .spacing(tokens::GAP_SM)
     .into()

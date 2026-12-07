@@ -21,6 +21,7 @@ pub(crate) fn acknowledged(studio: &Studio, report: &PreflightReport) -> bool {
 
 /// Renders the diagnostics card.
 pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let body: Ui<'a> = match &studio.doctor.report {
         None => {
             let checking = studio
@@ -29,16 +30,16 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .is_some_and(|job| job.kind == crate::ActionKind::Doctor && job.is_busy());
             if checking {
                 column![
-                    t::body(theme, "Checking this PC..."),
-                    t::muted(theme, "Host probes can take a few seconds."),
+                    t::body(theme, tr.tr("doctor-checking")),
+                    t::muted(theme, tr.tr("doctor-probes-hint")),
                 ]
                 .spacing(tokens::GAP_SM)
                 .into()
             } else {
                 t::empty_state(
-                    "Checks have not run yet.",
-                    "Press Run checks on the previous step.",
-                    "Run checks",
+                    tr.tr("doctor-not-run-title"),
+                    tr.tr("doctor-not-run-hint"),
+                    tr.tr("action-run-checks"),
                     Message::RunDoctor,
                 )
             }
@@ -47,11 +48,20 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             let blockers = format::count_findings(report, Level::Blocker);
             let warnings = format::count_findings(report, Level::Warning) - blockers;
             let passed = report.findings.len() - blockers - warnings;
+            let count = |key: &str, value: usize| {
+                tr.tr_args(
+                    key,
+                    &crate::i18n::make_args([(
+                        "count",
+                        crate::i18n::num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
+                    )]),
+                )
+            };
             let mut items: Vec<Ui<'a>> = vec![
                 row![
-                    t::badge(format!("{blockers} blockers"), Tone::Error),
-                    t::badge(format!("{warnings} warnings"), Tone::Warning),
-                    t::badge(format!("{passed} passed"), Tone::Success),
+                    t::badge(count("doctor-blockers", blockers), Tone::Error),
+                    t::badge(count("doctor-warnings", warnings), Tone::Warning),
+                    t::badge(count("doctor-passed", passed), Tone::Success),
                 ]
                 .spacing(tokens::GAP_SM)
                 .into(),
@@ -64,28 +74,39 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     .find(|fix| fix.code == finding.code && !fix.done);
                 if let Some(fix) = automatic {
                     Some(
-                        shadcn_iced::button::button(format!("Apply fix: {}", fix.title))
-                            .variant(shadcn_iced::button::Variant::Secondary)
-                            .on_press(Message::ApplyDoctorFix(finding.code.to_string()))
-                            .into(),
+                        shadcn_iced::button::button(tr.tr_args(
+                            "doctor-apply-fix",
+                            &crate::i18n::make_args([(
+                                "title",
+                                crate::i18n::owned_arg(fix.title.clone()),
+                            )]),
+                        ))
+                        .variant(shadcn_iced::button::Variant::Secondary)
+                        .on_press(Message::ApplyDoctorFix(finding.code.to_string()))
+                        .into(),
                     )
                 } else if finding.level != Level::Ok {
                     Some(t::secondary(
-                        "How to fix this",
+                        tr.tr("doctor-how-to-fix"),
                         Message::ShowFixHelp(finding.code),
                     ))
                 } else {
                     None
                 }
             };
-            items.push(crate::ui::doctor::panel(theme, report, &actions));
+            items.push(crate::ui::doctor::panel(
+                theme,
+                &studio.locale.translator,
+                report,
+                &actions,
+            ));
             if studio.bridge.restart_pending || studio.doctor.whpx_pending_reboot {
                 items.push(
-                    shadcn_iced::button::button(if studio.bridge.restart_confirm {
-                        "Click again to confirm restart"
+                    shadcn_iced::button::button(tr.tr(if studio.bridge.restart_confirm {
+                        "doctor-restart-confirm"
                     } else {
-                        "Restart PC"
-                    })
+                        "doctor-restart"
+                    }))
                     .variant(shadcn_iced::button::Variant::Secondary)
                     .on_press(Message::RestartHost)
                     .into(),
@@ -95,12 +116,9 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 let checked = acknowledged(studio, report);
                 let confirm = container(
                     column![
-                        t::body(
-                            theme,
-                            "Advisory findings need your confirmation to continue."
-                        ),
+                        t::body(theme, tr.tr("doctor-ack-body")),
                         checkbox(checked)
-                            .label("I understand the advisory findings")
+                            .label(tr.tr("doctor-ack-label"))
                             .on_toggle(Message::AckWarnings),
                     ]
                     .spacing(tokens::GAP_XS),
@@ -124,25 +142,23 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 });
                 items.push(confirm.into());
             }
-            items.push(t::muted(
-                theme,
-                "Some host facts are best-effort; blockers are always enforced.",
-            ));
-            t::scroll_box(column(items).spacing(tokens::GAP_SM))
+            items.push(t::muted(theme, tr.tr("doctor-best-effort")));
+            t::scroll_box_dir(studio.locale.rtl(), column(items).spacing(tokens::GAP_SM))
         }
     };
     t::card_headed(
-        "Diagnostics",
-        "Host checks",
-        "Real host probes",
+        studio.locale.rtl(),
+        tr.tr("doctor-eyebrow"),
+        tr.tr("doctor-title"),
+        tr.tr("doctor-meta"),
         column![
             if studio.doctor.report.is_some() {
-                t::badge("Checks complete", Tone::Success)
+                t::badge(tr.tr("doctor-badge-complete"), Tone::Success)
             } else {
-                t::badge("Checks not run", Tone::Warning)
+                t::badge(tr.tr("doctor-badge-not-run"), Tone::Warning)
             },
             body,
-            t::secondary("Re-run checks", Message::RunDoctor)
+            t::secondary(tr.tr("doctor-rerun"), Message::RunDoctor)
         ]
         .spacing(tokens::GAP_LG)
         .into(),

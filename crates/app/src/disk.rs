@@ -66,57 +66,89 @@ fn gib_tenths(bytes: u64) -> String {
 ///
 /// Returns the reason the image must not be compacted: not qcow2, a linked
 /// overlay, internal snapshots present, or too little free volume space.
-pub(crate) fn ensure_compactable(info: &Qcow2Info, free_bytes: Option<u64>) -> Result<(), String> {
+pub(crate) fn ensure_compactable(
+    info: &Qcow2Info,
+    free_bytes: Option<u64>,
+    tr: &crate::i18n::Translator,
+) -> Result<(), String> {
+    let arg = |key: &str, name: &str, value: String| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                name,
+                crate::i18n::owned_arg(value),
+            )])),
+        )
+    };
     if info.format != "qcow2" {
-        return Err(format!(
-            "only qcow2 disks can be compacted (found {})",
-            if info.format.is_empty() {
-                "unknown format"
-            } else {
-                &info.format
-            }
-        ));
+        let format = if info.format.is_empty() {
+            tr.format("disk-unknown-format")
+        } else {
+            info.format.clone()
+        };
+        return Err(arg("disk-only-qcow2", "format", format));
     }
     if info.backing_file.is_some() {
-        return Err(String::from(
-            "cannot compact a linked overlay disk; compact the base VM instead",
-        ));
+        return Err(tr.format("disk-overlay"));
     }
     if !info.snapshots.is_empty() {
-        return Err(format!(
-            "delete the {} snapshot(s) first; compaction would discard them",
-            info.snapshots.len()
+        return Err(tr.format_args(
+            "disk-snapshots-first",
+            Some(&crate::i18n::make_args([(
+                "count",
+                crate::i18n::num_arg(u64::try_from(info.snapshots.len()).unwrap_or(u64::MAX)),
+            )])),
         ));
     }
     if let Some(free) = free_bytes {
         let need = info.actual_bytes.saturating_add(SAFETY_MARGIN_BYTES);
         if free < need {
-            return Err(format!(
-                "not enough free space to compact safely: need about {} free, only {} available",
-                gib_tenths(need),
-                gib_tenths(free)
+            return Err(tr.format_args(
+                "disk-space",
+                Some(&crate::i18n::make_args([
+                    ("need", crate::i18n::owned_arg(gib_tenths(need))),
+                    ("free", crate::i18n::owned_arg(gib_tenths(free))),
+                ])),
             ));
         }
     }
     Ok(())
 }
 
-fn run_info(img: &Path, disk: &Path) -> AppResult<Qcow2Info> {
+fn run_info(img: &Path, disk: &Path, tr: &crate::i18n::Translator) -> AppResult<Qcow2Info> {
     let mut command = Command::new(img);
     output::no_console_window(&mut command);
     let output = command
         .args(["info", "--force-share", "--output=json"])
         .arg(disk)
         .output()
-        .map_err(|error| AppError::Task(format!("cannot run qemu-img: {error}")))?;
+        .map_err(|error| {
+            AppError::Task(tr.format_args(
+                "disk-img-run",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.to_string()),
+                )])),
+            ))
+        })?;
     if !output.status.success() {
-        return Err(AppError::Task(format!(
-            "qemu-img info failed: {}",
-            output::detail(&output)
+        return Err(AppError::Task(tr.format_args(
+            "disk-img-info",
+            Some(&crate::i18n::make_args([(
+                "error",
+                crate::i18n::owned_arg(output::detail(&output)),
+            )])),
         )));
     }
-    parse_qcow2_info(&output.stdout)
-        .map_err(|error| AppError::Task(format!("qemu-img info failed: {error}")))
+    parse_qcow2_info(&output.stdout).map_err(|error| {
+        AppError::Task(tr.format_args(
+            "disk-img-info",
+            Some(&crate::i18n::make_args([(
+                "error",
+                crate::i18n::owned_arg(error.to_string()),
+            )])),
+        ))
+    })
 }
 
 fn sibling(disk: &Path, suffix: &str) -> PathBuf {
@@ -153,15 +185,26 @@ pub(crate) fn compact_disk(
     img: &Path,
     disk: &Path,
     progress: &AtomicU64,
+    locale: crate::i18n::Locale,
 ) -> AppResult<CompactResult> {
-    ensure_tools(img, disk)?;
-    let before = run_info(img, disk)?;
+    let tr = crate::i18n::Translator::new(locale);
+    let task_err = |key: &str, value: String| {
+        AppError::Task(tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                "error",
+                crate::i18n::owned_arg(value),
+            )])),
+        ))
+    };
+    ensure_tools(img, disk, &tr)?;
+    let before = run_info(img, disk, &tr)?;
     let free = reims_platform::free_bytes_at(
         disk.parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(disk),
     );
-    ensure_compactable(&before, free).map_err(AppError::Invalid)?;
+    ensure_compactable(&before, free, &tr).map_err(AppError::Invalid)?;
 
     let tmp = sibling(disk, "compact.tmp");
     let bak = sibling(disk, "compact.bak");
@@ -176,11 +219,11 @@ pub(crate) fn compact_disk(
         .stderr(Stdio::piped());
     let mut child = convert
         .spawn()
-        .map_err(|error| AppError::Task(format!("cannot run qemu-img convert: {error}")))?;
+        .map_err(|error| task_err("disk-convert-run", error.to_string()))?;
     let mut stdout = child
         .stdout
         .take()
-        .ok_or_else(|| AppError::Task(String::from("qemu-img convert gave no stdout pipe")))?;
+        .ok_or_else(|| AppError::Task(tr.format("disk-convert-no-pipe")))?;
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0_u8; 4096];
     loop {
@@ -195,9 +238,7 @@ pub(crate) fn compact_disk(
             Err(error) => {
                 let _ = child.kill();
                 let _ = std::fs::remove_file(&tmp);
-                return Err(AppError::Task(format!(
-                    "qemu-img convert output failed: {error}"
-                )));
+                return Err(task_err("disk-convert-output", error.to_string()));
             }
         }
     }
@@ -207,17 +248,21 @@ pub(crate) fn compact_disk(
     }
     let status = child
         .wait()
-        .map_err(|error| AppError::Task(format!("qemu-img convert failed: {error}")))?;
+        .map_err(|error| task_err("disk-convert-wait", error.to_string()))?;
     if !status.success() {
         let _ = std::fs::remove_file(&tmp);
         let detail = stderr_text.trim();
-        return Err(AppError::Task(format!(
-            "qemu-img convert (compact) failed: {}",
-            if detail.is_empty() {
-                format!("exit status {status}")
-            } else {
-                detail.to_owned()
-            }
+        let detail = if detail.is_empty() {
+            format!("exit status {status}")
+        } else {
+            detail.to_owned()
+        };
+        return Err(AppError::Task(tr.format_args(
+            "disk-convert-failed",
+            Some(&crate::i18n::make_args([(
+                "detail",
+                crate::i18n::owned_arg(detail),
+            )])),
         )));
     }
     progress.store(1000, Ordering::Relaxed);
@@ -228,30 +273,31 @@ pub(crate) fn compact_disk(
         .args(["check", "-q"])
         .arg(&tmp)
         .output()
-        .map_err(|error| AppError::Task(format!("cannot run qemu-img check: {error}")))?;
+        .map_err(|error| task_err("disk-check-run", error.to_string()))?;
     if !checked.status.success() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(AppError::Task(format!(
-            "compacted image failed its integrity check: {}",
-            output::combined(&checked).trim()
+        return Err(AppError::Task(tr.format_args(
+            "disk-check-failed",
+            Some(&crate::i18n::make_args([(
+                "detail",
+                crate::i18n::owned_arg(output::combined(&checked).trim().to_owned()),
+            )])),
         )));
     }
 
-    std::fs::rename(disk, &bak)
-        .map_err(|error| AppError::Task(format!("cannot set the original disk aside: {error}")))?;
+    std::fs::rename(disk, &bak).map_err(|error| task_err("disk-aside", error.to_string()))?;
     if let Err(error) = std::fs::rename(&tmp, disk) {
         // Roll the original back so the VM is never left without its disk.
         let _ = std::fs::rename(&bak, disk);
-        return Err(AppError::Task(format!(
-            "cannot install the compacted disk: {error}"
-        )));
+        return Err(task_err("disk-install", error.to_string()));
     }
     // The backup is redundant once the new image is in place; leaving it
     // behind would waste exactly the space compaction just reclaimed, but a
     // failed removal must not fail a successful compaction.
     let _ = std::fs::remove_file(&bak);
 
-    let after_bytes = run_info(img, disk).map_or(before.actual_bytes, |after| after.actual_bytes);
+    let after_bytes =
+        run_info(img, disk, &tr).map_or(before.actual_bytes, |after| after.actual_bytes);
     Ok(CompactResult {
         before_bytes: before.actual_bytes,
         after_bytes,
@@ -346,11 +392,14 @@ mod tests {
 
     #[test]
     fn compaction_refuses_overlays_snapshots_and_low_space() {
-        assert!(ensure_compactable(&info("raw", None, 0), None).is_err());
-        assert!(ensure_compactable(&info("qcow2", Some("base"), 0), None).is_err());
-        assert!(ensure_compactable(&info("qcow2", None, 2), None).is_err());
-        assert!(ensure_compactable(&info("qcow2", None, 0), Some(1024)).is_err());
-        assert!(ensure_compactable(&info("qcow2", None, 0), None).is_ok());
-        assert!(ensure_compactable(&info("qcow2", None, 0), Some(64 * 1024 * 1024 * 1024)).is_ok());
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        assert!(ensure_compactable(&info("raw", None, 0), None, &tr).is_err());
+        assert!(ensure_compactable(&info("qcow2", Some("base"), 0), None, &tr).is_err());
+        assert!(ensure_compactable(&info("qcow2", None, 2), None, &tr).is_err());
+        assert!(ensure_compactable(&info("qcow2", None, 0), Some(1024), &tr).is_err());
+        assert!(ensure_compactable(&info("qcow2", None, 0), None, &tr).is_ok());
+        assert!(
+            ensure_compactable(&info("qcow2", None, 0), Some(64 * 1024 * 1024 * 1024), &tr).is_ok()
+        );
     }
 }

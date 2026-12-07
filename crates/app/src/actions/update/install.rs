@@ -25,8 +25,13 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
                 if let Err(error) = std::fs::remove_file(&path)
                     && error.kind() != std::io::ErrorKind::NotFound
                 {
-                    studio.status =
-                        Notice::error(format!("Could not remove the old installer: {error}"));
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-remove-installer-failed",
+                        &crate::i18n::make_args([(
+                            "error",
+                            crate::i18n::owned_arg(error.to_string()),
+                        )]),
+                    ));
                     return Task::none();
                 }
             }
@@ -46,22 +51,28 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
                 Ok(()) => {
                     studio.installer.state = InstallerState::Ready;
                     studio.pending_action = Some(Job::start(ActionKind::Launch));
-                    studio.status = Notice::info("VM registered in reims-ctl; starting it...");
+                    studio.status = Notice::info(studio.locale.tr("act-vm-registered-starting"));
                     studio.toasts.busy(
-                        "Starting VM",
-                        Some(String::from("Registering and launching QEMU")),
+                        studio.locale.tr("act-starting-vm"),
+                        Some(studio.locale.tr("act-registering-launching")),
                     );
                     start_vm_task(studio, true)
                 }
                 Err(error) => {
                     studio.installer.state = InstallerState::Failed(error.clone());
-                    studio.status = Notice::error(format!("Installer failed: {error}"));
-                    studio
-                        .toasts
-                        .push("Installer failed", Some(error.clone()), ToastKind::Error);
-                    studio
-                        .logs
-                        .push(format!("installer preparation failed: {error}"));
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-installer-failed-status",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    ));
+                    studio.toasts.push(
+                        studio.locale.tr("act-installer-failed"),
+                        Some(error.clone()),
+                        ToastKind::Error,
+                    );
+                    studio.logs.push(studio.locale.tr_args(
+                        "act-installer-prep-failed-log",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    ));
                     Task::none()
                 }
             }
@@ -70,7 +81,7 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
         Message::CancelInstall => {
             if studio.engine_install.installing {
                 studio.engine_install.cancel.store(true, Ordering::Relaxed);
-                studio.status = Notice::warning("Cancelling the download...");
+                studio.status = Notice::warning(studio.locale.tr("act-cancelling-download"));
             }
             Task::none()
         }
@@ -83,21 +94,34 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
             match result {
                 Ok(()) => {
                     studio.installed_engine_id = Some(engine_id.clone());
-                    studio.status = Notice::success("Engine downloaded, verified and installed.");
-                    studio.push_log("engine installed");
+                    studio.status =
+                        Notice::success(studio.locale.tr("act-engine-installed-status"));
+                    studio.push_log(studio.locale.tr("act-engine-installed-log"));
                 }
                 Err(error) => {
-                    studio.status = Notice::error(format!("Engine install failed: {error}"));
-                    studio.push_log(format!("engine install failed: {error}"));
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-engine-install-failed",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                    ));
+                    studio.push_log(studio.locale.tr_args(
+                        "act-engine-install-failed-log",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+                    ));
                 }
             }
             let toast = finish_action(studio, ActionKind::Install, outcome);
             if ok {
-                studio
-                    .toasts
-                    .retitle(toast, "Engine installed", Some(engine_id));
+                studio.toasts.retitle(
+                    toast,
+                    studio.locale.tr("act-engine-installed-title"),
+                    Some(engine_id),
+                );
             } else {
-                studio.toasts.retitle(toast, "Engine install failed", None);
+                studio.toasts.retitle(
+                    toast,
+                    studio.locale.tr("act-engine-install-failed-title"),
+                    None,
+                );
             }
             Task::none()
         }

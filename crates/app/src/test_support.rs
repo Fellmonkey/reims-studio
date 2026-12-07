@@ -19,6 +19,10 @@ use crate::boot_from;
 pub(crate) fn boot_with_root(root: &Path) -> Studio {
     let settings = Settings::for_host(HostOs::current());
     let mut studio = boot_from(root.to_path_buf(), settings, None).0;
+    // Tests assert English wording; boot resolves the developer machine's
+    // system language, which would make them locale-dependent. Tests that
+    // exercise localization build translators or set locales explicitly.
+    studio.locale.pin(crate::i18n::Locale::ENGLISH);
     studio.sentinel = root.join("ui_booting.flag");
     let _ = std::fs::write(&studio.sentinel, b"booting");
     studio

@@ -20,6 +20,9 @@ proptest = "1.12.0"
 tempfile = "3.27.0"
 rand = "0.10.0"
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+fluent-bundle = "0.16.0"
+unic-langid = "0.9"
+sys-locale = "0.3.2"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

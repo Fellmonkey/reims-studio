@@ -7,24 +7,27 @@
 
 use std::time::Instant;
 
-use iced::widget::{column, row};
+use iced::widget::{Space, column, container, row, text};
 use iced::{Length, Theme};
 use shadcn_iced::Mode;
 
 use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::widgets::{enum_tabs, field, masonry, wide};
+use crate::ui::widgets::language_picker::{PickerOpts, view as language_picker};
+use crate::ui::widgets::{dropdown_list, dropdown_trigger, enum_tabs, field, masonry, wide};
 use crate::ui::{format, tokens};
 use crate::{Field, Message, Stage, Studio, catalog, selected};
 use reims_platform::Level;
-use shadcn_iced::theme::{BaseColor, Radius};
+use shadcn_iced::theme::{Accent, BaseColor, Radius};
 
 /// Renders the settings screen.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    t::scroll_box(
+    t::scroll_box_dir(
+        studio.locale.rtl(),
         column![masonry(
             wide(studio),
+            studio.locale.rtl(),
             vec![
                 (14.0, appearance(studio, theme)),
                 (5.0, engine_summary(studio, theme)),
@@ -41,125 +44,296 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// Theme choice with icons instead of two text buttons.
 fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let current = match studio.theme.mode {
-        Mode::Light => "Light",
-        Mode::Dark => "Dark",
-    };
+    let current = studio.locale.tr(match studio.theme.mode {
+        Mode::Light => "appearance-mode-light",
+        Mode::Dark => "appearance-mode-dark",
+    });
     t::card_headed(
-        "Preferences",
-        "Appearance",
+        studio.locale.rtl(),
+        studio.locale.tr("settings-appearance-eyebrow"),
+        studio.locale.tr("settings-appearance-title"),
         "ui_settings.toml",
         column![
-            t::muted(
-                theme,
-                "Dark and light use the same shadcn tokens, so the layout never shifts."
-            ),
+            column![
+                t::body(theme, studio.locale.tr("language-title")),
+                language_picker(studio, theme, PickerOpts::SETTINGS),
+            ]
+            .spacing(tokens::GAP_SM),
+            t::divider(),
+            t::muted(theme, studio.locale.tr("appearance-note")),
             row![
                 t::icon_choice(
                     "sun",
-                    "Light theme",
+                    studio.locale.tr("appearance-light"),
                     !studio.theme.follow_system && studio.theme.mode == Mode::Light,
                     Message::SetTheme(Mode::Light),
                 ),
                 t::icon_choice(
                     "moon",
-                    "Dark theme",
+                    studio.locale.tr("appearance-dark"),
                     !studio.theme.follow_system && studio.theme.mode == Mode::Dark,
                     Message::SetTheme(Mode::Dark),
                 ),
                 t::icon_choice(
                     "monitor",
-                    "System theme",
+                    studio.locale.tr("appearance-system"),
                     studio.theme.follow_system,
                     Message::SetThemeSystem,
                 ),
                 t::muted(
                     theme,
-                    if studio.theme.follow_system {
-                        format!("Following your system ({current}).")
-                    } else {
-                        format!("Currently {current}.")
-                    },
-                ),
-            ]
-            .spacing(tokens::GAP_SM)
-            .align_y(iced::Alignment::Center),
-            column![
-                t::muted(theme, "Base color"),
-                enum_tabs(&BASE_LABELS, studio.theme.base, base_at, Message::SetUiBase,),
-            ]
-            .spacing(tokens::GAP_XS),
-            row![
-                t::muted(
-                    theme,
-                    format!(
-                        "Accent: {}",
-                        studio
-                            .theme
-                            .accent
-                            .map_or_else(|| String::from("none"), |accent| accent.to_string())
+                    studio.locale.tr_args(
+                        if studio.theme.follow_system {
+                            "appearance-following"
+                        } else {
+                            "appearance-current"
+                        },
+                        &crate::i18n::make_args([(
+                            "mode",
+                            crate::i18n::owned_arg(current.clone())
+                        )]),
                     ),
                 ),
-                t::secondary("Cycle accent", Message::CycleUiAccent),
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center),
+            color_columns(studio, theme),
             column![
-                t::muted(theme, "Corner radius"),
+                t::muted(theme, studio.locale.tr("appearance-radius")),
                 enum_tabs(
-                    &RADIUS_LABELS,
+                    crate::ui::widgets::labels_vec(&RADIUS_LABELS),
                     studio.theme.radius,
                     radius_at,
                     Message::SetUiRadius,
                 ),
             ]
             .spacing(tokens::GAP_XS),
-            row![
-                t::muted(theme, "Check for updates automatically"),
-                t::secondary(
-                    if studio.update.autoupdate {
-                        "On"
-                    } else {
-                        "Off"
-                    },
-                    Message::SetAutoUpdate(!studio.update.autoupdate),
-                ),
-                t::muted(
-                    theme,
-                    "From GitHub releases; installing restarts the launcher."
-                ),
-            ]
-            .spacing(tokens::GAP_SM)
-            .align_y(iced::Alignment::Center)
-            .wrap(),
-            row![
-                t::muted(theme, "Minimize to tray when the window closes"),
-                t::secondary(
-                    if studio.tray.minimize { "On" } else { "Off" },
-                    Message::SetTrayMinimize(!studio.tray.minimize),
-                ),
-                t::muted(
-                    theme,
-                    "Closing the window keeps the launcher running in the system tray."
-                ),
-            ]
-            .spacing(tokens::GAP_SM)
-            .align_y(iced::Alignment::Center)
-            .wrap(),
+            toggle_row(
+                studio,
+                theme,
+                "appearance-autoupdate",
+                studio.update.autoupdate,
+                Message::SetAutoUpdate(!studio.update.autoupdate),
+                "appearance-autoupdate-note",
+            ),
+            toggle_row(
+                studio,
+                theme,
+                "appearance-tray",
+                studio.tray.minimize,
+                Message::SetTrayMinimize(!studio.tray.minimize),
+                "appearance-tray-note",
+            ),
         ]
         .spacing(tokens::GAP_MD)
         .into(),
     )
 }
 
-/// Base color tab labels, in [`BaseColor::ALL`] order.
-const BASE_LABELS: [&str; BaseColor::ALL.len()] = [
-    "Neutral", "Stone", "Zinc", "Mauve", "Olive", "Mist", "Taupe",
-];
+/// One labelled on/off setting: label + toggle button on one line, the
+/// explanatory note wrapped underneath (a single row overflowed in RTL).
+fn toggle_row<'a>(
+    studio: &'a Studio,
+    theme: &'a Theme,
+    label_key: &'static str,
+    on: bool,
+    message: Message,
+    note_key: &'static str,
+) -> Ui<'a> {
+    let rtl = studio.locale.rtl();
+    // Shrink-wrapped label: a Fill label here swallowed the row width and
+    // its right-aligned Arabic text rendered past the card edge.
+    let label: Ui<'a> = text(studio.locale.tr(label_key))
+        .size(13.0)
+        .color(shadcn_iced::tokens(theme).palette.muted_foreground)
+        .into();
+    let button: Ui<'a> = t::secondary(
+        studio.locale.tr(if on {
+            "appearance-on"
+        } else {
+            "appearance-off"
+        }),
+        message,
+    );
+    let items = if rtl {
+        vec![button, Space::new().width(Length::Fill).into(), label]
+    } else {
+        vec![label, button]
+    };
+    column![
+        row(items)
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center),
+        t::muted(theme, studio.locale.tr(note_key)),
+    ]
+    .spacing(tokens::GAP_XS)
+    .into()
+}
 
-/// Maps a base-color tab index back to its value.
-fn base_at(index: usize) -> BaseColor {
-    BaseColor::ALL.get(index).copied().unwrap_or_default()
+/// Base color and accent dropdowns side by side (each collapses to a
+/// trigger when closed, so the card stays compact).
+fn color_columns<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let base_col: Ui<'a> = container(base_dropdown(studio, theme))
+        .width(Length::FillPortion(1))
+        .into();
+    let accent_col: Ui<'a> = container(accent_dropdown(studio, theme))
+        .width(Length::FillPortion(1))
+        .into();
+    let items = if studio.locale.rtl() {
+        vec![accent_col, base_col]
+    } else {
+        vec![base_col, accent_col]
+    };
+    row(items).spacing(tokens::GAP_LG).into()
+}
+
+/// Representative color of a base preset: its muted tint. The palette
+/// background is near-black in dark mode for every base, which made all
+/// swatches look identical; the muted surface carries the warm/cool hue
+/// that actually distinguishes the presets.
+fn base_color_of(studio: &Studio, base: BaseColor) -> iced::Color {
+    base.palette(studio.theme.mode).muted
+}
+
+/// Primary color of a preset accent over the current base, from a
+/// throwaway theme built for the swatch.
+fn accent_color_of(studio: &Studio, accent: Accent) -> iced::Color {
+    let prefs = crate::ui::UiPrefs {
+        mode: studio.theme.mode,
+        base: studio.theme.base,
+        accent: Some(accent),
+        ..crate::ui::UiPrefs::default()
+    };
+    let theme = crate::ui::theme_for(&prefs);
+    shadcn_iced::tokens(&theme).palette.primary
+}
+
+/// One selectable color row: swatch, name, and a check when selected.
+fn color_row<'a>(
+    theme: &'a Theme,
+    rtl: bool,
+    color: iced::Color,
+    label: String,
+    selected: bool,
+    on_pick: Message,
+) -> Ui<'a> {
+    let swatch_el: Ui<'a> = t::swatch(theme, color, 16.0);
+    let name_el: Ui<'a> = text(label).size(13.0).into();
+    let filler: Ui<'a> = Space::new().width(Length::Fill).into();
+    let check_el: Ui<'a> = if selected {
+        text("✓").size(13.0).into()
+    } else {
+        Space::new().width(Length::Fixed(16.0)).into()
+    };
+    let items = if rtl {
+        vec![check_el, filler, name_el, swatch_el]
+    } else {
+        vec![swatch_el, name_el, filler, check_el]
+    };
+    t::primary_choice_row(
+        theme,
+        selected,
+        row(items)
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .into(),
+        on_pick,
+    )
+}
+
+/// Base color dropdown: trigger shows the current preset's swatch and
+/// name; the expanded list shows every preset the same way.
+fn base_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let rtl = studio.locale.rtl();
+    let open = studio.theme.open_dropdown == Some(crate::state::Dropdown::Base);
+    let trigger = dropdown_trigger(
+        rtl,
+        open,
+        Some(t::swatch(
+            theme,
+            base_color_of(studio, studio.theme.base),
+            16.0,
+        )),
+        studio.theme.base.to_string(),
+        None,
+        Message::ToggleDropdown(crate::state::Dropdown::Base),
+    );
+    let mut items: Vec<Ui<'a>> = vec![
+        t::muted(theme, studio.locale.tr("appearance-base-color")),
+        trigger,
+    ];
+    if open {
+        let rows: Vec<Ui<'a>> = BaseColor::ALL
+            .iter()
+            .map(|base| {
+                color_row(
+                    theme,
+                    rtl,
+                    base_color_of(studio, *base),
+                    base.to_string(),
+                    studio.theme.base == *base,
+                    Message::SetUiBase(*base),
+                )
+            })
+            .collect();
+        items.push(dropdown_list(theme, rows, 260.0));
+    }
+    column(items)
+        .spacing(tokens::GAP_XS)
+        .width(Length::Fill)
+        .into()
+}
+
+/// Accent dropdown: like [`base_dropdown`], plus the `None` entry that
+/// follows the base color (its swatch is the current primary).
+fn accent_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let rtl = studio.locale.rtl();
+    let open = studio.theme.open_dropdown == Some(crate::state::Dropdown::Accent);
+    let current_label = studio.theme.accent.map_or_else(
+        || studio.locale.tr("appearance-accent-none"),
+        |accent| accent.to_string(),
+    );
+    let current_color = studio.theme.accent.map_or_else(
+        || shadcn_iced::tokens(&studio.theme.theme).palette.primary,
+        |accent| accent_color_of(studio, accent),
+    );
+    let trigger = dropdown_trigger(
+        rtl,
+        open,
+        Some(t::swatch(theme, current_color, 16.0)),
+        current_label,
+        None,
+        Message::ToggleDropdown(crate::state::Dropdown::Accent),
+    );
+    let mut items: Vec<Ui<'a>> = vec![
+        t::muted(theme, studio.locale.tr("appearance-accent-label")),
+        trigger,
+    ];
+    if open {
+        let mut rows: Vec<Ui<'a>> = vec![color_row(
+            theme,
+            rtl,
+            shadcn_iced::tokens(&studio.theme.theme).palette.primary,
+            studio.locale.tr("appearance-accent-none"),
+            studio.theme.accent.is_none(),
+            Message::SetUiAccent(None),
+        )];
+        for accent in Accent::ALL {
+            rows.push(color_row(
+                theme,
+                rtl,
+                accent_color_of(studio, *accent),
+                accent.to_string(),
+                studio.theme.accent == Some(*accent),
+                Message::SetUiAccent(Some(*accent)),
+            ));
+        }
+        items.push(dropdown_list(theme, rows, 260.0));
+    }
+    column(items)
+        .spacing(tokens::GAP_XS)
+        .width(Length::Fill)
+        .into()
 }
 
 /// Corner radius tab labels, in [`Radius::ALL`] order.
@@ -172,25 +346,29 @@ fn radius_at(index: usize) -> Radius {
 
 /// One line about the active build; the full browser lives on the Engine page.
 fn engine_summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let line =
-        selected(studio).map_or_else(|| String::from("No engine selected yet."), catalog::line);
+    let tr = &studio.locale;
+    let line = selected(studio).map_or_else(
+        || tr.tr("set-engine-none-line"),
+        |engine| catalog::line(engine, &tr.translator),
+    );
     let active = selected(studio).is_some_and(|engine| {
         crate::catalog::engine_is_installed(&studio.portable_root, engine)
             && studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str())
     });
     t::card_headed(
-        "Engine",
-        "Active build",
-        "Browse and install on the Engine page",
+        studio.locale.rtl(),
+        tr.tr("page-engine"),
+        tr.tr("set-engine-title"),
+        tr.tr("set-engine-meta"),
         column![
             t::body(theme, line),
             row![
                 if active {
-                    t::badge("Ready for the VM", Tone::Success)
+                    t::badge(tr.tr("set-ready-vm"), Tone::Success)
                 } else {
-                    t::badge("Not installed", Tone::Warning)
+                    t::badge(tr.tr("ep-not-installed"), Tone::Warning)
                 },
-                t::secondary("Manage engines", Message::Stage(Stage::Engine)),
+                t::secondary(tr.tr("set-manage-engines"), Message::Stage(Stage::Engine),),
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
@@ -203,16 +381,31 @@ fn engine_summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// Explicit Doctor card: status, last run, counts and one primary action.
 fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let (verdict, verdict_tone) = if studio.doctor.busy {
-        (String::from("Checking this PC…"), Tone::Warning)
+        (tr.tr("doctor-checking"), Tone::Warning)
     } else {
-        format::verdict(studio.doctor.report.as_ref())
+        format::verdict(studio.doctor.report.as_ref(), &tr.translator)
     };
     let counts = studio.doctor.report.as_ref().map_or_else(
-        || String::from("No report yet."),
+        || tr.tr("set-no-report"),
         |report| {
             let (blockers, warnings, passed) = report.counts();
-            format!("{blockers} blockers · {warnings} warnings · {passed} passed")
+            let count = |key: &str, value: usize| {
+                tr.tr_args(
+                    key,
+                    &crate::i18n::make_args([(
+                        "count",
+                        crate::i18n::num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
+                    )]),
+                )
+            };
+            format!(
+                "{} · {} · {}",
+                count("doctor-blockers", blockers),
+                count("doctor-warnings", warnings),
+                count("doctor-passed", passed)
+            )
         },
     );
     let findings: Ui<'a> = match &studio.doctor.report {
@@ -225,14 +418,23 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     .find(|fix| fix.code == finding.code && !fix.done);
                 if let Some(fix) = automatic {
                     Some(
-                        shadcn_iced::button::button(format!("Apply fix: {}", fix.title))
-                            .variant(shadcn_iced::button::Variant::Secondary)
-                            .on_press(Message::ApplyDoctorFix(finding.code.to_string()))
-                            .into(),
+                        shadcn_iced::button::button(tr.tr_args(
+                            "doctor-apply-fix",
+                            &crate::i18n::make_args([(
+                                "title",
+                                crate::i18n::owned_arg(crate::ui::doctor::localized_fix_title(
+                                    fix,
+                                    &tr.translator,
+                                )),
+                            )]),
+                        ))
+                        .variant(shadcn_iced::button::Variant::Secondary)
+                        .on_press(Message::ApplyDoctorFix(finding.code.to_string()))
+                        .into(),
                     )
                 } else if finding.level != Level::Ok {
                     Some(t::secondary(
-                        "How to fix this",
+                        tr.tr("doctor-how-to-fix"),
                         Message::ShowFixHelp(finding.code),
                     ))
                 } else {
@@ -241,25 +443,29 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             };
             // No inner scroll box: the page scrolls, and a Fill-height
             // scroll area inside a grid cell collapses to zero height.
-            crate::ui::doctor::panel(theme, report, &actions)
+            crate::ui::doctor::panel(theme, &studio.locale.translator, report, &actions)
         }
-        None if studio.doctor.busy => t::muted(
-            theme,
-            "Host probes run in the background; the window stays usable.",
-        ),
-        None => t::muted(
-            theme,
-            "Host probes run in the background and report here when they finish.",
-        ),
+        None if studio.doctor.busy => t::muted(theme, tr.tr("set-probes-busy")),
+        None => t::muted(theme, tr.tr("set-probes-pending")),
     };
     t::card_headed(
-        "Diagnostics",
-        "Host checks",
-        "Runs automatically on every launch",
+        studio.locale.rtl(),
+        tr.tr("doctor-eyebrow"),
+        tr.tr("doctor-title"),
+        tr.tr("set-checks-meta"),
         column![
             row![
                 t::badge(verdict, verdict_tone),
-                t::muted(theme, format!("Last run: {}", ago(studio.doctor.ran_at))),
+                t::muted(
+                    theme,
+                    tr.tr_args(
+                        "set-last-run",
+                        &crate::i18n::make_args([(
+                            "when",
+                            crate::i18n::owned_arg(ago(studio.doctor.ran_at, &tr.translator))
+                        )]),
+                    ),
+                ),
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
@@ -267,17 +473,14 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             t::muted(theme, counts),
             row![
                 t::primary_enabled(
-                    if studio.doctor.busy {
-                        "Checking…"
+                    tr.tr(if studio.doctor.busy {
+                        "set-checking"
                     } else {
-                        "Run host checks"
-                    },
+                        "set-run-checks"
+                    }),
                     (!studio.doctor.busy).then_some(Message::RunDoctor),
                 ),
-                t::muted(
-                    theme,
-                    "Blockers are always enforced; warnings are advisory."
-                ),
+                t::muted(theme, tr.tr("set-blockers-note")),
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
@@ -291,12 +494,10 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// Elevated host fixes probed by the last Doctor run.
 fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let mut fix_items: Vec<Ui<'a>> = Vec::new();
     if studio.doctor.fixes.is_empty() {
-        fix_items.push(t::muted(
-            theme,
-            "No host tweaks were proposed by the last check.",
-        ));
+        fix_items.push(t::muted(theme, tr.tr("set-no-tweaks")));
     }
     // "Fix all possible" applies every quick fix (no restart needed) in one
     // queue. It only shows when more than one is pending: a single fix has
@@ -311,13 +512,10 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         fix_items.push(
             row![
                 t::primary_enabled(
-                    "Fix all possible",
+                    tr.tr("set-fix-all"),
                     (!studio.doctor.fix_busy).then_some(Message::ApplyAllFixes),
                 ),
-                t::muted(
-                    theme,
-                    "Applies each quick fix in turn; your OS asks for administrator rights per step.",
-                ),
+                t::muted(theme, tr.tr("set-fix-all-note")),
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
@@ -329,13 +527,16 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         fix_items.push(
             column![
                 row![
-                    t::body(theme, fix.title.clone()),
+                    t::body(
+                        theme,
+                        crate::ui::doctor::localized_fix_title(fix, &tr.translator)
+                    ),
                     t::badge(
-                        if fix.done {
-                            "Applied"
+                        tr.tr(if fix.done {
+                            "set-applied"
                         } else {
-                            "Needs attention"
-                        },
+                            "set-needs-attention"
+                        }),
                         if fix.done {
                             Tone::Success
                         } else {
@@ -344,22 +545,24 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     ),
                 ]
                 .spacing(tokens::GAP_SM),
-                t::muted(theme, fix.detail.clone()),
-                format::maybe(
-                    (!fix.done).then(|| t::secondary(
-                        "Apply with elevation",
-                        Message::ApplyHostFix(index)
-                    ))
+                t::muted(
+                    theme,
+                    crate::ui::doctor::localized_fix_detail(fix, &tr.translator)
                 ),
+                format::maybe((!fix.done).then(|| t::secondary(
+                    tr.tr("set-apply-elevation"),
+                    Message::ApplyHostFix(index)
+                ))),
             ]
             .spacing(tokens::GAP_XS)
             .into(),
         );
     }
     t::card_headed(
-        "Host tuning",
-        "Optional system changes",
-        "Elevation required",
+        studio.locale.rtl(),
+        tr.tr("set-tuning-eyebrow"),
+        tr.tr("set-tuning-title"),
+        tr.tr("set-tuning-meta"),
         t::list_tray(
             theme,
             column(fix_items)
@@ -371,36 +574,38 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// Ports, GPU selection and the rendered command: the advanced form.
 fn ports<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     t::card_headed(
-        "Advanced",
-        "Ports and GPU",
+        studio.locale.rtl(),
+        tr.tr("set-ports-eyebrow"),
+        tr.tr("set-ports-title"),
         "settings.toml",
         column![
             field(
-                "Bridge port",
+                studio.locale.rtl(),
+                tr.tr("set-bridge-port"),
                 &studio.form.bridge_port,
                 crate::constants::DEFAULT_BRIDGE_PORT,
                 |value| Message::Edit(Field::BridgePort, value),
             ),
             field(
-                "QMP port",
+                studio.locale.rtl(),
+                tr.tr("set-qmp-port"),
                 &studio.form.qmp_port,
                 crate::constants::DEFAULT_QMP_PORT,
                 |value| Message::Edit(Field::QmpPort, value),
             ),
             field(
-                "Vulkan GPU",
+                studio.locale.rtl(),
+                tr.tr("set-vulkan-gpu"),
                 &studio.gpu.select,
-                "10de:2204 (blank = host default)",
+                tr.tr("set-gpu-placeholder"),
                 |value| Message::Edit(Field::GpuSelect, value),
             ),
-            t::muted(
-                theme,
-                "Change ports only when another program already owns the default.",
-            ),
+            t::muted(theme, tr.tr("set-ports-note")),
             row![
-                t::primary("Save settings", Message::SaveSettings),
-                t::secondary("Render QEMU command", Message::BuildCommand),
+                t::primary(tr.tr("set-save-settings"), Message::SaveSettings),
+                t::secondary(tr.tr("set-render-command"), Message::BuildCommand),
             ]
             .spacing(tokens::GAP_MD)
             .wrap(),
@@ -412,25 +617,24 @@ fn ports<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// Rare actions, kept together and away from the primary controls.
 fn maintenance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let mut actions = vec![
-        t::secondary("Rerun setup", Message::RerunSetup),
+        t::secondary(tr.tr("set-rerun-setup"), Message::RerunSetup),
         t::secondary(
-            "Open portable folder",
+            tr.tr("about-open-folder"),
             Message::OpenPath(studio.portable_root.display().to_string()),
         ),
     ];
     if cfg!(target_os = "linux") {
-        actions.push(t::secondary("Create arm64 VM", Message::CreateArmVm));
+        actions.push(t::secondary(tr.tr("set-create-arm"), Message::CreateArmVm));
     }
     t::card_headed(
-        "Maintenance",
-        "Setup and folders",
-        "Rarely needed",
+        studio.locale.rtl(),
+        tr.tr("set-maint-eyebrow"),
+        tr.tr("set-maint-title"),
+        tr.tr("set-maint-meta"),
         column![
-            t::muted(
-                theme,
-                "Rerunning setup walks through the wizard again without deleting the VM."
-            ),
+            t::muted(theme, tr.tr("set-maint-body")),
             row(actions).spacing(tokens::GAP_SM).wrap(),
         ]
         .spacing(tokens::GAP_MD)
@@ -439,17 +643,26 @@ fn maintenance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 }
 
 /// Human-readable age of the last completed Doctor run.
-fn ago(instant: Option<Instant>) -> String {
+fn ago(instant: Option<Instant>, tr: &crate::i18n::Translator) -> String {
     let Some(instant) = instant else {
-        return String::from("not run yet");
+        return tr.format("ago-not-run");
     };
     let seconds = instant.elapsed().as_secs();
+    let num = |key: &str, value: u64| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                "n",
+                crate::i18n::num_arg(value),
+            )])),
+        )
+    };
     if seconds < 60 {
-        String::from("just now")
+        tr.format("snap-age-just-now")
     } else if seconds < 3600 {
-        format!("{} min ago", seconds / 60)
+        num("snap-age-min", seconds / 60)
     } else {
-        format!("{} h ago", seconds / 3600)
+        num("snap-age-hours", seconds / 3600)
     }
 }
 
@@ -461,14 +674,21 @@ mod tests {
 
     #[test]
     fn ages_are_readable_and_never_negative() {
-        assert_eq!(ago(None), "not run yet");
-        assert_eq!(ago(Some(Instant::now())), "just now");
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        assert_eq!(ago(None, &tr), "not run yet");
+        assert_eq!(ago(Some(Instant::now()), &tr), "just now");
         assert_eq!(
-            ago(Some(Instant::now() - std::time::Duration::from_secs(125))),
+            ago(
+                Some(Instant::now() - std::time::Duration::from_secs(125)),
+                &tr
+            ),
             "2 min ago"
         );
         assert_eq!(
-            ago(Some(Instant::now() - std::time::Duration::from_secs(7_300))),
+            ago(
+                Some(Instant::now() - std::time::Duration::from_secs(7_300)),
+                &tr
+            ),
             "2 h ago"
         );
     }
@@ -479,6 +699,8 @@ mod tests {
             findings: vec![reims_platform::Finding {
                 code: "gpu",
                 level: Level::Warning,
+                variant: "",
+                params: Vec::new(),
                 message: String::from("warning"),
             }],
             disable_video_decode: false,

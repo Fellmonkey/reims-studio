@@ -22,6 +22,16 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ### Added
 
+- Interface language (i18n): the entire GUI — setup wizard, dashboard,
+  Engine/Settings/About pages, Doctor findings and fixes, fix-help
+  walkthroughs, tray menu, statuses, toasts and launcher logs — renders
+  in English, Russian, Spanish, French, German, Brazilian Portuguese
+  and Arabic (Fluent bundles, English fallback; Arabic gets frame-level
+  RTL mirroring and full CLDR plurals). The welcome step opens with a
+  language picker — the system language is pre-selected and badged,
+  each row greets in its own language — and the choice persists in
+  `ui_settings.toml` (`language = "ru"`), changeable later in Settings.
+  See [docs/I18N.md](docs/I18N.md).
 - Reachable guest services: the wizard can forward the guest's SSH
   (this PC only, 127.0.0.1:2222), file sharing (every host interface,
   port 1445) and Screen Sharing (every interface, port 5900) into the

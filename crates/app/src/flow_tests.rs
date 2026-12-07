@@ -76,10 +76,11 @@ use std::sync::atomic::Ordering;
 #[test]
 fn dropped_files_land_in_the_incoming_folder() {
     let directory = tempfile::tempdir().expect("temp dir");
+    let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
     let source = directory.path().join("note.txt");
     std::fs::write(&source, b"hello drop").expect("source file");
     let share = directory.path().join("share");
-    let summary = crate::copy_dropped_file(&source, &share).expect("copy drop");
+    let summary = crate::copy_dropped_file(&source, &share, &tr).expect("copy drop");
     assert!(summary.contains("1 file"), "{summary}");
     let incoming = share.join("incoming");
     let copied = std::fs::read_dir(&incoming)
@@ -98,10 +99,10 @@ fn dropped_files_land_in_the_incoming_folder() {
     );
 
     // A second drop of the same name never overwrites the first copy.
-    let _ = crate::copy_dropped_file(&source, &share).expect("second copy");
+    let _ = crate::copy_dropped_file(&source, &share, &tr).expect("second copy");
     let count = std::fs::read_dir(&incoming).expect("incoming").count();
     assert_eq!(count, 2);
-    assert!(crate::copy_dropped_file(&directory.path().join("missing.txt"), &share).is_err());
+    assert!(crate::copy_dropped_file(&directory.path().join("missing.txt"), &share, &tr).is_err());
 }
 
 #[test]
@@ -109,7 +110,14 @@ fn a_suspended_vm_offers_resume_and_discard_only() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     studio.suspend.info = Some(suspended_info(&studio));
-    assert_eq!(dashboard::state(&studio).0, "suspended");
+    assert_eq!(
+        dashboard::state(
+            &studio,
+            &crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH)
+        )
+        .0,
+        "suspended"
+    );
     let actions = dashboard::actions(&studio);
     assert!(actions.resume && actions.discard);
     assert!(!actions.start && !actions.stop && !actions.snapshot && !actions.suspend);
@@ -582,7 +590,8 @@ fn finish_setup_refuses_a_failed_installer() {
 #[test]
 fn boot_creates_a_default_settings_file() {
     let directory = tempfile::tempdir().expect("temp dir");
-    let (settings, notice) = bootstrap_settings(directory.path());
+    let english = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+    let (settings, notice) = bootstrap_settings(directory.path(), &english);
     assert!(notice.is_none());
     let path = directory.path().join("settings.toml");
     assert!(path.exists());
@@ -602,6 +611,8 @@ fn doctor_warnings_require_acknowledgement() {
         findings: vec![Finding {
             code: "advisory",
             level: Level::Warning,
+            variant: "",
+            params: Vec::new(),
             message: String::from("advisory finding"),
         }],
         disable_video_decode: false,
@@ -620,9 +631,12 @@ fn doctor_warnings_require_acknowledgement() {
 fn setup_navigation_is_present_on_every_step() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
+    // Pin the locale: boot resolves the developer machine's system
+    // language, and these assertions spell the English labels.
+    studio.locale.set_explicit(crate::i18n::Locale::ENGLISH);
     for step in SetupStep::ALL {
         assert!(
-            !forward_label(step, false).is_empty(),
+            !forward_label(step, false, &studio.locale.translator).is_empty(),
             "missing forward label on {step:?}"
         );
         assert_eq!(
@@ -632,7 +646,7 @@ fn setup_navigation_is_present_on_every_step() {
         );
     }
     assert_eq!(
-        forward_label(SetupStep::Configure, true),
+        forward_label(SetupStep::Configure, true, &studio.locale.translator),
         "Continue to macOS installer"
     );
     studio.stage = Stage::Setup(SetupStep::Engine);
@@ -653,7 +667,10 @@ fn setup_navigation_is_present_on_every_step() {
             result: Ok(()),
         },
     );
-    assert_eq!(forward_label(SetupStep::Engine, false), "Continue");
+    assert_eq!(
+        forward_label(SetupStep::Engine, false, &studio.locale.translator),
+        "Continue"
+    );
     assert!(can_continue(&studio, SetupStep::Engine).0);
 }
 
@@ -1191,6 +1208,8 @@ fn the_acknowledgement_checkbox_follows_the_report_signature() {
         findings: vec![Finding {
             code: "advisory",
             level: Level::Warning,
+            variant: "",
+            params: Vec::new(),
             message: String::from("advisory finding"),
         }],
         disable_video_decode: false,
@@ -1230,6 +1249,8 @@ fn advisory_report() -> PreflightReport {
     report_with(vec![Finding {
         code: "advisory",
         level: Level::Warning,
+        variant: "",
+        params: Vec::new(),
         message: String::from("advisory finding"),
     }])
 }
@@ -1250,6 +1271,8 @@ fn can_continue_matrix() {
         studio.doctor.report = Some(report_with(vec![Finding {
             code: "virtualization",
             level: Level::Blocker,
+            variant: "",
+            params: Vec::new(),
             message: String::from("virtualization is off"),
         }]));
     }
@@ -1448,10 +1471,11 @@ fn can_continue_matrix() {
         // default channel matches the fixture.
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = boot_with_root(directory.path());
+        studio.locale.set_explicit(crate::i18n::Locale::ENGLISH);
         (case.setup)(&mut studio);
         let (allowed, reason) = can_continue(&studio, case.step);
         assert_eq!(
-            (allowed, reason),
+            (allowed, reason.as_str()),
             (case.allowed, case.reason),
             "{}",
             case.name
@@ -1672,6 +1696,7 @@ fn installer_pipeline_converts_dmg_and_reports_progress() {
 
     let done = std::sync::atomic::AtomicU64::new(0);
     let total = std::sync::atomic::AtomicU64::new(0);
+    let english = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
     prepare_installer_sync(InstallerJob {
         util: &util,
         img: &qemu_img,
@@ -1683,6 +1708,7 @@ fn installer_pipeline_converts_dmg_and_reports_progress() {
         vm_dir: &vm_dir,
         done: &done,
         total: &total,
+        tr: &english,
     })
     .expect("installer prepared");
 
@@ -1707,7 +1733,8 @@ fn installer_pipeline_converts_dmg_and_reports_progress() {
         .concat(),
     );
     let mut command = Command::new(&failing);
-    let error = run_with_progress(&mut command, &done, &total).expect_err("error event");
+    let english = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+    let error = run_with_progress(&mut command, &done, &total, &english).expect_err("error event");
     assert!(error.contains("recovery image unavailable"), "{error}");
 }
 
@@ -1777,7 +1804,11 @@ fn kexts_follow_set_toml_order() {
             })
             .collect()
     };
-    let ordered = kexts_in_order(&guest).expect("set.toml order");
+    let ordered = kexts_in_order(
+        &guest,
+        &crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH),
+    )
+    .expect("set.toml order");
     assert_eq!(
         names(ordered),
         ["VirtualSMC.kext", "Lilu.kext", "WhateverGreen.kext"],
@@ -1785,7 +1816,11 @@ fn kexts_follow_set_toml_order() {
     );
 
     std::fs::remove_file(guest.join("set.toml")).expect("drop set.toml");
-    let fallback = kexts_in_order(&guest).expect("alphabetical fallback");
+    let fallback = kexts_in_order(
+        &guest,
+        &crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH),
+    )
+    .expect("alphabetical fallback");
     assert_eq!(
         names(fallback),
         [
@@ -1798,7 +1833,11 @@ fn kexts_follow_set_toml_order() {
     );
 
     assert!(
-        kexts_in_order(&directory.path().join("absent")).is_err(),
+        kexts_in_order(
+            &directory.path().join("absent"),
+            &crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH)
+        )
+        .is_err(),
         "a missing guest folder is an error"
     );
 }

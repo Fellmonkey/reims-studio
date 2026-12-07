@@ -24,7 +24,7 @@ pub(super) fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> 
                 && ran_at.elapsed().as_secs() < DOCTOR_FRESH_SECS
                 && studio.doctor.report.is_some()
             {
-                studio.status = Notice::info("Host checks are fresh; no need to re-run.");
+                studio.status = Notice::info(studio.locale.tr("act-doctor-fresh"));
                 return Task::none();
             }
             run_doctor(studio)
@@ -54,8 +54,17 @@ pub(super) fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> 
                 return Task::none();
             };
             studio.doctor.fix_busy = true;
-            studio.status = Notice::info(format!("Applying {}...", fix.title));
-            apply_fix_task(fix)
+            studio.status = Notice::info(studio.locale.tr_args(
+                "act-applying-fix",
+                &crate::i18n::make_args([(
+                    "title",
+                    crate::i18n::owned_arg(crate::ui::doctor::localized_fix_title(
+                        &fix,
+                        &studio.locale.translator,
+                    )),
+                )]),
+            ));
+            apply_fix_task(fix, &studio.locale.translator)
         }
         Message::ApplyAllFixes => {
             if studio.doctor.fix_busy {
@@ -73,11 +82,11 @@ pub(super) fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> 
                     .fixes
                     .iter()
                     .any(|fix| !fix.done && fix.restart);
-                studio.status = Notice::info(if has_restart {
-                    "All quick fixes are applied; restart-required changes stay manual."
+                studio.status = Notice::info(studio.locale.tr(if has_restart {
+                    "act-fix-queue-restart-left"
                 } else {
-                    "No quick fixes are pending."
-                });
+                    "act-no-quick-fixes"
+                }));
                 return Task::none();
             }
             studio.doctor.fix_all_pending = true;
@@ -85,6 +94,7 @@ pub(super) fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> 
         }
         Message::FixApplied {
             label,
+            code,
             result,
             restart,
         } => {
@@ -93,11 +103,24 @@ pub(super) fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> 
             match result {
                 Ok(output) => {
                     applied = true;
-                    studio.status = Notice::success(format!(
-                        "{label} applied. {}",
-                        if output.is_empty() { "Done." } else { &output }
+                    studio.status = Notice::success(studio.locale.tr_args(
+                        "act-fix-applied-status",
+                        &crate::i18n::make_args([
+                            ("label", crate::i18n::str_arg(&label)),
+                            (
+                                "output",
+                                crate::i18n::owned_arg(if output.is_empty() {
+                                    studio.locale.tr("act-done-word")
+                                } else {
+                                    output.clone()
+                                }),
+                            ),
+                        ]),
                     ));
-                    studio.push_log(format!("host fix applied: {label}"));
+                    studio.push_log(studio.locale.tr_args(
+                        "act-fix-applied-log",
+                        &crate::i18n::make_args([("label", crate::i18n::str_arg(&label))]),
+                    ));
                     if restart {
                         // A restart-required fix ends the quick-fix queue: the
                         // remaining changes need the reboot first.
@@ -106,14 +129,9 @@ pub(super) fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> 
                         studio.bridge.restart_confirm = false;
                         studio
                             .logs
-                            .push("a restart is required for the new setting");
+                            .push(studio.locale.tr("act-restart-required-log"));
                     }
-                    if let Some(fix) = studio
-                        .doctor
-                        .fixes
-                        .iter_mut()
-                        .find(|fix| fix.title == label)
-                    {
+                    if let Some(fix) = studio.doctor.fixes.iter_mut().find(|fix| fix.code == code) {
                         fix.done = true;
                     }
                 }
@@ -127,7 +145,7 @@ pub(super) fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> 
             // A successful fix changes host facts; re-run Doctor so the
             // blocker actually clears instead of requiring a manual click.
             if applied && !restart {
-                studio.status = Notice::info("Fix applied. Re-running host checks...");
+                studio.status = Notice::info(studio.locale.tr("act-fix-rerunning"));
                 return run_doctor(studio);
             }
             Task::none()
@@ -145,14 +163,14 @@ pub(super) fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> 
         }
         Message::RestartHost => {
             if !studio.bridge.restart_pending && !studio.doctor.whpx_pending_reboot {
-                studio.status = Notice::info("No restart is pending.");
+                studio.status = Notice::info(studio.locale.tr("act-no-restart-pending"));
             } else if !studio.bridge.restart_confirm {
                 studio.bridge.restart_confirm = true;
-                studio.status = Notice::warning("Click Restart PC again to confirm the restart.");
+                studio.status = Notice::warning(studio.locale.tr("act-restart-confirm"));
             } else {
                 match host_setup::restart_host(HostOs::current()) {
                     Ok(()) => {
-                        studio.status = Notice::info("Restart requested. The PC will reboot.");
+                        studio.status = Notice::info(studio.locale.tr("act-restart-requested"));
                     }
                     Err(error) => studio.status = Notice::error(error),
                 }
@@ -180,13 +198,19 @@ fn apply_next_quick_fix(studio: &mut Studio) -> Task<Message> {
         .cloned()
     else {
         studio.doctor.fix_all_pending = false;
-        studio.status = Notice::success("All quick fixes applied.");
+        studio.status = Notice::success(studio.locale.tr("act-all-quick-applied"));
         return Task::none();
     };
     studio.doctor.fix_busy = true;
-    studio.status = Notice::info(format!(
-        "Applying {} — your OS will ask for administrator rights.",
-        fix.title
+    studio.status = Notice::info(studio.locale.tr_args(
+        "act-applying-fix-elevation",
+        &crate::i18n::make_args([(
+            "title",
+            crate::i18n::owned_arg(crate::ui::doctor::localized_fix_title(
+                &fix,
+                &studio.locale.translator,
+            )),
+        )]),
     ));
-    apply_fix_task(fix)
+    apply_fix_task(fix, &studio.locale.translator)
 }

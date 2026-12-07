@@ -252,14 +252,12 @@ fn created_label(entry: &serde_json::Value, created_at_unix: i64) -> String {
 /// # Errors
 ///
 /// Returns [`AppError::Invalid`] naming whichever piece is missing.
-pub(crate) fn ensure_tools(img: &Path, disk: &Path) -> AppResult<()> {
+pub(crate) fn ensure_tools(img: &Path, disk: &Path, tr: &crate::i18n::Translator) -> AppResult<()> {
     if !img.is_file() {
-        return Err(AppError::Invalid(String::from(
-            "engine bundle has no qemu-img binary",
-        )));
+        return Err(AppError::Invalid(tr.format("img-no-binary")));
     }
     if !disk.is_file() {
-        return Err(AppError::Invalid(String::from("the VM has no disk.qcow2")));
+        return Err(AppError::Invalid(tr.format("img-no-disk")));
     }
     Ok(())
 }

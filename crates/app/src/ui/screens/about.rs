@@ -16,60 +16,46 @@ use crate::{Message, Studio, selected};
 /// Public project page used by the links card.
 const REPOSITORY: &str = "https://github.com/Fellmonkey/reims-studio";
 
-/// Documentation pages in the repository, as `(label, URL)` pairs.
+/// Documentation pages in the repository, as `(label-key, URL)` pairs.
 const DOC_LINKS: [(&str, &str); 6] = [
     (
-        "Quick start",
+        "about-doc-quick-start",
         "https://github.com/Fellmonkey/reims-studio/blob/main/README.md",
     ),
     (
-        "Architecture",
+        "about-doc-architecture",
         "https://github.com/Fellmonkey/reims-studio/blob/main/docs/ARCHITECTURE.md",
     ),
     (
-        "Engine builds",
+        "about-doc-engine-builds",
         "https://github.com/Fellmonkey/reims-studio/blob/main/docs/ENGINE.md",
     ),
     (
-        "Troubleshooting",
+        "about-doc-troubleshooting",
         "https://github.com/Fellmonkey/reims-studio/blob/main/docs/TROUBLESHOOTING.md",
     ),
     (
-        "UI style",
+        "about-doc-ui-style",
         "https://github.com/Fellmonkey/reims-studio/blob/main/docs/UI_STYLE.md",
     ),
     (
-        "Changelog",
+        "about-doc-changelog",
         "https://github.com/Fellmonkey/reims-studio/blob/main/CHANGELOG.md",
     ),
 ];
 
-/// Feature highlights, as `(badge, description)` pairs.
+/// Feature highlights, as `(label-key, description-key)` pairs.
 const HIGHLIGHTS: [(&str, &str); 5] = [
-    (
-        "VM lifecycle",
-        "Start, stop, suspend and resume through the bundled reims-ctl; the launcher never builds its own QEMU command.",
-    ),
-    (
-        "Snapshots",
-        "Internal disk restore points with a dated table, restore confirmation, and in-place QCOW2 compaction.",
-    ),
-    (
-        "Guest tools",
-        "Bidirectional clipboard sync and a WebDAV shared folder mounted in macOS at ~/ReimsShare; drop files onto this window to send them.",
-    ),
-    (
-        "Diagnostics",
-        "Live QMP screen preview, host checks with guided fixes, and copyable diagnostics for bug reports.",
-    ),
-    (
-        "Portable",
-        "No installer and no registry keys: engines, VMs, settings and caches live in this folder and move with it.",
-    ),
+    ("about-hl-lifecycle", "about-hl-lifecycle-desc"),
+    ("about-hl-snapshots", "about-hl-snapshots-desc"),
+    ("about-hl-guest-tools", "about-hl-guest-tools-desc"),
+    ("about-hl-diagnostics", "about-hl-diagnostics-desc"),
+    ("about-hl-portable", "about-hl-portable-desc"),
 ];
 
 /// Renders the about page.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let root = studio.portable_root.display().to_string();
     let settings = studio
         .portable_root
@@ -77,30 +63,38 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .display()
         .to_string();
     let engine = selected(studio).map_or_else(
-        || String::from("No engine selected"),
+        || tr.tr("about-no-engine"),
         |engine| format!("{} · {}", engine.engine_id, engine.channel),
     );
-    let diagnostics = format!(
-        "Reims Studio {}\nhost: {} ({})\nportable root: {}\nengine: {}\nVM: {}\nRAM: {} MiB · vCPUs: {}\nsuspend capable: {}",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        root,
-        engine,
-        studio.vm_name,
-        studio.form.ram,
-        studio.form.vcpus,
-        if studio.suspend.supported {
-            "yes"
-        } else {
-            "no"
-        },
+    let diagnostics = tr.tr_args(
+        "about-diagnostics",
+        &crate::i18n::make_args([
+            (
+                "version",
+                crate::i18n::owned_arg(env!("CARGO_PKG_VERSION").to_owned()),
+            ),
+            ("host", crate::i18n::str_arg(std::env::consts::OS)),
+            ("arch", crate::i18n::str_arg(std::env::consts::ARCH)),
+            ("root", crate::i18n::str_arg(&root)),
+            ("engine", crate::i18n::str_arg(&engine)),
+            ("vm", crate::i18n::str_arg(&studio.vm_name)),
+            ("ram", crate::i18n::str_arg(&studio.form.ram)),
+            ("vcpus", crate::i18n::str_arg(&studio.form.vcpus)),
+            (
+                "suspend",
+                crate::i18n::owned_arg(tr.tr(if studio.suspend.supported {
+                    "act-yes"
+                } else {
+                    "act-no"
+                })),
+            ),
+        ]),
     );
-    t::scroll_box(
+    t::scroll_box_dir(studio.locale.rtl(),
         column![
-            t::card_headed(
+            t::card_headed(studio.locale.rtl(),
                 "Reims Studio",
-                "macOS on Windows and Linux",
+                tr.tr("about-title"),
                 env!("CARGO_PKG_VERSION"),
                 column![
                     row![
@@ -110,63 +104,66 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     ]
                     .spacing(tokens::GAP_XS)
                     .wrap(),
-                    t::body(
-                        theme,
-                        "A portable launcher for running macOS in QEMU with OpenCore, a guest \
-                         clipboard bridge and a live screen preview. No installer, no registry \
-                         keys: everything lives in the folder next to the executable."
-                    ),
+                    t::body(theme, tr.tr("about-body")),
                 ]
                 .spacing(tokens::GAP_SM)
                 .into(),
             ),
             widgets::masonry(
                 widgets::wide(studio),
-                vec![(9.0, t::card_headed(
-                "Installation",
-                "This portable folder",
-                "paths",
+                studio.locale.rtl(),
+                vec![(9.0, t::card_headed(studio.locale.rtl(),
+                tr.tr("about-install-eyebrow"),
+                tr.tr("about-install-title"),
+                tr.tr("about-meta-paths"),
                 column![
-                    widgets::kv(theme, "Root", root.clone()),
-                    widgets::kv(theme, "Settings", settings),
-                    widgets::kv(theme, "Engine", engine),
-                    widgets::kv(theme, "VM", studio.vm_name.clone()),
                     widgets::kv(
-                        theme,
-                        "VM state",
-                        crate::ui::screens::dashboard::state(studio).0,
+                        theme, studio.locale.rtl(), tr.tr("about-kv-root"), root.clone()),
+                    widgets::kv(
+                        theme, studio.locale.rtl(), tr.tr("about-kv-settings"), settings),
+                    widgets::kv(
+                        theme, studio.locale.rtl(), tr.tr("kv-engine"), engine),
+                    widgets::kv(
+                        theme, studio.locale.rtl(), "VM", studio.vm_name.clone()),
+                    widgets::kv(
+                        theme, studio.locale.rtl(),
+                        tr.tr("about-kv-vm-state"),
+                        crate::ui::screens::dashboard::state(studio, &tr.translator).0,
                     ),
                     widgets::kv(
-                        theme,
-                        "Bridge",
-                        if studio.bridge.healthy {
-                            "healthy"
+                        theme, studio.locale.rtl(),
+                        tr.tr("about-kv-bridge"),
+                        tr.tr(if studio.bridge.healthy {
+                            "about-bridge-healthy"
                         } else if studio.vm.launched {
-                            "unreachable"
+                            "about-bridge-unreachable"
                         } else {
-                            "not running"
-                        },
+                            "about-bridge-not-running"
+                        }),
                     ),
                     widgets::kv(
-                        theme,
-                        "Suspend",
-                        if studio.suspend.supported {
-                            "supported by this engine"
+                        theme, studio.locale.rtl(),
+                        tr.tr("about-kv-suspend"),
+                        tr.tr(if studio.suspend.supported {
+                            "about-suspend-supported"
                         } else {
-                            "not supported by this engine"
-                        },
+                            "about-suspend-not-supported"
+                        }),
                     ),
                     widgets::kv(
-                        theme,
-                        "Theme",
-                        match studio.theme.mode {
-                            shadcn_iced::Mode::Light => String::from("Light"),
-                            shadcn_iced::Mode::Dark => String::from("Dark"),
-                        },
+                        theme, studio.locale.rtl(),
+                        tr.tr("about-kv-theme"),
+                        tr.tr(match studio.theme.mode {
+                            shadcn_iced::Mode::Light => "appearance-mode-light",
+                            shadcn_iced::Mode::Dark => "appearance-mode-dark",
+                        }),
                     ),
                     row![
-                        t::secondary("Open portable folder", Message::OpenPath(root)),
-                        t::secondary("Copy diagnostics", Message::CopyText(diagnostics)),
+                        t::secondary(tr.tr("about-open-folder"), Message::OpenPath(root)),
+                        t::secondary(
+                            tr.tr("about-copy-diagnostics"),
+                            Message::CopyText(diagnostics),
+                        ),
                     ]
                     .spacing(tokens::GAP_SM)
                     .wrap(),
@@ -174,43 +171,72 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .spacing(tokens::GAP_XS)
                 .into(),
             )),
-            (11.0, t::card_headed(
-                "What you can do",
-                "Highlights",
-                "features",
+            (11.0, t::card_headed(studio.locale.rtl(),
+                // "What you can do" eyebrow stays a literal in both bundles' key:
+                tr.tr("about-hl-eyebrow"),
+                tr.tr("about-hl-title"),
+                tr.tr("about-meta-features"),
                 t::list_tray(
                     theme,
                     column(HIGHLIGHTS
                         .iter()
                         .copied()
                         .map(|(label, description)| {
-                            row![
-                                t::badge(label, Tone::Info),
-                                t::body(theme, description),
-                            ]
-                            .spacing(tokens::GAP_SM)
-                            .align_y(iced::Alignment::Center)
-                            .into()
+                            let badge_el: Ui<'a> = t::badge(tr.tr(label), Tone::Info);
+                            if studio.locale.rtl() {
+                                // Badge at the reading-start (right), text
+                                // right-aligned beside it. The right inset
+                                // absorbs the Arabic draw-vs-measure
+                                // overshoot at the tray edge; without the
+                                // explicit alignment the last line of a
+                                // wrapped paragraph hugged the left edge.
+                                let body_text: Ui<'a> = iced::widget::text(tr.tr(description))
+                                    .size(14.0)
+                                    .color(
+                                        shadcn_iced::tokens(theme).palette.foreground,
+                                    )
+                                    .width(Length::Fill)
+                                    .align_x(iced::alignment::Horizontal::Right)
+                                    .into();
+                                let body_el: Ui<'a> = iced::widget::container(body_text)
+                                    .width(Length::Fill)
+                                    .padding(iced::Padding {
+                                        top: 0.0,
+                                        right: 16.0,
+                                        bottom: 0.0,
+                                        left: 0.0,
+                                    })
+                                    .into();
+                                row![body_el, badge_el]
+                                    .spacing(tokens::GAP_SM)
+                                    .align_y(iced::Alignment::Center)
+                                    .into()
+                            } else {
+                                let body_el: Ui<'a> = t::body(theme, tr.tr(description));
+                                row![badge_el, body_el]
+                                    .spacing(tokens::GAP_SM)
+                                    .align_y(iced::Alignment::Center)
+                                    .into()
+                            }
                         })
                         .collect::<Vec<Ui<'a>>>())
                     .spacing(tokens::GAP_SM)
                     .width(Length::Fill),
                 ))),
-            (5.0, t::card_headed(
-                "Documentation",
-                "Guides in this repository",
-                "docs",
+            (5.0, t::card_headed(studio.locale.rtl(),
+                tr.tr("about-docs-eyebrow"),
+                tr.tr("about-docs-title"),
+                tr.tr("about-meta-docs"),
                 column![
-                    t::muted(
-                        theme,
-                        "Quick start, architecture, engine builds and troubleshooting — \
-                         the same pages the other screens link to, in one place."
-                    ),
+                    t::muted(theme, tr.tr("about-docs-body")),
                     row(DOC_LINKS
                         .iter()
                         .copied()
                         .map(|(label, url)| {
-                            t::secondary(label, Message::OpenDoc(String::from(url)))
+                            t::secondary(
+                                tr.tr(label),
+                                Message::OpenDoc(String::from(url)),
+                            )
                         })
                         .collect::<Vec<Ui<'a>>>())
                     .spacing(tokens::GAP_SM)
@@ -219,23 +245,23 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .spacing(tokens::GAP_SM)
                 .into(),
             )),
-            (5.0, t::card_headed(
-                "Project",
-                "Links and support",
+            (5.0, t::card_headed(studio.locale.rtl(),
+                tr.tr("about-project-eyebrow"),
+                tr.tr("about-project-title"),
                 "GitHub",
                 column![
-                    t::muted(
-                        theme,
-                        "Source, release notes and the issue tracker live on GitHub."
-                    ),
+                    t::muted(theme, tr.tr("about-project-body")),
                     row![
-                        t::secondary("Repository", Message::OpenDoc(REPOSITORY.to_owned())),
                         t::secondary(
-                            "Releases",
+                            tr.tr("about-repository"),
+                            Message::OpenDoc(REPOSITORY.to_owned()),
+                        ),
+                        t::secondary(
+                            tr.tr("about-releases"),
                             Message::OpenDoc(format!("{REPOSITORY}/releases")),
                         ),
                         t::secondary(
-                            "Report an issue",
+                            tr.tr("about-report-issue"),
                             Message::OpenDoc(format!("{REPOSITORY}/issues")),
                         ),
                     ]
@@ -245,37 +271,28 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .spacing(tokens::GAP_SM)
                 .into(),
             )),
-            (7.0, t::card_headed(
-                "Credits",
-                "Built on open source",
-                "upstream",
+            (7.0, t::card_headed(studio.locale.rtl(),
+                tr.tr("about-credits-eyebrow"),
+                tr.tr("about-credits-title"),
+                tr.tr("about-meta-upstream"),
                 column![
-                    t::body(
-                        theme,
-                        "iced 0.14 and shadcn-iced for the interface, QEMU for the emulator, \
-                         OpenCore for the boot loader, and the reims-vgpu fork for the virtual GPU."
-                    ),
-                    t::muted(
-                        theme,
-                        "Engines are built by this repository's CI from steelbrain/reims-vgpu \
-                         (guest drivers and GPU) and steelbrain/qemu-reims-vgpu (the patched \
-                         QEMU). The launcher itself never compiles an engine."
-                    ),
+                    t::body(theme, tr.tr("about-credits-body")),
+                    t::muted(theme, tr.tr("about-credits-body2")),
                     row![
                         t::secondary(
-                            "reims-vgpu (drivers)",
+                            tr.tr("about-credit-vgpu"),
                             Message::OpenDoc(
                                 "https://github.com/steelbrain/reims-vgpu".to_owned()
                             ),
                         ),
                         t::secondary(
-                            "qemu-reims-vgpu (QEMU fork)",
+                            tr.tr("about-credit-qemu"),
                             Message::OpenDoc(
                                 "https://github.com/steelbrain/qemu-reims-vgpu".to_owned()
                             ),
                         ),
                         t::secondary(
-                            "Engine pins & build doc",
+                            tr.tr("about-credit-pins"),
                             Message::OpenDoc(
                                 "https://github.com/Fellmonkey/reims-studio/blob/main/docs/ENGINE.md"
                                     .to_owned()
@@ -284,10 +301,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     ]
                     .spacing(tokens::GAP_SM)
                     .wrap(),
-                    t::muted(
-                        theme,
-                        "macOS is a trademark of Apple Inc. Reims Studio ships no Apple software."
-                    ),
+                    t::muted(theme, tr.tr("about-trademark")),
                 ]
                 .spacing(tokens::GAP_SM)
                 .into(),

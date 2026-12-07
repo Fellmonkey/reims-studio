@@ -27,9 +27,9 @@ use crate::run_doctor;
 use crate::start_bridge;
 use crate::state::Load;
 use crate::state::{
-    BridgeUiState, DoctorUiState, EngineInstallState, GpuUiState, InstallerUiState, MetricsState,
-    PreviewState, SnapshotUiState, SuspendUiState, ThemeState, TrayState, UpdateUiState,
-    VmFormState, VmRuntimeState,
+    BridgeUiState, DoctorUiState, EngineInstallState, GpuUiState, InstallerUiState, LocaleState,
+    MetricsState, PreviewState, SnapshotUiState, SuspendUiState, ThemeState, TrayState,
+    UpdateUiState, VmFormState, VmRuntimeState,
 };
 use crate::suspend;
 use crate::tray;
@@ -172,8 +172,24 @@ pub(crate) fn app_icon() -> Result<iced::window::Icon, String> {
 ///
 /// A corrupt file is preserved as `settings.toml.bak` instead of being
 /// silently overwritten, and the caller is told about it.
-pub(crate) fn bootstrap_settings(root: &Path) -> (StudioSettings, Option<Notice>) {
+pub(crate) fn bootstrap_settings(
+    root: &Path,
+    tr: &crate::i18n::Translator,
+) -> (StudioSettings, Option<Notice>) {
     let path = root.join("settings.toml");
+    let arg = |key: &str, value: String| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                if key.contains("backup") {
+                    "path"
+                } else {
+                    "error"
+                },
+                crate::i18n::owned_arg(value),
+            )])),
+        )
+    };
     if path.exists() {
         match load_toml::<StudioSettings>(&path) {
             Ok(settings) => return (settings, None),
@@ -186,16 +202,17 @@ pub(crate) fn bootstrap_settings(root: &Path) -> (StudioSettings, Option<Notice>
                 if let Err(error) = fsutil::write_toml(&path, &settings) {
                     return (
                         settings,
-                        Some(Notice::error(format!(
-                            "settings.toml could not be recreated: {error}"
+                        Some(Notice::error(arg(
+                            "boot-settings-recreated-failed",
+                            error.to_string(),
                         ))),
                     );
                 }
                 return (
                     settings,
-                    Some(Notice::warning(format!(
-                        "settings.toml was invalid; backup kept at {}",
-                        backup.display()
+                    Some(Notice::warning(arg(
+                        "boot-settings-invalid-backup",
+                        backup.display().to_string(),
                     ))),
                 );
             }
@@ -207,8 +224,9 @@ pub(crate) fn bootstrap_settings(root: &Path) -> (StudioSettings, Option<Notice>
     {
         return (
             settings,
-            Some(Notice::error(format!(
-                "portable folder unavailable: {error}"
+            Some(Notice::error(arg(
+                "boot-folder-unavailable",
+                error.to_string(),
             ))),
         );
     }
@@ -216,14 +234,23 @@ pub(crate) fn bootstrap_settings(root: &Path) -> (StudioSettings, Option<Notice>
         Ok(()) => (settings, None),
         Err(error) => (
             settings,
-            Some(Notice::error(format!("settings.toml not written: {error}"))),
+            Some(Notice::error(arg(
+                "boot-settings-not-written",
+                error.to_string(),
+            ))),
         ),
     }
 }
 
 pub(crate) fn boot() -> (Studio, Task<Message>) {
     let root = portable_root();
-    let (settings, notice) = bootstrap_settings(&root);
+    let boot_locale = crate::i18n::resolve(
+        ui::load_ui_prefs(&root).language,
+        crate::i18n::detect_system_tag().as_deref(),
+    )
+    .0;
+    let boot_tr = crate::i18n::Translator::new(boot_locale);
+    let (settings, notice) = bootstrap_settings(&root, &boot_tr);
     let (mut studio, task) = boot_from(root, settings, notice);
     // System tray, created on this (the future event-loop) thread before
     // the window opens. Failure is silent: no tray icon appears, while
@@ -298,14 +325,37 @@ pub(crate) fn boot_from(
     }
     let setup_done = portable_root.join("setup_done.flag").exists();
     let bridge_token = format!("{:032x}", rand::random::<u128>());
+    let prefs = ui::load_ui_prefs(&portable_root);
+    let locale_state = LocaleState::resolve(prefs.language);
     let mut logs = LogBuffer::new(256);
-    logs.push(format!(
-        "Reims Studio started on {}",
-        std::env::var("ICED_BACKEND").unwrap_or_else(|_| String::from("default"))
+    logs.push(locale_state.tr_args(
+        "act-boot-started-log",
+        &crate::i18n::make_args([(
+            "backend",
+            crate::i18n::owned_arg(
+                std::env::var("ICED_BACKEND").unwrap_or_else(|_| String::from("default")),
+            ),
+        )]),
     ));
-    logs.push(format!("engine channel: {}", settings.channel));
+    logs.push(locale_state.tr_args(
+        "act-boot-channel-log",
+        &crate::i18n::make_args([(
+            "channel",
+            crate::i18n::owned_arg(settings.channel.to_string()),
+        )]),
+    ));
+    logs.push(locale_state.tr_args(
+        "act-boot-language-log",
+        &crate::i18n::make_args([
+            ("tag", crate::i18n::str_arg(locale_state.active.tag())),
+            (
+                "system",
+                crate::i18n::str_arg(locale_state.system_tag.as_deref().unwrap_or("unknown")),
+            ),
+        ]),
+    ));
     if settings_notice.is_none() {
-        logs.push("default settings.toml is present");
+        logs.push(locale_state.tr("act-boot-settings-present-log"));
     }
     if let Some(notice) = &settings_notice {
         logs.push(notice.text.clone());
@@ -313,20 +363,33 @@ pub(crate) fn boot_from(
     let (engines, catalog_state, status) =
         match catalog::load_channel(&portable_root, settings.channel) {
             Ok(list) => {
-                logs.push(format!("{} engine build(s) available locally", list.len()));
+                logs.push(locale_state.tr_args(
+                    "act-boot-catalog-count-log",
+                    &crate::i18n::make_args([(
+                        "count",
+                        crate::i18n::num_arg(u64::try_from(list.len()).unwrap_or(u64::MAX)),
+                    )]),
+                ));
                 let state = if list.is_empty() {
                     CatalogState::Empty
                 } else {
                     CatalogState::Cached
                 };
-                (list, state, Notice::info("Local engine catalog loaded."))
+                (
+                    list,
+                    state,
+                    Notice::info(locale_state.tr("act-boot-catalog-loaded")),
+                )
             }
             Err(error) => {
-                logs.push(format!("local catalog unavailable: {error}"));
+                logs.push(locale_state.tr_args(
+                    "act-boot-catalog-unavailable-log",
+                    &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
+                ));
                 (
                     Vec::new(),
                     CatalogState::Empty,
-                    Notice::info("No local catalog yet. Choose an engine to download it."),
+                    Notice::info(locale_state.tr("act-boot-no-catalog")),
                 )
             }
         };
@@ -337,7 +400,6 @@ pub(crate) fn boot_from(
     let installed_engine_id =
         catalog::installed_engine_id(&portable_root, settings.channel, &engines);
     let status = settings_notice.unwrap_or(status);
-    let prefs = ui::load_ui_prefs(&portable_root);
     let mode = prefs.mode;
     let ui_theme = ui::theme_for(&prefs);
     let vm_config = load_vm_config(&portable_root, DEFAULT_VM);
@@ -524,7 +586,9 @@ pub(crate) fn boot_from(
                 radius: prefs.radius,
                 follow_system: prefs.follow_system,
                 viewport_w: 1120.0,
+                open_dropdown: None,
             },
+            locale: locale_state,
             update: UpdateUiState {
                 state: update_check::UpdateState::Idle,
                 card_open: false,

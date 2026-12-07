@@ -34,22 +34,24 @@ pub(crate) enum CtlReplyKind {
 
 impl CtlReplyKind {
     /// Label used in failure messages, e.g. `VM stop failed: ...`.
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Stop => "VM stop",
-            Self::Status => "VM status",
-            Self::ArmCreate => "arm64 VM",
-        }
+    pub(crate) fn label(self, tr: &crate::i18n::Translator) -> String {
+        let key = match self {
+            Self::Stop => "ctl-label-stop",
+            Self::Status => "ctl-label-status",
+            Self::ArmCreate => "ctl-label-arm",
+        };
+        tr.format(key)
     }
 
     /// Label used once the command succeeded; only `stop` differs because it
     /// reads `VM stopped` rather than `VM stop`.
-    pub(crate) const fn success_label(self) -> &'static str {
-        match self {
-            Self::Stop => "VM stopped",
-            Self::Status => "VM status",
-            Self::ArmCreate => "arm64 VM",
-        }
+    pub(crate) fn success_label(self, tr: &crate::i18n::Translator) -> String {
+        let key = match self {
+            Self::Stop => "ctl-success-stop",
+            Self::Status => "ctl-success-status",
+            Self::ArmCreate => "ctl-success-arm",
+        };
+        tr.format(key)
     }
 }
 
@@ -1026,9 +1028,10 @@ mod tests {
 
     #[test]
     fn reply_labels_match_the_previous_status_lines() {
-        assert_eq!(CtlReplyKind::Stop.success_label(), "VM stopped");
-        assert_eq!(CtlReplyKind::Stop.label(), "VM stop");
-        assert_eq!(CtlReplyKind::Status.label(), "VM status");
-        assert_eq!(CtlReplyKind::ArmCreate.label(), "arm64 VM");
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        assert_eq!(CtlReplyKind::Stop.success_label(&tr), "VM stopped");
+        assert_eq!(CtlReplyKind::Stop.label(&tr), "VM stop");
+        assert_eq!(CtlReplyKind::Status.label(&tr), "VM status");
+        assert_eq!(CtlReplyKind::ArmCreate.label(&tr), "arm64 VM");
     }
 }

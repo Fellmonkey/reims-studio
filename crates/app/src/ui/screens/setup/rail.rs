@@ -9,26 +9,26 @@ use shadcn_iced::item::{self, item};
 
 /// Numbered step list, one entry per [`SetupStep`], with the current step
 /// highlighted and the earlier ones marked as done.
-pub(super) fn view<'a>(index: usize) -> Ui<'a> {
+pub(super) fn view<'a>(index: usize, tr: &crate::i18n::Translator) -> Ui<'a> {
     let mut rail: Vec<Ui<'_>> = Vec::new();
-    for (position, title) in SetupStep::TITLES.iter().enumerate() {
+    for (position, step) in SetupStep::ALL.iter().enumerate() {
         let (tone, marker) = if position < index {
             (Tone::Success, String::from("✓"))
         } else if position == index {
-            (Tone::Success, format!("{}", position + 1))
+            (Tone::Success, tr.digits(&format!("{}", position + 1)))
         } else {
-            (Tone::Info, format!("{}", position + 1))
+            (Tone::Info, tr.digits(&format!("{}", position + 1)))
         };
-        let caption = if position < index {
-            "Done"
+        let caption_key = if position < index {
+            "rail-done"
         } else if position == index {
-            "In progress"
+            "rail-in-progress"
         } else {
-            "Pending"
+            "rail-pending"
         };
         rail.push(
-            item(*title)
-                .description(caption)
+            item(step.title(tr))
+                .description(tr.format(caption_key))
                 .media(t::badge(marker, tone))
                 .variant(if position == index {
                     item::Variant::Outline

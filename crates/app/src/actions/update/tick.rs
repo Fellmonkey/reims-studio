@@ -24,8 +24,11 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     let periodic = if crate::needs_fast_tick(studio) { 8 } else { 2 };
     if studio.ticks == TICKS_TO_CLEAR_SENTINEL {
         match std::fs::remove_file(&studio.sentinel) {
-            Ok(()) => studio.push_log("ui_booting.flag cleared after 3s"),
-            Err(error) => studio.push_log(format!("ui_booting.flag not cleared: {error}")),
+            Ok(()) => studio.push_log(studio.locale.tr("act-flag-cleared-log")),
+            Err(error) => studio.push_log(studio.locale.tr_args(
+                "act-flag-not-cleared-log",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
+            )),
         }
     }
     if studio.engine_install.installing {
@@ -47,7 +50,9 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
                 studio.engine_install.total,
             ));
         if let Some(id) = studio.toasts.busy_id() {
-            studio.toasts.describe(id, progress_detail(done, total));
+            studio
+                .toasts
+                .describe(id, progress_detail(done, total, &studio.locale.translator));
         }
     }
     if matches!(studio.installer.state, InstallerState::Downloading(_)) {
@@ -56,7 +61,11 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         if let Some(id) = studio.toasts.busy_id() {
             studio.toasts.describe(
                 id,
-                progress_detail(studio.installer.progress, studio.installer.progress_total),
+                progress_detail(
+                    studio.installer.progress,
+                    studio.installer.progress_total,
+                    &studio.locale.translator,
+                ),
             );
         }
     }
@@ -154,7 +163,7 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         && let Some((port, token)) = bridge_credentials(studio)
     {
         studio.bridge.network_pending = true;
-        tasks.push(guest_network_task(port, token));
+        tasks.push(guest_network_task(port, token, studio.locale.active));
     }
     // Opt-in automatic guest setup: once per boot, a short grace after the
     // start so the desktop is up, and only while the agent has not answered
@@ -202,11 +211,9 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
                     studio.preview.error = None;
                     studio.notify(
                         Tone::Error,
-                        String::from(
-                            "QEMU stopped unexpectedly; the preview keeps the last frame.",
-                        ),
+                        studio.locale.tr("act-qemu-stopped-unexpectedly"),
                     );
-                    studio.push_log("QEMU process is gone; the VM is no longer running");
+                    studio.push_log(studio.locale.tr("act-qemu-gone-log"));
                 }
             }
         }
@@ -284,7 +291,7 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
             studio.vm.started_at = Some(started);
             studio.vm.launch_error = None;
             studio.suspend.info = None;
-            studio.push_log("Adopted the already-running VM");
+            studio.push_log(studio.locale.tr("act-vm-adopted-log"));
             tasks.push(crate::start_bridge(studio));
         }
     }

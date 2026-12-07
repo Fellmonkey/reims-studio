@@ -13,10 +13,10 @@ use crate::{
 /// Starts a catalog refresh for the studio's current channel.
 fn catalog_task(studio: &mut Studio) -> Task<Message> {
     studio.pending_action = Some(Job::start(ActionKind::Catalog));
-    studio.status = Notice::info("Downloading the engine catalog from GitHub...");
+    studio.status = Notice::info(studio.locale.tr("act-catalog-downloading"));
     studio.toasts.busy(
-        "Refreshing engines",
-        Some(String::from("Downloading the release index")),
+        studio.locale.tr("act-refreshing-engines"),
+        Some(studio.locale.tr("act-downloading-index")),
     );
     let root = studio.portable_root.clone();
     let channel = studio.channel;
@@ -54,11 +54,18 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
                     let count = engines.len();
                     studio.engines = engines;
                     studio.catalog_state = CatalogState::Remote;
-                    studio.push_log(format!("catalog refreshed in background: {count} build(s)"));
+                    studio.push_log(studio.locale.tr_args(
+                        "act-catalog-refreshed-log",
+                        &crate::i18n::make_args([(
+                            "count",
+                            crate::i18n::num_arg(u64::try_from(count).unwrap_or(u64::MAX)),
+                        )]),
+                    ));
                 }
                 Err(error) => {
-                    studio.push_log(format!(
-                        "background catalog refresh failed (keeping cache): {error}"
+                    studio.push_log(studio.locale.tr_args(
+                        "act-catalog-refresh-failed-log",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
                     ));
                 }
             }
@@ -73,36 +80,55 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
                 if engine_is_installed(&studio.portable_root, engine) {
                     studio.installed_engine_id = Some(engine.engine_id.clone());
                 }
-                studio.status = Notice::success(format!("Selected engine {}", engine.engine_id));
-                studio
-                    .logs
-                    .push(format!("selected engine {}", engine.engine_id));
+                studio.status = Notice::success(studio.locale.tr_args(
+                    "act-engine-selected",
+                    &crate::i18n::make_args([("id", crate::i18n::str_arg(&engine.engine_id))]),
+                ));
+                studio.logs.push(studio.locale.tr_args(
+                    "act-engine-selected-log",
+                    &crate::i18n::make_args([("id", crate::i18n::str_arg(&engine.engine_id))]),
+                ));
             }
             Task::none()
         }
         Message::ApplyEngine => {
             if vm_is_running(studio) {
-                studio.status = Notice::error("Stop the VM before changing its engine build.");
+                studio.status = Notice::error(studio.locale.tr("act-stop-vm-engine"));
                 return Task::none();
             }
             let Some(engine) = selected(studio).cloned() else {
-                studio.status = Notice::error("Select an engine first.");
+                studio.status = Notice::error(studio.locale.tr("act-select-engine-first"));
                 return Task::none();
             };
             let config = match read_vm_config(&studio.portable_root, &studio.vm_name) {
                 Ok(config) => config,
                 Err(error) => {
-                    studio.status = Notice::error(format!("No VM to update: {error}"));
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-no-vm-to-update",
+                        &crate::i18n::make_args([(
+                            "error",
+                            crate::i18n::owned_arg(error.to_string()),
+                        )]),
+                    ));
                     return Task::none();
                 }
             };
             studio.installed_engine_id = Some(engine.engine_id.clone());
-            match provision_vm(&studio.portable_root, &engine.engine_id, &config) {
+            match provision_vm(
+                &studio.portable_root,
+                &engine.engine_id,
+                &config,
+                studio.locale.active,
+            ) {
                 Ok(()) => {
-                    studio.status = Notice::success(format!("VM now uses {}", engine.engine_id));
-                    studio
-                        .logs
-                        .push(format!("VM reprovisioned with {}", engine.engine_id));
+                    studio.status = Notice::success(studio.locale.tr_args(
+                        "act-vm-now-uses",
+                        &crate::i18n::make_args([("id", crate::i18n::str_arg(&engine.engine_id))]),
+                    ));
+                    studio.logs.push(studio.locale.tr_args(
+                        "act-vm-reprovisioned-log",
+                        &crate::i18n::make_args([("id", crate::i18n::str_arg(&engine.engine_id))]),
+                    ));
                 }
                 Err(error) => studio.status = Notice::error(error.to_string()),
             }
@@ -119,8 +145,13 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
                         catalog::preferred_engine_index(&list, &studio.portable_root, channel);
                     studio.engines = list;
                     studio.catalog_state = CatalogState::Cached;
-                    studio.status =
-                        Notice::info(format!("Engine channel: {channel} (local cache)"));
+                    studio.status = Notice::info(studio.locale.tr_args(
+                        "act-channel-cached",
+                        &crate::i18n::make_args([(
+                            "channel",
+                            crate::i18n::owned_arg(channel.to_string()),
+                        )]),
+                    ));
                     Task::none()
                 }
                 _ => catalog_task(studio),
@@ -129,7 +160,7 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
         Message::CopyEngineUrl => match selected(studio) {
             Some(engine) => clipboard::write(engine.url.clone()),
             None => {
-                studio.status = Notice::error("Select an engine before copying its URL.");
+                studio.status = Notice::error(studio.locale.tr("act-select-engine-url"));
                 Task::none()
             }
         },
@@ -137,14 +168,20 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
             match selected(studio).and_then(catalog::release_url) {
                 Some(url) => match open_url(&url) {
                     Ok(()) => {
-                        studio.status = Notice::success(format!("Opened release page: {url}"));
+                        studio.status = Notice::success(studio.locale.tr_args(
+                            "act-opened-release",
+                            &crate::i18n::make_args([("url", crate::i18n::owned_arg(url.clone()))]),
+                        ));
                     }
                     Err(error) => {
-                        studio.status = Notice::error(format!("Browser could not start: {error}"));
+                        studio.status = Notice::error(studio.locale.tr_args(
+                            "act-browser-failed",
+                            &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+                        ));
                     }
                 },
                 None => {
-                    studio.status = Notice::error("This engine has no release page URL.");
+                    studio.status = Notice::error(studio.locale.tr("act-no-release-url"));
                 }
             }
             Task::none()

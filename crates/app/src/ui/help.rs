@@ -1,35 +1,38 @@
 //! Step-by-step explanations behind the Doctor's "How to fix this" buttons.
 //!
 //! The texts are data, not code: editing a step or a documentation link is a
-//! change to [`HELP`] only.
+//! change to [`HELP`] (keys) and the bundles it names.
 
 /// One modal explanation, optionally bound to a Doctor finding code.
+///
+/// All wording is Fluent keys (`help-<code>-title` and friends): the
+/// modal renders them in the active locale, while URLs stay data here.
 #[derive(Debug)]
 pub(crate) struct HelpEntry {
     /// Finding code this entry documents; `None` for the generic fallback.
     pub code: Option<&'static str>,
-    /// Modal title.
-    pub title: &'static str,
-    /// One-paragraph explanation.
-    pub description: &'static str,
-    /// Numbered steps, rendered in order.
+    /// Modal title key.
+    pub title_key: &'static str,
+    /// One-paragraph explanation key.
+    pub description_key: &'static str,
+    /// Numbered-step keys, rendered in order.
     pub steps: &'static [&'static str],
-    /// Official documentation links as `(label, url)`.
+    /// Official documentation links as `(label-key, url)`.
     pub docs: &'static [(&'static str, &'static str)],
 }
 
 /// Shown when a finding has no dedicated explanation.
 pub(crate) const GENERIC_HELP: HelpEntry = HelpEntry {
     code: None,
-    title: "How to fix this finding",
-    description: "This check needs a change outside the launcher. Follow the description shown with the finding.",
+    title_key: "help-generic-title",
+    description_key: "help-generic-description",
     steps: &[
-        "Read the finding text above carefully.",
-        "Apply the recommended change on the host.",
-        "Press Re-run checks in Doctor to verify the result.",
+        "help-generic-step-1",
+        "help-generic-step-2",
+        "help-generic-step-3",
     ],
     docs: &[(
-        "Upstream installer scripts",
+        "help-generic-doc-1",
         "https://github.com/steelbrain/reims-vgpu/tree/master/scripts",
     )],
 };
@@ -38,67 +41,70 @@ pub(crate) const GENERIC_HELP: HelpEntry = HelpEntry {
 pub(crate) const HELP: &[HelpEntry] = &[
     HelpEntry {
         code: Some("virtualization"),
-        title: "Enable hardware virtualization",
-        description: "VT-x (Intel) or AMD-V/SVM must be on in the PC firmware. Reims Studio cannot change firmware settings for you.",
+        title_key: "help-virtualization-title",
+        description_key: "help-virtualization-description",
         steps: &[
-            "Save your work, then restart the PC.",
-            "Enter firmware setup with Del, F2, F10 or Esc during the first boot screen.",
-            "Find Advanced / CPU Configuration / Northbridge and enable Intel Virtualization Technology (VT-x) or AMD-V / SVM.",
-            "Save and exit. Let Windows boot normally.",
-            "Open Reims Studio again and press Re-run checks in Doctor.",
+            "help-virtualization-step-1",
+            "help-virtualization-step-2",
+            "help-virtualization-step-3",
+            "help-virtualization-step-4",
+            "help-virtualization-step-5",
         ],
         docs: &[
             (
-                "Microsoft: enable virtualization",
+                "help-virtualization-doc-1",
                 "https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/quick-start/enable-hyper-v",
             ),
             (
-                "Intel: VT-x support article",
+                "help-virtualization-doc-2",
                 "https://www.intel.com/content/www/us/en/support/articles/000005486/processors.html",
             ),
-            ("AMD: AMD-V", "https://www.amd.com/en/support/kb/faq/cpu-vt"),
+            (
+                "help-virtualization-doc-3",
+                "https://www.amd.com/en/support/kb/faq/cpu-vt",
+            ),
         ],
     },
     HelpEntry {
         code: Some("whpx"),
-        title: "Enable Windows Hypervisor Platform",
-        description: "WHPX is the feature Windows uses to run QEMU VMs. The launcher can enable it, but Windows will ask for administrator rights and a restart is required.",
+        title_key: "help-whpx-title",
+        description_key: "help-whpx-description",
         steps: &[
-            "Press Apply fix under this finding.",
-            "Confirm the Windows administrator (UAC) prompt. Reims Studio never elevates silently.",
-            "When the launcher offers Restart PC, click it twice to confirm, or restart Windows yourself.",
-            "After the restart, open Reims Studio and press Re-run checks.",
+            "help-whpx-step-1",
+            "help-whpx-step-2",
+            "help-whpx-step-3",
+            "help-whpx-step-4",
         ],
         docs: &[
             (
-                "Microsoft: WHPX API overview",
+                "help-whpx-doc-1",
                 "https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform",
             ),
             (
-                "Microsoft: enable Hyper-V",
+                "help-whpx-doc-2",
                 "https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/quick-start/enable-hyper-v",
             ),
             (
-                "Upstream install.ps1 (reference)",
+                "help-whpx-doc-3",
                 "https://github.com/steelbrain/reims-vgpu/blob/master/scripts/install.ps1",
             ),
         ],
     },
     HelpEntry {
         code: Some("vulkan"),
-        title: "Install a Vulkan-capable GPU driver",
-        description: "The guest renders through your GPU's Vulkan driver. Without it the VM has nothing to draw on.",
+        title_key: "help-vulkan-title",
+        description_key: "help-vulkan-description",
         steps: &[
-            "Install the latest driver from NVIDIA, AMD or Intel for your GPU.",
-            "Reboot if the installer asks for it.",
-            "Optional: install the Vulkan SDK to get vulkaninfo, which lets Doctor list your GPUs.",
-            "Press Re-run checks in Doctor. A missing vulkaninfo tool alone is no longer an error.",
+            "help-vulkan-step-1",
+            "help-vulkan-step-2",
+            "help-vulkan-step-3",
+            "help-vulkan-step-4",
         ],
         docs: &[
-            ("Khronos: Vulkan SDK", "https://vulkan.lunarg.com/sdk/home"),
-            ("Vulkan hardware database", "https://vulkan.gpuinfo.org/"),
+            ("help-vulkan-doc-1", "https://vulkan.lunarg.com/sdk/home"),
+            ("help-vulkan-doc-2", "https://vulkan.gpuinfo.org/"),
             (
-                "Upstream install-ctl.sh (reference)",
+                "help-vulkan-doc-3",
                 "https://github.com/steelbrain/reims-vgpu/blob/master/scripts/install-ctl.sh",
             ),
         ],
@@ -114,11 +120,10 @@ pub(crate) fn help_for(code: &str) -> &'static HelpEntry {
 
 #[cfg(test)]
 mod tests {
-
     use crate::ui::help::GENERIC_HELP;
-    /// Codes `host_setup` can attach to a fix; they change value freely, so
     use crate::ui::help::HELP;
     use crate::ui::help::help_for;
+    /// Codes `host_setup` can attach to a fix; they change value freely, so
     /// this list is the contract the UI relies on.
     const DOCTOR_FIX_CODES: [&str; 8] = [
         "virtualization",
@@ -159,7 +164,7 @@ mod tests {
         for code in ["kernel", "does-not-exist"] {
             let entry = help_for(code);
             assert_eq!(entry.code, None, "{code} unexpectedly has an entry");
-            assert_eq!(entry.title, GENERIC_HELP.title);
+            assert_eq!(entry.title_key, GENERIC_HELP.title_key);
         }
     }
 
@@ -172,7 +177,7 @@ mod tests {
                 1,
                 "{code} is documented twice"
             );
-            assert!(!entry.title.is_empty() && !entry.description.is_empty());
+            assert!(!entry.title_key.is_empty() && !entry.description_key.is_empty());
         }
     }
 }

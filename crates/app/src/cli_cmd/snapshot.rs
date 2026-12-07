@@ -21,7 +21,7 @@ pub(super) fn snapshot_list_outcome(root: &Path) -> CmdOutcome {
         Ok(paths) => paths,
         Err(error) => return CmdOutcome::fail(error),
     };
-    match crate::snapshot::list_snapshots(&img, &disk) {
+    match crate::snapshot::list_snapshots(&img, &disk, crate::i18n::Locale::ENGLISH) {
         Ok(list) => {
             let mut human = format!(
                 "{} used of {} · {} snapshot(s)\n",
@@ -71,7 +71,9 @@ pub(super) fn snapshot_op_outcome(
 ) -> CmdOutcome {
     // Usage checks (name, --yes) come before touching config/toolchain, so
     // misuse is reported the same way with or without a readable settings
-    // file.
+    // file. CLI output stays English (docs/I18N.md), hence the English
+    // translator for the shared validation/summary wording.
+    let english = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
     let tag = match op {
         crate::snapshot::SnapshotOp::Create => {
             let name = args.first().cloned().unwrap_or_else(|| {
@@ -80,7 +82,7 @@ pub(super) fn snapshot_op_outcome(
                     .map_or(0, |elapsed| elapsed.as_secs());
                 format!("cli-{secs}")
             });
-            match crate::snapshot::validate_snapshot_name(&name) {
+            match crate::snapshot::validate_snapshot_name(&name, &english) {
                 Ok(tag) => tag,
                 Err(error) => return CmdOutcome::fail(error),
             }
@@ -95,7 +97,7 @@ pub(super) fn snapshot_op_outcome(
             let Some(name) = args.first() else {
                 return CmdOutcome::usage("snapshot name required");
             };
-            match crate::snapshot::validate_snapshot_name(name) {
+            match crate::snapshot::validate_snapshot_name(name, &english) {
                 Ok(tag) => tag,
                 Err(error) => return CmdOutcome::fail(error),
             }
@@ -105,7 +107,7 @@ pub(super) fn snapshot_op_outcome(
         Ok(paths) => paths,
         Err(error) => return CmdOutcome::fail(error),
     };
-    match crate::snapshot::run_snapshot_op(&img, &disk, op, &tag) {
+    match crate::snapshot::run_snapshot_op(&img, &disk, op, &tag, crate::i18n::Locale::ENGLISH) {
         Ok(message) => CmdOutcome::ok(json!({ "snapshot": tag, "op": op.verb() }), message),
         Err(error) => CmdOutcome::fail(format!("{error}")),
     }
@@ -117,7 +119,7 @@ pub(super) fn compact_outcome(root: &Path) -> CmdOutcome {
         Err(error) => return CmdOutcome::fail(error),
     };
     let progress = Arc::new(AtomicU64::new(0));
-    match crate::disk::compact_disk(&img, &disk, &progress) {
+    match crate::disk::compact_disk(&img, &disk, &progress, crate::i18n::Locale::ENGLISH) {
         Ok(result) => CmdOutcome::ok(
             json!({
                 "before_bytes": result.before_bytes,
