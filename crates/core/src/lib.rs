@@ -32,9 +32,9 @@ pub mod prelude {
     pub use crate::contracts::IoError;
     pub use crate::contracts::{
         Channel, ContractError, CpuVendor, EngineIndex, EngineManifest, EngineRelease, ForwardBind,
-        ForwardProtocol, GuestForward, HostOs, HostProfile, KeyBinding, KeymapConfig, KeymapPreset,
-        ModTarget, Settings, SignatureCatalog, SmbiosConfig, Validate, VmConfig, is_sha256,
-        load_json, load_toml, parse_json, parse_toml,
+        ForwardProtocol, GraphicsMode, GuestForward, HostOs, HostProfile, KeyBinding, KeymapConfig,
+        KeymapPreset, ModTarget, Settings, SharedFolder, SignatureCatalog, SmbiosConfig, Validate,
+        VmConfig, effective_resolution, is_sha256, load_json, load_toml, parse_json, parse_toml,
     };
     pub use crate::log::LogBuffer;
     pub use crate::units::{MONTH_ABBR, civil_from_days, size};

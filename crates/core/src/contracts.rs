@@ -299,14 +299,23 @@ fn is_hex_id(value: &str, len: usize) -> bool {
     value.len() == len && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// The 8-byte signature every PNG stream starts with, shared by the
+/// platform clipboard reader and the guest bridge so the two spellings
+/// cannot drift.
+pub const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
 /// Returns true when `value` is a safe single path component.
 ///
 /// A safe name is non-empty, at most 255 bytes long, is neither `.` nor `..`,
 /// does not start with `.`, and contains no `/`, `\`, NUL or other control
 /// character. It can be joined onto a directory without escaping it.
 ///
-/// The guest bridge validates uploaded file names with the same policy; keep
-/// its `is_safe_name` helper in sync when this changes.
+/// This is the *permissive* policy (unicode and internal spaces allowed):
+/// the guest bridge's `/files/` portal uses it directly. Clipboard file
+/// names are stricter (ASCII, 128 bytes, no edge spaces) and live in the
+/// guest bridge as `is_valid_clipboard_name`; shared-folder ids use the
+/// same permissive check here plus the reserved-`share` exclusion in
+/// [`SharedFolder`]'s validation.
 pub fn is_safe_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 255
@@ -1096,6 +1105,68 @@ impl KeymapConfig {
     }
 }
 
+impl GraphicsMode {
+    /// The `--graphics` value `reims-ctl create` understands for this mode.
+    ///
+    /// `Lavapipe` has no such value: it is a launcher-side diagnostic render
+    /// (driver isolation for the `--check` path), so registration leaves the
+    /// tool's default graphics in place and returns `None`.
+    #[must_use]
+    pub fn ctl_value(self) -> Option<&'static str> {
+        match self {
+            Self::Reims => Some("reims-vgpu"),
+            Self::SvgaSafe => Some("vmware-svga"),
+            Self::Lavapipe => None,
+        }
+    }
+
+    /// Whether the window aspect-ratio lock applies to this mode. The lock is
+    /// a property of the accelerated display device; the safe-mode device
+    /// stretches freely, so asking for a lock there would be a silent no-op.
+    #[must_use]
+    pub fn supports_aspect_lock(self) -> bool {
+        matches!(self, Self::Reims)
+    }
+}
+
+/// One named shared folder exposed to the guest over WebDAV in addition to
+/// the default `share` folder.
+///
+/// `path` is relative to the portable root (the folder may move between
+/// machines), must stay inside it, and is validated as a safe relative path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct SharedFolder {
+    /// Stable identifier used in the guest mount URL (`/davf/<id>/…`).
+    pub id: String,
+    /// Host directory relative to the portable root, e.g. `shared/docs`.
+    pub path: String,
+    /// Whether the guest may write into the folder; read-only folders reject
+    /// PUT/DELETE/MKCOL at the bridge.
+    #[serde(default = "default_true")]
+    pub writable: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Validate for SharedFolder {
+    fn validate(&self) -> Result<(), ContractError> {
+        ContractError::require(
+            is_safe_name(&self.id) && self.id != "share",
+            "shared_folders.id",
+            "must be a safe name other than the reserved default share",
+        )?;
+        ContractError::require(
+            is_safe_relative_path(&self.path),
+            "shared_folders.path",
+            "must be a relative path inside the portable folder",
+        )?;
+        Ok(())
+    }
+}
+
 /// Virtual machine configuration stored in `vm.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -1143,6 +1214,39 @@ pub struct VmConfig {
     /// the host's Ctrl onto the guest's Cmd.
     #[serde(default, skip_serializing_if = "KeymapConfig::is_default")]
     pub keymap: KeymapConfig,
+    /// Keep the guest window at the guest resolution's aspect ratio while it
+    /// is resized. Only meaningful with the accelerated graphics mode
+    /// ([`GraphicsMode::supports_aspect_lock`]); the launcher passes the
+    /// engine's aspect-lock switch when set and additionally snaps the
+    /// window back on hosts whose engine build lacks it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_aspect_ratio: bool,
+    /// Resolve the guest resolution from the target display at every start
+    /// instead of freezing the configured [`Resolution`] into the VM. The
+    /// stored resolution stays as the fallback for headless starts and for
+    /// hosts where no display can be enumerated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_resolution: bool,
+    /// Name of the display `auto_resolution` should target (`None` follows
+    /// the primary display). Ignored unless `auto_resolution` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_display: Option<String>,
+    /// Start with the guest window borderless (no title bar or frame),
+    /// restoring the normal window when the setting is turned off or the VM
+    /// stops. The launcher applies this to the engine window at runtime; it
+    /// never removes the ability to close or move the window by keyboard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub borderless: bool,
+    /// Sync clipboard files and images in both directions, not only text.
+    /// Off by default: file payloads are heavier than text and the guest
+    /// must visibly receive them, so they are never enabled unasked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clipboard_files: bool,
+    /// Additional named shared folders beyond the default `share` folder
+    /// ([`SharedFolder`]). Empty — including files written before this field
+    /// existed — keeps the single-folder behaviour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_folders: Vec<SharedFolder>,
     /// `OpenCore` `ScanPolicy`: `983811` during install, `983299` afterwards.
     pub scan_policy: u32,
 }
@@ -1167,6 +1271,12 @@ impl VmConfig {
             forwards: Vec::new(),
             auto_guest_setup: false,
             keymap: KeymapConfig::default(),
+            lock_aspect_ratio: false,
+            auto_resolution: false,
+            target_display: None,
+            borderless: false,
+            clipboard_files: false,
+            shared_folders: Vec::new(),
             scan_policy: SCAN_POLICY_INSTALL,
         }
     }
@@ -1226,8 +1336,55 @@ impl Validate for VmConfig {
                 "one host port under one protocol may be forwarded only once",
             )?;
         }
+        if let Some(target) = &self.target_display {
+            ContractError::require(
+                !target.trim().is_empty()
+                    && target.len() <= 255
+                    && !target.chars().any(char::is_control),
+                "target_display",
+                "must be a display name or omitted",
+            )?;
+        }
+        for (index, folder) in self.shared_folders.iter().enumerate() {
+            folder.validate()?;
+            let duplicate = self.shared_folders[..index]
+                .iter()
+                .any(|other| other.id == folder.id);
+            ContractError::require(
+                !duplicate,
+                "shared_folders.id",
+                "one folder id may be mounted only once",
+            )?;
+        }
         Ok(())
     }
+}
+
+/// Resolves the effective guest resolution for one start.
+///
+/// With `auto_resolution` off this is the stored resolution. With it on, an
+/// enumerated target display wins; when no display can be enumerated (a
+/// headless host) the stored resolution is the fallback, so the start never
+/// depends on display probing succeeding. Safe-mode graphics are capped at
+/// 1080p either way, matching the stored-config validation.
+#[must_use]
+pub fn effective_resolution(config: &VmConfig, auto: Option<(u32, u32)>) -> Resolution {
+    let resolved = if config.auto_resolution {
+        auto.filter(|size| size.0 > 0 && size.1 > 0)
+            .map_or(config.resolution, |(width, height)| Resolution {
+                width,
+                height,
+            })
+    } else {
+        config.resolution
+    };
+    if config.graphics == GraphicsMode::SvgaSafe {
+        return Resolution {
+            width: resolved.width.min(1920),
+            height: resolved.height.min(1080),
+        };
+    }
+    resolved
 }
 
 /// SMBIOS identity stored in `smbios.toml`.
@@ -1562,6 +1719,89 @@ mod tests {
             KeymapConfig::macos()
         );
         assert!(KeymapConfig::from_preset_name("bogus").is_err());
+    }
+
+    #[test]
+    fn vm_config_display_and_share_fields_default_and_round_trip() {
+        use crate::contracts::{GraphicsMode, SharedFolder, effective_resolution};
+
+        // A config written before these fields existed reads with every
+        // opt-in off, and serializes back without naming them.
+        let plain = VmConfig::new("macos-tahoe");
+        let raw = toml::to_string(&plain).expect("serialize vm config");
+        for absent in [
+            "lock_aspect_ratio",
+            "auto_resolution",
+            "target_display",
+            "borderless",
+            "clipboard_files",
+            "shared_folders",
+        ] {
+            assert!(!raw.contains(absent), "{absent} leaked into {raw}");
+        }
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, plain);
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.lock_aspect_ratio = true;
+        config.auto_resolution = true;
+        config.target_display = Some(String::from("\\\\.\\DISPLAY2"));
+        config.borderless = true;
+        config.clipboard_files = true;
+        config.shared_folders = vec![SharedFolder {
+            id: String::from("docs"),
+            path: String::from("shared/docs"),
+            writable: false,
+        }];
+        config.validate().expect("valid display/share config");
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, config);
+
+        // The reserved default mount and escaping paths are refused.
+        let mut bad = config.clone();
+        bad.shared_folders[0].id = String::from("share");
+        assert!(bad.validate().is_err());
+        bad.shared_folders[0].id = String::from("docs");
+        bad.shared_folders[0].path = String::from("../outside");
+        assert!(bad.validate().is_err());
+        bad.shared_folders[0].path = String::from("C:/abs");
+        assert!(bad.validate().is_err());
+        bad.shared_folders.push(SharedFolder {
+            id: String::from("docs"),
+            path: String::from("shared/other"),
+            writable: true,
+        });
+        bad.shared_folders[0].path = String::from("shared/docs");
+        assert!(bad.validate().is_err());
+
+        // Effective resolution: stored unless auto-sized, capped in safe mode.
+        assert_eq!(
+            effective_resolution(&plain, Some((3840, 2160))),
+            plain.resolution
+        );
+        assert_eq!(
+            effective_resolution(&config, Some((3840, 2160))),
+            Resolution {
+                width: 3840,
+                height: 2160
+            }
+        );
+        assert_eq!(effective_resolution(&config, None), config.resolution);
+        let mut safe = config.clone();
+        safe.graphics = GraphicsMode::SvgaSafe;
+        assert_eq!(
+            effective_resolution(&safe, Some((3840, 2160))),
+            Resolution {
+                width: 1920,
+                height: 1080
+            }
+        );
+        assert_eq!(GraphicsMode::SvgaSafe.ctl_value(), Some("vmware-svga"));
+        assert_eq!(GraphicsMode::Reims.ctl_value(), Some("reims-vgpu"));
+        assert_eq!(GraphicsMode::Lavapipe.ctl_value(), None);
+        assert!(GraphicsMode::Reims.supports_aspect_lock());
+        assert!(!GraphicsMode::SvgaSafe.supports_aspect_lock());
     }
 
     /// Shift targets and whole-chord bindings round-trip; a `[keymap]`
