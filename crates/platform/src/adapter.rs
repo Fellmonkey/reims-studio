@@ -371,6 +371,12 @@ fn environment(spec: &VmSpec, engine: &str) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert(String::from("REIMS_VGPU_LOG"), String::from(ENGINE_LOG));
     env.insert(String::from("REIMS_VGPU_STRICT"), String::from("0"));
+    if spec.vm.lock_aspect_ratio && spec.vm.graphics.supports_aspect_lock() {
+        env.insert(
+            String::from("REIMS_VGPU_WINDOW_LOCK_ASPECT"),
+            String::from("1"),
+        );
+    }
     env.insert(String::from("__GL_SHADER_DISK_CACHE"), String::from("1"));
     env.insert(
         String::from("__GL_SHADER_DISK_CACHE_PATH"),
@@ -649,6 +655,31 @@ mod tests {
             command.env.get("VK_DRIVER_FILES").map(String::as_str),
             Some("/icd/nvidia.json")
         );
+    }
+
+    #[test]
+    fn aspect_lock_env_is_set_only_for_the_accelerated_device() {
+        let adapter = EngineAdapter::for_abi(1).expect("adapter");
+        let mut input = spec(HostOs::Windows, GraphicsMode::Reims);
+        input.vm.lock_aspect_ratio = true;
+        let command = adapter.build(&input).expect("command");
+        assert_eq!(
+            command
+                .env
+                .get("REIMS_VGPU_WINDOW_LOCK_ASPECT")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let mut safe = spec(HostOs::Windows, GraphicsMode::SvgaSafe);
+        safe.vm.lock_aspect_ratio = true;
+        let safe = adapter.build(&safe).expect("safe command");
+        assert!(!safe.env.contains_key("REIMS_VGPU_WINDOW_LOCK_ASPECT"));
+
+        let unlocked = adapter
+            .build(&spec(HostOs::Windows, GraphicsMode::Reims))
+            .expect("unlocked command");
+        assert!(!unlocked.env.contains_key("REIMS_VGPU_WINDOW_LOCK_ASPECT"));
     }
 
     #[test]

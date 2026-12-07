@@ -755,7 +755,7 @@ fn filesystem_check(label: &str) -> Finding {
             "exFAT needs periodic Compact QCOW2 to reclaim space.",
             Vec::new(),
         ),
-        "NTFS" | "EXT4" | "APFS" => {
+        "NTFS" | "EXT4" | "APFS" | "BTRFS" | "XFS" | "ZFS" | "F2FS" => {
             Finding::new("filesystem", Level::Ok, "Filesystem is supported.")
         }
         other => Finding::keyed(
@@ -1048,7 +1048,7 @@ fn gpu_check(selection: GpuSelection) -> Finding {
             "gpu",
             Level::Blocker,
             "blocked-elevation",
-            "Run the launcher without elevation: the loader ignores layers under UAC.",
+            "Run the launcher without elevation: the loader ignores layers in an elevated process.",
             Vec::new(),
         ),
     }
@@ -1159,6 +1159,29 @@ mod tests {
         let report = PreflightDoctor.check(&input);
         assert!(!report.has_blocker());
         assert_eq!(level_of(&report, "filesystem"), Some(Level::Warning));
+
+        // Linux hosts commonly run on filesystems beyond ext4; each is a
+        // first-class Ok (case-insensitive, like the entries above), and
+        // only a genuinely unknown label stays a warning.
+        for filesystem in ["btrfs", "BTRFS", "xfs", "XFS", "zfs", "ZFS", "f2fs", "F2FS"] {
+            // `input` here is the test's local binding, so clone it and
+            // switch the OS instead of calling the helper again.
+            let mut linux = input.clone();
+            linux.host.os = HostOs::Linux;
+            linux.host.filesystem = String::from(filesystem);
+            let report = PreflightDoctor.check(&linux);
+            assert_eq!(
+                level_of(&report, "filesystem"),
+                Some(Level::Ok),
+                "{filesystem}"
+            );
+            assert!(!report.has_blocker(), "{filesystem}");
+        }
+        let mut unknown = input.clone();
+        unknown.host.os = HostOs::Linux;
+        unknown.host.filesystem = String::from("bizarre");
+        let report = PreflightDoctor.check(&unknown);
+        assert_eq!(level_of(&report, "filesystem"), Some(Level::Warning));
     }
 
     #[test]
@@ -1200,6 +1223,19 @@ mod tests {
         let report = PreflightDoctor.check(&input);
         assert_eq!(report.gpu_selection, GpuSelection::BlockedByElevation);
         assert!(report.has_blocker());
+        // The blocked message also fires when a Linux launcher runs as
+        // root, so it names elevation in OS-neutral terms, never UAC.
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == "gpu")
+            .expect("gpu finding");
+        assert!(
+            finding.message.contains("without elevation"),
+            "{}",
+            finding.message
+        );
+        assert!(!finding.message.contains("UAC"), "{}", finding.message);
     }
 
     #[test]

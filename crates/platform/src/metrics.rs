@@ -248,7 +248,10 @@ mod tests {
 
     #[cfg(windows)]
     use super::contains_path;
-    use super::{Volume, pick_volume, process_created_at};
+    use super::{
+        Volume, find_qemu_pid, free_bytes_at, is_qemu_name, pick_volume, process_created_at,
+        qemu_process_is_alive, sample,
+    };
 
     fn volume(mount: &str) -> Volume {
         Volume {
@@ -302,5 +305,75 @@ mod tests {
         let created = process_created_at(std::process::id()).expect("own pid creation time");
         assert!(created <= std::time::SystemTime::now());
         assert!(process_created_at(u32::MAX).is_none());
+    }
+
+    /// Entry-point smoke: a sample of the temp volume carries sane,
+    /// internally consistent fields. No assertion depends on the host
+    /// actually running QEMU or on specific machine sizes.
+    #[test]
+    fn sample_of_temp_dir_is_sane() {
+        let root = std::env::temp_dir();
+        let tracked = root.join(format!(
+            "reims-platform-metrics-sample-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tracked, b"tracked-bytes").expect("tracked fixture");
+        let metrics = sample(&root, Some(&tracked));
+        let _ = std::fs::remove_file(&tracked);
+        assert_eq!(metrics.tracked_file_bytes, 13);
+        assert!(metrics.cpu_usage_percent <= 100);
+        if metrics.total_memory_mib > 0 {
+            assert!(metrics.available_memory_mib <= metrics.total_memory_mib);
+        }
+        if metrics.volume_total_bytes > 0 {
+            assert!(metrics.volume_free_bytes <= metrics.volume_total_bytes);
+            assert!(!metrics.volume_mount.is_empty());
+        }
+        // Missing tracked file and missing root still sample (zeroed
+        // fields), never panic.
+        let missing = sample(&root, Some(&root.join("reims-no-such-tracked-file.bin")));
+        assert_eq!(missing.tracked_file_bytes, 0);
+    }
+
+    #[test]
+    fn free_bytes_at_temp_dir_is_some() {
+        assert!(free_bytes_at(&std::env::temp_dir()).is_some());
+    }
+
+    /// `find_qemu_pid` is a best-effort name scan: with no QEMU running
+    /// it yields `None`, and either way it must simply return.
+    #[test]
+    fn find_qemu_pid_smoke_returns_without_panic() {
+        let _ = find_qemu_pid();
+    }
+
+    /// Liveness is a name-checked lookup: a recycled/dead pid is never
+    /// alive, and this test process is alive exactly when its own name
+    /// carries `qemu` (it normally does not, so the answer is `false`
+    /// for the test binary itself rather than a blanket `true`).
+    #[test]
+    fn qemu_liveness_is_name_checked_and_dead_pids_are_dead() {
+        assert!(!qemu_process_is_alive(u32::MAX));
+        let exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            qemu_process_is_alive(std::process::id()),
+            is_qemu_name(&exe_name),
+            "own process liveness must follow its name ({exe_name})"
+        );
+    }
+
+    #[test]
+    fn qemu_name_matching_covers_system_binaries() {
+        assert!(is_qemu_name("qemu-system-x86_64"));
+        assert!(is_qemu_name("qemu-system-x86_64.exe"));
+        assert!(is_qemu_name("qemu"));
+        assert!(!is_qemu_name("reims-studio"));
+        assert!(!is_qemu_name(""));
     }
 }

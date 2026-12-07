@@ -135,9 +135,15 @@ impl fmt::Display for AffinityMode {
 /// throttling and raises its memory priority. Each step is independent:
 /// a failure reports it but does not mask the others.
 ///
-/// On Linux only the report is produced: the scheduler already prefers the
-/// P-cores via the upstream utilization floor, and there is no per-process
-/// power-throttling knob to clear.
+/// On Linux the affinity plan is applied with `taskset -pac <cpus> <pid>`
+/// (`-a` = all threads of the process, `-c` = cpu-list form; `-p` alone
+/// would set only the main thread — verified against `taskset(1)`/`--help`,
+/// where `-a` is documented as operating on all tasks for the pid). There
+/// is no per-process power-throttling knob to clear on Linux and no
+/// priority change here: affinity only, renice is future work. Each step
+/// is independent and non-fatal, mirroring the Windows arm below: a
+/// missing `taskset`, a dead pid, or a nonzero exit is reported in the
+/// returned lines and placement is left scheduler-managed.
 ///
 /// # Errors
 ///
@@ -172,8 +178,16 @@ pub fn tune_qemu_process(pid: u32, vcpus: usize) -> Result<String, String> {
 
     #[cfg(not(windows))]
     {
-        let _ = pid;
-        lines.push("Linux: scheduler-managed placement, no process tuning".to_owned());
+        lines.push(match plan.mask {
+            Some(mask) => match apply_affinity_taskset(pid, mask) {
+                Ok(()) => format!("affinity applied to pid {pid} via taskset"),
+                Err(error) => format!(
+                    "affinity via taskset failed: {error}; \
+                     Linux: scheduler-managed placement left unchanged"
+                ),
+            },
+            None => "Linux: scheduler-managed placement, no process tuning".to_owned(),
+        });
     }
 
     Ok(lines.join("\n"))
@@ -364,15 +378,17 @@ mod windows_impl {
 
 #[cfg(not(windows))]
 fn probe_unix() -> CpuTopology {
-    // A homogeneous topology: Linux schedules hybrid cores via capacity-aware
-    // EAS/schedutil plus upstream's utilization floor; pinning would fight
-    // the scheduler.
+    let topology = probe_unix_from_sysfs_root(std::path::Path::new("/sys/devices/system/cpu"));
+    if topology.logical_cpus > 0 {
+        return topology;
+    }
+    // Sysfs enumeration found nothing (unreadable `/sys`): keep the old
+    // `/proc/cpuinfo` count so the Doctor still reports a logical CPU
+    // total, with no hybrid information.
     let logical = std::fs::read_to_string("/proc/cpuinfo")
         .map(|text| text.matches("processor").count())
         .unwrap_or(0);
     if logical == 0 {
-        // Unreadable `/proc/cpuinfo` yields the same homogeneous topology as the
-        // fallback the Windows probe uses on failure.
         return CpuTopology::homogeneous_fallback();
     }
     CpuTopology {
@@ -383,6 +399,220 @@ fn probe_unix() -> CpuTopology {
         has_hybrid: false,
         p_mask: None,
         non_lpe_mask: None,
+    }
+}
+
+/// One logical CPU's sysfs readings (Linux probe input).
+#[cfg(not(windows))]
+struct LinuxCpuReading {
+    /// Logical CPU index (`cpuN`); also its bit position in the masks.
+    index: usize,
+    /// `topology/physical_package_id`, or 0 when unreadable.
+    package_id: i64,
+    /// `topology/core_id`; `None` when unreadable (each CPU then counts
+    /// as its own physical core).
+    core_id: Option<i64>,
+    /// `cpufreq/cpuinfo_max_freq` in kHz; `None` when unreadable.
+    max_freq_khz: Option<u64>,
+}
+
+/// Enumerates `cpu[0-9]+` directories under a sysfs CPU root and buckets
+/// them into a topology. A missing/unreadable root yields the homogeneous
+/// fallback, exactly like the Windows probe's failure path.
+#[cfg(not(windows))]
+fn probe_unix_from_sysfs_root(root: &std::path::Path) -> CpuTopology {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return CpuTopology::homogeneous_fallback();
+    };
+    let mut readings: Vec<LinuxCpuReading> = Vec::new();
+    for entry in entries.flatten() {
+        let Some(index) = entry.file_name().to_str().and_then(linux_cpu_index) else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        readings.push(read_linux_cpu_reading(&path, index));
+    }
+    readings.sort_by_key(|reading| reading.index);
+    linux_topology_from_readings(&readings)
+}
+
+/// Parses the `cpuN` suffix of a sysfs CPU directory name. Anything that
+/// is not exactly `cpu` followed by decimal digits (`cpufreq`, `cpuidle`,
+/// `cpuhp`, …) is not a logical CPU.
+#[cfg(not(windows))]
+fn linux_cpu_index(name: &str) -> Option<usize> {
+    let digits = name.strip_prefix("cpu")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Reads one `cpuN` directory: core/package ids from `topology/` and the
+/// maximum frequency from `cpufreq/`. Every file is best-effort — a
+/// missing file (a VM without cpufreq, a container without topology)
+/// leaves that reading `None` instead of failing the probe.
+#[cfg(not(windows))]
+fn read_linux_cpu_reading(dir: &std::path::Path, index: usize) -> LinuxCpuReading {
+    let read_trimmed = |relative: &str| {
+        std::fs::read_to_string(dir.join(relative))
+            .ok()
+            .map(|text| text.trim().to_owned())
+    };
+    LinuxCpuReading {
+        index,
+        package_id: read_trimmed("topology/physical_package_id")
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(0),
+        core_id: read_trimmed("topology/core_id").and_then(|text| text.parse().ok()),
+        max_freq_khz: read_trimmed("cpufreq/cpuinfo_max_freq")
+            .and_then(|text| text.parse().ok())
+            .filter(|freq: &u64| *freq > 0),
+    }
+}
+
+/// Buckets readings into Windows-mirroring tiers by `cpuinfo_max_freq`:
+/// the highest distinct frequency is the P tier, the lowest is LP-E when
+/// three or more distinct frequencies exist, and every frequency in
+/// between is E (the same rule `from_windows_cores` applies to Windows
+/// efficiency classes). Physical-core counts deduplicate SMT siblings
+/// by `(physical_package_id, core_id)`. Masks carry bit `index` per CPU,
+/// truncated to the first 64 logical CPUs — the same group-0 width the
+/// `u64` mask fields have on Windows.
+///
+/// Homogeneous outcomes keep `has_hybrid = false` and no masks (so
+/// `select_safe_affinity` stays `All`), but are derived from the data:
+/// a single distinct frequency, no readable frequency at all, or any CPU
+/// whose frequency is unreadable (its tier cannot be known, so claiming
+/// a hybrid split would be a guess). All cpus then count as P-tier for
+/// the physical-core total, matching the single-tier Windows outcome.
+#[cfg(not(windows))]
+fn linux_topology_from_readings(readings: &[LinuxCpuReading]) -> CpuTopology {
+    if readings.is_empty() {
+        return CpuTopology::homogeneous_fallback();
+    }
+    let logical_cpus = readings.len();
+    let core_key = |reading: &LinuxCpuReading| {
+        (
+            reading.package_id,
+            reading
+                .core_id
+                .unwrap_or_else(|| i64::try_from(reading.index).unwrap_or(i64::MAX)),
+        )
+    };
+    let distinct_freqs: Option<Vec<u64>> = readings
+        .iter()
+        .map(|reading| reading.max_freq_khz)
+        .collect::<Option<Vec<u64>>>()
+        .map(|mut freqs| {
+            freqs.sort_unstable();
+            freqs.reverse();
+            freqs.dedup();
+            freqs
+        });
+    match distinct_freqs {
+        Some(freqs) if freqs.len() >= 2 => {
+            let (highest, lowest) = (freqs[0], freqs[freqs.len() - 1]);
+            let has_three_tiers = freqs.len() >= 3;
+            let mut p_cores: std::collections::HashSet<(i64, i64)> =
+                std::collections::HashSet::new();
+            let mut e_cores: std::collections::HashSet<(i64, i64)> =
+                std::collections::HashSet::new();
+            let mut lpe_cores: std::collections::HashSet<(i64, i64)> =
+                std::collections::HashSet::new();
+            let mut p_mask: u64 = 0;
+            let mut non_lpe_mask: u64 = 0;
+            for reading in readings {
+                // `distinct_freqs` being `Some` means every reading has one.
+                let Some(freq) = reading.max_freq_khz else {
+                    continue;
+                };
+                let bit = (reading.index < 64).then(|| 1u64 << reading.index);
+                if freq == highest {
+                    p_cores.insert(core_key(reading));
+                    if let Some(bit) = bit {
+                        p_mask |= bit;
+                        non_lpe_mask |= bit;
+                    }
+                } else if has_three_tiers && freq == lowest {
+                    lpe_cores.insert(core_key(reading));
+                } else {
+                    e_cores.insert(core_key(reading));
+                    if let Some(bit) = bit {
+                        non_lpe_mask |= bit;
+                    }
+                }
+            }
+            CpuTopology {
+                logical_cpus,
+                p_cores: p_cores.len(),
+                e_cores: e_cores.len(),
+                lpe_cores: lpe_cores.len(),
+                has_hybrid: true,
+                p_mask: (p_mask != 0).then_some(p_mask),
+                non_lpe_mask: (non_lpe_mask != 0).then_some(non_lpe_mask),
+            }
+        }
+        _ => {
+            let p_cores: std::collections::HashSet<(i64, i64)> =
+                readings.iter().map(core_key).collect();
+            CpuTopology {
+                logical_cpus,
+                p_cores: p_cores.len(),
+                e_cores: 0,
+                lpe_cores: 0,
+                has_hybrid: false,
+                p_mask: None,
+                non_lpe_mask: None,
+            }
+        }
+    }
+}
+
+/// Renders a `u64` affinity mask as a `taskset -c` cpu-list (`0,1,3`).
+#[cfg(not(windows))]
+fn mask_cpu_list(mask: u64) -> String {
+    (0..64u32)
+        .filter(|cpu| mask & (1u64 << cpu) != 0)
+        .map(|cpu| cpu.to_string())
+        .collect::<Vec<String>>()
+        .join(",")
+}
+
+/// Applies `mask` to every thread of `pid` via `taskset -pac <list> <pid>`:
+/// `-p` operates on an existing pid, `-a` extends the setting to all of
+/// its tasks (threads) — per `taskset(1)`, `-p` alone would set only the
+/// main thread and QEMU's other threads would escape the pin — and `-c`
+/// takes the mask as a cpu-list, which is the bit list of the `u64` mask
+/// and reads the same in logs. Any failure (no `taskset` on `PATH`, dead
+/// pid, permissions, nonzero exit) is an `Err` for the caller to report;
+/// this module spawns nothing on Windows, where the Win32 arm needs no
+/// subprocess.
+#[cfg(not(windows))]
+fn apply_affinity_taskset(pid: u32, mask: u64) -> Result<(), String> {
+    let cpu_list = mask_cpu_list(mask);
+    if cpu_list.is_empty() {
+        return Err(String::from("empty affinity mask"));
+    }
+    let output = std::process::Command::new("taskset")
+        .args(["-pac", &cpu_list, &pid.to_string()])
+        .output()
+        .map_err(|error| format!("spawn taskset: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        Err(format!(
+            "taskset -pac {cpu_list} {pid} exited {}",
+            output.status
+        ))
+    } else {
+        Err(format!("taskset -pac {cpu_list} {pid} failed: {detail}"))
     }
 }
 
@@ -414,7 +644,11 @@ impl CpuTopology {
         }
     }
 
-    #[cfg(windows)]
+    /// Buckets Windows `RELATION_PROCESSOR_CORE` entries into P/E/LP-E tiers.
+    ///
+    /// Compiled off Windows under `test` too, so the pure bucketing logic is
+    /// unit-tested on every host; only `probe_windows` can feed it at runtime.
+    #[cfg(any(windows, test))]
     fn from_windows_cores(cores: Vec<(u8, u64, u16)>, eff_set: Vec<u8>) -> Self {
         if cores.is_empty() {
             return Self::homogeneous_fallback();
@@ -541,5 +775,295 @@ mod tests {
         };
         assert!(pinned.describe().contains("P-cores"));
         assert!(pinned.describe().contains("0xFF"));
+    }
+
+    /// Smoke: probing the real host must never panic and must stay
+    /// internally consistent. Host counts themselves are not asserted —
+    /// they differ between the dev box, CI, and WSL.
+    #[test]
+    fn probe_never_panics() {
+        let topology = CpuTopology::probe();
+        assert!(!format!("{topology}").is_empty());
+        let plan = topology.select_safe_affinity(4);
+        if topology.logical_cpus > 0 {
+            if let Some(mask) = topology.p_mask {
+                assert!(mask.count_ones() as usize <= topology.logical_cpus);
+            }
+            if let Some(mask) = topology.non_lpe_mask {
+                assert!(mask.count_ones() as usize <= topology.logical_cpus);
+            }
+        }
+        if !topology.has_hybrid {
+            assert_eq!(plan.mode, AffinityMode::All);
+            assert_eq!(plan.mask, None);
+        }
+    }
+
+    /// A dead pid can never be tuned; on Linux that is a reported line,
+    /// not an error — `taskset` is absent/nonzero-tolerant here exactly
+    /// like the Windows per-step failures. The report keeps the
+    /// scheduler-managed wording for the unapplied placement.
+    #[cfg(not(windows))]
+    #[test]
+    fn tune_with_dead_pid_is_ok_and_scheduler_managed_on_linux() {
+        let report = super::tune_qemu_process(u32::MAX, 4).expect("dead-pid tuning is non-fatal");
+        assert!(report.contains("host:"), "{report}");
+        assert!(report.contains("scheduler-managed"), "{report}");
+    }
+
+    /// `(index, package_id, core_id, max_freq_khz)` for one fake CPU.
+    #[cfg(not(windows))]
+    type FakeCpuSpec = (usize, Option<i64>, Option<i64>, Option<u64>);
+
+    #[cfg(not(windows))]
+    fn fake_sysfs_tree(tag: &str, cpus: &[FakeCpuSpec]) -> std::path::PathBuf {
+        // No tempfile dev-dependency in this crate, so the fixture tree
+        // is built by hand under the shared temp dir (the monitors
+        // tests' pattern) and removed by the caller.
+        let root = std::env::temp_dir().join(format!(
+            "reims-platform-cpu-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for &(index, package, core, freq) in cpus {
+            let dir = root.join(format!("cpu{index}"));
+            let topology = dir.join("topology");
+            std::fs::create_dir_all(&topology).expect("topology dir");
+            if let Some(package) = package {
+                std::fs::write(topology.join("physical_package_id"), package.to_string())
+                    .expect("package id");
+            }
+            if let Some(core) = core {
+                std::fs::write(topology.join("core_id"), core.to_string()).expect("core id");
+            }
+            if let Some(freq) = freq {
+                let cpufreq = dir.join("cpufreq");
+                std::fs::create_dir_all(&cpufreq).expect("cpufreq dir");
+                std::fs::write(cpufreq.join("cpuinfo_max_freq"), freq.to_string())
+                    .expect("max freq");
+            }
+        }
+        root
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_two_tier_sysfs_buckets_p_and_e_cores() {
+        // 2 physical P-cores (SMT pairs cpu0/1 and cpu2/3) at 5 GHz and
+        // 4 single-thread E-cores at 3 GHz.
+        let root = fake_sysfs_tree(
+            "two-tier",
+            &[
+                (0, Some(0), Some(0), Some(5_000_000)),
+                (1, Some(0), Some(0), Some(5_000_000)),
+                (2, Some(0), Some(1), Some(5_000_000)),
+                (3, Some(0), Some(1), Some(5_000_000)),
+                (4, Some(0), Some(2), Some(3_000_000)),
+                (5, Some(0), Some(3), Some(3_000_000)),
+                (6, Some(0), Some(4), Some(3_000_000)),
+                (7, Some(0), Some(5), Some(3_000_000)),
+            ],
+        );
+        let topology = super::probe_unix_from_sysfs_root(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(topology.logical_cpus, 8);
+        assert_eq!(topology.p_cores, 2);
+        assert_eq!(topology.e_cores, 4);
+        assert_eq!(topology.lpe_cores, 0);
+        assert!(topology.has_hybrid);
+        assert_eq!(topology.p_mask, Some(0xF));
+        assert_eq!(topology.non_lpe_mask, Some(0xFF));
+        assert_eq!(topology.select_safe_affinity(2).mode, AffinityMode::PCores);
+        // 4 P-threads do not exceed 4 vCPUs, and there is no LP-E tier
+        // to exclude, so the plan stays scheduler-managed.
+        assert_eq!(topology.select_safe_affinity(4).mode, AffinityMode::All);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_three_tier_sysfs_buckets_lpe_cores() {
+        // The two-tier layout plus 2 LP-E cores at 1.5 GHz: the lowest
+        // distinct frequency is LP-E, the middle stays E.
+        let root = fake_sysfs_tree(
+            "three-tier",
+            &[
+                (0, Some(0), Some(0), Some(5_000_000)),
+                (1, Some(0), Some(0), Some(5_000_000)),
+                (2, Some(0), Some(1), Some(5_000_000)),
+                (3, Some(0), Some(1), Some(5_000_000)),
+                (4, Some(0), Some(2), Some(3_000_000)),
+                (5, Some(0), Some(3), Some(3_000_000)),
+                (6, Some(0), Some(4), Some(3_000_000)),
+                (7, Some(0), Some(5), Some(3_000_000)),
+                (8, Some(0), Some(6), Some(1_500_000)),
+                (9, Some(0), Some(7), Some(1_500_000)),
+            ],
+        );
+        let topology = super::probe_unix_from_sysfs_root(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(topology.logical_cpus, 10);
+        assert_eq!(topology.p_cores, 2);
+        assert_eq!(topology.e_cores, 4);
+        assert_eq!(topology.lpe_cores, 2);
+        assert!(topology.has_hybrid);
+        assert_eq!(topology.p_mask, Some(0xF));
+        assert_eq!(topology.non_lpe_mask, Some(0xFF));
+        assert_eq!(topology.select_safe_affinity(2).mode, AffinityMode::PCores);
+        assert_eq!(
+            topology.select_safe_affinity(4),
+            AffinityPlan {
+                mode: AffinityMode::NonLpe,
+                mask: Some(0xFF),
+            }
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_homogeneous_and_hybridless_sysfs_stays_all_p() {
+        // One distinct frequency (and non-CPU sysfs entries that must be
+        // ignored): 2 physical cores behind SMT pairs, all P-tier.
+        let root = fake_sysfs_tree(
+            "homogeneous",
+            &[
+                (0, Some(0), Some(0), Some(4_000_000)),
+                (1, Some(0), Some(0), Some(4_000_000)),
+                (2, Some(0), Some(1), Some(4_000_000)),
+                (3, Some(0), Some(1), Some(4_000_000)),
+            ],
+        );
+        std::fs::create_dir_all(root.join("cpufreq")).expect("cpufreq dir");
+        std::fs::create_dir_all(root.join("cpubogus")).expect("bogus dir");
+        std::fs::write(root.join("isolated"), "0-3").expect("isolated file");
+        let topology = super::probe_unix_from_sysfs_root(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(topology.logical_cpus, 4);
+        assert_eq!(topology.p_cores, 2);
+        assert_eq!(topology.e_cores, 0);
+        assert_eq!(topology.lpe_cores, 0);
+        assert!(!topology.has_hybrid);
+        assert_eq!(topology.p_mask, None);
+        assert_eq!(topology.non_lpe_mask, None);
+        assert_eq!(topology.select_safe_affinity(2).mode, AffinityMode::All);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_sysfs_without_cpufreq_derives_homogeneous() {
+        // The WSL/VM shape: topology files exist, `cpufreq/` does not.
+        // Nothing can be tiered, so the derived topology is homogeneous
+        // with the physical cores counted as P-tier.
+        let root = fake_sysfs_tree(
+            "no-cpufreq",
+            &[
+                (0, Some(0), Some(0), None),
+                (1, Some(0), Some(0), None),
+                (2, Some(0), Some(1), None),
+                (3, Some(0), Some(1), None),
+            ],
+        );
+        let topology = super::probe_unix_from_sysfs_root(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(topology.logical_cpus, 4);
+        assert_eq!(topology.p_cores, 2);
+        assert!(!topology.has_hybrid);
+        assert_eq!(topology.p_mask, None);
+        assert_eq!(topology.non_lpe_mask, None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_partial_cpufreq_is_homogeneous_not_guessed() {
+        // Two readable tiers but cpu4's frequency is unreadable: its
+        // tier is unknowable, so no hybrid split is claimed.
+        let root = fake_sysfs_tree(
+            "partial-freq",
+            &[
+                (0, Some(0), Some(0), Some(5_000_000)),
+                (1, Some(0), Some(0), Some(5_000_000)),
+                (2, Some(0), Some(1), Some(3_000_000)),
+                (3, Some(0), Some(2), Some(3_000_000)),
+                (4, Some(0), Some(3), None),
+            ],
+        );
+        let topology = super::probe_unix_from_sysfs_root(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(topology.logical_cpus, 5);
+        assert_eq!(topology.p_cores, 4);
+        assert!(!topology.has_hybrid);
+        assert_eq!(topology.p_mask, None);
+        assert_eq!(topology.non_lpe_mask, None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_missing_sysfs_root_is_the_homogeneous_fallback() {
+        let missing = std::env::temp_dir().join("reims-platform-no-such-cpu-tree");
+        assert_eq!(
+            super::probe_unix_from_sysfs_root(&missing),
+            CpuTopology::homogeneous_fallback()
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn taskset_cpu_list_renders_mask_bits() {
+        assert_eq!(super::mask_cpu_list(0b1011), "0,1,3");
+        assert_eq!(super::mask_cpu_list(0xF), "0,1,2,3");
+        assert_eq!(super::mask_cpu_list(0), "");
+    }
+
+    #[test]
+    fn windows_core_bucketing_homogeneous_is_all_p() {
+        // One efficiency class: every physical core is P-tier, and a
+        // homogeneous outcome keeps the masks unset like the Linux probe.
+        let topology = CpuTopology::from_windows_cores(vec![(0, 0b11, 0), (0, 0b1100, 0)], vec![0]);
+        assert_eq!(topology.logical_cpus, 4);
+        assert_eq!(topology.p_cores, 2);
+        assert_eq!(topology.e_cores, 0);
+        assert_eq!(topology.lpe_cores, 0);
+        assert!(!topology.has_hybrid);
+        assert_eq!(topology.p_mask, None);
+        assert_eq!(topology.non_lpe_mask, None);
+    }
+
+    #[test]
+    fn windows_core_bucketing_one_e_cluster_is_p_plus_e() {
+        // Two efficiency classes: the highest class is P, the lowest E.
+        let topology =
+            CpuTopology::from_windows_cores(vec![(1, 0b11, 0), (0, 0b1100, 0)], vec![0, 1]);
+        assert_eq!(topology.logical_cpus, 4);
+        assert_eq!(topology.p_cores, 1);
+        assert_eq!(topology.e_cores, 1);
+        assert_eq!(topology.lpe_cores, 0);
+        assert!(topology.has_hybrid);
+        assert_eq!(topology.p_mask, Some(0b11));
+        assert_eq!(topology.non_lpe_mask, Some(0b1111));
+    }
+
+    #[test]
+    fn windows_core_bucketing_three_tiers_separates_lpe() {
+        // Three efficiency classes: highest P, lowest LP-E, middle E; the
+        // non-LP-E mask excludes only the lowest tier. Group 1+ cores are
+        // left to the scheduler and do not affect group-0 counts.
+        let topology = CpuTopology::from_windows_cores(
+            vec![(2, 0b1, 0), (1, 0b10, 0), (0, 0b1100, 0), (2, 0xFF00, 1)],
+            vec![0, 1, 2],
+        );
+        assert_eq!(topology.logical_cpus, 4);
+        assert_eq!(topology.p_cores, 1);
+        assert_eq!(topology.e_cores, 1);
+        assert_eq!(topology.lpe_cores, 1);
+        assert!(topology.has_hybrid);
+        assert_eq!(topology.p_mask, Some(0b1));
+        assert_eq!(topology.non_lpe_mask, Some(0b11));
+    }
+
+    #[test]
+    fn windows_core_bucketing_empty_is_the_documented_default() {
+        assert_eq!(
+            CpuTopology::from_windows_cores(Vec::new(), Vec::new()),
+            CpuTopology::homogeneous_fallback()
+        );
     }
 }
