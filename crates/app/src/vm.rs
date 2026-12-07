@@ -439,7 +439,7 @@ impl VmForm<'_> {
         let mut config = VmConfig::new(self.name.to_owned());
         config.forwards = self.forwards.to_vec();
         config.auto_guest_setup = self.auto_guest_setup;
-        config.keymap = self.keymap;
+        config.keymap = self.keymap.clone();
         config.ram_mib = ram;
         config.vcpus = vcpus;
         config.resolution.width = width
@@ -467,7 +467,7 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         resolution: &studio.form.resolution,
         forwards: &forwards,
         auto_guest_setup: studio.form.auto_guest_setup,
-        keymap: studio.form.keymap,
+        keymap: studio.form.keymap.clone(),
         locale: studio.locale.active,
     }
     .config()
@@ -510,7 +510,7 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
             studio.form.forward_screen_sharing,
         ),
         auto_guest_setup: studio.form.auto_guest_setup,
-        keymap: studio.form.keymap,
+        keymap: studio.form.keymap.clone(),
         engine_id,
         locale: studio.locale.active,
     })
@@ -524,7 +524,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         resolution: &job.resolution,
         forwards: &job.forwards,
         auto_guest_setup: job.auto_guest_setup,
-        keymap: job.keymap,
+        keymap: job.keymap.clone(),
         locale: job.locale,
     }
     .config()?;

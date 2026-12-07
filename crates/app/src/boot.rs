@@ -449,6 +449,17 @@ pub(crate) fn boot_from(
             })
         })
     };
+    // Binding-editor drafts seed from the saved rules so the Settings
+    // card opens showing exactly what `vm.toml` holds.
+    let keymap_binding_drafts: Vec<(String, String)> =
+        vm_config.as_ref().map_or_else(Vec::new, |config| {
+            config
+                .keymap
+                .bindings
+                .iter()
+                .map(|binding| (binding.host.clone(), binding.guest.clone()))
+                .collect()
+        });
     let mut studio = Studio {
         portable_root,
         sentinel,
@@ -487,6 +498,8 @@ pub(crate) fn boot_from(
             forward_screen_sharing: false,
             auto_guest_setup: false,
             keymap: reims_core::prelude::KeymapConfig::default(),
+            keymap_custom_forced: false,
+            keymap_binding_drafts,
             post_install_applied: false,
             vm_created: false,
             modal: None,

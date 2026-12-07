@@ -415,6 +415,15 @@ pub(crate) struct VmFormState {
     /// Per-modifier mapping for host key chords sent to the guest, as
     /// chosen in the wizard (preset) or Settings (per-modifier rows).
     pub(crate) keymap: KeymapConfig,
+    /// Session-only: the user picked the Custom preset tab, so it stays
+    /// selected (and the bindings editors stay the focus) even while the
+    /// keymap still equals a preset. Never persisted — the saved config
+    /// is only modifiers + bindings. cleared by a Raw/Mac preset click.
+    pub(crate) keymap_custom_forced: bool,
+    /// Per-VM binding editor rows `(host, guest)` as typed, including
+    /// not-yet-valid rows; persisted bindings derive from the valid
+    /// rows. Seeded from the saved VM's keymap at boot.
+    pub(crate) keymap_binding_drafts: Vec<(String, String)>,
     pub(crate) post_install_applied: bool,
     /// The VM exists; the user still has to perform the Recovery steps.
     pub(crate) vm_created: bool,
@@ -940,6 +949,8 @@ pub(crate) enum KeyMod {
     Alt,
     /// The Windows/Super key group (also spelled Cmd on the host side).
     Super,
+    /// The Shift key group.
+    Shift,
 }
 
 /// Messages produced by widgets and subscriptions.
@@ -1002,12 +1013,22 @@ pub(crate) enum Message {
     /// Type the guest-tools bootstrap automatically at the first start.
     ToggleAutoGuestSetup(bool),
     /// Apply a whole keymap preset (Raw or macOS shortcuts) to the form
-    /// and, when a VM already exists, to its saved config. The Custom tab
-    /// sends this too and changes nothing: it only labels a keymap whose
-    /// rows diverge from both presets.
+    /// and, when a VM already exists, to its saved config — modifiers
+    /// only, bindings survive. The Custom tab sends this too: it sets
+    /// the session forced-custom flag and changes no row.
     SetKeymapPreset(KeymapPreset),
     /// Set one modifier row of the keymap to a new guest target.
     SetKeymapMod(KeyMod, ModTarget),
+    /// Edit the host side of per-VM binding row by index (draft text).
+    EditKeymapBindingHost(usize, String),
+    /// Edit the guest side of per-VM binding row by index (draft text).
+    EditKeymapBindingGuest(usize, String),
+    /// Append an empty per-VM binding draft row.
+    AddKeymapBinding,
+    /// Add a complete per-VM binding from a quick-add chip (host, guest).
+    AddKeymapBindingPreset(&'static str, &'static str),
+    /// Delete per-VM binding draft row by index.
+    DeleteKeymapBinding(usize),
     /// Add one preset forward (0 SSH, 1 file sharing, 2 Screen Sharing).
     AddPresetForward(usize),
     /// Remove the forward at this index from the VM's configuration.

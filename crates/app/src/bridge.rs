@@ -407,13 +407,14 @@ pub(crate) fn type_bootstrap_into_guest(socket: &Path, command: &str) -> Result<
     // enum has meta_l/meta_r, no "meta"; verified against the bundled
     // engine). Keep the right-side and F4 fallbacks for builds whose
     // keyboard device answers only those; a rejected combo presses
-    // nothing.
+    // nothing. The mods-only pipeline is deliberate: key bindings must
+    // never affect guest-setup typing.
     let mut last_error = String::new();
     let mut opened = false;
     let mut candidates: Vec<Vec<String>> = Vec::new();
     for spelling in ["cmd+spc", "meta_r+spc", "f4"] {
         if let Ok(keys) =
-            crate::qmp::parse_key_chord(spelling, reims_core::prelude::KeymapConfig::raw())
+            crate::qmp::parse_key_chord_mods(spelling, &reims_core::prelude::KeymapConfig::raw())
         {
             candidates.push(keys);
         }

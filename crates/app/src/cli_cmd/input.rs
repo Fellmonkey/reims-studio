@@ -46,11 +46,11 @@ pub(super) fn qmp_outcome(root: &Path, args: &[String]) -> CmdOutcome {
     }
 }
 
-/// Builds the QMP `send-key` command for one chord under `keymap` (see
-/// [`crate::qmp::parse_key_chord`] for the spellings). The hold time
-/// matches the guest-setup typer's, so a fast Cmd chord is not released
-/// before the guest polls the keyboard.
-pub(super) fn key_chord_command(chord: &str, keymap: KeymapConfig) -> Result<Value, String> {
+/// Builds the QMP `send-key` command for one chord under `keymap`
+/// (see [`crate::qmp::parse_key_chord`] for the pipeline). The hold
+/// time matches the guest-setup typer's, so a fast Cmd chord is not
+/// released before the guest polls the keyboard.
+pub(super) fn key_chord_command(chord: &str, keymap: &KeymapConfig) -> Result<Value, String> {
     let keys = crate::qmp::parse_key_chord(chord, keymap)?;
     Ok(json!({
         "execute": "send-key",
@@ -64,14 +64,21 @@ pub(super) fn key_chord_command(chord: &str, keymap: KeymapConfig) -> Result<Val
     }))
 }
 
-/// The keymap a `key` command runs under: the `--keymap` flag when given,
-/// else the VM's saved keymap, else the raw default. An unreadable
-/// `vm.toml` falls back to raw rather than failing the key send.
+/// The keymap a `key` command runs under: the VM's saved keymap (raw
+/// when unreadable or absent), with a `--keymap` flag overwriting only
+/// its modifier rows — bindings always survive a preset choice, here
+/// as in the Settings UI. Read from `vm.toml` on every invocation, so
+/// the pipe-served and in-process paths resolve identically.
 fn resolve_keymap(root: &Path, flags: &Flags) -> KeymapConfig {
-    if let Some(keymap) = flags.keymap {
-        return keymap;
+    let mut keymap =
+        super::vm_config(root).map_or_else(|_| KeymapConfig::default(), |config| config.keymap);
+    if let Some(preset) = &flags.keymap {
+        keymap.ctrl = preset.ctrl;
+        keymap.alt = preset.alt;
+        keymap.super_key = preset.super_key;
+        keymap.shift = preset.shift;
     }
-    super::vm_config(root).map_or_else(|_| KeymapConfig::default(), |config| config.keymap)
+    keymap
 }
 
 pub(super) fn key_outcome(root: &Path, args: &[String], flags: &Flags) -> CmdOutcome {
@@ -83,7 +90,7 @@ pub(super) fn key_outcome(root: &Path, args: &[String], flags: &Flags) -> CmdOut
     let keymap = resolve_keymap(root, flags);
     let mut commands = Vec::new();
     for chord in args {
-        match key_chord_command(chord, keymap) {
+        match key_chord_command(chord, &keymap) {
             Ok(command) => commands.push(command),
             Err(error) => return CmdOutcome::usage(error),
         }

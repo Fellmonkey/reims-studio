@@ -61,6 +61,15 @@ All notable changes to Reims Studio are recorded here. The format follows
   builds are never offered). Settings → Engine updates chooses the
   subscribed channels, Master on by default (`engine_update_channels`
   in `ui_settings.toml`), and the Engine page badges the newer build.
+- Custom guest key bindings: exact per-VM bindings (`[[keymap.bindings]]`
+  in `vm.toml`) remap one host chord to a guest chord — e.g.
+  `alt+space → cmd+space` opens Spotlight — checked before the
+  modifier rows, guest side literal. Settings → Keyboard shortcuts
+  edits them (live preview, quick chips for the common pairs); each
+  modifier row there offers Ctrl/Alt/⌘Cmd/Shift/ignore targets, so a
+  global Ctrl→Cmd swap is a single toggle, and the Custom preset tab
+  actually selects custom mode. Bindings apply to CLI `key` chords
+  only. Verified against a booted macOS guest.
 
 ## [0.2.1] - 2026-12-06
 

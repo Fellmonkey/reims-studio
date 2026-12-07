@@ -22,7 +22,7 @@ mod snapshot;
 mod vm;
 
 /// Flags shared by every command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Flags {
     /// Render machine-readable JSON instead of the human layout.
     pub json: bool,
@@ -88,7 +88,7 @@ pub(crate) fn run_cli(arguments: &[String]) -> i32 {
     // status/start/stop/suspend agree with the window the user sees.
     let mut request =
         crate::pipe_proto::Request::new(&path_strs(&path), args.clone(), flags.json, flags.yes);
-    request.keymap = flags.keymap;
+    request.keymap = flags.keymap.clone();
     request.keymap_invalid = flags.keymap_invalid;
     if let Some(response) = crate::pipe_proto::try_request(&root, &request) {
         if response.ok {
@@ -284,7 +284,7 @@ Usage: reims-studio --cli [--json] [--yes] [--keymap <raw|mac>] [--portable <dir
   shot <path.png>         QMP screendump of the running VM saved as PNG
   qmp <json>              send one raw QMP command line and print the reply
   key <chord>             send a key chord (esc, cmd+c, ctrl+alt+delete), repeatable
-                          --keymap mac sends the host Ctrl as guest Cmd
+                          --keymap mac sends host Ctrl as Cmd; vm.toml bindings apply
   type <text>             type text into the guest, key by key
   click <x> <y>           absolute pointer press/release at (x, y)
   mouse <x> <y>           absolute pointer move to (x, y)
@@ -472,7 +472,7 @@ mod tests {
     fn key_chord_parses_aliases_and_rejects_empty_parts() {
         let raw = KeymapConfig::raw();
         let mac = KeymapConfig::macos();
-        let keys_of = |chord: &str, keymap: KeymapConfig| -> Vec<String> {
+        let keys_of = |chord: &str, keymap: &KeymapConfig| -> Vec<String> {
             let command = key_chord_command(chord, keymap).expect("chord");
             assert_eq!(
                 command["arguments"]["hold-time"], 100,
@@ -485,21 +485,24 @@ mod tests {
                 .map(|key| key["data"].as_str().expect("qcode").to_owned())
                 .collect()
         };
-        assert_eq!(keys_of("ctrl+enter", raw), ["ctrl", "ret"]);
+        assert_eq!(keys_of("ctrl+enter", &raw), ["ctrl", "ret"]);
         // Every spelling of the host's Cmd key reaches the guest as meta_l
         // under the raw keymap; QEMU has no bare "meta" qcode.
         for spelling in ["cmd+c", "meta+c", "command+c", "super+c", "win+c"] {
-            assert_eq!(keys_of(spelling, raw), ["meta_l", "c"], "{spelling}");
+            assert_eq!(keys_of(spelling, &raw), ["meta_l", "c"], "{spelling}");
         }
-        assert_eq!(keys_of("option+c", raw), ["alt", "c"]);
-        assert_eq!(keys_of("CTRL+C", raw), ["ctrl", "c"]);
-        assert_eq!(keys_of("ctrl + c", raw), ["ctrl", "c"]);
+        assert_eq!(keys_of("option+c", &raw), ["alt", "c"]);
+        assert_eq!(keys_of("CTRL+C", &raw), ["ctrl", "c"]);
+        assert_eq!(keys_of("ctrl + c", &raw), ["ctrl", "c"]);
         // Raw keeps the historical payload byte-identical.
-        assert_eq!(keys_of("ctrl+alt+delete", raw), ["ctrl", "alt", "delete"]);
+        assert_eq!(keys_of("ctrl+alt+delete", &raw), ["ctrl", "alt", "delete"]);
         // The macOS preset sends the host Ctrl as the guest's Cmd.
-        assert_eq!(keys_of("ctrl+c", mac), ["meta_l", "c"]);
-        assert_eq!(keys_of("ctrl+alt+delete", mac), ["meta_l", "alt", "delete"]);
-        assert!(key_chord_command("ctrl++alt", raw).is_err());
+        assert_eq!(keys_of("ctrl+c", &mac), ["meta_l", "c"]);
+        assert_eq!(
+            keys_of("ctrl+alt+delete", &mac),
+            ["meta_l", "alt", "delete"]
+        );
+        assert!(key_chord_command("ctrl++alt", &raw).is_err());
     }
 
     #[test]

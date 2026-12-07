@@ -911,6 +911,9 @@ pub enum ModTarget {
     Alt,
     /// The guest's Cmd (QEMU `meta_l`).
     Meta,
+    /// The guest's Shift. Only meaningful for the Shift row of
+    /// [`KeymapConfig`], which targets Shift by default.
+    Shift,
     /// The modifier is dropped from the chord.
     None,
 }
@@ -927,21 +930,70 @@ pub enum KeymapPreset {
     Custom,
 }
 
-/// Per-modifier mapping for host key chords sent to the guest (the CLI
-/// `key` command and the guest-setup typer). Shift is not mapped: it means
-/// the same thing on both sides and passes through untouched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// One whole-chord reassignment: when the host chord named by `host`
+/// (by canonical spelling, see the chord parser) is sent, `guest` is sent
+/// instead — through the per-modifier mapping, never re-matched against
+/// the binding list. First match in stored order wins. Bindings apply to
+/// the CLI `key` command only; the guest-setup typer always uses the
+/// modifier mapping alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct KeyBinding {
+    /// The host chord that triggers this binding, as typed.
+    pub host: String,
+    /// The guest chord sent in its place, as typed.
+    pub guest: String,
+}
+
+/// Default for the Ctrl row when a `[keymap]` table omits it.
+const fn default_ctrl_target() -> ModTarget {
+    ModTarget::Ctrl
+}
+
+/// Default for the Alt row when a `[keymap]` table omits it.
+const fn default_alt_target() -> ModTarget {
+    ModTarget::Alt
+}
+
+/// Default for the Super row when a `[keymap]` table omits it.
+const fn default_super_target() -> ModTarget {
+    ModTarget::Meta
+}
+
+/// Default for the Shift row when a `[keymap]` table omits it.
+const fn default_shift_target() -> ModTarget {
+    ModTarget::Shift
+}
+
+/// Per-modifier mapping plus whole-chord bindings for host key chords
+/// sent to the guest (the CLI `key` command; bindings do not affect the
+/// guest-setup typer).
+///
+/// Preset semantics: choosing a preset in the UI sets only the four
+/// modifier rows and preserves `bindings`; a preset *label* (Raw/Mac,
+/// see [`KeymapConfig::preset`]) additionally requires the binding list
+/// to be empty, so a keymap with bindings reads as Custom even when its
+/// modifiers match a preset exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct KeymapConfig {
     /// What `ctrl`/`control` becomes in the guest.
+    #[serde(default = "default_ctrl_target")]
     pub ctrl: ModTarget,
     /// What `alt`/`option`/`opt` becomes in the guest.
+    #[serde(default = "default_alt_target")]
     pub alt: ModTarget,
     /// What the Windows/Super key — and the `cmd`/`command`/`meta`/`win`
     /// spellings, which name the same physical key on a host keyboard —
     /// becomes in the guest.
-    #[serde(rename = "super")]
+    #[serde(rename = "super", default = "default_super_target")]
     pub super_key: ModTarget,
+    /// What `shift` becomes in the guest (Shift by default; None drops it).
+    #[serde(default = "default_shift_target")]
+    pub shift: ModTarget,
+    /// Whole-chord reassignments, first match wins. Empty by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<KeyBinding>,
 }
 
 impl Default for KeymapConfig {
@@ -952,49 +1004,70 @@ impl Default for KeymapConfig {
 }
 
 impl KeymapConfig {
-    /// The raw preset: Ctrl→Ctrl, Alt→Alt, Super→Cmd.
+    /// The raw preset: Ctrl→Ctrl, Alt→Alt, Super→Cmd, Shift→Shift, no
+    /// bindings.
     #[must_use]
     pub const fn raw() -> Self {
         Self {
             ctrl: ModTarget::Ctrl,
             alt: ModTarget::Alt,
             super_key: ModTarget::Meta,
+            shift: ModTarget::Shift,
+            bindings: Vec::new(),
         }
     }
 
-    /// The macOS-shortcuts preset: Ctrl→Cmd, Alt→Option, Super→Cmd, so a
-    /// Windows host's `ctrl+c` copies in the guest.
+    /// The macOS-shortcuts preset: Ctrl→Cmd, Alt→Option, Super→Cmd,
+    /// Shift→Shift, no bindings, so a Windows host's `ctrl+c` copies in
+    /// the guest.
     #[must_use]
     pub const fn macos() -> Self {
         Self {
             ctrl: ModTarget::Meta,
             alt: ModTarget::Alt,
             super_key: ModTarget::Meta,
+            shift: ModTarget::Shift,
+            bindings: Vec::new(),
         }
     }
 
-    /// Whether this is the raw preset (the serde skip test: a default
-    /// keymap writes nothing into `vm.toml`).
+    /// Whether this is the raw preset with no bindings (the serde skip
+    /// test: a default keymap writes nothing into `vm.toml`).
     #[must_use]
-    pub const fn is_default(&self) -> bool {
-        matches!(
-            (self.ctrl, self.alt, self.super_key),
-            (ModTarget::Ctrl, ModTarget::Alt, ModTarget::Meta)
-        )
+    pub fn is_default(&self) -> bool {
+        self.bindings.is_empty()
+            && matches!(
+                (self.ctrl, self.alt, self.super_key, self.shift),
+                (
+                    ModTarget::Ctrl,
+                    ModTarget::Alt,
+                    ModTarget::Meta,
+                    ModTarget::Shift
+                )
+            )
     }
 
-    /// Whether this is exactly the macOS-shortcuts preset.
+    /// Whether the modifiers are exactly the macOS-shortcuts preset and
+    /// no bindings are present.
     #[must_use]
-    pub const fn is_macos(&self) -> bool {
-        matches!(
-            (self.ctrl, self.alt, self.super_key),
-            (ModTarget::Meta, ModTarget::Alt, ModTarget::Meta)
-        )
+    pub fn is_macos(&self) -> bool {
+        self.bindings.is_empty()
+            && matches!(
+                (self.ctrl, self.alt, self.super_key, self.shift),
+                (
+                    ModTarget::Meta,
+                    ModTarget::Alt,
+                    ModTarget::Meta,
+                    ModTarget::Shift
+                )
+            )
     }
 
-    /// The preset this configuration currently equals, for the settings UI.
+    /// The preset this configuration currently equals, for the settings
+    /// UI: Raw or Mac only when the modifiers match that preset *and*
+    /// the binding list is empty; anything else is Custom.
     #[must_use]
-    pub const fn preset(&self) -> KeymapPreset {
+    pub fn preset(&self) -> KeymapPreset {
         if self.is_default() {
             KeymapPreset::Raw
         } else if self.is_macos() {
@@ -1489,6 +1562,54 @@ mod tests {
             KeymapConfig::macos()
         );
         assert!(KeymapConfig::from_preset_name("bogus").is_err());
+    }
+
+    /// Shift targets and whole-chord bindings round-trip; a `[keymap]`
+    /// table carrying only bindings loads with every modifier row at its
+    /// raw default, and a bindings-carrying macOS keymap reads Custom.
+    #[test]
+    fn vm_config_keymap_bindings_and_shift_round_trip() {
+        use crate::contracts::{KeyBinding, KeymapConfig, KeymapPreset, ModTarget};
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.keymap = KeymapConfig {
+            shift: ModTarget::None,
+            bindings: vec![KeyBinding {
+                host: String::from("alt+space"),
+                guest: String::from("cmd+space"),
+            }],
+            ..KeymapConfig::raw()
+        };
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        assert!(raw.contains("shift = \"none\""), "{raw}");
+        assert!(raw.contains("alt+space"), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, config);
+        assert_eq!(parsed.keymap.preset(), KeymapPreset::Custom);
+
+        let mut with_binding = KeymapConfig::macos();
+        with_binding.bindings.push(KeyBinding {
+            host: String::from("ctrl+w"),
+            guest: String::from("cmd+w"),
+        });
+        assert!(!with_binding.is_macos());
+        assert_eq!(with_binding.preset(), KeymapPreset::Custom);
+
+        let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+             disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+             audio = true\nverbose = false\nhidpi = \"1x\"\n\
+             mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+             [resolution]\nwidth = 1920\nheight = 1080\n\n\
+             [keymap]\nshift = \"none\"\n\n\
+             [[keymap.bindings]]\nhost = \"alt+tab\"\nguest = \"cmd+tab\"\n";
+        let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed.keymap.ctrl, ModTarget::Ctrl);
+        assert_eq!(parsed.keymap.alt, ModTarget::Alt);
+        assert_eq!(parsed.keymap.super_key, ModTarget::Meta);
+        assert_eq!(parsed.keymap.shift, ModTarget::None);
+        assert_eq!(parsed.keymap.bindings.len(), 1);
+        assert_eq!(parsed.keymap.bindings[0].host, "alt+tab");
+        assert_eq!(parsed.keymap.bindings[0].guest, "cmd+tab");
     }
 
     /// Forwards a VM was given are saved and read back, spell themselves as QEMU's

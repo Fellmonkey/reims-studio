@@ -214,6 +214,11 @@ fn domain(message: &Message) -> Domain {
         | Message::ToggleAutoGuestSetup(_)
         | Message::SetKeymapPreset(_)
         | Message::SetKeymapMod(..)
+        | Message::EditKeymapBindingHost(..)
+        | Message::EditKeymapBindingGuest(..)
+        | Message::AddKeymapBinding
+        | Message::AddKeymapBindingPreset(..)
+        | Message::DeleteKeymapBinding(_)
         | Message::AddPresetForward(_)
         | Message::RemoveForward(_)
         | Message::CycleForwardBind(_)
@@ -443,6 +448,123 @@ mod reducer {
         assert_eq!(
             studio.form.keymap.preset(),
             reims_core::prelude::KeymapPreset::Custom
+        );
+    }
+
+    #[test]
+    fn keymap_custom_tab_forces_selection_until_a_preset_is_picked() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let mut studio = boot_with_root(root);
+        let vm_dir = root.join("vms").join(&studio.vm_name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let path = vm_dir.join("vm.toml");
+        let config = VmConfig::new(studio.vm_name.clone());
+        fsutil::write_toml(&path, &config).expect("vm.toml");
+        studio.vm_config = Some(config);
+
+        let _ = update(
+            &mut studio,
+            Message::SetKeymapPreset(reims_core::prelude::KeymapPreset::Custom),
+        );
+        assert!(studio.form.keymap_custom_forced);
+        // Nothing persisted changed: the saved keymap is still the raw
+        // default, and the forced flag is session-only.
+        let saved: VmConfig = load_toml(&path).expect("vm.toml");
+        assert_eq!(saved.keymap, reims_core::prelude::KeymapConfig::default());
+
+        let _ = update(
+            &mut studio,
+            Message::SetKeymapPreset(reims_core::prelude::KeymapPreset::Raw),
+        );
+        assert!(!studio.form.keymap_custom_forced);
+    }
+
+    #[test]
+    fn keymap_binding_edits_persist_and_invalid_rows_do_not() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let mut studio = boot_with_root(root);
+        let vm_dir = root.join("vms").join(&studio.vm_name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let path = vm_dir.join("vm.toml");
+        let config = VmConfig::new(studio.vm_name.clone());
+        fsutil::write_toml(&path, &config).expect("vm.toml");
+        studio.vm_config = Some(config);
+
+        // A chip adds a complete binding and persists it.
+        let _ = update(
+            &mut studio,
+            Message::AddKeymapBindingPreset("alt+space", "cmd+space"),
+        );
+        let saved: VmConfig = load_toml(&path).expect("vm.toml");
+        assert_eq!(saved.keymap.bindings.len(), 1);
+        assert_eq!(saved.keymap.bindings[0].host, "alt+space");
+        assert_eq!(saved.keymap.bindings[0].guest, "cmd+space");
+        assert_eq!(
+            saved.keymap.preset(),
+            reims_core::prelude::KeymapPreset::Custom
+        );
+
+        // Typing an invalid guest side keeps the saved binding intact.
+        let _ = update(
+            &mut studio,
+            Message::EditKeymapBindingGuest(0, String::from("cmd++space")),
+        );
+        let saved: VmConfig = load_toml(&path).expect("vm.toml");
+        assert_eq!(saved.keymap.bindings[0].guest, "cmd+space");
+
+        // Fixing it back persists again.
+        let _ = update(
+            &mut studio,
+            Message::EditKeymapBindingGuest(0, String::from("ctrl+space")),
+        );
+        let saved: VmConfig = load_toml(&path).expect("vm.toml");
+        assert_eq!(saved.keymap.bindings[0].guest, "ctrl+space");
+
+        // A preset click sets the modifiers but keeps the binding.
+        let _ = update(
+            &mut studio,
+            Message::SetKeymapPreset(reims_core::prelude::KeymapPreset::Mac),
+        );
+        let saved: VmConfig = load_toml(&path).expect("vm.toml");
+        assert_eq!(saved.keymap.bindings.len(), 1);
+        assert_eq!(saved.keymap.ctrl, reims_core::prelude::ModTarget::Meta);
+        assert_eq!(
+            crate::qmp::parse_key_chord("alt+space", &saved.keymap).expect("chord"),
+            ["ctrl", "spc"]
+        );
+
+        // Deleting the row persists the empty list.
+        let _ = update(&mut studio, Message::DeleteKeymapBinding(0));
+        let saved: VmConfig = load_toml(&path).expect("vm.toml");
+        assert!(saved.keymap.bindings.is_empty());
+    }
+
+    #[test]
+    fn keymap_shift_none_persists() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let mut studio = boot_with_root(root);
+        let vm_dir = root.join("vms").join(&studio.vm_name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let path = vm_dir.join("vm.toml");
+        let config = VmConfig::new(studio.vm_name.clone());
+        fsutil::write_toml(&path, &config).expect("vm.toml");
+        studio.vm_config = Some(config);
+
+        let _ = update(
+            &mut studio,
+            Message::SetKeymapMod(
+                crate::state::KeyMod::Shift,
+                reims_core::prelude::ModTarget::None,
+            ),
+        );
+        let saved: VmConfig = load_toml(&path).expect("vm.toml");
+        assert_eq!(saved.keymap.shift, reims_core::prelude::ModTarget::None);
+        assert_eq!(
+            crate::qmp::parse_key_chord_mods("shift+a", &saved.keymap).expect("chord"),
+            ["a"]
         );
     }
 
@@ -1401,6 +1523,11 @@ mod reducer {
                 crate::state::KeyMod::Ctrl,
                 reims_core::prelude::ModTarget::Meta,
             ),
+            Message::EditKeymapBindingHost(0, String::from("alt+space")),
+            Message::EditKeymapBindingGuest(0, String::from("cmd+space")),
+            Message::AddKeymapBinding,
+            Message::AddKeymapBindingPreset("alt+space", "cmd+space"),
+            Message::DeleteKeymapBinding(0),
             Message::AddPresetForward(0),
             Message::RemoveForward(0),
             Message::CycleForwardBind(0),
@@ -1559,6 +1686,11 @@ mod reducer {
             | Message::ToggleAutoGuestSetup(_)
             | Message::SetKeymapPreset(_)
             | Message::SetKeymapMod(..)
+            | Message::EditKeymapBindingHost(..)
+            | Message::EditKeymapBindingGuest(..)
+            | Message::AddKeymapBinding
+            | Message::AddKeymapBindingPreset(..)
+            | Message::DeleteKeymapBinding(_)
             | Message::AddPresetForward(_)
             | Message::RemoveForward(_)
             | Message::CycleForwardBind(_)
