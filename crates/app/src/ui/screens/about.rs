@@ -66,29 +66,34 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         || tr.tr("about-no-engine"),
         |engine| format!("{} · {}", engine.engine_id, engine.channel),
     );
-    let diagnostics = tr.tr_args(
-        "about-diagnostics",
-        &crate::i18n::make_args([
-            (
-                "version",
-                crate::i18n::owned_arg(env!("CARGO_PKG_VERSION").to_owned()),
-            ),
-            ("host", crate::i18n::str_arg(std::env::consts::OS)),
-            ("arch", crate::i18n::str_arg(std::env::consts::ARCH)),
-            ("root", crate::i18n::str_arg(&root)),
-            ("engine", crate::i18n::str_arg(&engine)),
-            ("vm", crate::i18n::str_arg(&studio.vm_name)),
-            ("ram", crate::i18n::str_arg(&studio.form.ram)),
-            ("vcpus", crate::i18n::str_arg(&studio.form.vcpus)),
-            (
-                "suspend",
-                crate::i18n::owned_arg(tr.tr(if studio.suspend.supported {
-                    "act-yes"
-                } else {
-                    "act-no"
-                })),
-            ),
-        ]),
+    // The copied text ends up in public issue threads: scrub host paths
+    // from it the same way the exported bundle is scrubbed.
+    let diagnostics = crate::diagnostics::redact_text(
+        &tr.tr_args(
+            "about-diagnostics",
+            &crate::i18n::make_args([
+                (
+                    "version",
+                    crate::i18n::owned_arg(env!("CARGO_PKG_VERSION").to_owned()),
+                ),
+                ("host", crate::i18n::str_arg(std::env::consts::OS)),
+                ("arch", crate::i18n::str_arg(std::env::consts::ARCH)),
+                ("root", crate::i18n::str_arg(&root)),
+                ("engine", crate::i18n::str_arg(&engine)),
+                ("vm", crate::i18n::str_arg(&studio.vm_name)),
+                ("ram", crate::i18n::str_arg(&studio.form.ram)),
+                ("vcpus", crate::i18n::str_arg(&studio.form.vcpus)),
+                (
+                    "suspend",
+                    crate::i18n::owned_arg(tr.tr(if studio.suspend.supported {
+                        "act-yes"
+                    } else {
+                        "act-no"
+                    })),
+                ),
+            ]),
+        ),
+        &crate::diagnostics::default_roots(&studio.portable_root),
     );
     t::scroll_box_dir(studio.locale.rtl(),
         column![
@@ -163,6 +168,10 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         t::secondary(
                             tr.tr("about-copy-diagnostics"),
                             Message::CopyText(diagnostics),
+                        ),
+                        t::secondary(
+                            tr.tr("about-export-diagnostics"),
+                            Message::ExportDiagnostics,
                         ),
                     ]
                     .spacing(tokens::GAP_SM)

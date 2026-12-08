@@ -352,11 +352,51 @@ fn guest_scripts_use_the_qemu_default_gateway() {
     assert!(!agent.contains("REPLACE_WITH_SLIRP_GATEWAY"));
     // /usr/local/bin is not writable for a standard macOS user: the agent
     // installs into the home directory and the plist is rewritten to match.
-    assert!(install.contains("-o \"$HOME/.local/bin/reims-clip-agent.sh\""));
+    // Atomic install: downloads land on .tmp siblings, then move into place.
+    assert!(install.contains("-o \"$HOME/.local/bin/reims-clip-agent.sh.tmp\""));
+    assert!(install.contains("-o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\""));
     assert!(install.contains(
-        "sed -i '' \"s|/usr/local/bin/reims-clip-agent.sh|$HOME/.local/bin/reims-clip-agent.sh|\""
+        "mv \"$HOME/.local/bin/reims-clip-agent.sh.tmp\" \"$HOME/.local/bin/reims-clip-agent.sh\""
     ));
+    assert!(install.contains(
+        "mv \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\""
+    ));
+    assert!(
+        install.contains("sed -i '' \"s|/usr/local/bin/reims-clip-agent.sh|$agent_bin_escaped|\"")
+    );
+    assert!(install.contains("--connect-timeout 5 --max-time 30 --retry 2 --retry-delay 1"));
     assert!(!install.contains("-o /usr/local/bin"));
+}
+
+/// A hostile bridge token (shell + XML metacharacters) must reach
+/// install.sh only single-quoted and the plist only XML-escaped — never
+/// bare, where it would break the script or the plist structure.
+#[test]
+fn guest_agent_escapes_a_hostile_token() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let hostile = "tok'en<&>|\\$`x`";
+    prepare_guest_agent(directory.path(), hostile, "8080").expect("prepare guest agent");
+    let share = directory.path().join("share");
+    let install = std::fs::read_to_string(share.join("install.sh")).expect("install.sh");
+    let plist = std::fs::read_to_string(share.join("reims-clip-agent.plist")).expect("plist");
+    let quoted = crate::vm::shell_quote(hostile);
+    assert!(
+        install.contains(&format!("token={quoted}")),
+        "install.sh must carry the single-quoted token:\n{install}"
+    );
+    assert!(
+        !install.contains(&format!("token={hostile}")),
+        "the bare hostile token must not appear in install.sh"
+    );
+    let escaped = crate::vm::xml_escape(hostile);
+    assert!(
+        plist.contains(&escaped),
+        "plist must carry the XML-escaped token:\n{plist}"
+    );
+    assert!(
+        !plist.contains(hostile),
+        "the bare hostile token must not appear in the plist"
+    );
 }
 
 #[test]
@@ -432,7 +472,11 @@ fn registers_vm_with_bundled_reims_ctl() {
     };
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();
-    let id = "win64-master-test";
+    let id = if cfg!(windows) {
+        "win64-master-test"
+    } else {
+        "linux64-master-test"
+    };
     let engine = reims_engine_mgr::engine_dir(root, id);
     std::fs::create_dir_all(engine.join("bin")).expect("engine bin");
     std::fs::create_dir_all(engine.join("firmware")).expect("engine firmware");
@@ -441,9 +485,28 @@ fn registers_vm_with_bundled_reims_ctl() {
         vec![0u8; 4096],
     )
     .expect("ovmf code");
-    std::fs::copy(&ctl_path, engine.join("bin").join("reims-ctl.exe")).expect("copy ctl");
-    std::fs::copy(&util_path, engine.join("bin").join("reims-util.exe")).expect("copy util");
-    std::fs::write(engine.join("bin").join("qemu-system-x86_64.exe"), b"qemu").expect("fake qemu");
+    // Host-aware names: `.exe` on Windows, bare names on Linux.
+    std::fs::copy(
+        &ctl_path,
+        engine
+            .join("bin")
+            .join(reims_engine_mgr::Tool::ReimsCtl.file_name()),
+    )
+    .expect("copy ctl");
+    std::fs::copy(
+        &util_path,
+        engine
+            .join("bin")
+            .join(reims_engine_mgr::Tool::ReimsUtil.file_name()),
+    )
+    .expect("copy util");
+    std::fs::write(
+        engine
+            .join("bin")
+            .join(reims_engine_mgr::Tool::Qemu.file_name()),
+        b"qemu",
+    )
+    .expect("fake qemu");
     let bios = engine.join("share").join("qemu");
     std::fs::create_dir_all(&bios).expect("bios dir");
     std::fs::write(bios.join("kvmvapic.bin"), b"rom").expect("rom");
@@ -1965,4 +2028,21 @@ fn write_manifest(root: &std::path::Path, engine_id: &str) {
     for name in ["OpenCore.qcow2", "OVMF_VARS.fd", "OVMF_CODE.fd"] {
         std::fs::write(firmware.join(name), b"fixture").expect("firmware fixture");
     }
+}
+
+/// The shipped desktop entry must not pass positional arguments: the app
+/// rejects them, and no MimeType is advertised, so `%U` would only ever
+/// hand it file arguments it cannot open.
+#[test]
+fn desktop_entry_passes_no_positional_arguments() {
+    let desktop = include_str!("../assets/reims-studio.desktop");
+    let exec = desktop
+        .lines()
+        .find_map(|line| line.strip_prefix("Exec="))
+        .expect("Exec line");
+    assert_eq!(exec, "reims-studio", "Exec must name the binary alone");
+    assert!(
+        !desktop.contains("MimeType="),
+        "no MimeType is advertised, so no file arguments are expected"
+    );
 }

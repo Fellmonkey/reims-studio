@@ -579,6 +579,8 @@ dash-tools-clipboard = الحافظة
 dash-copy-command = نسخ الأمر
 dash-type-into-guest = الكتابة تلقائيًا في نظام الضيف
 dash-guest-network = شبكة نظام الضيف
+dash-kv-frontmost = التطبيق الأمامي
+dash-kv-guest-windows = نوافذ نظام الضيف
 dash-tools-share-title = المجلد المشترك
 dash-kv-on-this-pc = على هذا الجهاز
 dash-share-mount-note = يُركَّب في macOS عند ~/ReimsShare.
@@ -704,6 +706,31 @@ help-vulkan-step-4 = اضغط «إعادة تشغيل الفحوصات» في Do
 help-vulkan-doc-1 = Khronos: حزمة Vulkan SDK
 help-vulkan-doc-2 = قاعدة بيانات أجهزة Vulkan
 help-vulkan-doc-3 = install-ctl.sh من المشروع الأصلي (مرجع)
+help-udmabuf-title = تحميل وحدة النواة udmabuf
+help-udmabuf-description = تصل ذاكرة الضيف إلى وحدة GPU عبر /dev/udmabuf. بدونها قد يتعطل الضيف عند دقة 4K.
+help-udmabuf-step-1 = اضغط "تطبيق الإصلاح" تحت هذه الملاحظة.
+help-udmabuf-step-2 = إذا بقي /dev/udmabuf مفقودًا، أعد تشغيل الحاسوب ثم اضغط "إعادة الفحص".
+help-kvm-title = الوصول إلى /dev/kvm
+help-kvm-description = تمنح مجموعة kvm الوصول إلى جهاز المحاكاة الافتراضية العتادية. بدونها ترفض الآلة الافتراضية العمل أو تعمل ببطء شديد.
+help-kvm-step-1 = اضغط "تطبيق الإصلاح" لإضافة مستخدمك إلى مجموعة kvm.
+help-kvm-step-2 = سجّل الخروج والدخول من جديد (أو أعد التشغيل) ثم اضغط "إعادة الفحص".
+help-vm-max-map-count-title = رفع vm.max_map_count
+help-vm-max-map-count-description = تحتاج تعيينات ذاكرة الضيف إلى عدد تعيينات أعلى، خصوصًا مع بطاقات GPU من NVIDIA.
+help-vm-max-map-count-step-1 = اضغط "تطبيق الإصلاح": تُرفع القيمة الآن وتُحفظ في /etc/sysctl.d للإقلاع التالي.
+help-vm-max-map-count-step-2 = اضغط "إعادة الفحص" في Doctor للتحقق من القيمة الجديدة.
+help-lru-gen-min-ttl-ms-title = تعطيل حماية MGLRU من الـ thrashing
+help-lru-gen-min-ttl-ms-description = قيمة min_ttl_ms غير الصفرية تسمح للنواة باستعادة ذاكرة QEMU رغم توفر ذاكرة حرة، ما قد يُنهي الآلة الافتراضية.
+help-lru-gen-min-ttl-ms-step-1 = اضغط "تطبيق الإصلاح" لضبطها على 0 وتثبيتها عبر tmpfiles.
+help-lru-gen-min-ttl-ms-step-2 = اضغط "إعادة الفحص" في Doctor للتحقق من التغيير.
+help-usb-title = تثبيت قاعدة تمرير USB
+help-usb-description = قاعدة udev تسمح لـ QEMU بفتح أجهزة USB الخاصة بالمضيف دون صلاحيات root.
+help-usb-step-1 = اضغط "تطبيق الإصلاح" لكتابة القاعدة وإعادة تحميل udev.
+help-usb-step-2 = أعد توصيل الجهاز أو سجّل الدخول من جديد ثم اضغط "إعادة الفحص".
+help-restart-title = إعادة تشغيل الحاسوب
+help-restart-description = بعض تغييرات المضيف لا تسري إلا بعد إعادة التشغيل.
+help-restart-step-1 = احفظ عملك وأغلق البرامج المفتوحة.
+help-restart-step-2 = اضغط "إعادة تشغيل الحاسوب" (مرتين للتأكيد) ثم افتح Reims Studio مجددًا.
+guest-window-wayland-unavailable = لا يمكن أن تعمل خيارات نافذة الضيف في جلسة Wayland أصلية: لا تكشف Wayland نوافذ التطبيقات الأخرى. سجّل الدخول عبر X11 أو XWayland لاستخدام الوضع بلا إطار أو تثبيت النسبة.
 
 # --- About page ---
 
@@ -725,6 +752,43 @@ about-suspend-not-supported = غير مدعوم من هذا المحرك
 about-kv-theme = السمة
 about-open-folder = فتح المجلد المحمول
 about-copy-diagnostics = نسخ التشخيص
+about-export-diagnostics = تصدير حزمة التشخيص
+act-export-diagnostics-done = تم حفظ حزمة التشخيص في { $path }
+act-export-diagnostics-failed = تعذّر تصدير التشخيص: { $error }
+act-drop-too-many = يحتوي المجلد المُفلت على ملفات كثيرة جدًا (بحد أقصى { $limit })
+act-drop-too-large = الملف المُفلت كبير جدًا ولا يمكن إرساله إلى الضيف: { $path }
+act-clipboard-files-applied-log =
+    نُسخت ملفات حافظة الضيف إلى حافظة المضيف ({ $count ->
+        [zero] لا ملفات في { $path }
+        [one] ملف واحد في { $path }
+        [two] ملفان في { $path }
+        [few] { $count } ملفات في { $path }
+        [many] { $count } ملفًا في { $path }
+        *[other] { $count } ملف في { $path }
+    })
+act-clipboard-files-staged = تم حفظ ملفات الضيف في { $path } (نسخ الملفات إلى حافظة المضيف ممكن فقط في Windows)
+act-clipboard-image-applied-log = نُسخت صورة حافظة الضيف إلى حافظة المضيف
+act-clipboard-image-not-applied = تعذّر نسخ صورة الضيف إلى حافظة المضيف
+settings-display-eyebrow = العرض والمشاركة
+settings-display-title = عرض الضيف والحافظة
+cfg-display-title = العرض والحافظة
+cfg-display-lock-aspect = قفل نسبة العرض إلى الارتفاع للنافذة
+cfg-display-lock-aspect-note = يُحافظ على نسبة العرض إلى الارتفاع لدقة شاشة الضيف في نافذة الضيف؛ يُطبَّق عند بدء التشغيل التالي.
+cfg-display-auto-res = الدقة التلقائية وفق الشاشة المستهدفة
+cfg-display-auto-res-note = يضبط دقة شاشة الضيف وفق الشاشة المختارة عند كل تشغيل؛ ويبقى منتقي الدقة بديلًا احتياطيًا.
+cfg-display-borderless = نافذة ضيف بلا إطار
+cfg-display-borderless-note = يُخفي إطار نافذة الضيف أثناء تشغيل الجهاز الظاهري؛ ويُستعاد إطار النافذة عند إيقاف الجهاز الظاهري.
+cfg-display-clipboard-files = مزامنة ملفات الحافظة وصورها
+cfg-display-clipboard-files-note = ينسخ الملفات وصور PNG بين حافظتي المضيف والضيف، وليس النص وحده.
+settings-shared-title = مجلدات مشتركة إضافية
+settings-shared-default = يُشارَك مجلد ReimsShare الافتراضي فقط. أضف مجلدات ضمن قسم `shared_folders` في ملف vm.toml.
+settings-shared-readonly = للقراءة فقط
+act-display-saved = تم حفظ إعدادات العرض
+act-display-saved-log = تم حفظ إعدادات العرض في vm.toml.
+act-display-not-saved = تعذّر حفظ إعدادات العرض: { $error }
+act-display-save-failed-log = فشل حفظ إعدادات العرض.
+act-bridge-agent-prepare-failed-log = تعذّر تحديث ملفات وكيل نظام الضيف: { $error }
+act-bridge-folders-log = تعذّر تحديث بيان المجلدات المشتركة لوكيل نظام الضيف: { $error }
 about-no-engine = لم يُختر أي محرك
 about-diagnostics =
     Reims Studio { $version }
@@ -1093,6 +1157,8 @@ act-bridge-failed-status = فشل جسر نظام الضيف: { $error }
 act-bridge-failed-log = فشل جسر نظام الضيف: { $error }
 act-clipboard-pushed-log = أُرسلت حافظة المضيف إلى نظام الضيف
 act-clipboard-push-failed-log = فشل إرسال الحافظة: { $error }
+act-paste-failed-log = فشل اللصق في نظام الضيف: { $error }
+act-guest-frontmost-log = التطبيق الأمامي في نظام الضيف: { $app }
 act-clipboard-applied-log = تطبيق { $count } بايت من حافظة نظام الضيف
 act-start-vm-first-typing = شغّل الجهاز الظاهري أولًا: يُكتب أمر الإعداد في نظام الضيف.
 act-typing-setup = جارٍ كتابة أمر إعداد نظام الضيف عبر QMP — راقب شاشة نظام الضيف…

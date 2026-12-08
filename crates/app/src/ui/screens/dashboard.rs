@@ -1173,6 +1173,28 @@ fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .spacing(tokens::GAP_XS)
             .into()
         })),
+        format::maybe(studio.bridge.guest_activity.as_ref().map(|activity| {
+            column![
+                format::maybe(activity.frontmost_app.as_ref().map(|app| {
+                    widgets::kv(
+                        theme,
+                        studio.locale.rtl(),
+                        tr.tr("dash-kv-frontmost"),
+                        app.clone(),
+                    )
+                })),
+                format::maybe(activity.window_count.map(|count| {
+                    widgets::kv(
+                        theme,
+                        studio.locale.rtl(),
+                        tr.tr("dash-kv-guest-windows"),
+                        count.to_string(),
+                    )
+                })),
+            ]
+            .spacing(tokens::GAP_XS)
+            .into()
+        })),
         t::divider(),
         t::muted(theme, tr.tr("dash-tools-share-title")),
         widgets::kv(

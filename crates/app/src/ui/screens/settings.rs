@@ -39,6 +39,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 (12.0, host_checks(studio, theme)),
                 (8.0, host_tuning(studio, theme)),
                 (9.0, ports(studio, theme)),
+                (11.0, display_card(studio, theme)),
                 (14.0, keymap_card(studio, theme)),
                 (4.0, maintenance(studio, theme)),
             ],
@@ -599,10 +600,9 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     theme,
                     crate::ui::doctor::localized_fix_detail(fix, &tr.translator)
                 ),
-                format::maybe((!fix.done).then(|| t::secondary(
-                    tr.tr("set-apply-elevation"),
-                    Message::ApplyHostFix(index)
-                ))),
+                format::maybe((!fix.done && !fix.command.is_empty()).then(|| {
+                    t::secondary(tr.tr("set-apply-elevation"), Message::ApplyHostFix(index))
+                })),
             ]
             .spacing(tokens::GAP_XS)
             .into(),
@@ -941,6 +941,84 @@ fn ports<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_MD)
             .wrap(),
+        ]
+        .spacing(tokens::GAP_MD)
+        .into(),
+    )
+}
+
+/// Guest display and clipboard: aspect lock, auto-resolution, borderless
+/// window and typed clipboard sync, plus the read-only list of additional
+/// shared folders from `vm.toml` (edited there, like other VM settings).
+fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    let shared_lines = studio.vm_config.as_ref().map_or_else(
+        || tr.tr("settings-shared-default"),
+        |config| {
+            if config.shared_folders.is_empty() {
+                tr.tr("settings-shared-default")
+            } else {
+                config
+                    .shared_folders
+                    .iter()
+                    .map(|folder| {
+                        if folder.writable {
+                            format!("{} — {}", folder.id, folder.path)
+                        } else {
+                            format!(
+                                "{} — {} ({})",
+                                folder.id,
+                                folder.path,
+                                tr.tr("settings-shared-readonly")
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        },
+    );
+    t::card_headed(
+        studio.locale.rtl(),
+        tr.tr("settings-display-eyebrow"),
+        tr.tr("settings-display-title"),
+        "vm.toml",
+        column![
+            toggle_row(
+                studio,
+                theme,
+                "cfg-display-lock-aspect",
+                studio.form.lock_aspect_ratio,
+                Message::ToggleLockAspect(!studio.form.lock_aspect_ratio),
+                "cfg-display-lock-aspect-note",
+            ),
+            toggle_row(
+                studio,
+                theme,
+                "cfg-display-auto-res",
+                studio.form.auto_resolution,
+                Message::ToggleAutoResolution(!studio.form.auto_resolution),
+                "cfg-display-auto-res-note",
+            ),
+            toggle_row(
+                studio,
+                theme,
+                "cfg-display-borderless",
+                studio.form.borderless,
+                Message::ToggleBorderless(!studio.form.borderless),
+                "cfg-display-borderless-note",
+            ),
+            toggle_row(
+                studio,
+                theme,
+                "cfg-display-clipboard-files",
+                studio.form.clipboard_files,
+                Message::ToggleClipboardFiles(!studio.form.clipboard_files),
+                "cfg-display-clipboard-files-note",
+            ),
+            t::divider(),
+            t::body(theme, tr.tr("settings-shared-title")),
+            t::muted(theme, shared_lines),
         ]
         .spacing(tokens::GAP_MD)
         .into(),

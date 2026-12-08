@@ -109,6 +109,54 @@ pub(crate) const HELP: &[HelpEntry] = &[
             ),
         ],
     },
+    HelpEntry {
+        code: Some("udmabuf"),
+        title_key: "help-udmabuf-title",
+        description_key: "help-udmabuf-description",
+        steps: &["help-udmabuf-step-1", "help-udmabuf-step-2"],
+        docs: &[],
+    },
+    HelpEntry {
+        code: Some("kvm"),
+        title_key: "help-kvm-title",
+        description_key: "help-kvm-description",
+        steps: &["help-kvm-step-1", "help-kvm-step-2"],
+        docs: &[],
+    },
+    HelpEntry {
+        code: Some("vm.max_map_count"),
+        title_key: "help-vm-max-map-count-title",
+        description_key: "help-vm-max-map-count-description",
+        steps: &[
+            "help-vm-max-map-count-step-1",
+            "help-vm-max-map-count-step-2",
+        ],
+        docs: &[],
+    },
+    HelpEntry {
+        code: Some("lru_gen min_ttl_ms"),
+        title_key: "help-lru-gen-min-ttl-ms-title",
+        description_key: "help-lru-gen-min-ttl-ms-description",
+        steps: &[
+            "help-lru-gen-min-ttl-ms-step-1",
+            "help-lru-gen-min-ttl-ms-step-2",
+        ],
+        docs: &[],
+    },
+    HelpEntry {
+        code: Some("usb"),
+        title_key: "help-usb-title",
+        description_key: "help-usb-description",
+        steps: &["help-usb-step-1", "help-usb-step-2"],
+        docs: &[],
+    },
+    HelpEntry {
+        code: Some("restart"),
+        title_key: "help-restart-title",
+        description_key: "help-restart-description",
+        steps: &["help-restart-step-1", "help-restart-step-2"],
+        docs: &[],
+    },
 ];
 
 /// Returns the explanation for `code`, or the generic entry when there is none.
@@ -123,23 +171,13 @@ mod tests {
     use crate::ui::help::GENERIC_HELP;
     use crate::ui::help::HELP;
     use crate::ui::help::help_for;
-    /// Codes `host_setup` can attach to a fix; they change value freely, so
-    /// this list is the contract the UI relies on.
-    const DOCTOR_FIX_CODES: [&str; 8] = [
-        "virtualization",
-        "whpx",
-        "vulkan",
-        "udmabuf",
-        "kvm",
-        "vm.max_map_count",
-        "lru_gen min_ttl_ms",
-        "usb",
-    ];
-
     #[test]
     fn every_doctor_fix_code_resolves_to_an_entry() {
-        for code in DOCTOR_FIX_CODES {
+        // Every code a host fix can carry, from the static list in
+        // `host_setup` (no host probing here).
+        for code in crate::host_setup::FIX_CODES {
             let entry = help_for(code);
+            assert_eq!(entry.code, Some(*code), "{code} has no dedicated entry");
             assert!(!entry.steps.is_empty(), "{code} has no steps");
             assert!(
                 entry
@@ -149,6 +187,8 @@ mod tests {
                 "{code} has a non-https link"
             );
         }
+        // Findings without an automated fix still get a walkthrough.
+        assert_eq!(help_for("virtualization").code, Some("virtualization"));
     }
 
     #[test]

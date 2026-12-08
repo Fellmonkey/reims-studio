@@ -67,6 +67,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let ram = ram_slider(studio, theme);
     let cpus = cpu_slider(studio, theme);
     let resolution = resolution_picker(studio, theme);
+    let display = display_presets(studio, theme);
     let network = network_presets(studio, theme);
 
     let mut body = column![
@@ -108,6 +109,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ram,
         cpus,
         resolution,
+        display,
         network,
     ]
     .spacing(tokens::GAP_MD);
@@ -164,6 +166,30 @@ fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ]
         .spacing(tokens::GAP_XS),
         t::muted(theme, tr.tr("cfg-network-note")),
+    ]
+    .spacing(tokens::GAP_XS)
+    .into()
+}
+
+/// Display and clipboard preferences, saved into `vm.toml` with the VM.
+/// Everything here is off unless asked for: each toggle changes how the
+/// guest window or clipboard behaves, so none of it happens unasked.
+fn display_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    column![
+        t::body(theme, tr.tr("cfg-display-title")),
+        checkbox(studio.form.lock_aspect_ratio)
+            .label(tr.tr("cfg-display-lock-aspect"))
+            .on_toggle(Message::ToggleLockAspect),
+        checkbox(studio.form.auto_resolution)
+            .label(tr.tr("cfg-display-auto-res"))
+            .on_toggle(Message::ToggleAutoResolution),
+        checkbox(studio.form.borderless)
+            .label(tr.tr("cfg-display-borderless"))
+            .on_toggle(Message::ToggleBorderless),
+        checkbox(studio.form.clipboard_files)
+            .label(tr.tr("cfg-display-clipboard-files"))
+            .on_toggle(Message::ToggleClipboardFiles),
     ]
     .spacing(tokens::GAP_XS)
     .into()

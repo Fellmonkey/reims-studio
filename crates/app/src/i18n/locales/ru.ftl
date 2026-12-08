@@ -518,6 +518,8 @@ dash-tools-clipboard = Буфер обмена
 dash-copy-command = Копировать команду
 dash-type-into-guest = Вводить в гостя автоматически
 dash-guest-network = Сеть гостя
+dash-kv-frontmost = Активное приложение
+dash-kv-guest-windows = Окна гостя
 dash-tools-share-title = Общая папка
 dash-kv-on-this-pc = На этом ПК
 dash-share-mount-note = В macOS монтируется в ~/ReimsShare.
@@ -643,6 +645,31 @@ help-vulkan-step-4 = Нажмите «Повторить проверку» в D
 help-vulkan-doc-1 = Khronos: Vulkan SDK
 help-vulkan-doc-2 = База данных оборудования Vulkan
 help-vulkan-doc-3 = install-ctl.sh вышестоящего проекта (справочно)
+help-udmabuf-title = Загрузить модуль ядра udmabuf
+help-udmabuf-description = Память гостя попадает в GPU через /dev/udmabuf. Без него гость может падать при разрешении 4K.
+help-udmabuf-step-1 = Нажмите «Применить исправление» под этой находкой.
+help-udmabuf-step-2 = Если /dev/udmabuf так и не появился, перезагрузите ПК и нажмите «Проверить снова».
+help-kvm-title = Получить доступ к /dev/kvm
+help-kvm-description = Группа kvm даёт доступ к устройству аппаратной виртуализации. Без неё ВМ не запускается или работает очень медленно.
+help-kvm-step-1 = Нажмите «Применить исправление», чтобы добавить пользователя в группу kvm.
+help-kvm-step-2 = Выйдите из системы и войдите снова (или перезагрузитесь), затем нажмите «Проверить снова».
+help-vm-max-map-count-title = Увеличить vm.max_map_count
+help-vm-max-map-count-description = Отображениям памяти гостя нужен больший map count, особенно на GPU NVIDIA.
+help-vm-max-map-count-step-1 = Нажмите «Применить исправление»: значение поднимется сейчас и сохранится в /etc/sysctl.d до следующей загрузки.
+help-vm-max-map-count-step-2 = Нажмите «Проверить снова» в Doctor, чтобы убедиться в новом значении.
+help-lru-gen-min-ttl-ms-title = Отключить защиту MGLRU от thrashing
+help-lru-gen-min-ttl-ms-description = Ненулевой min_ttl_ms позволяет ядру забирать память у QEMU даже при свободной RAM, что может убить ВМ.
+help-lru-gen-min-ttl-ms-step-1 = Нажмите «Применить исправление», чтобы выставить 0 и закрепить это через tmpfiles.
+help-lru-gen-min-ttl-ms-step-2 = Нажмите «Проверить снова» в Doctor, чтобы проверить изменение.
+help-usb-title = Установить правило проброса USB
+help-usb-description = Правило udev позволяет QEMU открывать USB-устройства хоста без root.
+help-usb-step-1 = Нажмите «Применить исправление», чтобы записать правило и перезагрузить udev.
+help-usb-step-2 = Переподключите устройство или войдите заново, затем нажмите «Проверить снова».
+help-restart-title = Перезагрузить ПК
+help-restart-description = Некоторые изменения хоста вступают в силу только после перезагрузки.
+help-restart-step-1 = Сохраните работу и закройте открытые программы.
+help-restart-step-2 = Нажмите «Перезагрузить ПК» (дважды для подтверждения), затем снова откройте Reims Studio.
+guest-window-wayland-unavailable = Параметры окна гостя не работают в нативной сессии Wayland: Wayland не показывает окна других приложений. Войдите в сессию X11 или XWayland, чтобы использовать режим без рамок или фиксацию пропорций.
 
 # --- About page ---
 
@@ -664,6 +691,41 @@ about-suspend-not-supported = не поддерживается этим дви�
 about-kv-theme = Тема
 about-open-folder = Открыть портативную папку
 about-copy-diagnostics = Копировать диагностику
+about-export-diagnostics = Экспортировать пакет диагностики
+act-export-diagnostics-done = Пакет диагностики сохранён по пути { $path }
+act-export-diagnostics-failed = Не удалось экспортировать диагностику: { $error }
+act-drop-too-many = В перетащенной папке слишком много файлов (не более { $limit })
+act-drop-too-large = Перетащенный файл слишком большой, чтобы отправить его гостю: { $path }
+act-clipboard-files-applied-log =
+    Файлы из буфера обмена гостя помещены в буфер обмена хоста ({ $count ->
+        [one] { $count } файл в { $path }
+        [few] { $count } файла в { $path }
+        [many] { $count } файлов в { $path }
+        *[other] { $count } файла в { $path }
+    })
+act-clipboard-files-staged = Файлы гостя сохранены в { $path } (помещение файлов в буфер обмена хоста возможно только в Windows)
+act-clipboard-image-applied-log = Изображение из буфера обмена гостя помещено в буфер обмена хоста
+act-clipboard-image-not-applied = Не удалось поместить изображение гостя в буфер обмена хоста
+settings-display-eyebrow = Дисплей и общий доступ
+settings-display-title = Дисплей гостя и буфер обмена
+cfg-display-title = Дисплей и буфер обмена
+cfg-display-lock-aspect = Фиксировать соотношение сторон окна
+cfg-display-lock-aspect-note = Сохраняет окну гостя соотношение сторон разрешения экрана гостя; применяется со следующего запуска.
+cfg-display-auto-res = Автоматическое разрешение экрана по целевому дисплею
+cfg-display-auto-res-note = Задаёт разрешение экрана гостя по выбранному дисплею при каждом запуске; ручной выбор разрешения остаётся запасным вариантом.
+cfg-display-borderless = Окно гостя без рамки
+cfg-display-borderless-note = Прячет рамку окна гостя во время работы ВМ; рамка восстанавливается при остановке ВМ.
+cfg-display-clipboard-files = Синхронизировать файлы и изображения буфера обмена
+cfg-display-clipboard-files-note = Копирует файлы и изображения PNG между буфером обмена хоста и буфером обмена гостя, а не только текст.
+settings-shared-title = Дополнительные общие папки
+settings-shared-default = По умолчанию доступна только общая папка ReimsShare. Добавьте папки в параметр `shared_folders` файла vm.toml.
+settings-shared-readonly = только чтение
+act-display-saved = Настройки дисплея сохранены
+act-display-saved-log = Настройки дисплея сохранены в vm.toml.
+act-display-not-saved = Не удалось сохранить настройки дисплея: { $error }
+act-display-save-failed-log = Не удалось сохранить настройки дисплея.
+act-bridge-agent-prepare-failed-log = Не удалось обновить файлы гостевого агента: { $error }
+act-bridge-folders-log = Не удалось обновить манифест общих папок для гостевого агента: { $error }
 about-no-engine = Движок не выбран
 about-diagnostics =
     Reims Studio { $version }
@@ -1021,6 +1083,8 @@ act-bridge-failed-status = Гостевой мост не удался: { $error
 act-bridge-failed-log = гостевой мост не удался: { $error }
 act-clipboard-pushed-log = буфер обмена хоста отправлен гостю
 act-clipboard-push-failed-log = отправка буфера не удалась: { $error }
+act-paste-failed-log = Не удалось вставить текст в гостевую систему: { $error }
+act-guest-frontmost-log = активное приложение гостя: { $app }
 act-clipboard-applied-log = применено { $count } байт буфера от гостя
 act-start-vm-first-typing = Сначала запустите ВМ — команда настройки вводится в гостя.
 act-typing-setup = Ввод команды настройки гостя через QMP — смотрите экран гостя…
