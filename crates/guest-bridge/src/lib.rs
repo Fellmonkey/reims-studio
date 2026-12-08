@@ -25,6 +25,8 @@ mod server;
 #[cfg(test)]
 mod tests;
 
+pub use dav::percent_encode_segment;
+pub use http::base64_encode;
 pub use server::{serve, serve_on};
 
 use std::path::PathBuf;
@@ -39,6 +41,22 @@ pub const SLIRP_GATEWAY: &str = "10.0.2.2";
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum kept length of the guest agent's network report, in characters.
 pub const MAX_NETWORK_REPORT_CHARS: usize = 8192;
+/// Maximum clipboard text payload, in bytes. Larger text is rejected with
+/// `413`, never truncated.
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+/// Maximum clipboard image (PNG) payload, in bytes, after decoding.
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total decoded clipboard files payload, in bytes.
+pub const MAX_CLIPBOARD_FILES_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum text queued for guest-side typing (`/input/type`), in bytes.
+pub const MAX_INPUT_TEXT_BYTES: usize = 64 * 1024;
+/// Maximum queued typing entries awaiting the guest agent's next drain.
+pub const MAX_INPUT_QUEUE: usize = 64;
+/// Maximum accepted active-window report (one JSON line from the guest).
+pub const MAX_ACTIVE_WINDOW_BYTES: usize = 16 * 1024;
+/// How long a staged-paste request waits for the host to press the paste
+/// chord before the guest agent gives up and restores its clipboard.
+pub(crate) const PASTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum accepted WebDAV upload, streamed to disk instead of buffered.
 pub const MAX_DAV_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum accepted header size.
@@ -59,6 +77,53 @@ pub enum BridgeError {
     Timeout,
 }
 
+/// Returns true for a safe single segment (a shared-folder mount id):
+/// ASCII letters/digits and `._-`, 1 to 128 bytes, and neither `.` nor
+/// `..`. Clipboard file basenames use [`is_valid_clipboard_name`].
+pub(crate) fn is_valid_safe_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Returns true for a safe clipboard file basename: the safe-segment
+/// charset plus *internal* spaces, 1 to 128
+/// bytes, neither `.` nor `..`, and no leading or trailing space (the
+/// line-based guest protocols trim around names, so an edge space would
+/// not survive the trip). Folder mount ids keep the stricter segment
+/// policy; real file names — `my notes.txt` copied on either side —
+/// keep theirs. `pub` because the launcher re-validates guest-supplied
+/// names with this same predicate before writing them to disk, so the
+/// bridge and host policies cannot drift apart.
+pub fn is_valid_clipboard_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value != "."
+        && value != ".."
+        && !value.starts_with(' ')
+        && !value.ends_with(' ')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b' '))
+}
+
+/// One shared folder exposed over WebDAV.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedFolderMount {
+    /// Mount id used in `/davf/<id>/...` paths. Must be a safe segment
+    /// (ASCII letters/digits and `._-`, 1 to 128 bytes, not `.` or `..`);
+    /// [`BridgeConfig::with_folder`] ignores mounts whose id is not.
+    pub id: String,
+    /// Directory the mount serves.
+    pub dir: PathBuf,
+    /// Whether PUT/DELETE/MKCOL are allowed in this folder.
+    pub writable: bool,
+}
+
 /// Configuration of one bridge instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeConfig {
@@ -68,24 +133,305 @@ pub struct BridgeConfig {
     pub token: String,
     /// Directory for the file portal.
     pub share_dir: PathBuf,
+    /// Shared folders served over WebDAV. [`BridgeConfig::new`] seeds this
+    /// with one writable mount, `{ id: "share", dir: share_dir }`, which is
+    /// also the target of the legacy `/dav/...` paths.
+    pub folders: Vec<SharedFolderMount>,
 }
 
 impl BridgeConfig {
     /// Creates a bridge configuration.
     pub fn new(port: u16, token: impl Into<String>, share_dir: impl Into<PathBuf>) -> Self {
+        let share_dir = share_dir.into();
         Self {
             port,
             token: token.into(),
-            share_dir: share_dir.into(),
+            folders: vec![SharedFolderMount {
+                id: String::from("share"),
+                dir: share_dir.clone(),
+                writable: true,
+            }],
+            share_dir,
         }
     }
+
+    /// Adds a shared-folder mount served under `/davf/<mount.id>/...`.
+    ///
+    /// The mount is ignored (this configuration is returned unchanged) when
+    /// its id is not a safe segment — ASCII letters/digits and `._-`, 1 to
+    /// 128 bytes, not `.` or `..` — or when a mount with the same id already
+    /// exists. Duplicate handling is therefore "first registration wins":
+    /// in particular the reserved default mount `share` created by
+    /// [`BridgeConfig::new`] can never be replaced through this builder;
+    /// pass a different directory to `new` to move the default folder.
+    /// This keeps the legacy `/dav/...` paths, the `/files/...` portal, and
+    /// `/davf/share/...` pointing at the same directory.
+    pub fn with_folder(mut self, mount: SharedFolderMount) -> Self {
+        if !is_valid_safe_segment(&mount.id)
+            || self.folders.iter().any(|folder| folder.id == mount.id)
+        {
+            return self;
+        }
+        self.folders.push(mount);
+        self
+    }
+}
+
+/// The current typed clipboard payload. File entries are
+/// `(safe basename, bytes)` pairs, already validated against the caps.
+#[derive(Debug, Clone)]
+pub(crate) enum ClipboardPayload {
+    /// Plain text, mirrored to the legacy `/clipboard` endpoint.
+    Text {
+        /// Monotonic payload id (0 only for the never-changed initial value).
+        id: u64,
+        /// The text itself.
+        text: String,
+    },
+    /// One or more files copied as files.
+    Files {
+        /// Monotonic payload id.
+        id: u64,
+        /// `(safe basename, decoded bytes)` pairs, at most
+        /// [`MAX_CLIPBOARD_FILES_BYTES`] in total.
+        entries: Vec<(String, Vec<u8>)>,
+    },
+    /// A PNG image.
+    Image {
+        /// Monotonic payload id.
+        id: u64,
+        /// PNG bytes (signature already checked), at most
+        /// [`MAX_CLIPBOARD_IMAGE_BYTES`].
+        png: Vec<u8>,
+    },
+}
+
+impl ClipboardPayload {
+    pub(crate) fn id(&self) -> u64 {
+        match self {
+            Self::Text { id, .. } | Self::Files { id, .. } | Self::Image { id, .. } => *id,
+        }
+    }
+
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Text { .. } => "text",
+            Self::Files { .. } => "files",
+            Self::Image { .. } => "image",
+        }
+    }
+
+    /// The wire metadata for this payload (`GET /clipboard.json`).
+    pub(crate) fn meta(&self) -> ClipboardMeta {
+        match self {
+            Self::Text { id, text } => ClipboardMeta {
+                kind: self.kind().to_owned(),
+                id: *id,
+                text: Some(text.clone()),
+                files: Vec::new(),
+                size: None,
+                mime: None,
+            },
+            Self::Files { id, entries } => ClipboardMeta {
+                kind: self.kind().to_owned(),
+                id: *id,
+                text: None,
+                files: entries
+                    .iter()
+                    .map(|(name, bytes)| ClipboardFileMeta {
+                        name: name.clone(),
+                        size: bytes.len() as u64,
+                    })
+                    .collect(),
+                size: None,
+                mime: None,
+            },
+            Self::Image { id, png } => ClipboardMeta {
+                kind: self.kind().to_owned(),
+                id: *id,
+                text: None,
+                files: Vec::new(),
+                size: Some(png.len() as u64),
+                mime: Some(String::from("image/png")),
+            },
+        }
+    }
+}
+
+/// Wire shape of `GET /clipboard.json`: the typed counterpart of the
+/// bridge's internal clipboard payload, shared by the bridge serializer
+/// and the launcher's parser so the two cannot drift apart.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClipboardMeta {
+    /// `"text"`, `"files"` or `"image"`.
+    pub kind: String,
+    /// Monotonic payload id.
+    pub id: u64,
+    /// Present for `kind == "text"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Present for `kind == "files"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ClipboardFileMeta>,
+    /// Present for `kind == "image"`: PNG byte length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Present for `kind == "image"`: always `"image/png"` today.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+}
+
+/// One file entry of a `files` clipboard payload, as advertised by
+/// [`ClipboardMeta`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClipboardFileMeta {
+    /// Safe basename.
+    pub name: String,
+    /// Byte length.
+    pub size: u64,
+}
+
+/// Clipboard payload plus its bookkeeping: the next monotonic id to assign
+/// (starting at 1, so the first change made through any endpoint gets id 1)
+/// and the last id the guest reported as applied via `/clipboard/ack`.
+#[derive(Debug)]
+pub(crate) struct ClipboardState {
+    payload: ClipboardPayload,
+    next_id: u64,
+    last_acked_id: u64,
+}
+
+impl Default for ClipboardState {
+    fn default() -> Self {
+        Self {
+            payload: ClipboardPayload::Text {
+                id: 0,
+                text: String::new(),
+            },
+            next_id: 1,
+            last_acked_id: 0,
+        }
+    }
+}
+
+impl ClipboardState {
+    fn assign_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    pub(crate) fn payload(&self) -> &ClipboardPayload {
+        &self.payload
+    }
+
+    pub(crate) fn last_acked_id(&self) -> u64 {
+        self.last_acked_id
+    }
+
+    pub(crate) fn set_last_acked_id(&mut self, id: u64) {
+        self.last_acked_id = id;
+    }
+
+    pub(crate) fn set_text(&mut self, text: String) -> u64 {
+        let id = self.assign_id();
+        self.payload = ClipboardPayload::Text { id, text };
+        id
+    }
+
+    /// Sets a files payload. When `requested_id` is present (the guest's own
+    /// pasteboard sequence, via `/clipboard/from-files`) it is used as the
+    /// payload id verbatim and the monotonic counter is advanced past it so
+    /// later server-assigned ids stay greater; otherwise a fresh monotonic
+    /// id is assigned.
+    pub(crate) fn set_files(
+        &mut self,
+        entries: Vec<(String, Vec<u8>)>,
+        requested_id: Option<u64>,
+    ) -> u64 {
+        let id = match requested_id {
+            Some(id) => {
+                self.next_id = self.next_id.max(id.saturating_add(1));
+                id
+            }
+            None => self.assign_id(),
+        };
+        self.payload = ClipboardPayload::Files { id, entries };
+        id
+    }
+
+    pub(crate) fn set_image(&mut self, png: Vec<u8>) -> u64 {
+        let id = self.assign_id();
+        self.payload = ClipboardPayload::Image { id, png };
+        id
+    }
+}
+
+/// One exclusive WebDAV write lock, held in memory until it expires or is
+/// unlocked. Locks are per bridge process: a launcher restart forgets
+/// them, which matches the mount's short-lived nature.
+#[derive(Debug)]
+pub(crate) struct DavLock {
+    /// Opaque lock token (`opaquelocktoken:…`) clients present to unlock
+    /// or to write under the lock.
+    pub(crate) token: String,
+    /// Owner href from the LOCK request body, echoed in lockdiscovery.
+    pub(crate) owner: String,
+    /// Expiry instant; expired locks are purged on every lock operation.
+    pub(crate) expires: std::time::Instant,
 }
 
 struct State {
     token: String,
     share_dir: PathBuf,
-    clipboard: Mutex<String>,
+    folders: Vec<SharedFolderMount>,
+    clipboard: Mutex<ClipboardState>,
+    /// Exclusive write locks keyed by `(folder root, /joined/segments)`.
+    dav_locks: Mutex<std::collections::HashMap<(PathBuf, String), DavLock>>,
+    /// Whether each share root's filesystem is case-insensitive, probed once
+    /// when the bridge starts (see `dav::case_insensitive_root`). Lock keys
+    /// fold ASCII case only where the filesystem itself does. A root missing
+    /// from the map falls back to the host OS default.
+    dav_case_insensitive: std::collections::HashMap<PathBuf, bool>,
+    /// Texts queued by the host for the guest agent to type (unicode input
+    /// the QMP key path cannot express). Drained by the agent each loop.
+    input_queue: Mutex<Vec<String>>,
     /// The guest agent's last network report: its interface addresses and
     /// default gateway, as text lines.
     network_report: Mutex<String>,
+    /// A pasteboard the agent staged for a paste it is waiting on the host
+    /// to trigger (the agent posts `/input/paste` and holds the connection;
+    /// the launcher presses the paste chord over QMP and posts
+    /// `/input/paste-done`). Only one paste can be outstanding: the agent
+    /// stages one item at a time.
+    paste: Mutex<PasteState>,
+    /// The guest agent's latest active-window report (one JSON line), when
+    /// it has reported one.
+    active_window: Mutex<Option<String>>,
+}
+
+/// Bookkeeping for the staged-paste handshake: the sequence the agent is
+/// currently waiting on, and the last sequence the host confirmed.
+///
+/// The host-side claim is token-bound: each press attempt generates an
+/// opaque claim token and presents it as `<seq>:<token>` to both
+/// `/input/paste-claim` and `/input/paste-done`. Only the presser holding
+/// the stored `(seq, token)` may claim (idempotent retries with the same
+/// token succeed; a different token is refused) or confirm the paste, so
+/// a paste is never pressed twice when the GUI tick and a CLI invocation
+/// are both alive. The guest agent only posts the plain `/input/paste`
+/// signal and is unaffected by the claim/done wire format.
+#[derive(Debug, Default)]
+pub(crate) struct PasteState {
+    /// Sequence of the paste the agent is waiting for, if any.
+    pub(crate) pending: Option<u64>,
+    /// `(seq, claim token)` a host-side presser claimed (GUI tick or CLI
+    /// invocation); only that exact pair may press and confirm.
+    pub(crate) claimed: Option<(u64, String)>,
+    /// Last sequence the host confirmed by pressing the paste chord.
+    pub(crate) done_seq: u64,
+    /// Claim token of the last confirmed paste, so a retried
+    /// `/input/paste-done` from the same presser stays idempotent while a
+    /// different token is refused even after the claim itself cleared.
+    pub(crate) done_token: Option<String>,
 }

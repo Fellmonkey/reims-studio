@@ -13,6 +13,8 @@ path = "src/bin/bridge.rs"
 
 [dependencies]
 reims-core = { version = "0.3.0", path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 

@@ -39,7 +39,16 @@ pub(crate) fn parse_request_line(header: &str) -> Result<(String, String), Bridg
     }
     if !matches!(
         method,
-        "GET" | "POST" | "PUT" | "DELETE" | "MKCOL" | "PROPFIND" | "HEAD" | "OPTIONS"
+        "GET"
+            | "POST"
+            | "PUT"
+            | "DELETE"
+            | "MKCOL"
+            | "PROPFIND"
+            | "HEAD"
+            | "OPTIONS"
+            | "LOCK"
+            | "UNLOCK"
     ) {
         return Err(BridgeError::InvalidRequest(format!(
             "unsupported method {method}"
@@ -95,6 +104,31 @@ pub(crate) async fn respond_extra(
 pub(crate) fn bearer(header: &str) -> Option<&str> {
     header_value(header, "authorization")?.strip_prefix("Bearer ")
 }
+/// Encodes standard-alphabet base64 with padding (for the input drain,
+/// whose consumer is a shell `base64 -d`).
+pub fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(ALPHABET[(triple >> 18) as usize & 63]));
+        out.push(char::from(ALPHABET[(triple >> 12) as usize & 63]));
+        out.push(if chunk.len() > 1 {
+            char::from(ALPHABET[(triple >> 6) as usize & 63])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(ALPHABET[triple as usize & 63])
+        } else {
+            '='
+        });
+    }
+    out
+}
 /// Decodes standard-alphabet base64, tolerating missing padding.
 pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     fn value(byte: u8) -> Option<u32> {
@@ -120,6 +154,72 @@ pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
             output.push((accumulator >> 8) as u8);
         }
         if full {
+            output.push(accumulator as u8);
+        }
+    }
+    Some(output)
+}
+/// Decodes standard-alphabet base64 strictly, for clipboard JSON payloads:
+/// the input length must be a multiple of four, padding (`=` up to two) may
+/// only appear at the very end, unused trailing bits must be zero, and no
+/// whitespace or other characters are tolerated. The empty string decodes
+/// to an empty output (an empty clipboard file).
+pub(crate) fn base64_decode_strict(input: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'=' {
+            if index < bytes.len() - padding {
+                return None;
+            }
+        } else if value(*byte).is_none() {
+            return None;
+        }
+    }
+    // The bits that padding discards must be zero in a canonical encoding.
+    let last_data = bytes.len() - padding;
+    let trailing_mask = match padding {
+        2 => 0b1111,
+        1 => 0b11,
+        _ => 0,
+    };
+    if padding > 0 && value(bytes[last_data - 1])? & trailing_mask != 0 {
+        return None;
+    }
+    let mut output = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let mut accumulator: u32 = 0;
+        for (index, byte) in chunk.iter().enumerate() {
+            let bits = if *byte == b'=' { 0 } else { value(*byte)? };
+            accumulator |= bits << (18 - 6 * index);
+        }
+        output.push((accumulator >> 16) as u8);
+        if chunk[2] != b'=' {
+            output.push((accumulator >> 8) as u8);
+        }
+        if chunk[3] != b'=' {
             output.push(accumulator as u8);
         }
     }
