@@ -18,7 +18,10 @@ mod linux;
 mod vulkan;
 mod windows;
 
-use linux::{cpu_vendor_from_proc, filesystem, linux_cpu_counts, linux_screen_resolution};
+use linux::{
+    cpu_vendor_from_proc, filesystem, linux_cpu_counts, linux_screen_resolution,
+    linux_virtualization_enabled,
+};
 use vulkan::{direct_vulkan_probe, vulkan_probe};
 use windows::{WinFacts, windows_facts};
 
@@ -127,6 +130,31 @@ pub struct Facts {
     pub min_ttl_ms: Option<u64>,
 }
 
+/// Primary (or first) monitor's mode from a platform enumeration, when it
+/// carries a usable size. Pure, so the selection is tested on every host.
+fn primary_monitor_resolution(monitors: &[reims_platform::MonitorInfo]) -> Option<(u32, u32)> {
+    let monitor = reims_platform::pick_target_monitor(monitors, None)?;
+    (monitor.width > 0 && monitor.height > 0).then_some((monitor.width, monitor.height))
+}
+
+/// Current desktop resolution for auto-resolution starts, without a full
+/// fact collection.
+///
+/// Linux keeps its dedicated probe first (platform monitor enumeration,
+/// then `xrandr`). Everywhere else the platform monitor enumeration is the
+/// fallback, so auto-resolution is not dead on Windows: its primary
+/// monitor's physical mode is the best estimate available there.
+pub(crate) fn current_screen_resolution() -> Option<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_screen_resolution()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        primary_monitor_resolution(&reims_platform::enumerate_monitors())
+    }
+}
+
 /// Reads every reachable fact. No assumptions: an absent probe leaves the
 /// corresponding field at its neutral value and the doctor says it is unknown.
 pub fn collect(root: &Path) -> Facts {
@@ -181,8 +209,12 @@ pub fn collect(root: &Path) -> Facts {
         physical_cpus,
         cpu_vendor,
         elevated: win.as_ref().map_or_else(elevated, |f| f.elevated),
+        // Firmware capability comes from the CPU flags (`vmx`/`svm`); it is
+        // not the same fact as being able to open `/dev/kvm`, which stays in
+        // `kvm_accessible` below (group membership can lag until relogin
+        // while virtualization is on in the firmware).
         virtualization_enabled: if linux {
-            Some(kvm)
+            linux_virtualization_enabled()
         } else if windows {
             // Never infer firmware state from WHPX: the Windows feature can be
             // off while VT-x or SVM is on, and some firmware reports the flag
@@ -299,7 +331,45 @@ pub(super) fn run(program: &str, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use crate::host_facts::collect;
+    use crate::host_facts::primary_monitor_resolution;
     use std::path::Path;
+
+    /// The shared selection helper behind both OS probes: primary monitor
+    /// first, first monitor without a primary flag, zero sizes rejected.
+    #[test]
+    fn primary_monitor_resolution_prefers_primary_and_rejects_zero_sizes() {
+        fn monitor(
+            name: &str,
+            width: u32,
+            height: u32,
+            primary: bool,
+        ) -> reims_platform::MonitorInfo {
+            reims_platform::MonitorInfo {
+                name: name.to_owned(),
+                width,
+                height,
+                scale_percent: 100,
+                primary,
+                x: 0,
+                y: 0,
+                work_width: width,
+                work_height: height,
+            }
+        }
+        let monitors = vec![
+            monitor("HDMI-1", 1280, 720, false),
+            monitor("eDP-1", 2560, 1440, true),
+        ];
+        assert_eq!(primary_monitor_resolution(&monitors), Some((2560, 1440)));
+        // No primary flag: the first monitor is the documented fallback.
+        let unflagged = vec![monitor("HDMI-1", 1280, 720, false)];
+        assert_eq!(primary_monitor_resolution(&unflagged), Some((1280, 720)));
+        assert_eq!(primary_monitor_resolution(&[]), None);
+        let zero = vec![monitor("eDP-1", 0, 0, true)];
+        assert_eq!(primary_monitor_resolution(&zero), None);
+        let zero_height = vec![monitor("eDP-1", 1920, 0, true)];
+        assert_eq!(primary_monitor_resolution(&zero_height), None);
+    }
 
     #[test]
     #[ignore = "needs a real host probe"]

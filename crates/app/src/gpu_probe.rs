@@ -163,6 +163,16 @@ pub fn probe(ctl: Option<&Path>) -> Probe {
     ranked(result)
 }
 
+/// Splits a path-list environment value (`VK_DRIVER_FILES` and friends) on
+/// the OS path separator, dropping empty entries.
+fn split_path_env(value: &str, separator: char) -> Vec<PathBuf> {
+    value
+        .split(separator)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
 /// The manifests the Vulkan loader reads, in its own order.
 fn icd_files() -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -203,11 +213,10 @@ fn icd_files() -> Vec<PathBuf> {
     }
     for variable in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"] {
         if let Some(value) = std::env::var_os(variable) {
-            for path in value.to_string_lossy().split(':') {
-                if !path.is_empty() {
-                    files.push(PathBuf::from(path));
-                }
-            }
+            // Path-list separator is OS-specific: `;` on Windows (where
+            // `:` is the drive separator), `:` elsewhere.
+            let separator = if cfg!(windows) { ';' } else { ':' };
+            files.extend(split_path_env(&value.to_string_lossy(), separator));
         }
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -223,7 +232,8 @@ mod tests {
     use crate::gpu_probe::absorb;
     use crate::gpu_probe::probe;
     use crate::gpu_probe::ranked;
-    use std::path::Path;
+    use crate::gpu_probe::split_path_env;
+    use std::path::{Path, PathBuf};
 
     #[test]
     #[ignore = "needs a local reims-ctl binary and a Vulkan driver"]
@@ -287,6 +297,35 @@ mod tests {
         ]);
         assert!(!distinct.identical_ids);
         assert_eq!(distinct.gpus.len(), 2);
+    }
+
+    #[test]
+    fn driver_files_split_on_the_os_path_separator() {
+        // Windows lists use `;` (a `:` there is a drive letter, kept intact).
+        assert_eq!(
+            split_path_env(r"C:\icd\nvidia.json;D:\icd\intel.json", ';'),
+            [
+                PathBuf::from(r"C:\icd\nvidia.json"),
+                PathBuf::from(r"D:\icd\intel.json")
+            ]
+        );
+        // POSIX lists use `:` and keep `;` inside a name untouched.
+        assert_eq!(
+            split_path_env(
+                "/usr/share/vulkan/icd.d/nvidia.json:/etc/vulkan/icd.d/intel.json",
+                ':'
+            ),
+            [
+                PathBuf::from("/usr/share/vulkan/icd.d/nvidia.json"),
+                PathBuf::from("/etc/vulkan/icd.d/intel.json"),
+            ]
+        );
+        assert_eq!(split_path_env("", ':'), Vec::<PathBuf>::new());
+        assert_eq!(split_path_env("::", ':'), Vec::<PathBuf>::new());
+        assert_eq!(
+            split_path_env("/only/one.json", ':'),
+            [PathBuf::from("/only/one.json")]
+        );
     }
 
     #[test]

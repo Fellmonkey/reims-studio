@@ -50,6 +50,20 @@ pub struct HostFix {
     pub restart: bool,
 }
 
+/// Every code a [`HostFix`] can carry, for the help-entry ratchet:
+/// `fixes` per OS plus the restart action. A new fix code must add its
+/// `ui::help` entry (and its Fluent keys) here deliberately.
+#[cfg(test)]
+pub(crate) const FIX_CODES: &[&str] = &[
+    "whpx",
+    "udmabuf",
+    "kvm",
+    "vm.max_map_count",
+    "lru_gen min_ttl_ms",
+    "usb",
+    "restart",
+];
+
 const MIN_TTL_TMPFILES: &str = "w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0";
 
 /// Host fixes for this OS, in the order the upstream scripts handle them.
@@ -99,7 +113,47 @@ fn whpx_fix() -> HostFix {
 }
 
 fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
-    linux_fixes_for(memory_mib, &linux_state())
+    // Capture the invoking user before any elevation: under `pkexec` the
+    // elevated shell runs as root (`$USER` is `root`), so the name added to
+    // the `kvm` group has to be resolved from this pre-elevation value (or
+    // from `$PKEXEC_UID` inside the elevated shell; see `kvm_group_command`).
+    let captured_user = std::env::var("USER").ok();
+    linux_fixes_for(memory_mib, &linux_state(), captured_user.as_deref())
+}
+
+/// Validates a login name for safe interpolation into the elevated shell.
+///
+/// Usernames are practically `[a-z0-9_-]`; anything else (spaces, quotes,
+/// shell metacharacters, a leading `-` that `usermod` would read as an
+/// option) is rejected so the quoted interpolation stays inert. Returns
+/// the name unchanged when valid.
+fn validated_username(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+/// Builds the elevated `kvm`-group command for a pre-elevation captured
+/// user name. Inside the elevated shell the invoking user is resolved
+/// first from `$PKEXEC_UID` (`getent passwd` -> login name); the captured
+/// name, single-quoted after validation, is only the fallback for helpers
+/// that set no `PKEXEC_UID` (the `sudo` fallback in [`apply`]). Returns
+/// `None` when no safely validated name is available.
+fn kvm_group_command(captured_user: Option<&str>) -> Option<String> {
+    let user = validated_username(captured_user)?;
+    // `validated_username` admits no `'`, so single-quoting cannot break out.
+    Some(format!(
+        "invoking_user=$(getent passwd \"$PKEXEC_UID\" | cut -d: -f1); \
+         [ -n \"$invoking_user\" ] || invoking_user='{user}'; \
+         usermod -aG kvm \"$invoking_user\""
+    ))
 }
 
 /// Host state the Linux fixes react to, probed once per call.
@@ -125,7 +179,11 @@ fn linux_state() -> LinuxState {
     }
 }
 
-fn linux_fixes_for(memory_mib: u64, state: &LinuxState) -> Vec<HostFix> {
+fn linux_fixes_for(
+    memory_mib: u64,
+    state: &LinuxState,
+    captured_user: Option<&str>,
+) -> Vec<HostFix> {
     let mut out = Vec::new();
 
     out.push(HostFix {
@@ -144,16 +202,42 @@ fn linux_fixes_for(memory_mib: u64, state: &LinuxState) -> Vec<HostFix> {
     });
 
     if !state.kvm {
-        out.push(HostFix {
-            code: "kvm",
-            title: String::from("Add this user to kvm"),
-            detail: String::from("Log in again after this change for /dev/kvm access."),
-            variant: "",
-            params: Vec::new(),
-            command: String::from("usermod -aG kvm \"$USER\""),
-            done: false,
-            restart: false,
-        });
+        // Never emit `usermod -aG kvm "$USER"`: the elevated shell runs as
+        // root under pkexec, so `$USER` there is `root`, not the caller.
+        // Without a safely validated captured name there is no honest fix
+        // to offer, so the fix is skipped (and logged) instead of adding
+        // the wrong account to the group.
+        match kvm_group_command(captured_user) {
+            Some(command) => out.push(HostFix {
+                code: "kvm",
+                title: String::from("Add this user to kvm"),
+                detail: String::from("Log in again after this change for /dev/kvm access."),
+                variant: "",
+                params: Vec::new(),
+                command,
+                done: false,
+                restart: false,
+            }),
+            // No validated name: offer a manual-guidance row instead of an
+            // automated fix. The empty command marks it non-actionable —
+            // the UI hides the Apply button for empty commands and
+            // `apply` refuses them — so the user sees the exact manual
+            // step instead of a silent omission.
+            None => out.push(HostFix {
+                code: "kvm",
+                title: String::from("Add this user to kvm"),
+                detail: String::from(
+                    "No validated invoking user name could be captured, so the launcher \
+                     cannot add you automatically. Run manually: \
+                     sudo usermod -aG kvm <your-user-name>, then log in again.",
+                ),
+                variant: "",
+                params: Vec::new(),
+                command: String::new(),
+                done: false,
+                restart: false,
+            }),
+        }
     }
 
     let (want, raise) = map_count_target(memory_mib);
@@ -250,6 +334,12 @@ pub fn restart_host(os: HostOs) -> Result<(), String> {
 /// Returns the failure text when the helper cannot start, the user cancels the
 /// prompt, or the command exits unsuccessfully.
 pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
+    if fix.command.is_empty() {
+        return Err(format!(
+            "{} has no automated command; follow the manual step shown.",
+            fix.title
+        ));
+    }
     if fix.done {
         return Ok(String::from("Already applied."));
     }
@@ -260,6 +350,10 @@ pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
     } else {
         // pkexec shows a graphical prompt; `sudo` without one cannot work
         // from a GUI process. Fall back only for environments with askpass.
+        // The elevated shell runs as root: `pkexec` sets `USER=root` and
+        // exposes the invoking uid as `$PKEXEC_UID`, so a fix command must
+        // never rely on `$USER` under elevation (the kvm fix resolves
+        // `$PKEXEC_UID` first, with the pre-elevation name as fallback).
         let helper = if which("pkexec") { "pkexec" } else { "sudo" };
         let mut command = Command::new(helper);
         command.args(["sh", "-c", &fix.command]);
@@ -280,9 +374,29 @@ pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
     }
 }
 
-fn which(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+/// Whether `path` names something runnable: a regular file on Windows
+/// (extension resolution is the shell's job), a regular file with an
+/// execute bit on Unix.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    let is_file = metadata.is_file();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        is_file && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        is_file
+    }
+}
+
+pub(crate) fn which(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(name)))
+    })
 }
 
 #[cfg(test)]
@@ -290,8 +404,42 @@ mod tests {
     use crate::host_setup::LinuxState;
     use crate::host_setup::UDEV_FILE;
     use crate::host_setup::UDEV_RULE;
+    use crate::host_setup::kvm_group_command;
     use crate::host_setup::linux_fixes_for;
+    use crate::host_setup::validated_username;
     use reims_platform::map_count_target;
+
+    /// `pkexec` is only trusted when it is actually executable: a plain
+    /// file on PATH (or a directory) must not be picked just because the
+    /// name exists.
+    #[test]
+    fn privilege_helper_candidates_must_be_executable_files() {
+        use crate::host_setup::is_executable_file;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let plain = directory.path().join("plain-tool");
+        std::fs::write(&plain, b"").expect("write tool");
+        assert!(!is_executable_file(&directory.path().join("missing-tool")));
+        assert!(
+            !is_executable_file(directory.path()),
+            "a directory is not runnable"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(!is_executable_file(&plain), "no execute bit");
+            std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            assert!(is_executable_file(&plain));
+            // Any execute bit counts, matching how the kernel resolves a
+            // PATH entry.
+            std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o010))
+                .expect("chmod");
+            assert!(is_executable_file(&plain));
+        }
+        #[cfg(not(unix))]
+        assert!(is_executable_file(&plain), "existence is enough on Windows");
+    }
 
     #[test]
     fn map_count_uses_the_upstream_rule() {
@@ -312,7 +460,7 @@ mod tests {
             min_ttl: 1_000,
             udev: false,
         };
-        let fixes = linux_fixes_for(memory_mib, &broken);
+        let fixes = linux_fixes_for(memory_mib, &broken, Some("alice"));
         let codes: Vec<&str> = fixes.iter().map(|fix| fix.code).collect();
         assert_eq!(
             codes,
@@ -330,7 +478,16 @@ mod tests {
             fixes[0].command,
             "modprobe udmabuf && printf 'udmabuf\\n' > /etc/modules-load.d/reims-studio.conf"
         );
-        assert_eq!(fixes[1].command, "usermod -aG kvm \"$USER\"");
+        // Elevated, `$USER` is `root` under pkexec: the command resolves
+        // the invoking user from `$PKEXEC_UID` and only falls back to the
+        // pre-elevation captured (validated, quoted) name.
+        assert_eq!(
+            fixes[1].command,
+            "invoking_user=$(getent passwd \"$PKEXEC_UID\" | cut -d: -f1); \
+             [ -n \"$invoking_user\" ] || invoking_user='alice'; \
+             usermod -aG kvm \"$invoking_user\""
+        );
+        assert!(!fixes[1].command.contains("\"$USER\""));
         assert_eq!(
             fixes[2].command,
             format!(
@@ -355,10 +512,78 @@ mod tests {
             min_ttl: 0,
             udev: true,
         };
-        let fixes = linux_fixes_for(memory_mib, &healthy);
+        let fixes = linux_fixes_for(memory_mib, &healthy, Some("alice"));
         assert_eq!(fixes.len(), 1);
         assert_eq!(fixes[0].code, "udmabuf");
         assert!(fixes[0].done);
         assert!(!fixes[0].restart);
+    }
+
+    #[test]
+    fn kvm_fix_is_skipped_without_a_validated_invoking_user() {
+        let memory_mib = 8192;
+        let (want, _) = map_count_target(memory_mib);
+        let broken = LinuxState {
+            udmabuf: false,
+            kvm: false,
+            maps: want,
+            min_ttl: 0,
+            udev: true,
+        };
+        for captured in [None, Some(""), Some("alice; rm -rf /"), Some("a b")] {
+            let fixes = linux_fixes_for(memory_mib, &broken, captured);
+            let manual = fixes
+                .iter()
+                .find(|fix| fix.code == "kvm")
+                .unwrap_or_else(|| panic!("captured {captured:?} must produce a manual kvm fix"));
+            assert!(
+                manual.command.is_empty() && !manual.done,
+                "captured {captured:?} must not produce an automated kvm fix: {manual:?}"
+            );
+            assert!(
+                manual.detail.contains("usermod -aG kvm"),
+                "manual kvm fix must show the manual step: {}",
+                manual.detail
+            );
+        }
+        let fixes = linux_fixes_for(memory_mib, &broken, Some("alice_1-x"));
+        assert!(
+            fixes
+                .iter()
+                .any(|fix| fix.code == "kvm" && !fix.command.is_empty())
+        );
+    }
+
+    #[test]
+    fn invoking_user_validation_rejects_shell_unsafe_names() {
+        assert_eq!(
+            validated_username(Some("alice")),
+            Some(String::from("alice"))
+        );
+        assert_eq!(
+            validated_username(Some("bob_2-x")),
+            Some(String::from("bob_2-x"))
+        );
+        for raw in [
+            "",
+            "-alice",
+            "Alice",
+            "a b",
+            "a'b",
+            "a\"b",
+            "a;b",
+            "a$(id)",
+            "a/b",
+            "alice\nroot",
+        ] {
+            assert_eq!(validated_username(Some(raw)), None, "{raw:?}");
+        }
+        assert_eq!(validated_username(None), None);
+        assert_eq!(kvm_group_command(None), None);
+        assert_eq!(kvm_group_command(Some("a;id")), None);
+        let command = kvm_group_command(Some("alice")).expect("valid user");
+        assert!(command.contains("getent passwd \"$PKEXEC_UID\""));
+        assert!(command.contains("invoking_user='alice'"));
+        assert!(command.contains("usermod -aG kvm \"$invoking_user\""));
     }
 }

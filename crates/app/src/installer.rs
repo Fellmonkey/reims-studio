@@ -126,10 +126,56 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     let result = Command::new("explorer.exe").arg(url).spawn();
     #[cfg(target_os = "linux")]
-    let result = Command::new("xdg-open").arg(url).spawn();
+    let result = open_on_linux(url, true);
     #[cfg(not(any(windows, target_os = "linux")))]
     let result = Command::new("open").arg(url).spawn();
     result.map(|_| ()).map_err(|error| error.to_string())
+}
+
+/// Opens a folder in the host's file manager.
+pub(crate) fn open_path(path: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let result = Command::new("explorer.exe").arg(path).spawn();
+    #[cfg(target_os = "linux")]
+    let result = open_on_linux(path, false);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let result = Command::new("open").arg(path).spawn();
+    result.map(|_| ()).map_err(|error| error.to_string())
+}
+
+/// Linux opener candidates in preference order, with the leading arguments
+/// each needs (`gio` takes its `open` subcommand). URLs may fall back to a
+/// browser; folders only to a file-manager-capable opener.
+#[cfg(any(target_os = "linux", test))]
+fn linux_open_candidates(url: bool) -> &'static [(&'static str, &'static [&'static str])] {
+    const URL_OPENERS: &[(&str, &[&str])] = &[
+        ("xdg-open", &[]),
+        ("gio", &["open"]),
+        ("sensible-browser", &[]),
+    ];
+    const PATH_OPENERS: &[(&str, &[&str])] = &[("xdg-open", &[]), ("gio", &["open"])];
+    if url { URL_OPENERS } else { PATH_OPENERS }
+}
+
+/// Opens `target` on Linux with the first candidate present on `PATH`.
+#[cfg(target_os = "linux")]
+fn open_on_linux(target: &str, url: bool) -> std::io::Result<()> {
+    let candidates = linux_open_candidates(url);
+    for (program, leading) in candidates {
+        if !crate::host_setup::which(program) {
+            continue;
+        }
+        return Command::new(program)
+            .args(*leading)
+            .arg(target)
+            .spawn()
+            .map(|_| ());
+    }
+    let tried: Vec<&str> = candidates.iter().map(|(program, _)| *program).collect();
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("no opener found on PATH (tried {})", tried.join(", ")),
+    ))
 }
 
 /// Maps the wizard's macOS version to a `reims-util online-installer` version.
@@ -421,4 +467,29 @@ pub(crate) fn is_udif_dmg(path: &Path) -> Result<bool, String> {
     file.read_exact(&mut trailer)
         .map_err(|error| error.to_string())?;
     Ok(&trailer[..4] == b"koly")
+}
+
+#[cfg(test)]
+mod tests {
+    /// URLs fall back from xdg-open through gio to a browser; folders stop
+    /// at gio (a browser cannot open a directory).
+    #[test]
+    fn linux_opener_candidates_are_url_and_folder_specific() {
+        let names = |url: bool| -> Vec<&'static str> {
+            super::linux_open_candidates(url)
+                .iter()
+                .map(|(program, _)| *program)
+                .collect()
+        };
+        assert_eq!(names(true), ["xdg-open", "gio", "sensible-browser"]);
+        assert_eq!(names(false), ["xdg-open", "gio"]);
+        // `gio` needs its `open` subcommand; the others take the target.
+        for (program, leading) in super::linux_open_candidates(true) {
+            if *program == "gio" {
+                assert_eq!(*leading, ["open"]);
+            } else {
+                assert!(leading.is_empty(), "{program}");
+            }
+        }
+    }
 }
