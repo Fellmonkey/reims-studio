@@ -28,10 +28,11 @@ pub(super) fn ps_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
 }
 
-/// Single-quotes a path for `sh` (the `'\''` idiom escapes a quote).
+/// Single-quotes a path for `sh`; delegates to the canonical
+/// [`crate::args::shell_quote_str`] via the displayed path.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn sh_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+    crate::args::shell_quote_str(&path.display().to_string())
 }
 
 /// PowerShell helper run after the launcher exits: wait for `pid`, move the
@@ -159,13 +160,18 @@ fn prepare_install_windows(_downloaded: &Path, _cache_dir: &Path) -> Result<Path
 }
 
 /// Linux staging: unpack the tarball with the system `tar`, copy the single
-/// `reims-studio` binary to `<exe>.new` and spawn the shell helper detached.
+/// `reims-studio` binary to `<exe>.new` and write the shell helper. Returns
+/// `(staged binary, helper script)`, both executable; spawning the helper
+/// stays in [`prepare_install_linux`].
 #[cfg(target_os = "linux")]
-fn prepare_install_linux(downloaded: &Path, cache_dir: &Path) -> Result<PathBuf, String> {
+fn stage_linux_update(
+    downloaded: &Path,
+    cache_dir: &Path,
+    current_exe: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
     use std::os::unix::fs::PermissionsExt;
 
-    let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let staged = staged_path(&current_exe);
+    let staged = staged_path(current_exe);
     std::fs::create_dir_all(cache_dir).map_err(|error| error.to_string())?;
     let extract_dir = cache_dir.join("extract");
     let _ = std::fs::remove_dir_all(&extract_dir);
@@ -196,11 +202,19 @@ fn prepare_install_linux(downloaded: &Path, cache_dir: &Path) -> Result<PathBuf,
     let script = cache_dir.join("reims-studio-update.sh");
     std::fs::write(
         &script,
-        linux_install_script(std::process::id(), &staged, &current_exe),
+        linux_install_script(std::process::id(), &staged, current_exe),
     )
     .map_err(|error| error.to_string())?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
         .map_err(|error| error.to_string())?;
+    Ok((staged, script))
+}
+
+/// Linux staging: stage the update and spawn the shell helper detached.
+#[cfg(target_os = "linux")]
+fn prepare_install_linux(downloaded: &Path, cache_dir: &Path) -> Result<PathBuf, String> {
+    let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let (_staged, script) = stage_linux_update(downloaded, cache_dir, &current_exe)?;
     Command::new("sh")
         .arg(&script)
         .stdin(std::process::Stdio::null())
@@ -215,4 +229,60 @@ fn prepare_install_linux(downloaded: &Path, cache_dir: &Path) -> Result<PathBuf,
 #[cfg(not(target_os = "linux"))]
 fn prepare_install_linux(_downloaded: &Path, _cache_dir: &Path) -> Result<PathBuf, String> {
     Err(String::from("the Linux updater only runs on Linux"))
+}
+
+#[cfg(test)]
+mod tests {
+    /// The staging half unpacks a release tarball, stages the launcher as
+    /// `<exe>.new` and writes the helper script naming that path. Needs a
+    /// real `tar`, so it is Linux-only (the update path itself is).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_update_stages_the_binary_and_writes_the_helper_script() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let payload = b"fake launcher binary";
+        let archive_dir = root.join("archive").join("reims-studio-linux-x64");
+        std::fs::create_dir_all(&archive_dir).expect("archive dir");
+        std::fs::write(archive_dir.join("reims-studio"), payload).expect("payload");
+        std::fs::write(archive_dir.join("SHA256SUMS"), b"unused").expect("checksum");
+        let tarball = root.join("reims-studio-linux-x64.tar.gz");
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(root.join("archive"))
+            .arg("reims-studio-linux-x64")
+            .status()
+            .expect("run tar");
+        assert!(status.success(), "tar creates the fixture archive");
+
+        let install_dir = root.join("install");
+        std::fs::create_dir_all(&install_dir).expect("install dir");
+        let current_exe = install_dir.join("reims-studio");
+        std::fs::write(&current_exe, b"old binary").expect("old exe");
+        let cache = root.join("cache");
+
+        let (staged, script) =
+            super::stage_linux_update(&tarball, &cache, &current_exe).expect("staged update");
+        assert_eq!(staged, install_dir.join("reims-studio.new"));
+        assert_eq!(std::fs::read(&staged).expect("staged binary"), payload);
+        let mode = std::fs::metadata(&staged)
+            .expect("staged meta")
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "staged binary is executable");
+
+        assert_eq!(script, cache.join("reims-studio-update.sh"));
+        let text = std::fs::read_to_string(&script).expect("script text");
+        assert_eq!(
+            text,
+            super::linux_install_script(std::process::id(), &staged, &current_exe)
+        );
+        assert!(text.contains("mv -f --"), "{text}");
+        assert!(text.contains("reims-studio.new"), "{text}");
+    }
 }

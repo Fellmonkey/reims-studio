@@ -12,9 +12,11 @@ use super::{CmdOutcome, Flags, settings};
 fn qmp_roundtrip(root: &Path, command: &Value) -> Result<Value, String> {
     let _settings = settings(root)?;
     let socket = crate::actions::ctl::qmp_socket_path(root, reims_engine_mgr::DEFAULT_VM);
-    let mut reader = crate::qmp::connect_unix(&socket, std::time::Duration::from_secs(5))?;
-    crate::qmp::send(&mut reader, command)?;
-    crate::qmp::read_reply(&mut reader)
+    let key = crate::qmp::SessionKey::new(Some(socket), 0);
+    crate::qmp::with_qmp_session(&key, |reader| {
+        crate::qmp::send(reader, command)?;
+        crate::qmp::read_reply(reader)
+    })
 }
 
 /// Sends one command, turning a QMP `error` reply into a failure.
@@ -24,6 +26,29 @@ fn qmp_send(root: &Path, command: &Value) -> Result<(), String> {
         return Err(format!("QMP error: {error}"));
     }
     Ok(())
+}
+
+/// Sends a whole typed run over one session, pacing successive keystrokes
+/// by [`crate::qmp::KEY_PACE`]: back-to-back `send-key` commands lose
+/// characters between the guest keyboard device's polls, and one lock
+/// hold keeps another feature's commands out of the middle of the text.
+fn qmp_send_many(root: &Path, commands: &[Value]) -> Result<(), String> {
+    let _settings = settings(root)?;
+    let socket = crate::actions::ctl::qmp_socket_path(root, reims_engine_mgr::DEFAULT_VM);
+    let key = crate::qmp::SessionKey::new(Some(socket), 0);
+    crate::qmp::with_qmp_session(&key, |reader| {
+        for (index, command) in commands.iter().enumerate() {
+            if index > 0 {
+                std::thread::sleep(crate::qmp::KEY_PACE);
+            }
+            let reply =
+                crate::qmp::send(reader, command).and_then(|()| crate::qmp::read_reply(reader))?;
+            if let Some(error) = reply.get("error") {
+                return Err(format!("QMP error: {error}"));
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn qmp_outcome(root: &Path, args: &[String]) -> CmdOutcome {
@@ -52,16 +77,8 @@ pub(super) fn qmp_outcome(root: &Path, args: &[String]) -> CmdOutcome {
 /// released before the guest polls the keyboard.
 pub(super) fn key_chord_command(chord: &str, keymap: &KeymapConfig) -> Result<Value, String> {
     let keys = crate::qmp::parse_key_chord(chord, keymap)?;
-    Ok(json!({
-        "execute": "send-key",
-        "arguments": {
-            "keys": keys
-                .iter()
-                .map(|key| json!({ "type": "qcode", "data": key }))
-                .collect::<Vec<_>>(),
-            "hold-time": 100,
-        },
-    }))
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    Ok(crate::qmp::send_key_command(&refs))
 }
 
 /// The keymap a `key` command runs under: the VM's saved keymap (raw
@@ -106,92 +123,119 @@ pub(super) fn key_outcome(root: &Path, args: &[String], flags: &Flags) -> CmdOut
     )
 }
 
-/// QKeyCode names for `a`-`z` and `0`-`9`, so characters map without leaking.
-static LETTERS: &str = "abcdefghijklmnopqrstuvwxyz";
-static DIGITS: &str = "0123456789";
-
-/// The QKeyCode(s) for one character: lowercase and digits plain, uppercase
-/// and shifted punctuation as shift+key. `None` when the character has no key.
-fn char_qcodes(character: char) -> Option<Vec<&'static str>> {
-    let (modified, base): (bool, &'static str) = match character {
-        'a'..='z' => {
-            let index = character as usize - 'a' as usize;
-            (false, &LETTERS[index..index + 1])
-        }
-        'A'..='Z' => {
-            let index = character as usize - 'A' as usize;
-            (true, &LETTERS[index..index + 1])
-        }
-        '0'..='9' => {
-            let index = character as usize - '0' as usize;
-            (false, &DIGITS[index..index + 1])
-        }
-        ' ' => (false, "spc"),
-        '\n' | '\r' => (false, "ret"),
-        '\t' => (false, "tab"),
-        '-' => (false, "minus"),
-        '=' => (false, "equal"),
-        '[' => (false, "bracket_left"),
-        ']' => (false, "bracket_right"),
-        ';' => (false, "semicolon"),
-        '\'' => (false, "apostrophe"),
-        '`' => (false, "grave_accent"),
-        '\\' => (false, "backslash"),
-        ',' => (false, "comma"),
-        '.' => (false, "dot"),
-        '/' => (false, "slash"),
-        '!' => (true, "1"),
-        '@' => (true, "2"),
-        '#' => (true, "3"),
-        '$' => (true, "4"),
-        '%' => (true, "5"),
-        '^' => (true, "6"),
-        '&' => (true, "7"),
-        '*' => (true, "8"),
-        '(' => (true, "9"),
-        ')' => (true, "0"),
-        '_' => (true, "minus"),
-        '+' => (true, "equal"),
-        '{' => (true, "bracket_left"),
-        '}' => (true, "bracket_right"),
-        ':' => (true, "semicolon"),
-        '"' => (true, "apostrophe"),
-        '~' => (true, "grave_accent"),
-        '|' => (true, "backslash"),
-        '<' => (true, "comma"),
-        '>' => (true, "dot"),
-        '?' => (true, "slash"),
-        _ => return None,
-    };
-    let mut keys = Vec::new();
-    if modified {
-        keys.push("shift");
-    }
-    keys.push(base);
-    Some(keys)
-}
-
-/// Builds one `send-key` command per character of `text`.
+/// Builds one `send-key` command per character of `text` (shared table
+/// and command shape in `crate::qmp`).
 pub(super) fn type_commands(text: &str) -> Result<Vec<Value>, String> {
     let mut commands = Vec::new();
     for character in text.chars() {
-        let Some(qcodes) = char_qcodes(character) else {
+        let Some(qcodes) = crate::qmp::char_qcodes(character) else {
             return Err(format!(
                 "no key for character '{character}' (U+{:04X})",
                 character as u32
             ));
         };
-        commands.push(json!({
-            "execute": "send-key",
-            "arguments": {
-                "keys": qcodes
-                    .iter()
-                    .map(|qcode| json!({ "type": "qcode", "data": qcode }))
-                    .collect::<Vec<_>>(),
-            },
-        }));
+        commands.push(crate::qmp::send_key_command(&qcodes));
     }
     Ok(commands)
+}
+
+/// Queues unicode text for the guest agent to insert. QMP `send-key` has
+/// no qcode for most non-ASCII characters, so they travel through the
+/// bridge queue instead; the agent stages them on the guest pasteboard
+/// and asks the launcher to press Cmd+V over QMP (no Accessibility
+/// grant needed in the guest). Fails when the bridge is not serving
+/// (launcher not running the VM) or has no token.
+fn queue_type_via_bridge(root: &Path, text: &str) -> Result<(), String> {
+    let port = settings(root)?.bridge_port;
+    let token_path = root
+        .join("vms")
+        .join(reims_engine_mgr::DEFAULT_VM)
+        .join("bridge.token");
+    let token = std::fs::read_to_string(&token_path)
+        .map_err(|error| format!("cannot read the bridge token ({error})"))?;
+    let agent = crate::http::loopback_agent(std::time::Duration::from_secs(3));
+    agent
+        .post(&format!("http://127.0.0.1:{port}/input/type"))
+        .header("Authorization", format!("Bearer {}", token.trim()))
+        .send(text.to_owned())
+        .map(|_| ())
+        .map_err(|error| {
+            format!(
+                "guest bridge unreachable on port {port} ({error}); \
+                 unicode typing needs the launcher running the guest agent"
+            )
+        })?;
+    // The agent inserts the text via a staged paste that waits for a
+    // host-side Cmd+V. With the GUI running its tick services that;
+    // without it (headless testing) this process does — claim-gated so
+    // exactly one of us presses.
+    service_queued_paste(root, &agent, port, token.trim())
+}
+
+/// Waits for the guest agent to stage the queued text, claims the paste
+/// if the GUI tick has not, presses Cmd+V over QMP, and confirms — or
+/// returns once the pending paste clears (the GUI pressed it).
+fn service_queued_paste(
+    root: &Path,
+    agent: &ureq::Agent,
+    port: u16,
+    token: &str,
+) -> Result<(), String> {
+    let auth = format!("Bearer {token}");
+    // The agent-side worst case (restore the saved clipboard, stage the
+    // new pasteboard, signal the bridge) can exceed 30 s before the paste
+    // is even pending; the bridge's own 10 s window is per staged POST
+    // and re-arms per attempt, so this wait gets a wider budget.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let mut saw_pending = false;
+    // One claim token per seq-attempt, reused across this repoll loop for
+    // the same seq (a 409 stand-down keeps retrying as the same presser);
+    // a new seq mints a new token.
+    let mut claim_for: Option<(u64, String)> = None;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(String::from(
+                "timed out waiting for the guest agent to confirm the paste",
+            ));
+        }
+        let pending = agent
+            .get(&format!("http://127.0.0.1:{port}/input/paste-pending"))
+            .header("Authorization", &auth)
+            .call()
+            .ok()
+            .and_then(|mut response| response.body_mut().read_to_string().ok())
+            .and_then(|body| body.trim().parse::<u64>().ok());
+        let Some(seq) = pending else {
+            if saw_pending {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        };
+        saw_pending = true;
+        let claim_token = match &claim_for {
+            Some((held_seq, held_token)) if *held_seq == seq => held_token.clone(),
+            _ => {
+                let minted = crate::bridge::new_paste_claim_token();
+                claim_for = Some((seq, minted.clone()));
+                minted
+            }
+        };
+        // Ok(false) (the GUI claimed it) and Err (transport) both mean
+        // "not ours to press": sleep and poll again, as before.
+        let claimed = matches!(
+            crate::bridge::claim_paste(agent, port, token, &claim_token, seq),
+            Ok(true)
+        );
+        if !claimed {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        }
+        let chord = key_chord_command("cmd+v", &KeymapConfig::raw())?;
+        qmp_send(root, &chord)?;
+        crate::bridge::confirm_paste_done(agent, port, token, &claim_token, seq)?;
+        return Ok(());
+    }
 }
 
 pub(super) fn type_outcome(root: &Path, args: &[String]) -> CmdOutcome {
@@ -201,12 +245,23 @@ pub(super) fn type_outcome(root: &Path, args: &[String]) -> CmdOutcome {
     let text = args.join(" ");
     let commands = match type_commands(&text) {
         Ok(commands) => commands,
-        Err(error) => return CmdOutcome::usage(error),
-    };
-    for command in &commands {
-        if let Err(error) = qmp_send(root, command) {
-            return CmdOutcome::fail(error);
+        Err(error) => {
+            return match queue_type_via_bridge(root, &text) {
+                Ok(()) => CmdOutcome::ok(
+                    json!({ "queued": true, "chars_sent": text.chars().count() }),
+                    format!(
+                        "Queued {} character(s) for the guest agent to type.",
+                        text.chars().count()
+                    ),
+                ),
+                Err(queue_error) => CmdOutcome::usage(format!(
+                    "{error}; also not queueable for the guest agent: {queue_error}"
+                )),
+            };
         }
+    };
+    if let Err(error) = qmp_send_many(root, &commands) {
+        return CmdOutcome::fail(error);
     }
     CmdOutcome::ok(
         json!({ "chars_sent": text.chars().count() }),
@@ -311,25 +366,26 @@ pub(super) fn drag_outcome(root: &Path, args: &[String]) -> CmdOutcome {
         return CmdOutcome::fail(error);
     }
     let socket = crate::actions::ctl::qmp_socket_path(root, reims_engine_mgr::DEFAULT_VM);
-    let mut reader = match crate::qmp::connect_unix(&socket, std::time::Duration::from_secs(5)) {
-        Ok(reader) => reader,
-        Err(error) => return CmdOutcome::fail(error),
-    };
+    let key = crate::qmp::SessionKey::new(Some(socket), 0);
     let commands = drag_commands(x1, y1, x2, y2);
     let last = commands.len() - 1;
-    for (index, command) in commands.iter().enumerate() {
-        let result = crate::qmp::send(&mut reader, command)
-            .and_then(|()| crate::qmp::read_reply(&mut reader));
-        match result {
-            Ok(reply) if !reply.to_string().contains("\"error\"") => {}
-            Ok(reply) => return CmdOutcome::fail(format!("QMP error: {reply}")),
-            Err(error) => return CmdOutcome::fail(error),
+    let drag_result = crate::qmp::with_qmp_session(&key, |reader| {
+        for (index, command) in commands.iter().enumerate() {
+            let reply =
+                crate::qmp::send(reader, command).and_then(|()| crate::qmp::read_reply(reader))?;
+            if reply.get("error").is_some() {
+                return Err(format!("QMP error: {reply}"));
+            }
+            // Between points while held (after the press, before the release):
+            // let the tablet poll catch up so the guest tracks a real drag.
+            if (1..last).contains(&index) {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
         }
-        // Between points while held (after the press, before the release):
-        // let the tablet poll catch up so the guest tracks a real drag.
-        if (1..last).contains(&index) {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-        }
+        Ok(())
+    });
+    if let Err(error) = drag_result {
+        return CmdOutcome::fail(error);
     }
     CmdOutcome::ok(
         json!({ "from": [x1, y1], "to": [x2, y2], "steps": DRAG_STEPS }),

@@ -35,7 +35,7 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
                     return Task::none();
                 }
             }
-            studio.vm.launched = false;
+            studio.vm.mark_stopped();
             studio.vm.started_at = None;
             studio.vm.liveness_misses = 0;
             studio.vm.launch_error = None;

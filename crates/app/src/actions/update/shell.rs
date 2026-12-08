@@ -9,7 +9,7 @@ use super::autoupdate::{
     on_update_check_finished, on_update_download_finished,
 };
 use super::list_snapshots_task;
-use super::tick::on_tick;
+use super::tick::{on_guest_window_discovered, on_tick};
 use super::{apply_ui_prefs, current_ui_prefs};
 use crate::state::Job;
 use crate::ui::theme::Notice;
@@ -24,6 +24,9 @@ use crate::{
 pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
         Message::Tick => on_tick(studio),
+        Message::GuestWindowDiscovered(generation, pid, window) => {
+            on_guest_window_discovered(studio, generation, pid, window)
+        }
         Message::AnimationTick => Task::none(),
         Message::DismissToast(id) => {
             studio.toasts.dismiss(id);
@@ -175,8 +178,67 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.status = Notice::success(studio.locale.tr("act-copied"));
             clipboard::write(value)
         }
+        Message::ExportDiagnostics => {
+            let root = studio.portable_root.clone();
+            let generated_at_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs().min(i64::MAX as u64) as i64);
+            let findings: Vec<String> = studio
+                .doctor
+                .report
+                .as_ref()
+                .map(|report| crate::diagnostics::format_doctor_findings(&report.findings))
+                .unwrap_or_default();
+            let app_log = studio.logs.page(0, studio.logs.len());
+            let vm_name = studio.vm_name.clone();
+            // File reads, redaction and ZIP building run on a blocking
+            // worker, never inside the UI update tick.
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || -> Result<String, String> {
+                        let mut logs: Vec<(String, String)> = vec![(String::from("app"), app_log)];
+                        logs.extend(crate::diagnostics::collect_logs(&root, &vm_name));
+                        let config_json = crate::vm::read_vm_config(&root, &vm_name)
+                            .ok()
+                            .and_then(|config| serde_json::to_value(config).ok());
+                        let target =
+                            crate::diagnostics::default_export_path(&root, generated_at_unix);
+                        let display = target.display().to_string();
+                        crate::diagnostics::write_export(
+                            &root,
+                            &target,
+                            generated_at_unix,
+                            findings,
+                            logs,
+                            config_json,
+                        )?;
+                        Ok(display)
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("diagnostics task failed: {error}")))
+                },
+                Message::DiagnosticsExported,
+            )
+        }
+        Message::DiagnosticsExported(result) => {
+            match result {
+                Ok(path) => {
+                    studio.status = Notice::success(studio.locale.tr_args(
+                        "act-export-diagnostics-done",
+                        &crate::i18n::make_args([("path", crate::i18n::owned_arg(path))]),
+                    ));
+                }
+                Err(error) => {
+                    studio.status = Notice::error(studio.locale.tr_args(
+                        "act-export-diagnostics-failed",
+                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+                    ));
+                }
+            }
+            Task::none()
+        }
         Message::OpenPath(path) => {
-            match crate::open_url(&path) {
+            match crate::open_path(&path) {
                 Ok(()) => {
                     studio.status = Notice::success(studio.locale.tr_args(
                         "act-opened-path",

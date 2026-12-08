@@ -7,6 +7,7 @@ use iced::{Task, clipboard};
 use super::autoupdate::update_check_task;
 use super::bridge::{bridge_credentials, bridge_health_task, type_guest_setup_task};
 use crate::guest_network_task;
+use crate::guest_paste_pending_task;
 use crate::state::Job;
 use crate::ui::theme::Tone;
 use crate::update_check;
@@ -154,6 +155,65 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         studio.bridge.clipboard_pending = true;
         tasks.push(clipboard::read().map(Message::HostClipboardRead));
     }
+    // Guest-window preferences (borderless, aspect lock) are applied to the
+    // engine's window here: the launcher finds it by the QEMU pid and never
+    // fights a resize mid-drag — aspect snaps only once the size settles.
+    if studio.vm.launched {
+        // Window discovery (a process/window enumeration) runs on a
+        // blocking worker, never on the UI thread: at most one probe in
+        // flight, retried every 10 ticks while the pid or window is
+        // unknown and a window preference is actually active.
+        let prefs_active = studio
+            .vm_config
+            .as_ref()
+            .is_some_and(|config| config.borderless || config.lock_aspect_ratio);
+        let probe_reachable = !cfg!(target_os = "linux")
+            || guest_window_probe_reachable(
+                std::env::var_os("WAYLAND_DISPLAY").is_some(),
+                std::env::var_os("DISPLAY").is_some(),
+            );
+        if prefs_active && !probe_reachable {
+            // Native Wayland has no X11 window to find: say so once
+            // instead of retrying silently forever.
+            warn_guest_window_unreachable(studio);
+        } else if prefs_active
+            && (studio.vm.window_pid.is_none() || studio.vm.guest_window.is_none())
+            && !studio.vm.window_discovery_pending
+            && studio.ticks >= studio.vm.window_next_probe_tick
+        {
+            studio.vm.window_discovery_pending = true;
+            studio.vm.window_next_probe_tick = studio.ticks + 10;
+            let known_pid = studio.vm.window_pid;
+            // Stamp the probe with the current boot generation: if the VM
+            // stops (and the generation bumps) before it lands, the
+            // handler ignores the stale result entirely.
+            let generation = studio.vm.window_generation;
+            tasks.push(Task::perform(
+                async move {
+                    let discovered = tokio::task::spawn_blocking(move || {
+                        let pid = known_pid.or_else(reims_platform::find_qemu_pid);
+                        let window = pid.and_then(reims_platform::find_guest_window);
+                        (pid, window)
+                    })
+                    .await
+                    .unwrap_or((None, None));
+                    (generation, discovered.0, discovered.1)
+                },
+                |discovered| {
+                    Message::GuestWindowDiscovered(discovered.0, discovered.1, discovered.2)
+                },
+            ));
+        }
+        apply_guest_window_preferences(studio);
+    } else {
+        // Idempotent tidy-up only: the generation bump belongs to the
+        // stop transition itself (`mark_stopped`, called where
+        // `launched` flips to false), so a probe still in flight from
+        // this boot is invalidated there — not once per tick here,
+        // which would also invalidate probes for a later boot.
+        studio.vm.clear_guest_window_state();
+        studio.vm.window_discovery_pending = false;
+    }
     // The guest reports its addresses about once a minute; reading them back
     // less often than the clipboard loop keeps this to one loopback GET.
     if studio.vm.launched
@@ -164,6 +224,36 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     {
         studio.bridge.network_pending = true;
         tasks.push(guest_network_task(port, token, studio.locale.active));
+    }
+    // The guest agent reports its frontmost app continuously; frontmost
+    // changes matter sooner than the minute-cadence network address
+    // report above, so read it back every 8 ticks (about 2 s at the
+    // fast tick cadence). One poll at a time.
+    if studio.vm.launched
+        && studio.bridge.healthy
+        && !studio.bridge.active_window_pending
+        && studio.ticks.is_multiple_of(8)
+        && let Some((port, token)) = bridge_credentials(studio)
+    {
+        studio.bridge.active_window_pending = true;
+        tasks.push(crate::bridge::guest_active_window_task(
+            port,
+            token,
+            studio.locale.active,
+        ));
+    }
+    // A paste the guest agent staged waits on this host to press the paste
+    // chord; the agent holds its clipboard until we confirm, so poll it on
+    // a short cycle (every 2 ticks). One poll at a time.
+    if studio.vm.launched
+        && studio.bridge.healthy
+        && !studio.bridge.paste_fetch_pending
+        && !studio.bridge.paste_sending
+        && studio.ticks.is_multiple_of(2)
+        && let Some((port, token)) = bridge_credentials(studio)
+    {
+        studio.bridge.paste_fetch_pending = true;
+        tasks.push(guest_paste_pending_task(port, token, studio.locale.active));
     }
     // Opt-in automatic guest setup: once per boot, a short grace after the
     // start so the desktop is up, and only while the agent has not answered
@@ -203,7 +293,7 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
                 }
                 if studio.vm.liveness_misses >= crate::constants::VM_LIVENESS_MISSES_TO_STOP {
                     stop_bridge(studio);
-                    studio.vm.launched = false;
+                    studio.vm.mark_stopped();
                     studio.vm.started_at = None;
                     studio.vm.liveness_misses = 0;
                     studio.vm.status = None;
@@ -296,4 +386,170 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         }
     }
     Task::batch(tasks)
+}
+
+/// Stores an off-thread guest-window discovery result. A stale result
+/// (generation mismatch: the VM stopped and restarted while the probe
+/// ran) is ignored entirely — pending flag included, since the stop
+/// transition already cleared it. On a matching generation the pending
+/// flag clears and the pid/window are stored only while the VM is still
+/// launched, so a probe that lands after a stop cannot resurrect a stale
+/// window for the next boot.
+pub(super) fn on_guest_window_discovered(
+    studio: &mut Studio,
+    generation: u64,
+    pid: Option<u32>,
+    window: Option<reims_platform::GuestWindowHandle>,
+) -> Task<Message> {
+    if generation != studio.vm.window_generation {
+        return Task::none();
+    }
+    studio.vm.window_discovery_pending = false;
+    if studio.vm.launched {
+        if pid.is_some() {
+            studio.vm.window_pid = pid;
+        }
+        if window.is_some() {
+            // Defense in depth: never silently drop a cached handle
+            // that may still own a platform-saved borderless style.
+            // A different incoming handle forgets the old style and
+            // resets the per-window applied/aspect tracking (the pid
+            // is the same by construction — the probe found this
+            // window for it — so pid/discovery state are untouched).
+            if let Some(old) = studio.vm.guest_window
+                && Some(old) != window
+            {
+                reims_platform::forget_saved_window_style(&old);
+                studio.vm.borderless_applied = false;
+                studio.vm.aspect_size = None;
+                studio.vm.aspect_stable = 0;
+            }
+            studio.vm.guest_window = window;
+        }
+    }
+    Task::none()
+}
+
+/// Whether a client size's aspect differs from the guest resolution's by
+/// more than about two percent (cross-multiplied, no floats).
+fn aspect_mismatched(client_w: u32, client_h: u32, guest_w: u32, guest_h: u32) -> bool {
+    if client_w == 0 || client_h == 0 || guest_w == 0 || guest_h == 0 {
+        return false;
+    }
+    let lhs = u64::from(client_w) * u64::from(guest_h);
+    let rhs = u64::from(client_h) * u64::from(guest_w);
+    lhs.abs_diff(rhs).saturating_mul(50) > lhs.max(rhs)
+}
+
+/// Whether guest-window discovery can ever succeed on this display setup.
+/// The Linux implementation only speaks X11: a native Wayland session
+/// (WAYLAND_DISPLAY set, DISPLAY unset) exposes no window to find, so
+/// probing would retry silently forever.
+fn guest_window_probe_reachable(wayland_display: bool, x11_display: bool) -> bool {
+    x11_display || !wayland_display
+}
+
+/// Logs the native-Wayland warning at most once per session, so the tick
+/// loop cannot spam it.
+fn warn_guest_window_unreachable(studio: &mut Studio) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        studio.push_log(studio.locale.tr("guest-window-wayland-unavailable"));
+    }
+}
+
+/// Applies borderless and aspect-lock preferences to the running guest
+/// window. Window discovery is cached per boot; failures are silent by
+/// design (an engine build owns its window — the launcher only adjusts it
+/// when the user asked for a preference it can honor).
+fn apply_guest_window_preferences(studio: &mut Studio) {
+    let Some(config) = studio.vm_config.clone() else {
+        return;
+    };
+    if !config.borderless && !config.lock_aspect_ratio && !studio.vm.borderless_applied {
+        return;
+    }
+    // Discovery is asynchronous (see the tick probe above): with no pid
+    // or no window yet there is nothing to apply this tick.
+    let Some(pid) = studio.vm.window_pid else {
+        return;
+    };
+    if !reims_platform::qemu_process_is_alive(pid) {
+        // Reset the cached window state WITHOUT bumping the generation:
+        // this is a runtime reset within the current boot, and a
+        // legitimately in-flight discovery probe for this boot must
+        // still land. Only the stop transition bumps
+        // (`VmRuntimeState::mark_stopped`). Clearing also forgets the
+        // platform-saved style for the dead pid's window.
+        studio.vm.clear_guest_window_state();
+        return;
+    }
+    let Some(window) = studio.vm.guest_window else {
+        return;
+    };
+    if config.borderless {
+        if !studio.vm.borderless_applied && reims_platform::set_borderless(&window, true) {
+            studio.vm.borderless_applied = true;
+        }
+    } else if studio.vm.borderless_applied && reims_platform::set_borderless(&window, false) {
+        studio.vm.borderless_applied = false;
+    }
+    // The poll-based snap is the fallback for engines without the native
+    // aspect-lock switch (set at start). With auto-resolution the stored
+    // resolution may not be the guest's actual one, so the native switch
+    // alone applies there.
+    if config.lock_aspect_ratio
+        && config.graphics.supports_aspect_lock()
+        && !config.auto_resolution
+        && let Some((width, height)) = reims_platform::client_size(&window)
+    {
+        if studio.vm.aspect_size == Some((width, height)) {
+            studio.vm.aspect_stable = studio.vm.aspect_stable.saturating_add(1);
+        } else {
+            studio.vm.aspect_size = Some((width, height));
+            studio.vm.aspect_stable = 0;
+        }
+        if studio.vm.aspect_stable >= 2
+            && aspect_mismatched(
+                width,
+                height,
+                config.resolution.width,
+                config.resolution.height,
+            )
+        {
+            reims_platform::resize_preserving_aspect(
+                &window,
+                config.resolution.width,
+                config.resolution.height,
+            );
+            studio.vm.aspect_size = None;
+            studio.vm.aspect_stable = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::aspect_mismatched;
+    use super::guest_window_probe_reachable;
+
+    /// Native Wayland exposes no X11 window; XWayland (DISPLAY set) does.
+    #[test]
+    fn guest_window_probe_is_skipped_only_on_native_wayland() {
+        assert!(guest_window_probe_reachable(false, false));
+        assert!(guest_window_probe_reachable(false, true));
+        assert!(guest_window_probe_reachable(true, true));
+        assert!(!guest_window_probe_reachable(true, false));
+    }
+
+    #[test]
+    fn aspect_mismatch_tolerates_small_differences() {
+        assert!(!aspect_mismatched(1920, 1080, 1920, 1080));
+        assert!(!aspect_mismatched(1930, 1080, 1920, 1080));
+        assert!(!aspect_mismatched(1280, 720, 1920, 1080));
+        assert!(aspect_mismatched(1000, 1000, 1920, 1080));
+        assert!(aspect_mismatched(2560, 1080, 1920, 1080));
+        assert!(!aspect_mismatched(0, 1080, 1920, 1080));
+        assert!(!aspect_mismatched(1920, 1080, 0, 0));
+    }
 }

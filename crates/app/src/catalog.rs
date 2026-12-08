@@ -670,6 +670,34 @@ mod tests {
         assert!(counter.load(Ordering::Relaxed) > 0);
         let bundle = reims_engine_mgr::engine_dir(directory.path(), &engine.engine_id);
         assert!(bundle.join("manifest.json").exists());
+        // On Unix the archive's executable bits must survive the unpack or
+        // every bundled tool fails to spawn with EACCES. The unit-level
+        // fixture in reims-engine-mgr's unpack tests pins the exact modes;
+        // here we only require any bundled tool present to be executable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut checked = false;
+            for tool in [
+                reims_engine_mgr::Tool::Qemu,
+                reims_engine_mgr::Tool::QemuImg,
+                reims_engine_mgr::Tool::ReimsCtl,
+                reims_engine_mgr::Tool::ReimsUtil,
+            ] {
+                let path = bundle.join("bin").join(tool.file_name());
+                if let Ok(metadata) = std::fs::metadata(&path) {
+                    checked = true;
+                    assert_ne!(
+                        metadata.permissions().mode() & 0o111,
+                        0,
+                        "{} must be executable after unpack",
+                        path.display()
+                    );
+                }
+            }
+            assert!(checked, "real engine archive shipped no bin tools");
+        }
     }
 
     #[test]

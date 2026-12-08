@@ -5,7 +5,10 @@ use iced::Task;
 use crate::state::KeyMod;
 use crate::ui::theme::Notice;
 use crate::ui::toast::Kind as ToastKind;
-use crate::{Message, Studio, apply_edit, save_settings, set_vm_forwards, set_vm_keymap};
+use crate::{
+    Message, Studio, apply_edit, save_settings, set_vm_display_settings, set_vm_forwards,
+    set_vm_keymap,
+};
 use reims_core::prelude::{
     ForwardBind, ForwardProtocol, GuestForward, KeyBinding, KeymapConfig, KeymapPreset,
 };
@@ -77,6 +80,28 @@ fn apply_keymap(studio: &mut Studio, keymap: KeymapConfig, announce: bool) {
                 &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
             ));
             studio.push_log(studio.locale.tr("act-keymap-save-failed-log"));
+        }
+    }
+}
+
+/// Persists the display/clipboard toggles into an existing VM contract, as
+/// [`apply_keymap`] persists the keymap. In the wizard there is no contract
+/// yet, so the form values alone ride the creation job.
+fn apply_display_settings(studio: &mut Studio) {
+    if studio.vm_config.is_none() {
+        return;
+    }
+    match set_vm_display_settings(studio) {
+        Ok(()) => {
+            studio.status = Notice::success(studio.locale.tr("act-display-saved"));
+            studio.push_log(studio.locale.tr("act-display-saved-log"));
+        }
+        Err(error) => {
+            studio.status = Notice::error(studio.locale.tr_args(
+                "act-display-not-saved",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
+            ));
+            studio.push_log(studio.locale.tr("act-display-save-failed-log"));
         }
     }
 }
@@ -166,6 +191,26 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::ToggleAutoGuestSetup(on) => {
             studio.form.auto_guest_setup = on;
+            Task::none()
+        }
+        Message::ToggleLockAspect(on) => {
+            studio.form.lock_aspect_ratio = on;
+            apply_display_settings(studio);
+            Task::none()
+        }
+        Message::ToggleAutoResolution(on) => {
+            studio.form.auto_resolution = on;
+            apply_display_settings(studio);
+            Task::none()
+        }
+        Message::ToggleBorderless(on) => {
+            studio.form.borderless = on;
+            apply_display_settings(studio);
+            Task::none()
+        }
+        Message::ToggleClipboardFiles(on) => {
+            studio.form.clipboard_files = on;
+            apply_display_settings(studio);
             Task::none()
         }
         Message::SetKeymapPreset(preset) => {

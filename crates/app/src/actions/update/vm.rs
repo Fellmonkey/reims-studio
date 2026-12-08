@@ -2,7 +2,7 @@
 
 use iced::Task;
 use reims_core::prelude::VmConfig;
-use reims_engine_mgr::engine_dir;
+use reims_engine_mgr::Tool;
 
 use super::snapshots::{
     list_snapshots_task, on_compact_disk, on_discard_suspend, on_resume_vm, on_snapshot_op,
@@ -163,7 +163,7 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     vm_started_effects(studio, &config, &message)
                 }
                 Err(error) => {
-                    studio.vm.launched = false;
+                    studio.vm.mark_stopped();
                     studio.vm.liveness_misses = 0;
                     studio.vm.launch_error = Some(error.clone());
                     studio.status = Notice::error(studio.locale.tr_args(
@@ -220,7 +220,7 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             match result {
                 Ok(info) => {
                     stop_bridge(studio);
-                    studio.vm.launched = false;
+                    studio.vm.mark_stopped();
                     studio.vm.started_at = None;
                     studio.vm.liveness_misses = 0;
                     studio.vm.status = None;
@@ -459,7 +459,7 @@ fn on_vm_command_done(
             }
             if kind == CtlReplyKind::Stop {
                 stop_bridge(studio);
-                studio.vm.launched = false;
+                studio.vm.mark_stopped();
                 studio.vm.started_at = None;
                 studio.vm.liveness_misses = 0;
                 studio.vm.status = None;
@@ -515,9 +515,10 @@ fn on_create_arm_vm(studio: &mut Studio) -> Task<Message> {
         studio.status = Notice::error(studio.locale.tr("act-install-engine-first"));
         return Task::none();
     };
-    let dir = engine_dir(&studio.portable_root, &engine_id).join("bin");
-    let ctl = dir.join("reims-ctl");
-    let util = dir.join("reims-util");
+    // Platform file names (`.exe` on Windows, bare names on Linux) through
+    // the engine layout helper: the handler can never name the wrong path.
+    let ctl = reims_engine_mgr::tool(&studio.portable_root, &engine_id, Tool::ReimsCtl);
+    let util = reims_engine_mgr::tool(&studio.portable_root, &engine_id, Tool::ReimsUtil);
     if !ctl.is_file() {
         studio.status = Notice::error(studio.locale.tr("act-no-arm-ctl"));
         return Task::none();

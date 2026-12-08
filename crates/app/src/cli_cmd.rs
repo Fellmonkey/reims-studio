@@ -16,6 +16,7 @@ use reims_core::prelude::{Channel, KeymapConfig, Settings as StudioSettings, VmC
 
 mod capture;
 mod doctor;
+mod export;
 mod input;
 mod runtime;
 mod snapshot;
@@ -90,20 +91,40 @@ pub(crate) fn run_cli(arguments: &[String]) -> i32 {
         crate::pipe_proto::Request::new(&path_strs(&path), args.clone(), flags.json, flags.yes);
     request.keymap = flags.keymap.clone();
     request.keymap_invalid = flags.keymap_invalid;
-    if let Some(response) = crate::pipe_proto::try_request(&root, &request) {
-        if response.ok {
-            print_outcome(&flags, response.data.unwrap_or(Value::Null), None);
-            return 0;
+    match crate::pipe_proto::try_request(&root, &request) {
+        crate::pipe_proto::PipeAttempt::Answered(response) => {
+            if response.ok {
+                print_outcome(&flags, response.data.unwrap_or(Value::Null), None);
+                return 0;
+            }
+            let message = response
+                .error
+                .unwrap_or_else(|| String::from("command failed"));
+            print_outcome(&flags, json!({ "error": message }), Some(&message));
+            return 1;
         }
-        let message = response
-            .error
-            .unwrap_or_else(|| String::from("command failed"));
-        print_outcome(&flags, json!({ "error": message }), Some(&message));
-        return 1;
+        crate::pipe_proto::PipeAttempt::Failed(reason) => {
+            let message = unanswered_instance_message(&reason);
+            print_outcome(&flags, json!({ "error": message }), Some(&message));
+            return 1;
+        }
+        crate::pipe_proto::PipeAttempt::NoInstance => {}
     }
     let outcome = execute(&root, &path, &args, &flags);
     print_outcome(&flags, outcome.data.clone(), Some(&outcome.human));
     outcome.code
+}
+
+/// Error shown when a running instance was reached but did not answer.
+///
+/// The command is deliberately not re-run in-process: the instance may
+/// still be executing it, and a second run would open a second QMP session
+/// against the same VM.
+fn unanswered_instance_message(reason: &str) -> String {
+    format!(
+        "the running instance did not answer ({reason}); \
+         the command was not executed twice"
+    )
 }
 
 fn print_outcome(flags: &Flags, data: Value, human: Option<&str>) {
@@ -185,7 +206,7 @@ fn split_command(mut positionals: Vec<String>) -> (Vec<String>, Vec<String>) {
     };
     let split_at = if matches!(
         first,
-        "vm" | "runtime" | "installer" | "snapshot" | "update" | "disk"
+        "vm" | "runtime" | "installer" | "snapshot" | "update" | "disk" | "diagnostics"
     ) {
         usize::from(positionals.len() >= 2) + 1
     } else if matches!(
@@ -227,6 +248,7 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         [] | ["help"] | ["--help"] | ["-h"] => help_outcome(),
         ["version"] => runtime::version_outcome(root),
         ["doctor"] => doctor::doctor_outcome(root),
+        ["diagnostics", "export", ..] => export::export_outcome(root, args),
         ["runtime", "list"] => runtime::runtime_list_outcome(root),
         ["runtime", "check"] => runtime::runtime_check_outcome(root),
         ["vm", "status"] => vm::vm_status_outcome(root),
@@ -269,6 +291,7 @@ Usage: reims-studio --cli [--json] [--yes] [--keymap <raw|mac>] [--portable <dir
 
   version                 name, version, recorded engine and channel
   doctor                  host checks (exit 1 when a blocker is found)
+  diagnostics export [p]  write a redacted diagnostics bundle (zip) for a bug report
   runtime list            catalog engines and what is installed
   runtime check           verify the recorded/installed engine bundle (--check)
   vm status               launched?, pid, uptime, suspended state, QMP status
@@ -299,7 +322,7 @@ fn help_outcome() -> CmdOutcome {
     CmdOutcome::ok(
         json!({
             "commands": [
-                "version", "doctor", "runtime list", "runtime check",
+                "version", "doctor", "diagnostics export", "runtime list", "runtime check",
                 "vm status", "vm start", "vm stop", "vm suspend", "vm resume",
                 "vm discard-suspend", "installer eject", "installer attach",
                 "snapshot list", "snapshot create", "snapshot restore",
@@ -383,6 +406,16 @@ mod tests {
         assert!(args.is_empty());
     }
 
+    /// A reached-but-silent instance is an error that says the command was
+    /// not run a second time; it never silently falls back to a local run.
+    #[test]
+    fn unanswered_instance_message_reports_no_second_run() {
+        let message = super::unanswered_instance_message("timed out waiting for a reply");
+        assert!(message.contains("did not answer"), "{message}");
+        assert!(message.contains("timed out"), "{message}");
+        assert!(message.contains("not executed twice"), "{message}");
+    }
+
     #[test]
     fn unknown_command_is_a_usage_error_with_help() {
         let directory = tempfile::tempdir().expect("temp dir");
@@ -407,6 +440,49 @@ mod tests {
         );
         assert_eq!(outcome.code, 2);
         assert!(outcome.human.contains("--yes"));
+    }
+
+    #[test]
+    fn diagnostics_export_writes_a_bundle_for_an_empty_root() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let outcome = execute(
+            root,
+            &["diagnostics".to_owned(), "export".to_owned()],
+            &[],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        let reports = root.join("reports");
+        let bundles: Vec<_> = std::fs::read_dir(&reports)
+            .expect("reports dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "zip"))
+            .collect();
+        assert_eq!(bundles.len(), 1, "one bundle in {reports:?}: {bundles:?}");
+        assert!(
+            std::fs::metadata(&bundles[0]).expect("bundle meta").len() > 0,
+            "bundle must be non-empty"
+        );
+
+        // An explicit path argument is honored (parents created).
+        let explicit = root.join("custom").join("bundle.zip");
+        let outcome = execute(
+            root,
+            &["diagnostics".to_owned(), "export".to_owned()],
+            &[explicit.to_string_lossy().into_owned()],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert_eq!(
+            outcome.data["path"],
+            explicit.to_string_lossy().into_owned()
+        );
+        assert!(
+            std::fs::metadata(&explicit).expect("explicit meta").len() > 0,
+            "explicit bundle must exist and be non-empty"
+        );
     }
 
     #[test]
@@ -451,6 +527,12 @@ mod tests {
     fn type_maps_characters_to_key_chords() {
         let commands = type_commands("aB1 !").expect("mappable text");
         assert_eq!(commands.len(), 5);
+        for command in &commands {
+            assert_eq!(
+                command["arguments"]["hold-time"], 100,
+                "typed keys hold like key chords so guest polling cannot drop them"
+            );
+        }
         let keys = |index: usize| -> Vec<String> {
             commands[index]["arguments"]["keys"]
                 .as_array()
@@ -580,26 +662,13 @@ mod tests {
         assert_eq!(outcome.code, 2);
     }
 
-    #[cfg(unix)]
-    fn bind_fake_qmp_socket(
-        path: &std::path::Path,
-    ) -> std::io::Result<std::os::unix::net::UnixListener> {
-        std::os::unix::net::UnixListener::bind(path)
-    }
-
-    #[cfg(windows)]
-    fn bind_fake_qmp_socket(path: &std::path::Path) -> std::io::Result<uds_windows::UnixListener> {
-        uds_windows::UnixListener::bind(path)
-    }
-
     /// Regression `local/069`: a `cmd+c` chord (and a `ctrl+c` under a
     /// macOS keymap saved in `vm.toml`) reaches the fake QMP peer as
     /// exactly `send-key [meta_l, c]` with the 100 ms hold, instead of
     /// the bare `cmd`/`ctrl` spellings QEMU rejects or sends as Ctrl.
     #[test]
     fn fake_qmp_cmd_chord_sends_meta_l_with_hold_time() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::sync::{Arc, Mutex};
+        let _session_lock = crate::qmp::lock_for_test();
 
         let directory = tempfile::tempdir().expect("temp dir");
         let root = directory.path();
@@ -612,40 +681,29 @@ mod tests {
         if let Some(parent) = socket.parent() {
             std::fs::create_dir_all(parent).expect("socket dir");
         }
-        let listener = bind_fake_qmp_socket(&socket).expect("fake qmp listener");
-        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let server_captured = captured.clone();
-        // One connection per `key` invocation, two invocations below.
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("fake qmp listener");
+        // One cached session carries both `key` invocations below; the
+        // fake serves that single connection until the client hangs up
+        // (the test invalidates the session before joining). The handler
+        // records every send-key frame in the shared captured list (the
+        // serve loop appends each request before calling it) and replies
+        // success to each.
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (stream, _) = listener.accept().expect("accept qmp");
-                let mut reader = BufReader::new(stream);
-                reader
-                    .get_mut()
-                    .write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11}}}}\n")
-                    .expect("greeting");
-                reader.get_mut().flush().expect("flush greeting");
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).expect("read command") == 0 {
-                        break;
-                    }
-                    let request: serde_json::Value =
-                        serde_json::from_str(line.trim()).expect("valid QMP command");
-                    let is_key = request["execute"] == "send-key";
-                    if is_key {
-                        server_captured.lock().expect("captured lock").push(request);
-                    }
-                    reader
-                        .get_mut()
-                        .write_all(b"{\"return\":{}}\n")
-                        .expect("reply");
-                    reader.get_mut().flush().expect("flush reply");
-                    if is_key {
-                        break;
-                    }
+            let (stream, _) = listener.accept().expect("accept qmp");
+            crate::qmp::serve_fake_qmp(stream, |request, _captured| {
+                assert!(
+                    matches!(
+                        request["execute"].as_str(),
+                        Some("send-key" | "qmp_capabilities" | "query-status")
+                    ),
+                    "unexpected command: {request}"
+                );
+                if request["execute"] == "send-key" {
+                    crate::qmp::FakeAction::Reply(serde_json::json!({ "return": {} }))
+                } else {
+                    crate::qmp::FakeAction::AutoReply
                 }
-            }
+            })
         });
 
         let outcome = execute(
@@ -678,8 +736,13 @@ mod tests {
         );
         assert_eq!(outcome.code, 0, "{}", outcome.human);
 
-        server.join().expect("fake qmp server");
-        let captured = captured.lock().expect("captured lock");
+        // Hang up the cached session so the fake's read loop ends.
+        crate::qmp::invalidate_qmp_session();
+        let all_requests = server.join().expect("fake qmp server");
+        let captured: Vec<serde_json::Value> = all_requests
+            .into_iter()
+            .filter(|request| request["execute"] == "send-key")
+            .collect();
         assert_eq!(captured.len(), 2, "{captured:?}");
         for request in captured.iter() {
             let keys: Vec<&str> = request["arguments"]["keys"]
@@ -691,6 +754,81 @@ mod tests {
             assert_eq!(keys, ["meta_l", "c"], "{request}");
             assert_eq!(request["arguments"]["hold-time"], 100, "{request}");
         }
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    /// `type hello` sends exactly one send-key frame per character, in
+    /// order, over a single accepted QMP connection.
+    #[test]
+    fn fake_qmp_type_sends_each_character_once_on_one_connection() {
+        use std::sync::Arc;
+        let _session_lock = crate::qmp::lock_for_test();
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        let socket = crate::actions::ctl::qmp_socket_path(root, reims_engine_mgr::DEFAULT_VM);
+        if let Some(parent) = socket.parent() {
+            std::fs::create_dir_all(parent).expect("socket dir");
+        }
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("fake qmp listener");
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_connections = connections.clone();
+        let server = std::thread::spawn(move || {
+            // Exactly one accepted connection serves the whole typed run.
+            let (stream, _) = listener.accept().expect("accept qmp");
+            server_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::qmp::serve_fake_qmp(stream, |request, _captured| {
+                assert!(
+                    matches!(
+                        request["execute"].as_str(),
+                        Some("send-key" | "qmp_capabilities" | "query-status")
+                    ),
+                    "unexpected command: {request}"
+                );
+                if request["execute"] == "send-key" {
+                    crate::qmp::FakeAction::Reply(serde_json::json!({ "return": {} }))
+                } else {
+                    crate::qmp::FakeAction::AutoReply
+                }
+            })
+        });
+
+        let outcome = execute(
+            root,
+            &["type".to_owned()],
+            &[String::from("hello")],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert_eq!(outcome.data["chars_sent"], 5);
+
+        crate::qmp::invalidate_qmp_session();
+        let all_requests = server.join().expect("fake qmp server");
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the typed run used a single QMP connection"
+        );
+        let captured: Vec<serde_json::Value> = all_requests
+            .into_iter()
+            .filter(|request| request["execute"] == "send-key")
+            .collect();
+        assert_eq!(captured.len(), 5, "{captured:?}");
+        let keys: Vec<String> = captured
+            .iter()
+            .map(|request| {
+                let frames = request["arguments"]["keys"].as_array().expect("keys");
+                assert_eq!(frames.len(), 1, "{request}");
+                assert_eq!(request["arguments"]["hold-time"], 100, "{request}");
+                frames[0]["data"].as_str().expect("qcode").to_owned()
+            })
+            .collect();
+        assert_eq!(keys, ["h", "e", "l", "l", "o"]);
         let _ = std::fs::remove_file(&socket);
     }
 }

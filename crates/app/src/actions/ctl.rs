@@ -5,12 +5,13 @@
 //! exports the portable environment it needs and maps its failures onto
 //! [`AppError`] in one place.
 
+use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use reims_core::prelude::{ForwardBind, ForwardProtocol, GuestForward, VmConfig};
+use reims_core::prelude::{ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, VmConfig};
 use reims_engine_mgr::{Tool, bundle_ovmf_code, engine_dir, tool};
 
 use crate::error::{AppError, AppResult};
@@ -53,6 +54,195 @@ impl CtlReplyKind {
         };
         tr.format(key)
     }
+}
+
+/// Environment switch the engine's display reads to lock the guest window
+/// to the guest resolution's aspect ratio. Set only for the accelerated
+/// graphics mode; the safe-mode device has no such switch.
+pub(crate) const ASPECT_LOCK_ENV: &str = "REIMS_VGPU_WINDOW_LOCK_ASPECT";
+
+/// The `--graphics` value to pass at registration, if any.
+///
+/// A mode without a tool value ([`GraphicsMode::Lavapipe`], a diagnostic
+/// render only) never passes the flag. A mode with a value passes it only
+/// when the bundled tool advertises the flag in `create --help`; callers
+/// refuse a safe-mode start on a tool without it instead of silently
+/// booting the accelerated device the user tried to avoid.
+pub(crate) fn graphics_flag_value(
+    mode: GraphicsMode,
+    flag_supported: bool,
+) -> Option<&'static str> {
+    if flag_supported {
+        mode.ctl_value()
+    } else {
+        None
+    }
+}
+
+/// Which `create` flags a `reims-ctl create --help` text advertises.
+/// A named-field struct (not a tuple or adjacent positional booleans)
+/// so the two support bits can never be swapped silently at a call
+/// site: every consumer reads `graphics_supported` /
+/// `forwards_supported` by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CreateFlagSupport {
+    /// Whether `create --help` advertises `--graphics`.
+    graphics_supported: bool,
+    /// Whether `create --help` advertises `--forward`.
+    forwards_supported: bool,
+}
+
+/// Derives [`CreateFlagSupport`] from a `create --help` text — the exact
+/// substring logic the old per-flag probes used (`--graphics` /
+/// `--forward` anywhere in the help text), pinned field-by-field by the
+/// unit tests below.
+fn flag_support(help_text: &str) -> CreateFlagSupport {
+    CreateFlagSupport {
+        graphics_supported: help_text.contains("--graphics"),
+        forwards_supported: help_text.contains("--forward"),
+    }
+}
+
+/// The pure `reims-ctl create` plan for one registration: the full argv
+/// (starting with `create`), ready to hand to a [`Command`].
+///
+/// This is the single source of the create argv and of its refusals:
+/// [`CtlClient::create_command`] and therefore `register` delegate here,
+/// so pinning a plan in a unit test pins what registration will run —
+/// no stub tool, subprocess or filesystem is needed. The `root` is what
+/// the `--dir`/`--disk`/`--opencore`/`--installer` paths in the argv are
+/// derived from.
+///
+/// Refusal precedence is graphics first, then forwards: Safe Mode on a
+/// tool without `--graphics` is refused even when configured forwards
+/// would also be refused on the same tool. Both refusals are returned
+/// before any argv is built, and callers must obtain (and propagate)
+/// the plan before mutating anything — unregistering the VM or
+/// recreating its directory — so a refused registration keeps the VM's
+/// existing registration intact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RegistrationPlan {
+    /// Full `reims-ctl create` argv (`OsString` so non-UTF-8 paths in
+    /// the portable root reach the tool byte-for-byte instead of being
+    /// lossy-decoded; a path with spaces stays one element).
+    argv: Vec<OsString>,
+}
+
+/// The `reims-ctl create` argv for `config`, or the refusal for a tool
+/// that cannot honor the configured graphics mode or forwards.
+///
+/// Pure: performs no I/O and spawns nothing. `flags` is the
+/// [`CreateFlagSupport`] [`flag_support`] derives from one
+/// `create --help` text, consumed field-by-field so the two support
+/// bits cannot be swapped unnoticed.
+///
+/// # Errors
+///
+/// Returns [`AppError::Ctl`] with the graphics refusal when Safe Mode
+/// graphics were configured on a tool that does not accept `--graphics`
+/// (checked first), or with the forwards refusal when forwards were
+/// configured on a tool that does not accept `--forward`.
+fn plan_registration(
+    root: &Path,
+    config: &VmConfig,
+    mac: &str,
+    offline: bool,
+    gpu_select: &str,
+    flags: CreateFlagSupport,
+) -> AppResult<RegistrationPlan> {
+    let graphics_flag = graphics_flag_value(config.graphics, flags.graphics_supported);
+    if config.graphics == GraphicsMode::SvgaSafe && graphics_flag.is_none() {
+        return Err(AppError::Ctl(String::from(
+            "this engine's reims-ctl has no --graphics; update the engine \
+             to use Safe Mode graphics",
+        )));
+    }
+    if !config.forwards.is_empty() && !flags.forwards_supported {
+        return Err(AppError::Ctl(String::from(
+            "this engine's reims-ctl has no --forward; update the engine \
+             or remove the forwarded ports from this VM",
+        )));
+    }
+    let vm_dir = root.join("vms").join(&config.name);
+    let ctl_dir = ctl_vm_dir(root, &config.name);
+    // Path components go in as native `OsString`s (never lossy-decoded),
+    // non-path values as owned strings; each element is exactly one
+    // argv entry, so a root containing spaces stays a single argument.
+    let mut argv: Vec<OsString> = vec![
+        OsString::from("create"),
+        OsString::from(&config.name),
+        OsString::from("--dir"),
+        ctl_dir.into_os_string(),
+        OsString::from("--disk"),
+        vm_dir.join("disk.qcow2").into_os_string(),
+        OsString::from("--disk-mode"),
+        OsString::from("in-place"),
+        OsString::from("--opencore"),
+        vm_dir.join("OpenCore.qcow2").into_os_string(),
+        OsString::from("--cpus"),
+        OsString::from(config.vcpus.to_string()),
+        OsString::from("--memory"),
+        OsString::from(format!("{}M", config.ram_mib)),
+        OsString::from("--resolution"),
+        OsString::from(format!(
+            "{}x{}",
+            config.resolution.width, config.resolution.height
+        )),
+        OsString::from("--audio"),
+        OsString::from("true"),
+        OsString::from("--network"),
+        // Upstream: an offline installer must not fetch a second copy of
+        // the release while it installs.
+        OsString::from(if offline { "false" } else { "true" }),
+        OsString::from("--mac"),
+        OsString::from(mac),
+    ];
+    if let Some(graphics) = graphics_flag {
+        argv.push(OsString::from("--graphics"));
+        argv.push(OsString::from(graphics));
+    }
+    if flags.forwards_supported {
+        for forward in &config.forwards {
+            argv.push(OsString::from("--forward"));
+            argv.push(OsString::from(forward.hostfwd()));
+        }
+    }
+    if !gpu_select.trim().is_empty() {
+        argv.push(OsString::from("--gpu"));
+        argv.push(OsString::from(gpu_select.trim()));
+    }
+    // Only an attached installer belongs into the registration; after an
+    // eject the VM must boot the installed system, not the installer.
+    if config.installer_attached {
+        argv.push(OsString::from("--installer"));
+        argv.push(vm_dir.join("installer.img").into_os_string());
+    }
+    Ok(RegistrationPlan { argv })
+}
+
+/// Sequences the two registration preflight refusals in their pinned
+/// precedence: the planner refusal carried by `first` (Safe Mode
+/// without `--graphics` before forwards without `--forward`, as
+/// [`plan_registration`] orders them) is reported before the
+/// forwarded-port check is even run; the port-busy refusal from
+/// `check_forward_ports` only surfaces once the plan (or the command
+/// built from it) is acceptable.
+///
+/// This ordering is load-bearing and pinned by the
+/// `registration_preflight_*` tests below: a Safe-Mode VM whose tool
+/// lacks `--graphics` *and* whose forwarded port is busy must report
+/// the graphics refusal, not the port one — and neither refusal may
+/// move below `register`'s `delete`/`remove_dir_all` steps, or a
+/// refused registration would destroy the existing one. The port
+/// check stays a closure so lazily doing the real socket binds only
+/// when the plan passed (as `register` did inline) is preserved.
+fn registration_preflight<T>(
+    first: AppResult<T>,
+    check_forward_ports: impl FnOnce() -> AppResult<()>,
+) -> AppResult<T> {
+    let value = first?;
+    check_forward_ports()?;
+    Ok(value)
 }
 
 /// A `reims-ctl` binary bound to one portable root and engine bundle.
@@ -138,15 +328,20 @@ impl CtlClient {
     ///
     /// Returns the tool's failure text and writes the same text to
     /// `vms/<name>/vm-launch.log`.
-    pub(crate) fn start(&self, name: &str) -> AppResult<()> {
+    pub(crate) fn start(&self, name: &str, lock_aspect: bool) -> AppResult<()> {
         self.ensure_bin()?;
         if !ctl_vm_dir(&self.root, name).join("vm.toml").is_file() {
             return Err(AppError::Ctl(String::from(
                 "VM is not registered in reims-ctl yet",
             )));
         }
-        let output = self
-            .output(&["start", name])
+        let mut command = self.command();
+        command.arg("start").arg(name);
+        if lock_aspect {
+            command.env(ASPECT_LOCK_ENV, "1");
+        }
+        let output = command
+            .output()
             .map_err(|error| AppError::Ctl(format!("cannot start VM with reims-ctl: {error}")))?;
         let text = combined(&output);
         let log = self.root.join("vms").join(name).join("vm-launch.log");
@@ -296,14 +491,53 @@ impl CtlClient {
         }
     }
 
-    /// Whether this engine's `reims-ctl` accepts `--forward`: asked of its own
-    /// `create --help`, so a launcher older than the flag, or an engine older
-    /// than this launcher, never passes it to a tool that would refuse it.
-    fn supports_forwards(&self) -> bool {
-        self.ensure_bin().is_ok()
-            && self
-                .output(&["create", "--help"])
-                .is_ok_and(|output| combined(&output).contains("--forward"))
+    /// The tool's `create --help` text, fetched once: empty when the
+    /// binary is missing or the probe cannot run, so every flag reads as
+    /// unsupported — exactly the old per-flag probe's answer.
+    fn create_help_text(&self) -> String {
+        if self.ensure_bin().is_err() {
+            return String::new();
+        }
+        self.output(&["create", "--help"])
+            .map_or_else(|_| String::new(), |output| combined(&output))
+    }
+
+    /// Builds the `reims-ctl create` command that registers a VM.
+    ///
+    /// Delegates to [`plan_registration`], the single source of the create
+    /// argv and its refusals, and wraps the planned argv in a command with
+    /// the portable environment. The graphics mode is part of the
+    /// registration, not only of the adapter's `--check` render: the
+    /// configured mode is passed here (`--graphics`) for the tool to
+    /// record, so the VM actually starts on the device the user picked.
+    /// `flags.graphics_supported` is whether the bundled tool advertises
+    /// `--graphics` in `create --help`; callers build the command before
+    /// unregistering anything, so Safe Mode on a tool without the flag is
+    /// refused here instead of silently booting the accelerated device
+    /// the user tried to avoid. The accelerated default on such a tool
+    /// keeps the tool's own default, which is that same device.
+    /// `flags.forwards_supported` is whether the tool advertises
+    /// `--forward` in the same `create --help` text; only then are the
+    /// configured forwards passed at all (the plan refuses when forwards
+    /// were asked for on a tool without the flag).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Ctl`] when the plan refuses registration: Safe
+    /// Mode graphics on a tool that does not accept `--graphics`, or
+    /// configured forwards on a tool that does not accept `--forward`.
+    fn create_command(
+        &self,
+        config: &VmConfig,
+        mac: &str,
+        offline: bool,
+        gpu_select: &str,
+        flags: CreateFlagSupport,
+    ) -> AppResult<Command> {
+        let plan = plan_registration(&self.root, config, mac, offline, gpu_select, flags)?;
+        let mut command = self.command();
+        command.args(&plan.argv);
+        Ok(command)
     }
 
     /// Registers the launcher's already-provisioned disk, OpenCore image and
@@ -320,20 +554,11 @@ impl CtlClient {
         gpu_select: &str,
     ) -> AppResult<()> {
         self.ensure_bin()?;
-        // Refuse before anything is unregistered: an engine too old for
-        // `--forward`, or a forwarded host port this host already uses, must
-        // not cost the VM its existing registration.
-        if !config.forwards.is_empty() {
-            if !self.supports_forwards() {
-                return Err(AppError::Ctl(String::from(
-                    "this engine's reims-ctl has no --forward; update the engine \
-                     or remove the forwarded ports from this VM",
-                )));
-            }
-            for forward in &config.forwards {
-                check_forward_port_free(forward)?;
-            }
-        }
+        // One `create --help` probe serves both flag checks in the plan
+        // below: both booleans derive from this single text, with the same
+        // substring logic the per-flag `supports_flag` probe used.
+        let help_text = self.create_help_text();
+        let flags = flag_support(&help_text);
         let vm_dir = self.root.join("vms").join(&config.name);
         let ctl_dir = ctl_vm_dir(&self.root, &config.name);
         // The MAC a previous registration gave this VM is its ROM's low half
@@ -345,6 +570,34 @@ impl CtlClient {
             .ok()
             .and_then(|text| ctl_network_mac(&text));
         let mac = preserved_mac.unwrap_or_else(|| config.mac.clone());
+        // Build (but do not run) the create command here, sequenced with
+        // the forwarded-port check by `registration_preflight`. This
+        // ordering is load-bearing — preflight before mutation: building
+        // the command plans the registration (`plan_registration`, via
+        // `create_command`), which is where both tool-flag refusals
+        // live (Safe Mode without `--graphics` first, then configured
+        // forwards without `--forward`), and the port-busy refusal
+        // (`check_forward_port_free`) is only consulted once the plan
+        // passed, still before anything is unregistered: either refusal
+        // returns before the `delete` / `remove_dir_all` recreation
+        // below and keeps the VM's existing registration. Only the read
+        // of the previous MAC above happens earlier, because the plan
+        // needs it. The precedence itself is pinned without a stub
+        // `reims-ctl` binary by the `registration_preflight_*` tests
+        // (the helper is generic over the plan/command result, so the
+        // tests drive it with raw `plan_registration` results and a
+        // fake port check); do not move this call below the deletion
+        // steps. The built command runs unchanged after the directory
+        // is recreated.
+        let mut command = registration_preflight(
+            self.create_command(config, &mac, offline, gpu_select, flags),
+            || {
+                for forward in &config.forwards {
+                    check_forward_port_free(forward)?;
+                }
+                Ok(())
+            },
+        )?;
         // Re-registration recreates this directory and reims-ctl generates a
         // fresh OVMF_VARS template into it: keep the live firmware variables
         // (boot order, NVRAM entries) across the recreate, preferring the
@@ -370,49 +623,6 @@ impl CtlClient {
             && let Some(bundle_code) = bundle_ovmf_code(&bundle)
         {
             std::fs::copy(&bundle_code, &code).map_err(AppError::io)?;
-        }
-        let mut command = self.command();
-        command
-            .arg("create")
-            .arg(&config.name)
-            .arg("--dir")
-            .arg(&ctl_dir)
-            .arg("--disk")
-            .arg(vm_dir.join("disk.qcow2"))
-            .args(["--disk-mode", "in-place"])
-            .arg("--opencore")
-            .arg(vm_dir.join("OpenCore.qcow2"))
-            .args(["--cpus", &config.vcpus.to_string()])
-            .args(["--memory", &format!("{}M", config.ram_mib)])
-            .arg("--resolution")
-            .arg(format!(
-                "{}x{}",
-                config.resolution.width, config.resolution.height
-            ))
-            .args([
-                "--audio",
-                "true",
-                "--network",
-                if offline {
-                    // Upstream: an offline installer must not fetch a second
-                    // copy of the release while it installs.
-                    "false"
-                } else {
-                    "true"
-                },
-            ])
-            .arg("--mac")
-            .arg(&mac);
-        for forward in &config.forwards {
-            command.arg("--forward").arg(forward.hostfwd());
-        }
-        if !gpu_select.trim().is_empty() {
-            command.arg("--gpu").arg(gpu_select.trim());
-        }
-        // Only an attached installer belongs into the registration; after an
-        // eject the VM must boot the installed system, not the installer.
-        if config.installer_attached {
-            command.arg("--installer").arg(vm_dir.join("installer.img"));
         }
         let output = command
             .output()
@@ -616,13 +826,18 @@ fn hashed_socket_name(bytes: &[u8]) -> String {
 fn user_id() -> u32 {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(raw) = std::fs::read_to_string("/proc/self/loginuid")
-            && let Ok(uid) = raw.trim().parse::<u32>()
-        {
-            return uid;
+        if let Ok(raw) = std::fs::read_to_string("/proc/self/loginuid") {
+            return parse_user_id(Some(&raw));
         }
     }
     0
+}
+
+/// Parses a loginuid value; unreadable or unparseable text is uid 0.
+#[cfg(not(windows))]
+fn parse_user_id(raw: Option<&str>) -> u32 {
+    raw.and_then(|raw| raw.trim().parse::<u32>().ok())
+        .unwrap_or(0)
 }
 
 /// `reims-ctl`'s runtime directory on this host, mirroring its `paths`.
@@ -633,16 +848,29 @@ fn qmp_runtime_dir() -> PathBuf {
     }
     #[cfg(not(windows))]
     {
-        if let Some(runtime) =
-            std::env::var_os("XDG_RUNTIME_DIR").filter(|value| Path::new(value).is_absolute())
-        {
-            return PathBuf::from(runtime).join("reims-ctl");
-        }
-        let tmp = std::env::var_os("TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        tmp.join(format!("reims-ctl-{}", user_id()))
+        qmp_runtime_dir_in(
+            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+            std::env::var_os("TMPDIR").as_deref(),
+            user_id(),
+        )
     }
+}
+
+/// [`qmp_runtime_dir`] from explicit environment values, so tests never
+/// depend on the developer's environment.
+#[cfg(not(windows))]
+fn qmp_runtime_dir_in(
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    tmpdir: Option<&std::ffi::OsStr>,
+    uid: u32,
+) -> PathBuf {
+    if let Some(runtime) = xdg_runtime_dir.filter(|value| Path::new(value).is_absolute()) {
+        return PathBuf::from(runtime).join("reims-ctl");
+    }
+    let tmp = tmpdir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    tmp.join(format!("reims-ctl-{uid}"))
 }
 
 /// The short runtime directory for a socket path that leaves the runtime
@@ -679,21 +907,28 @@ fn qmp_socket_made(dir: &Path, name: &str) -> PathBuf {
     }
     #[cfg(not(windows))]
     {
-        let own = dir.join(OWN_QMP_SOCKET);
-        if own.as_os_str().len() < 100 {
-            return own;
-        }
-        let named = qmp_runtime_dir().join(format!("{name}.qmp"));
-        if named.as_os_str().len() <= SOCKET_PATH_MAX {
-            return named;
-        }
-        let hashed = hashed_socket_name(name.as_bytes());
-        let in_runtime = qmp_runtime_dir().join(&hashed);
-        if in_runtime.as_os_str().len() <= SOCKET_PATH_MAX {
-            in_runtime
-        } else {
-            qmp_short_runtime_dir().join(hashed)
-        }
+        qmp_socket_made_at(dir, name, &qmp_runtime_dir(), &qmp_short_runtime_dir())
+    }
+}
+
+/// The non-Windows socket choice with explicit runtime directories, so the
+/// long-path branches are testable without touching the environment.
+#[cfg(not(windows))]
+fn qmp_socket_made_at(dir: &Path, name: &str, runtime: &Path, short: &Path) -> PathBuf {
+    let own = dir.join(OWN_QMP_SOCKET);
+    if own.as_os_str().len() < 100 {
+        return own;
+    }
+    let named = runtime.join(format!("{name}.qmp"));
+    if named.as_os_str().len() <= SOCKET_PATH_MAX {
+        return named;
+    }
+    let hashed = hashed_socket_name(name.as_bytes());
+    let in_runtime = runtime.join(&hashed);
+    if in_runtime.as_os_str().len() <= SOCKET_PATH_MAX {
+        in_runtime
+    } else {
+        short.join(hashed)
     }
 }
 
@@ -737,25 +972,29 @@ pub(crate) fn ctl_registration_stale(
     engine_id: &str,
     installer_attached: bool,
     forwards: &[GuestForward],
+    graphics: GraphicsMode,
 ) -> bool {
     let toml = ctl_vm_dir(root, name).join("vm.toml");
     let Ok(text) = std::fs::read_to_string(&toml) else {
         return true;
     };
+    // Windows paths are case-insensitive, Linux paths are not: a
+    // registration spelling a path with the wrong case matches only on
+    // Windows. Separators are normalized on both hosts because reims-ctl
+    // may write either.
+    let case_insensitive = cfg!(windows);
     let normalized = text.replace('\\', "/").to_lowercase();
     let disk = root
         .join("vms")
         .join(name)
         .join("disk.qcow2")
         .to_string_lossy()
-        .replace('\\', "/")
-        .to_lowercase();
+        .into_owned();
     let engine = root
         .join("engines")
         .join(engine_id)
         .to_string_lossy()
-        .replace('\\', "/")
-        .to_lowercase();
+        .into_owned();
     let ctl_attaches_installer =
         normalized.contains("installer =") || normalized.contains("installer.img");
     // A resume round-trip that only set `-incoming defer` once wiped the
@@ -766,12 +1005,59 @@ pub(crate) fn ctl_registration_stale(
         .join(engine_id)
         .join("share")
         .join("qemu");
-    let missing_share = share.is_dir() && !normalized.contains("share/qemu");
-    !normalized.contains(&disk)
-        || !normalized.contains(&engine)
+    let missing_share = share.is_dir() && !paths_match(&text, "share/qemu", case_insensitive);
+    !paths_match(&text, &disk, case_insensitive)
+        || !paths_match(&text, &engine, case_insensitive)
         || ctl_attaches_installer != installer_attached
         || missing_share
         || !ctl_forwards_match(&text, forwards)
+        || ctl_graphics_stale(&text, graphics)
+}
+
+/// Whether a registration text mentions `path`: separators are normalized
+/// (reims-ctl may write either), and case is folded only on a
+/// case-insensitive host (Windows). On Linux a case-only difference is a
+/// different path and must count as stale.
+fn paths_match(registered: &str, actual: &str, case_insensitive: bool) -> bool {
+    let registered = registered.replace('\\', "/");
+    let actual = actual.replace('\\', "/");
+    if case_insensitive {
+        registered.to_lowercase().contains(&actual.to_lowercase())
+    } else {
+        registered.contains(&actual)
+    }
+}
+
+/// Whether the registered graphics mode disagrees with the configured one.
+///
+/// A registration written before graphics were recorded has no `graphics`
+/// key: that reads as the accelerated default, so only a configured Safe
+/// Mode (which such a registration cannot honor) counts as stale there.
+fn ctl_graphics_stale(text: &str, graphics: GraphicsMode) -> bool {
+    let expected = graphics.ctl_value();
+    match ctl_registered_graphics(text) {
+        Some(registered) => Some(registered.as_str()) != expected,
+        None => graphics == GraphicsMode::SvgaSafe,
+    }
+}
+
+/// The `graphics = "…"` value of a `reims-ctl` settings file, if present.
+fn ctl_registered_graphics(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("graphics") {
+            return Some(
+                value
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_ascii_lowercase(),
+            );
+        }
+    }
+    None
 }
 
 /// Exports the portable environment and the QEMU/utility paths reims-ctl needs
@@ -796,11 +1082,164 @@ mod tests {
     use crate::CtlReplyKind;
     use crate::actions::ctl::ctl_registration_stale;
     use crate::actions::ctl::ctl_vm_dir;
-    use reims_core::prelude::GuestForward;
+    use crate::error::AppError;
+    use reims_core::prelude::{GraphicsMode, GuestForward, VmConfig};
     use reims_engine_mgr::Tool;
     use reims_engine_mgr::tool;
     use std::path::Path;
     use std::process::Command;
+
+    fn args_of(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn create_command_args(
+        graphics: GraphicsMode,
+        graphics_supported: bool,
+    ) -> Result<Vec<String>, AppError> {
+        let client = CtlClient::at(Path::new("C:/ReimsStudio"), "win64-master-test");
+        let mut config = VmConfig::new("vm1");
+        config.graphics = graphics;
+        client
+            .create_command(
+                &config,
+                &config.mac,
+                false,
+                "",
+                super::CreateFlagSupport {
+                    graphics_supported,
+                    forwards_supported: true,
+                },
+            )
+            .map(|command| args_of(&command))
+    }
+
+    /// The values passed immediately after each `--graphics`, in order.
+    fn graphics_values(args: &[String]) -> Vec<&str> {
+        args.windows(2)
+            .filter(|pair| pair[0].as_str() == "--graphics")
+            .map(|pair| pair[1].as_str())
+            .collect()
+    }
+
+    fn plan_argv(
+        config: &VmConfig,
+        mac: &str,
+        offline: bool,
+        gpu_select: &str,
+        graphics_supported: bool,
+        forwards_supported: bool,
+    ) -> Result<Vec<String>, AppError> {
+        plan_argv_at(
+            Path::new("C:/ReimsStudio"),
+            config,
+            mac,
+            offline,
+            gpu_select,
+            graphics_supported,
+            forwards_supported,
+        )
+    }
+
+    /// [`plan_argv`] at an explicit root; renders the plan's `OsString`
+    /// argv lossily for exact comparisons.
+    fn plan_argv_at(
+        root: &Path,
+        config: &VmConfig,
+        mac: &str,
+        offline: bool,
+        gpu_select: &str,
+        graphics_supported: bool,
+        forwards_supported: bool,
+    ) -> Result<Vec<String>, AppError> {
+        super::plan_registration(
+            root,
+            config,
+            mac,
+            offline,
+            gpu_select,
+            super::CreateFlagSupport {
+                graphics_supported,
+                forwards_supported,
+            },
+        )
+        .map(|plan| {
+            plan.argv
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        })
+    }
+
+    /// A config whose every argv-bound field is pinned here, so the exact
+    /// expected argv below does not silently follow a default elsewhere.
+    fn planner_config(graphics: GraphicsMode) -> VmConfig {
+        let mut config = VmConfig::new("vm1");
+        config.graphics = graphics;
+        config.ram_mib = 8192;
+        config.vcpus = 4;
+        config.resolution.width = 1920;
+        config.resolution.height = 1080;
+        config.mac = String::from("52:54:00:11:22:33");
+        config.installer_attached = true;
+        config
+    }
+
+    /// The exact `create` argv expected for [`planner_config`] (online,
+    /// installer attached, the pinned MAC), in the order `create_command`
+    /// has always produced it: head flags and paths first, then
+    /// `--graphics`, then each `--forward`, then `--gpu`, then
+    /// `--installer` last. Tests pass the literal flag values they pin.
+    fn expected_create_argv(
+        graphics: Option<&str>,
+        forward_values: &[&str],
+        gpu: Option<&str>,
+    ) -> Vec<String> {
+        let root = Path::new("C:/ReimsStudio");
+        let vm_dir = root.join("vms").join("vm1");
+        let mut expected = vec![
+            String::from("create"),
+            String::from("vm1"),
+            String::from("--dir"),
+            ctl_vm_dir(root, "vm1").to_string_lossy().into_owned(),
+            String::from("--disk"),
+            vm_dir.join("disk.qcow2").to_string_lossy().into_owned(),
+            String::from("--disk-mode"),
+            String::from("in-place"),
+            String::from("--opencore"),
+            vm_dir.join("OpenCore.qcow2").to_string_lossy().into_owned(),
+            String::from("--cpus"),
+            String::from("4"),
+            String::from("--memory"),
+            String::from("8192M"),
+            String::from("--resolution"),
+            String::from("1920x1080"),
+            String::from("--audio"),
+            String::from("true"),
+            String::from("--network"),
+            String::from("true"),
+            String::from("--mac"),
+            String::from("52:54:00:11:22:33"),
+        ];
+        if let Some(graphics) = graphics {
+            expected.push(String::from("--graphics"));
+            expected.push(graphics.to_owned());
+        }
+        for value in forward_values {
+            expected.push(String::from("--forward"));
+            expected.push((*value).to_owned());
+        }
+        if let Some(gpu) = gpu {
+            expected.push(String::from("--gpu"));
+            expected.push(gpu.to_owned());
+        }
+        expected.push(String::from("--installer"));
+        expected.push(vm_dir.join("installer.img").to_string_lossy().into_owned());
+        expected
+    }
 
     fn env_of(command: &Command) -> Vec<(String, String)> {
         command
@@ -814,13 +1253,34 @@ mod tests {
             .collect()
     }
 
+    /// Windows paths are case-insensitive, Linux paths are not: a
+    /// registration with the wrong case is fresh only on Windows, while
+    /// separator differences are normalized on both hosts.
+    #[test]
+    fn registration_paths_follow_the_host_case_rules() {
+        use super::paths_match;
+
+        let registered = r"disk = 'C:\Users\Alice\ReimsStudio\vms\vm1\disk.qcow2'";
+        let actual = "C:/Users/Alice/ReimsStudio/vms/vm1/disk.qcow2";
+        // Backslash/slash differences never matter.
+        assert!(paths_match(registered, actual, false));
+        assert!(paths_match(registered, actual, true));
+        // A case-only difference is the same path on Windows...
+        assert!(paths_match(registered, &actual.to_lowercase(), true));
+        // ...but a different path on Linux.
+        assert!(!paths_match(registered, &actual.to_lowercase(), false));
+        // And a genuinely different path matches nowhere.
+        assert!(!paths_match(registered, "C:/Other/vm1/disk.qcow2", true));
+        assert!(!paths_match(registered, "C:/Other/vm1/disk.qcow2", false));
+    }
+
     #[test]
     fn registration_is_stale_after_a_portable_move_or_engine_switch() {
         let root = std::env::temp_dir().join(format!("reims-ctl-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let engine = "win64-master-test";
         assert!(
-            ctl_registration_stale(&root, "vm1", engine, false, &[]),
+            ctl_registration_stale(&root, "vm1", engine, false, &[], GraphicsMode::Reims),
             "missing registration is stale"
         );
 
@@ -842,15 +1302,22 @@ mod tests {
         )
         .expect("vm.toml");
         assert!(
-            !ctl_registration_stale(&root, "vm1", engine, false, &[]),
+            !ctl_registration_stale(&root, "vm1", engine, false, &[], GraphicsMode::Reims),
             "matching registration is fresh"
         );
         assert!(
-            ctl_registration_stale(&root, "vm1", engine, true, &[]),
+            ctl_registration_stale(&root, "vm1", engine, true, &[], GraphicsMode::Reims),
             "an attached installer missing from the registration is stale"
         );
         assert!(
-            ctl_registration_stale(&root, "vm1", "win64-other-engine", false, &[]),
+            ctl_registration_stale(
+                &root,
+                "vm1",
+                "win64-other-engine",
+                false,
+                &[],
+                GraphicsMode::Reims
+            ),
             "an engine switch makes the registration stale"
         );
 
@@ -865,7 +1332,7 @@ mod tests {
         )
         .expect("vm.toml without share");
         assert!(
-            ctl_registration_stale(&root, "vm1", engine, false, &[]),
+            ctl_registration_stale(&root, "vm1", engine, false, &[], GraphicsMode::Reims),
             "a registration that lost its -L share path is stale"
         );
 
@@ -889,15 +1356,29 @@ mod tests {
         .expect("vm.toml with a forward");
         let _ = std::fs::remove_dir_all(&share);
         assert!(
-            !ctl_registration_stale(&root, "vm1", engine, false, &[GuestForward::smb_lan()]),
+            !ctl_registration_stale(
+                &root,
+                "vm1",
+                engine,
+                false,
+                &[GuestForward::smb_lan()],
+                GraphicsMode::Reims
+            ),
             "a registration holding the configured forward is fresh"
         );
         assert!(
-            ctl_registration_stale(&root, "vm1", engine, false, &[]),
+            ctl_registration_stale(&root, "vm1", engine, false, &[], GraphicsMode::Reims),
             "a registration holding a forward the VM no longer asks for is stale"
         );
         assert!(
-            ctl_registration_stale(&root, "vm1", engine, false, &[GuestForward::ssh_loopback()]),
+            ctl_registration_stale(
+                &root,
+                "vm1",
+                engine,
+                false,
+                &[GuestForward::ssh_loopback()],
+                GraphicsMode::Reims
+            ),
             "a registration holding a different forward is stale"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -1026,6 +1507,90 @@ mod tests {
         assert!(name.ends_with(".qmp"), "{name}");
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn runtime_dir_honors_xdg_then_falls_back_to_tmpdir() {
+        use super::qmp_runtime_dir_in;
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        assert_eq!(
+            qmp_runtime_dir_in(
+                Some(OsStr::new("/run/user/1000")),
+                Some(OsStr::new("/tmp")),
+                1000
+            ),
+            PathBuf::from("/run/user/1000/reims-ctl")
+        );
+        // A relative XDG value is ignored, like an unset variable.
+        assert_eq!(
+            qmp_runtime_dir_in(
+                Some(OsStr::new("relative")),
+                Some(OsStr::new("/var/tmp")),
+                7
+            ),
+            PathBuf::from("/var/tmp/reims-ctl-7")
+        );
+        // No TMPDIR: the /tmp default, keyed by uid.
+        assert_eq!(
+            qmp_runtime_dir_in(None, None, 42),
+            PathBuf::from("/tmp/reims-ctl-42")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn user_id_parses_the_loginuid_and_defaults_to_zero() {
+        use super::parse_user_id;
+        assert_eq!(parse_user_id(Some("1000\n")), 1000);
+        assert_eq!(parse_user_id(Some(" 0 ")), 0);
+        assert_eq!(parse_user_id(Some("not a uid")), 0);
+        assert_eq!(parse_user_id(None), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn long_vm_dirs_use_named_then_hashed_runtime_sockets() {
+        use super::hashed_socket_name;
+        use super::qmp_socket_made_at;
+        use std::path::{Path, PathBuf};
+
+        let runtime = Path::new("/run/user/1000/reims-ctl");
+        let short_runtime = Path::new("/tmp/reims-ctl-1000");
+        // A VM dir long enough that dir/qmp.sock no longer fits.
+        let long_dir = PathBuf::from(format!("/tmp/{}", "v".repeat(100)));
+        assert_eq!(
+            qmp_socket_made_at(&long_dir, "macos-tahoe", runtime, short_runtime),
+            runtime.join("macos-tahoe.qmp"),
+            "the named socket fits the runtime dir"
+        );
+
+        // A runtime dir where the named socket does not fit but the
+        // 16-hex-digit hash does.
+        let tight = PathBuf::from(format!("/run/user/1000/{}", "r".repeat(65)));
+        assert_eq!(tight.as_os_str().len(), 80, "test pins the path length");
+        let name = "n".repeat(60);
+        assert_eq!(
+            qmp_socket_made_at(&long_dir, &name, &tight, short_runtime),
+            tight.join(hashed_socket_name(name.as_bytes())),
+            "the hashed socket fits the runtime dir"
+        );
+
+        // Both too long: the short /tmp runtime dir is the last resort.
+        let too_long = PathBuf::from(format!("/run/user/1000/{}", "r".repeat(90)));
+        assert_eq!(
+            qmp_socket_made_at(&long_dir, &name, &too_long, short_runtime),
+            short_runtime.join(hashed_socket_name(name.as_bytes()))
+        );
+
+        // A short VM dir keeps the socket inside the VM directory.
+        let short_dir = Path::new("/tmp/vm");
+        assert_eq!(
+            qmp_socket_made_at(short_dir, "macos-tahoe", runtime, short_runtime),
+            short_dir.join(super::OWN_QMP_SOCKET)
+        );
+    }
+
     #[test]
     fn reply_labels_match_the_previous_status_lines() {
         let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
@@ -1033,5 +1598,435 @@ mod tests {
         assert_eq!(CtlReplyKind::Stop.label(&tr), "VM stop");
         assert_eq!(CtlReplyKind::Status.label(&tr), "VM status");
         assert_eq!(CtlReplyKind::ArmCreate.label(&tr), "arm64 VM");
+    }
+
+    #[test]
+    fn flag_support_maps_help_text_to_named_fields() {
+        use super::{CreateFlagSupport, flag_support};
+        // Named fields: each single-flag case pins its own field, so
+        // neither bit can silently take the other's place.
+        // A stub-tool registration test (asserting the Safe-Mode refusal
+        // never invokes `delete`) is not feasible cheaply: the tool path
+        // is derived by `engine_mgr::tool` from root+engine id rather
+        // than injected, and on Windows a script cannot stand at the
+        // `reims-ctl.exe` path `Command::new` requires. The refusal
+        // itself (before anything runs or is unregistered) is pinned by
+        // `create_command_refuses_safe_mode_when_the_tool_lacks_the_graphics_flag`.
+        // The planner's two refusals and their precedence (graphics before
+        // forwards) are pinned by
+        // `plan_registration_refuses_safe_mode_graphics_before_forwards_when_both_flags_are_missing`
+        // and `plan_registration_refuses_forwards_when_the_tool_lacks_the_forward_flag`;
+        // `register` obtains its plan before any deletion step (see the
+        // load-bearing ordering comment at that call site).
+        assert_eq!(
+            flag_support("usage: create [--graphics <mode>] [--forward <rule>]"),
+            CreateFlagSupport {
+                graphics_supported: true,
+                forwards_supported: true
+            }
+        );
+        assert_eq!(
+            flag_support("usage: create [--graphics <mode>]"),
+            CreateFlagSupport {
+                graphics_supported: true,
+                forwards_supported: false
+            }
+        );
+        assert_eq!(
+            flag_support("usage: create [--forward <rule>]"),
+            CreateFlagSupport {
+                graphics_supported: false,
+                forwards_supported: true
+            }
+        );
+        assert_eq!(
+            flag_support("usage: create"),
+            CreateFlagSupport {
+                graphics_supported: false,
+                forwards_supported: false
+            }
+        );
+        assert_eq!(
+            flag_support(""),
+            CreateFlagSupport {
+                graphics_supported: false,
+                forwards_supported: false
+            }
+        );
+    }
+
+    #[test]
+    fn graphics_flag_is_passed_only_when_the_tool_supports_it() {
+        use super::graphics_flag_value;
+        assert_eq!(
+            graphics_flag_value(GraphicsMode::SvgaSafe, true),
+            Some("vmware-svga")
+        );
+        assert_eq!(
+            graphics_flag_value(GraphicsMode::Reims, true),
+            Some("reims-vgpu")
+        );
+        assert_eq!(graphics_flag_value(GraphicsMode::SvgaSafe, false), None);
+        assert_eq!(graphics_flag_value(GraphicsMode::Lavapipe, true), None);
+        assert_eq!(graphics_flag_value(GraphicsMode::Lavapipe, false), None);
+    }
+
+    #[test]
+    fn create_command_passes_the_graphics_flag_when_the_tool_supports_it() {
+        // Regression 070: registration must actually pass `--graphics` in
+        // the create argv, not only compute the right helper value.
+        let safe_mode = create_command_args(GraphicsMode::SvgaSafe, true)
+            .expect("supported Safe Mode builds a command");
+        assert_eq!(safe_mode[0], "create");
+        assert_eq!(safe_mode[1], "vm1");
+        assert_eq!(graphics_values(&safe_mode), ["vmware-svga"]);
+
+        let accelerated = create_command_args(GraphicsMode::Reims, true)
+            .expect("supported accelerated mode builds a command");
+        assert_eq!(graphics_values(&accelerated), ["reims-vgpu"]);
+    }
+
+    #[test]
+    fn create_command_refuses_safe_mode_when_the_tool_lacks_the_graphics_flag() {
+        // Building the command is where register() refuses, before any
+        // command runs or anything is unregistered: no command is built.
+        let error = create_command_args(GraphicsMode::SvgaSafe, false)
+            .expect_err("Safe Mode on a tool without --graphics must be refused");
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.contains("has no --graphics") && text.contains("Safe Mode")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn create_command_passes_no_graphics_flag_for_lavapipe() {
+        for supported in [true, false] {
+            let args = create_command_args(GraphicsMode::Lavapipe, supported)
+                .expect("Lavapipe is never refused");
+            assert!(graphics_values(&args).is_empty(), "{args:?}");
+            assert!(!args.iter().any(|arg| arg == "--graphics"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn create_command_passes_no_graphics_flag_for_the_default_without_support() {
+        // The accelerated default on a tool without the flag keeps the
+        // tool's own default device; only Safe Mode is refused there.
+        let args = create_command_args(GraphicsMode::Reims, false)
+            .expect("accelerated default on a tool without --graphics");
+        assert!(graphics_values(&args).is_empty(), "{args:?}");
+    }
+
+    #[test]
+    fn plan_registration_passes_svga_safe_graphics_when_supported() {
+        let config = planner_config(GraphicsMode::SvgaSafe);
+        let argv = plan_argv(&config, "52:54:00:11:22:33", false, "", true, true)
+            .expect("supported Safe Mode plans a registration");
+        assert_eq!(argv, expected_create_argv(Some("vmware-svga"), &[], None));
+        // Exactly one --graphics, carrying the Safe Mode value.
+        assert_eq!(graphics_values(&argv), ["vmware-svga"]);
+    }
+
+    #[test]
+    fn plan_registration_passes_reims_graphics_when_supported() {
+        let config = planner_config(GraphicsMode::Reims);
+        let argv = plan_argv(&config, "52:54:00:11:22:33", false, "", true, true)
+            .expect("supported accelerated mode plans a registration");
+        assert_eq!(argv, expected_create_argv(Some("reims-vgpu"), &[], None));
+        assert_eq!(graphics_values(&argv), ["reims-vgpu"]);
+    }
+
+    #[test]
+    fn plan_registration_passes_no_graphics_for_lavapipe_in_either_support_state() {
+        // Lavapipe has no tool value: no --graphics whether or not the
+        // tool advertises the flag, and never a refusal.
+        for graphics_supported in [true, false] {
+            let config = planner_config(GraphicsMode::Lavapipe);
+            let argv = plan_argv(
+                &config,
+                "52:54:00:11:22:33",
+                false,
+                "",
+                graphics_supported,
+                true,
+            )
+            .expect("Lavapipe is never refused");
+            assert_eq!(
+                argv,
+                expected_create_argv(None, &[], None),
+                "graphics_supported={graphics_supported}"
+            );
+            assert!(
+                !argv.iter().any(|arg| arg == "--graphics"),
+                "graphics_supported={graphics_supported}: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_registration_passes_forwards_after_graphics_when_supported() {
+        // The exact sequence pins today's ordering end to end:
+        // create <name> ... --mac ... --graphics ... --forward ...
+        // --forward ... --gpu ... --installer ..., with each forward's
+        // hostfwd value literal and the gpu selection trimmed.
+        let mut config = planner_config(GraphicsMode::Reims);
+        config.forwards = vec![GuestForward::ssh_loopback(), GuestForward::smb_lan()];
+        let argv = plan_argv(&config, "52:54:00:11:22:33", false, " gpu0 ", true, true)
+            .expect("supported forwards plan a registration");
+        assert_eq!(
+            argv,
+            expected_create_argv(
+                Some("reims-vgpu"),
+                &["tcp:127.0.0.1:2222-:22", "tcp:0.0.0.0:1445-:445"],
+                Some("gpu0"),
+            )
+        );
+    }
+
+    #[test]
+    fn plan_registration_refuses_forwards_when_the_tool_lacks_the_forward_flag() {
+        let mut config = planner_config(GraphicsMode::Reims);
+        config.forwards = vec![GuestForward::ssh_loopback()];
+        let error = plan_argv(&config, "52:54:00:11:22:33", false, "", true, false)
+            .expect_err("configured forwards on a tool without --forward must be refused");
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --forward; update the engine or remove the forwarded ports from this VM"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn plan_registration_refuses_safe_mode_graphics_before_forwards_when_both_flags_are_missing() {
+        // Precedence: with Safe Mode unsupported *and* configured forwards
+        // unsupported, the refusal is the graphics one. `register` obtains
+        // this plan before any `delete`/`remove_dir_all`, so either refusal
+        // leaves the existing registration untouched (see the call-site
+        // comment in `register`; a stub-tool test of `register` itself is
+        // not feasible on Windows).
+        let mut config = planner_config(GraphicsMode::SvgaSafe);
+        config.forwards = vec![GuestForward::ssh_loopback()];
+        let error = plan_argv(&config, "52:54:00:11:22:33", false, "", false, false)
+            .expect_err("Safe Mode on a tool without --graphics must be refused");
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --graphics; update the engine to use Safe Mode graphics"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn registration_preflight_reports_planner_refusal_before_port_busy() {
+        use std::cell::Cell;
+        // (a) Safe Mode without `--graphics` *and* a busy forwarded
+        // port: the planner's graphics refusal wins, exactly as
+        // `register` orders it today (plan first, port check second),
+        // and the port check is not even run.
+        let mut config = planner_config(GraphicsMode::SvgaSafe);
+        config.forwards = vec![GuestForward::ssh_loopback()];
+        let plan_result = super::plan_registration(
+            Path::new("C:/ReimsStudio"),
+            &config,
+            "52:54:00:11:22:33",
+            false,
+            "",
+            super::CreateFlagSupport {
+                graphics_supported: false,
+                forwards_supported: false,
+            },
+        );
+        let port_check_ran = Cell::new(false);
+        let error = super::registration_preflight(plan_result, || {
+            port_check_ran.set(true);
+            Err(AppError::Ctl(String::from(
+                "host port 2222 for the forward to guest port 22 is already in use on this host",
+            )))
+        })
+        .expect_err("planner refusal must win over port-busy");
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --graphics; update the engine to use Safe Mode graphics"),
+            "{error:?}"
+        );
+        assert!(
+            !port_check_ran.get(),
+            "the port check must not run when the plan already refused"
+        );
+
+        // Same precedence for the forwards refusal: configured forwards
+        // on a tool without `--forward` beat a busy forwarded port.
+        let config = {
+            let mut config = planner_config(GraphicsMode::Reims);
+            config.forwards = vec![GuestForward::ssh_loopback()];
+            config
+        };
+        let plan_result = super::plan_registration(
+            Path::new("C:/ReimsStudio"),
+            &config,
+            "52:54:00:11:22:33",
+            false,
+            "",
+            super::CreateFlagSupport {
+                graphics_supported: true,
+                forwards_supported: false,
+            },
+        );
+        let port_check_ran = Cell::new(false);
+        let error = super::registration_preflight(plan_result, || {
+            port_check_ran.set(true);
+            Err(AppError::Ctl(String::from(
+                "host port 2222 for the forward to guest port 22 is already in use on this host",
+            )))
+        })
+        .expect_err("forwards refusal must win over port-busy");
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --forward; update the engine or remove the forwarded ports from this VM"),
+            "{error:?}"
+        );
+        assert!(!port_check_ran.get());
+    }
+
+    #[test]
+    fn registration_preflight_reports_port_busy_when_the_plan_passes() {
+        // (b) Plan acceptable, forwarded port busy: the port-busy
+        // refusal surfaces verbatim (the exact `check_forward_port_free`
+        // text for the ssh_loopback forward).
+        let mut config = planner_config(GraphicsMode::Reims);
+        config.forwards = vec![GuestForward::ssh_loopback()];
+        let plan_result = super::plan_registration(
+            Path::new("C:/ReimsStudio"),
+            &config,
+            "52:54:00:11:22:33",
+            false,
+            "",
+            super::CreateFlagSupport {
+                graphics_supported: true,
+                forwards_supported: true,
+            },
+        );
+        let error = super::registration_preflight(plan_result, || {
+            Err(AppError::Ctl(String::from(
+                "host port 2222 for the forward to guest port 22 is already in use on this host",
+            )))
+        })
+        .expect_err("busy port must refuse a good plan");
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.as_str() == "host port 2222 for the forward to guest port 22 is already in use on this host"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn registration_preflight_returns_the_plan_unchanged_when_both_pass() {
+        // (c) Plan ok + ports free: the preflight returns the plan
+        // itself, byte-for-byte the `plan_registration` result.
+        let config = planner_config(GraphicsMode::Reims);
+        let flags = super::CreateFlagSupport {
+            graphics_supported: true,
+            forwards_supported: true,
+        };
+        let expected = super::plan_registration(
+            Path::new("C:/ReimsStudio"),
+            &config,
+            "52:54:00:11:22:33",
+            false,
+            "",
+            flags,
+        )
+        .expect("supported plan");
+        let plan_result = super::plan_registration(
+            Path::new("C:/ReimsStudio"),
+            &config,
+            "52:54:00:11:22:33",
+            false,
+            "",
+            flags,
+        );
+        let plan = super::registration_preflight(plan_result, || Ok(()))
+            .expect("both preflight checks pass");
+        assert_eq!(plan, expected);
+    }
+
+    #[test]
+    fn plan_registration_keeps_a_spaced_root_as_single_argv_elements() {
+        // The portable folder may contain spaces (the repo itself lives
+        // in one): every path argument must remain exactly one argv
+        // element, never shell-split or joined.
+        let root = Path::new("C:/Reims Studio");
+        let config = planner_config(GraphicsMode::Reims);
+        let argv = plan_argv_at(root, &config, "52:54:00:11:22:33", false, "", true, true)
+            .expect("supported plan");
+        let value_after = |flag: &str| {
+            argv.windows(2)
+                .find(|pair| pair[0] == flag)
+                .map(|pair| pair[1].as_str())
+                .expect("flag present")
+        };
+        assert_eq!(
+            value_after("--dir"),
+            ctl_vm_dir(root, "vm1").to_string_lossy()
+        );
+        let vm_dir = root.join("vms").join("vm1");
+        assert_eq!(
+            value_after("--disk"),
+            vm_dir.join("disk.qcow2").to_string_lossy()
+        );
+        assert_eq!(
+            value_after("--opencore"),
+            vm_dir.join("OpenCore.qcow2").to_string_lossy()
+        );
+        assert_eq!(
+            value_after("--installer"),
+            vm_dir.join("installer.img").to_string_lossy()
+        );
+        // Element count matches the spaceless plan: nothing split.
+        let plain =
+            plan_argv(&config, "52:54:00:11:22:33", false, "", true, true).expect("supported plan");
+        assert_eq!(argv.len(), plain.len(), "{argv:?}");
+    }
+
+    #[test]
+    fn plan_registration_passes_network_false_when_offline() {
+        let config = planner_config(GraphicsMode::Reims);
+        let argv =
+            plan_argv(&config, "52:54:00:11:22:33", true, "", true, true).expect("offline plan");
+        let network = argv
+            .windows(2)
+            .find(|pair| pair[0] == "--network")
+            .map(|pair| pair[1].as_str())
+            .expect("--network present");
+        assert_eq!(network, "false", "{argv:?}");
+        // And the full sequence is otherwise the pinned online argv
+        // with only that one value flipped.
+        let mut expected = expected_create_argv(Some("reims-vgpu"), &[], None);
+        let at = expected
+            .windows(2)
+            .position(|pair| pair[0] == "--network")
+            .expect("network in expected")
+            + 1;
+        expected[at] = String::from("false");
+        assert_eq!(argv, expected);
+    }
+
+    #[test]
+    fn a_graphics_change_makes_the_registration_stale() {
+        use super::ctl_graphics_stale;
+        // Legacy registrations carry no graphics key: the accelerated
+        // default matches them, Safe Mode does not.
+        assert!(!ctl_graphics_stale("disk = 'x'\n", GraphicsMode::Reims));
+        assert!(ctl_graphics_stale("disk = 'x'\n", GraphicsMode::SvgaSafe));
+        assert!(!ctl_graphics_stale(
+            "graphics = \"vmware-svga\"\n",
+            GraphicsMode::SvgaSafe
+        ));
+        assert!(!ctl_graphics_stale(
+            "graphics = \"reims-vgpu\"\n",
+            GraphicsMode::Reims
+        ));
+        assert!(ctl_graphics_stale(
+            "graphics = \"reims-vgpu\"\n",
+            GraphicsMode::SvgaSafe
+        ));
+        assert!(ctl_graphics_stale(
+            "graphics = \"vmware-svga\"\n",
+            GraphicsMode::Reims
+        ));
     }
 }

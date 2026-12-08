@@ -115,6 +115,8 @@ fn domain(message: &Message) -> Domain {
         | Message::OpenDoc(_)
         | Message::CopyLogs
         | Message::CopyText(_)
+        | Message::ExportDiagnostics
+        | Message::DiagnosticsExported(_)
         | Message::OpenPath(_)
         | Message::ToggleLogs
         | Message::LogPage(_)
@@ -131,6 +133,7 @@ fn domain(message: &Message) -> Domain {
         | Message::TrayOpen
         | Message::WindowCloseRequested(_)
         | Message::WindowResized(_)
+        | Message::GuestWindowDiscovered(..)
         | Message::SetTrayMinimize(_) => Domain::Shell,
         Message::RunDoctor
         | Message::DoctorFinished(_)
@@ -196,7 +199,13 @@ fn domain(message: &Message) -> Domain {
         | Message::HostClipboardRead(_)
         | Message::ClipboardPosted(_)
         | Message::GuestClipboardRead(_)
+        | Message::HostTypedClipboard(_)
+        | Message::TypedClipboardPosted(_)
+        | Message::GuestTypedClipboard(_)
         | Message::GuestNetworkRead(_)
+        | Message::GuestActiveWindowRead(_)
+        | Message::GuestPastePending(_)
+        | Message::GuestPasteSent(_)
         | Message::ClipboardWritten
         | Message::TypeGuestSetup
         | Message::GuestSetupTyped(_)
@@ -212,6 +221,10 @@ fn domain(message: &Message) -> Domain {
         | Message::ToggleSmbForward(_)
         | Message::ToggleScreenSharingForward(_)
         | Message::ToggleAutoGuestSetup(_)
+        | Message::ToggleLockAspect(_)
+        | Message::ToggleAutoResolution(_)
+        | Message::ToggleBorderless(_)
+        | Message::ToggleClipboardFiles(_)
         | Message::SetKeymapPreset(_)
         | Message::SetKeymapMod(..)
         | Message::EditKeymapBindingHost(..)
@@ -1383,6 +1396,127 @@ mod reducer {
         assert_eq!(studio.update.last_check, first_stamp);
     }
 
+    #[test]
+    fn paste_failure_retains_its_claim_and_the_retry_reuses_it() {
+        use crate::bridge::PasteSendResult;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        studio.form.bridge_port = String::from("18080");
+        studio.bridge.paste_claim = Some((7, String::from("tok"), true));
+        studio.bridge.paste_handled_seq = 7;
+        studio.bridge.paste_sending = true;
+
+        // A confirm failure after the chord went out: the handled
+        // sequence resets so the next poll retries, but the exact
+        // token/phase is retained for that retry.
+        let _ = update(
+            &mut studio,
+            Message::GuestPasteSent(PasteSendResult::Failed {
+                seq: 7,
+                token: String::from("tok"),
+                pressed: true,
+                error: String::from("boom"),
+            }),
+        );
+        assert!(!studio.bridge.paste_sending);
+        assert_eq!(studio.bridge.paste_handled_seq, 0);
+        assert_eq!(
+            studio.bridge.paste_claim,
+            Some((7, String::from("tok"), true)),
+            "retry must re-present the same token and skip the press"
+        );
+
+        // The retry dispatch reuses the retained claim unchanged.
+        let _ = update(&mut studio, Message::GuestPastePending(Ok(Some(7))));
+        assert!(studio.bridge.paste_sending);
+        assert_eq!(studio.bridge.paste_handled_seq, 7);
+        assert_eq!(
+            studio.bridge.paste_claim,
+            Some((7, String::from("tok"), true))
+        );
+
+        // Confirmation clears the retained claim.
+        let _ = update(
+            &mut studio,
+            Message::GuestPasteSent(PasteSendResult::Confirmed(7)),
+        );
+        assert!(!studio.bridge.paste_sending);
+        assert_eq!(studio.bridge.paste_claim, None);
+        assert_eq!(studio.bridge.paste_handled_seq, 7);
+
+        // A stand-down also drops a stale retained claim for the seq.
+        studio.bridge.paste_claim = Some((9, String::from("stale"), false));
+        let _ = update(
+            &mut studio,
+            Message::GuestPasteSent(PasteSendResult::StoodDown(9)),
+        );
+        assert_eq!(studio.bridge.paste_claim, None);
+    }
+
+    #[test]
+    fn guest_active_window_read_updates_activity_and_logs_only_frontmost_changes() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let report = |front_pid: u64, app: &str| {
+            format!(
+                "{{\"front_pid\":{front_pid},\"disp\":[1920,1080],\"wins\":[{{\"pid\":{front_pid},\"app\":\"{app}\"}}]}}"
+            )
+        };
+
+        studio.bridge.active_window_pending = true;
+        let _ = update(
+            &mut studio,
+            Message::GuestActiveWindowRead(Ok(report(20, "Terminal"))),
+        );
+        assert!(!studio.bridge.active_window_pending);
+        let activity = studio
+            .bridge
+            .guest_activity
+            .as_ref()
+            .expect("activity stored");
+        assert_eq!(activity.frontmost_app.as_deref(), Some("Terminal"));
+        assert_eq!(activity.window_count, Some(1));
+        assert_eq!(activity.display_size, Some((1920, 1080)));
+        let logged_once = studio.logs.page(0, 256).matches("Terminal").count();
+        assert_eq!(logged_once, 1, "first frontmost report logs once");
+
+        // Same frontmost again: state refreshes silently.
+        let _ = update(
+            &mut studio,
+            Message::GuestActiveWindowRead(Ok(report(20, "Terminal"))),
+        );
+        assert_eq!(studio.logs.page(0, 256).matches("Terminal").count(), 1);
+
+        // A malformed report keeps the previous activity.
+        let _ = update(
+            &mut studio,
+            Message::GuestActiveWindowRead(Ok(String::from("{broken"))),
+        );
+        assert_eq!(
+            studio
+                .bridge
+                .guest_activity
+                .as_ref()
+                .and_then(|a| a.frontmost_app.as_deref()),
+            Some("Terminal")
+        );
+
+        // A new frontmost app logs again.
+        let _ = update(
+            &mut studio,
+            Message::GuestActiveWindowRead(Ok(report(30, "Safari"))),
+        );
+        assert_eq!(
+            studio
+                .bridge
+                .guest_activity
+                .as_ref()
+                .and_then(|a| a.frontmost_app.as_deref()),
+            Some("Safari")
+        );
+        assert!(studio.logs.page(0, 256).contains("Safari"));
+    }
+
     /// Every `Message` variant, once, for the routing table below.
     fn every_message() -> Vec<Message> {
         vec![
@@ -1422,6 +1556,7 @@ mod reducer {
                 tracked_file_bytes: 100,
             }),
             Message::VmMetricsFetched(None),
+            Message::GuestWindowDiscovered(0, None, None),
             Message::AckWarnings(false),
             Message::CatalogFetched(Err(String::from("x"))),
             Message::CatalogBootRefreshed(Err(String::from("x"))),
@@ -1464,7 +1599,13 @@ mod reducer {
             Message::HostClipboardRead(Some(String::from("text"))),
             Message::ClipboardPosted(Ok(())),
             Message::GuestClipboardRead(Ok(String::from("text"))),
+            Message::HostTypedClipboard(crate::bridge::HostTypedCapture::Unchanged(0)),
+            Message::TypedClipboardPosted(Ok((String::new(), 0))),
+            Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Unchanged)),
             Message::GuestNetworkRead(Ok(String::from("en0=10.0.2.15"))),
+            Message::GuestActiveWindowRead(Ok(String::from("{}"))),
+            Message::GuestPastePending(Ok(Some(3))),
+            Message::GuestPasteSent(crate::bridge::PasteSendResult::Confirmed(3)),
             Message::ClipboardWritten,
             Message::TypeGuestSetup,
             Message::GuestSetupTyped(Ok(())),
@@ -1518,6 +1659,10 @@ mod reducer {
             Message::ToggleSmbForward(false),
             Message::ToggleScreenSharingForward(true),
             Message::ToggleAutoGuestSetup(false),
+            Message::ToggleLockAspect(false),
+            Message::ToggleAutoResolution(false),
+            Message::ToggleBorderless(false),
+            Message::ToggleClipboardFiles(false),
             Message::SetKeymapPreset(reims_core::prelude::KeymapPreset::Mac),
             Message::SetKeymapMod(
                 crate::state::KeyMod::Ctrl,
@@ -1543,6 +1688,8 @@ mod reducer {
             Message::SaveSettings,
             Message::CopyLogs,
             Message::CopyText(String::from("copy")),
+            Message::ExportDiagnostics,
+            Message::DiagnosticsExported(Ok(String::from("reports/x.zip"))),
             Message::OpenPath(String::from("C:\\")),
             Message::ToggleLogs,
             Message::LogPage(0.0),
@@ -1587,6 +1734,8 @@ mod reducer {
             | Message::OpenDoc(_)
             | Message::CopyLogs
             | Message::CopyText(_)
+            | Message::ExportDiagnostics
+            | Message::DiagnosticsExported(_)
             | Message::OpenPath(_)
             | Message::ToggleLogs
             | Message::LogPage(_)
@@ -1603,6 +1752,7 @@ mod reducer {
             | Message::TrayOpen
             | Message::WindowCloseRequested(_)
             | Message::WindowResized(_)
+            | Message::GuestWindowDiscovered(..)
             | Message::SetTrayMinimize(_) => Domain::Shell,
             Message::RunDoctor
             | Message::DoctorFinished(_)
@@ -1668,7 +1818,13 @@ mod reducer {
             | Message::HostClipboardRead(_)
             | Message::ClipboardPosted(_)
             | Message::GuestClipboardRead(_)
+            | Message::HostTypedClipboard(_)
+            | Message::TypedClipboardPosted(_)
+            | Message::GuestTypedClipboard(_)
             | Message::GuestNetworkRead(_)
+            | Message::GuestActiveWindowRead(_)
+            | Message::GuestPastePending(_)
+            | Message::GuestPasteSent(_)
             | Message::ClipboardWritten
             | Message::TypeGuestSetup
             | Message::GuestSetupTyped(_)
@@ -1684,6 +1840,10 @@ mod reducer {
             | Message::ToggleSmbForward(_)
             | Message::ToggleScreenSharingForward(_)
             | Message::ToggleAutoGuestSetup(_)
+            | Message::ToggleLockAspect(_)
+            | Message::ToggleAutoResolution(_)
+            | Message::ToggleBorderless(_)
+            | Message::ToggleClipboardFiles(_)
             | Message::SetKeymapPreset(_)
             | Message::SetKeymapMod(..)
             | Message::EditKeymapBindingHost(..)
