@@ -13,7 +13,7 @@ use std::fmt;
 use std::io::BufReader;
 use std::path::Path;
 
-use crate::qmp::{QmpStream, expect_success, read_greeting, read_reply, send};
+use crate::qmp::{SessionKey, expect_success, read_reply, send, with_qmp_session};
 /// Screen dumps are shown in a small preview; downsampling keeps the per-tick
 /// copy under a megabyte and avoids repainting a 1920x1080 buffer.
 const MAX_FRAME_WIDTH: u32 = 640;
@@ -119,25 +119,25 @@ fn capture_inner(
     target: &Path,
     max_width: u32,
 ) -> Result<RgbaFrame, String> {
-    let stream = QmpStream::open(socket, port)?;
-    let mut reader = BufReader::new(stream);
-    // QEMU greets with one `{"QMP":...}` line. Reading a reply here would
-    // block forever: no command has been sent yet. Asynchronous events sent
-    // after that are skipped by `read_reply` while it waits for our reply.
-    read_greeting(&mut reader)?;
-    send(
-        &mut reader,
-        &serde_json::json!({ "execute": "qmp_capabilities" }),
-    )?;
-    expect_success(read_reply(&mut reader)?)?;
-    send(
-        &mut reader,
-        &serde_json::json!({
-            "execute": "screendump",
-            "arguments": { "filename": target.to_string_lossy() },
-        }),
-    )?;
-    expect_success(read_reply(&mut reader)?)?;
+    // One cached session per VM: the preview polls every few seconds, and
+    // a fresh dial+greeting+negotiation per frame is pure overhead (and
+    // can stall behind QEMU's main loop). Screendump is idempotent, so a
+    // failed attempt retries once on a fresh connection; asynchronous
+    // events arriving meanwhile are skipped by `read_reply`.
+    let key = SessionKey::new(socket.map(|path| path.to_path_buf()), port);
+    let dump = |reader: &mut BufReader<crate::qmp::QmpStream>| -> Result<(), String> {
+        send(
+            reader,
+            &serde_json::json!({
+                "execute": "screendump",
+                "arguments": { "filename": target.to_string_lossy() },
+            }),
+        )?;
+        expect_success(read_reply(reader)?)
+    };
+    if with_qmp_session(&key, dump).is_err() {
+        with_qmp_session(&key, dump)?;
+    }
     let bytes = std::fs::read(target).map_err(|error| format!("no screen dump: {error}"))?;
     let frame = decode_ppm(&bytes, max_width)?;
     // The dump is a throwaway transport file; leaving stale PPMs in the
@@ -265,11 +265,7 @@ mod tests {
     use crate::screen::capture;
     use crate::screen::decode_ppm;
     use crate::screen::downscale_to_preview;
-    use std::io::BufRead;
-    use std::io::BufReader;
-    use std::io::Read;
-    use std::io::Write;
-    use std::path::Path;
+    use std::path::PathBuf;
 
     #[test]
     fn decodes_a_tiny_ppm_to_rgba() {
@@ -308,29 +304,29 @@ mod tests {
         assert!(decode_ppm(b"P6\n2 2\n255\n\x01\x02\x03", 640).is_err());
     }
 
-    /// Minimal QMP peer: greeting, capabilities, one screendump reply.
-    fn serve_qmp<S: Read + Write>(stream: S, target: &Path) {
-        let mut reader = BufReader::new(stream);
-        reader
-            .get_mut()
-            .write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":10}}}}\n")
-            .expect("greeting");
-        reader.get_mut().flush().expect("flush greeting");
-        for expected in ["qmp_capabilities", "screendump"] {
-            let mut line = String::new();
-            reader.read_line(&mut line).expect("read command");
-            let request: serde_json::Value =
-                serde_json::from_str(line.trim()).expect("valid QMP command");
-            assert_eq!(request["execute"], expected);
-            if expected == "screendump" {
-                std::fs::write(target, b"P6\n1 1\n255\n\x01\x02\x03").expect("write dump");
+    /// Minimal QMP peer over the shared fake harness: capabilities and
+    /// session-layer `query-status` pings defer to the harness
+    /// auto-replies (`AutoReply`); the one screendump writes the PPM
+    /// (handler side effect) and closes, exactly as the old
+    /// hand-rolled peer did.
+    fn serve_qmp<S: crate::qmp::FakeQmpStream>(stream: S, target: PathBuf) {
+        let _captured = crate::qmp::serve_fake_qmp(stream, move |request, captured| {
+            if request["execute"] != "screendump" {
+                return crate::qmp::FakeAction::AutoReply;
             }
-            reader
-                .get_mut()
-                .write_all(b"{\"return\":{}}\n")
-                .expect("reply");
-            reader.get_mut().flush().expect("flush reply");
-        }
+            // The session layer may have pinged `query-status` on a
+            // reused cached connection; those pings are auto-replied
+            // but still land in the captured list, so filter them out
+            // of the sequence check.
+            let sequence: Vec<&str> = captured
+                .iter()
+                .map(|seen| seen["execute"].as_str().expect("execute name"))
+                .filter(|name| *name != "query-status")
+                .collect();
+            assert_eq!(sequence, ["qmp_capabilities", "screendump"]);
+            std::fs::write(&target, b"P6\n1 1\n255\n\x01\x02\x03").expect("write dump");
+            crate::qmp::FakeAction::ReplyThenClose(serde_json::json!({ "return": {} }))
+        });
     }
 
     #[test]
@@ -348,6 +344,7 @@ mod tests {
 
     #[test]
     fn captures_a_frame_over_a_legacy_tcp_qmp_port() {
+        let _session_lock = crate::qmp::lock_for_test();
         let directory = tempfile::tempdir().expect("temp dir");
         let target = directory.path().join("tcp.ppm");
         let server_target = target.clone();
@@ -355,7 +352,7 @@ mod tests {
         let port = listener.local_addr().expect("address").port();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
-            serve_qmp(stream, &server_target);
+            serve_qmp(stream, server_target);
         });
         let frame = capture(None, port, &target).expect("captured frame");
         server.join().expect("server thread");
@@ -363,26 +360,17 @@ mod tests {
         assert!(!target.exists(), "the throwaway PPM must be removed");
     }
 
-    #[cfg(unix)]
-    fn bind_qmp_socket(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
-        std::os::unix::net::UnixListener::bind(path)
-    }
-
-    #[cfg(windows)]
-    fn bind_qmp_socket(path: &Path) -> std::io::Result<uds_windows::UnixListener> {
-        uds_windows::UnixListener::bind(path)
-    }
-
     #[test]
     fn captures_a_frame_over_the_reims_ctl_unix_socket() {
+        let _session_lock = crate::qmp::lock_for_test();
         let directory = tempfile::tempdir().expect("temp dir");
         let socket_path = directory.path().join("qmp.sock");
         let target = directory.path().join("unix.ppm");
         let server_target = target.clone();
-        let listener = bind_qmp_socket(&socket_path).expect("unix listener");
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket_path).expect("unix listener");
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
-            serve_qmp(stream, &server_target);
+            serve_qmp(stream, server_target);
         });
         let frame = capture(Some(&socket_path), 1, &target).expect("captured frame");
         server.join().expect("server thread");

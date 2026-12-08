@@ -460,6 +460,18 @@ pub(crate) fn boot_from(
                 .map(|binding| (binding.host.clone(), binding.guest.clone()))
                 .collect()
         });
+    // Display/clipboard toggles seed from the saved config so Settings
+    // opens showing exactly what vm.toml holds.
+    let (seed_lock_aspect, seed_auto_resolution, seed_borderless, seed_clipboard_files) = vm_config
+        .as_ref()
+        .map_or((false, false, false, false), |config| {
+            (
+                config.lock_aspect_ratio,
+                config.auto_resolution,
+                config.borderless,
+                config.clipboard_files,
+            )
+        });
     let mut studio = Studio {
         portable_root,
         sentinel,
@@ -497,6 +509,10 @@ pub(crate) fn boot_from(
             forward_smb: false,
             forward_screen_sharing: false,
             auto_guest_setup: false,
+            lock_aspect_ratio: seed_lock_aspect,
+            auto_resolution: seed_auto_resolution,
+            borderless: seed_borderless,
+            clipboard_files: seed_clipboard_files,
             keymap: reims_core::prelude::KeymapConfig::default(),
             keymap_custom_forced: false,
             keymap_binding_drafts,
@@ -510,6 +526,14 @@ pub(crate) fn boot_from(
             status: None,
             started_at: adopted_started_at,
             liveness_misses: 0,
+            window_pid: None,
+            guest_window: None,
+            borderless_applied: false,
+            aspect_size: None,
+            aspect_stable: 0,
+            window_generation: 0,
+            window_discovery_pending: false,
+            window_next_probe_tick: 0,
             #[cfg(test)]
             liveness_override: None,
         },
@@ -557,9 +581,19 @@ pub(crate) fn boot_from(
             clipboard_local: String::new(),
             clipboard_remote: String::new(),
             clipboard_pending: false,
+            clipboard_sequence: 0,
+            clipboard_posted_fingerprint: String::new(),
+            clipboard_applied_id: 0,
+            clipboard_pending_text: None,
             agent_active: false,
             network_report: None,
             network_pending: false,
+            active_window_pending: false,
+            guest_activity: None,
+            paste_fetch_pending: false,
+            paste_sending: false,
+            paste_handled_seq: 0,
+            paste_claim: None,
             auto_setup_tried: false,
             forward_draft_host: String::from("8080"),
             forward_draft_guest: String::from("80"),

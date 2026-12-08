@@ -194,6 +194,10 @@ pub(crate) struct VmCreateJob {
     /// Type the guest-tools bootstrap automatically at the installed
     /// system's first start.
     pub(crate) auto_guest_setup: bool,
+    pub(crate) lock_aspect_ratio: bool,
+    pub(crate) auto_resolution: bool,
+    pub(crate) borderless: bool,
+    pub(crate) clipboard_files: bool,
     /// Per-modifier mapping for host key chords sent to the guest.
     pub(crate) keymap: KeymapConfig,
     pub(crate) engine_id: String,
@@ -412,6 +416,14 @@ pub(crate) struct VmFormState {
     /// Type the guest-tools bootstrap automatically at the first start of the
     /// installed system, instead of leaving it to a manual copy-paste.
     pub(crate) auto_guest_setup: bool,
+    /// Keep the guest window at the guest resolution's aspect ratio.
+    pub(crate) lock_aspect_ratio: bool,
+    /// Resolve the guest resolution from the target display at every start.
+    pub(crate) auto_resolution: bool,
+    /// Start with the guest window borderless.
+    pub(crate) borderless: bool,
+    /// Sync clipboard files and images, not only text.
+    pub(crate) clipboard_files: bool,
     /// Per-modifier mapping for host key chords sent to the guest, as
     /// chosen in the wizard (preset) or Settings (per-modifier rows).
     pub(crate) keymap: KeymapConfig,
@@ -442,9 +454,75 @@ pub(crate) struct VmRuntimeState {
     /// Consecutive liveness checks that found no QEMU process. A single missed
     /// probe must never flip the badge while the guest is actually running.
     pub(crate) liveness_misses: u8,
+    /// QEMU pid cached for guest-window work; cleared when the VM stops.
+    pub(crate) window_pid: Option<u32>,
+    /// Engine guest window found for `window_pid`, when it has appeared.
+    pub(crate) guest_window: Option<reims_platform::GuestWindowHandle>,
+    /// Whether the borderless style was applied to `guest_window`.
+    pub(crate) borderless_applied: bool,
+    /// Last observed guest-window client size, for aspect-lock settling.
+    pub(crate) aspect_size: Option<(u32, u32)>,
+    /// Ticks the client size has been unchanged; aspect snaps only once
+    /// the resize has settled, never mid-drag.
+    pub(crate) aspect_stable: u8,
+    /// Generation of the current boot, bumped exactly once per stop
+    /// transition by [`VmRuntimeState::mark_stopped`] so a discovery
+    /// probe launched for the previous boot cannot store its (now
+    /// stale) pid/window into the next one. Probes carry the generation
+    /// they were launched under; only a matching generation may land
+    /// (see the tick handler). The tick's not-launched branch only
+    /// clears state idempotently and never bumps.
+    pub(crate) window_generation: u64,
+    /// A blocking guest-window discovery probe is in flight (pid/window
+    /// lookup runs off the UI thread; see `Message::GuestWindowDiscovered`).
+    pub(crate) window_discovery_pending: bool,
+    /// Earliest tick at which the next discovery probe may start.
+    pub(crate) window_next_probe_tick: u64,
     /// Test seam: forces the liveness probe without spawning a real guest.
     #[cfg(test)]
     pub(crate) liveness_override: Option<bool>,
+}
+
+impl VmRuntimeState {
+    /// Clears the cached guest-window state (pid, window, borderless and
+    /// aspect tracking) for a runtime reset.
+    ///
+    /// Deliberately does *not* bump `window_generation`: bumping is the
+    /// stop transition's job ([`VmRuntimeState::mark_stopped`]), because
+    /// a generation bump invalidates every in-flight probe. The dead-pid
+    /// reset inside the apply path uses this helper while the VM is
+    /// still launched, and a legitimately in-flight probe for the
+    /// current boot must still be allowed to land afterwards.
+    ///
+    /// The platform-side style saved for the cached window is forgotten
+    /// first (capture before clearing), so no saved entry leaks for a
+    /// window this launcher no longer tracks. The dead-pid branch in
+    /// the apply path reaches the same forget through this helper.
+    pub(crate) fn clear_guest_window_state(&mut self) {
+        if let Some(handle) = self.guest_window {
+            reims_platform::forget_saved_window_style(&handle);
+        }
+        self.window_pid = None;
+        self.guest_window = None;
+        self.borderless_applied = false;
+        self.aspect_size = None;
+        self.aspect_stable = 0;
+    }
+
+    /// Marks the VM stopped: the one stop transition every
+    /// `launched = false` site funnels through. Bumps the window
+    /// generation exactly once (invalidating any in-flight discovery
+    /// probe from this boot), clears the cached guest-window state
+    /// (forgetting its saved platform style), and resets discovery
+    /// scheduling. Callers keep their own stopped-state fields
+    /// (`started_at`, status, liveness) as they already do.
+    pub(crate) fn mark_stopped(&mut self) {
+        self.launched = false;
+        self.window_generation = self.window_generation.wrapping_add(1);
+        self.clear_guest_window_state();
+        self.window_discovery_pending = false;
+        self.window_next_probe_tick = 0;
+    }
 }
 
 /// Internal disk snapshots and compaction of the stopped VM.
@@ -522,6 +600,18 @@ pub(crate) struct BridgeUiState {
     pub(crate) clipboard_remote: String,
     /// One clipboard read at a time; prevents a read/write feedback loop.
     pub(crate) clipboard_pending: bool,
+    /// Last host clipboard sequence the typed (files/image) capture saw;
+    /// unchanged sequences are not re-read, whatever the payload.
+    pub(crate) clipboard_sequence: u32,
+    /// Fingerprint (`name:size,…`) of the last typed payload this host
+    /// posted. The same payload coming back from the guest is our own echo
+    /// and is not re-applied to the host clipboard.
+    pub(crate) clipboard_posted_fingerprint: String,
+    /// Id of the last typed payload applied from the guest.
+    pub(crate) clipboard_applied_id: u64,
+    /// Host text read in the same tick as a typed capture; the text
+    /// decision is deferred until the capture answers.
+    pub(crate) clipboard_pending_text: Option<String>,
     /// Whether the guest agent proved itself by pushing clipboard text that
     /// originated in the guest. Until then clipboard sync is not proven to
     /// work, whatever the bridge badge says.
@@ -531,6 +621,23 @@ pub(crate) struct BridgeUiState {
     pub(crate) network_report: Option<String>,
     /// One network-report read at a time.
     pub(crate) network_pending: bool,
+    /// One active-window report read at a time.
+    pub(crate) active_window_pending: bool,
+    /// The guest agent's latest parsed active-window report (frontmost
+    /// app and window count), when it has reported one.
+    pub(crate) guest_activity: Option<crate::bridge::GuestActivity>,
+    /// A staged-paste poll is in flight.
+    pub(crate) paste_fetch_pending: bool,
+    /// Paste chord is being sent for this sequence.
+    pub(crate) paste_sending: bool,
+    /// Last staged-paste sequence this host already pressed the chord for.
+    pub(crate) paste_handled_seq: u64,
+    /// Retained claim for the in-progress staged paste:
+    /// `(seq, claim token, pressed)`. The token is minted once per
+    /// sequence and reused across retries so a retry after a post-claim
+    /// failure can reclaim idempotently; `pressed` records that the
+    /// chord already went out, so a confirm-only retry never presses twice.
+    pub(crate) paste_claim: Option<(u64, String, bool)>,
     /// The automatic guest setup was already typed at this boot.
     pub(crate) auto_setup_tried: bool,
     /// The custom-forward form's host port, as typed.
@@ -998,6 +1105,9 @@ pub(crate) enum Message {
     MetricsFetched(HostMetrics),
     /// Result of the periodic VM process sample.
     VmMetricsFetched(Option<reims_platform::VmMetrics>),
+    /// Off-thread guest-window discovery finished: the QEMU pid and the
+    /// guest window handle it found, each when known.
+    GuestWindowDiscovered(u64, Option<u32>, Option<reims_platform::GuestWindowHandle>),
     /// Result of applying CPU affinity / EcoQoS / memory priority to QEMU.
     VmTuningDone(Result<String, String>),
     /// Result of the background host checks.
@@ -1012,6 +1122,14 @@ pub(crate) enum Message {
     ToggleScreenSharingForward(bool),
     /// Type the guest-tools bootstrap automatically at the first start.
     ToggleAutoGuestSetup(bool),
+    /// Lock the guest window to the guest resolution's aspect ratio.
+    ToggleLockAspect(bool),
+    /// Resolve the guest resolution from the target display at every start.
+    ToggleAutoResolution(bool),
+    /// Start with the guest window borderless.
+    ToggleBorderless(bool),
+    /// Sync clipboard files and images, not only text.
+    ToggleClipboardFiles(bool),
     /// Apply a whole keymap preset (Raw or macOS shortcuts) to the form
     /// and, when a VM already exists, to its saved config — modifiers
     /// only, bindings survive. The Custom tab sends this too: it sets
@@ -1116,8 +1234,24 @@ pub(crate) enum Message {
     ClipboardPosted(Result<(), String>),
     /// Current bridge clipboard text, read for the guest-to-host direction.
     GuestClipboardRead(Result<String, String>),
+    /// Typed host clipboard capture (files/image), when file sync is on.
+    HostTypedClipboard(crate::bridge::HostTypedCapture),
+    /// Result of pushing a typed (files/image) payload to the bridge:
+    /// `Ok` carries `(fingerprint, sequence)` — the fingerprint to stamp
+    /// as the echo guard (empty is the `Unchanged` sentinel: stamp only
+    /// the sequence) and the clipboard sequence the post belonged to.
+    TypedClipboardPosted(Result<(String, u32), String>),
+    /// Typed bridge clipboard read for the guest-to-host direction.
+    GuestTypedClipboard(Result<crate::bridge::GuestTypedClipboard, String>),
     /// Result of reading the guest agent's network report from the bridge.
     GuestNetworkRead(Result<String, String>),
+    /// Result of reading the guest agent's active-window report from the bridge.
+    GuestActiveWindowRead(Result<String, String>),
+    /// The bridge reported a guest paste staged and waiting for the chord
+    /// (`Some(seq)`), or none pending (`None`).
+    GuestPastePending(Result<Option<u64>, String>),
+    /// The paste chord send finished for this sequence (or failed).
+    GuestPasteSent(crate::bridge::PasteSendResult),
     /// The guest clipboard text was written to the host clipboard.
     ClipboardWritten,
     /// Ask to type the guest bootstrap command into the guest via QMP.
@@ -1207,6 +1341,10 @@ pub(crate) enum Message {
     CopyLogs,
     /// Copy any guest-tool command or path to the clipboard.
     CopyText(String),
+    /// Write a redacted diagnostics bundle (zip) into the portable folder.
+    ExportDiagnostics,
+    /// Diagnostics bundle export finished: `Ok` carries the zip path.
+    DiagnosticsExported(Result<String, String>),
     /// Open a local file or folder in the host's file manager.
     OpenPath(String),
     /// Show or hide the collapsible launcher log on the dashboard.

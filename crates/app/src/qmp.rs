@@ -21,7 +21,27 @@ use std::os::unix::net::UnixStream;
 use uds_windows::UnixStream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The endpoint a dial actually reached: the `reims-ctl` Unix socket, or
+/// the legacy TCP fallback port. Cached alongside the session and
+/// consulted on reuse (see `endpoint_reusable`): a socket session may
+/// be reused for any incoming port, while a TCP-fallback session may
+/// only be reused when the incoming key's port is the port it actually
+/// dialed. It never participates in session identity itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedEndpoint {
+    Socket,
+    Tcp(u16),
+}
+
+/// Locks `mutex`, recovering the inner value from a poisoned lock: the
+/// session mutex guards a connection, not an invariant a panicking
+/// holder could corrupt beyond dropping the cached reader.
+pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// One QMP connection: the Unix socket used by `reims-ctl`, or legacy TCP.
 pub(crate) enum QmpStream {
@@ -30,22 +50,31 @@ pub(crate) enum QmpStream {
 }
 
 impl QmpStream {
-    /// Opens the `reims-ctl` socket first; only then tries the configured port.
-    pub(crate) fn open(socket: Option<&Path>, port: u16) -> Result<Self, String> {
+    /// Opens the `reims-ctl` socket first; only then tries the configured
+    /// port. The timeouts apply from the first byte: callers negotiating
+    /// over a busy QEMU main loop (the long-lived session) must not race a
+    /// short dial-per-op default while waiting for the greeting.
+    fn open_with_timeout(
+        socket: Option<&Path>,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<(Self, ResolvedEndpoint), String> {
         if let Some(path) = socket
             && let Ok(stream) = UnixStream::connect(path)
         {
-            return Self::with_timeouts(Self::Unix(stream));
+            let stream = Self::with_timeouts(Self::Unix(stream), timeout)?;
+            return Ok((stream, ResolvedEndpoint::Socket));
         }
         let address = SocketAddr::from(([127, 0, 0, 1], port));
         let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
             .map_err(|error| format!("QMP is not answering: {error}"))?;
-        Self::with_timeouts(Self::Tcp(stream))
+        let stream = Self::with_timeouts(Self::Tcp(stream), timeout)?;
+        Ok((stream, ResolvedEndpoint::Tcp(port)))
     }
 
-    fn with_timeouts(stream: Self) -> Result<Self, String> {
-        stream.set_read_timeout(Some(IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    fn with_timeouts(stream: Self, timeout: Duration) -> Result<Self, String> {
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
         Ok(stream)
     }
 
@@ -99,9 +128,15 @@ pub(crate) fn connect_unix(
     socket: &Path,
     io_timeout: Duration,
 ) -> Result<BufReader<QmpStream>, String> {
+    // A private dial takes over the single QMP slot: drop the cached
+    // session first so its connection does not block this one's greeting
+    // (QEMU's socket chardev accepts one client at a time).
+    invalidate_qmp_session();
     let stream = UnixStream::connect(socket)
         .map_err(|error| format!("QMP socket is not answering: {error}"))?;
-    let stream = QmpStream::with_timeouts(QmpStream::Unix(stream))?;
+    // The caller's timeout covers the greeting too: a busy QEMU can take
+    // longer than the dial-per-op default just to accept and answer.
+    let stream = QmpStream::with_timeouts(QmpStream::Unix(stream), io_timeout)?;
     let mut reader = BufReader::new(stream);
     read_greeting(&mut reader)?;
     send(
@@ -109,9 +144,449 @@ pub(crate) fn connect_unix(
         &serde_json::json!({ "execute": "qmp_capabilities" }),
     )?;
     expect_success(read_reply(&mut reader)?)?;
-    reader.get_mut().set_read_timeout(Some(io_timeout))?;
-    reader.get_mut().set_write_timeout(Some(io_timeout))?;
     Ok(reader)
+}
+
+/// Where a cached QMP session connects: the engine socket, or the legacy
+/// TCP port when no socket path is known.
+///
+/// Identity and dialing are separate concerns here: `port` is stored
+/// exactly as given so a fresh dial can still fall back to the legacy TCP
+/// port when the socket connect fails (the preview passes its configured
+/// port for exactly that fallback). Equality ignores the port whenever
+/// a socket is present — the preview passes the configured port while
+/// input callers pass 0, and treating those as different sessions
+/// dropped and redialed on every alternation (losing keystrokes to
+/// greeting races). Without a socket the port *is* the address, so it
+/// participates in equality. Reuse additionally checks the cached
+/// [`ResolvedEndpoint`] (`endpoint_reusable`): a session that actually
+/// reached TCP port N is only reused for a key whose port is N, even
+/// though the keys themselves compare equal.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionKey {
+    socket: Option<std::path::PathBuf>,
+    port: u16,
+}
+
+impl PartialEq for SessionKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.socket, &other.socket) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => self.port == other.port,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SessionKey {}
+
+impl SessionKey {
+    /// Builds a session key, keeping `port` as-is for dialing: it is the
+    /// TCP fallback address used when the socket connect fails, even when
+    /// a socket is present. Cache identity ignores it in that case (see
+    /// the [`PartialEq`] impl), so callers may pass their configured port
+    /// or 0 interchangeably; a cached session that resolved to TCP is
+    /// still only reused when this port matches the dialed one.
+    pub(crate) fn new(socket: Option<std::path::PathBuf>, port: u16) -> Self {
+        Self { port, socket }
+    }
+}
+
+/// The one cached QMP session shared by the preview loop, the staged
+/// paste confirmation and CLI input. Guarded for its whole operation so
+/// commands from different features never interleave on the wire. The
+/// instant stamps the last successful operation: a session used moments
+/// ago needs no validation ping (per-character typing would otherwise
+/// pay a query-status round-trip per keystroke).
+type CachedSession = Option<(
+    SessionKey,
+    ResolvedEndpoint,
+    BufReader<QmpStream>,
+    std::time::Instant,
+)>;
+
+static QMP_SESSION: std::sync::Mutex<CachedSession> = std::sync::Mutex::new(None);
+
+/// Serializes tests that drive the one global QMP session (or a private
+/// `connect_unix` dial, which invalidates it): run in parallel they would
+/// drop each other's cached connection and kill each other's fake server.
+#[cfg(test)]
+pub(crate) static TEST_SESSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes [`TEST_SESSION_LOCK`], recovering from poison so one panicking
+/// session test does not cascade into every later one.
+///
+/// Also invalidates the cached QMP session: a previous test's cached
+/// connection must never be reused by (or dropped under) this test, so
+/// every session-driving test starts from an empty cache.
+#[cfg(test)]
+pub(crate) fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
+    let guard = lock_unpoisoned(&TEST_SESSION_LOCK);
+    invalidate_qmp_session();
+    guard
+}
+
+/// What the fake QMP peer should do with one command request.
+#[cfg(test)]
+pub(crate) enum FakeAction {
+    /// Defer to the harness's session-layer auto-reply for this command:
+    /// `{"return":{}}` for `qmp_capabilities`, the paused shape for
+    /// `query-status`, and `{"return":{}}` for anything else. Handlers
+    /// return this for commands they do not script; returning any other
+    /// action for `qmp_capabilities`/`query-status` overrides the
+    /// auto-reply (handler-first semantics).
+    AutoReply,
+    /// Write this reply (newline-terminated JSON) and keep serving.
+    Reply(serde_json::Value),
+    /// Write this reply, then close the connection.
+    ReplyThenClose(serde_json::Value),
+    /// Close the connection without replying (a dropped connection the
+    /// client cannot distinguish from QEMU vanishing mid-command).
+    DropWithoutReply,
+}
+
+/// Read timeout given to every accepted fake-QMP stream (read only —
+/// the serve loop never sets a write timeout), so a regression fails
+/// the test instead of hanging the suite forever.
+#[cfg(test)]
+const FAKE_QMP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Streams a fake QMP peer may serve: TCP (legacy port tests) and the
+/// `reims-ctl` Unix socket on either platform flavour. The timeout setter
+/// is the only operation the serve loop needs beyond `Read`/`Write`.
+#[cfg(test)]
+pub(crate) trait FakeQmpStream: Read + Write {
+    fn fake_set_read_timeout(&mut self, timeout: Duration) -> std::io::Result<()>;
+}
+
+#[cfg(test)]
+impl FakeQmpStream for TcpStream {
+    fn fake_set_read_timeout(&mut self, timeout: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(timeout))
+    }
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+impl FakeQmpStream for UnixStream {
+    fn fake_set_read_timeout(&mut self, timeout: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(timeout))
+    }
+}
+
+#[cfg(windows)]
+#[cfg(test)]
+impl FakeQmpStream for UnixStream {
+    fn fake_set_read_timeout(&mut self, timeout: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(timeout))
+    }
+}
+
+/// Binds the fake-QMP Unix listener at `path`, on whichever stream type
+/// this platform's QMP client dials.
+#[cfg(unix)]
+#[cfg(test)]
+pub(crate) fn bind_fake_qmp_socket(
+    path: &Path,
+) -> std::io::Result<std::os::unix::net::UnixListener> {
+    std::os::unix::net::UnixListener::bind(path)
+}
+
+#[cfg(windows)]
+#[cfg(test)]
+pub(crate) fn bind_fake_qmp_socket(path: &Path) -> std::io::Result<uds_windows::UnixListener> {
+    uds_windows::UnixListener::bind(path)
+}
+
+/// Serves one accepted fake-QMP connection: greeting first, then every
+/// request is offered to `handler` (handler-first). When the handler
+/// returns [`FakeAction::AutoReply`] for `qmp_capabilities` or
+/// `query-status`, the harness answers with its session-layer
+/// auto-reply — `{"return":{}}` for capabilities and the paused shape
+/// (`{"status":"paused","running":false}`) for query-status — which is
+/// what the cached-session layer's validation pings need; any other
+/// action the handler returns for those commands overrides the
+/// auto-reply, so a test can script a deliberate `query-status` answer
+/// (e.g. suspend's still-running refusal) instead of only ever seeing
+/// "paused". Every request — auto-replied ones included — is appended
+/// to the captured list *before* the handler runs (so handlers can
+/// assert on the sequence so far) and the full list is returned when
+/// the connection ends; handlers asserting on command identity must
+/// therefore filter auto-replied session commands out of `captured`
+/// themselves.
+#[cfg(test)]
+pub(crate) fn serve_fake_qmp<S, F>(mut stream: S, mut handler: F) -> Vec<serde_json::Value>
+where
+    S: FakeQmpStream,
+    F: FnMut(&serde_json::Value, &mut Vec<serde_json::Value>) -> FakeAction,
+{
+    stream
+        .fake_set_read_timeout(FAKE_QMP_TIMEOUT)
+        .expect("fake qmp read timeout");
+    let mut reader = BufReader::new(stream);
+    reader
+        .get_mut()
+        .write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11}}}}\n")
+        .expect("fake qmp greeting");
+    reader.get_mut().flush().expect("fake qmp greeting flush");
+    let mut captured: Vec<serde_json::Value> = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).expect("fake qmp read command") == 0 {
+            break;
+        }
+        let request: serde_json::Value =
+            serde_json::from_str(line.trim()).expect("fake qmp command is JSON");
+        captured.push(request.clone());
+        // Handler-first: the handler sees every command (including the
+        // session-layer ones) and decides; `AutoReply` defers to the
+        // harness defaults below.
+        let action = handler(&request, &mut captured);
+        let action = match action {
+            FakeAction::AutoReply => FakeAction::Reply(if request["execute"] == "query-status" {
+                serde_json::json!({"return": {"status": "paused", "running": false}})
+            } else {
+                serde_json::json!({"return": {}})
+            }),
+            other => other,
+        };
+        match action {
+            FakeAction::Reply(reply) => {
+                reader
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .expect("fake qmp reply");
+                reader.get_mut().flush().expect("fake qmp reply flush");
+            }
+            FakeAction::ReplyThenClose(reply) => {
+                reader
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .expect("fake qmp reply");
+                reader.get_mut().flush().expect("fake qmp reply flush");
+                break;
+            }
+            FakeAction::DropWithoutReply => break,
+            // Unreachable: `AutoReply` is rewritten to `Reply` above.
+            FakeAction::AutoReply => unreachable!("AutoReply rewritten above"),
+        }
+    }
+    captured
+}
+
+/// How long a cached session may idle before the next use re-validates
+/// it with a ping.
+const SESSION_IDLE_PING_AFTER: Duration = Duration::from_secs(2);
+
+/// Read/write timeout for the long-lived cached session, greeting
+/// included. The dial-per-op default (2s) is too tight here: a screendump
+/// encode on QEMU's main loop can stall replies — and the accept of a
+/// fresh connection right after the previous one closed — past it, and a
+/// spurious timeout must not look like a dead connection.
+const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether a cached session that resolved to `resolved` may be reused
+/// for `key` (identity already matched): a socket session is reusable
+/// for any incoming port — the socket is the address — while a
+/// TCP-fallback session is reusable only for the exact port it dialed.
+fn endpoint_reusable(resolved: ResolvedEndpoint, key: &SessionKey) -> bool {
+    resolved == ResolvedEndpoint::Socket || resolved == ResolvedEndpoint::Tcp(key.port)
+}
+
+fn open_session(key: &SessionKey) -> Result<(BufReader<QmpStream>, ResolvedEndpoint), String> {
+    let (stream, resolved) =
+        QmpStream::open_with_timeout(key.socket.as_deref(), key.port, SESSION_IO_TIMEOUT)?;
+    let mut reader = BufReader::new(stream);
+    read_greeting(&mut reader)?;
+    send(
+        &mut reader,
+        &serde_json::json!({ "execute": "qmp_capabilities" }),
+    )?;
+    expect_success(read_reply(&mut reader)?)?;
+    Ok((reader, resolved))
+}
+
+/// Outcome of validating a cached session before use. The stage matters:
+/// a failed *write* proves the connection is dead (safe to redial; at
+/// most a partial newline-less fragment may have been sent, which QEMU
+/// cannot execute because commands are newline-framed), while a failed
+/// *read* after a successful write is ambiguous — the previous command
+/// may have executed — so the caller must neither run its op nor redial
+/// into a possibly busy server.
+enum SessionPing {
+    Alive,
+    Dead,
+    Unresponsive,
+}
+
+fn session_ping(reader: &mut BufReader<QmpStream>) -> SessionPing {
+    if send(reader, &serde_json::json!({ "execute": "query-status" })).is_err() {
+        return SessionPing::Dead;
+    }
+    match read_reply(reader).and_then(expect_success) {
+        Ok(()) => SessionPing::Alive,
+        Err(_) => SessionPing::Unresponsive,
+    }
+}
+
+/// Runs `op` on the cached QMP session for `key`, dialing a fresh
+/// connection when the cache is empty, stale (ping fails), or for another
+/// VM. The op runs exactly once and is never retried here: input commands
+/// are not idempotent (a retried paste would paste twice), and callers
+/// with idempotent ops (screendump) retry at their own layer. A failed op
+/// drops the session so the next caller redials.
+///
+/// When the idle validation ping is `Unresponsive` (the ping write
+/// succeeded but no reply arrived), this returns `Err` *without* dialing
+/// a fresh connection and *without* running `op`: a previous reply may
+/// still be in flight, so the session is dropped for the next caller to
+/// redial cleanly.
+///
+/// `op` runs while the session lock is held, so it must never call
+/// [`connect_unix`] or `with_qmp_session` (directly or indirectly):
+/// both take the same lock — `connect_unix` via
+/// [`invalidate_qmp_session`] — and would self-deadlock.
+pub(crate) fn with_qmp_session<R>(
+    key: &SessionKey,
+    op: impl FnOnce(&mut BufReader<QmpStream>) -> Result<R, String>,
+) -> Result<R, String> {
+    let mut guard = lock_unpoisoned(&QMP_SESSION);
+    // QEMU's socket chardev accepts one client at a time: a cached reader
+    // that is being replaced (key mismatch or dead ping) must be dropped
+    // *before* dialing, or the old connection stalls the new greeting.
+    let (mut reader, resolved) = match guard.take() {
+        Some((cached_key, cached_resolved, mut cached, last_ok))
+            if cached_key == *key && endpoint_reusable(cached_resolved, key) =>
+        {
+            if last_ok.elapsed() <= SESSION_IDLE_PING_AFTER {
+                (cached, cached_resolved)
+            } else {
+                match session_ping(&mut cached) {
+                    SessionPing::Alive => (cached, cached_resolved),
+                    SessionPing::Dead => {
+                        drop(cached);
+                        open_session(key)?
+                    }
+                    // Ambiguous: a previous reply may still be in flight.
+                    // Drop the session without dialing or running the op
+                    // (callers retry naturally on their next tick/next
+                    // invocation).
+                    SessionPing::Unresponsive => {
+                        drop(cached);
+                        return Err(String::from(
+                            "QMP session unresponsive; will redial next time",
+                        ));
+                    }
+                }
+            }
+        }
+        Some((_, _, cached, _)) => {
+            drop(cached);
+            open_session(key)?
+        }
+        None => open_session(key)?,
+    };
+    match op(&mut reader) {
+        Ok(value) => {
+            *guard = Some((key.clone(), resolved, reader, std::time::Instant::now()));
+            Ok(value)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Drops the cached session, freeing the single QMP slot for a private
+/// dial (suspend/resume flows that own their connection end to end).
+pub(crate) fn invalidate_qmp_session() {
+    let mut guard = lock_unpoisoned(&QMP_SESSION);
+    *guard = None;
+}
+
+/// The QKeyCode(s) for one character on a US layout: lowercase and digits
+/// plain, uppercase and shifted punctuation as shift+key. `None` when the
+/// character has no key. The one table behind both the CLI typer and the
+/// guest-bootstrap typer, so they cannot drift apart.
+pub(crate) fn char_qcodes(character: char) -> Option<Vec<&'static str>> {
+    const LETTERS: &str = "abcdefghijklmnopqrstuvwxyz";
+    const DIGITS: &str = "0123456789";
+    let (modified, base): (bool, &'static str) = match character {
+        'a'..='z' => {
+            let index = character as usize - 'a' as usize;
+            (false, &LETTERS[index..index + 1])
+        }
+        'A'..='Z' => {
+            let index = character as usize - 'A' as usize;
+            (true, &LETTERS[index..index + 1])
+        }
+        '0'..='9' => {
+            let index = character as usize - '0' as usize;
+            (false, &DIGITS[index..index + 1])
+        }
+        ' ' => (false, "spc"),
+        '\n' | '\r' => (false, "ret"),
+        '\t' => (false, "tab"),
+        '-' => (false, "minus"),
+        '=' => (false, "equal"),
+        '[' => (false, "bracket_left"),
+        ']' => (false, "bracket_right"),
+        ';' => (false, "semicolon"),
+        '\'' => (false, "apostrophe"),
+        '`' => (false, "grave_accent"),
+        '\\' => (false, "backslash"),
+        ',' => (false, "comma"),
+        '.' => (false, "dot"),
+        '/' => (false, "slash"),
+        '!' => (true, "1"),
+        '@' => (true, "2"),
+        '#' => (true, "3"),
+        '$' => (true, "4"),
+        '%' => (true, "5"),
+        '^' => (true, "6"),
+        '&' => (true, "7"),
+        '*' => (true, "8"),
+        '(' => (true, "9"),
+        ')' => (true, "0"),
+        '_' => (true, "minus"),
+        '+' => (true, "equal"),
+        '{' => (true, "bracket_left"),
+        '}' => (true, "bracket_right"),
+        ':' => (true, "semicolon"),
+        '"' => (true, "apostrophe"),
+        '~' => (true, "grave_accent"),
+        '|' => (true, "backslash"),
+        '<' => (true, "comma"),
+        '>' => (true, "dot"),
+        '?' => (true, "slash"),
+        _ => return None,
+    };
+    let mut keys = Vec::new();
+    if modified {
+        keys.push("shift");
+    }
+    keys.push(base);
+    Some(keys)
+}
+
+/// Pause between successive keystrokes of one typed run. Sent
+/// back-to-back, keys are lost between the guest keyboard device's polls
+/// (observed live as dropped characters mid-string); every typer paces
+/// with this one value so they cannot drift apart.
+pub(crate) const KEY_PACE: Duration = Duration::from_millis(35);
+
+/// Builds the one `send-key` command shape every typer uses, hold time
+/// included: with none, the guest's keyboard polling can miss keys sent
+/// back-to-back (observed live as dropped characters).
+pub(crate) fn send_key_command(keys: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "execute": "send-key",
+        "arguments": {
+            "keys": keys
+                .iter()
+                .map(|key| serde_json::json!({ "type": "qcode", "data": key }))
+                .collect::<Vec<_>>(),
+            "hold-time": 100,
+        },
+    })
 }
 
 /// Writes one QMP command as a newline-delimited JSON object.
@@ -381,7 +856,8 @@ pub(crate) fn validate_key_binding(host: &str, guest: &str) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::{
-        canonical_host_chord, parse_key_chord, parse_key_chord_mods, validate_key_binding,
+        SessionKey, canonical_host_chord, parse_key_chord, parse_key_chord_mods,
+        validate_key_binding,
     };
     use reims_core::prelude::{KeyBinding, KeymapConfig, ModTarget};
 
@@ -507,6 +983,121 @@ mod tests {
         assert_eq!(chord("alt+space", &keymap), ["meta_l", "spc"]);
         assert!(validate_key_binding("ctrl+*", "cmd+*").is_err());
         assert!(validate_key_binding("ctrl+c", "cmd+*").is_err());
+    }
+
+    #[test]
+    fn session_key_ignores_the_port_when_the_socket_matches() {
+        let socket = std::path::PathBuf::from("qmp.sock");
+        let preview = SessionKey::new(Some(socket.clone()), 4444);
+        let input = SessionKey::new(Some(socket), 0);
+        assert_eq!(preview, input, "same socket is the same session");
+        assert_eq!(
+            preview.port, 4444,
+            "the dial port is kept as-is for the TCP fallback, not zeroed"
+        );
+
+        let tcp_a = SessionKey::new(None, 4444);
+        let tcp_b = SessionKey::new(None, 0);
+        assert_ne!(tcp_a, tcp_b, "without a socket the port is the address");
+    }
+
+    #[test]
+    fn session_falls_back_to_tcp_and_redials_for_a_different_port() {
+        use super::{
+            FakeAction, QmpStream, ResolvedEndpoint, expect_success, invalidate_qmp_session,
+            lock_for_test, lock_unpoisoned, read_reply, send, serve_fake_qmp, with_qmp_session,
+        };
+        use std::io::BufReader;
+        let _session_lock = lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        // The socket path does not exist: the dial must fall back to TCP.
+        let socket = directory.path().join("no-such-qmp.sock");
+        let first_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("first listener");
+        let first_port = first_listener.local_addr().expect("address").port();
+        let second_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("second listener");
+        let second_port = second_listener.local_addr().expect("address").port();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_accepts = accepts.clone();
+        // Serve both dials: the redial for the second port arrives as a
+        // second accepted connection once the first is dropped.
+        let server = std::thread::spawn(move || {
+            for listener in [first_listener, second_listener] {
+                let (stream, _) = listener.accept().expect("accept");
+                server_accepts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                serve_fake_qmp(stream, |_request, _captured| {
+                    FakeAction::Reply(serde_json::json!({ "return": {} }))
+                });
+            }
+        });
+        fn ping(reader: &mut BufReader<QmpStream>) -> Result<(), String> {
+            send(reader, &serde_json::json!({ "execute": "query-status" }))?;
+            expect_success(read_reply(reader)?)
+        }
+        let key = SessionKey::new(Some(socket.clone()), first_port);
+        with_qmp_session(&key, ping).expect("session opens via TCP fallback");
+        // The cached entry records the endpoint actually dialed.
+        {
+            let guard = lock_unpoisoned(&super::QMP_SESSION);
+            let resolved = guard.as_ref().map(|(_, resolved, _, _)| *resolved);
+            assert_eq!(resolved, Some(ResolvedEndpoint::Tcp(first_port)));
+        }
+        // Same socket, different port: the keys compare equal, but the
+        // cached session resolved to TCP(first_port), so it is not
+        // reusable for this port — it is dropped and redialed.
+        let same_socket_other_port = SessionKey::new(Some(socket), second_port);
+        with_qmp_session(&same_socket_other_port, ping).expect("session redials");
+        {
+            let guard = lock_unpoisoned(&super::QMP_SESSION);
+            let resolved = guard.as_ref().map(|(_, resolved, _, _)| *resolved);
+            assert_eq!(resolved, Some(ResolvedEndpoint::Tcp(second_port)));
+        }
+        invalidate_qmp_session();
+        server.join().expect("server thread");
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the different port must redial instead of reusing the TCP session"
+        );
+    }
+
+    #[test]
+    fn session_resolved_to_the_socket_is_reusable_for_any_port() {
+        use super::{
+            FakeAction, QmpStream, ResolvedEndpoint, expect_success, invalidate_qmp_session,
+            lock_for_test, lock_unpoisoned, read_reply, send, serve_fake_qmp, with_qmp_session,
+        };
+        use std::io::BufReader;
+        let _session_lock = lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let socket = directory.path().join("qmp.sock");
+        let listener = super::bind_fake_qmp_socket(&socket).expect("socket listener");
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_accepts = accepts.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            server_accepts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            serve_fake_qmp(stream, |_request, _captured| {
+                FakeAction::Reply(serde_json::json!({ "return": {} }))
+            })
+        });
+        fn ping(reader: &mut BufReader<QmpStream>) -> Result<(), String> {
+            send(reader, &serde_json::json!({ "execute": "query-status" }))?;
+            expect_success(read_reply(reader)?)
+        }
+        let key = SessionKey::new(Some(socket.clone()), 0);
+        with_qmp_session(&key, ping).expect("session opens via the socket");
+        {
+            let guard = lock_unpoisoned(&super::QMP_SESSION);
+            let resolved = guard.as_ref().map(|(_, resolved, _, _)| *resolved);
+            assert_eq!(resolved, Some(ResolvedEndpoint::Socket));
+        }
+        // A socket-resolved session is reusable whatever port the
+        // incoming key carries: no second connection is accepted.
+        let other_port = SessionKey::new(Some(socket), 4444);
+        with_qmp_session(&other_port, ping).expect("socket session reused");
+        invalidate_qmp_session();
+        server.join().expect("server thread");
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

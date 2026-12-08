@@ -23,6 +23,7 @@ mod cli_cmd;
 mod console;
 mod constants;
 mod diagnose;
+mod diagnostics;
 mod disk;
 mod error;
 mod fsutil;
@@ -59,14 +60,18 @@ pub use boot::run;
 
 pub(crate) use boot::needs_fast_tick;
 pub(crate) use bridge::{
-    copy_dropped_file, guest_clipboard_task, guest_network_task, post_clipboard, start_bridge,
-    stop_bridge, type_bootstrap_into_guest,
+    GuestTypedClipboard, HostTypedCapture, copy_dropped_file, guest_clipboard_task,
+    guest_network_task, guest_paste_pending_task, guest_paste_send_task,
+    guest_typed_clipboard_task, host_typed_capture_task, post_clipboard, reset_bridge_session,
+    start_bridge, stop_bridge, type_bootstrap_into_guest, typed_clipboard_post_task,
 };
 pub(crate) use diagnose::{
     apply_doctor_fix, apply_fix_task, apply_post_install, diagnose, finish_doctor, run_doctor,
     warning_signature,
 };
-pub(crate) use installer::{apply_catalog, open_url, prepare_installer_task, start_install};
+pub(crate) use installer::{
+    apply_catalog, open_path, open_url, prepare_installer_task, start_install,
+};
 pub(crate) use settings::{
     apply_edit, can_continue, progress_detail, save_settings, setup_succeeded,
 };
@@ -90,8 +95,9 @@ pub(crate) use state::{
 pub(crate) use vm::{
     VmResumeJob, VmStartJob, adopted_vm_started_at, apply_host_settings_sync, count_windowed_vms,
     create_vm, engine_ready, engine_supports_suspend, load_vm_config, provision_vm, read_vm_config,
-    render_command, resume_vm_sync, set_vm_forwards, set_vm_keymap, set_vm_settings, start_vm_sync,
-    start_vm_task, suspend_expectation, tool_version, vm_create_job, vm_is_running, vm_qmp_socket,
+    render_command, resume_vm_sync, set_vm_display_settings, set_vm_forwards, set_vm_keymap,
+    set_vm_settings, start_vm_sync, start_vm_task, suspend_expectation, tool_version,
+    vm_create_job, vm_is_running, vm_qmp_socket,
 };
 #[cfg(test)]
 pub(crate) use vm::{kexts_in_order, prepare_guest_agent};

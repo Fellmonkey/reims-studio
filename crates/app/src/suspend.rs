@@ -4,15 +4,25 @@
 //! `suspend.vmstate` (mapped-ram over file channels), seals that file with a
 //! metadata record, and only then quits QEMU. Resuming starts QEMU paused with
 //! `-incoming defer`, checks that it attached the same media, migrates the
-//! state back in and continues the guest. The metadata fingerprint (hardware
-//! shape, engine configuration hash, attached media) is validated before any
-//! resume launch, so changed settings are reported instead of loading state
-//! into a different machine.
+//! state back in and continues the guest. Before any resume launch the
+//! sealed metadata is validated field by field (hardware shape, engine and
+//! QEMU revisions, attached media, snapshot size), so changed settings are
+//! reported instead of loading state into a different machine. The record
+//! also carries a `config_hash` of that semantic fingerprint, recorded for
+//! diagnostics but *not* used for validation — the semantic field
+//! comparison is authoritative, because a raw-config hash changes on every
+//! `reims-ctl set` round-trip and would reject resumable snapshots.
 //!
-//! The shapes and failure handling follow the proven Reims-Go flow: a failed
+//! Failure handling is conservative about unknown outcomes: a failed
 //! migration while merely paused resumes the guest with `cont`, postmigrate
 //! state is never continued on the source, and the sealed pair is published
 //! by renaming staged files so a crash cannot expose a half-written pair.
+//! Before the migration is dispatched a small pending marker is journalled;
+//! if the QMP connection drops mid-migration the outcome is reconciled from
+//! `query-migrate` (completed → seal and quit, failed → resume the guest,
+//! still unknown → leave the VM paused and say so) instead of guessing with
+//! `cont` or `quit`. A marker left by an interrupted attempt is reconciled
+//! the same way at the next suspend.
 
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -55,11 +65,13 @@ pub(crate) struct SuspendInfo {
     pub graphics: String,
     /// Disk controller label at suspend time.
     pub disk_bus: String,
-    /// Hash of the semantic hardware fingerprint at suspend time. The field
-    /// name predates the semantic fingerprint; sealing no longer hashes the
-    /// raw `reims-ctl` configuration file, which changes on every
-    /// `reims-ctl set` round-trip (extra args, regenerated MAC) and made
-    /// previously sealed snapshots unresumable.
+    /// Hash of the semantic hardware fingerprint at suspend time, recorded
+    /// for diagnostics only — validation compares the semantic fields
+    /// themselves and never this hash. The field name predates the
+    /// semantic fingerprint; sealing no longer hashes the raw `reims-ctl`
+    /// configuration file, which changes on every `reims-ctl set`
+    /// round-trip (extra args, regenerated MAC) and made previously sealed
+    /// snapshots unresumable.
     pub config_hash: String,
     /// Engine bundle that produced the snapshot, when known.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -94,6 +106,133 @@ pub(crate) struct SuspendExpectation {
     pub engine_id: String,
     /// QEMU revision of that bundle.
     pub qemu_revision: String,
+}
+
+/// File name of the pending-outcome marker journalled before a migration.
+const PENDING_FILE: &str = "suspend.pending.json";
+
+/// Pending marker: written before the migration is dispatched, removed once
+/// the outcome is resolved (sealed, rolled back, or honestly abandoned).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingSuspend {
+    /// Attached media the migration was taken with, sorted.
+    media: Vec<String>,
+}
+
+fn pending_path(dir: &Path) -> PathBuf {
+    dir.join(PENDING_FILE)
+}
+
+fn write_pending(dir: &Path, media: &[String]) -> Result<(), String> {
+    let pending = PendingSuspend {
+        media: media.to_vec(),
+    };
+    let raw = serde_json::to_vec_pretty(&pending).map_err(|error| error.to_string())?;
+    let tmp = sibling(&pending_path(dir), "tmp");
+    std::fs::write(&tmp, &raw)
+        .map_err(|error| format!("cannot journal the pending suspend: {error}"))?;
+    std::fs::rename(&tmp, pending_path(dir))
+        .map_err(|error| format!("cannot publish the pending suspend marker: {error}"))
+}
+
+/// Reads the pending-suspend journal: `Ok(None)` when no marker exists,
+/// `Err` when a marker exists but cannot be read or parsed. The caller
+/// must not start a fresh migration on `Err` — a corrupt journal means
+/// an interrupted attempt whose outcome is unknown, which is exactly
+/// what the marker exists to reconcile.
+fn read_pending(dir: &Path) -> Result<Option<PendingSuspend>, String> {
+    match std::fs::read(pending_path(dir)) {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map(Some)
+            .map_err(|error| format!("pending suspend marker is unreadable: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read the pending suspend marker: {error}")),
+    }
+}
+
+fn clear_pending(dir: &Path) {
+    let _ = std::fs::remove_file(pending_path(dir));
+    let _ = std::fs::remove_file(sibling(&pending_path(dir), "tmp"));
+}
+
+/// What to do after a migration attempt reported failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MigrationFailureAction {
+    /// The migration actually completed: seal the snapshot and quit the
+    /// source (postmigrate state is never continued).
+    SealAndQuit,
+    /// The migration provably did not complete: the source still owns the
+    /// guest, so continuing it is safe.
+    ResumeGuest,
+    /// The outcome could not be established: neither `cont` nor `quit` is
+    /// safe. Leave the VM paused, keep the pending marker, and report.
+    LeavePaused,
+}
+
+/// One `query-migrate` status label, parsed once so the three matching
+/// sites (reconcile loop, failure action, completed check) cannot drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MigrateStatus {
+    Completed,
+    Failed,
+    Cancelled,
+    Blocked,
+    None,
+    /// Still in flight (`setup`/`active`/`pre-switchover`/`device`).
+    Active,
+    /// A label this build does not know.
+    Unknown,
+}
+
+impl MigrateStatus {
+    fn from_label(label: &str) -> Self {
+        match label {
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "cancelled" | "canceled" => Self::Cancelled,
+            "blocked" => Self::Blocked,
+            "none" => Self::None,
+            "setup" | "active" | "pre-switchover" | "device" => Self::Active,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Decides the recovery from a `query-migrate` status after a failure.
+/// `None` means the status itself could not be read.
+fn migration_failure_action(status: Option<MigrateStatus>) -> MigrationFailureAction {
+    match status {
+        Some(MigrateStatus::Completed) => MigrationFailureAction::SealAndQuit,
+        Some(
+            MigrateStatus::Failed
+            | MigrateStatus::Cancelled
+            | MigrateStatus::Blocked
+            | MigrateStatus::None,
+        ) => MigrationFailureAction::ResumeGuest,
+        // Still migrating, unreadable, or a state this build does not
+        // know: unknown — never guess.
+        _ => MigrationFailureAction::LeavePaused,
+    }
+}
+
+/// Decides whether a failed `cont` after an incoming restore actually
+/// landed: the connection can drop after QEMU executed the command, and
+/// killing a guest that is in fact running would lose it for nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContOutcome {
+    /// QEMU reports the guest running; the resume succeeded.
+    Landed,
+    /// No evidence the guest runs; the caller treats the resume as failed
+    /// (the snapshot files stay intact for a retry).
+    Failed,
+}
+
+fn cont_outcome(running_after: Option<bool>) -> ContOutcome {
+    if running_after == Some(true) {
+        ContOutcome::Landed
+    } else {
+        ContOutcome::Failed
+    }
 }
 
 fn state_path(dir: &Path) -> PathBuf {
@@ -231,6 +370,95 @@ fn try_resume_paused(reader: &mut BufReader<QmpStream>) {
     {
         let _ = execute(reader, "cont", None);
     }
+}
+
+/// The `query-migrate` status, if the reply could be read.
+fn migrate_status(reader: &mut BufReader<QmpStream>) -> Option<MigrateStatus> {
+    let info = execute(reader, "query-migrate", None).ok()?;
+    info.get("status")
+        .and_then(serde_json::Value::as_str)
+        .map(MigrateStatus::from_label)
+}
+
+/// Reconciles a migration whose attempt chain reported failure.
+///
+/// Polls `query-migrate` for a bounded grace period — reconnecting when the
+/// connection dropped, which is exactly the failure being reconciled —
+/// until the status is terminal, then maps it through
+/// [`migration_failure_action`]. Still-unknown after the grace period is
+/// reported as [`MigrationFailureAction::LeavePaused`], never guessed.
+fn reconcile_failed_migration(
+    socket: &Path,
+    reader: &mut BufReader<QmpStream>,
+    grace: Duration,
+) -> MigrationFailureAction {
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Some(status) = migrate_status(reader) {
+            match status {
+                MigrateStatus::Active => {}
+                terminal => return migration_failure_action(Some(terminal)),
+            }
+        } else if let Ok(fresh) = connect_unix(socket, Duration::from_secs(5)) {
+            *reader = fresh;
+        }
+        if Instant::now() >= deadline {
+            return migration_failure_action(None);
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Seals a completed migration and quits the source, clearing the pending
+/// marker. A seal failure still quits: a postmigrate source cannot be
+/// continued, so leaving it running would strand the VM in a state nothing
+/// can resume from.
+fn seal_and_quit(
+    reader: &mut BufReader<QmpStream>,
+    dir: &Path,
+    tmp_state: &Path,
+    media: &[String],
+    expected: &SuspendExpectation,
+) -> Result<SuspendInfo, String> {
+    // One retry: sealing writes beside the just-streamed state file, and
+    // a transient lock on it (Windows AV/volume) is a known hiccup that
+    // a second attempt seconds later usually clears.
+    let info = match seal_suspend(dir, tmp_state, media, expected)
+        .or_else(|_| seal_suspend(dir, tmp_state, media, expected))
+    {
+        Ok(info) => info,
+        Err(error) => {
+            clear_pending(dir);
+            let suffix = match execute(reader, "quit", None) {
+                Ok(_) => String::from("QEMU was quit; the disk image is untouched"),
+                Err(quit_error) if quit_error.to_lowercase().contains("closed") => {
+                    String::from("QEMU connection closed; the disk image is untouched")
+                }
+                Err(quit_error) => format!("QEMU also refused to quit: {quit_error}"),
+            };
+            // Only claim the snapshot is lost when no recoverable pair
+            // survives on disk; a published state beside staged
+            // metadata (`suspend_files`) can still be resumed/discarded
+            // deliberately, and the error must say so.
+            let verdict = if suspend_files(dir).is_some() {
+                "the snapshot pair is recoverable on disk"
+            } else {
+                "the snapshot is not resumable"
+            };
+            return Err(format!(
+                "seal suspend snapshot: {error}; {verdict}; {suffix}"
+            ));
+        }
+    };
+    clear_pending(dir);
+    if let Err(error) = execute(reader, "quit", None)
+        && !error.to_lowercase().contains("closed")
+    {
+        return Err(format!(
+            "quit QEMU after suspend: {error} (the sealed snapshot is kept; discard it or stop the VM from the dashboard)"
+        ));
+    }
+    Ok(info)
 }
 
 fn normalize_media_path(name: &str) -> String {
@@ -431,9 +659,9 @@ fn wait_migrate_done(
             .get("status")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        match status {
-            "completed" => return Ok(()),
-            "blocked" => {
+        match MigrateStatus::from_label(status) {
+            MigrateStatus::Completed => return Ok(()),
+            MigrateStatus::Blocked => {
                 let reasons = info
                     .get("blocked-reasons")
                     .and_then(serde_json::Value::as_array)
@@ -447,13 +675,15 @@ fn wait_migrate_done(
                     .unwrap_or_default();
                 return Err(format!("migration blocked: {reasons}"));
             }
-            "failed" | "cancelled" | "canceled" => {
+            MigrateStatus::Failed | MigrateStatus::Cancelled => {
                 let description = info
                     .get("error-desc")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("unknown error");
                 return Err(format!("migration {status}: {description}"));
             }
+            // Active, none, and labels this build does not know all poll
+            // on until the deadline, exactly as before.
             _ => {
                 if Instant::now() >= deadline {
                     return Err(String::from("migration timed out"));
@@ -470,7 +700,25 @@ fn seal_suspend(
     media: &[String],
     expected: &SuspendExpectation,
 ) -> Result<SuspendInfo, String> {
-    let meta = std::fs::metadata(tmp_state)
+    // Idempotent source selection: a first seal attempt may already have
+    // renamed the staged state into place and then failed publishing
+    // the metadata (the pair is recoverable via `suspend_files`). On
+    // the retry `tmp_state` is gone but the published `suspend.vmstate`
+    // survived — treat it as the source and skip the rename below.
+    let published_state = state_path(dir);
+    let source: PathBuf = if non_empty(tmp_state) {
+        tmp_state.to_path_buf()
+    } else if non_empty(&published_state) {
+        published_state.clone()
+    } else {
+        let meta = std::fs::metadata(tmp_state)
+            .map_err(|error| format!("cannot stat the suspend snapshot: {error}"))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(String::from("suspend snapshot is empty"));
+        }
+        tmp_state.to_path_buf()
+    };
+    let meta = std::fs::metadata(&source)
         .map_err(|error| format!("cannot stat the suspend snapshot: {error}"))?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(String::from("suspend snapshot is empty"));
@@ -479,7 +727,7 @@ fn seal_suspend(
     // the state file is durable.
     let file = std::fs::OpenOptions::new()
         .write(true)
-        .open(tmp_state)
+        .open(&source)
         .map_err(|error| format!("cannot open the suspend snapshot: {error}"))?;
     file.sync_all()
         .map_err(|error| format!("cannot sync the suspend snapshot: {error}"))?;
@@ -521,8 +769,10 @@ fn seal_suspend(
     let raw = serde_json::to_vec_pretty(&info).map_err(|error| error.to_string())?;
     std::fs::write(&meta_tmp, &raw)
         .map_err(|error| format!("cannot stage suspend metadata: {error}"))?;
-    std::fs::rename(tmp_state, state_path(dir))
-        .map_err(|error| format!("cannot publish the suspend snapshot: {error}"))?;
+    if source != published_state {
+        std::fs::rename(&source, state_path(dir))
+            .map_err(|error| format!("cannot publish the suspend snapshot: {error}"))?;
+    }
     std::fs::rename(&meta_tmp, meta_path(dir))
         .map_err(|error| format!("cannot publish suspend metadata: {error}"))?;
     Ok(info)
@@ -547,6 +797,11 @@ pub(crate) fn suspend_to_file(
         ));
     }
     let tmp_state = sibling(&state_path(dir), "tmp");
+    // A marker from an interrupted attempt means a migration outcome is
+    // unresolved: reconcile it before touching anything else.
+    if let Some(pending) = read_pending(dir)? {
+        return reconcile_pending(socket, dir, &tmp_state, &pending, expected, progress);
+    }
     let _ = std::fs::remove_file(&tmp_state);
     let mut reader = connect_unix(socket, IO_TIMEOUT)?;
     let media = attached_files(&mut reader, dir)?;
@@ -561,11 +816,19 @@ pub(crate) fn suspend_to_file(
         try_resume_paused(&mut reader);
     })?;
 
+    // Journal before dispatch: from here on, a dropped connection is an
+    // unknown outcome to reconcile, not a plain failure to roll back.
+    if let Err(error) = write_pending(dir, &media) {
+        try_resume_paused(&mut reader);
+        return Err(error);
+    }
     let mut attempt = migrate_once(&mut reader, &tmp_state, progress);
     if direct_io && attempt.is_err() {
-        // Buffered file I/O fallback for volumes that reject Win32 direct I/O.
-        if let Ok((false, label)) = query_status(&mut reader)
-            && label == "paused"
+        // Buffered file I/O fallback for volumes that reject Win32 direct
+        // I/O — only when the first attempt provably did not complete (a
+        // completed migration must never be dispatched a second time).
+        let first_done = migrate_status(&mut reader) == Some(MigrateStatus::Completed);
+        if !first_done
             && execute(
                 &mut reader,
                 "migrate-set-parameters",
@@ -573,23 +836,68 @@ pub(crate) fn suspend_to_file(
             )
             .is_ok()
         {
+            let _ = std::fs::remove_file(&tmp_state);
             attempt = migrate_once(&mut reader, &tmp_state, progress);
         }
     }
     if let Err(error) = attempt {
-        try_resume_paused(&mut reader);
-        let _ = std::fs::remove_file(&tmp_state);
-        return Err(error);
+        match reconcile_failed_migration(socket, &mut reader, Duration::from_secs(30)) {
+            MigrationFailureAction::SealAndQuit => {
+                return seal_and_quit(&mut reader, dir, &tmp_state, &media, expected);
+            }
+            MigrationFailureAction::ResumeGuest => {
+                try_resume_paused(&mut reader);
+                clear_pending(dir);
+                let _ = std::fs::remove_file(&tmp_state);
+                return Err(error);
+            }
+            MigrationFailureAction::LeavePaused => {
+                return Err(format!(
+                    "{error}; the migration outcome is unknown, so the VM was left \
+                     paused and the pending marker kept — suspending again reconciles it"
+                ));
+            }
+        }
     }
 
-    let info = seal_suspend(dir, &tmp_state, &media, expected)?;
-    // The source is in postmigrate state now: never `cont` it, just quit.
-    if let Err(error) = execute(&mut reader, "quit", None)
-        && !error.to_lowercase().contains("closed")
-    {
-        return Err(format!("quit QEMU after suspend: {error}"));
+    seal_and_quit(&mut reader, dir, &tmp_state, &media, expected)
+}
+
+/// Finishes or rolls back a migration whose attempt was interrupted after
+/// the pending marker was journalled.
+fn reconcile_pending(
+    socket: &Path,
+    dir: &Path,
+    tmp_state: &Path,
+    pending: &PendingSuspend,
+    expected: &SuspendExpectation,
+    progress: &AtomicU64,
+) -> Result<SuspendInfo, String> {
+    let mut reader = connect_unix(socket, IO_TIMEOUT)?;
+    match reconcile_failed_migration(socket, &mut reader, Duration::from_secs(30)) {
+        MigrationFailureAction::SealAndQuit => {
+            if !non_empty(tmp_state) {
+                clear_pending(dir);
+                let _ = execute(&mut reader, "quit", None);
+                return Err(String::from(
+                    "the interrupted migration completed but its snapshot file is \
+                     missing; QEMU was quit, the disk image is untouched",
+                ));
+            }
+            seal_and_quit(&mut reader, dir, tmp_state, &pending.media, expected)
+        }
+        MigrationFailureAction::ResumeGuest => {
+            try_resume_paused(&mut reader);
+            clear_pending(dir);
+            let _ = std::fs::remove_file(tmp_state);
+            // The guest is running again; fall through to a fresh suspend.
+            suspend_to_file(socket, dir, expected, progress)
+        }
+        MigrationFailureAction::LeavePaused => Err(String::from(
+            "a previous suspend was interrupted and its outcome is still \
+             unknown; the VM was left paused and the pending marker kept",
+        )),
     }
-    Ok(info)
 }
 
 /// Rewrites the engine's migration refusal into an actionable sentence.
@@ -672,8 +980,23 @@ pub(crate) fn resume_from_file(
     .map_err(|error| format!("start snapshot restore: {error}"))?;
     wait_migrate_done(&mut reader, Some(progress))
         .map_err(|error| format!("restore snapshot: {error}"))?;
-    execute(&mut reader, "cont", None)
-        .map_err(|error| format!("resume VM execution after restore: {error}"))?;
+    if let Err(error) = execute(&mut reader, "cont", None) {
+        // The reply can be lost after QEMU already continued the guest.
+        // Verify instead of reporting a failure the caller would "fix" by
+        // quitting a VM that is in fact running the restored guest.
+        let running_after = query_status(&mut reader)
+            .ok()
+            .map(|(running, _label)| running);
+        let running_after = match running_after {
+            Some(running) => Some(running),
+            None => connect_with_retry(socket, Duration::from_secs(5))
+                .ok()
+                .and_then(|mut fresh| query_status(&mut fresh).ok().map(|(running, _)| running)),
+        };
+        if cont_outcome(running_after) == ContOutcome::Failed {
+            return Err(format!("resume VM execution after restore: {error}"));
+        }
+    }
     Ok(())
 }
 
@@ -704,7 +1027,8 @@ fn short_id(id: &str) -> String {
 /// # Errors
 ///
 /// Returns every mismatch that blocks a safe resume: unsupported schema,
-/// changed size, changed configuration hash, or changed hardware shape.
+/// changed size, or changed hardware shape (semantic field comparison;
+/// the recorded `config_hash` is not consulted).
 pub(crate) fn validate_suspend(
     dir: &Path,
     expected: &SuspendExpectation,
@@ -792,13 +1116,17 @@ mod tests {
     use crate::suspend::META_FILE;
     use crate::suspend::STATE_FILE;
     use crate::suspend::SuspendExpectation;
+    use crate::suspend::clear_pending;
+    use crate::suspend::cont_outcome;
     use crate::suspend::format_unix_label;
     use crate::suspend::friendly_migration_error;
     use crate::suspend::has_suspend_state;
     use crate::suspend::media_path_is_absolute;
     use crate::suspend::meta_path;
     use crate::suspend::migrate_permille;
+    use crate::suspend::migration_failure_action;
     use crate::suspend::parse_attached_files;
+    use crate::suspend::read_pending;
     use crate::suspend::read_suspend_info;
     use crate::suspend::remove_suspend_state;
     use crate::suspend::seal_suspend;
@@ -806,8 +1134,8 @@ mod tests {
     use crate::suspend::suspend_files;
     use crate::suspend::suspend_to_file;
     use crate::suspend::validate_suspend;
-    use std::io::{BufRead, BufReader};
-    use std::path::Path;
+    use crate::suspend::write_pending;
+    use std::path::{Path, PathBuf};
 
     fn expectation(_dir: &Path) -> SuspendExpectation {
         SuspendExpectation {
@@ -923,6 +1251,29 @@ mod tests {
     }
 
     #[test]
+    fn seal_suspend_treats_a_published_state_as_source_when_the_tmp_is_gone() {
+        // A first seal renamed the state into place, then failed
+        // publishing metadata; the retry finds no tmp state. Sealing
+        // must proceed from the published file and publish metadata.
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let expected = expectation(dir);
+        let published = state_path(dir);
+        std::fs::write(&published, b"already-published").expect("published state");
+        let tmp_state = sibling(&published, "tmp");
+        assert!(!tmp_state.exists());
+        let info = seal_suspend(dir, &tmp_state, &["C:/vm/disk.qcow2".to_owned()], &expected)
+            .expect("seal from the published state");
+        assert_eq!(info.vmstate_size, 17);
+        assert_eq!(
+            std::fs::read(&published).expect("state intact"),
+            b"already-published"
+        );
+        assert!(meta_path(dir).is_file());
+        assert!(validate_suspend(dir, &expected).is_ok());
+    }
+
+    #[test]
     fn blocked_migration_errors_name_the_missing_capability() {
         let friendly = friendly_migration_error(
             "QMP rejected the command: {\"class\":\"GenericError\",\"desc\":\"Migration state blocked by reims-graphics-pci\"}",
@@ -931,98 +1282,97 @@ mod tests {
         assert_eq!(friendly_migration_error("disk full"), "disk full");
     }
 
-    #[cfg(unix)]
-    fn bind_qmp_socket(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
-        std::os::unix::net::UnixListener::bind(path)
+    /// The `execute` names of captured fake-QMP requests, in order.
+    fn executed_names(requests: &[serde_json::Value]) -> Vec<String> {
+        requests
+            .iter()
+            .map(|request| {
+                request["execute"]
+                    .as_str()
+                    .expect("command name")
+                    .to_owned()
+            })
+            .collect()
     }
 
-    #[cfg(windows)]
-    fn bind_qmp_socket(path: &Path) -> std::io::Result<uds_windows::UnixListener> {
-        uds_windows::UnixListener::bind(path)
-    }
-
-    /// Minimal QMP peer that plays a successful suspend migration.
-    fn serve_suspend<S: std::io::Read + std::io::Write>(
+    /// Minimal QMP peer that plays a suspend migration over the shared
+    /// fake harness. `drop_after_migrate` simulates the connection dying
+    /// right after `migrate` is dispatched (state file written, no reply);
+    /// `reconnect_status` is the `query-migrate` status later connections
+    /// report (the normal single-connection run reports `completed`);
+    /// `query_status`, when set, overrides the harness's paused
+    /// auto-reply for every `query-status` on this connection.
+    /// Returns every request the connection received, in order.
+    fn serve_suspend<S: crate::qmp::FakeQmpStream>(
         stream: S,
-        disk: &Path,
-        executed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    ) {
-        let mut reader = BufReader::new(stream);
-        reader
-            .get_mut()
-            .write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11}}}}\n")
-            .expect("greeting");
-        reader.get_mut().flush().expect("flush");
-        for _ in 0..24 {
-            let mut line = String::new();
-            if reader.read_line(&mut line).expect("read command") == 0 {
-                break;
-            }
-            let request: serde_json::Value =
-                serde_json::from_str(line.trim()).expect("valid QMP command");
-            let command = request["execute"]
-                .as_str()
-                .expect("command name")
-                .to_owned();
-            executed
-                .lock()
-                .expect("executed lock")
-                .push(command.clone());
-            let reply = match command.as_str() {
-                "query-block" => serde_json::json!({
+        disk: PathBuf,
+        reconnect_status: Option<&'static str>,
+        drop_after_migrate: bool,
+        query_status: Option<serde_json::Value>,
+    ) -> Vec<serde_json::Value> {
+        crate::qmp::serve_fake_qmp(stream, move |request, _captured| {
+            let command = request["execute"].as_str().expect("command name");
+            match command {
+                "query-block" => crate::qmp::FakeAction::Reply(serde_json::json!({
                     "return": [{"device": "disk", "inserted": {"image": {"filename": disk.to_string_lossy()}}}]
-                }),
-                "query-status" => {
-                    serde_json::json!({"return": {"status": "paused", "running": false}})
+                })),
+                // Default: defer to the fake harness auto-reply
+                // (paused, not running). A test may override the shape
+                // (still-running, non-paused label) via `query_status`.
+                "query-status" => match &query_status {
+                    Some(reply) => crate::qmp::FakeAction::Reply(reply.clone()),
+                    None => crate::qmp::FakeAction::AutoReply,
+                },
+                "query-migrate" => {
+                    let status = reconnect_status.unwrap_or("completed");
+                    crate::qmp::FakeAction::Reply(serde_json::json!({
+                        "return": {"status": status, "ram": {"total": 1000, "remaining": 0}}
+                    }))
                 }
-                "query-migrate" => serde_json::json!({
-                    "return": {"status": "completed", "ram": {"total": 1000, "remaining": 0}}
-                }),
                 "migrate" => {
                     let filename = request["arguments"]["channels"][0]["addr"]["filename"]
                         .as_str()
                         .expect("channel filename");
                     std::fs::write(filename, b"vmstate").expect("write state");
-                    serde_json::json!({"return": {}})
+                    if drop_after_migrate {
+                        // Drop the connection without replying: from the
+                        // client's side the migration outcome is unknown.
+                        crate::qmp::FakeAction::DropWithoutReply
+                    } else {
+                        crate::qmp::FakeAction::Reply(serde_json::json!({"return": {}}))
+                    }
                 }
-                _ => serde_json::json!({"return": {}}),
-            };
-            reader
-                .get_mut()
-                .write_all(format!("{reply}\n").as_bytes())
-                .expect("reply");
-            reader.get_mut().flush().expect("flush reply");
-            if command == "quit" {
-                break;
+                "quit" => crate::qmp::FakeAction::ReplyThenClose(serde_json::json!({"return": {}})),
+                _ => crate::qmp::FakeAction::Reply(serde_json::json!({"return": {}})),
             }
-        }
+        })
     }
 
     #[test]
     fn fake_qmp_suspend_seals_a_snapshot() {
+        let _session_lock = crate::qmp::lock_for_test();
         let directory = tempfile::tempdir().expect("temp dir");
         let dir = directory.path();
         let expected = expectation(dir);
         let disk = dir.join("disk.qcow2");
         std::fs::write(&disk, b"disk").expect("disk");
         let socket = dir.join("qmp.sock");
-        let listener = bind_qmp_socket(&socket).expect("qmp listener");
-        let executed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let server_executed = executed.clone();
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("qmp listener");
         let server_disk = disk.clone();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
-            serve_suspend(stream, &server_disk, server_executed);
+            serve_suspend(stream, server_disk, None, false, None)
         });
         let progress = std::sync::atomic::AtomicU64::new(0);
         let info = suspend_to_file(&socket, dir, &expected, &progress).expect("suspend");
-        server.join().expect("server thread");
+        let requests = server.join().expect("server thread");
+        let executed = executed_names(&requests);
         assert_eq!(info.vmstate_size, 7);
         assert_eq!(info.media, [disk.to_string_lossy().replace('\\', "/")]);
         assert!(state_path(dir).is_file());
         assert!(meta_path(dir).is_file());
         assert_eq!(
-            executed.lock().expect("executed").as_slice(),
+            executed.as_slice(),
             [
                 "qmp_capabilities",
                 "query-block",
@@ -1039,6 +1389,213 @@ mod tests {
     }
 
     #[test]
+    fn dropped_mid_migration_completed_reconciles_to_seal_and_quit() {
+        let _session_lock = crate::qmp::lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let expected = expectation(dir);
+        let disk = dir.join("disk.qcow2");
+        std::fs::write(&disk, b"disk").expect("disk");
+        let socket = dir.join("qmp.sock");
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("qmp listener");
+        let server_disk = disk.clone();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for connection in 0..2 {
+                let (stream, _) = listener.accept().expect("accept");
+                let reconnect_status = (connection != 0).then_some("completed");
+                requests.extend(serve_suspend(
+                    stream,
+                    server_disk.clone(),
+                    reconnect_status,
+                    connection == 0,
+                    None,
+                ));
+            }
+            requests
+        });
+        let progress = std::sync::atomic::AtomicU64::new(0);
+        let info = suspend_to_file(&socket, dir, &expected, &progress).expect("suspend");
+        let requests = server.join().expect("server thread");
+        let executed = executed_names(&requests);
+        assert_eq!(info.vmstate_size, 7);
+        assert_eq!(info.media, [disk.to_string_lossy().replace('\\', "/")]);
+        assert!(state_path(dir).is_file());
+        assert!(meta_path(dir).is_file());
+        assert!(has_suspend_state(dir));
+        assert!(read_pending(dir).expect("readable").is_none());
+        assert!(!super::pending_path(dir).exists());
+        assert_eq!(
+            executed.as_slice(),
+            [
+                "qmp_capabilities",
+                "query-block",
+                "stop",
+                "query-status",
+                "migrate-set-capabilities",
+                "migrate-set-parameters",
+                "migrate-set-parameters",
+                "migrate",
+                "qmp_capabilities",
+                "query-migrate",
+                "quit",
+            ]
+        );
+    }
+
+    #[test]
+    fn dropped_mid_migration_failed_reconciles_to_resume_guest() {
+        let _session_lock = crate::qmp::lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let expected = expectation(dir);
+        let disk = dir.join("disk.qcow2");
+        std::fs::write(&disk, b"disk").expect("disk");
+        let socket = dir.join("qmp.sock");
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("qmp listener");
+        let server_disk = disk.clone();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for connection in 0..2 {
+                let (stream, _) = listener.accept().expect("accept");
+                let reconnect_status = (connection != 0).then_some("failed");
+                requests.extend(serve_suspend(
+                    stream,
+                    server_disk.clone(),
+                    reconnect_status,
+                    connection == 0,
+                    None,
+                ));
+            }
+            requests
+        });
+        let progress = std::sync::atomic::AtomicU64::new(0);
+        let error = suspend_to_file(&socket, dir, &expected, &progress)
+            .expect_err("failed migration must surface");
+        let requests = server.join().expect("server thread");
+        let executed = executed_names(&requests);
+        assert!(error.contains("suspend migration"), "{error}");
+        assert!(!has_suspend_state(dir));
+        assert!(!state_path(dir).exists());
+        assert!(!meta_path(dir).exists());
+        assert!(!sibling(&state_path(dir), "tmp").exists());
+        assert!(read_pending(dir).expect("readable").is_none());
+        assert!(!super::pending_path(dir).exists());
+        assert_eq!(
+            executed.as_slice(),
+            [
+                "qmp_capabilities",
+                "query-block",
+                "stop",
+                "query-status",
+                "migrate-set-capabilities",
+                "migrate-set-parameters",
+                "migrate-set-parameters",
+                "migrate",
+                "qmp_capabilities",
+                "query-migrate",
+                "query-status",
+                "cont",
+            ]
+        );
+    }
+
+    #[test]
+    fn still_running_after_stop_refuses_to_suspend() {
+        let _session_lock = crate::qmp::lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let expected = expectation(dir);
+        let disk = dir.join("disk.qcow2");
+        std::fs::write(&disk, b"disk").expect("disk");
+        let socket = dir.join("qmp.sock");
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("qmp listener");
+        let server_disk = disk.clone();
+        // The stop verification sees a VM that is still running: the
+        // suspend must refuse here, before any migration or sealing.
+        let still_running = serde_json::json!({"return": {"status": "running", "running": true}});
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            serve_suspend(stream, server_disk, None, false, Some(still_running))
+        });
+        let progress = std::sync::atomic::AtomicU64::new(0);
+        let error = suspend_to_file(&socket, dir, &expected, &progress)
+            .expect_err("a still-running VM must refuse to suspend");
+        let requests = server.join().expect("server thread");
+        let executed = executed_names(&requests);
+        assert!(
+            error.contains("VM remained running after stop (status=running)"),
+            "{error}"
+        );
+        assert_eq!(
+            executed.as_slice(),
+            ["qmp_capabilities", "query-block", "stop", "query-status"]
+        );
+        assert!(!has_suspend_state(dir));
+        assert!(!state_path(dir).exists());
+        assert!(read_pending(dir).expect("readable").is_none());
+    }
+
+    #[test]
+    fn non_paused_label_after_failed_migration_does_not_resume_the_guest() {
+        let _session_lock = crate::qmp::lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let expected = expectation(dir);
+        let disk = dir.join("disk.qcow2");
+        std::fs::write(&disk, b"disk").expect("disk");
+        let socket = dir.join("qmp.sock");
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("qmp listener");
+        let server_disk = disk.clone();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for connection in 0..2 {
+                let (stream, _) = listener.accept().expect("accept");
+                let reconnect_status = (connection != 0).then_some("failed");
+                // The reconnected peer reports a non-paused label in
+                // the resume-rollback check: `try_resume_paused` only
+                // continues a VM that is exactly `paused`, so no `cont`
+                // may follow this `query-status`.
+                let query_status = (connection != 0).then(
+                    || serde_json::json!({"return": {"status": "prelaunch", "running": false}}),
+                );
+                requests.extend(serve_suspend(
+                    stream,
+                    server_disk.clone(),
+                    reconnect_status,
+                    connection == 0,
+                    query_status,
+                ));
+            }
+            requests
+        });
+        let progress = std::sync::atomic::AtomicU64::new(0);
+        let error = suspend_to_file(&socket, dir, &expected, &progress)
+            .expect_err("failed migration must surface");
+        let requests = server.join().expect("server thread");
+        let executed = executed_names(&requests);
+        assert!(error.contains("suspend migration"), "{error}");
+        assert!(!has_suspend_state(dir));
+        assert_eq!(
+            executed.as_slice(),
+            [
+                "qmp_capabilities",
+                "query-block",
+                "stop",
+                "query-status",
+                "migrate-set-capabilities",
+                "migrate-set-parameters",
+                "migrate-set-parameters",
+                "migrate",
+                "qmp_capabilities",
+                "query-migrate",
+                "query-status",
+            ],
+            "no `cont` may be sent for a non-paused label"
+        );
+    }
+
+    #[test]
     fn removing_suspend_state_clears_the_pair() {
         let directory = tempfile::tempdir().expect("temp dir");
         let dir = directory.path();
@@ -1047,5 +1604,57 @@ mod tests {
         remove_suspend_state(dir).expect("remove");
         assert!(!has_suspend_state(dir));
         remove_suspend_state(dir).expect("remove is idempotent");
+    }
+
+    #[test]
+    fn migration_failure_action_only_seals_on_proven_completion() {
+        use crate::suspend::MigrateStatus;
+        use crate::suspend::MigrationFailureAction::{LeavePaused, ResumeGuest, SealAndQuit};
+        assert_eq!(
+            migration_failure_action(Some(MigrateStatus::from_label("completed"))),
+            SealAndQuit
+        );
+        for status in ["failed", "cancelled", "canceled", "blocked", "none"] {
+            assert_eq!(
+                migration_failure_action(Some(MigrateStatus::from_label(status))),
+                ResumeGuest,
+                "{status}"
+            );
+        }
+        for status in ["active", "setup", "pre-switchover", "device", "mystery"] {
+            assert_eq!(
+                migration_failure_action(Some(MigrateStatus::from_label(status))),
+                LeavePaused,
+                "{status}"
+            );
+        }
+        assert_eq!(migration_failure_action(None), LeavePaused);
+    }
+
+    #[test]
+    fn cont_outcome_trusts_only_a_running_guest() {
+        use crate::suspend::ContOutcome::{Failed, Landed};
+        assert_eq!(cont_outcome(Some(true)), Landed);
+        assert_eq!(cont_outcome(Some(false)), Failed);
+        assert_eq!(cont_outcome(None), Failed);
+    }
+
+    #[test]
+    fn pending_marker_round_trips_and_clears() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        assert!(read_pending(dir).expect("readable").is_none());
+        let media = vec![String::from("disk.qcow2")];
+        write_pending(dir, &media).expect("write pending");
+        let pending = read_pending(dir)
+            .expect("readable")
+            .expect("pending marker");
+        assert_eq!(pending.media, media);
+        clear_pending(dir);
+        assert!(read_pending(dir).expect("readable").is_none());
+        // A corrupt marker is an error, not "no marker": starting a fresh
+        // migration over an unreadable journal is how guests get lost.
+        std::fs::write(super::pending_path(dir), b"not json").expect("write corrupt marker");
+        assert!(read_pending(dir).is_err());
     }
 }

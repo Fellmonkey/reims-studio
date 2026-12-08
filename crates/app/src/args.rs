@@ -6,6 +6,15 @@
 //! suspend/resume flow and the VM-extra-args readers both go through it
 //! instead of depending on each other for it.
 
+/// Single-quotes `value` for a POSIX shell script: wrapped in `'...'`,
+/// with each embedded `'` spelled `'\''` (close, escaped quote, reopen)
+/// — the only character that needs escaping inside single quotes. The
+/// one canonical implementation; `vm::shell_quote` and the update
+/// installer helpers delegate here.
+pub(crate) fn shell_quote_str(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 /// Splits a shell-quoted argument string, honouring single and double quotes.
 pub(crate) fn split_args(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();

@@ -17,11 +17,13 @@ use crate::output;
 use crate::selected;
 use crate::suspend;
 use iced::Task;
+use reims_core::contracts::HiDpi;
 use reims_core::prelude::EngineManifest;
 use reims_core::prelude::GuestForward;
 use reims_core::prelude::KeymapConfig;
 use reims_core::prelude::Validate;
 use reims_core::prelude::VmConfig;
+use reims_core::prelude::effective_resolution;
 use reims_core::prelude::load_json;
 use reims_core::prelude::load_toml;
 use reims_engine_mgr::Tool;
@@ -46,6 +48,34 @@ pub(crate) struct VmStartJob {
     pub(crate) register: bool,
 }
 
+/// The config handed to registration for one start: with auto-resolution
+/// on, the target display's recommended size replaces the stored one (the
+/// stored resolution remains the fallback when no display can be read).
+/// The stored config itself is never rewritten by a start.
+fn resolved_for_start(config: &VmConfig) -> VmConfig {
+    if !config.auto_resolution {
+        return config.clone();
+    }
+    let monitors = reims_platform::enumerate_monitors();
+    if let Some(monitor) =
+        reims_platform::pick_target_monitor(&monitors, config.target_display.as_deref())
+    {
+        let advice = reims_platform::recommend_resolution(&monitor);
+        let mut resolved = config.clone();
+        resolved.resolution = effective_resolution(config, Some((advice.width, advice.height)));
+        resolved.hidpi = if advice.hidpi_two_x {
+            HiDpi::TwoX
+        } else {
+            HiDpi::OneX
+        };
+        return resolved;
+    }
+    let mut resolved = config.clone();
+    resolved.resolution =
+        effective_resolution(config, crate::host_facts::current_screen_resolution());
+    resolved
+}
+
 /// Registers the VM in reims-ctl and starts QEMU, off the UI thread.
 ///
 /// Registration runs `reims-ctl` subprocesses and the launch spawns QEMU, so
@@ -63,17 +93,22 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
             &job.engine_id,
             config.installer_attached,
             &config.forwards,
+            config.graphics,
         );
     if register {
+        let start_config = resolved_for_start(&config);
         client
             .register(
-                &config,
+                &start_config,
                 job.installer_kind == InstallerKind::Offline,
                 &job.gpu_select,
             )
             .map_err(|error| error.to_string())?;
     }
-    client.start(&job.name).map_err(|error| error.to_string())?;
+    let lock_aspect = config.lock_aspect_ratio && config.graphics.supports_aspect_lock();
+    client
+        .start(&job.name, lock_aspect)
+        .map_err(|error| error.to_string())?;
     Ok(config)
 }
 
@@ -270,7 +305,9 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
     client
         .set_extra_args(&job.name, &incoming_args)
         .map_err(|error| error.to_string())?;
-    let start_result = client.start(&job.name);
+    let lock_aspect = read_vm_config(&job.root, &job.name)
+        .is_ok_and(|config| config.lock_aspect_ratio && config.graphics.supports_aspect_lock());
+    let start_result = client.start(&job.name, lock_aspect);
     let restore_result = client.set_extra_args(&job.name, &original_args);
     let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, &job.name);
     let tr = crate::i18n::Translator::new(job.locale);
@@ -389,6 +426,10 @@ pub(crate) struct VmForm<'a> {
     pub(crate) resolution: &'a str,
     pub(crate) forwards: &'a [GuestForward],
     pub(crate) auto_guest_setup: bool,
+    pub(crate) lock_aspect_ratio: bool,
+    pub(crate) auto_resolution: bool,
+    pub(crate) borderless: bool,
+    pub(crate) clipboard_files: bool,
     pub(crate) keymap: KeymapConfig,
     /// Locale for the validation sentences this parse can fail with.
     pub(crate) locale: crate::i18n::Locale,
@@ -439,6 +480,10 @@ impl VmForm<'_> {
         let mut config = VmConfig::new(self.name.to_owned());
         config.forwards = self.forwards.to_vec();
         config.auto_guest_setup = self.auto_guest_setup;
+        config.lock_aspect_ratio = self.lock_aspect_ratio;
+        config.auto_resolution = self.auto_resolution;
+        config.borderless = self.borderless;
+        config.clipboard_files = self.clipboard_files;
         config.keymap = self.keymap.clone();
         config.ram_mib = ram;
         config.vcpus = vcpus;
@@ -467,6 +512,10 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         resolution: &studio.form.resolution,
         forwards: &forwards,
         auto_guest_setup: studio.form.auto_guest_setup,
+        lock_aspect_ratio: studio.form.lock_aspect_ratio,
+        auto_resolution: studio.form.auto_resolution,
+        borderless: studio.form.borderless,
+        clipboard_files: studio.form.clipboard_files,
         keymap: studio.form.keymap.clone(),
         locale: studio.locale.active,
     }
@@ -510,6 +559,10 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
             studio.form.forward_screen_sharing,
         ),
         auto_guest_setup: studio.form.auto_guest_setup,
+        lock_aspect_ratio: studio.form.lock_aspect_ratio,
+        auto_resolution: studio.form.auto_resolution,
+        borderless: studio.form.borderless,
+        clipboard_files: studio.form.clipboard_files,
         keymap: studio.form.keymap.clone(),
         engine_id,
         locale: studio.locale.active,
@@ -524,6 +577,10 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         resolution: &job.resolution,
         forwards: &job.forwards,
         auto_guest_setup: job.auto_guest_setup,
+        lock_aspect_ratio: job.lock_aspect_ratio,
+        auto_resolution: job.auto_resolution,
+        borderless: job.borderless,
+        clipboard_files: job.clipboard_files,
         keymap: job.keymap.clone(),
         locale: job.locale,
     }
@@ -598,10 +655,35 @@ pub(crate) fn kexts_in_order(
 pub(crate) const GUEST_AGENT_PLIST: &str =
     include_str!("../../../guest-agent/reims-clip-agent.plist");
 pub(crate) const GUEST_AGENT_SCRIPT: &str = include_str!("../../../guest-agent/clip-agent.sh");
+pub(crate) const GUEST_WINGEOM_SOURCE: &str = include_str!("../../../guest-agent/wingeom.swift");
+
+/// Single-quotes `value` for a POSIX shell script; delegates to the
+/// canonical [`crate::args::shell_quote_str`] so the quoting idiom
+/// exists exactly once.
+pub(crate) fn shell_quote(value: &str) -> String {
+    crate::args::shell_quote_str(value)
+}
+
+/// XML-escapes `&`, `<` and `>` for the plist token value, `&` first so
+/// the escapes introduced for the other two are not themselves escaped.
+pub(crate) fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
 
 /// Writes the guest agent files into the bridge's share folder. The guest
 /// fetches them over the existing HTTP bridge (the bundled QEMU has no 9p).
 pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult<()> {
+    // The port is interpolated into a shell script and a plist: parse it
+    // to the numeric value actually used, never trust the raw text.
+    let bridge_port: u16 = bridge_port.trim().parse().map_err(|error| {
+        AppError::Invalid(format!("invalid bridge port '{bridge_port}': {error}"))
+    })?;
+    let token = token.trim();
+    let plist_token = xml_escape(token);
+    let shell_token = shell_quote(token);
     let share = root.join("share");
     std::fs::create_dir_all(&share).map_err(AppError::io)?;
     // The guest runs these with zsh/launchd, which choke on CRLF: a Windows
@@ -613,32 +695,50 @@ pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -
     let plist = GUEST_AGENT_PLIST
         .replace("\r\n", "\n")
         .replace('\r', "\n")
-        .replace("REPLACE_WITH_GENERATED_TOKEN", token.trim())
+        .replace("REPLACE_WITH_GENERATED_TOKEN", &plist_token)
         .replace(
             &format!("<string>{}</string>", constants::DEFAULT_BRIDGE_PORT),
             &format!("<string>{bridge_port}</string>"),
         );
+    let wingeom = GUEST_WINGEOM_SOURCE
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let gateway = constants::SLIRP_GATEWAY;
+    let curl_opts = "--connect-timeout 5 --max-time 30 --retry 2 --retry-delay 1";
     let install = format!(
         "#!/bin/sh\n\
          set -eu\n\
-         base=http://{}:{}\n\
-         token={}\n\
-         mkdir -p \"$HOME/Library/LaunchAgents\" \"$HOME/.local/bin\"\n\
-         curl -fsS -H \"Authorization: Bearer $token\" \"$base/files/clip-agent.sh\" -o \"$HOME/.local/bin/reims-clip-agent.sh\"\n\
-         chmod +x \"$HOME/.local/bin/reims-clip-agent.sh\"\n\
-         curl -fsS -H \"Authorization: Bearer $token\" \"$base/files/reims-clip-agent.plist\" -o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
-         sed -i '' \"s|/usr/local/bin/reims-clip-agent.sh|$HOME/.local/bin/reims-clip-agent.sh|\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         base=http://{gateway}:{bridge_port}\n\
+         token={shell_token}\n\
+         mkdir -p \"$HOME/Library/LaunchAgents\" \"$HOME/.local/bin\" \"$HOME/.local/share/reims\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/clip-agent.sh\" -o \"$HOME/.local/bin/reims-clip-agent.sh.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/reims-clip-agent.plist\" -o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\"\n\
          launchctl unload \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\" 2>/dev/null || true\n\
+         mv \"$HOME/.local/bin/reims-clip-agent.sh.tmp\" \"$HOME/.local/bin/reims-clip-agent.sh\"\n\
+         mv \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         agent_bin=\"$HOME/.local/bin/reims-clip-agent.sh\"\n\
+         agent_bin_escaped=$(printf '%s' \"$agent_bin\" | sed -e 's/\\\\/\\\\\\\\/g' -e 's/&/\\\\&/g' -e 's/|/\\\\|/g')\n\
+         sed -i '' \"s|/usr/local/bin/reims-clip-agent.sh|$agent_bin_escaped|\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         chmod +x \"$HOME/.local/bin/reims-clip-agent.sh\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/wingeom.swift\" -o \"$HOME/.local/share/reims/wingeom.swift\" 2>/dev/null || true\n\
+         if curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/wingeom\" -o \"$HOME/.local/share/reims/wingeom\" 2>/dev/null; then\n\
+         chmod +x \"$HOME/.local/share/reims/wingeom\" 2>/dev/null || true\n\
+         elif command -v swiftc >/dev/null 2>&1 && [ -s \"$HOME/.local/share/reims/wingeom.swift\" ]; then\n\
+         ( swiftc -O \"$HOME/.local/share/reims/wingeom.swift\" -o \"$HOME/.local/share/reims/wingeom\" >/dev/null 2>&1 || true ) &\n\
+         fi\n\
+         if curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/ssh-pubkey.txt\" -o \"$HOME/.local/share/reims/ssh-pubkey.txt\" 2>/dev/null && [ -s \"$HOME/.local/share/reims/ssh-pubkey.txt\" ]; then\n\
+         mkdir -p \"$HOME/.ssh\" && chmod 700 \"$HOME/.ssh\"\n\
+         touch \"$HOME/.ssh/authorized_keys\" && chmod 600 \"$HOME/.ssh/authorized_keys\"\n\
+         while IFS= read -r sshkey || [ -n \"$sshkey\" ]; do case \"$sshkey\" in ''|'#'*) continue;; esac; grep -qxF \"$sshkey\" \"$HOME/.ssh/authorized_keys\" 2>/dev/null || printf '%s\\n' \"$sshkey\" >> \"$HOME/.ssh/authorized_keys\"; done < \"$HOME/.local/share/reims/ssh-pubkey.txt\"\n\
+         fi\n\
          launchctl load \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
-         echo 'Reims clipboard agent installed.'\n",
-        constants::SLIRP_GATEWAY,
-        bridge_port,
-        token.trim()
+         echo 'Reims clipboard agent installed.'\n"
     );
     for (name, content) in [
         ("reims-clip-agent.plist", plist.as_str()),
         ("clip-agent.sh", agent.as_str()),
         ("install.sh", install.as_str()),
+        ("wingeom.swift", wingeom.as_str()),
     ] {
         std::fs::write(share.join(name), content).map_err(AppError::io)?;
     }
@@ -797,7 +897,50 @@ pub(crate) fn set_vm_keymap(studio: &mut Studio, keymap: KeymapConfig) -> AppRes
     Ok(())
 }
 
+/// Persists the display/clipboard form toggles into the saved VM config and
+/// refreshes the in-memory copy, so ticks and the next start see them
+/// without a reload. Aspect lock and auto-resolution apply at the next
+/// start; borderless and file clipboard sync take effect on the running VM.
+pub(crate) fn set_vm_display_settings(studio: &mut Studio) -> AppResult<()> {
+    let path = vm_toml(&studio.portable_root, &studio.vm_name);
+    let mut config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
+    config.lock_aspect_ratio = studio.form.lock_aspect_ratio;
+    config.auto_resolution = studio.form.auto_resolution;
+    config.borderless = studio.form.borderless;
+    config.clipboard_files = studio.form.clipboard_files;
+    config.validate()?;
+    fsutil::write_toml(&path, &config)?;
+    studio.vm_config = Some(config);
+    Ok(())
+}
+
 /// Builds the full QEMU invocation, including the environment, for the current VM.
 pub(crate) fn render_command(studio: &Studio) -> AppResult<String> {
     CtlClient::for_studio(studio)?.run(&["command", &studio.vm_name])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{shell_quote, xml_escape};
+
+    #[test]
+    fn shell_quote_neutralizes_hostile_tokens() {
+        // Every shell metacharacter stays inert inside single quotes;
+        // only `'` itself needs the close-escape-reopen idiom.
+        let hostile = "a'b<c>d&e|f\\g$h`i`";
+        assert_eq!(shell_quote(hostile), "'a'\\''b<c>d&e|f\\g$h`i`'");
+        assert_eq!(shell_quote("plain-token_123"), "'plain-token_123'");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("'"), "''\\'''");
+    }
+
+    #[test]
+    fn xml_escape_escapes_ampersand_first() {
+        let hostile = "a'b<c>d&e";
+        assert_eq!(xml_escape(hostile), "a'b&lt;c&gt;d&amp;e");
+        // `&` first: a pre-existing entity's ampersand is escaped, not
+        // preserved, and escapes introduced afterwards are not doubled.
+        assert_eq!(xml_escape("&lt;"), "&amp;lt;");
+        assert_eq!(xml_escape("plain"), "plain");
+    }
 }
