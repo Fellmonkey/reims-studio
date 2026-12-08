@@ -6,7 +6,7 @@
   <string>studio.reims.clip-agent</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/zsh</string>
+    <string>/bin/sh</string>
     <string>/usr/local/bin/reims-clip-agent.sh</string>
   </array>
   <key>EnvironmentVariables</key>
