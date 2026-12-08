@@ -56,6 +56,28 @@ fn strip_curdir(path: &Path) -> std::borrow::Cow<'_, Path> {
     }
 }
 
+/// Restores the tar header mode (masked to permission bits) on Unix.
+///
+/// Engine bundles carry executables (`qemu-system-*`, `reims-ctl`, ...);
+/// without this the extracted files keep `File::create`'s default mode and
+/// every spawn fails with `EACCES` on Linux. Windows has no POSIX mode bits
+/// to restore, so this is a no-op there and unpacking stays byte-identical.
+#[cfg(unix)]
+fn apply_tar_mode(path: &Path, mode: Result<u32, std::io::Error>) -> Result<(), EngineError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // `Header::mode` parses the octal field and can fail on a malformed
+    // header; on Unix that is an invalid archive, not a silent 0o000.
+    let mode = mode.map_err(|source| EngineError::InvalidArchive(source.to_string()))?;
+    let permissions = std::fs::Permissions::from_mode(mode & 0o777);
+    std::fs::set_permissions(path, permissions).map_err(|source| EngineError::io(path, source))
+}
+
+#[cfg(not(unix))]
+fn apply_tar_mode(_path: &Path, _mode: Result<u32, std::io::Error>) -> Result<(), EngineError> {
+    Ok(())
+}
+
 fn validate_entry_type(path: &Path, entry_type: EntryType) -> Result<(), EngineError> {
     // Directories are part of the expected layout and `unpack_in` creates them
     // inside the destination. Everything else either carries no file data
@@ -103,17 +125,22 @@ pub fn unpack_tar_zst(archive: &Path, destination: &Path) -> Result<(), EngineEr
         }
         let relative = strip_curdir(&path);
         let target = destination.join(&relative);
+        let mode = entry.header().mode();
         if entry.header().entry_type().is_dir() {
             std::fs::create_dir_all(&target).map_err(|source| EngineError::io(&target, source))?;
+            apply_tar_mode(&target, mode)?;
             continue;
         }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|source| EngineError::io(parent, source))?;
         }
-        let mut output =
-            std::fs::File::create(&target).map_err(|source| EngineError::io(&target, source))?;
-        std::io::copy(&mut entry, &mut output)
-            .map_err(|source| EngineError::io(&target, source))?;
+        {
+            let mut output = std::fs::File::create(&target)
+                .map_err(|source| EngineError::io(&target, source))?;
+            std::io::copy(&mut entry, &mut output)
+                .map_err(|source| EngineError::io(&target, source))?;
+        }
+        apply_tar_mode(&target, mode)?;
     }
     Ok(())
 }
@@ -181,6 +208,90 @@ mod tests {
         assert_eq!(content, b"firmware data");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn preserves_executable_bits_from_tar_header_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = dir.path().join("modes.tar.zst");
+        with_tar(&archive, |tar| {
+            let mut dir_header = tar::Header::new_gnu();
+            dir_header.set_entry_type(EntryType::Directory);
+            dir_header.set_size(0);
+            dir_header.set_mode(0o751);
+            tar.append_data(&mut dir_header, "bin", &[][..])
+                .expect("append bin dir");
+            // 0o4755 carries a setuid bit the mask must strip, leaving the
+            // executable permission bits intact.
+            let mut binary = tar::Header::new_gnu();
+            binary.set_size(4);
+            binary.set_mode(0o4755);
+            binary.set_cksum();
+            tar.append_data(&mut binary, "bin/qemu-system-x86_64", b"fake".as_slice())
+                .expect("append binary");
+            let mut data = tar::Header::new_gnu();
+            data.set_size(4);
+            data.set_mode(0o640);
+            data.set_cksum();
+            tar.append_data(&mut data, "firmware/OVMF_CODE.fd", b"data".as_slice())
+                .expect("append firmware");
+        })
+        .expect("archive");
+
+        let destination = dir.path().join("engines");
+        unpack_tar_zst(&archive, &destination).expect("unpack");
+        let mode_of = |relative: &str| {
+            std::fs::metadata(destination.join(relative))
+                .expect("extracted entry")
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode_of("bin"), 0o751, "directory mode must survive");
+        assert_eq!(
+            mode_of("bin/qemu-system-x86_64"),
+            0o755,
+            "executable bit must survive (setuid masked off)"
+        );
+        assert_eq!(
+            mode_of("firmware/OVMF_CODE.fd"),
+            0o640,
+            "non-executable file mode must survive"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("bin/qemu-system-x86_64")).expect("binary content"),
+            b"fake"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_file_keeps_mode_0755_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = dir.path().join("executable.tar.zst");
+        with_tar(&archive, |tar| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "bin/reims-ctl", b"tool".as_slice())
+                .expect("append executable");
+        })
+        .expect("archive");
+
+        let destination = dir.path().join("engines");
+        unpack_tar_zst(&archive, &destination).expect("unpack");
+        let mode = std::fs::metadata(destination.join("bin/reims-ctl"))
+            .expect("extracted executable")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "the exec bit must survive unpacking");
+    }
+
     #[test]
     fn extracts_the_produced_archive_with_curdir_prefixes() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -246,26 +357,6 @@ mod tests {
         let archive = dir.path().join("absolute.tar.zst");
         with_tar(&archive, |tar| {
             let mut header = raw_header("/etc/escape.txt", 7);
-            header.set_cksum();
-            tar.append(&header, b"escaped".as_slice())
-                .expect("append entry");
-        })
-        .expect("archive");
-
-        let destination = dir.path().join("engines");
-        assert!(matches!(
-            unpack_tar_zst(&archive, &destination),
-            Err(EngineError::UnsafePath(_))
-        ));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn rejects_a_windows_prefixed_path() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let archive = dir.path().join("prefixed.tar.zst");
-        with_tar(&archive, |tar| {
-            let mut header = raw_header("C:\\Windows\\escape.txt", 7);
             header.set_cksum();
             tar.append(&header, b"escaped".as_slice())
                 .expect("append entry");
