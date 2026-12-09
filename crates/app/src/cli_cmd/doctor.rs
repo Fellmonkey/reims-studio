@@ -6,7 +6,7 @@ use super::{CmdOutcome, vm_config};
 
 pub(super) fn doctor_outcome(root: &Path) -> CmdOutcome {
     let ram = vm_config(root).map_or_else(
-        |_| String::from("8192"),
+        |_| reims_core::contracts::DEFAULT_RAM_MIB.to_string(),
         |config| config.ram_mib.to_string(),
     );
     let diagnosis = crate::diagnose(root, &ram);

@@ -23,7 +23,7 @@ pub(crate) const CTL_QEMU_COMPAT_ENV: &str = "REIMS_CTL__QEMU";
 ///
 /// Verified against the bundled QEMU with `info network`: `net=10.0.2.0`,
 /// so the guest reaches the host bridge at `10.0.2.2`.
-pub(crate) const SLIRP_GATEWAY: &str = "10.0.2.2";
+pub(crate) use reims_core::contracts::SLIRP_GATEWAY;
 
 /// Default guest bridge port, mirrored in the bundled guest LaunchAgent.
 pub(crate) const DEFAULT_BRIDGE_PORT: &str = "8080";
@@ -35,7 +35,7 @@ pub(crate) const DEFAULT_QMP_PORT: &str = "4444";
 pub(crate) const SYSTEM_DISK_SIZE: &str = "128G";
 
 /// `scan_policy` value owned by the launcher's OpenCore settings.
-pub(crate) const SCAN_POLICY: u32 = 983_299;
+pub(crate) use reims_core::contracts::SCAN_POLICY_RUNTIME as SCAN_POLICY;
 
 /// Timer that advances toast expiry and live progress.
 pub(crate) const TICK: Duration = Duration::from_millis(250);

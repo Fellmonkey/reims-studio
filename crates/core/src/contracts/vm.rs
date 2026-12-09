@@ -1,0 +1,822 @@
+//! VM configuration (`vm.toml`) and its sub-contracts.
+
+use std::net::Ipv4Addr;
+
+use serde::{Deserialize, Serialize};
+
+use super::engine::HostOs;
+use super::io::{
+    ContractError, Validate, check_schema, is_hex_id, is_mac_address, is_safe_name,
+    is_safe_relative_path,
+};
+use super::{
+    DEFAULT_RAM_MIB, DEFAULT_VCPUS, HOST_PROFILE_SCHEMA_VERSION, RAM_MIB_RANGE,
+    RESOLUTION_HEIGHT_RANGE, RESOLUTION_WIDTH_RANGE, SCAN_POLICY_INSTALL, SCAN_POLICY_RUNTIME,
+    SMBIOS_SCHEMA_VERSION, VCPU_RANGE, VM_SCHEMA_VERSION,
+};
+
+/// Screen resolution stored in `vm.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct Resolution {
+    /// Horizontal pixels.
+    pub width: u32,
+    /// Vertical pixels.
+    pub height: u32,
+}
+
+impl Default for Resolution {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+        }
+    }
+}
+
+/// Pixel density of the guest display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HiDpi {
+    /// One physical pixel per logical pixel.
+    #[serde(rename = "1x")]
+    OneX,
+    /// Two physical pixels per logical pixel.
+    #[serde(rename = "2x")]
+    TwoX,
+}
+
+/// Guest graphics adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphicsMode {
+    /// `reims-graphics-pci` at PCI slot `0x3`.
+    Reims,
+    /// Safe Mode with `vmware-svga`, capped at 1080p.
+    SvgaSafe,
+    /// Driver isolation with `lavapipe`, Linux diagnostics only.
+    Lavapipe,
+}
+
+/// System disk controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskBus {
+    /// `NVMe` at `addr=0xa`, the default.
+    Nvme,
+    /// Legacy SATA for macOS 11-13.
+    SataLegacy,
+}
+
+/// A USB device passed through with `usb-host`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct UsbDevice {
+    /// Vendor ID as four hexadecimal digits.
+    pub vid: String,
+    /// Product ID as four hexadecimal digits.
+    pub pid: String,
+}
+
+impl Validate for UsbDevice {
+    fn validate(&self) -> Result<(), ContractError> {
+        ContractError::require(is_hex_id(&self.vid, 4), "vid", "expected four hex digits")?;
+        ContractError::require(is_hex_id(&self.pid, 4), "pid", "expected four hex digits")?;
+        Ok(())
+    }
+}
+
+/// The protocol a forwarded host port speaks, as QEMU's `hostfwd` spells it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardProtocol {
+    /// TCP, the default.
+    #[default]
+    Tcp,
+    /// UDP.
+    Udp,
+}
+
+impl ForwardProtocol {
+    /// The QEMU spelling of this protocol.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ForwardProtocol::Tcp => "tcp",
+            ForwardProtocol::Udp => "udp",
+        }
+    }
+}
+
+/// The host address a forwarded port binds: this host alone, or every interface, so the
+/// guest's service is reachable from the host's network. It never names one interface:
+/// an address picked where the VM was made goes stale when the host's network changes,
+/// where binding every interface does not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardBind {
+    /// 127.0.0.1: reachable from this host only. The default.
+    #[default]
+    Loopback,
+    /// 0.0.0.0: every host interface, the host's network included.
+    All,
+}
+
+impl ForwardBind {
+    /// The host address QEMU binds for this choice.
+    #[must_use]
+    pub const fn addr(self) -> &'static str {
+        match self {
+            ForwardBind::Loopback => "127.0.0.1",
+            ForwardBind::All => "0.0.0.0",
+        }
+    }
+}
+
+/// One host port forwarded into the guest over user networking: QEMU's `hostfwd`, as
+/// `reims-ctl create --forward` spells it. Stored in `vm.toml` under `forwards`, one
+/// entry per `[[forwards]]` table; an empty list leaves the command line unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct GuestForward {
+    /// The protocol it speaks. TCP unless named.
+    #[serde(default)]
+    pub protocol: ForwardProtocol,
+    /// The host address it binds. This host alone unless it binds every interface.
+    #[serde(default)]
+    pub bind: ForwardBind,
+    /// The host port it listens on.
+    pub host_port: u16,
+    /// The guest address it forwards to, where one is named (an IPv4 address in text).
+    /// Absent is user networking's own guest address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_addr: Option<String>,
+    /// The guest port it forwards to.
+    pub guest_port: u16,
+}
+
+impl GuestForward {
+    /// A forward as named, with no guest address.
+    #[must_use]
+    pub const fn new(
+        protocol: ForwardProtocol,
+        bind: ForwardBind,
+        host_port: u16,
+        guest_port: u16,
+    ) -> Self {
+        Self {
+            protocol,
+            bind,
+            host_port,
+            guest_addr: None,
+            guest_port,
+        }
+    }
+
+    /// SSH on this host alone: host port 2222 to the guest's SSH port.
+    #[must_use]
+    pub const fn ssh_loopback() -> Self {
+        Self::new(ForwardProtocol::Tcp, ForwardBind::Loopback, 2222, 22)
+    }
+
+    /// The guest's file sharing on every host interface: host port 1445 (445 is the
+    /// host's own file sharing on Windows) to the guest's SMB port.
+    #[must_use]
+    pub const fn smb_lan() -> Self {
+        Self::new(ForwardProtocol::Tcp, ForwardBind::All, 1445, 445)
+    }
+
+    /// The guest's Screen Sharing on every host interface: host port 5900 to its own.
+    #[must_use]
+    pub const fn screen_sharing_lan() -> Self {
+        Self::new(ForwardProtocol::Tcp, ForwardBind::All, 5900, 5900)
+    }
+
+    /// This forward as QEMU's `hostfwd` takes it: `tcp:0.0.0.0:1445-:445`, with the
+    /// guest address where one is named.
+    #[must_use]
+    pub fn hostfwd(&self) -> String {
+        let guest = match &self.guest_addr {
+            Some(addr) => format!("{addr}:{}", self.guest_port),
+            None => format!(":{}", self.guest_port),
+        };
+        format!(
+            "{}:{}:{}-{}",
+            self.protocol.as_str(),
+            self.bind.addr(),
+            self.host_port,
+            guest
+        )
+    }
+}
+
+impl Validate for GuestForward {
+    fn validate(&self) -> Result<(), ContractError> {
+        ContractError::require_port("forwards.host_port", self.host_port)?;
+        ContractError::require_port("forwards.guest_port", self.guest_port)?;
+        if let Some(addr) = &self.guest_addr {
+            ContractError::require(
+                addr.parse::<Ipv4Addr>().is_ok(),
+                "forwards.guest_addr",
+                "expected an IPv4 address",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// What a host modifier becomes in the guest, for one row of
+/// [`KeymapConfig`].
+///
+/// The guest is always macOS, where Copy is Cmd+C, not Ctrl+C — a Windows
+/// or Linux host user naming `ctrl+c` almost always means the copy shortcut,
+/// while automation naming it may mean a literal Ctrl (a terminal's SIGINT,
+/// `ctrl+alt+delete`). The mapping is therefore per modifier, not one global
+/// profile: each host modifier group can keep its meaning, borrow another
+/// modifier's, or be dropped. Serialized as the QEMU-facing name (`meta`
+/// means the `meta_l` qcode); friendly spellings (`cmd`, `option`, …) are
+/// normalized by the chord parser before this mapping applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModTarget {
+    /// The guest's Ctrl.
+    Ctrl,
+    /// The guest's Alt (Option on a macOS keyboard).
+    Alt,
+    /// The guest's Cmd (QEMU `meta_l`).
+    Meta,
+    /// The guest's Shift. Only meaningful for the Shift row of
+    /// [`KeymapConfig`], which targets Shift by default.
+    Shift,
+    /// The modifier is dropped from the chord.
+    None,
+}
+
+/// Which preset a [`KeymapConfig`] currently equals, for the settings UI:
+/// the raw defaults, the macOS-shortcuts preset, or anything in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeymapPreset {
+    /// Every modifier keeps its host meaning (Ctrl→Ctrl, Alt→Alt, ⌘→⌘).
+    Raw,
+    /// The host's Ctrl acts as the guest's Cmd; Alt stays Option.
+    Mac,
+    /// Some modifier row diverges from both presets.
+    Custom,
+}
+
+/// One whole-chord reassignment: when the host chord named by `host`
+/// (by canonical spelling, see the chord parser) is sent, `guest` is sent
+/// instead — through the per-modifier mapping, never re-matched against
+/// the binding list. First match in stored order wins. Bindings apply to
+/// the CLI `key` command only; the guest-setup typer always uses the
+/// modifier mapping alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct KeyBinding {
+    /// The host chord that triggers this binding, as typed.
+    pub host: String,
+    /// The guest chord sent in its place, as typed.
+    pub guest: String,
+}
+
+/// Default for the Ctrl row when a `[keymap]` table omits it.
+const fn default_ctrl_target() -> ModTarget {
+    ModTarget::Ctrl
+}
+
+/// Default for the Alt row when a `[keymap]` table omits it.
+const fn default_alt_target() -> ModTarget {
+    ModTarget::Alt
+}
+
+/// Default for the Super row when a `[keymap]` table omits it.
+const fn default_super_target() -> ModTarget {
+    ModTarget::Meta
+}
+
+/// Default for the Shift row when a `[keymap]` table omits it.
+const fn default_shift_target() -> ModTarget {
+    ModTarget::Shift
+}
+
+/// Per-modifier mapping plus whole-chord bindings for host key chords
+/// sent to the guest (the CLI `key` command; bindings do not affect the
+/// guest-setup typer).
+///
+/// Preset semantics: choosing a preset in the UI sets only the four
+/// modifier rows and preserves `bindings`; a preset *label* (Raw/Mac,
+/// see [`KeymapConfig::preset`]) additionally requires the binding list
+/// to be empty, so a keymap with bindings reads as Custom even when its
+/// modifiers match a preset exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct KeymapConfig {
+    /// What `ctrl`/`control` becomes in the guest.
+    #[serde(default = "default_ctrl_target")]
+    pub ctrl: ModTarget,
+    /// What `alt`/`option`/`opt` becomes in the guest.
+    #[serde(default = "default_alt_target")]
+    pub alt: ModTarget,
+    /// What the Windows/Super key — and the `cmd`/`command`/`meta`/`win`
+    /// spellings, which name the same physical key on a host keyboard —
+    /// becomes in the guest.
+    #[serde(rename = "super", default = "default_super_target")]
+    pub super_key: ModTarget,
+    /// What `shift` becomes in the guest (Shift by default; None drops it).
+    #[serde(default = "default_shift_target")]
+    pub shift: ModTarget,
+    /// Whole-chord reassignments, first match wins. Empty by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<KeyBinding>,
+}
+
+impl Default for KeymapConfig {
+    /// The raw preset: every modifier keeps its host meaning.
+    fn default() -> Self {
+        Self::raw()
+    }
+}
+
+impl KeymapConfig {
+    /// The raw preset: Ctrl→Ctrl, Alt→Alt, Super→Cmd, Shift→Shift, no
+    /// bindings.
+    #[must_use]
+    pub const fn raw() -> Self {
+        Self {
+            ctrl: ModTarget::Ctrl,
+            alt: ModTarget::Alt,
+            super_key: ModTarget::Meta,
+            shift: ModTarget::Shift,
+            bindings: Vec::new(),
+        }
+    }
+
+    /// The macOS-shortcuts preset: Ctrl→Cmd, Alt→Option, Super→Cmd,
+    /// Shift→Shift, no bindings, so a Windows host's `ctrl+c` copies in
+    /// the guest.
+    #[must_use]
+    pub const fn macos() -> Self {
+        Self {
+            ctrl: ModTarget::Meta,
+            alt: ModTarget::Alt,
+            super_key: ModTarget::Meta,
+            shift: ModTarget::Shift,
+            bindings: Vec::new(),
+        }
+    }
+
+    /// Whether this is the raw preset with no bindings (the serde skip
+    /// test: a default keymap writes nothing into `vm.toml`).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.bindings.is_empty()
+            && matches!(
+                (self.ctrl, self.alt, self.super_key, self.shift),
+                (
+                    ModTarget::Ctrl,
+                    ModTarget::Alt,
+                    ModTarget::Meta,
+                    ModTarget::Shift
+                )
+            )
+    }
+
+    /// Whether the modifiers are exactly the macOS-shortcuts preset and
+    /// no bindings are present.
+    #[must_use]
+    pub fn is_macos(&self) -> bool {
+        self.bindings.is_empty()
+            && matches!(
+                (self.ctrl, self.alt, self.super_key, self.shift),
+                (
+                    ModTarget::Meta,
+                    ModTarget::Alt,
+                    ModTarget::Meta,
+                    ModTarget::Shift
+                )
+            )
+    }
+
+    /// The preset this configuration currently equals, for the settings
+    /// UI: Raw or Mac only when the modifiers match that preset *and*
+    /// the binding list is empty; anything else is Custom.
+    #[must_use]
+    pub fn preset(&self) -> KeymapPreset {
+        if self.is_default() {
+            KeymapPreset::Raw
+        } else if self.is_macos() {
+            KeymapPreset::Mac
+        } else {
+            KeymapPreset::Custom
+        }
+    }
+
+    /// The preset named by a CLI `--keymap` value (`raw` or `mac`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractError::UnknownVariant`] for any other spelling.
+    pub fn from_preset_name(value: &str) -> Result<Self, ContractError> {
+        // The flag is user-typed, so it forgives case and padding; the serde
+        // spellings inside `vm.toml` stay exact.
+        match value.trim().to_ascii_lowercase().as_str() {
+            "raw" => Ok(Self::raw()),
+            "mac" => Ok(Self::macos()),
+            _ => Err(ContractError::UnknownVariant {
+                field: "keymap",
+                value: value.to_owned(),
+            }),
+        }
+    }
+}
+
+impl GraphicsMode {
+    /// The `--graphics` value `reims-ctl create` understands for this mode.
+    ///
+    /// `Lavapipe` has no such value: it is a launcher-side diagnostic render
+    /// (driver isolation for the `--check` path), so registration leaves the
+    /// tool's default graphics in place and returns `None`.
+    #[must_use]
+    pub fn ctl_value(self) -> Option<&'static str> {
+        match self {
+            Self::Reims => Some("reims-vgpu"),
+            Self::SvgaSafe => Some("vmware-svga"),
+            Self::Lavapipe => None,
+        }
+    }
+
+    /// Whether the window aspect-ratio lock applies to this mode. The lock is
+    /// a property of the accelerated display device; the safe-mode device
+    /// stretches freely, so asking for a lock there would be a silent no-op.
+    #[must_use]
+    pub fn supports_aspect_lock(self) -> bool {
+        matches!(self, Self::Reims)
+    }
+}
+
+/// One named shared folder exposed to the guest over WebDAV in addition to
+/// the default `share` folder.
+///
+/// `path` is relative to the portable root (the folder may move between
+/// machines), must stay inside it, and is validated as a safe relative path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct SharedFolder {
+    /// Stable identifier used in the guest mount URL (`/davf/<id>/…`).
+    pub id: String,
+    /// Host directory relative to the portable root, e.g. `shared/docs`.
+    pub path: String,
+    /// Whether the guest may write into the folder; read-only folders reject
+    /// PUT/DELETE/MKCOL at the bridge.
+    #[serde(default = "default_true")]
+    pub writable: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Validate for SharedFolder {
+    fn validate(&self) -> Result<(), ContractError> {
+        ContractError::require(
+            is_safe_name(&self.id) && self.id != "share",
+            "shared_folders.id",
+            "must be a safe name other than the reserved default share",
+        )?;
+        ContractError::require(
+            is_safe_relative_path(&self.path),
+            "shared_folders.path",
+            "must be a relative path inside the portable folder",
+        )?;
+        Ok(())
+    }
+}
+
+/// Virtual machine configuration stored in `vm.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct VmConfig {
+    /// Schema version of this file.
+    pub schema_version: u32,
+    /// VM folder name.
+    pub name: String,
+    /// Guest RAM in MiB.
+    pub ram_mib: u64,
+    /// Guest vCPU count; QEMU always receives `threads=1`.
+    pub vcpus: u32,
+    /// System disk controller.
+    pub disk_bus: DiskBus,
+    /// Whether the installer image is attached at `ide.1`.
+    pub installer_attached: bool,
+    /// Graphics adapter mode.
+    pub graphics: GraphicsMode,
+    /// Whether `virtio-sound-pci` is present.
+    pub audio: bool,
+    /// Whether verbose boot (`-v`) is enabled.
+    pub verbose: bool,
+    /// Guest screen resolution.
+    pub resolution: Resolution,
+    /// Guest pixel density.
+    pub hidpi: HiDpi,
+    /// Guest MAC address.
+    pub mac: String,
+    /// USB devices for hotplug-capable passthrough.
+    pub usb_devices: Vec<UsbDevice>,
+    /// Host ports forwarded into the guest over user networking ([`GuestForward`]).
+    /// Empty leaves the command line unchanged, as a `vm.toml` written before forwards
+    /// existed reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<GuestForward>,
+    /// Type the guest-tools bootstrap into the guest at its first start of the
+    /// installed system (over QMP, once per boot, until the agent answers), instead
+    /// of leaving it to a manual copy-paste. Off by default: typing drives the
+    /// guest's keyboard, so it is never done unasked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_guest_setup: bool,
+    /// How host key chords map onto guest keycodes for the CLI `key` command
+    /// ([`KeymapConfig`]). The default — and what a `vm.toml` written before
+    /// this field existed reads — is the raw mapping; the macOS preset maps
+    /// the host's Ctrl onto the guest's Cmd.
+    #[serde(default, skip_serializing_if = "KeymapConfig::is_default")]
+    pub keymap: KeymapConfig,
+    /// Keep the guest window at the guest resolution's aspect ratio while it
+    /// is resized. Only meaningful with the accelerated graphics mode
+    /// ([`GraphicsMode::supports_aspect_lock`]); the launcher passes the
+    /// engine's aspect-lock switch when set and additionally snaps the
+    /// window back on hosts whose engine build lacks it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_aspect_ratio: bool,
+    /// Resolve the guest resolution from the target display at every start
+    /// instead of freezing the configured [`Resolution`] into the VM. The
+    /// stored resolution stays as the fallback for headless starts and for
+    /// hosts where no display can be enumerated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_resolution: bool,
+    /// Name of the display `auto_resolution` should target (`None` follows
+    /// the primary display). Ignored unless `auto_resolution` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_display: Option<String>,
+    /// Start with the guest window borderless (no title bar or frame),
+    /// restoring the normal window when the setting is turned off or the VM
+    /// stops. The launcher applies this to the engine window at runtime; it
+    /// never removes the ability to close or move the window by keyboard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub borderless: bool,
+    /// Sync clipboard files and images in both directions, not only text.
+    /// Off by default: file payloads are heavier than text and the guest
+    /// must visibly receive them, so they are never enabled unasked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clipboard_files: bool,
+    /// Additional named shared folders beyond the default `share` folder
+    /// ([`SharedFolder`]). Empty — including files written before this field
+    /// existed — keeps the single-folder behaviour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_folders: Vec<SharedFolder>,
+    /// `OpenCore` `ScanPolicy`: `983811` during install, `983299` afterwards.
+    pub scan_policy: u32,
+}
+
+impl VmConfig {
+    /// Returns the default configuration of a new macOS VM.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            schema_version: VM_SCHEMA_VERSION,
+            name: name.into(),
+            ram_mib: u64::from(DEFAULT_RAM_MIB),
+            vcpus: DEFAULT_VCPUS,
+            disk_bus: DiskBus::Nvme,
+            installer_attached: true,
+            graphics: GraphicsMode::Reims,
+            audio: true,
+            verbose: false,
+            resolution: Resolution::default(),
+            hidpi: HiDpi::OneX,
+            mac: String::from("52:54:00:11:22:33"),
+            usb_devices: Vec::new(),
+            forwards: Vec::new(),
+            auto_guest_setup: false,
+            keymap: KeymapConfig::default(),
+            lock_aspect_ratio: false,
+            auto_resolution: false,
+            target_display: None,
+            borderless: false,
+            clipboard_files: false,
+            shared_folders: Vec::new(),
+            scan_policy: SCAN_POLICY_INSTALL,
+        }
+    }
+}
+
+impl Validate for VmConfig {
+    fn validate(&self) -> Result<(), ContractError> {
+        check_schema(self.schema_version, VM_SCHEMA_VERSION, "schema_version")?;
+        ContractError::require_name("name", &self.name, "unsafe folder name")?;
+        ContractError::require(
+            RAM_MIB_RANGE.contains(&self.ram_mib),
+            "ram_mib",
+            format!(
+                "expected {}..={} MiB",
+                RAM_MIB_RANGE.start(),
+                RAM_MIB_RANGE.end()
+            ),
+        )?;
+        ContractError::require(
+            VCPU_RANGE.contains(&self.vcpus),
+            "vcpus",
+            format!("expected {}..={}", VCPU_RANGE.start(), VCPU_RANGE.end()),
+        )?;
+        ContractError::require(
+            is_mac_address(&self.mac),
+            "mac",
+            "expected six hex byte pairs",
+        )?;
+        ContractError::require(
+            RESOLUTION_WIDTH_RANGE.contains(&self.resolution.width)
+                && RESOLUTION_HEIGHT_RANGE.contains(&self.resolution.height),
+            "resolution",
+            "resolution out of range",
+        )?;
+        ContractError::require(
+            !matches!(self.graphics, GraphicsMode::SvgaSafe)
+                || (self.resolution.width <= 1920 && self.resolution.height <= 1080),
+            "resolution",
+            "Safe Mode is capped at 1920x1080",
+        )?;
+        ContractError::require(
+            matches!(self.scan_policy, SCAN_POLICY_INSTALL | SCAN_POLICY_RUNTIME),
+            "scan_policy",
+            format!("expected {SCAN_POLICY_INSTALL} or {SCAN_POLICY_RUNTIME}"),
+        )?;
+        for device in &self.usb_devices {
+            device.validate()?;
+        }
+        for (index, forward) in self.forwards.iter().enumerate() {
+            forward.validate()?;
+            let duplicate = self.forwards[..index].iter().any(|other| {
+                other.protocol == forward.protocol && other.host_port == forward.host_port
+            });
+            ContractError::require(
+                !duplicate,
+                "forwards",
+                "one host port under one protocol may be forwarded only once",
+            )?;
+        }
+        if let Some(target) = &self.target_display {
+            ContractError::require(
+                !target.trim().is_empty()
+                    && target.len() <= 255
+                    && !target.chars().any(char::is_control),
+                "target_display",
+                "must be a display name or omitted",
+            )?;
+        }
+        for (index, folder) in self.shared_folders.iter().enumerate() {
+            folder.validate()?;
+            let duplicate = self.shared_folders[..index]
+                .iter()
+                .any(|other| other.id == folder.id);
+            ContractError::require(
+                !duplicate,
+                "shared_folders.id",
+                "one folder id may be mounted only once",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Resolves the effective guest resolution for one start.
+///
+/// With `auto_resolution` off this is the stored resolution. With it on, an
+/// enumerated target display wins; when no display can be enumerated (a
+/// headless host) the stored resolution is the fallback, so the start never
+/// depends on display probing succeeding. Safe-mode graphics are capped at
+/// 1080p either way, matching the stored-config validation.
+#[must_use]
+pub fn effective_resolution(config: &VmConfig, auto: Option<(u32, u32)>) -> Resolution {
+    let resolved = if config.auto_resolution {
+        auto.filter(|size| size.0 > 0 && size.1 > 0)
+            .map_or(config.resolution, |(width, height)| Resolution {
+                width,
+                height,
+            })
+    } else {
+        config.resolution
+    };
+    if config.graphics == GraphicsMode::SvgaSafe {
+        return Resolution {
+            width: resolved.width.min(1920),
+            height: resolved.height.min(1080),
+        };
+    }
+    resolved
+}
+
+/// SMBIOS identity stored in `smbios.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct SmbiosConfig {
+    /// Schema version of this file.
+    pub schema_version: u32,
+    /// Mac model reported to the guest.
+    pub model: String,
+    /// Serial number reported to the guest.
+    pub serial: String,
+    /// Board-ID used by the Apple recovery client.
+    pub board_id: String,
+}
+
+impl SmbiosConfig {
+    /// Returns the default identity, an iMac20,1.
+    pub fn new() -> Self {
+        Self {
+            schema_version: SMBIOS_SCHEMA_VERSION,
+            model: String::from("iMac20,1"),
+            serial: String::new(),
+            board_id: String::new(),
+        }
+    }
+}
+
+impl Default for SmbiosConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Validate for SmbiosConfig {
+    fn validate(&self) -> Result<(), ContractError> {
+        check_schema(self.schema_version, SMBIOS_SCHEMA_VERSION, "schema_version")?;
+        ContractError::require(
+            !self.model.is_empty() && !self.serial.is_empty() && !self.board_id.is_empty(),
+            "smbios",
+            "model, serial and board_id must not be empty",
+        )?;
+        Ok(())
+    }
+}
+
+/// CPU vendor reported by the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CpuVendor {
+    /// Intel.
+    Intel,
+    /// AMD.
+    Amd,
+}
+
+/// Hardware backend used by the VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VmBackend {
+    /// Windows Hypervisor Platform.
+    Whpx,
+    /// Kernel-based Virtual Machine.
+    KVM,
+}
+
+/// Host-specific probe results cached in `host_profiles/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct HostProfile {
+    /// Schema version of this file.
+    pub schema_version: u32,
+    /// Fingerprint of the host hardware and OS.
+    pub fingerprint: String,
+    /// Host operating system.
+    pub os: HostOs,
+    /// CPU vendor.
+    pub cpu_vendor: CpuVendor,
+    /// Backend available on this host.
+    pub backend: VmBackend,
+    /// Selected GPU vendor ID.
+    pub gpu_vid: String,
+    /// Selected GPU device ID.
+    pub gpu_did: String,
+    /// Video decoder reported by the host.
+    pub decoder: String,
+    /// Whether the probe finished successfully.
+    pub probe_done: bool,
+}
+
+impl Validate for HostProfile {
+    fn validate(&self) -> Result<(), ContractError> {
+        check_schema(
+            self.schema_version,
+            HOST_PROFILE_SCHEMA_VERSION,
+            "schema_version",
+        )?;
+        ContractError::require_name("fingerprint", &self.fingerprint, "unsafe name")?;
+        ContractError::require(
+            is_hex_id(&self.gpu_vid, 4) && is_hex_id(&self.gpu_did, 4),
+            "gpu_vid",
+            "GPU identifiers must be four hex digits",
+        )?;
+        ContractError::require(
+            self.probe_done,
+            "probe_done",
+            "an incomplete profile must not be cached",
+        )?;
+        Ok(())
+    }
+}
