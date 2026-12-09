@@ -39,6 +39,7 @@ use reims_core::contracts::{
     Channel, EngineIndex, EngineManifest, EngineRelease, HostOs, INDEX_SCHEMA_VERSION,
     MANIFEST_SCHEMA_VERSION, SETTINGS_SCHEMA_VERSION, Settings, VmConfig,
 };
+use reims_core::units::hex_lower;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -143,33 +144,26 @@ pub fn workspace_root(manifest_dir: &str) -> PathBuf {
 
 /// Returns the lowercase hex SHA-256 digest of `data`.
 pub fn sha256(data: impl AsRef<[u8]>) -> String {
-    let digest = Sha256::digest(data.as_ref());
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        encoded.push_str(&format!("{byte:02x}"));
-    }
-    encoded
+    hex_lower(&Sha256::digest(data.as_ref()))
 }
 
 // --------------------------------------------------------------------------
 // Contract builders.
 // --------------------------------------------------------------------------
 
-/// Builds a valid `manifest.json` fixture for the Windows development channel.
+/// Builds a valid `manifest.json` fixture for `os`, `channel` and
+/// `engine_id`, with an empty file map.
 ///
-/// File digests are real SHA-256 values of the relative paths, so the fixture
-/// never carries a digest that no deployment could produce.
-pub fn manifest() -> EngineManifest {
-    let mut files = BTreeMap::new();
-    for path in ["bin/qemu-system-x86_64.exe", "firmware/OVMF_CODE.fd"] {
-        files.insert(path.to_owned(), sha256(path));
-    }
+/// Every other field carries the same defaults as [`manifest`]; a test
+/// that needs a variant mutates the public fields afterwards instead of
+/// hand-writing the whole literal.
+pub fn manifest_for(os: HostOs, channel: Channel, engine_id: &str) -> EngineManifest {
     EngineManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         abi_version: 1,
-        engine_id: ENGINE_ID.to_owned(),
-        os: HostOs::Windows,
-        channel: Channel::Development,
+        engine_id: engine_id.to_owned(),
+        os,
+        channel,
         source_revision: "abc123".to_owned(),
         qemu_revision: "def456".to_owned(),
         rom_filename: "ReimsGraphics.rom".to_owned(),
@@ -178,13 +172,25 @@ pub fn manifest() -> EngineManifest {
         supported_macos_range: "26.4+".to_owned(),
         va_driver_name: Some("nvidia".to_owned()),
         va_drivers_relpath: Some("vaapi".to_owned()),
-        files,
+        files: BTreeMap::new(),
         guest_kexts: vec![
             "ReimsGraphics.kext/Contents/Info.plist".to_owned(),
             "RgfxGate.kext/Contents/Info.plist".to_owned(),
         ],
         capabilities: Vec::new(),
     }
+}
+
+/// Builds a valid `manifest.json` fixture for the Windows development channel.
+///
+/// File digests are real SHA-256 values of the relative paths, so the fixture
+/// never carries a digest that no deployment could produce.
+pub fn manifest() -> EngineManifest {
+    let mut manifest = manifest_for(HostOs::Windows, Channel::Development, ENGINE_ID);
+    for path in ["bin/qemu-system-x86_64.exe", "firmware/OVMF_CODE.fd"] {
+        manifest.files.insert(path.to_owned(), sha256(path));
+    }
+    manifest
 }
 
 fn release_for(engine_id: &str, os: HostOs, channel: Channel) -> EngineRelease {
@@ -304,6 +310,7 @@ mod tests {
     use crate::index;
     use crate::index_json;
     use crate::manifest;
+    use crate::manifest_for;
     use crate::manifest_json;
     use crate::settings;
     use crate::settings_toml;
@@ -312,8 +319,8 @@ mod tests {
     use crate::vm_config;
     use crate::vm_toml;
     use reims_core::contracts::{
-        Channel, EngineIndex, EngineManifest, Settings, VM_SCHEMA_VERSION, Validate, VmConfig,
-        parse_json, parse_toml,
+        Channel, EngineIndex, EngineManifest, HostOs, Settings, VM_SCHEMA_VERSION, Validate,
+        VmConfig, parse_json, parse_toml,
     };
     use std::fs;
     use std::path::Path;
@@ -358,6 +365,20 @@ mod tests {
             parse_json::<EngineIndex>(&raw, Path::new("index.json")).expect("parse index"),
             index
         );
+    }
+
+    #[test]
+    fn manifest_for_matches_manifest_except_for_the_files() {
+        let base = manifest_for(HostOs::Windows, Channel::Development, ENGINE_ID);
+        base.validate().expect("manifest_for fixture");
+        assert!(base.files.is_empty());
+        let mut expected = base.clone();
+        expected.files = manifest().files;
+        assert_eq!(manifest(), expected);
+        let linux = manifest_for(HostOs::Linux, Channel::Master, "linux64-master-x");
+        assert_eq!(linux.os, HostOs::Linux);
+        assert_eq!(linux.channel, Channel::Master);
+        assert_eq!(linux.engine_id, "linux64-master-x");
     }
 
     #[test]

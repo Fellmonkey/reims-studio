@@ -4210,6 +4210,7 @@ name = "reims-engine-mgr"
 version = "0.4.1"
 dependencies = [
  "reims-core",
+ "reims-testkit",
  "sha2",
  "tar",
  "tempfile",
@@ -4236,6 +4237,7 @@ dependencies = [
  "image",
  "proptest",
  "reims-core",
+ "reims-testkit",
  "sysinfo",
  "thiserror 2.0.21",
  "windows-sys 0.101.0",

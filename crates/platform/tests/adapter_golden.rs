@@ -7,37 +7,23 @@
 // Integration tests are not covered by clippy's `allow-expect-in-tests`.
 #![allow(clippy::expect_used)]
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
 use reims_core::contracts::{
-    Channel, DiskBus, EngineManifest, GraphicsMode, GuestForward, HiDpi, HostOs,
-    MANIFEST_SCHEMA_VERSION, VmConfig,
+    Channel, DiskBus, EngineManifest, GraphicsMode, GuestForward, HiDpi, HostOs, VmConfig,
 };
 use reims_platform::adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
 
 const ENGINE_ID: &str = "linux64-master-abc";
 
 fn manifest(os: HostOs) -> EngineManifest {
-    EngineManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION,
-        abi_version: 1,
-        engine_id: String::from(ENGINE_ID),
-        os,
-        channel: Channel::Master,
-        source_revision: String::from("abc"),
-        qemu_revision: String::from("def"),
-        rom_filename: String::from("ReimsGraphics.rom"),
-        video_prop_name: Some(String::from("disable-video")),
-        ovmf_code_size: 2_097_152,
-        supported_macos_range: String::from("26.4+"),
-        va_driver_name: Some(String::from("nvidia")),
-        va_drivers_relpath: Some(String::from("vaapi")),
-        files: BTreeMap::new(),
-        guest_kexts: Vec::new(),
-        capabilities: Vec::new(),
-    }
+    let mut manifest = reims_testkit::manifest_for(os, Channel::Master, ENGINE_ID);
+    manifest.source_revision = String::from("abc");
+    manifest.qemu_revision = String::from("def");
+    manifest.video_prop_name = Some(String::from("disable-video"));
+    manifest.guest_kexts = Vec::new();
+    manifest
 }
 
 fn spec(

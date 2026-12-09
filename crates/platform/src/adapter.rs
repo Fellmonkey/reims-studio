@@ -484,31 +484,19 @@ mod tests {
     use crate::CommandSpec;
     use crate::EngineAdapter;
     use crate::VmSpec;
-    use std::collections::BTreeMap;
 
     use reims_core::contracts::{
-        EngineManifest, GraphicsMode, HiDpi, HostOs, MANIFEST_SCHEMA_VERSION, UsbDevice, VmConfig,
+        Channel, EngineManifest, GraphicsMode, HiDpi, HostOs, UsbDevice, VmConfig,
     };
 
     fn manifest(os: HostOs) -> EngineManifest {
-        EngineManifest {
-            schema_version: MANIFEST_SCHEMA_VERSION,
-            abi_version: 1,
-            engine_id: String::from("linux64-master-abc"),
-            os,
-            channel: reims_core::contracts::Channel::Master,
-            source_revision: String::from("abc"),
-            qemu_revision: String::from("def"),
-            rom_filename: String::from("Custom.rom"),
-            video_prop_name: Some(String::from("custom-video-disable")),
-            ovmf_code_size: 2_097_152,
-            supported_macos_range: String::from("26.4+"),
-            va_driver_name: Some(String::from("nvidia")),
-            va_drivers_relpath: Some(String::from("vaapi")),
-            files: BTreeMap::new(),
-            guest_kexts: Vec::new(),
-            capabilities: Vec::new(),
-        }
+        let mut manifest = reims_testkit::manifest_for(os, Channel::Master, "linux64-master-abc");
+        manifest.source_revision = String::from("abc");
+        manifest.qemu_revision = String::from("def");
+        manifest.rom_filename = String::from("Custom.rom");
+        manifest.video_prop_name = Some(String::from("custom-video-disable"));
+        manifest.guest_kexts = Vec::new();
+        manifest
     }
 
     fn spec(os: HostOs, graphics: GraphicsMode) -> VmSpec {
