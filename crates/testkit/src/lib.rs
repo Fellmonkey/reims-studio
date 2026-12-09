@@ -8,16 +8,24 @@
 //! ```
 //! use reims_core::contracts::Validate;
 //!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let root = reims_testkit::temp_root();
 //! let manifest = reims_testkit::manifest();
-//! manifest.validate().expect("builder output is valid");
+//! manifest.validate()?;
 //! let path = root.write("engine/manifest.json", reims_testkit::manifest_json());
 //! assert!(path.ends_with("engine/manifest.json"));
+//! # Ok(())
+//! # }
 //! ```
 
 // Fixtures fail loudly: a broken builder must fail the test that uses it,
-// and there is no recovery path inside a test binary.
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+// and there is no recovery path inside a test binary. `expect_used` fires
+// in this crate (`write`, `temp_root`, the serializers); `unwrap_used`
+// does not (no `unwrap` anywhere), so only `expect_used` is expected.
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures fail loudly: a broken builder must fail the test that uses it"
+)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,6 +40,7 @@ use reims_core::contracts::{
     MANIFEST_SCHEMA_VERSION, SETTINGS_SCHEMA_VERSION, Settings, VmConfig,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 /// Engine folder name used by [`manifest`] and [`release`].
 pub const ENGINE_ID: &str = "win64-development-abc123";
@@ -54,6 +63,10 @@ impl TempRoot {
     }
 
     /// Writes `contents` to `relative`, creating parent folders.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the file cannot be written.
     pub fn write(&self, relative: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> PathBuf {
         let path = self.join(relative);
         write_file(&path, contents).expect("write fixture file");
@@ -61,6 +74,10 @@ impl TempRoot {
     }
 
     /// Writes every `(relative path, contents)` pair, creating parent folders.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any file in the tree cannot be written.
     pub fn write_tree(&self, spec: &[(&str, &str)]) -> &Path {
         write_tree(self.path(), spec).expect("write fixture tree");
         self.path()
@@ -74,6 +91,10 @@ impl AsRef<Path> for TempRoot {
 }
 
 /// Creates an isolated portable root; the folder is removed when dropped.
+///
+/// # Panics
+///
+/// Panics if the temporary directory cannot be created.
 pub fn temp_root() -> TempRoot {
     TempRoot {
         dir: tempfile::tempdir().expect("create a temporary root"),
@@ -99,151 +120,35 @@ pub fn write_tree(root: &Path, spec: &[(&str, &str)]) -> io::Result<()> {
     Ok(())
 }
 
-// --------------------------------------------------------------------------
-// SHA-256 (FIPS 180-4), kept in std so the crate needs no crypto dependency.
-// --------------------------------------------------------------------------
-
-const ROUND_CONSTANTS: [u32; 64] = [
-    0x428a_2f98,
-    0x7137_4491,
-    0xb5c0_fbcf,
-    0xe9b5_dba5,
-    0x3956_c25b,
-    0x59f1_11f1,
-    0x923f_82a4,
-    0xab1c_5ed5,
-    0xd807_aa98,
-    0x1283_5b01,
-    0x2431_85be,
-    0x550c_7dc3,
-    0x72be_5d74,
-    0x80de_b1fe,
-    0x9bdc_06a7,
-    0xc19b_f174,
-    0xe49b_69c1,
-    0xefbe_4786,
-    0x0fc1_9dc6,
-    0x240c_a1cc,
-    0x2de9_2c6f,
-    0x4a74_84aa,
-    0x5cb0_a9dc,
-    0x76f9_88da,
-    0x983e_5152,
-    0xa831_c66d,
-    0xb003_27c8,
-    0xbf59_7fc7,
-    0xc6e0_0bf3,
-    0xd5a7_9147,
-    0x06ca_6351,
-    0x1429_2967,
-    0x27b7_0a85,
-    0x2e1b_2138,
-    0x4d2c_6dfc,
-    0x5338_0d13,
-    0x650a_7354,
-    0x766a_0abb,
-    0x81c2_c92e,
-    0x9272_2c85,
-    0xa2bf_e8a1,
-    0xa81a_664b,
-    0xc24b_8b70,
-    0xc76c_51a3,
-    0xd192_e819,
-    0xd699_0624,
-    0xf40e_3585,
-    0x106a_a070,
-    0x19a4_c116,
-    0x1e37_6c08,
-    0x2748_774c,
-    0x34b0_bcb5,
-    0x391c_0cb3,
-    0x4ed8_aa4a,
-    0x5b9c_ca4f,
-    0x682e_6ff3,
-    0x748f_82ee,
-    0x78a5_636f,
-    0x84c8_7814,
-    0x8cc7_0208,
-    0x90be_fffa,
-    0xa450_6ceb,
-    0xbef9_a3f7,
-    0xc671_78f2,
-];
-
-const INITIAL_STATE: [u32; 8] = [
-    0x6a09_e667,
-    0xbb67_ae85,
-    0x3c6e_f372,
-    0xa54f_f53a,
-    0x510e_527f,
-    0x9b05_688c,
-    0x1f83_d9ab,
-    0x5be0_cd19,
-];
-
-fn compress(state: &mut [u32; 8], block: &[u8]) {
-    let mut schedule = [0u32; 64];
-    for (slot, chunk) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
-        *slot = u32::from_be_bytes(*chunk);
+/// Returns the workspace root at or above `manifest_dir`.
+///
+/// Walks up from `manifest_dir` (usually `env!("CARGO_MANIFEST_DIR")`) to
+/// the first directory whose `Cargo.toml` holds a `[workspace]` table.
+///
+/// # Panics
+///
+/// Panics if no `Cargo.toml` with a `[workspace]` table exists at or above
+/// `manifest_dir`.
+pub fn workspace_root(manifest_dir: &str) -> PathBuf {
+    for ancestor in Path::new(manifest_dir).ancestors() {
+        let manifest = ancestor.join("Cargo.toml");
+        let is_workspace = fs::read_to_string(&manifest)
+            .is_ok_and(|text| text.lines().any(|line| line.trim() == "[workspace]"));
+        if is_workspace {
+            return ancestor.to_path_buf();
+        }
     }
-    for index in 16..64 {
-        let s0 = schedule[index - 15].rotate_right(7)
-            ^ schedule[index - 15].rotate_right(18)
-            ^ (schedule[index - 15] >> 3);
-        let s1 = schedule[index - 2].rotate_right(17)
-            ^ schedule[index - 2].rotate_right(19)
-            ^ (schedule[index - 2] >> 10);
-        schedule[index] = schedule[index - 16]
-            .wrapping_add(s0)
-            .wrapping_add(schedule[index - 7])
-            .wrapping_add(s1);
-    }
-
-    let mut working = *state;
-    for (round, constant) in ROUND_CONSTANTS.iter().enumerate() {
-        let s1 =
-            working[4].rotate_right(6) ^ working[4].rotate_right(11) ^ working[4].rotate_right(25);
-        let choose = (working[4] & working[5]) ^ (!working[4] & working[6]);
-        let temp1 = working[7]
-            .wrapping_add(s1)
-            .wrapping_add(choose)
-            .wrapping_add(*constant)
-            .wrapping_add(schedule[round]);
-        let s0 =
-            working[0].rotate_right(2) ^ working[0].rotate_right(13) ^ working[0].rotate_right(22);
-        let majority =
-            (working[0] & working[1]) ^ (working[0] & working[2]) ^ (working[1] & working[2]);
-        let temp2 = s0.wrapping_add(majority);
-
-        working[7] = working[6];
-        working[6] = working[5];
-        working[5] = working[4];
-        working[4] = working[3].wrapping_add(temp1);
-        working[3] = working[2];
-        working[2] = working[1];
-        working[1] = working[0];
-        working[0] = temp1.wrapping_add(temp2);
-    }
-
-    for (slot, delta) in state.iter_mut().zip(working.iter()) {
-        *slot = slot.wrapping_add(*delta);
-    }
+    panic!("no workspace root (Cargo.toml with [workspace]) at or above {manifest_dir}");
 }
 
 /// Returns the lowercase hex SHA-256 digest of `data`.
 pub fn sha256(data: impl AsRef<[u8]>) -> String {
-    let data = data.as_ref();
-    let mut state = INITIAL_STATE;
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
+    let digest = Sha256::digest(data.as_ref());
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        encoded.push_str(&format!("{byte:02x}"));
     }
-    padded.extend_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
-    for block in padded.as_chunks::<64>().0 {
-        compress(&mut state, block);
-    }
-    state.iter().map(|word| format!("{word:08x}")).collect()
+    encoded
 }
 
 // --------------------------------------------------------------------------

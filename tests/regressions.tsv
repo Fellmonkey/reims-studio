@@ -72,7 +72,7 @@ local/071	A suspend whose QMP connection dropped mid-migration was rolled back b
 local/072	A lost cont reply after snapshot restore failed a working resume and the caller quit the restored guest	cont_outcome_trusts_only_a_running_guest
 local/073	Bug reports asked users to hand-redact logs and paths, leaking bridge tokens and home directories	build_bundle_contains_expected_entries_without_secrets_or_roots
 local/074	Dropped folders were copied without bounds	dropped_folder_is_bounded
-local/075	An oversize dropped file was copied in full before any limit applied	dropped_oversize_file_is_refused_before_copying
+local/075	An oversize dropped file was copied in full before any limit applied	drop_budget_root_file_obeys_bytes_without_counting_an_entry
 local/076	WebDAV advertised LOCK but never enforced it, so a second writer could overwrite a locked file mid-edit	dav_lock_blocks_others_and_unlock_releases
 local/077	Guest PNG clipboard images had no host DIB conversion	rgba_to_dib_builds_a_bottom_up_header_and_pixels
 local/078	Crate dependency direction was convention-only and eroded silently	crate_dependencies_point_downwards
@@ -87,3 +87,8 @@ local/086	A connected pipe client that timed out executed the command again in-p
 local/087	On Windows the pipe watchdog only cancelled idle reads, so a client dripping bytes kept a handler thread past the absolute deadline	pipe_slow_drip_client_is_disconnected_at_the_absolute_deadline
 local/088	Registration staleness folded path case on Linux, so a wrong-case registration looked fresh and the VM failed to start	registration_paths_follow_the_host_case_rules
 local/089	WebDAV lock keys folded case only on Windows, so a case-insensitive share on Linux let a second writer bypass a held lock	lock_keys_fold_ascii_case_only_under_the_case_insensitive_policy
+local/090	Windows pipe client ignored the reply timeout and blocked forever on a silent instance	windows_client_times_out_waiting_for_a_silent_server
+local/091	Linux clipboard sequence preferred wl-paste unconditionally, pinning host capture at zero on X11 sessions	sequence_probe_prefers_xclip_only_on_x11
+local/092	Linux Doctor invented a 32-bit color depth instead of admitting the probe could not read it	unknown_color_depth_warns_and_holds_wgpu
+local/093	A shared NTFS portable folder was reported as an unrecognized filesystem on Linux (ntfs3/fuseblk)	linux_ntfs_fstypes_are_supported_filesystems
+local/094	The Microsoft-Hyper-V-Hypervisor blocker offered no autofix while every Linux blocker had one	hyperv_hypervisor_finding_resolves_to_its_autofix

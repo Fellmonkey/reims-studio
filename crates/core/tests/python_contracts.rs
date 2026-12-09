@@ -14,7 +14,7 @@
 //!
 //! CI sets `REIMS_PYTHON_CONTRACTS=1` (see `.github/workflows/ci.yml`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use reims_core::contracts::{EngineIndex, EngineManifest, Validate, load_json};
@@ -24,10 +24,6 @@ const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn enabled() -> bool {
     std::env::var_os("REIMS_PYTHON_CONTRACTS").is_some()
-}
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 fn python() -> Option<String> {
@@ -66,7 +62,7 @@ fn python_release_scripts_match_rust_contracts() {
         return;
     }
     let python = python().expect("REIMS_PYTHON_CONTRACTS is set but Python 3.11+ is missing");
-    let root = repo_root();
+    let root = reims_testkit::workspace_root(env!("CARGO_MANIFEST_DIR"));
     let workspace = reims_testkit::temp_root();
 
     let bundle = workspace.join("bundle");

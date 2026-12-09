@@ -43,10 +43,20 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Secu
 uds_windows = "1.2.1"
 
 [dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
 tempfile.workspace = true
 reims-testkit = { version = "0.4.0", path = "../testkit" }
 resvg = "0.50.0"
 usvg = "0.50.0"
+
+[[bench]]
+name = "monitor_advice"
+harness = false
+
+[[bench]]
+name = "log_buffer"
+harness = false
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0.12"

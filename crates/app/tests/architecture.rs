@@ -1,4 +1,7 @@
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(
+    clippy::expect_used,
+    reason = "architecture ratchet failures must fail loudly with the offending file named"
+)]
 //! Architecture boundary checks.
 //!
 //! These tests are ratchets, not prose: each rule names the files allowed
@@ -388,7 +391,9 @@ fn process_spawning_stays_in_known_modules() {
         "crates/app/src/installer.rs",
         "crates/app/src/qmp.rs",
         "crates/app/src/snapshot.rs",
-        "crates/app/src/ui/mod.rs",
+        // Moved from ui/mod.rs in the ui split: appearance.rs owns the
+        // OS appearance probes (reg.exe/gsettings) that spawn processes.
+        "crates/app/src/ui/appearance.rs",
         "crates/app/src/update_check/install.rs",
         "crates/app/src/vm.rs",
         // Linux clipboard/monitor discovery shells out to system tools
@@ -402,6 +407,16 @@ fn process_spawning_stays_in_known_modules() {
         "crates/platform/src/cpu.rs",
         // guest_window.rs's PowerShell probe lives in its `mod tests`,
         // which `offenders` strips via #[cfg(test)] regions — no entry.
+        // output.rs is the designated leaf all host probes funnel
+        // through (`run_bounded`/`run_trimmed`): host_facts delegates
+        // here instead of spawning unbounded output() itself.
+        "crates/app/src/output.rs",
+        // qimg.rs owns the single `qemu-img info` invocation shared by
+        // disk compaction and snapshot listing (deduplicated from both).
+        "crates/app/src/qimg.rs",
+        // proc.rs is platform's shared bounded tool runner + PATH
+        // lookup; clipboard.rs/monitors.rs delegate their spawns here.
+        "crates/platform/src/proc.rs",
     ];
     let bad = offenders(&root, &files, "Command::new(", ALLOWLIST);
     assert!(
@@ -418,13 +433,14 @@ fn ui_layer_does_not_spawn_processes() {
         .into_iter()
         .filter(|path| relative(&root, path).starts_with("crates/app/src/ui/"))
         .collect();
-    // ui/mod.rs detects the OS appearance with reg.exe/gsettings; nothing
-    // else in the widget layer may reach for a subprocess.
+    // ui/appearance.rs detects the OS appearance with reg.exe/gsettings
+    // (moved from ui/mod.rs in the ui split); nothing else in the widget
+    // layer may reach for a subprocess.
     let bad = offenders(
         &root,
         &files,
         "Command::new(",
-        &["crates/app/src/ui/mod.rs"],
+        &["crates/app/src/ui/appearance.rs"],
     );
     assert!(
         bad.is_empty(),

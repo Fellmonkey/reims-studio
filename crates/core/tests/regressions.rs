@@ -18,14 +18,6 @@ use reims_core::contracts::{
 /// Columns shared by every registry row: id, reason and mapped test.
 const REGISTRY_COLUMNS: usize = 3;
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("workspace root above crates/core")
-        .to_path_buf()
-}
-
 struct Source {
     path: PathBuf,
     text: String,
@@ -33,7 +25,10 @@ struct Source {
 
 fn rust_sources() -> Vec<Source> {
     let mut sources = Vec::new();
-    collect_sources(&workspace_root().join("crates"), &mut sources);
+    collect_sources(
+        &reims_testkit::workspace_root(env!("CARGO_MANIFEST_DIR")).join("crates"),
+        &mut sources,
+    );
     sources
 }
 
@@ -79,7 +74,8 @@ fn is_rust_identifier(name: &str) -> bool {
 
 #[test]
 fn every_entry_has_a_matching_test() {
-    let path = workspace_root().join("tests/regressions.tsv");
+    let path =
+        reims_testkit::workspace_root(env!("CARGO_MANIFEST_DIR")).join("tests/regressions.tsv");
     let raw = std::fs::read_to_string(&path).expect("read regression registry");
     let mut ids = BTreeSet::new();
     let mut rows = Vec::new();

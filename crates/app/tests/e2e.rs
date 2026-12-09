@@ -25,13 +25,6 @@ fn os_name() -> &'static str {
     if cfg!(windows) { "windows" } else { "linux" }
 }
 
-fn write(path: &Path, content: &[u8]) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("create fixture directory");
-    }
-    std::fs::write(path, content).expect("write fixture");
-}
-
 fn render(template: &str, digest: &str) -> String {
     template
         .replace("__ENGINE_ID__", &engine_id())
@@ -42,16 +35,15 @@ fn render(template: &str, digest: &str) -> String {
         .replace("__SUPPORTED_MACOS_RANGE__", SUPPORTED_MACOS_RANGE)
 }
 
-fn fixture(root: &Path) {
+fn fixture(root: &reims_testkit::TempRoot) {
     let id = engine_id();
-    let archive = root.join("cache").join(format!("{id}.tar.zst"));
-    write(&root.join("settings.toml"), SETTINGS.as_bytes());
-    write(&root.join("vms/macos-tahoe/vm.toml"), VM.as_bytes());
-    write(&archive, ARCHIVE);
+    root.write("settings.toml", SETTINGS.as_bytes());
+    root.write("vms/macos-tahoe/vm.toml", VM.as_bytes());
+    let archive = root.write(format!("cache/{id}.tar.zst"), ARCHIVE);
     let digest = reims_engine_mgr::sha256_file(&archive).expect("hash fixture archive");
-    write(&root.join("index.json"), render(INDEX, &digest).as_bytes());
-    write(
-        &root.join("engines").join(&id).join("manifest.json"),
+    root.write("index.json", render(INDEX, &digest).as_bytes());
+    root.write(
+        format!("engines/{id}/manifest.json"),
         render(MANIFEST, &digest).as_bytes(),
     );
 }
@@ -71,8 +63,8 @@ fn run(root: &Path, mode: &str) -> (bool, String) {
 
 #[test]
 fn launcher_sees_the_built_engine() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    fixture(directory.path());
+    let directory = reims_testkit::temp_root();
+    fixture(&directory);
 
     let (ok, output) = run(directory.path(), "--check");
     assert!(ok, "check failed: {output}");
@@ -89,15 +81,9 @@ fn launcher_sees_the_built_engine() {
 
 #[test]
 fn e2e_detects_a_corrupted_archive() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    fixture(directory.path());
-    write(
-        &directory
-            .path()
-            .join("cache")
-            .join(format!("{}.tar.zst", engine_id())),
-        b"tampered",
-    );
+    let directory = reims_testkit::temp_root();
+    fixture(&directory);
+    directory.write(format!("cache/{}.tar.zst", engine_id()), b"tampered");
 
     let (ok, output) = run(directory.path(), "--e2e");
     assert!(!ok, "corrupted archive was accepted: {output}");
@@ -109,8 +95,8 @@ fn e2e_detects_a_corrupted_archive() {
 
 #[test]
 fn check_rejects_manifest_index_disagreement() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    fixture(directory.path());
+    let directory = reims_testkit::temp_root();
+    fixture(&directory);
     let manifest = directory
         .path()
         .join("engines")

@@ -14,9 +14,12 @@
 //! ```
 //! use vk_gpu_select::{parse_device_select, selected_index};
 //!
-//! let target = parse_device_select("10de:2484").expect("device select");
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let target = parse_device_select("10de:2484").ok_or("device select")?;
 //! let devices = [(0x8086, 0x9bc5), (0x10de, 0x2484)];
 //! assert_eq!(selected_index(&devices, target), Some(1));
+//! # Ok(())
+//! # }
 //! ```
 
 // SAFETY scope: this crate is the Vulkan loader boundary. Every unsafe block
@@ -105,9 +108,9 @@ struct PropertiesBuffer([u8; VK_PROPERTIES_MAX_BYTES]);
 
 /// Parses a `vid:did` selector into numeric IDs.
 ///
-/// # Errors
-///
-/// Returns `None` when either component is not four hexadecimal digits.
+/// Returns `None` when there is no `:` separator, when either component
+/// is not a hexadecimal number, or when either value exceeds `0xffff`.
+#[must_use]
 pub fn parse_device_select(value: &str) -> Option<(u32, u32)> {
     let (vendor, device) = value.split_once(':')?;
     let vendor = u32::from_str_radix(vendor.trim(), 16).ok()?;
@@ -130,6 +133,9 @@ fn selected_ids() -> Option<(u32, u32)> {
 }
 
 /// Returns the index of the device matching `target`.
+///
+/// Returns `None` when no device in `devices` matches `target`.
+#[must_use]
 pub fn selected_index(devices: &[(u32, u32)], target: (u32, u32)) -> Option<usize> {
     devices.iter().position(|device| *device == target)
 }
