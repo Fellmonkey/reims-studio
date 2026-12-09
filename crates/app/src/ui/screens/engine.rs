@@ -77,10 +77,19 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 /// the channels mean — the context the old page made users infer.
 fn summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
-    let active = studio
-        .installed_engine_id
-        .as_deref()
-        .map_or_else(|| tr.tr("ep-no-engine"), ToOwned::to_owned);
+    let active = studio.installed_engine_id.as_deref().map_or_else(
+        || tr.tr("ep-no-engine"),
+        |id| {
+            studio
+                .engines
+                .iter()
+                .find(|engine| engine.engine_id.as_str() == id)
+                .map_or_else(
+                    || catalog::engine_label_from_id(id, &tr.translator),
+                    |engine| catalog::engine_label(engine, &tr.translator),
+                )
+        },
+    );
     let installed = studio
         .engines
         .iter()
@@ -158,10 +167,14 @@ fn build_list<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let rows: Ui<'a> = if rows.is_empty() {
         t::muted(theme, tr.tr("engine-none-channel"))
     } else {
-        t::list_tray(
+        let list = t::list_tray(
             theme,
             column(rows).spacing(tokens::GAP_XS).width(Length::Fill),
-        )
+        );
+        shadcn_iced::scroll_area::scroll_area(list)
+            .width(Length::Fill)
+            .height(Length::Fixed(300.0))
+            .into()
     };
     let channel_help = tr.tr(match studio.channel {
         Channel::Master => "channel-help-master",
@@ -215,7 +228,9 @@ fn build_row<'a>(
     }
     let content: Ui<'a> = column![
         row![
-            text(&engine.engine_id).size(14.0).width(Length::Fill),
+            text(catalog::engine_label(engine, &tr.translator))
+                .size(14.0)
+                .width(Length::Fill),
             row(badges).spacing(tokens::GAP_XS),
         ]
         .spacing(tokens::GAP_XS)
@@ -225,16 +240,6 @@ fn build_row<'a>(
             tr.tr_args(
                 "ep-row-meta",
                 &crate::i18n::make_args([
-                    (
-                        "date",
-                        crate::i18n::owned_arg(
-                            engine
-                                .built_at
-                                .as_deref()
-                                .map(|built| catalog::human_date(built, &tr.translator))
-                                .unwrap_or_else(|| tr.tr("ep-undated")),
-                        )
-                    ),
                     (
                         "size",
                         crate::i18n::owned_arg(format::bytes(engine.archive_size))
@@ -384,8 +389,20 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     tr.tr_args(
                         "engine-update-available-body",
                         &crate::i18n::make_args([
-                            ("current", crate::i18n::str_arg(current_id)),
-                            ("new", crate::i18n::str_arg(&candidate.engine_id)),
+                            (
+                                "current",
+                                crate::i18n::owned_arg(catalog::engine_label_from_id(
+                                    current_id,
+                                    &tr.translator,
+                                )),
+                            ),
+                            (
+                                "new",
+                                crate::i18n::owned_arg(catalog::engine_label(
+                                    candidate,
+                                    &tr.translator,
+                                )),
+                            ),
                             (
                                 "channel",
                                 crate::i18n::owned_arg(candidate.channel.to_string()),
@@ -417,7 +434,13 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         tr.tr_args(
                             "engine-update-ready-body",
                             &crate::i18n::make_args([
-                                ("new", crate::i18n::str_arg(&candidate.engine_id)),
+                                (
+                                    "new",
+                                    crate::i18n::owned_arg(catalog::engine_label(
+                                        candidate,
+                                        &tr.translator,
+                                    )),
+                                ),
                                 (
                                     "channel",
                                     crate::i18n::owned_arg(candidate.channel.to_string()),
@@ -447,12 +470,19 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         tr.tr("ep-detail-meta"),
         column![
             row![
-                text(&engine.engine_id).size(18.0).width(Length::Fill),
+                text(catalog::engine_label(engine, &tr.translator))
+                    .size(18.0)
+                    .width(Length::Fill),
                 row(badges).spacing(tokens::GAP_XS)
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
             .wrap(),
+            text(&engine.engine_id)
+                .size(11.0)
+                .font(iced::Font::MONOSPACE)
+                .color(shadcn_iced::tokens(theme).palette.muted_foreground)
+                .width(Length::Fill),
             t::muted(theme, tr.tr("ep-provenance")),
             row![
                 widgets::kv_cell(
@@ -492,7 +522,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     engine
                         .built_at
                         .as_deref()
-                        .map(|built| catalog::human_date(built, &tr.translator))
+                        .map(|built| catalog::human_datetime(built, &tr.translator))
                         .unwrap_or_else(|| tr.tr("dash-unknown")),
                 ),
                 widgets::kv_cell(
@@ -518,19 +548,23 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         .map(short_revision)
                         .unwrap_or_else(|| tr.tr("dash-unknown")),
                 ),
-                row![
-                    widgets::kv(
-                        theme,
-                        studio.locale.rtl(),
-                        "SHA-256",
-                        engine.archive_sha256.chars().take(16).collect::<String>(),
-                    ),
-                    t::secondary(
-                        tr.tr("action-copy"),
-                        Message::CopyText(engine.archive_sha256.clone()),
-                    ),
-                ]
-                .spacing(tokens::GAP_SM)
+                container(
+                    row![
+                        container(widgets::kv(
+                            theme,
+                            studio.locale.rtl(),
+                            "SHA-256",
+                            engine.archive_sha256.chars().take(16).collect::<String>(),
+                        ))
+                        .width(Length::FillPortion(1)),
+                        t::secondary(
+                            tr.tr("action-copy"),
+                            Message::CopyText(engine.archive_sha256.clone()),
+                        ),
+                    ]
+                    .spacing(tokens::GAP_SM)
+                    .wrap(),
+                )
                 .width(Length::FillPortion(1)),
             ]
             .spacing(tokens::GAP_LG),
