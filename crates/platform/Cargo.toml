@@ -11,11 +11,16 @@ repository.workspace = true
 reims-core = { version = "0.3.0", path = "../core" }
 thiserror.workspace = true
 sysinfo.workspace = true
-# PNG decoding for clipboard images (guest-supplied bytes are untrusted,
-# so decoding goes through explicit `image::Limits`).
+
+[dev-dependencies]
+# PNG codecs for clipboard images (guest-supplied bytes are untrusted, so
+# decoding goes through explicit `image::Limits`): the Windows backend uses
+# them at runtime, the cross-OS unit tests use them everywhere.
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]
+# Windows clipboard images convert between `CF_DIB` and PNG at runtime.
+image = { version = "0.25", default-features = false, features = ["png"] }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
