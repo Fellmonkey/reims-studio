@@ -25,20 +25,21 @@ pub enum Tool {
 impl Tool {
     /// Returns the platform file name, with `.exe` on Windows.
     pub fn file_name(self) -> &'static str {
-        if cfg!(windows) {
-            match self {
-                Self::Qemu => "qemu-system-x86_64.exe",
-                Self::QemuImg => "qemu-img.exe",
-                Self::ReimsCtl => "reims-ctl.exe",
-                Self::ReimsUtil => "reims-util.exe",
-            }
-        } else {
-            match self {
-                Self::Qemu => "qemu-system-x86_64",
-                Self::QemuImg => "qemu-img",
-                Self::ReimsCtl => "reims-ctl",
-                Self::ReimsUtil => "reims-util",
-            }
+        self.file_name_for(cfg!(windows))
+    }
+
+    /// Returns the file name for an explicit platform: with `.exe` when
+    /// `windows` is true, without it otherwise.
+    pub fn file_name_for(self, windows: bool) -> &'static str {
+        match (self, windows) {
+            (Self::Qemu, true) => "qemu-system-x86_64.exe",
+            (Self::Qemu, false) => "qemu-system-x86_64",
+            (Self::QemuImg, true) => "qemu-img.exe",
+            (Self::QemuImg, false) => "qemu-img",
+            (Self::ReimsCtl, true) => "reims-ctl.exe",
+            (Self::ReimsCtl, false) => "reims-ctl",
+            (Self::ReimsUtil, true) => "reims-util.exe",
+            (Self::ReimsUtil, false) => "reims-util",
         }
     }
 }
@@ -122,10 +123,23 @@ mod tests {
     }
 
     #[test]
-    fn windows_file_names_carry_the_exe_suffix() {
-        let expected = cfg!(windows);
-        for tool in [Tool::Qemu, Tool::QemuImg, Tool::ReimsCtl, Tool::ReimsUtil] {
-            assert_eq!(tool.file_name().ends_with(".exe"), expected, "{tool:?}");
+    fn file_name_for_covers_every_tool_on_both_platforms() {
+        let cases = [
+            (Tool::Qemu, true, "qemu-system-x86_64.exe"),
+            (Tool::Qemu, false, "qemu-system-x86_64"),
+            (Tool::QemuImg, true, "qemu-img.exe"),
+            (Tool::QemuImg, false, "qemu-img"),
+            (Tool::ReimsCtl, true, "reims-ctl.exe"),
+            (Tool::ReimsCtl, false, "reims-ctl"),
+            (Tool::ReimsUtil, true, "reims-util.exe"),
+            (Tool::ReimsUtil, false, "reims-util"),
+        ];
+        for (tool, windows, expected) in cases {
+            assert_eq!(
+                tool.file_name_for(windows),
+                expected,
+                "{tool:?} windows={windows}"
+            );
         }
     }
 }
