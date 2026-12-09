@@ -1,5 +1,6 @@
 //! Shared formatting primitives: binary byte sizes, abbreviated month
-//! names, and the days-to-civil-date conversion behind date labels.
+//! names, the days-to-civil-date conversion behind date labels, and the
+//! small byte helpers (lowercase hex, FNV-1a) several callers hash with.
 //!
 //! # Quick start
 //!
@@ -43,6 +44,51 @@ pub fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
+/// Lowercase hexadecimal encoding of `bytes`, two digits per byte.
+#[must_use]
+pub fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+/// FNV-1a 64-bit hash of `bytes` (offset basis `0xcbf29ce484222325`, prime
+/// `0x100000001b3`): the deterministic, unkeyed fingerprint the QEMU
+/// socket naming and the Linux clipboard sequence already use, so every
+/// caller hashes identically without a randomizing hasher.
+#[must_use]
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    fnv1a_update(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+/// One FNV-1a step sequence over `bytes`, continuing `state` (the Linux
+/// clipboard fingerprint folds chunks incrementally, so it cannot use the
+/// one-shot [`fnv1a`]).
+#[must_use]
+pub fn fnv1a_update(mut state: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        state = (state ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    state
+}
+
+/// Splits Unix `seconds` into `(days since 1970-01-01, seconds of day)`,
+/// with the second component always in `0..86_400`.
+///
+/// Callers holding a signed timestamp clamp it to zero first (as the
+/// date-label formatters did inline) and convert; the day count then
+/// feeds [`civil_from_days`] directly. Values beyond `i64::MAX` seconds
+/// saturate at that bound instead of wrapping.
+#[must_use]
+pub fn split_unix(seconds: u64) -> (i64, i64) {
+    let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
+    (seconds.div_euclid(86_400), seconds.rem_euclid(86_400))
+}
+
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -74,7 +120,10 @@ mod tests {
 
     use crate::prelude::MONTH_ABBR;
     use crate::prelude::civil_from_days;
+    use crate::prelude::fnv1a;
+    use crate::prelude::hex_lower;
     use crate::prelude::size;
+    use crate::prelude::split_unix;
     use crate::units::GIB;
     use crate::units::KIB;
     use crate::units::MIB;
@@ -100,6 +149,30 @@ mod tests {
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
         assert_eq!(civil_from_days(20_589), (2026, 5, 16));
         assert_eq!(MONTH_ABBR[10], "Nov");
+    }
+
+    #[test]
+    fn hex_lower_encodes_two_lowercase_digits_per_byte() {
+        assert_eq!(hex_lower(&[]), "");
+        assert_eq!(hex_lower(&[0xde, 0xad, 0xbe, 0xef]), "deadbeef");
+        assert_eq!(hex_lower(&[0x00, 0x0f, 0x10, 0xff]), "000f10ff");
+    }
+
+    #[test]
+    fn fnv1a_matches_the_published_vectors() {
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a(b"macos-tahoe"), 0xbb01_bf05_fea9_4c16);
+    }
+
+    #[test]
+    fn split_unix_separates_days_from_seconds_of_day() {
+        assert_eq!(split_unix(0), (0, 0));
+        assert_eq!(split_unix(86_399), (0, 86_399));
+        assert_eq!(split_unix(86_400), (1, 0));
+        assert_eq!(split_unix(1_700_000_000), (19_675, 80_000));
+        let (days, _) = split_unix(1_700_000_000);
+        assert_eq!(civil_from_days(days), (2023, 11, 14));
     }
 
     #[test]

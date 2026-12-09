@@ -287,3 +287,120 @@ impl Validate for EngineIndex {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::contracts::{
+        Channel, ContractError, EngineIndex, EngineManifest, EngineRelease, HostOs,
+        INDEX_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION, Validate,
+    };
+
+    fn sha(letter: char) -> String {
+        letter.to_string().repeat(64)
+    }
+
+    fn fixture_manifest() -> EngineManifest {
+        EngineManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            abi_version: 1,
+            engine_id: String::from("linux64-master-abc"),
+            os: HostOs::Linux,
+            channel: Channel::Master,
+            source_revision: String::from("abc"),
+            qemu_revision: String::from("def"),
+            rom_filename: String::from("ReimsGraphics.rom"),
+            video_prop_name: Some(String::from("disable-video")),
+            ovmf_code_size: 2_097_152,
+            supported_macos_range: String::from("26.4+"),
+            va_driver_name: None,
+            va_drivers_relpath: None,
+            files: BTreeMap::new(),
+            guest_kexts: Vec::new(),
+            capabilities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn manifest_rejects_unsafe_rom_name() {
+        let mut manifest = fixture_manifest();
+        manifest.rom_filename = String::from("../escape.rom");
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn manifest_requires_paired_va_api_fields() {
+        let mut manifest = fixture_manifest();
+        manifest.va_driver_name = Some(String::from("nvidia"));
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn index_rejects_duplicate_engine_ids() {
+        let release = EngineRelease {
+            engine_id: String::from("linux64-master-abc"),
+            os: HostOs::Linux,
+            channel: Channel::Master,
+            abi_version: 1,
+            archive_sha256: sha('a'),
+            archive_size: 1,
+            url: String::from("https://example.invalid/engine.tar.zst"),
+            supported_macos_range: String::from("26.4+"),
+            changelog: None,
+            built_at: None,
+            source_revision: None,
+            qemu_revision: None,
+        };
+        let index = EngineIndex {
+            schema_version: INDEX_SCHEMA_VERSION,
+            engines: vec![release.clone(), release],
+        };
+        assert!(index.validate().is_err());
+    }
+
+    #[test]
+    fn manifest_accepts_a_case_insensitive_rom_extension() {
+        let mut manifest = fixture_manifest();
+        manifest.rom_filename = String::from("ReimsGraphics.ROM");
+        manifest.validate().expect("uppercase extension");
+        manifest.rom_filename = String::from("ReimsGraphics.rom.exe");
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn enumeration_parsing_uses_contract_errors() {
+        assert_eq!("windows".parse::<HostOs>().expect("host"), HostOs::Windows);
+        assert_eq!("linux".parse::<HostOs>().expect("host"), HostOs::Linux);
+        assert_eq!(
+            "patched".parse::<Channel>().expect("channel"),
+            Channel::Patched
+        );
+        assert!(matches!(
+            "macos".parse::<HostOs>(),
+            Err(ContractError::UnknownVariant { field: "os", .. })
+        ));
+        assert!(matches!(
+            "nightly".parse::<Channel>(),
+            Err(ContractError::UnknownVariant {
+                field: "channel",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn manifest_capabilities_are_optional_and_validated() {
+        let mut manifest = fixture_manifest();
+        manifest.validate().expect("no capabilities is valid");
+        manifest.capabilities = vec![String::from("vm-suspend")];
+        manifest.validate().expect("vm-suspend is valid");
+        let raw = serde_json::to_string(&manifest).expect("serialize");
+        assert!(raw.contains("\"vm-suspend\""), "{raw}");
+        let parsed: EngineManifest = serde_json::from_str(&raw).expect("parse");
+        assert_eq!(parsed.capabilities, vec![String::from("vm-suspend")]);
+
+        manifest.capabilities = vec![String::from("Not A Capability!")];
+        assert!(manifest.validate().is_err());
+    }
+}

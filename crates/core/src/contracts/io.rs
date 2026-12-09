@@ -334,3 +334,230 @@ pub(crate) fn check_schema(
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use proptest::prelude::*;
+
+    use super::{ContractError, is_mac_address, is_safe_name, is_safe_relative_path, is_sha256};
+
+    fn sha(letter: char) -> String {
+        letter.to_string().repeat(64)
+    }
+
+    fn assert_invalid(
+        result: Result<(), ContractError>,
+        expected_field: &'static str,
+        expected_reason: &str,
+    ) {
+        match result {
+            Err(ContractError::Invalid { field, reason }) => {
+                assert_eq!(field, expected_field);
+                assert_eq!(reason, expected_reason);
+            }
+            other => panic!(
+                "expected Invalid {{ field: {expected_field:?}, reason: {expected_reason:?} }}, got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn require_reports_the_field_and_reason() {
+        ContractError::require(true, "port", "unused").expect("true passes");
+        match ContractError::require(false, "port", "must not be 0") {
+            Err(ContractError::Invalid { field, reason }) => {
+                assert_eq!(field, "port");
+                assert_eq!(reason, "must not be 0");
+            }
+            other => panic!("expected an Invalid error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn require_name_accepts_safe_components() {
+        let longest = "a".repeat(255);
+        for name in ["a", "macos-tahoe", "ReimsGraphics.rom", "ВМ-1", &longest] {
+            ContractError::require_name("engine_id", name, "unsafe folder name")
+                .unwrap_or_else(|error| panic!("{name:?} should be safe: {error}"));
+        }
+    }
+
+    #[test]
+    fn require_name_rejects_unsafe_components_and_reports_the_field() {
+        let too_long = "a".repeat(256);
+        let long_unicode = "я".repeat(128);
+        for name in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "bell\u{7}",
+            "new\nline",
+            too_long.as_str(),
+            long_unicode.as_str(),
+        ] {
+            assert_invalid(
+                ContractError::require_name("rom_filename", name, "unsafe folder name"),
+                "rom_filename",
+                "unsafe folder name",
+            );
+        }
+    }
+
+    #[test]
+    fn require_port_accepts_every_non_zero_port() {
+        for port in [1_u16, 80, 8080, u16::MAX] {
+            ContractError::require_port("bridge_port", port).expect("non-zero port is valid");
+        }
+    }
+
+    #[test]
+    fn require_port_rejects_zero_and_reports_the_field() {
+        assert_invalid(
+            ContractError::require_port("qmp_port", 0),
+            "qmp_port",
+            "must not be 0",
+        );
+    }
+
+    #[test]
+    fn require_sha256_accepts_lowercase_and_uppercase_digests() {
+        for digest in [sha('a'), sha('0'), sha('f'), sha('A'), sha('F')] {
+            ContractError::require_sha256("archive_sha256", &digest, "must be a SHA256 digest")
+                .unwrap_or_else(|error| panic!("{digest} should be a digest: {error}"));
+        }
+    }
+
+    #[test]
+    fn require_sha256_rejects_malformed_digests_and_reports_the_field() {
+        let short = "a".repeat(63);
+        let long = "a".repeat(65);
+        let non_hex = format!("{}g", "a".repeat(63));
+        let all_non_hex = "x".repeat(64);
+        for digest in [
+            "",
+            short.as_str(),
+            long.as_str(),
+            non_hex.as_str(),
+            all_non_hex.as_str(),
+        ] {
+            assert_invalid(
+                ContractError::require_sha256("archive_sha256", digest, "must be a SHA256 digest"),
+                "archive_sha256",
+                "must be a SHA256 digest",
+            );
+        }
+    }
+
+    #[test]
+    fn require_sha256_keeps_the_reason_of_the_call_site() {
+        let path = "firmware/OVMF_CODE.fd";
+        assert_invalid(
+            ContractError::require_sha256(
+                "files",
+                "not-a-digest",
+                format!("{path} has no SHA256 digest"),
+            ),
+            "files",
+            "firmware/OVMF_CODE.fd has no SHA256 digest",
+        );
+    }
+
+    #[test]
+    fn safe_names_accept_ordinary_components() {
+        let longest = "a".repeat(255);
+        for name in [
+            "a",
+            "macos-tahoe",
+            "ReimsGraphics.rom",
+            "ВМ-1",
+            "name.with.dots",
+            longest.as_str(),
+        ] {
+            assert!(is_safe_name(name), "{name:?} should be safe");
+        }
+    }
+
+    #[test]
+    fn safe_names_reject_dangerous_components() {
+        let too_long = "a".repeat(256);
+        let long_unicode = "я".repeat(128);
+        for name in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "bell\u{7}",
+            "new\nline",
+            too_long.as_str(),
+            long_unicode.as_str(),
+        ] {
+            assert!(!is_safe_name(name), "{name:?} should be unsafe");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn sha256_validator_accepts_hex_strings(value in "[0-9a-f]{64}") {
+            prop_assert!(is_sha256(&value));
+        }
+
+        #[test]
+        fn mac_addresses_round_trip(bytes in prop::array::uniform6(any::<u8>())) {
+            let text = format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+            );
+            prop_assert!(is_mac_address(&text));
+        }
+
+        #[test]
+        fn safe_names_are_single_normal_components(value in "[A-Za-z0-9_-]{1,255}") {
+            prop_assert!(is_safe_name(&value));
+            prop_assert!(value.len() <= 255);
+            prop_assert!(value != "." && value != "..");
+            prop_assert!(!value.starts_with('.'));
+            prop_assert!(!value.chars().any(|c| matches!(c, '/' | '\\' | '\0')));
+            prop_assert!(!value.chars().any(char::is_control));
+            let components: Vec<_> = Path::new(&value).components().collect();
+            prop_assert_eq!(components.len(), 1);
+            prop_assert!(matches!(components[0], std::path::Component::Normal(_)));
+            prop_assert!(!Path::new(&value).is_absolute());
+        }
+
+        #[test]
+        fn safe_names_never_pass_separators_or_hidden_prefixes(
+            body in ".*",
+            separator in prop::sample::select(vec!['/', '\\', '\0', '\u{7}', '\n']),
+        ) {
+            let embedded = format!("a{body}{separator}b");
+            prop_assert!(!is_safe_name(&embedded));
+            let hidden = format!(".{body}");
+            prop_assert!(!is_safe_name(&hidden));
+        }
+
+        #[test]
+        fn safe_names_and_paths_property(body in ".*") {
+            for value in ["", ".", "..", "./x", "a/../b", "a//b", "/x", "\\x", "C:\\x"] {
+                prop_assert!(!is_safe_name(value));
+                prop_assert!(!is_safe_relative_path(value));
+            }
+            for separator in ['/', '\\', '\0'] {
+                let name = format!("a{body}{separator}b");
+                prop_assert!(!is_safe_name(&name));
+            }
+            let nul_path = format!("a{body}\0b");
+            prop_assert!(!is_safe_relative_path(&nul_path));
+        }
+    }
+}

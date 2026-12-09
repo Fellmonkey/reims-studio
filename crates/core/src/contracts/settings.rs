@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::SETTINGS_SCHEMA_VERSION;
 use super::engine::{Channel, HostOs};
-use super::io::{ContractError, Validate, check_schema};
+use super::io::{ContractError, Validate, check_schema, is_hex_id};
 
 /// User settings stored in `settings.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +49,91 @@ impl Validate for Settings {
         )?;
         ContractError::require_port("bridge_port", self.bridge_port)?;
         ContractError::require_port("qmp_port", self.qmp_port)?;
+        if !self.gpu_select.is_empty() {
+            let valid = self
+                .gpu_select
+                .split_once(':')
+                .is_some_and(|(vid, did)| is_hex_id(vid, 4) && is_hex_id(did, 4));
+            ContractError::require(
+                valid,
+                "gpu_select",
+                "must be empty or a VID:DID pair of four hex digits",
+            )?;
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::contracts::{Channel, ContractError, HostOs, Settings, Validate};
+
+    fn assert_invalid(
+        result: Result<(), ContractError>,
+        expected_field: &'static str,
+        expected_reason: &str,
+    ) {
+        match result {
+            Err(ContractError::Invalid { field, reason }) => {
+                assert_eq!(field, expected_field);
+                assert_eq!(reason, expected_reason);
+            }
+            other => panic!(
+                "expected Invalid {{ field: {expected_field:?}, reason: {expected_reason:?} }}, got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn settings_defaults_follow_the_host() {
+        assert_eq!(Settings::for_host(HostOs::Windows).channel, Channel::Master);
+        assert_eq!(Settings::for_host(HostOs::Linux).channel, Channel::Master);
+    }
+
+    #[test]
+    fn settings_rejects_zero_ports() {
+        let mut settings = Settings::for_host(HostOs::Windows);
+        settings.validate().expect("default ports are valid");
+
+        settings.bridge_port = 0;
+        assert_invalid(settings.validate(), "bridge_port", "must not be 0");
+
+        settings.bridge_port = 8080;
+        settings.qmp_port = 0;
+        assert_invalid(settings.validate(), "qmp_port", "must not be 0");
+
+        settings.qmp_port = 4444;
+        settings.validate().expect("non-zero ports are valid");
+    }
+
+    #[test]
+    fn settings_gpu_select_accepts_empty_and_vid_did_pairs() {
+        let mut settings = Settings::for_host(HostOs::Windows);
+        settings
+            .validate()
+            .expect("empty gpu_select leaves the choice to the loader");
+
+        settings.gpu_select = String::from("10de:2204");
+        settings.validate().expect("a VID:DID pair is valid");
+    }
+
+    #[test]
+    fn settings_gpu_select_rejects_malformed_pairs() {
+        let mut settings = Settings::for_host(HostOs::Windows);
+        for value in ["10de", "zzzz:1", "10de:2204:1"] {
+            settings.gpu_select = String::from(value);
+            assert_invalid(
+                settings.validate(),
+                "gpu_select",
+                "must be empty or a VID:DID pair of four hex digits",
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let raw = r#"{"schema_version":1,"channel":"master","bridge_port":8080,"qmp_port":4444,"extra":true}"#;
+        let result: Result<Settings, _> = serde_json::from_str(raw);
+        assert!(result.is_err());
     }
 }

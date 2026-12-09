@@ -823,3 +823,356 @@ impl Validate for HostProfile {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::contracts::{
+        ContractError, ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, RAM_MIB_RANGE,
+        RESOLUTION_HEIGHT_RANGE, RESOLUTION_WIDTH_RANGE, Resolution, SCAN_POLICY_RUNTIME,
+        VCPU_RANGE, Validate, VmConfig, parse_toml,
+    };
+
+    fn assert_invalid(
+        result: Result<(), ContractError>,
+        expected_field: &'static str,
+        expected_reason: &str,
+    ) {
+        match result {
+            Err(ContractError::Invalid { field, reason }) => {
+                assert_eq!(field, expected_field);
+                assert_eq!(reason, expected_reason);
+            }
+            other => panic!(
+                "expected Invalid {{ field: {expected_field:?}, reason: {expected_reason:?} }}, got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn vm_config_rejects_out_of_range_values() {
+        fn with(mutate: impl FnOnce(&mut VmConfig)) -> VmConfig {
+            let mut config = VmConfig::new("macos-tahoe");
+            mutate(&mut config);
+            config
+        }
+
+        let cases = [
+            (
+                "ram_mib",
+                with(|config| config.ram_mib = RAM_MIB_RANGE.start() - 1),
+            ),
+            (
+                "vcpus",
+                with(|config| config.vcpus = VCPU_RANGE.start() - 1),
+            ),
+            (
+                "resolution",
+                with(|config| config.resolution.height = RESOLUTION_HEIGHT_RANGE.start() - 1),
+            ),
+            (
+                "mac",
+                with(|config| config.mac = String::from("52:54:00:11:22")),
+            ),
+            (
+                "scan_policy",
+                with(|config| config.scan_policy = SCAN_POLICY_RUNTIME + 1),
+            ),
+        ];
+        for (expected, config) in cases {
+            match config.validate() {
+                Err(ContractError::Invalid { field, .. }) => assert_eq!(field, expected),
+                other => panic!("expected Invalid {{ field: {expected:?} }}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn vm_config_round_trips_through_toml() {
+        let config = VmConfig::new("macos-tahoe");
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, config);
+    }
+
+    /// A keymap a VM was given is saved and read back under its
+    /// `[keymap]` table; the default keymap writes nothing, and a
+    /// `vm.toml` predating the field reads as the raw preset.
+    #[test]
+    fn vm_config_keymap_round_trips_and_defaults() {
+        use crate::contracts::{KeymapConfig, KeymapPreset, ModTarget};
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.keymap = KeymapConfig::macos();
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        assert!(raw.contains("keymap"), "{raw}");
+        assert!(raw.contains("ctrl = \"meta\""), "{raw}");
+        assert!(raw.contains("super = \"meta\""), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, config);
+        assert!(parsed.keymap.is_macos());
+        assert_eq!(parsed.keymap.preset(), KeymapPreset::Mac);
+
+        let plain = VmConfig::new("macos-tahoe");
+        let raw = toml::to_string(&plain).expect("serialize vm config");
+        assert!(!raw.contains("keymap"), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed.keymap, KeymapConfig::default());
+        assert_eq!(parsed.keymap.preset(), KeymapPreset::Raw);
+
+        let mut custom = KeymapConfig::raw();
+        custom.alt = ModTarget::Ctrl;
+        assert_eq!(custom.preset(), KeymapPreset::Custom);
+        assert_eq!(
+            KeymapConfig::from_preset_name(" MAC ").expect("preset name"),
+            KeymapConfig::macos()
+        );
+        assert!(KeymapConfig::from_preset_name("bogus").is_err());
+    }
+
+    #[test]
+    fn vm_config_display_and_share_fields_default_and_round_trip() {
+        use crate::contracts::{GraphicsMode, SharedFolder, effective_resolution};
+
+        // A config written before these fields existed reads with every
+        // opt-in off, and serializes back without naming them.
+        let plain = VmConfig::new("macos-tahoe");
+        let raw = toml::to_string(&plain).expect("serialize vm config");
+        for absent in [
+            "lock_aspect_ratio",
+            "auto_resolution",
+            "target_display",
+            "borderless",
+            "clipboard_files",
+            "shared_folders",
+        ] {
+            assert!(!raw.contains(absent), "{absent} leaked into {raw}");
+        }
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, plain);
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.lock_aspect_ratio = true;
+        config.auto_resolution = true;
+        config.target_display = Some(String::from("\\\\.\\DISPLAY2"));
+        config.borderless = true;
+        config.clipboard_files = true;
+        config.shared_folders = vec![SharedFolder {
+            id: String::from("docs"),
+            path: String::from("shared/docs"),
+            writable: false,
+        }];
+        config.validate().expect("valid display/share config");
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, config);
+
+        // The reserved default mount and escaping paths are refused.
+        let mut bad = config.clone();
+        bad.shared_folders[0].id = String::from("share");
+        assert!(bad.validate().is_err());
+        bad.shared_folders[0].id = String::from("docs");
+        bad.shared_folders[0].path = String::from("../outside");
+        assert!(bad.validate().is_err());
+        bad.shared_folders[0].path = String::from("C:/abs");
+        assert!(bad.validate().is_err());
+        bad.shared_folders.push(SharedFolder {
+            id: String::from("docs"),
+            path: String::from("shared/other"),
+            writable: true,
+        });
+        bad.shared_folders[0].path = String::from("shared/docs");
+        assert!(bad.validate().is_err());
+
+        // Effective resolution: stored unless auto-sized, capped in safe mode.
+        assert_eq!(
+            effective_resolution(&plain, Some((3840, 2160))),
+            plain.resolution
+        );
+        assert_eq!(
+            effective_resolution(&config, Some((3840, 2160))),
+            Resolution {
+                width: 3840,
+                height: 2160
+            }
+        );
+        assert_eq!(effective_resolution(&config, None), config.resolution);
+        let mut safe = config.clone();
+        safe.graphics = GraphicsMode::SvgaSafe;
+        assert_eq!(
+            effective_resolution(&safe, Some((3840, 2160))),
+            Resolution {
+                width: 1920,
+                height: 1080
+            }
+        );
+        assert_eq!(GraphicsMode::SvgaSafe.ctl_value(), Some("vmware-svga"));
+        assert_eq!(GraphicsMode::Reims.ctl_value(), Some("reims-vgpu"));
+        assert_eq!(GraphicsMode::Lavapipe.ctl_value(), None);
+        assert!(GraphicsMode::Reims.supports_aspect_lock());
+        assert!(!GraphicsMode::SvgaSafe.supports_aspect_lock());
+    }
+
+    /// Shift targets and whole-chord bindings round-trip; a `[keymap]`
+    /// table carrying only bindings loads with every modifier row at its
+    /// raw default, and a bindings-carrying macOS keymap reads Custom.
+    #[test]
+    fn vm_config_keymap_bindings_and_shift_round_trip() {
+        use crate::contracts::{KeyBinding, KeymapConfig, KeymapPreset, ModTarget};
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.keymap = KeymapConfig {
+            shift: ModTarget::None,
+            bindings: vec![KeyBinding {
+                host: String::from("alt+space"),
+                guest: String::from("cmd+space"),
+            }],
+            ..KeymapConfig::raw()
+        };
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        assert!(raw.contains("shift = \"none\""), "{raw}");
+        assert!(raw.contains("alt+space"), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, config);
+        assert_eq!(parsed.keymap.preset(), KeymapPreset::Custom);
+
+        let mut with_binding = KeymapConfig::macos();
+        with_binding.bindings.push(KeyBinding {
+            host: String::from("ctrl+w"),
+            guest: String::from("cmd+w"),
+        });
+        assert!(!with_binding.is_macos());
+        assert_eq!(with_binding.preset(), KeymapPreset::Custom);
+
+        let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+             disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+             audio = true\nverbose = false\nhidpi = \"1x\"\n\
+             mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+             [resolution]\nwidth = 1920\nheight = 1080\n\n\
+             [keymap]\nshift = \"none\"\n\n\
+             [[keymap.bindings]]\nhost = \"alt+tab\"\nguest = \"cmd+tab\"\n";
+        let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed.keymap.ctrl, ModTarget::Ctrl);
+        assert_eq!(parsed.keymap.alt, ModTarget::Alt);
+        assert_eq!(parsed.keymap.super_key, ModTarget::Meta);
+        assert_eq!(parsed.keymap.shift, ModTarget::None);
+        assert_eq!(parsed.keymap.bindings.len(), 1);
+        assert_eq!(parsed.keymap.bindings[0].host, "alt+tab");
+        assert_eq!(parsed.keymap.bindings[0].guest, "cmd+tab");
+    }
+
+    /// Forwards a VM was given are saved and read back, spell themselves as QEMU's
+    /// `hostfwd`, and defaults ride along; a config without any saves none of them.
+    #[test]
+    fn vm_config_forwards_round_trip_and_spell_as_hostfwd() {
+        let mut config = VmConfig::new("macos-tahoe");
+        config.forwards = vec![
+            GuestForward::ssh_loopback(),
+            GuestForward::smb_lan(),
+            GuestForward {
+                guest_addr: Some(String::from("10.0.2.15")),
+                ..GuestForward::screen_sharing_lan()
+            },
+        ];
+        config.forwards[2].bind = ForwardBind::Loopback;
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        assert!(raw.contains("forwards"), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, config);
+        let spellings: Vec<String> = config.forwards.iter().map(GuestForward::hostfwd).collect();
+        assert_eq!(
+            spellings,
+            [
+                "tcp:127.0.0.1:2222-:22",
+                "tcp:0.0.0.0:1445-:445",
+                "tcp:127.0.0.1:5900-10.0.2.15:5900",
+            ]
+        );
+
+        let plain = VmConfig::new("macos-tahoe");
+        let raw = toml::to_string(&plain).expect("serialize vm config");
+        assert!(!raw.contains("forwards"), "{raw}");
+    }
+
+    /// A forward with a port of 0, a guest address that is no IPv4 address, and one
+    /// host port under one protocol forwarded twice are refused; the same port under
+    /// the other protocol is another forward.
+    #[test]
+    fn vm_config_refuses_bad_forwards() {
+        let mut config = VmConfig::new("macos-tahoe");
+        config.forwards = vec![GuestForward {
+            host_port: 0,
+            ..GuestForward::ssh_loopback()
+        }];
+        assert_invalid(config.validate(), "forwards.host_port", "must not be 0");
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.forwards = vec![GuestForward {
+            guest_addr: Some(String::from("not-an-ip")),
+            ..GuestForward::ssh_loopback()
+        }];
+        assert_invalid(
+            config.validate(),
+            "forwards.guest_addr",
+            "expected an IPv4 address",
+        );
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.forwards = vec![GuestForward::smb_lan(), GuestForward::smb_lan()];
+        assert_invalid(
+            config.validate(),
+            "forwards",
+            "one host port under one protocol may be forwarded only once",
+        );
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.forwards = vec![
+            GuestForward::smb_lan(),
+            GuestForward {
+                protocol: ForwardProtocol::Udp,
+                guest_port: 1445,
+                ..GuestForward::smb_lan()
+            },
+        ];
+        config.validate().expect("tcp and udp may share a port");
+    }
+
+    #[test]
+    fn safe_mode_rejects_large_resolution() {
+        let mut config = VmConfig::new("macos-tahoe");
+        config.graphics = GraphicsMode::SvgaSafe;
+        config.resolution = Resolution {
+            width: 2560,
+            height: 1440,
+        };
+        assert!(config.validate().is_err());
+    }
+
+    /// The named range constants must keep the wording users already saw.
+    #[test]
+    fn vm_config_reports_the_named_ranges() {
+        let mut config = VmConfig::new("macos-tahoe");
+        config.ram_mib = RAM_MIB_RANGE.end() + 1;
+        assert_invalid(config.validate(), "ram_mib", "expected 2048..=262144 MiB");
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.vcpus = VCPU_RANGE.end() + 1;
+        assert_invalid(config.validate(), "vcpus", "expected 1..=64");
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.scan_policy = 0;
+        assert_invalid(
+            config.validate(),
+            "scan_policy",
+            "expected 983811 or 983299",
+        );
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.resolution = Resolution {
+            width: RESOLUTION_WIDTH_RANGE.end() + 1,
+            height: Resolution::default().height,
+        };
+        assert_invalid(config.validate(), "resolution", "resolution out of range");
+    }
+}

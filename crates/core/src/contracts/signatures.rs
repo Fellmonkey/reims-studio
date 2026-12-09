@@ -86,3 +86,43 @@ impl Validate for SignatureCatalog {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::contracts::{
+        CrashSignature, SIGNATURES_SCHEMA_VERSION, Severity, SignatureCatalog, Validate, parse_json,
+    };
+
+    #[test]
+    fn catalog_round_trips_through_json() {
+        let catalog = SignatureCatalog {
+            schema_version: SIGNATURES_SCHEMA_VERSION,
+            signatures: vec![CrashSignature {
+                id: String::from("device_lost"),
+                pattern: String::from("VK_DEVICE_LOST"),
+                advice: String::from("Check the GPU driver."),
+                severity: Severity::Critical,
+            }],
+        };
+        let raw = serde_json::to_string(&catalog).expect("serialize catalog");
+        let parsed: SignatureCatalog =
+            parse_json(&raw, Path::new("signatures.json")).expect("parse catalog");
+        assert_eq!(parsed, catalog);
+    }
+
+    #[test]
+    fn catalog_rejects_invalid_regex() {
+        let catalog = SignatureCatalog {
+            schema_version: SIGNATURES_SCHEMA_VERSION,
+            signatures: vec![CrashSignature {
+                id: String::from("broken"),
+                pattern: String::from("("),
+                advice: String::from("unused"),
+                severity: Severity::Info,
+            }],
+        };
+        assert!(catalog.validate().is_err());
+    }
+}

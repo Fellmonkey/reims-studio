@@ -37,5 +37,7 @@ pub mod prelude {
         VmConfig, effective_resolution, is_sha256, load_json, load_toml, parse_json, parse_toml,
     };
     pub use crate::log::LogBuffer;
-    pub use crate::units::{MONTH_ABBR, civil_from_days, size};
+    pub use crate::units::{
+        MONTH_ABBR, civil_from_days, fnv1a, fnv1a_update, hex_lower, size, split_unix,
+    };
 }

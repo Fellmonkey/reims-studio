@@ -24,7 +24,10 @@
 
 // SAFETY scope: this crate is the Vulkan loader boundary. Every unsafe block
 // below documents the invariant that makes the call valid.
-#![allow(unsafe_code, reason = "Vulkan loader FFI boundary")]
+#![expect(
+    unsafe_code,
+    reason = "Vulkan loader layer FFI; every unsafe block carries a SAFETY comment"
+)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::{CStr, c_char, c_void};
