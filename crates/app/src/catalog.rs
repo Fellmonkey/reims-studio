@@ -385,25 +385,111 @@ fn host_engines(index: EngineIndex) -> Result<Vec<EngineRelease>, String> {
     Ok(engines)
 }
 
-/// Human label for the current host OS, shown in engine picker lines.
-fn host_os_label() -> &'static str {
-    match HostOs::current() {
-        HostOs::Windows => "Windows x64",
-        HostOs::Linux => "Linux x64",
+/// Formats a fourteen-digit `YYYYMMDDHHMMSS` stamp as a localized
+/// date-and-time: English reads `Dec 8, 2026, 11:36`, German and Russian
+/// `08.12.2026, 11:36`, Spanish/French/Portuguese `08/12/2026, 11:36`, and
+/// Arabic keeps ISO order with Eastern Arabic digits. Anything else falls
+/// back to unambiguous ISO (`2026-12-08 11:36`).
+fn format_stamp14(stamp: &str, tr: &Translator) -> String {
+    let (year, month, day, hour, minute) = (
+        &stamp[0..4],
+        &stamp[4..6],
+        &stamp[6..8],
+        &stamp[8..10],
+        &stamp[10..12],
+    );
+    match tr.locale().tag() {
+        "en" => {
+            let month_number: usize = month.parse().unwrap_or(0);
+            let day_number: usize = day.parse().unwrap_or(0);
+            format!(
+                "{} {}, {}, {}:{}",
+                tr.format(&format!("month-{month_number}")),
+                day_number,
+                year,
+                hour,
+                minute
+            )
+        }
+        "de" | "ru" => format!("{day}.{month}.{year}, {hour}:{minute}"),
+        "es" | "fr" | "pt-BR" => format!("{day}/{month}/{year}, {hour}:{minute}"),
+        "ar" => tr.digits(&format!("{year}-{month}-{day} {hour}:{minute}")),
+        _ => format!("{year}-{month}-{day} {hour}:{minute}"),
     }
 }
 
-/// Returns the compact one-line label used by the engine picker.
+/// Formats an ISO-8601 timestamp as a localized date-and-time (see
+/// [`format_stamp14`]); input without a full date-time stamp is returned
+/// unchanged, as with [`human_date`].
+pub fn human_datetime(iso: &str, tr: &Translator) -> String {
+    let digits: String = iso.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 14 {
+        format_stamp14(&digits, tr)
+    } else {
+        iso.to_owned()
+    }
+}
+
+/// The `<os>-<channel>` prefix of an engine id (`win64-master`), i.e. the
+/// id without its trailing build stamp; ids without a stamp keep their
+/// full text.
+fn engine_id_prefix(engine_id: &str) -> String {
+    match engine_id.rsplit_once('-') {
+        Some((prefix, suffix))
+            if suffix.len() == 16
+                && suffix.as_bytes().get(8) == Some(&b'T')
+                && suffix.as_bytes().get(15) == Some(&b'Z') =>
+        {
+            prefix.to_owned()
+        }
+        _ => engine_id.to_owned(),
+    }
+}
+
+/// Human-readable engine name for display: `win64-master от 08.12.2026,
+/// 11:36` (the connector and the date follow the active locale). Builds
+/// without a recognisable timestamp keep their raw id, so two such builds
+/// never collapse into one label.
+pub fn engine_label(engine: &EngineRelease, tr: &Translator) -> String {
+    match engine_timestamp_key(engine.built_at.as_deref(), &engine.engine_id) {
+        Some(stamp) => tr.format_args(
+            "engine-built-label",
+            Some(&crate::i18n::make_args([
+                (
+                    "name",
+                    crate::i18n::owned_arg(engine_id_prefix(&engine.engine_id)),
+                ),
+                ("date", crate::i18n::owned_arg(format_stamp14(&stamp, tr))),
+            ])),
+        ),
+        None => engine.engine_id.clone(),
+    }
+}
+
+/// [`engine_label`] for a bare recorded id (no catalog entry at hand):
+/// the prefix and stamp both come from the id itself.
+pub fn engine_label_from_id(engine_id: &str, tr: &Translator) -> String {
+    match engine_timestamp_key(None, engine_id) {
+        Some(stamp) => tr.format_args(
+            "engine-built-label",
+            Some(&crate::i18n::make_args([
+                ("name", crate::i18n::owned_arg(engine_id_prefix(engine_id))),
+                ("date", crate::i18n::owned_arg(format_stamp14(&stamp, tr))),
+            ])),
+        ),
+        None => engine_id.to_owned(),
+    }
+}
+
+/// Returns the compact one-line label used by engine summaries: the human
+/// build name plus size and supported macOS range. Host and channel are
+/// deliberately not repeated — every catalog on this host is for this host
+/// only, and the channel already names the build (and any tab above it).
 pub fn line(engine: &EngineRelease, tr: &Translator) -> String {
     tr.format_args(
         "catalog-line",
         Some(&crate::i18n::make_args([
-            ("id", crate::i18n::str_arg(&engine.engine_id)),
-            ("os", crate::i18n::str_arg(host_os_label())),
-            (
-                "channel",
-                crate::i18n::owned_arg(engine.channel.to_string()),
-            ),
+            ("id", crate::i18n::owned_arg(engine_label(engine, tr))),
             ("size", crate::i18n::owned_arg(size(engine.archive_size))),
             ("range", crate::i18n::str_arg(&engine.supported_macos_range)),
         ])),
@@ -750,6 +836,47 @@ mod tests {
         engine.channel = channel;
         engine.built_at = built_at.map(ToOwned::to_owned);
         engine
+    }
+
+    #[test]
+    fn engine_labels_read_as_name_from_date_per_locale() {
+        let engine = engine_at(
+            "win64-master-20261208T113654Z",
+            Channel::Master,
+            Some("2026-12-08T11:36:54Z"),
+        );
+        let russian = crate::i18n::Translator::new(crate::i18n::Locale::RUSSIAN);
+        assert_eq!(
+            crate::catalog::engine_label(&engine, &russian),
+            "win64-master от 08.12.2026, 11:36"
+        );
+        let english = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        assert_eq!(
+            crate::catalog::engine_label(&engine, &english),
+            "win64-master from Dec 8, 2026, 11:36"
+        );
+        // A bare recorded id carries the same label (stamp parsed from id).
+        assert_eq!(
+            crate::catalog::engine_label_from_id("win64-master-20261208T113654Z", &russian),
+            "win64-master от 08.12.2026, 11:36"
+        );
+        // Arabic keeps ISO order with Eastern Arabic digits.
+        let arabic =
+            crate::i18n::Translator::new(crate::i18n::Locale::from_tag("ar").expect("arabic"));
+        assert_eq!(
+            crate::catalog::human_datetime("2026-12-08T11:36:54Z", &arabic),
+            "٢٠٢٦-١٢-٠٨ ١١:٣٦"
+        );
+        // No parseable stamp: the raw id survives untouched.
+        assert_eq!(
+            crate::catalog::engine_label_from_id("win64-master-test", &russian),
+            "win64-master-test"
+        );
+        // Date-only input falls back unchanged, like human_date.
+        assert_eq!(
+            crate::catalog::human_datetime("2026-12-08", &russian),
+            "2026-12-08"
+        );
     }
 
     #[test]

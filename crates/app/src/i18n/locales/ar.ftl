@@ -477,7 +477,7 @@ snap-age-years =
     }
 dash-engine-recorded = { $id } (مسجّل لهذا الجهاز الظاهري)
 dash-engine-none = لم يُختر أي محرك — افتح صفحة المحركات.
-dash-engine-channel = { $id } · القناة { $channel }
+dash-engine-channel = { $id }
 kv-engine = المحرك
 dash-kv-display = العرض
 dash-kv-suspend = إيقاف مؤقت / استئناف
@@ -614,7 +614,7 @@ dash-log-empty = لا توجد إدخالات بعد.
 dash-log-pause = إيقاف مؤقت
 dash-log-resume = استئناف
 dash-log-latest = الأحدث
-dash-log-copy = نسخ الصفحة
+dash-log-copy = نسخ السجل
 dash-log-title = سجل البرنامج
 dash-preview-waiting = في انتظار أول إطار مباشر…
 dash-preview-stopped-tip = الجهاز الظاهري متوقف
@@ -627,7 +627,14 @@ dash-preview-title = المعاينة الحية
 
 # --- Catalog line ---
 
-catalog-line = { $id } · { $os } · { $channel } · { $size } · macOS { $range }
+catalog-line = { $id } · { $size } · macOS { $range }
+engine-built-label = { $name } من { $date }
+cfg-image-browse = استعراض…
+cfg-fwd-ssh-tip = آمن: يمكن الوصول إليه من هذا الجهاز فقط عبر 127.0.0.1 — لا شيء يُكشف على شبكتك. SSH إلى الضيف من المضيف.
+cfg-fwd-smb-tip = يتيح للأجهزة الأخرى على شبكتك استخدام مجلدات ReimsShare المشتركة (مشاركة الملفات).
+cfg-fwd-screen-tip = يتيح للأجهزة الأخرى على شبكتك عرض شاشة الضيف والتحكم بها (مشاركة الشاشة).
+cfg-auto-tools-tip = موصى به للمبتدئين: يثبّت أدوات الحافظة والجسر في الضيف عند أول إقلاع.
+doctor-engine-after-choice = حزمة المحرك: ستُفحص مرة أخرى بعد اختيار محرك في الخطوة التالية — لا شيء لإصلاحه بعد في تثبيت جديد.
 month-1 = ينا
 month-2 = فبر
 month-3 = مار
@@ -853,7 +860,7 @@ ep-build-docs = وثائق التجميع
 ep-builds-title = الإصدارات المنشورة
 ep-badge-active = نشط
 ep-badge-newer = يوجد إصدار أحدث
-ep-row-meta = { $date } · { $size } · macOS { $range }
+ep-row-meta = { $size } · macOS { $range }
 ep-undated = بلا تاريخ
 ep-none-title = لم يُختر أي إصدار
 ep-detail-empty-title = لا شيء لعرضه بعد
