@@ -70,4 +70,4 @@ pub use preflight::{
     PreflightInput, PreflightReport, VulkanInput, WhpxState, available_memory_mib,
     map_count_target,
 };
-pub use proc::find_executable;
+pub use proc::{find_executable, run_bounded_output};

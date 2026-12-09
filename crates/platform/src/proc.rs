@@ -45,6 +45,85 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Runs `program args...` capturing stdout/stderr, bounded by `timeout`:
+/// on expiry the child is killed and reaped and `None` is returned. Pipe
+/// reads run on helper threads reporting through channels, so a child
+/// filling a pipe buffer cannot deadlock the poll loop (the unbounded
+/// `Command::output` this replaces could hang forever on a wedged tool).
+/// Spawn failure and timeout both answer `None`; callers then keep their
+/// honest-unknown default.
+pub fn run_bounded_output(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().ok()?;
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut bytes);
+        let _ = stdout_tx.send(bytes);
+    });
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    let Some(mut stderr_pipe) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut bytes);
+        let _ = stderr_tx.send(bytes);
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout = stdout_rx.recv_timeout(remaining).ok()?;
+    let stderr = stderr_rx.recv_timeout(remaining).ok()?;
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// One bounded tool invocation's outcome (Linux probes).
 #[cfg(target_os = "linux")]
 pub(crate) struct ToolRun {
@@ -171,4 +250,103 @@ pub(crate) fn run_read_bounded(
 ) -> Option<Vec<u8>> {
     let run = run_bounded(tool, args, None, true, timeout)?;
     run.status.success().then_some(run.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_executable, is_executable_file};
+    use std::path::PathBuf;
+
+    /// A stub directory under the shared temp dir, unique to `tag` so
+    /// parallel tests never share files (the clipboard tests' pattern;
+    /// this crate has no `tempfile` dev-dependency).
+    fn stub_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("reims-proc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        dir
+    }
+
+    fn write_stub(dir: &std::path::Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"stub").expect("stub file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("stub executable");
+        }
+        path
+    }
+
+    #[test]
+    fn is_executable_file_accepts_a_real_file_only() {
+        let dir = stub_dir("exec-file");
+        let stub = write_stub(&dir, "tool-stub");
+        assert!(is_executable_file(&stub), "a stub file must count");
+        assert!(!is_executable_file(&dir), "a directory must not count");
+        assert!(
+            !is_executable_file(&dir.join("no-such-file")),
+            "a missing path must not count"
+        );
+        #[cfg(unix)]
+        {
+            // Without any execute bit the same file stops counting.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o644))
+                .expect("strip exec bit");
+            assert!(
+                !is_executable_file(&stub),
+                "a non-executable file must not count"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "edition 2024 makes env mutation unsafe; PATH is restored before assertions"
+    )]
+    fn find_executable_searches_name_major_over_path() {
+        // `beta` sits in the FIRST PATH entry, `alpha` only in the second:
+        // name-major order means `alpha` (names[0]) still wins when both
+        // are asked for.
+        let first_dir = stub_dir("path-first");
+        let second_dir = stub_dir("path-second");
+        let beta = write_stub(&first_dir, "beta");
+        let alpha = write_stub(&second_dir, "alpha");
+
+        let old_path = std::env::var_os("PATH");
+        let mut entries = vec![first_dir.clone(), second_dir.clone()];
+        if let Some(old) = &old_path {
+            entries.extend(std::env::split_paths(old));
+        }
+        // SAFETY: edition 2024 makes env mutation unsafe; PATH is restored
+        // below before any assertion can panic, and the stub names are
+        // unique to this test so no other probe can match them.
+        unsafe {
+            std::env::set_var("PATH", std::env::join_paths(&entries).expect("join PATH"));
+        }
+        let alpha_first = find_executable(&["alpha", "beta"]);
+        let beta_only = find_executable(&["beta"]);
+        let missing = find_executable(&["reims-proc-no-such-tool"]);
+        // SAFETY: see the set_var above; PATH is restored here.
+        unsafe {
+            match old_path {
+                Some(old) => std::env::set_var("PATH", old),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+
+        assert_eq!(
+            alpha_first,
+            Some(alpha),
+            "names[0] anywhere beats names[1] first"
+        );
+        assert_eq!(beta_only, Some(beta));
+        assert_eq!(missing, None);
+        let _ = std::fs::remove_dir_all(&first_dir);
+        let _ = std::fs::remove_dir_all(&second_dir);
+    }
 }
