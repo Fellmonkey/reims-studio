@@ -690,42 +690,63 @@ fn mask_cpu_list(mask: u64) -> String {
         .join(",")
 }
 
+/// Per-spawn budget for `taskset`: a healthy invocation is a local
+/// syscall and answers in milliseconds, so 2 s only ever fires on a
+/// wedged tool; the caller then keeps its scheduler-managed fallback.
+#[cfg(not(windows))]
+const TASKSET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Applies `mask` to every thread of `pid` via `taskset -pac <list> <pid>`:
 /// `-p` operates on an existing pid, `-a` extends the setting to all of
 /// its tasks (threads) — per `taskset(1)`, `-p` alone would set only the
 /// main thread and QEMU's other threads would escape the pin — and `-c`
 /// takes the mask as a cpu-list, which is the bit list of the `u64` mask
-/// and reads the same in logs. Any failure (no `taskset` on `PATH`, dead
-/// pid, permissions, nonzero exit) is an `Err` for the caller to report;
-/// this module spawns nothing on Windows, where the Win32 arm needs no
-/// subprocess.
+/// and reads the same in logs. The spawn goes through the shared bounded
+/// runner ([`crate::proc::run_bounded`]): a wedged `taskset` is killed
+/// at [`TASKSET_TIMEOUT`] instead of stalling the caller forever. Any
+/// failure (no `taskset` on `PATH`, dead pid, permissions, nonzero exit,
+/// timeout) is an `Err` for the caller to report; this module spawns
+/// nothing on Windows, where the Win32 arm needs no subprocess.
+///
+/// Error mapping onto [`TuneError`]: a missing tool and a spawn/timeout
+/// failure both surface as `SpawnTasksetFailed` (the shared runner
+/// collapses them to `None`; the synthesized message says which), and a
+/// nonzero exit surfaces as `TasksetExited` carrying the exact status —
+/// the runner discards stderr, so the `TasksetFailed` detail text is no
+/// longer available to report.
 #[cfg(not(windows))]
 fn apply_affinity_taskset(pid: u32, mask: u64) -> Result<(), TuneError> {
     let cpu_list = mask_cpu_list(mask);
     if cpu_list.is_empty() {
         return Err(TuneError::EmptyAffinityMask);
     }
-    let output = std::process::Command::new("taskset")
-        .args(["-pac", &cpu_list, &pid.to_string()])
-        .output()
-        .map_err(|error| TuneError::SpawnTasksetFailed { error })?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let status = output.status;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = stderr.trim();
-    if detail.is_empty() {
+    let Some(tool) = crate::proc::find_executable(&["taskset"]) else {
+        return Err(TuneError::SpawnTasksetFailed {
+            error: std::io::Error::new(std::io::ErrorKind::NotFound, "taskset not found on PATH"),
+        });
+    };
+    let pid_text = pid.to_string();
+    let Some(run) = crate::proc::run_bounded(
+        &tool,
+        &["-pac", cpu_list.as_str(), pid_text.as_str()],
+        None,
+        false,
+        TASKSET_TIMEOUT,
+    ) else {
+        return Err(TuneError::SpawnTasksetFailed {
+            error: std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "taskset timed out or failed to spawn",
+            ),
+        });
+    };
+    if run.status.success() {
+        Ok(())
+    } else {
         Err(TuneError::TasksetExited {
             cpu_list,
             pid,
-            status,
-        })
-    } else {
-        Err(TuneError::TasksetFailed {
-            cpu_list,
-            pid,
-            detail: detail.to_owned(),
+            status: run.status,
         })
     }
 }
@@ -783,20 +804,16 @@ impl CpuTopology {
                 continue;
             }
             logical += mask.count_ones() as usize;
-            let tier = if efficiency == max_eff {
+            if efficiency == max_eff {
                 p_cores += 1;
                 p_mask |= mask;
                 non_lpe_mask |= mask;
-                true
             } else if has_three_tiers && efficiency == min_eff {
                 lpe_cores += 1;
-                false
             } else {
                 e_cores += 1;
                 non_lpe_mask |= mask;
-                false
-            };
-            let _ = tier;
+            }
         }
 
         let has_hybrid = eff_set.len() >= 2;

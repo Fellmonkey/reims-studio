@@ -429,14 +429,9 @@ mod linux_clipboard {
             .collect()
     }
 
-    /// One FNV-1a step sequence over `bytes`, continuing `state`.
-    fn fnv1a_update(mut state: u64, bytes: &[u8]) -> u64 {
-        for byte in bytes {
-            state ^= u64::from(*byte);
-            state = state.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        state
-    }
+    /// One FNV-1a step sequence over `bytes`, continuing `state`: the shared
+    /// core implementation, re-exported under the name this module used.
+    use reims_core::units::fnv1a_update;
 
     /// Folds a 64-bit hash to the 32-bit sequence space, mapping the
     /// 0 outcome to 1: 0 is the callers' "unavailable/disabled"
@@ -544,6 +539,20 @@ mod linux_clipboard {
     }
 }
 
+/// Whether the sequence probe should try `xclip` before `wl-paste`:
+/// an X11 session (`DISPLAY` set, no `WAYLAND_DISPLAY`) can have
+/// `wl-clipboard` installed but unusable, and preferring it there
+/// pinned the sequence at 0 forever even though `xclip` worked.
+/// Pure, so the session mapping is tested on any host.
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "called by the Linux path, tested everywhere")
+)]
+pub(crate) fn xclip_first(wayland_display: bool, display: bool) -> bool {
+    display && !wayland_display
+}
+
 /// Linux clipboard via the session's helper tool (`wl-copy`/`wl-paste`
 /// on Wayland, `xclip` on X11), resolved on `PATH` per call — these
 /// entry points run on per-change worker threads, never the UI thread,
@@ -646,15 +655,6 @@ mod linux_impl {
         run_read(&tool, &["-o", "-selection", "clipboard", "-t", mime])
     }
 
-    /// Whether the sequence probe should try `xclip` before `wl-paste`:
-    /// an X11 session (`DISPLAY` set, no `WAYLAND_DISPLAY`) can have
-    /// `wl-clipboard` installed but unusable, and preferring it there
-    /// pinned the sequence at 0 forever even though `xclip` worked.
-    /// Pure, so the session mapping is tested on any host.
-    pub(super) fn xclip_first(wayland_display: bool, display: bool) -> bool {
-        display && !wayland_display
-    }
-
     /// The paste tools a sequence probe may talk to, in preference
     /// order for the current session. A tool whose targets probe
     /// *fails* (wrong session type, no compositor) falls through to
@@ -670,7 +670,7 @@ mod linux_impl {
         fn find_ordered() -> Vec<Self> {
             let wayland = find_executable(&["wl-paste"]).map(Self::Wayland);
             let xclip = find_executable(&["xclip"]).map(Self::Xclip);
-            let first_xclip = xclip_first(
+            let first_xclip = super::xclip_first(
                 std::env::var_os("WAYLAND_DISPLAY").is_some(),
                 std::env::var_os("DISPLAY").is_some(),
             );
@@ -1356,10 +1356,9 @@ mod tests {
     /// X11 sessions prefer `xclip` for the sequence probe even when
     /// `wl-clipboard` is installed; Wayland (or no session at all)
     /// keeps the `wl-paste` preference.
-    #[cfg(all(target_os = "linux", test))]
     #[test]
     fn sequence_probe_prefers_xclip_only_on_x11() {
-        use super::linux_impl::xclip_first;
+        use super::xclip_first;
         assert!(
             xclip_first(false, true),
             "X11-only session tries xclip first"

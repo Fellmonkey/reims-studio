@@ -65,24 +65,13 @@ pub fn sample(root: &Path, tracked_file: Option<&Path>) -> HostMetrics {
     )]
     let cpu_usage_percent =
         u32::try_from(system.global_cpu_usage().clamp(0.0, 100.0).round() as i64).unwrap_or(0);
-    let (volume_total_bytes, volume_free_bytes, volume_mount) = Disks::new_with_refreshed_list()
-        .ok()
-        .and_then(|disks| {
-            let candidates: Vec<Volume> = disks
-                .iter()
-                .map(|disk| Volume {
-                    mount: disk.mount_point().to_path_buf(),
-                    total: disk.total_space(),
-                    free: disk.available_space(),
-                })
-                .collect();
-            pick_volume(&candidates, root).map(|volume| {
-                (
-                    volume.total,
-                    volume.free,
-                    volume.mount.to_string_lossy().into_owned(),
-                )
-            })
+    let (volume_total_bytes, volume_free_bytes, volume_mount) = pick_volume(&volumes(), root)
+        .map(|volume| {
+            (
+                volume.total,
+                volume.free,
+                volume.mount.to_string_lossy().into_owned(),
+            )
         })
         .unwrap_or_default();
     HostMetrics {
@@ -103,16 +92,27 @@ pub fn sample(root: &Path, tracked_file: Option<&Path>) -> HostMetrics {
 /// Compaction needs this before it writes a second copy of the disk; the
 /// caller treats `None` as "unknown" and proceeds with the other guards.
 pub fn free_bytes_at(root: &Path) -> Option<u64> {
-    let disks = Disks::new_with_refreshed_list().ok()?;
-    let candidates: Vec<Volume> = disks
-        .iter()
-        .map(|disk| Volume {
-            mount: disk.mount_point().to_path_buf(),
-            total: disk.total_space(),
-            free: disk.available_space(),
-        })
-        .collect();
-    pick_volume(&candidates, root).map(|volume| volume.free)
+    pick_volume(&volumes(), root).map(|volume| volume.free)
+}
+
+/// Every volume `sysinfo` reports, or an empty list when enumeration
+/// fails: callers then keep their documented fallbacks ([`pick_volume`]
+/// yields `None`, so [`sample`] zeroes the meter and [`free_bytes_at`]
+/// reports "unknown").
+fn volumes() -> Vec<Volume> {
+    Disks::new_with_refreshed_list().map_or_else(
+        |_| Vec::new(),
+        |disks| {
+            disks
+                .iter()
+                .map(|disk| Volume {
+                    mount: disk.mount_point().to_path_buf(),
+                    total: disk.total_space(),
+                    free: disk.available_space(),
+                })
+                .collect()
+        },
+    )
 }
 
 /// A sample that says "not measured" instead of inventing host facts.
@@ -256,9 +256,11 @@ fn qemu_process(system: &System) -> Option<&sysinfo::Process> {
         .find(|process| is_qemu_name(&process.name().to_string_lossy()))
 }
 
-/// QEMU's process names all carry `qemu`; a pidfile can outlive its process.
+/// QEMU's process names all carry `qemu` (`qemu-system-…` included, so
+/// the broader needle subsumes the narrower one); a pidfile can outlive
+/// its process.
 fn is_qemu_name(name: &str) -> bool {
-    name.contains("qemu-system") || name.contains("qemu")
+    name.contains("qemu")
 }
 
 #[cfg(test)]

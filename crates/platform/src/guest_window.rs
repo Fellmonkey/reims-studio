@@ -372,7 +372,10 @@ fn geometry_size(width: u16, height: u16) -> Option<(u32, u32)> {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "Win32/X11 FFI edge; every block carries a SAFETY comment"
+)]
 mod windows_impl {
     use std::sync::{Mutex, MutexGuard};
 
