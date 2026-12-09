@@ -99,10 +99,11 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
         }
     };
     if let Err(error) = folders_result {
-        studio.push_log(studio.locale.tr_args(
-            "act-bridge-folders-log",
-            &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-        ));
+        studio.push_log(
+            studio
+                .locale
+                .tr_error("act-bridge-folders-log", error.to_string()),
+        );
     }
     // Refresh the served guest-agent files on every bridge start, so a VM
     // created by an older launcher picks up the current agent script the
@@ -110,10 +111,11 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     if let Err(error) =
         crate::vm::prepare_guest_agent(&studio.portable_root, token.trim(), &port.to_string())
     {
-        studio.push_log(studio.locale.tr_args(
-            "act-bridge-agent-prepare-failed-log",
-            &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-        ));
+        studio.push_log(
+            studio
+                .locale
+                .tr_error("act-bridge-agent-prepare-failed-log", error.to_string()),
+        );
     }
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     studio.bridge.stop = Some(stop);
@@ -669,6 +671,111 @@ mod tests {
                 assert_eq!(delivered, payload, "file bytes round-trip");
             }
             other => panic!("expected Files outcome, got {other:?}"),
+        }
+    }
+
+    /// Regression: a guest image is staged to `clipboard-guest/<id>/image.png`
+    /// before the platform clipboard write is attempted, so a host without a
+    /// clipboard tool (Linux without wl-copy/xclip) still delivers the image
+    /// instead of losing it behind a consumed ack.
+    #[test]
+    fn guest_typed_clipboard_stages_images_before_applying() {
+        use super::guest_typed_clipboard;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct FinishOnDrop(Arc<AtomicBool>);
+        impl Drop for FinishOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let png: &[u8] = b"\x89PNG\r\n\x1a\nfake-image-bytes";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("fake bridge listener");
+        let port = listener.local_addr().expect("address").port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = Arc::clone(&done);
+        let meta = format!("{{\"kind\":\"image\",\"id\":9,\"size\":{}}}", png.len());
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).expect("blocking stream");
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .expect("read timeout");
+                        // One request per connection; the response closes it.
+                        let mut buffered: Vec<u8> = Vec::new();
+                        let mut chunk = [0_u8; 1024];
+                        let head = loop {
+                            if let Some(at) = buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break String::from_utf8_lossy(&buffered[..at]).into_owned();
+                            }
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break String::new(),
+                                Ok(read) => buffered.extend_from_slice(&chunk[..read]),
+                            }
+                        };
+                        let path = head
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let (status, body): (&str, Vec<u8>) = if path == "/clipboard.json" {
+                            ("200 OK", meta.as_bytes().to_vec())
+                        } else if path == "/clipboard/image" {
+                            ("200 OK", png.to_vec())
+                        } else {
+                            ("204 No Content", Vec::new())
+                        };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if server_done.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fake bridge accept failed: {error}"),
+                }
+            }
+        });
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let finish = FinishOnDrop(Arc::clone(&done));
+        let outcome = guest_typed_clipboard(port, "", root, "", 0).expect("guest typed clipboard");
+        drop(finish);
+        server.join().expect("fake bridge thread");
+        match outcome {
+            super::GuestTypedClipboard::Image {
+                id,
+                dir,
+                applied: _,
+            } => {
+                assert_eq!(id, 9);
+                assert_eq!(dir, root.join("clipboard-guest").join("9"));
+                let staged = std::fs::read(dir.join("image.png")).expect("staged image");
+                assert_eq!(staged, png, "image bytes are staged before applying");
+            }
+            other => panic!("expected Image outcome, got {other:?}"),
         }
     }
 

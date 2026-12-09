@@ -126,6 +126,30 @@ fn handle_line(root: &Path, focus_requested: &AtomicBool, line: &str) -> String 
     .encode()
 }
 
+/// Whether a finished read may be processed: it must have won the
+/// watchdog race, carried a line, and finished before the absolute
+/// deadline. A slow-drip line that only completed past the deadline is
+/// dropped even when the watchdog could not cancel the pending read.
+///
+/// Compiled on every platform (not `cfg(windows)`) so the unit tests
+/// exercise the same rule on non-Windows runners; only the Windows pipe
+/// handler calls it in production.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(
+        dead_code,
+        reason = "only the Windows pipe handler uses it in production; compiled everywhere so tests cover it"
+    )
+)]
+fn line_accepted(
+    won: bool,
+    read: usize,
+    finished_at: std::time::Instant,
+    deadline: std::time::Instant,
+) -> bool {
+    won && read > 0 && finished_at < deadline
+}
+
 #[cfg(windows)]
 mod platform {
     use std::ffi::OsStr;
@@ -144,18 +168,7 @@ mod platform {
 
     use crate::pipe_proto::IdleReadGuard;
 
-    /// Whether a finished read may be processed: it must have won the
-    /// watchdog race, carried a line, and finished before the absolute
-    /// deadline. A slow-drip line that only completed past the deadline is
-    /// dropped even when the watchdog could not cancel the pending read.
-    pub(super) fn line_accepted(
-        won: bool,
-        read: usize,
-        finished_at: Instant,
-        deadline: Instant,
-    ) -> bool {
-        won && read > 0 && finished_at < deadline
-    }
+    use super::line_accepted;
 
     /// Creates one pipe instance. The returned handle is a raw
     /// `HANDLE` (`*mut c_void`); callers own it.
@@ -769,13 +782,12 @@ mod tests {
         );
     }
 
-    /// The Windows handler's acceptance rule: a read only counts when the
+    /// The handler's acceptance rule: a read only counts when the
     /// watchdog race was won, bytes arrived, and the line completed before
     /// the absolute deadline.
-    #[cfg(windows)]
     #[test]
     fn a_line_completed_past_the_deadline_is_rejected() {
-        use super::platform::line_accepted;
+        use super::line_accepted;
         use std::time::{Duration, Instant};
 
         let deadline = Instant::now();

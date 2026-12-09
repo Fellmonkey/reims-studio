@@ -246,6 +246,33 @@ impl LocaleState {
     pub(crate) fn tr_args(&self, key: &str, args: &fluent_bundle::FluentArgs<'_>) -> String {
         self.translator.format_args(key, Some(args))
     }
+
+    /// Formats `key` with an `{ $error }` argument taken from anything
+    /// displayable, so error sites pass the error itself instead of
+    /// hand-rolling `make_args([("error", owned_arg(...))])`.
+    pub(crate) fn tr_error(&self, key: &str, error: impl std::fmt::Display) -> String {
+        self.translator.format_error(key, error)
+    }
+
+    /// Formats `key` with a `{ $count }` number argument.
+    pub(crate) fn tr_count(&self, key: &str, count: u64) -> String {
+        self.translator.format_count(key, count)
+    }
+
+    /// [`tr_error`](Self::tr_error) wrapped as [`crate::AppError::Task`],
+    /// for fallible helpers returning `AppResult` whose failures are
+    /// background-task failures.
+    #[expect(
+        dead_code,
+        reason = "no LocaleState task-error site exists yet; kept for symmetry with tr_error/tr_count"
+    )]
+    pub(crate) fn tr_task_error(
+        &self,
+        key: &str,
+        error: impl std::fmt::Display,
+    ) -> crate::AppError {
+        self.translator.task_error(key, error)
+    }
 }
 
 /// Which dropdown (if any) is expanded in the Settings card.

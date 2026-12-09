@@ -183,7 +183,7 @@ pub(crate) fn normalize_windows_root_key(root: &str) -> String {
 /// A root that does not exist yet (or cannot be canonicalized) falls
 /// back to the path as given, still Windows-normalized there.
 pub(crate) fn endpoint_for_root(root: &Path) -> String {
-    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical = crate::fsutil::canonical_or_self(root);
     let spelling = canonical.to_string_lossy();
     #[cfg(windows)]
     let key = normalize_windows_root_key(&spelling);
@@ -215,10 +215,7 @@ fn socket_base_dir(
     xdg_runtime_dir: Option<&std::ffi::OsStr>,
     fallback: &Path,
 ) -> std::path::PathBuf {
-    xdg_runtime_dir
-        .filter(|value| Path::new(value).is_absolute())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| fallback.to_path_buf())
+    crate::fsutil::xdg_runtime_dir(xdg_runtime_dir, fallback)
 }
 
 /// One client attempt against the single-instance endpoint.

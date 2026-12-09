@@ -19,10 +19,19 @@ pub(crate) fn verdict(report: Option<&PreflightReport>, tr: &Translator) -> (Str
     };
     let (blockers, warnings, _) = report.counts();
     if blockers > 0 {
-        (tr.format_count("verdict-blockers", blockers), Tone::Error)
+        (
+            tr.format_count(
+                "verdict-blockers",
+                u64::try_from(blockers).unwrap_or(u64::MAX),
+            ),
+            Tone::Error,
+        )
     } else if warnings > 0 {
         (
-            tr.format_count("verdict-ready-warnings", warnings),
+            tr.format_count(
+                "verdict-ready-warnings",
+                u64::try_from(warnings).unwrap_or(u64::MAX),
+            ),
             Tone::Warning,
         )
     } else {

@@ -159,10 +159,66 @@ fn prepare_install_windows(_downloaded: &Path, _cache_dir: &Path) -> Result<Path
     Err(String::from("the Windows updater only runs on Windows"))
 }
 
+/// Recursively copies `source` onto `dest`, creating directories as needed.
+#[cfg(target_os = "linux")]
+fn copy_dir_recursive(source: &Path, dest: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dest).map_err(|error| error.to_string())?;
+    let entries = std::fs::read_dir(source).map_err(|error| error.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        let target = dest.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort staging of the release tarball's non-binary payload next to
+/// the executable (the portable root): the `.desktop` entry, the layer
+/// `.so`/`.json` pair (`VkLayer_reims_gpu_select.so`/`.json` in
+/// `release-app.yml`) sitting at the archive root, and the `icons/`
+/// directory copied recursively.
+///
+/// All items are optional: an archive carrying only the binary must still
+/// update, so missing files and copy failures are ignored here — the binary
+/// staged by [`stage_linux_update`] remains the required payload.
+#[cfg(target_os = "linux")]
+fn stage_linux_extras(source_root: &Path, portable_root: &Path) {
+    if let Ok(entries) = std::fs::read_dir(source_root) {
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let is_desktop_entry = name.ends_with(".desktop");
+            let is_layer_artifact = name.ends_with(".so") || name.ends_with(".json");
+            if is_desktop_entry || is_layer_artifact {
+                let _ = std::fs::copy(&path, portable_root.join(name));
+            }
+        }
+    }
+    let icons = source_root.join("icons");
+    if icons.is_dir() {
+        let _ = copy_dir_recursive(&icons, &portable_root.join("icons"));
+    }
+}
+
 /// Linux staging: unpack the tarball with the system `tar`, copy the single
-/// `reims-studio` binary to `<exe>.new` and write the shell helper. Returns
-/// `(staged binary, helper script)`, both executable; spawning the helper
-/// stays in [`prepare_install_linux`].
+/// `reims-studio` binary to `<exe>.new`, stage the tarball's optional
+/// payload (desktop entry, layer pair, icons) next to the executable and
+/// write the shell helper. Returns `(staged binary, helper script)`, both
+/// executable; spawning the helper stays in [`prepare_install_linux`].
 #[cfg(target_os = "linux")]
 fn stage_linux_update(
     downloaded: &Path,
@@ -199,6 +255,10 @@ fn stage_linux_update(
     std::fs::copy(&binary, &staged).map_err(|error| error.to_string())?;
     std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
         .map_err(|error| error.to_string())?;
+    if let Some(source_root) = binary.parent() {
+        let portable_root = current_exe.parent().unwrap_or_else(|| Path::new("."));
+        stage_linux_extras(source_root, portable_root);
+    }
     let script = cache_dir.join("reims-studio-update.sh");
     std::fs::write(
         &script,
@@ -249,6 +309,24 @@ mod tests {
         std::fs::create_dir_all(&archive_dir).expect("archive dir");
         std::fs::write(archive_dir.join("reims-studio"), payload).expect("payload");
         std::fs::write(archive_dir.join("SHA256SUMS"), b"unused").expect("checksum");
+        std::fs::write(
+            archive_dir.join("reims-studio.desktop"),
+            b"[Desktop Entry]\n",
+        )
+        .expect("desktop entry");
+        std::fs::write(
+            archive_dir.join("VkLayer_reims_gpu_select.so"),
+            b"fake layer",
+        )
+        .expect("layer library");
+        std::fs::write(archive_dir.join("VkLayer_reims_gpu_select.json"), b"{}")
+            .expect("layer manifest");
+        let icons_dir = archive_dir.join("icons");
+        std::fs::create_dir_all(icons_dir.join("hicolor")).expect("icons dir");
+        std::fs::write(icons_dir.join("reims-studio.png"), b"fake png").expect("png icon");
+        std::fs::write(icons_dir.join("reims-studio.svg"), b"<svg/>").expect("svg icon");
+        std::fs::write(icons_dir.join("hicolor").join("index.theme"), b"fake theme")
+            .expect("nested icon file");
         let tarball = root.join("reims-studio-linux-x64.tar.gz");
         let status = Command::new("tar")
             .arg("-czf")
@@ -275,6 +353,45 @@ mod tests {
             .permissions()
             .mode();
         assert_ne!(mode & 0o111, 0, "staged binary is executable");
+
+        assert_eq!(
+            std::fs::read(install_dir.join("reims-studio.desktop")).expect("staged desktop"),
+            b"[Desktop Entry]\n"
+        );
+        assert_eq!(
+            std::fs::read(install_dir.join("VkLayer_reims_gpu_select.so"))
+                .expect("staged layer library"),
+            b"fake layer"
+        );
+        assert_eq!(
+            std::fs::read(install_dir.join("VkLayer_reims_gpu_select.json"))
+                .expect("staged layer manifest"),
+            b"{}"
+        );
+        assert_eq!(
+            std::fs::read(install_dir.join("icons").join("reims-studio.png"))
+                .expect("staged png icon"),
+            b"fake png"
+        );
+        assert_eq!(
+            std::fs::read(install_dir.join("icons").join("reims-studio.svg"))
+                .expect("staged svg icon"),
+            b"<svg/>"
+        );
+        assert_eq!(
+            std::fs::read(
+                install_dir
+                    .join("icons")
+                    .join("hicolor")
+                    .join("index.theme")
+            )
+            .expect("staged nested icon file"),
+            b"fake theme"
+        );
+        assert!(
+            !install_dir.join("SHA256SUMS").exists(),
+            "checksum files are not staged"
+        );
 
         assert_eq!(script, cache.join("reims-studio-update.sh"));
         let text = std::fs::read_to_string(&script).expect("script text");

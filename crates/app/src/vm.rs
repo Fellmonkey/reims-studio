@@ -117,11 +117,7 @@ pub(crate) fn start_vm_task(studio: &Studio, register: bool) -> Task<Message> {
     let job = VmStartJob {
         root: studio.portable_root.clone(),
         name: studio.vm_name.clone(),
-        engine_id: studio
-            .installed_engine_id
-            .clone()
-            .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
-            .unwrap_or_default(),
+        engine_id: studio.engine_id().unwrap_or_default().to_owned(),
         installer_kind: studio.installer.kind,
         gpu_select: studio.gpu.select.clone(),
         register,
@@ -542,9 +538,8 @@ pub(crate) fn load_vm_config(root: &Path, name: &str) -> Option<VmConfig> {
 /// Captures the UI state a VM creation needs before moving to a worker task.
 pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
     let engine_id = studio
-        .installed_engine_id
-        .clone()
-        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
+        .engine_id()
+        .map(str::to_owned)
         .ok_or_else(|| AppError::Invalid(studio.locale.tr("vm-no-engine-selected")))?;
     Ok(VmCreateJob {
         root: studio.portable_root.clone(),
@@ -847,20 +842,28 @@ pub(crate) fn provision_vm(
     Ok(())
 }
 
-pub(crate) fn set_vm_settings(
-    studio: &mut Studio,
-    installer_attached: Option<bool>,
-) -> AppResult<()> {
+/// Applies `update` to the saved VM config, validates and persists it, and
+/// refreshes the in-memory copy — the shared tail of every `set_vm_*` saver.
+fn update_saved_config(studio: &mut Studio, update: impl FnOnce(&mut VmConfig)) -> AppResult<()> {
     let path = vm_toml(&studio.portable_root, &studio.vm_name);
     let mut config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
-    config.scan_policy = constants::SCAN_POLICY;
-    if let Some(value) = installer_attached {
-        config.installer_attached = value;
-    }
+    update(&mut config);
     config.validate()?;
     fsutil::write_toml(&path, &config)?;
     studio.vm_config = Some(config);
     Ok(())
+}
+
+pub(crate) fn set_vm_settings(
+    studio: &mut Studio,
+    installer_attached: Option<bool>,
+) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.scan_policy = constants::SCAN_POLICY;
+        if let Some(value) = installer_attached {
+            config.installer_attached = value;
+        }
+    })
 }
 
 /// Replaces the VM's forwarded host ports and saves them as [`set_vm_settings`]
@@ -868,26 +871,18 @@ pub(crate) fn set_vm_settings(
 /// start the saved forwards no longer match the registration, which is then
 /// recreated through the usual stale check.
 pub(crate) fn set_vm_forwards(studio: &mut Studio, forwards: Vec<GuestForward>) -> AppResult<()> {
-    let path = vm_toml(&studio.portable_root, &studio.vm_name);
-    let mut config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
-    config.forwards = forwards;
-    config.validate()?;
-    fsutil::write_toml(&path, &config)?;
-    studio.vm_config = Some(config);
-    Ok(())
+    update_saved_config(studio, |config| {
+        config.forwards = forwards;
+    })
 }
 
 /// Replaces the VM's keymap and saves it as [`set_vm_forwards`] saves the
 /// forwards. It applies to the next CLI `key` command — the keymap is read
 /// from `vm.toml` per invocation, so no restart is needed.
 pub(crate) fn set_vm_keymap(studio: &mut Studio, keymap: KeymapConfig) -> AppResult<()> {
-    let path = vm_toml(&studio.portable_root, &studio.vm_name);
-    let mut config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
-    config.keymap = keymap;
-    config.validate()?;
-    fsutil::write_toml(&path, &config)?;
-    studio.vm_config = Some(config);
-    Ok(())
+    update_saved_config(studio, |config| {
+        config.keymap = keymap;
+    })
 }
 
 /// Persists the display/clipboard form toggles into the saved VM config and
@@ -895,16 +890,16 @@ pub(crate) fn set_vm_keymap(studio: &mut Studio, keymap: KeymapConfig) -> AppRes
 /// without a reload. Aspect lock and auto-resolution apply at the next
 /// start; borderless and file clipboard sync take effect on the running VM.
 pub(crate) fn set_vm_display_settings(studio: &mut Studio) -> AppResult<()> {
-    let path = vm_toml(&studio.portable_root, &studio.vm_name);
-    let mut config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
-    config.lock_aspect_ratio = studio.form.lock_aspect_ratio;
-    config.auto_resolution = studio.form.auto_resolution;
-    config.borderless = studio.form.borderless;
-    config.clipboard_files = studio.form.clipboard_files;
-    config.validate()?;
-    fsutil::write_toml(&path, &config)?;
-    studio.vm_config = Some(config);
-    Ok(())
+    let lock_aspect_ratio = studio.form.lock_aspect_ratio;
+    let auto_resolution = studio.form.auto_resolution;
+    let borderless = studio.form.borderless;
+    let clipboard_files = studio.form.clipboard_files;
+    update_saved_config(studio, |config| {
+        config.lock_aspect_ratio = lock_aspect_ratio;
+        config.auto_resolution = auto_resolution;
+        config.borderless = borderless;
+        config.clipboard_files = clipboard_files;
+    })
 }
 
 /// Builds the full QEMU invocation, including the environment, for the current VM.
@@ -914,7 +909,7 @@ pub(crate) fn render_command(studio: &Studio) -> AppResult<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{shell_quote, xml_escape};
+    use super::{GuestForward, preset_forwards, shell_quote, xml_escape};
 
     #[test]
     fn shell_quote_neutralizes_hostile_tokens() {
@@ -925,6 +920,39 @@ mod tests {
         assert_eq!(shell_quote("plain-token_123"), "'plain-token_123'");
         assert_eq!(shell_quote(""), "''");
         assert_eq!(shell_quote("'"), "''\\'''");
+    }
+
+    #[test]
+    fn preset_forwards_follows_the_toggles_in_fixed_order() {
+        assert!(preset_forwards(false, false, false).is_empty());
+        assert_eq!(
+            preset_forwards(true, false, false),
+            vec![GuestForward::ssh_loopback()]
+        );
+        assert_eq!(
+            preset_forwards(false, true, false),
+            vec![GuestForward::smb_lan()]
+        );
+        assert_eq!(
+            preset_forwards(false, false, true),
+            vec![GuestForward::screen_sharing_lan()]
+        );
+        // SSH, then SMB, then Screen Sharing, whatever subset is on.
+        assert_eq!(
+            preset_forwards(true, true, true),
+            vec![
+                GuestForward::ssh_loopback(),
+                GuestForward::smb_lan(),
+                GuestForward::screen_sharing_lan(),
+            ]
+        );
+        assert_eq!(
+            preset_forwards(true, false, true),
+            vec![
+                GuestForward::ssh_loopback(),
+                GuestForward::screen_sharing_lan(),
+            ]
+        );
     }
 
     #[test]

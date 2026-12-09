@@ -34,14 +34,16 @@ fn apply_forwards(studio: &mut Studio, forwards: Vec<GuestForward>) {
             studio.push_log(studio.locale.tr("act-forwards-saved-log"));
         }
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_args(
-                "act-forward-not-saved",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-            ));
-            studio.push_log(studio.locale.tr_args(
-                "act-forwards-save-failed-log",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-            ));
+            studio.status = Notice::error(
+                studio
+                    .locale
+                    .tr_error("act-forward-not-saved", error.to_string()),
+            );
+            studio.push_log(
+                studio
+                    .locale
+                    .tr_error("act-forwards-save-failed-log", error.to_string()),
+            );
         }
     }
 }
@@ -75,10 +77,11 @@ fn apply_keymap(studio: &mut Studio, keymap: KeymapConfig, announce: bool) {
         }
         Ok(()) => {}
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_args(
-                "act-keymap-not-saved",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-            ));
+            studio.status = Notice::error(
+                studio
+                    .locale
+                    .tr_error("act-keymap-not-saved", error.to_string()),
+            );
             studio.push_log(studio.locale.tr("act-keymap-save-failed-log"));
         }
     }
@@ -97,10 +100,11 @@ fn apply_display_settings(studio: &mut Studio) {
             studio.push_log(studio.locale.tr("act-display-saved-log"));
         }
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_args(
-                "act-display-not-saved",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-            ));
+            studio.status = Notice::error(
+                studio
+                    .locale
+                    .tr_error("act-display-not-saved", error.to_string()),
+            );
             studio.push_log(studio.locale.tr("act-display-save-failed-log"));
         }
     }

@@ -132,10 +132,11 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
                 && std::fs::create_dir_all(parent).is_ok()
                 && let Err(error) = std::fs::write(&flag, b"done")
             {
-                studio.push_log(studio.locale.tr_args(
-                    "act-setup-flag-written",
-                    &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-                ));
+                studio.push_log(
+                    studio
+                        .locale
+                        .tr_error("act-setup-flag-written", error.to_string()),
+                );
             }
             studio.stage = Stage::Dashboard;
             studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
@@ -148,10 +149,11 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             if let Err(error) = std::fs::remove_file(&flag)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                studio.push_log(studio.locale.tr_args(
-                    "act-setup-flag-removed",
-                    &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-                ));
+                studio.push_log(
+                    studio
+                        .locale
+                        .tr_error("act-setup-flag-removed", error.to_string()),
+                );
             }
             studio.stage = Stage::Setup(SetupStep::Welcome);
             Task::none()
@@ -165,10 +167,8 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
                     ));
                 }
                 Err(error) => {
-                    studio.status = Notice::error(studio.locale.tr_args(
-                        "act-browser-failed",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-                    ));
+                    studio.status =
+                        Notice::error(studio.locale.tr_error("act-browser-failed", error));
                 }
             }
             Task::none()
@@ -231,10 +231,11 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
                     ));
                 }
                 Err(error) => {
-                    studio.status = Notice::error(studio.locale.tr_args(
-                        "act-export-diagnostics-failed",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-                    ));
+                    studio.status = Notice::error(
+                        studio
+                            .locale
+                            .tr_error("act-export-diagnostics-failed", error),
+                    );
                 }
             }
             Task::none()
@@ -332,10 +333,7 @@ fn save_locale_prefs(studio: &mut Studio) {
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         Ok(()) => studio.status = Notice::success(studio.locale.tr("language-saved")),
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_args(
-                "language-not-saved",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-            ));
+            studio.status = Notice::error(studio.locale.tr_error("language-not-saved", error));
         }
     }
 }
@@ -353,10 +351,7 @@ fn on_set_tray_minimize(studio: &mut Studio, enabled: bool) -> Task<Message> {
             }));
         }
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_args(
-                "act-tray-not-saved",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-            ));
+            studio.status = Notice::error(studio.locale.tr_error("act-tray-not-saved", error));
         }
     }
     Task::none()

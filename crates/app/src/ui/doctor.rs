@@ -250,9 +250,24 @@ fn summary<'a>(
     total: usize,
 ) -> Ui<'a> {
     let badges: Vec<Ui<'a>> = vec![
-        t::badge(tr.format_count("doctor-blockers", blockers), Tone::Error),
-        t::badge(tr.format_count("doctor-warnings", warnings), Tone::Warning),
-        t::badge(tr.format_count("doctor-passed", passed), Tone::Success),
+        t::badge(
+            tr.format_count(
+                "doctor-blockers",
+                u64::try_from(blockers).unwrap_or(u64::MAX),
+            ),
+            Tone::Error,
+        ),
+        t::badge(
+            tr.format_count(
+                "doctor-warnings",
+                u64::try_from(warnings).unwrap_or(u64::MAX),
+            ),
+            Tone::Warning,
+        ),
+        t::badge(
+            tr.format_count("doctor-passed", u64::try_from(passed).unwrap_or(u64::MAX)),
+            Tone::Success,
+        ),
     ];
     let badges_row: Ui<'a> = row(badges).spacing(layout::GAP_SM).into();
     column![
@@ -335,7 +350,10 @@ fn area_section<'a>(
     let content: Ui<'a> = if group.problems.is_empty() {
         t::muted(
             theme,
-            tr.format_count("doctor-area-all-passed", group.passed),
+            tr.format_count(
+                "doctor-area-all-passed",
+                u64::try_from(group.passed).unwrap_or(u64::MAX),
+            ),
         )
     } else {
         let rows: Vec<Ui<'a>> = group
@@ -356,7 +374,10 @@ fn area_section<'a>(
         if group.passed > 0 {
             items.push(t::muted(
                 theme,
-                tr.format_count("doctor-area-more-passed", group.passed),
+                tr.format_count(
+                    "doctor-area-more-passed",
+                    u64::try_from(group.passed).unwrap_or(u64::MAX),
+                ),
             ));
         }
         column(items).spacing(layout::GAP_XS).into()
@@ -379,16 +400,28 @@ fn area_header<'a, 'g>(
     };
     let status: Ui<'a> = if group.blockers() > 0 {
         t::badge(
-            tr.format_count("doctor-blockers", group.blockers()),
+            tr.format_count(
+                "doctor-blockers",
+                u64::try_from(group.blockers()).unwrap_or(u64::MAX),
+            ),
             Tone::Error,
         )
     } else if group.warnings() > 0 {
         t::badge(
-            tr.format_count("doctor-warnings", group.warnings()),
+            tr.format_count(
+                "doctor-warnings",
+                u64::try_from(group.warnings()).unwrap_or(u64::MAX),
+            ),
             Tone::Warning,
         )
     } else {
-        t::muted(theme, tr.format_count("doctor-passed", group.passed))
+        t::muted(
+            theme,
+            tr.format_count(
+                "doctor-passed",
+                u64::try_from(group.passed).unwrap_or(u64::MAX),
+            ),
+        )
     };
     let chevron: Ui<'a> = match Icon::from_name(if expanded {
         "chevron-down"

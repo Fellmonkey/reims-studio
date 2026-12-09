@@ -45,15 +45,7 @@ pub(crate) fn copy_dropped_file(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| String::from("dropped"));
-    let copied_message = |count: u64| {
-        tr.format_args(
-            "act-files-copied",
-            Some(&crate::i18n::make_args([(
-                "count",
-                crate::i18n::num_arg(count),
-            )])),
-        )
-    };
+    let copied_message = |count: u64| tr.format_count("act-files-copied", count);
     // Metadata pre-flight (same walk, validate-only mode): entry-count and
     // byte caps are checked over the whole drop before anything is
     // copied, so an oversize folder never starts a doomed copy.

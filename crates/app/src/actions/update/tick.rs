@@ -26,10 +26,11 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     if studio.ticks == TICKS_TO_CLEAR_SENTINEL {
         match std::fs::remove_file(&studio.sentinel) {
             Ok(()) => studio.push_log(studio.locale.tr("act-flag-cleared-log")),
-            Err(error) => studio.push_log(studio.locale.tr_args(
-                "act-flag-not-cleared-log",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-            )),
+            Err(error) => studio.push_log(
+                studio
+                    .locale
+                    .tr_error("act-flag-not-cleared-log", error.to_string()),
+            ),
         }
     }
     if studio.engine_install.installing {

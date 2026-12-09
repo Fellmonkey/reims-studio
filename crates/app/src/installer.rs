@@ -35,14 +35,10 @@ pub(crate) fn apply_catalog(studio: &mut Studio, result: Result<Vec<EngineReleas
                 catalog::preferred_engine_index(&engines, &studio.portable_root, studio.channel);
             studio.catalog_state = CatalogState::Remote;
             let count = u64::try_from(engines.len()).unwrap_or(u64::MAX);
-            studio.status = Notice::success(studio.locale.tr_args(
-                "act-catalog-loaded",
-                &crate::i18n::make_args([("count", crate::i18n::num_arg(count))]),
-            ));
-            studio.logs.push(studio.locale.tr_args(
-                "act-catalog-log",
-                &crate::i18n::make_args([("count", crate::i18n::num_arg(count))]),
-            ));
+            studio.status = Notice::success(studio.locale.tr_count("act-catalog-loaded", count));
+            studio
+                .logs
+                .push(studio.locale.tr_count("act-catalog-log", count));
             studio.engines = engines;
         }
         Err(error) => {
@@ -56,22 +52,19 @@ pub(crate) fn apply_catalog(studio: &mut Studio, result: Result<Vec<EngineReleas
                         studio.channel,
                     );
                     studio.catalog_state = CatalogState::Cached;
-                    studio.status = Notice::warning(studio.locale.tr_args(
-                        "act-offline-cached",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    ));
+                    studio.status = Notice::warning(
+                        studio.locale.tr_error("act-offline-cached", error.clone()),
+                    );
                 }
                 Err(_) => {
-                    studio.status = Notice::error(studio.locale.tr_args(
-                        "act-catalog-unavailable",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    ));
+                    studio.status = Notice::error(
+                        studio
+                            .locale
+                            .tr_error("act-catalog-unavailable", error.clone()),
+                    );
                 }
             }
-            studio.push_log(studio.locale.tr_args(
-                "act-catalog-refresh-failed",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-            ));
+            studio.push_log(studio.locale.tr_error("act-catalog-refresh-failed", error));
         }
     }
 }
@@ -222,10 +215,7 @@ pub(crate) fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
     studio.installer.progress_total = 0;
     let done_counter = studio.installer.done.clone();
     let total_counter = studio.installer.total.clone();
-    let engine_id = studio
-        .installed_engine_id
-        .clone()
-        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()));
+    let engine_id = studio.engine_id().map(str::to_owned);
     let (util, img) = match engine_id {
         Some(id) => (
             Some(tool(&studio.portable_root, &id, Tool::ReimsUtil)),

@@ -110,14 +110,12 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.auto_setup_tried = false;
             studio.bridge.agent_active = false;
             crate::reset_bridge_session(studio);
-            studio.status = Notice::warning(studio.locale.tr_args(
-                "act-bridge-failed-status",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-            ));
-            studio.push_log(studio.locale.tr_args(
-                "act-bridge-failed-log",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-            ));
+            studio.status = Notice::warning(
+                studio
+                    .locale
+                    .tr_error("act-bridge-failed-status", error.clone()),
+            );
+            studio.push_log(studio.locale.tr_error("act-bridge-failed-log", error));
             Task::none()
         }
         Message::BridgeHealth(healthy) => {
@@ -217,10 +215,11 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     studio.push_log(studio.locale.tr("act-clipboard-pushed-log"));
                 }
                 // Stamp nothing: the next tick re-captures and reposts.
-                Err(error) => studio.push_log(studio.locale.tr_args(
-                    "act-clipboard-push-failed-log",
-                    &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-                )),
+                Err(error) => studio.push_log(
+                    studio
+                        .locale
+                        .tr_error("act-clipboard-push-failed-log", error),
+                ),
             }
             let Some((port, token)) = bridge_credentials(studio) else {
                 studio.bridge.clipboard_pending = false;
@@ -243,12 +242,9 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     {
                         return Task::none();
                     }
-                    studio.push_log(studio.locale.tr_args(
+                    studio.push_log(studio.locale.tr_count(
                         "act-clipboard-applied-log",
-                        &crate::i18n::make_args([(
-                            "count",
-                            crate::i18n::num_arg(u64::try_from(text.len()).unwrap_or(u64::MAX)),
-                        )]),
+                        u64::try_from(text.len()).unwrap_or(u64::MAX),
                     ));
                     studio.bridge.clipboard_remote = text.clone();
                     studio.bridge.clipboard_local = text.clone();
@@ -317,10 +313,11 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
         Message::ClipboardPosted(result) => {
             match result {
                 Ok(()) => studio.push_log(studio.locale.tr("act-clipboard-pushed-log")),
-                Err(error) => studio.push_log(studio.locale.tr_args(
-                    "act-clipboard-push-failed-log",
-                    &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-                )),
+                Err(error) => studio.push_log(
+                    studio
+                        .locale
+                        .tr_error("act-clipboard-push-failed-log", error),
+                ),
             }
             let Some((port, token)) = bridge_credentials(studio) else {
                 studio.bridge.clipboard_pending = false;
@@ -347,12 +344,9 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             {
                 return Task::none();
             }
-            studio.push_log(studio.locale.tr_args(
+            studio.push_log(studio.locale.tr_count(
                 "act-clipboard-applied-log",
-                &crate::i18n::make_args([(
-                    "count",
-                    crate::i18n::num_arg(u64::try_from(text.len()).unwrap_or(u64::MAX)),
-                )]),
+                u64::try_from(text.len()).unwrap_or(u64::MAX),
             ));
             studio.bridge.clipboard_remote = text.clone();
             studio.bridge.clipboard_local = text.clone();
@@ -473,10 +467,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     // chord that already went out.
                     studio.bridge.paste_handled_seq = 0;
                     studio.bridge.paste_claim = Some((seq, token, pressed));
-                    studio.push_log(studio.locale.tr_args(
-                        "act-paste-failed-log",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-                    ));
+                    studio.push_log(studio.locale.tr_error("act-paste-failed-log", error));
                 }
             }
             Task::none()
@@ -498,10 +489,11 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                 }
                 Err(error) => {
                     studio.status = Notice::error(studio.locale.tr("act-typing-failed"));
-                    studio.push_log(studio.locale.tr_args(
-                        "act-bootstrap-typing-failed-log",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    ));
+                    studio.push_log(
+                        studio
+                            .locale
+                            .tr_error("act-bootstrap-typing-failed-log", error.clone()),
+                    );
                 }
             }
             Task::none()
@@ -531,14 +523,12 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     studio.push_log(summary);
                 }
                 Err(error) => {
-                    studio.status = Notice::error(studio.locale.tr_args(
-                        "act-drop-copy-failed",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    ));
-                    studio.push_log(studio.locale.tr_args(
-                        "act-drop-copy-failed-log",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-                    ));
+                    studio.status = Notice::error(
+                        studio
+                            .locale
+                            .tr_error("act-drop-copy-failed", error.clone()),
+                    );
+                    studio.push_log(studio.locale.tr_error("act-drop-copy-failed-log", error));
                 }
             }
             Task::none()

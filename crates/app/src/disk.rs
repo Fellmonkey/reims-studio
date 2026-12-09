@@ -92,12 +92,9 @@ pub(crate) fn ensure_compactable(
         return Err(tr.format("disk-overlay"));
     }
     if !info.snapshots.is_empty() {
-        return Err(tr.format_args(
+        return Err(tr.format_count(
             "disk-snapshots-first",
-            Some(&crate::i18n::make_args([(
-                "count",
-                crate::i18n::num_arg(u64::try_from(info.snapshots.len()).unwrap_or(u64::MAX)),
-            )])),
+            u64::try_from(info.snapshots.len()).unwrap_or(u64::MAX),
         ));
     }
     if let Some(free) = free_bytes {
@@ -148,15 +145,6 @@ pub(crate) fn compact_disk(
     locale: crate::i18n::Locale,
 ) -> AppResult<CompactResult> {
     let tr = crate::i18n::Translator::new(locale);
-    let task_err = |key: &str, value: String| {
-        AppError::Task(tr.format_args(
-            key,
-            Some(&crate::i18n::make_args([(
-                "error",
-                crate::i18n::owned_arg(value),
-            )])),
-        ))
-    };
     ensure_tools(img, disk, &tr)?;
     let before = crate::qimg::info(img, disk, &tr)?;
     let free = reims_platform::free_bytes_at(
@@ -179,7 +167,7 @@ pub(crate) fn compact_disk(
         .stderr(Stdio::piped());
     let mut child = convert
         .spawn()
-        .map_err(|error| task_err("disk-convert-run", error.to_string()))?;
+        .map_err(|error| tr.task_error("disk-convert-run", error.to_string()))?;
     let mut stdout = child
         .stdout
         .take()
@@ -198,7 +186,7 @@ pub(crate) fn compact_disk(
             Err(error) => {
                 let _ = child.kill();
                 let _ = std::fs::remove_file(&tmp);
-                return Err(task_err("disk-convert-output", error.to_string()));
+                return Err(tr.task_error("disk-convert-output", error.to_string()));
             }
         }
     }
@@ -208,7 +196,7 @@ pub(crate) fn compact_disk(
     }
     let status = child
         .wait()
-        .map_err(|error| task_err("disk-convert-wait", error.to_string()))?;
+        .map_err(|error| tr.task_error("disk-convert-wait", error.to_string()))?;
     if !status.success() {
         let _ = std::fs::remove_file(&tmp);
         let detail = stderr_text.trim();
@@ -233,7 +221,7 @@ pub(crate) fn compact_disk(
         .args(["check", "-q"])
         .arg(&tmp)
         .output()
-        .map_err(|error| task_err("disk-check-run", error.to_string()))?;
+        .map_err(|error| tr.task_error("disk-check-run", error.to_string()))?;
     if !checked.status.success() {
         let _ = std::fs::remove_file(&tmp);
         return Err(AppError::Task(tr.format_args(
@@ -245,14 +233,14 @@ pub(crate) fn compact_disk(
         )));
     }
 
-    std::fs::rename(disk, &bak).map_err(|error| task_err("disk-aside", error.to_string()))?;
+    std::fs::rename(disk, &bak).map_err(|error| tr.task_error("disk-aside", error.to_string()))?;
     if let Err(error) = std::fs::rename(&tmp, disk) {
         // Roll the original back so the VM is never left without its disk.
         // A failed rollback must not be swallowed: the original is then only
         // at the `.compact.bak` path, so surface both failures (and that
         // path) in the returned error instead of silently discarding it.
         if let Err(rollback_error) = std::fs::rename(&bak, disk) {
-            return Err(task_err(
+            return Err(tr.task_error(
                 "disk-install",
                 format!(
                     "{error}; rollback of the original disk also failed: {rollback_error} \
@@ -261,7 +249,7 @@ pub(crate) fn compact_disk(
                 ),
             ));
         }
-        return Err(task_err("disk-install", error.to_string()));
+        return Err(tr.task_error("disk-install", error.to_string()));
     }
     // The backup is redundant once the new image is in place; leaving it
     // behind would waste exactly the space compaction just reclaimed, but a

@@ -69,6 +69,31 @@ pub(crate) fn stage_bytes(path: &Path, contents: &[u8]) -> std::io::Result<PathB
     Ok(staged)
 }
 
+/// `path` canonicalized when it exists, else `path` itself: spelling
+/// variants of an existing folder (relative vs absolute, symlinks) fold
+/// to one path, while a not-yet-created folder keeps its given spelling.
+pub(crate) fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// An absolute `XDG_RUNTIME_DIR` value as a path, else `fallback` (the
+/// temp directory at the call sites). A relative or empty value is
+/// ignored, so a stray variable cannot scatter sockets into the working
+/// directory.
+#[cfg_attr(
+    all(windows, not(test)),
+    expect(
+        dead_code,
+        reason = "only non-Windows socket paths use it in production; tests cover it on Windows"
+    )
+)]
+pub(crate) fn xdg_runtime_dir(value: Option<&std::ffi::OsStr>, fallback: &Path) -> PathBuf {
+    value
+        .filter(|value| Path::new(value).is_absolute())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
 /// The portable root: `$REIMS_STUDIO_PORTABLE_DIR` when set (see
 /// [`crate::constants::PORTABLE_DIR_ENV`]), otherwise the current directory.
 pub(crate) fn portable_root() -> PathBuf {
@@ -79,7 +104,9 @@ pub(crate) fn portable_root() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use crate::fsutil::{sibling_path, stage_bytes, write_atomic};
+    use crate::fsutil::{
+        canonical_or_self, sibling_path, stage_bytes, write_atomic, xdg_runtime_dir,
+    };
     use std::path::Path;
 
     #[test]
@@ -120,5 +147,38 @@ mod tests {
         // A second stage truncates instead of appending.
         stage_bytes(&path, b"x").expect("restage");
         assert_eq!(std::fs::read(&staged).expect("read staged"), b"x");
+    }
+
+    #[test]
+    fn canonical_or_self_canonicalizes_existing_and_keeps_missing() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let existing = directory.path().join("here");
+        std::fs::write(&existing, b"x").expect("seed");
+        assert_eq!(
+            canonical_or_self(&existing),
+            std::fs::canonicalize(&existing).expect("canonical")
+        );
+        let missing = directory.path().join("not-there");
+        assert_eq!(canonical_or_self(&missing), missing);
+    }
+
+    #[test]
+    fn xdg_runtime_dir_requires_an_absolute_value() {
+        let fallback = Path::new("/tmp/fallback");
+        // The temp dir is absolute on every host (a bare `/run/user/1000`
+        // is only rooted, not absolute, on Windows).
+        let absolute = std::env::temp_dir();
+        assert_eq!(
+            xdg_runtime_dir(Some(absolute.as_os_str()), fallback),
+            absolute
+        );
+        for invalid in ["relative/dir", "", ".", "run/user"] {
+            assert_eq!(
+                xdg_runtime_dir(Some(std::ffi::OsStr::new(invalid)), fallback),
+                fallback.to_path_buf(),
+                "{invalid:?} must fall back"
+            );
+        }
+        assert_eq!(xdg_runtime_dir(None, fallback), fallback.to_path_buf());
     }
 }

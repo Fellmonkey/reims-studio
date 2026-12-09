@@ -20,10 +20,9 @@ pub(super) fn on_telemetry(studio: &mut Studio, message: Message) -> Task<Messag
         Message::VmTuningDone(result) => {
             match result {
                 Ok(text) => studio.push_log(&text),
-                Err(error) => studio.push_log(studio.locale.tr_args(
-                    "act-host-tuning-failed-log",
-                    &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-                )),
+                Err(error) => {
+                    studio.push_log(studio.locale.tr_error("act-host-tuning-failed-log", error))
+                }
             }
             Task::none()
         }

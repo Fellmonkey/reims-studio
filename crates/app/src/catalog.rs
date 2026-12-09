@@ -76,10 +76,7 @@ pub(crate) fn load_all_channels(root: &Path) -> Result<Vec<EngineRelease>, Strin
     if !seen_any_file {
         return load_channel(root, Channel::Master);
     }
-    merged.sort_by(|a, b| match (&b.built_at, &a.built_at) {
-        (Some(x), Some(y)) => x.cmp(y),
-        _ => b.engine_id.cmp(&a.engine_id),
-    });
+    merged.sort_by(build_newest_first);
     Ok(merged)
 }
 
@@ -157,8 +154,20 @@ fn engine_timestamp_key(built_at: Option<&str>, engine_id: &str) -> Option<Strin
     Some(format!("{}{}", &suffix[..8], &suffix[9..15]))
 }
 
-/// Orders two builds the way [`host_engines`] sorts the catalog: `built_at`
-/// first (then id), falling back to the timestamp suffix of the engine id.
+/// Newest-build-first ordering shared by [`load_all_channels`] and
+/// [`host_engines`]: `built_at` descending, falling back to `engine_id`
+/// descending when either side lacks a timestamp. Equal timestamps stay
+/// `Equal`, so the stable sort keeps the input order. (Distinct from
+/// [`build_order_cmp`], the ascending comparator update checks use.)
+fn build_newest_first(left: &EngineRelease, right: &EngineRelease) -> std::cmp::Ordering {
+    match (&right.built_at, &left.built_at) {
+        (Some(a), Some(b)) => a.cmp(b),
+        _ => right.engine_id.cmp(&left.engine_id),
+    }
+}
+
+/// Orders two builds for update checks, oldest first: `built_at` first
+/// (then id), falling back to the timestamp suffix of the engine id.
 /// Returns `None` when neither side is orderable against the other.
 fn build_order_cmp(left: &EngineRelease, right: &EngineRelease) -> Option<std::cmp::Ordering> {
     if left.engine_id == right.engine_id {
@@ -385,10 +394,7 @@ fn host_engines(index: EngineIndex) -> AppResult<Vec<EngineRelease>> {
         .into_iter()
         .filter(|engine| engine.os == host)
         .collect();
-    engines.sort_by(|left, right| match (&right.built_at, &left.built_at) {
-        (Some(a), Some(b)) => a.cmp(b),
-        _ => right.engine_id.cmp(&left.engine_id),
-    });
+    engines.sort_by(build_newest_first);
     Ok(engines)
 }
 

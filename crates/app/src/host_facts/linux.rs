@@ -11,7 +11,7 @@ pub(super) fn filesystem(root: &Path) -> String {
     let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
         return String::from("unknown");
     };
-    let target = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let target = crate::fsutil::canonical_or_self(root);
     parse_mounts(&mounts, &target)
 }
 

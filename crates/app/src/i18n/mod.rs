@@ -362,14 +362,8 @@ impl Translator {
     /// spelling every count, badge and verdict site used to hand-roll
     /// through [`make_args`]/[`num_arg`].
     #[must_use]
-    pub fn format_count(&self, key: &str, value: usize) -> String {
-        self.format_args(
-            key,
-            Some(&make_args([(
-                "count",
-                num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
-            )])),
-        )
+    pub fn format_count(&self, key: &str, value: u64) -> String {
+        self.format_args(key, Some(&make_args([("count", num_arg(value))])))
     }
 
     /// Formats `key` with an `{ $error }` argument taken from anything

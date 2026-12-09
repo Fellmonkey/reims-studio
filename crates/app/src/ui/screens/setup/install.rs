@@ -47,13 +47,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     .then(|| t::bytes(studio.installer.progress, studio.installer.progress_total)),
             ),
             if let crate::InstallerState::Failed(error) = &studio.installer.state {
-                t::muted(
-                    theme,
-                    tr.tr_args(
-                        "install-error",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    ),
-                )
+                t::muted(theme, tr.tr_error("install-error", error.clone()))
             } else {
                 t::muted(
                     theme,
@@ -73,13 +67,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 t::badge(tr.tr("install-vm-not-started"), Tone::Warning)
             },
             if let Some(error) = &studio.vm.launch_error {
-                t::muted(
-                    theme,
-                    tr.tr_args(
-                        "install-launch-error",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    ),
-                )
+                t::muted(theme, tr.tr_error("install-launch-error", error.clone()))
             } else if studio.installer.state.ready() {
                 t::muted(theme, tr.tr("install-running-note"))
             } else {

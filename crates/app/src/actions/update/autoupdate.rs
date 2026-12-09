@@ -62,10 +62,7 @@ pub(super) fn on_update_check_finished(
             }
         }
         Ok(None) => studio.push_log(studio.locale.tr("act-update-check-none-log")),
-        Err(error) => studio.push_log(studio.locale.tr_args(
-            "act-update-check-failed-log",
-            &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-        )),
+        Err(error) => studio.push_log(studio.locale.tr_error("act-update-check-failed-log", error)),
     }
     Task::none()
 }
@@ -157,14 +154,16 @@ pub(super) fn on_update_download_finished(
         }
         Err(error) => {
             let message = error.to_string();
-            studio.push_log(studio.locale.tr_args(
-                "act-update-download-failed-log",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(message.clone()))]),
-            ));
-            studio.status = Notice::error(studio.locale.tr_args(
-                "act-update-download-failed-status",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(message.clone()))]),
-            ));
+            studio.push_log(
+                studio
+                    .locale
+                    .tr_error("act-update-download-failed-log", message.clone()),
+            );
+            studio.status = Notice::error(
+                studio
+                    .locale
+                    .tr_error("act-update-download-failed-status", message.clone()),
+            );
             studio.update.state = UpdateState::Failed { message, candidate };
             studio.update.card_open = true;
         }
@@ -194,14 +193,16 @@ pub(super) fn on_install_update(studio: &mut Studio) -> Task<Message> {
             Task::done(Message::Exit)
         }
         Err(error) => {
-            studio.push_log(studio.locale.tr_args(
-                "act-update-install-failed-log",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-            ));
-            studio.status = Notice::error(studio.locale.tr_args(
-                "act-update-install-failed-status",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-            ));
+            studio.push_log(
+                studio
+                    .locale
+                    .tr_error("act-update-install-failed-log", error.clone()),
+            );
+            studio.status = Notice::error(
+                studio
+                    .locale
+                    .tr_error("act-update-install-failed-status", error.clone()),
+            );
             studio.update.state = UpdateState::Failed {
                 message: error,
                 candidate,
@@ -253,10 +254,8 @@ pub(super) fn on_set_autoupdate(studio: &mut Studio, enabled: bool) -> Task<Mess
             }));
         }
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_args(
-                "act-autoupdate-not-saved",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-            ));
+            studio.status =
+                Notice::error(studio.locale.tr_error("act-autoupdate-not-saved", error));
         }
     }
     Task::none()

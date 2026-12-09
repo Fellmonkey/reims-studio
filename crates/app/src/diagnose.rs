@@ -466,10 +466,11 @@ pub(crate) fn apply_post_install(studio: &mut Studio) -> AppResult<()> {
         let network = CtlClient::for_studio(studio)
             .and_then(|client| client.run(&["set", &studio.vm_name, "--network", "true"]));
         if let Err(error) = network {
-            studio.push_log(studio.locale.tr_args(
-                "act-guest-network-not-restored",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-            ));
+            studio.push_log(
+                studio
+                    .locale
+                    .tr_error("act-guest-network-not-restored", error.to_string()),
+            );
         }
     }
     Ok(())

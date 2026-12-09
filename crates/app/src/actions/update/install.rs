@@ -68,19 +68,21 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
                 }
                 Err(error) => {
                     studio.installer.state = InstallerState::Failed(error.clone());
-                    studio.status = Notice::error(studio.locale.tr_args(
-                        "act-installer-failed-status",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    ));
+                    studio.status = Notice::error(
+                        studio
+                            .locale
+                            .tr_error("act-installer-failed-status", error.clone()),
+                    );
                     studio.toasts.push(
                         studio.locale.tr("act-installer-failed"),
                         Some(error.clone()),
                         ToastKind::Error,
                     );
-                    studio.logs.push(studio.locale.tr_args(
-                        "act-installer-prep-failed-log",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    ));
+                    studio.logs.push(
+                        studio
+                            .locale
+                            .tr_error("act-installer-prep-failed-log", error.clone()),
+                    );
                     Task::none()
                 }
             }

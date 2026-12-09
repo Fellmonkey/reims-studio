@@ -188,10 +188,11 @@ pub(super) fn on_engine_catalogs_refreshed(
             studio.engine_update.catalogs.extend(fetched);
         }
         Err(error) => {
-            studio.push_log(studio.locale.tr_args(
-                "act-engine-update-check-failed-log",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-            ));
+            studio.push_log(
+                studio
+                    .locale
+                    .tr_error("act-engine-update-check-failed-log", error.to_string()),
+            );
         }
     }
     evaluate_engine_update(studio);
@@ -380,10 +381,11 @@ pub(super) fn on_set_engine_update_channel(
             ));
         }
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_args(
-                "act-engine-autoupdate-not-saved",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-            ));
+            studio.status = Notice::error(
+                studio
+                    .locale
+                    .tr_error("act-engine-autoupdate-not-saved", error),
+            );
         }
     }
 

@@ -104,13 +104,7 @@ pub(super) fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Ac
     let caption = if studio.vm.launched
         && let Some(error) = &studio.preview.error
     {
-        t::muted(
-            theme,
-            tr.tr_args(
-                "dash-preview-error",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-            ),
-        )
+        t::muted(theme, tr.tr_error("dash-preview-error", error.clone()))
     } else if studio.vm.launched {
         t::muted(theme, tr.tr("dash-preview-live"))
     } else if studio.preview.frame.is_some() {

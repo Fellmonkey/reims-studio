@@ -16,7 +16,7 @@ use crate::ui::screens::dashboard;
 use crate::ui::theme::{Notice, Tone};
 use crate::{
     ActionKind, ActionResult, Message, Studio, apply_post_install, finish_action, load_vm_config,
-    render_command, selected, start_bridge, start_vm_task, stop_bridge,
+    render_command, start_bridge, start_vm_task, stop_bridge,
 };
 
 /// Begins a VM start: resumes a suspended VM instead, ignores a launch that
@@ -64,10 +64,11 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                             studio.push_log(studio.locale.tr("act-host-settings-applied-log"));
                         }
                         Some(error) => {
-                            studio.push_log(studio.locale.tr_args(
-                                "act-host-settings-failed-log",
-                                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-                            ));
+                            studio.push_log(
+                                studio
+                                    .locale
+                                    .tr_error("act-host-settings-failed-log", error),
+                            );
                         }
                     }
                     studio.toasts.retitle(
@@ -81,10 +82,11 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     Task::none()
                 }
                 Err(error) => {
-                    studio.status = Notice::error(studio.locale.tr_args(
-                        "act-vm-not-created-status",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    ));
+                    studio.status = Notice::error(
+                        studio
+                            .locale
+                            .tr_error("act-vm-not-created-status", error.clone()),
+                    );
                     studio.toasts.retitle(
                         toast,
                         studio.locale.tr("act-vm-not-created"),
@@ -166,10 +168,11 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     studio.vm.mark_stopped();
                     studio.vm.liveness_misses = 0;
                     studio.vm.launch_error = Some(error.clone());
-                    studio.status = Notice::error(studio.locale.tr_args(
-                        "act-vm-did-not-start-status",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    ));
+                    studio.status = Notice::error(
+                        studio
+                            .locale
+                            .tr_error("act-vm-did-not-start-status", error.clone()),
+                    );
                     studio.toasts.retitle(
                         toast,
                         studio.locale.tr("act-vm-did-not-start"),
@@ -190,10 +193,11 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     studio.snapshots.list = Load::Ready(list);
                 }
                 Err(error) => {
-                    studio.push_log(studio.locale.tr_args(
-                        "act-snap-list-failed-log",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    ));
+                    studio.push_log(
+                        studio
+                            .locale
+                            .tr_error("act-snap-list-failed-log", error.clone()),
+                    );
                     studio.snapshots.list = Load::Failed(error);
                 }
             }
@@ -234,10 +238,7 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     studio.push_log(text);
                 }
                 Err(error) => {
-                    let text = studio.locale.tr_args(
-                        "act-suspend-failed",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    );
+                    let text = studio.locale.tr_error("act-suspend-failed", error.clone());
                     studio.status = Notice::error(text.clone());
                     studio.push_log(text);
                 }
@@ -258,10 +259,7 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                 }
                 Err(error) => {
                     studio.vm.launch_error = Some(error.clone());
-                    let text = studio.locale.tr_args(
-                        "act-resume-failed",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    );
+                    let text = studio.locale.tr_error("act-resume-failed", error.clone());
                     studio.status = Notice::error(text.clone());
                     studio.push_log(text);
                     Task::none()
@@ -304,10 +302,9 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     list_snapshots_task(studio)
                 }
                 Err(error) => {
-                    let text = studio.locale.tr_args(
-                        "act-compaction-failed",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-                    );
+                    let text = studio
+                        .locale
+                        .tr_error("act-compaction-failed", error.clone());
                     studio.status = Notice::error(text.clone());
                     studio.push_log(text);
                     Task::none()
@@ -500,11 +497,7 @@ fn on_create_arm_vm(studio: &mut Studio) -> Task<Message> {
         studio.status = Notice::error(studio.locale.tr("act-arm-needs-host"));
         return Task::none();
     }
-    let Some(engine_id) = studio
-        .installed_engine_id
-        .clone()
-        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
-    else {
+    let Some(engine_id) = studio.engine_id().map(str::to_owned) else {
         studio.status = Notice::error(studio.locale.tr("act-install-engine-first"));
         return Task::none();
     };

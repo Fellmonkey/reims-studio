@@ -428,9 +428,16 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             let (blockers, warnings, passed) = report.counts();
             format!(
                 "{} · {} · {}",
-                tr.translator.format_count("doctor-blockers", blockers),
-                tr.translator.format_count("doctor-warnings", warnings),
-                tr.translator.format_count("doctor-passed", passed)
+                tr.translator.format_count(
+                    "doctor-blockers",
+                    u64::try_from(blockers).unwrap_or(u64::MAX)
+                ),
+                tr.translator.format_count(
+                    "doctor-warnings",
+                    u64::try_from(warnings).unwrap_or(u64::MAX)
+                ),
+                tr.translator
+                    .format_count("doctor-passed", u64::try_from(passed).unwrap_or(u64::MAX))
             )
         },
     );

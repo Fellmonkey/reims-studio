@@ -33,10 +33,9 @@ pub(super) fn apply_engine_to_vm(
         return Err(studio.locale.tr("engine-update-suspended-note"));
     }
     let config = read_vm_config(&studio.portable_root, &studio.vm_name).map_err(|error| {
-        studio.locale.tr_args(
-            "act-no-vm-to-update",
-            &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-        )
+        studio
+            .locale
+            .tr_error("act-no-vm-to-update", error.to_string())
     })?;
     studio.installed_engine_id = Some(engine.engine_id.clone());
     provision_vm(
@@ -104,12 +103,9 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
                     let count = engines.len();
                     studio.engines = engines;
                     studio.catalog_state = CatalogState::Remote;
-                    studio.push_log(studio.locale.tr_args(
+                    studio.push_log(studio.locale.tr_count(
                         "act-catalog-refreshed-log",
-                        &crate::i18n::make_args([(
-                            "count",
-                            crate::i18n::num_arg(u64::try_from(count).unwrap_or(u64::MAX)),
-                        )]),
+                        u64::try_from(count).unwrap_or(u64::MAX),
                     ));
                 }
                 Err(error) => {
@@ -197,10 +193,8 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
                         ));
                     }
                     Err(error) => {
-                        studio.status = Notice::error(studio.locale.tr_args(
-                            "act-browser-failed",
-                            &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-                        ));
+                        studio.status =
+                            Notice::error(studio.locale.tr_error("act-browser-failed", error));
                     }
                 },
                 None => {

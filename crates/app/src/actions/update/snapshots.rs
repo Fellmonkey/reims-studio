@@ -8,15 +8,12 @@ use reims_engine_mgr::{Tool, tool};
 use crate::snapshot::{SnapshotOp, list_snapshots, run_snapshot_op, validate_snapshot_name};
 use crate::state::Load;
 use crate::ui::theme::Notice;
-use crate::{Message, Studio, selected, vm_is_running, vm_qmp_socket};
+use crate::{Message, Studio, vm_is_running, vm_qmp_socket};
 
 /// Resolves the bundled `qemu-img` and the VM disk for snapshot work.
 fn snapshot_paths(studio: &Studio) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let engine_id = studio
-        .installed_engine_id
-        .clone()
-        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))?;
-    let img = tool(&studio.portable_root, &engine_id, Tool::QemuImg);
+    let engine_id = studio.engine_id()?;
+    let img = tool(&studio.portable_root, engine_id, Tool::QemuImg);
     let disk = studio
         .portable_root
         .join("vms")
@@ -185,11 +182,7 @@ pub(super) fn on_resume_vm(studio: &mut Studio) -> Task<Message> {
     if studio.vm.launched || studio.suspend.busy || studio.suspend.info.is_none() {
         return Task::none();
     }
-    let Some(engine_id) = studio
-        .installed_engine_id
-        .clone()
-        .or_else(|| selected(studio).map(|engine| engine.engine_id.clone()))
-    else {
+    let Some(engine_id) = studio.engine_id().map(str::to_owned) else {
         studio.status = Notice::error(studio.locale.tr("act-no-engine-resume"));
         return Task::none();
     };
@@ -232,14 +225,9 @@ pub(super) fn on_discard_suspend(studio: &mut Studio) -> Task<Message> {
             studio.push_log(studio.locale.tr("act-suspend-discarded-log"));
         }
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_args(
-                "act-discard-failed",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
-            ));
-            studio.push_log(studio.locale.tr_args(
-                "act-discard-failed-log",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-            ));
+            studio.status =
+                Notice::error(studio.locale.tr_error("act-discard-failed", error.clone()));
+            studio.push_log(studio.locale.tr_error("act-discard-failed-log", error));
         }
     }
     Task::none()

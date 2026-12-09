@@ -1472,6 +1472,39 @@ mod tests {
     }
 
     #[test]
+    fn write_export_creates_parent_dirs_and_round_trips_through_parse_zip() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let target = directory.path().join("nested/deep/bundle.zip");
+        let written = write_export(
+            directory.path(),
+            &target,
+            1_700_000_000,
+            vec![String::from("finding one")],
+            vec![(String::from("qemu"), String::from("log line\n"))],
+            Some(serde_json::json!({ "keep": "yes" })),
+        )
+        .expect("write export");
+        let bytes = std::fs::read(&target).expect("read export");
+        assert_eq!(written, bytes.len(), "the returned count is the file size");
+
+        let parsed = parse_zip(&bytes);
+        assert_eq!(
+            entry_names(&parsed),
+            vec![
+                "summary.txt",
+                "doctor.txt",
+                "findings.txt",
+                "vm.json",
+                "logs/qemu.log"
+            ]
+        );
+        let vm_json = String::from_utf8_lossy(&parsed[3].body).into_owned();
+        assert!(vm_json.contains("\"keep\": \"yes\""), "{vm_json}");
+        let log_body = String::from_utf8_lossy(&parsed[4].body).into_owned();
+        assert!(log_body.contains("log line"), "{log_body}");
+    }
+
+    #[test]
     fn build_bundle_without_config_uses_findings_fallback() {
         let input = DiagnosticsInput {
             generated_at_unix: 42,

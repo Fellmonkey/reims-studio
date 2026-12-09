@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use reims_core::units::civil_from_days;
+use reims_core::units::{civil_from_days, split_unix};
 
 use super::{META_FILE, PendingSuspend, STATE_FILE, SuspendExpectation, SuspendInfo};
 use crate::fsutil::{sibling_path, stage_bytes};
@@ -132,8 +132,7 @@ pub(crate) fn remove_suspend_state(dir: &Path) -> Result<(), String> {
 /// Never panics; out-of-range values clamp to the Unix epoch label.
 pub(crate) fn format_unix_label(seconds: i64) -> String {
     let seconds = seconds.max(0);
-    let days = seconds.div_euclid(86_400);
-    let day_seconds = seconds.rem_euclid(86_400);
+    let (days, day_seconds) = split_unix(u64::try_from(seconds).unwrap_or(0));
     let (year, month, day) = civil_from_days(days);
     format!(
         "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",

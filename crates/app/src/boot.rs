@@ -178,19 +178,6 @@ pub(crate) fn bootstrap_settings(
     tr: &crate::i18n::Translator,
 ) -> (StudioSettings, Option<Notice>) {
     let path = root.join("settings.toml");
-    let arg = |key: &str, value: String| {
-        tr.format_args(
-            key,
-            Some(&crate::i18n::make_args([(
-                if key.contains("backup") {
-                    "path"
-                } else {
-                    "error"
-                },
-                crate::i18n::owned_arg(value),
-            )])),
-        )
-    };
     if path.exists() {
         match load_toml::<StudioSettings>(&path) {
             Ok(settings) => return (settings, None),
@@ -203,7 +190,7 @@ pub(crate) fn bootstrap_settings(
                 if let Err(error) = fsutil::write_toml(&path, &settings) {
                     return (
                         settings,
-                        Some(Notice::error(arg(
+                        Some(Notice::error(tr.format_error(
                             "boot-settings-recreated-failed",
                             error.to_string(),
                         ))),
@@ -211,9 +198,14 @@ pub(crate) fn bootstrap_settings(
                 }
                 return (
                     settings,
-                    Some(Notice::warning(arg(
+                    // The backup notice names its argument `$path`, not
+                    // `$error`, so it keeps the explicit form.
+                    Some(Notice::warning(tr.format_args(
                         "boot-settings-invalid-backup",
-                        backup.display().to_string(),
+                        Some(&crate::i18n::make_args([(
+                            "path",
+                            crate::i18n::owned_arg(backup.display().to_string()),
+                        )])),
                     ))),
                 );
             }
@@ -225,17 +217,16 @@ pub(crate) fn bootstrap_settings(
     {
         return (
             settings,
-            Some(Notice::error(arg(
-                "boot-folder-unavailable",
-                error.to_string(),
-            ))),
+            Some(Notice::error(
+                tr.format_error("boot-folder-unavailable", error.to_string()),
+            )),
         );
     }
     match fsutil::write_toml(&path, &settings) {
         Ok(()) => (settings, None),
         Err(error) => (
             settings,
-            Some(Notice::error(arg(
+            Some(Notice::error(tr.format_error(
                 "boot-settings-not-written",
                 error.to_string(),
             ))),
@@ -373,12 +364,9 @@ pub(crate) fn boot_from(
     let (engines, catalog_state, status) =
         match catalog::load_channel(&portable_root, settings.channel) {
             Ok(list) => {
-                logs.push(locale_state.tr_args(
+                logs.push(locale_state.tr_count(
                     "act-boot-catalog-count-log",
-                    &crate::i18n::make_args([(
-                        "count",
-                        crate::i18n::num_arg(u64::try_from(list.len()).unwrap_or(u64::MAX)),
-                    )]),
+                    u64::try_from(list.len()).unwrap_or(u64::MAX),
                 ));
                 let state = if list.is_empty() {
                     CatalogState::Empty
@@ -392,10 +380,9 @@ pub(crate) fn boot_from(
                 )
             }
             Err(error) => {
-                logs.push(locale_state.tr_args(
-                    "act-boot-catalog-unavailable-log",
-                    &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-                ));
+                logs.push(
+                    locale_state.tr_error("act-boot-catalog-unavailable-log", error.to_string()),
+                );
                 (
                     Vec::new(),
                     CatalogState::Empty,

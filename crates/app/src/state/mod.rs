@@ -101,6 +101,16 @@ pub(crate) fn selected(studio: &Studio) -> Option<&EngineRelease> {
         .and_then(|index| studio.engines.get(index))
 }
 
+impl Studio {
+    /// The engine to act on: the installed engine's id while one is
+    /// recorded, else the selected catalog engine's id.
+    pub(crate) fn engine_id(&self) -> Option<&str> {
+        self.installed_engine_id
+            .as_deref()
+            .or_else(|| selected(self).map(|engine| engine.engine_id.as_str()))
+    }
+}
+
 /// Records the duration of the most recent action of a given kind and returns
 /// the id of its completion toast, so callers can retitle it with a better
 /// result message.

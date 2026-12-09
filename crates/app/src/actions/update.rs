@@ -83,10 +83,7 @@ fn apply_ui_prefs(studio: &mut Studio) {
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         Ok(()) => studio.status = Notice::success(studio.locale.tr("appearance-saved")),
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_args(
-                "appearance-not-saved",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
-            ));
+            studio.status = Notice::error(studio.locale.tr_error("appearance-not-saved", error));
         }
     }
 }
