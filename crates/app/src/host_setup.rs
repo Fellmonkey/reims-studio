@@ -56,6 +56,7 @@ pub struct HostFix {
 #[cfg(test)]
 pub(crate) const FIX_CODES: &[&str] = &[
     "whpx",
+    "hyperv_hypervisor",
     "udmabuf",
     "kvm",
     "vm.max_map_count",
@@ -69,27 +70,37 @@ const MIN_TTL_TMPFILES: &str = "w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0";
 /// Host fixes for this OS, in the order the upstream scripts handle them.
 pub fn fixes(os: HostOs, memory_mib: u64) -> Vec<HostFix> {
     match os {
-        HostOs::Windows => vec![whpx_fix()],
+        HostOs::Windows => vec![whpx_fix(), hyperv_hypervisor_fix()],
         HostOs::Linux => linux_fixes(memory_mib),
         #[allow(unreachable_patterns, reason = "future host operating systems")]
         _ => Vec::new(),
     }
 }
 
-fn whpx_fix() -> HostFix {
+/// The PowerShell probe reading one Windows optional feature's
+/// `InstallState` (`1` = enabled). `feature` is an internal constant,
+/// never user input.
+fn windows_feature_probe_command(feature: &str) -> String {
+    format!("(Get-CimInstance Win32_OptionalFeature -Filter \"Name='{feature}'\").InstallState")
+}
+
+fn windows_feature_state(feature: &str) -> Option<u32> {
     let mut probe = Command::new("powershell.exe");
     probe.args([
         "-NoProfile",
         "-Command",
-        "(Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform'\").InstallState",
+        &windows_feature_probe_command(feature),
     ]);
     no_console_window(&mut probe);
-    let state = probe
+    probe
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .and_then(|output| crate::output::stdout(&output).parse::<u32>().ok());
-    let done = state == Some(1);
+        .and_then(|output| crate::output::stdout(&output).parse::<u32>().ok())
+}
+
+fn whpx_fix() -> HostFix {
+    let done = windows_feature_state("HypervisorPlatform") == Some(1);
     // Only this step is elevated; Windows asks for administrator rights and
     // the feature takes effect at the next restart.
     let inner = "try { Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart -ErrorAction Stop | Out-Null; exit 0 } catch { exit 1 }";
@@ -107,6 +118,39 @@ fn whpx_fix() -> HostFix {
         variant: if done { "done" } else { "pending" },
         params: Vec::new(),
         command,
+        done,
+        restart: true,
+    }
+}
+
+/// The elevated command answering the `hyperv_hypervisor` preflight
+/// blocker. WHPX runs on the Microsoft Hyper-V Hypervisor itself, so
+/// enabling `HypervisorPlatform` alone (the `whpx` fix) is not enough
+/// when that feature is off; this enables both, in the DISM syntax the
+/// finding itself prescribes (`dism /online /enable-feature
+/// /featurename:<feature> /all /norestart`). DISM exit `3010` means
+/// "enabled, reboot required" with `/norestart` and counts as success.
+/// Elevation mirrors [`whpx_fix`]: one UAC prompt, effect at restart.
+fn hyperv_hypervisor_command() -> String {
+    let inner = "try { & dism.exe /online /enable-feature /featurename:HypervisorPlatform /all /norestart; if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { exit 1 }; & dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-Hypervisor /all /norestart; if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { exit 1 }; exit 0 } catch { exit 1 }";
+    format!(
+        "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command','{inner}' | Out-Null"
+    )
+}
+
+fn hyperv_hypervisor_fix() -> HostFix {
+    let done = windows_feature_state("Microsoft-Hyper-V-Hypervisor") == Some(1);
+    HostFix {
+        code: "hyperv_hypervisor",
+        title: String::from("Microsoft Hyper-V Hypervisor"),
+        detail: if done {
+            String::from("Already enabled. WHPX has its hypervisor.")
+        } else {
+            String::from("Windows will ask for administrator rights; restart after enabling.")
+        },
+        variant: if done { "done" } else { "pending" },
+        params: Vec::new(),
+        command: hyperv_hypervisor_command(),
         done,
         restart: true,
     }
@@ -354,7 +398,11 @@ pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
         // exposes the invoking uid as `$PKEXEC_UID`, so a fix command must
         // never rely on `$USER` under elevation (the kvm fix resolves
         // `$PKEXEC_UID` first, with the pre-elevation name as fallback).
-        let helper = if which("pkexec") { "pkexec" } else { "sudo" };
+        let helper = if reims_platform::find_executable(&["pkexec"]).is_some() {
+            "pkexec"
+        } else {
+            "sudo"
+        };
         let mut command = Command::new(helper);
         command.args(["sh", "-c", &fix.command]);
         command
@@ -374,31 +422,6 @@ pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
     }
 }
 
-/// Whether `path` names something runnable: a regular file on Windows
-/// (extension resolution is the shell's job), a regular file with an
-/// execute bit on Unix.
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    let is_file = metadata.is_file();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        is_file && metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        is_file
-    }
-}
-
-pub(crate) fn which(name: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(name)))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use crate::host_setup::LinuxState;
@@ -409,36 +432,45 @@ mod tests {
     use crate::host_setup::validated_username;
     use reims_platform::map_count_target;
 
-    /// `pkexec` is only trusted when it is actually executable: a plain
-    /// file on PATH (or a directory) must not be picked just because the
-    /// name exists.
+    /// The `hyperv_hypervisor` blocker is answered by enabling both
+    /// Windows features elevated, in the DISM syntax the finding
+    /// prescribes: `HypervisorPlatform` first (the `whpx` fix's feature),
+    /// then `Microsoft-Hyper-V-Hypervisor` itself.
     #[test]
-    fn privilege_helper_candidates_must_be_executable_files() {
-        use crate::host_setup::is_executable_file;
-
-        let directory = tempfile::tempdir().expect("temp dir");
-        let plain = directory.path().join("plain-tool");
-        std::fs::write(&plain, b"").expect("write tool");
-        assert!(!is_executable_file(&directory.path().join("missing-tool")));
+    fn hyperv_hypervisor_command_enables_both_features_elevated() {
+        let command = crate::host_setup::hyperv_hypervisor_command();
+        let platform =
+            "dism.exe /online /enable-feature /featurename:HypervisorPlatform /all /norestart";
+        let hypervisor = "dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-Hypervisor /all /norestart";
+        let platform_at = command
+            .find(platform)
+            .expect("HypervisorPlatform DISM line");
+        let hypervisor_at = command
+            .find(hypervisor)
+            .expect("Microsoft-Hyper-V-Hypervisor DISM line");
         assert!(
-            !is_executable_file(directory.path()),
-            "a directory is not runnable"
+            platform_at < hypervisor_at,
+            "HypervisorPlatform must be enabled first: {command}"
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert!(!is_executable_file(&plain), "no execute bit");
-            std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-            assert!(is_executable_file(&plain));
-            // Any execute bit counts, matching how the kernel resolves a
-            // PATH entry.
-            std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o010))
-                .expect("chmod");
-            assert!(is_executable_file(&plain));
-        }
-        #[cfg(not(unix))]
-        assert!(is_executable_file(&plain), "existence is enough on Windows");
+        assert!(
+            command.contains("Start-Process powershell.exe -Verb RunAs -Wait"),
+            "one elevated UAC prompt, like the whpx fix: {command}"
+        );
+        assert!(
+            crate::host_setup::FIX_CODES.contains(&"hyperv_hypervisor"),
+            "the new fix code must be registered for the help ratchet"
+        );
+    }
+
+    #[test]
+    fn windows_feature_probe_names_the_requested_feature() {
+        let probe =
+            crate::host_setup::windows_feature_probe_command("Microsoft-Hyper-V-Hypervisor");
+        assert!(
+            probe.contains("Name='Microsoft-Hyper-V-Hypervisor'"),
+            "{probe}"
+        );
+        assert!(probe.contains("InstallState"), "{probe}");
     }
 
     #[test]

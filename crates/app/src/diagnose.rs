@@ -409,14 +409,18 @@ pub(crate) fn apply_fix_task(
     )
 }
 
+/// The host fix answering a Doctor finding. Fix and finding share a code
+/// by design (`whpx`, `udmabuf`, `kvm`, ...), so the `hyperv_hypervisor`
+/// preflight blocker resolves to the elevated DISM fix registered under
+/// the same code in [`host_setup::fixes`] instead of falling through to
+/// the generic no-autofix notice below.
+fn doctor_fix<'a>(fixes: &'a [host_setup::HostFix], code: &str) -> Option<&'a host_setup::HostFix> {
+    fixes.iter().find(|fix| fix.code == code)
+}
+
 /// Applies the fix attached to a Doctor finding, where the user sees it.
 pub(crate) fn apply_doctor_fix(studio: &mut Studio, code: &str) -> Task<Message> {
-    let fix = studio
-        .doctor
-        .fixes
-        .iter()
-        .find(|fix| fix.code == code)
-        .cloned();
+    let fix = doctor_fix(&studio.doctor.fixes, code).cloned();
     if let Some(fix) = fix {
         studio.doctor.fix_busy = true;
         studio.status = Notice::info(studio.locale.tr_args(
@@ -523,6 +527,27 @@ mod tests {
         assert_eq!(suspend_finding(true, Some("0"), true).variant, "opted-out");
         assert_eq!(suspend_finding(true, Some("1"), true).variant, "forced");
         assert_eq!(suspend_finding(true, Some("0"), true).level, Level::Warning);
+    }
+
+    #[test]
+    fn hyperv_hypervisor_finding_resolves_to_its_autofix() {
+        // The preflight blocker's code is the host fix's code: clicking the
+        // finding must find the elevated DISM fix, not the generic notice.
+        let fixes = vec![crate::host_setup::HostFix {
+            code: "hyperv_hypervisor",
+            title: String::from("Microsoft Hyper-V Hypervisor"),
+            detail: String::from("pending"),
+            variant: "pending",
+            params: Vec::new(),
+            command: String::from(
+                "dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-Hypervisor /all /norestart",
+            ),
+            done: false,
+            restart: true,
+        }];
+        let fix = super::doctor_fix(&fixes, "hyperv_hypervisor").expect("autofix resolves");
+        assert!(fix.restart, "enabling the feature needs a restart");
+        assert!(super::doctor_fix(&fixes, "virtualization").is_none());
     }
 
     #[test]

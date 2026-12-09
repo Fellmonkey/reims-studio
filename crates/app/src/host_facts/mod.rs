@@ -7,7 +7,6 @@
 //! PowerShell nine times made a Doctor run take fourteen seconds.
 
 use std::path::Path;
-use std::process::Command;
 
 use reims_core::prelude::{CpuVendor, HostOs};
 use reims_platform::WhpxState;
@@ -19,7 +18,7 @@ mod vulkan;
 mod windows;
 
 use linux::{
-    cpu_vendor_from_proc, filesystem, linux_cpu_counts, linux_screen_resolution,
+    cpu_vendor_from_proc, filesystem, linux_color_depth, linux_cpu_counts, linux_screen_resolution,
     linux_virtualization_enabled,
 };
 use vulkan::{direct_vulkan_probe, vulkan_probe};
@@ -82,8 +81,9 @@ pub struct Facts {
     /// Whether the `Microsoft-Hyper-V-Hypervisor` feature is enabled (the
     /// hypervisor WHPX runs on). Meaningless on other hosts.
     pub hyperv_hypervisor_enabled: bool,
-    /// Color depth of the host screen, in bits per pixel.
-    pub color_depth: u32,
+    /// Color depth of the host screen, in bits per pixel. `None` when no
+    /// probe could read it; Doctor warns instead of assuming 32.
+    pub color_depth: Option<u32>,
     /// Native desktop resolution, when a probe could read it.
     pub screen_resolution: Option<(u32, u32)>,
     /// Logical processors (threads) the VM sizing step can hand out.
@@ -181,6 +181,11 @@ pub fn collect(root: &Path) -> Facts {
         None if linux => linux_screen_resolution(),
         None => None,
     };
+    let color_depth = match win.as_ref() {
+        Some(facts) => facts.color_depth,
+        None if linux => linux_color_depth(),
+        None => None,
+    };
     let (logical_cpus, physical_cpus) = match win.as_ref() {
         Some(facts) => (facts.logical_cpus, facts.physical_cpus),
         None => linux_cpu_counts(),
@@ -203,7 +208,7 @@ pub fn collect(root: &Path) -> Facts {
             || linux_filesystem.unwrap_or_else(|| String::from("unknown")),
             |f| f.filesystem.clone(),
         ),
-        color_depth: win.as_ref().map_or(32, |f| f.color_depth),
+        color_depth,
         screen_resolution,
         logical_cpus,
         physical_cpus,
@@ -317,15 +322,10 @@ fn usb_devices_usable() -> bool {
     !any || udev_rule_present()
 }
 
+/// Bounded probe runner: a wedged tool degrades to "unknown" after
+/// [`crate::output::PROBE_TIMEOUT`] instead of hanging the Doctor.
 pub(super) fn run(program: &str, args: &[&str]) -> Option<String> {
-    let mut command = Command::new(program);
-    command.args(args);
-    crate::output::no_console_window(&mut command);
-    let output = command.output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| crate::output::stdout(&output))
+    crate::output::run_trimmed(program, args)
 }
 
 #[cfg(test)]

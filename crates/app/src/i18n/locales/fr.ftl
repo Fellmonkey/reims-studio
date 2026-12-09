@@ -585,6 +585,9 @@ month-12 = déc.
 fix-whpx-title = Windows Hypervisor Platform
 fix-whpx-done = Déjà activé. Les VM fonctionnent avec WHPX.
 fix-whpx-pending = Windows demandera les droits administrateur ; redémarrez après l'activation.
+fix-hyperv-hypervisor-title = Microsoft Hyper-V Hypervisor
+fix-hyperv-hypervisor-done = Déjà activé. WHPX dispose de son hyperviseur.
+fix-hyperv-hypervisor-pending = Windows demandera les droits administrateur ; redémarrez après l'activation.
 fix-udmabuf-title = Charger le module udmabuf
 fix-udmabuf-detail = La mémoire de l'invité atteint le GPU via /dev/udmabuf ; sans lui, l'invité peut échouer en résolution 4K.
 fix-kvm-title = Ajouter cet utilisateur à kvm
@@ -636,6 +639,14 @@ help-whpx-step-4 = Après le redémarrage, ouvrez Reims Studio et appuyez sur Re
 help-whpx-doc-1 = Microsoft : aperçu de l'API WHPX
 help-whpx-doc-2 = Microsoft : activer Hyper-V
 help-whpx-doc-3 = install.ps1 du projet d'origine (référence)
+help-hyperv-hypervisor-title = Activer Microsoft Hyper-V Hypervisor
+help-hyperv-hypervisor-description = WHPX s'exécute sur l'hyperviseur Microsoft Hyper-V Hypervisor lui-même, donc Windows Hypervisor Platform seul ne suffit pas. Le lanceur peut activer les deux, mais Windows demandera les droits administrateur et un redémarrage sera nécessaire.
+help-hyperv-hypervisor-step-1 = Appuyez sur Appliquer le correctif sous ce constat.
+help-hyperv-hypervisor-step-2 = Confirmez l'invite administrateur Windows (UAC). Reims Studio n'élève jamais les privilèges en silence.
+help-hyperv-hypervisor-step-3 = Quand le lanceur propose Redémarrer l'ordinateur, cliquez deux fois pour confirmer, ou redémarrez Windows vous-même.
+help-hyperv-hypervisor-step-4 = Après le redémarrage, ouvrez Reims Studio et appuyez sur Relancer les vérifications.
+help-hyperv-hypervisor-doc-1 = Microsoft : aperçu de l'API WHPX
+help-hyperv-hypervisor-doc-2 = Microsoft : activer Hyper-V
 help-vulkan-title = Installer un pilote GPU compatible Vulkan
 help-vulkan-description = L'invité génère l'image grâce au pilote Vulkan de votre GPU. Sans lui, la VM n'a rien avec quoi dessiner.
 help-vulkan-step-1 = Installez le pilote le plus récent de NVIDIA, AMD ou Intel pour votre GPU.
@@ -1150,6 +1161,7 @@ act-boot-catalog-unavailable-log = catalogue local indisponible : { $error }
 act-boot-catalog-loaded = Catalogue local de moteurs chargé.
 act-boot-no-catalog = Aucun catalogue local pour l'instant. Choisissez un moteur à télécharger.
 act-boot-language-log = langue : { $tag } (système : { $system })
+act-boot-pipe-unavailable-log = pipe mono-instance indisponible : canal de transfert non lié (les commandes s'exécutent toujours directement)
 
 # --- Progress detail ---
 

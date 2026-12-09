@@ -112,7 +112,9 @@ pub(crate) fn start_install_engine(studio: &mut Studio, engine: EngineRelease) -
             })
             .await
             {
-                Ok(result) => result,
+                // `EngineInstalled` still carries `String`: `AppError` is not
+                // `Clone`, so it cannot satisfy `Message`'s derive yet.
+                Ok(result) => result.map_err(|error| error.to_string()),
                 Err(error) => Err(format!("install task failed: {error}")),
             };
             (engine_id, result)
@@ -123,23 +125,26 @@ pub(crate) fn start_install_engine(studio: &mut Studio, engine: EngineRelease) -
 
 /// Opens a URL in the host's default browser.
 pub(crate) fn open_url(url: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    let result = Command::new("explorer.exe").arg(url).spawn();
-    #[cfg(target_os = "linux")]
-    let result = open_on_linux(url, true);
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let result = Command::new("open").arg(url).spawn();
-    result.map(|_| ()).map_err(|error| error.to_string())
+    open_target(url, true)
 }
 
 /// Opens a folder in the host's file manager.
 pub(crate) fn open_path(path: &str) -> Result<(), String> {
+    open_target(path, false)
+}
+
+/// The one opener dispatch behind [`open_url`]/[`open_path`]: `url` only
+/// widens the Linux candidate list (a browser cannot open a folder);
+/// Windows (`explorer.exe`) and macOS (`open`) take either target.
+fn open_target(target: &str, url: bool) -> Result<(), String> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = url;
     #[cfg(windows)]
-    let result = Command::new("explorer.exe").arg(path).spawn();
+    let result = Command::new("explorer.exe").arg(target).spawn();
     #[cfg(target_os = "linux")]
-    let result = open_on_linux(path, false);
+    let result = open_on_linux(target, url);
     #[cfg(not(any(windows, target_os = "linux")))]
-    let result = Command::new("open").arg(path).spawn();
+    let result = Command::new("open").arg(target).spawn();
     result.map(|_| ()).map_err(|error| error.to_string())
 }
 
@@ -162,7 +167,7 @@ fn linux_open_candidates(url: bool) -> &'static [(&'static str, &'static [&'stat
 fn open_on_linux(target: &str, url: bool) -> std::io::Result<()> {
     let candidates = linux_open_candidates(url);
     for (program, leading) in candidates {
-        if !crate::host_setup::which(program) {
+        if reims_platform::find_executable(&[program]).is_none() {
             continue;
         }
         return Command::new(program)

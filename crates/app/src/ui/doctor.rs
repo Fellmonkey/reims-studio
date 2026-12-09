@@ -152,7 +152,7 @@ fn group(report: &PreflightReport) -> Vec<AreaGroup<'_>> {
 /// code/variant/params when the bundle has that key, otherwise the
 /// platform's English rendering (the fallback for untranslated checks).
 pub(crate) fn localized_message(finding: &Finding, tr: &crate::i18n::Translator) -> String {
-    let slug = finding.code.replace(['.', ' '], "-");
+    let slug = finding.code.replace(['.', ' ', '_'], "-");
     let key = if finding.variant.is_empty() {
         let level = match finding.level {
             Level::Ok => "ok",
@@ -182,7 +182,7 @@ pub(crate) fn localized_fix_title(
     fix: &crate::host_setup::HostFix,
     tr: &crate::i18n::Translator,
 ) -> String {
-    let slug = fix.code.replace(['.', ' '], "-");
+    let slug = fix.code.replace(['.', ' ', '_'], "-");
     let key = format!("fix-{slug}-title");
     if tr.has(&key) {
         tr.format(&key)
@@ -197,7 +197,7 @@ pub(crate) fn localized_fix_detail(
     fix: &crate::host_setup::HostFix,
     tr: &crate::i18n::Translator,
 ) -> String {
-    let slug = fix.code.replace(['.', ' '], "-");
+    let slug = fix.code.replace(['.', ' ', '_'], "-");
     let key = if fix.variant.is_empty() {
         format!("fix-{slug}-detail")
     } else {
@@ -249,19 +249,10 @@ fn summary<'a>(
     passed: usize,
     total: usize,
 ) -> Ui<'a> {
-    let count = |key: &str, value: usize| {
-        tr.format_args(
-            key,
-            Some(&crate::i18n::make_args([(
-                "count",
-                crate::i18n::num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
-            )])),
-        )
-    };
     let badges: Vec<Ui<'a>> = vec![
-        t::badge(count("doctor-blockers", blockers), Tone::Error),
-        t::badge(count("doctor-warnings", warnings), Tone::Warning),
-        t::badge(count("doctor-passed", passed), Tone::Success),
+        t::badge(tr.format_count("doctor-blockers", blockers), Tone::Error),
+        t::badge(tr.format_count("doctor-warnings", warnings), Tone::Warning),
+        t::badge(tr.format_count("doctor-passed", passed), Tone::Success),
     ];
     let badges_row: Ui<'a> = row(badges).spacing(layout::GAP_SM).into();
     column![
@@ -294,10 +285,11 @@ fn status_bar<'a>(
         if value == 0 {
             return container(text("")).into();
         }
-        #[allow(
+        #[expect(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
-            reason = "a status bar resolves about a thousand positions"
+            clippy::cast_sign_loss,
+            reason = "counts come from report.findings with total = findings.len() (only called when total > 0), so value/total is in 0..=1 and the portion fits u16"
         )]
         let portion = ((value as f64 / total as f64) * 1000.0).round() as u16;
         container(text(""))
@@ -340,17 +332,11 @@ fn area_section<'a>(
     action: &impl Fn(&Finding) -> Option<Ui<'a>>,
 ) -> Ui<'a> {
     let header = |expanded: bool| area_header(theme, tr, group, expanded);
-    let count = |key: &str, value: usize| {
-        tr.format_args(
-            key,
-            Some(&crate::i18n::make_args([(
-                "count",
-                crate::i18n::num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
-            )])),
-        )
-    };
     let content: Ui<'a> = if group.problems.is_empty() {
-        t::muted(theme, count("doctor-area-all-passed", group.passed))
+        t::muted(
+            theme,
+            tr.format_count("doctor-area-all-passed", group.passed),
+        )
     } else {
         let rows: Vec<Ui<'a>> = group
             .problems
@@ -370,7 +356,7 @@ fn area_section<'a>(
         if group.passed > 0 {
             items.push(t::muted(
                 theme,
-                count("doctor-area-more-passed", group.passed),
+                tr.format_count("doctor-area-more-passed", group.passed),
             ));
         }
         column(items).spacing(layout::GAP_XS).into()
@@ -391,21 +377,18 @@ fn area_header<'a, 'g>(
         // Never the title: the title is rendered right next to the glyph.
         None => text("•").size(15.0).into(),
     };
-    let count = |key: &str, value: usize| {
-        tr.format_args(
-            key,
-            Some(&crate::i18n::make_args([(
-                "count",
-                crate::i18n::num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
-            )])),
-        )
-    };
     let status: Ui<'a> = if group.blockers() > 0 {
-        t::badge(count("doctor-blockers", group.blockers()), Tone::Error)
+        t::badge(
+            tr.format_count("doctor-blockers", group.blockers()),
+            Tone::Error,
+        )
     } else if group.warnings() > 0 {
-        t::badge(count("doctor-warnings", group.warnings()), Tone::Warning)
+        t::badge(
+            tr.format_count("doctor-warnings", group.warnings()),
+            Tone::Warning,
+        )
     } else {
-        t::muted(theme, count("doctor-passed", group.passed))
+        t::muted(theme, tr.format_count("doctor-passed", group.passed))
     };
     let chevron: Ui<'a> = match Icon::from_name(if expanded {
         "chevron-down"
@@ -501,6 +484,40 @@ mod tests {
         assert_eq!(groups[0].area, Area::Linux);
         assert_eq!(groups[1].area, Area::Audio);
         assert_eq!(groups[2].area, Area::Host);
+    }
+
+    #[test]
+    fn underscore_codes_resolve_to_hyphenated_bundle_keys() {
+        // Bundle keys are hyphenated (`fix-hyperv-hypervisor-title`, like
+        // `finding-hyperv-hypervisor-blocker`); the underscore in a code
+        // must slug to a hyphen or the localization silently never hits.
+        let fix = crate::host_setup::HostFix {
+            code: "hyperv_hypervisor",
+            title: String::from("English fallback title"),
+            detail: String::from("English fallback detail"),
+            variant: "pending",
+            params: Vec::new(),
+            command: String::from("dism"),
+            done: false,
+            restart: true,
+        };
+        let english = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        assert_eq!(
+            crate::ui::doctor::localized_fix_title(&fix, &english),
+            "Microsoft Hyper-V Hypervisor"
+        );
+        let russian = crate::i18n::Translator::new(crate::i18n::Locale::RUSSIAN);
+        assert_ne!(
+            crate::ui::doctor::localized_fix_detail(&fix, &russian),
+            "English fallback detail",
+            "pending detail must render from the ru bundle"
+        );
+        let finding = finding("hyperv_hypervisor", Level::Blocker);
+        assert!(
+            crate::ui::doctor::localized_message(&finding, &english).contains("dism /online"),
+            "finding-hyperv-hypervisor-blocker must resolve"
+        );
+        assert_eq!(Area::of("hyperv_hypervisor"), Area::Windows);
     }
 
     #[test]

@@ -26,11 +26,15 @@ fn vulkan_loader_present() -> bool {
         // Multiarch library dirs (Debian/Ubuntu put the loader in
         // `lib/<triplet>/`, which dlopen finds but a bare `/usr/lib` check
         // misses): x86_64 and aarch64 variants alongside the generic paths.
+        // NixOS has no FHS /usr/lib; the loader lives in the opengl-driver
+        // profile instead. This list is loader .so.1 files only — the
+        // matching NixOS ICD dir is enumerated in gpu_probe::icd_files.
         [
             "/usr/lib/libvulkan.so.1",
             "/usr/lib64/libvulkan.so.1",
             "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
             "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+            "/run/opengl-driver/lib/libvulkan.so.1",
         ]
         .iter()
         .any(|path| Path::new(path).is_file())

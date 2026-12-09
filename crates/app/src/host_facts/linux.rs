@@ -194,6 +194,29 @@ pub(super) fn linux_screen_resolution() -> Option<(u32, u32)> {
     parse_xrandr_current(&output)
 }
 
+/// Reads the root window's color depth from `xdpyinfo`, but only when a
+/// `DISPLAY` is set (an X11 session to ask); otherwise the depth stays
+/// unknown instead of being invented.
+pub(super) fn linux_color_depth() -> Option<u32> {
+    std::env::var_os("DISPLAY")?;
+    let output = run("xdpyinfo", &[])?;
+    parse_xdpyinfo_depth(&output)
+}
+
+/// Parses "<n> bits per color plane" after `depth of root window:` in
+/// `xdpyinfo` output. Depths outside the plausible display range
+/// (8..=48 bits per pixel) stay unknown.
+fn parse_xdpyinfo_depth(output: &str) -> Option<u32> {
+    for line in output.lines() {
+        let Some(rest) = line.split("depth of root window:").nth(1) else {
+            continue;
+        };
+        let depth = rest.split_whitespace().next()?.parse::<u32>().ok()?;
+        return (8..=48).contains(&depth).then_some(depth);
+    }
+    None
+}
+
 /// Parses the `current W x H` marker from `xrandr --query` output.
 fn parse_xrandr_current(output: &str) -> Option<(u32, u32)> {
     for line in output.lines() {
@@ -215,6 +238,7 @@ mod tests {
     use crate::host_facts::linux::parse_cpu_counts;
     use crate::host_facts::linux::parse_cpu_flags;
     use crate::host_facts::linux::parse_mounts;
+    use crate::host_facts::linux::parse_xdpyinfo_depth;
     use crate::host_facts::linux::parse_xrandr_current;
     use reims_core::prelude::CpuVendor;
     use std::path::Path;
@@ -279,6 +303,53 @@ tmpfs /run tmpfs rw 0 0
         assert_eq!(parse_xrandr_current("no current line here"), None);
         assert_eq!(parse_xrandr_current("current garbage x y"), None);
         assert_eq!(parse_xrandr_current(""), None);
+    }
+
+    #[test]
+    fn xdpyinfo_root_window_depth_parses_and_rejects_garbage() {
+        let typical = "\
+screen #0:
+  dimensions:    2560x1440 pixels (677x381 millimeters)
+  depths (2):    24, 32
+  depth of root window:    24 bits per color plane
+";
+        assert_eq!(parse_xdpyinfo_depth(typical), Some(24));
+        assert_eq!(
+            parse_xdpyinfo_depth("  depth of root window:    32 bits per color plane\n"),
+            Some(32)
+        );
+        // Boundaries of the plausible range are accepted.
+        assert_eq!(
+            parse_xdpyinfo_depth("depth of root window: 8 bits per color plane"),
+            Some(8)
+        );
+        assert_eq!(
+            parse_xdpyinfo_depth("depth of root window: 48 bits per color plane"),
+            Some(48)
+        );
+        // Garbage, empty, missing line and out-of-range depths stay unknown.
+        assert_eq!(parse_xdpyinfo_depth("garbage\nno marker here\n"), None);
+        assert_eq!(parse_xdpyinfo_depth(""), None);
+        assert_eq!(
+            parse_xdpyinfo_depth("depth of root window: soon bits per color plane"),
+            None
+        );
+        assert_eq!(
+            parse_xdpyinfo_depth("depth of root window: 0 bits per color plane"),
+            None
+        );
+        assert_eq!(
+            parse_xdpyinfo_depth("depth of root window: 7 bits per color plane"),
+            None
+        );
+        assert_eq!(
+            parse_xdpyinfo_depth("depth of root window: 49 bits per color plane"),
+            None
+        );
+        assert_eq!(
+            parse_xdpyinfo_depth("depth of root window: 999 bits per color plane"),
+            None
+        );
     }
 
     #[test]

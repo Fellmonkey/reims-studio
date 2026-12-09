@@ -91,6 +91,27 @@ pub(crate) const HELP: &[HelpEntry] = &[
         ],
     },
     HelpEntry {
+        code: Some("hyperv_hypervisor"),
+        title_key: "help-hyperv-hypervisor-title",
+        description_key: "help-hyperv-hypervisor-description",
+        steps: &[
+            "help-hyperv-hypervisor-step-1",
+            "help-hyperv-hypervisor-step-2",
+            "help-hyperv-hypervisor-step-3",
+            "help-hyperv-hypervisor-step-4",
+        ],
+        docs: &[
+            (
+                "help-hyperv-hypervisor-doc-1",
+                "https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform",
+            ),
+            (
+                "help-hyperv-hypervisor-doc-2",
+                "https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/quick-start/enable-hyper-v",
+            ),
+        ],
+    },
+    HelpEntry {
         code: Some("vulkan"),
         title_key: "help-vulkan-title",
         description_key: "help-vulkan-description",

@@ -175,8 +175,12 @@ pub(crate) fn init_tray(items: &[TrayItem]) -> bool {
 }
 
 /// Replaces the tray menu with `items` (a no-op without a tray).
-pub(crate) fn rebuild_tray(items: &[TrayItem]) {
-    platform::rebuild(items);
+/// Returns whether the platform menu now holds `items`; on failure the
+/// previous menu stays in place, so a caller can retry instead of
+/// advancing its rebuild signature past a menu that never landed.
+/// Silent like [`init_tray`]: the tray exposes no log channel.
+pub(crate) fn rebuild_tray(items: &[TrayItem]) -> bool {
+    platform::rebuild(items)
 }
 
 /// Drains pending tray interactions without blocking (non-empty only
@@ -237,26 +241,27 @@ mod platform {
         static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
     }
 
-    /// Builds a fresh muda menu for the model items.
-    fn build_menu(items: &[TrayItem]) -> muda::Menu {
+    /// Builds a fresh muda menu for the model items, or `None` when the
+    /// shell rejects an item: a partial menu (e.g. one missing Quit) is
+    /// never shown, mirroring [`init`]'s all-or-nothing icon/build.
+    fn build_menu(items: &[TrayItem]) -> Option<muda::Menu> {
         let menu = muda::Menu::new();
         for item in items {
-            match item {
+            let appended = match item {
                 TrayItem::Open { label } => {
-                    let _ = menu.append(&muda::MenuItem::with_id(ID_OPEN, label, true, None));
+                    menu.append(&muda::MenuItem::with_id(ID_OPEN, label, true, None))
                 }
                 TrayItem::VmAction { label, enabled, .. } => {
-                    let _ = menu.append(&muda::MenuItem::with_id(ID_VM, label, *enabled, None));
+                    menu.append(&muda::MenuItem::with_id(ID_VM, label, *enabled, None))
                 }
-                TrayItem::Separator => {
-                    let _ = menu.append(&muda::PredefinedMenuItem::separator());
-                }
+                TrayItem::Separator => menu.append(&muda::PredefinedMenuItem::separator()),
                 TrayItem::Quit { label } => {
-                    let _ = menu.append(&muda::MenuItem::with_id(ID_QUIT, label, true, None));
+                    menu.append(&muda::MenuItem::with_id(ID_QUIT, label, true, None))
                 }
-            }
+            };
+            appended.ok()?;
         }
-        menu
+        Some(menu)
     }
 
     /// Creates the tray icon; `false` when the icon render or the shell
@@ -275,9 +280,12 @@ mod platform {
             else {
                 return false;
             };
+            let Some(menu) = build_menu(items) else {
+                return false;
+            };
             let built = TrayIconBuilder::new()
                 .with_id("reims-studio")
-                .with_menu(Box::new(build_menu(items)))
+                .with_menu(Box::new(menu))
                 .with_icon(icon)
                 .with_tooltip("Reims Studio")
                 // Left-click opens the window (polled below); right-click
@@ -295,12 +303,20 @@ mod platform {
     }
 
     /// Replaces the tray menu with a fresh muda menu for `items`.
-    pub(super) fn rebuild(items: &[TrayItem]) {
+    /// `false` (no tray, or the shell rejected an item) keeps the
+    /// previous menu in place.
+    pub(super) fn rebuild(items: &[TrayItem]) -> bool {
         TRAY.with(|slot| {
-            if let Some(tray) = slot.borrow().as_ref() {
-                tray.set_menu(Some(Box::new(build_menu(items))));
-            }
-        });
+            let slot = slot.borrow();
+            let Some(tray) = slot.as_ref() else {
+                return false;
+            };
+            let Some(menu) = build_menu(items) else {
+                return false;
+            };
+            tray.set_menu(Some(Box::new(menu)));
+            true
+        })
     }
 
     /// Drains queued muda menu events and tray-icon click events.
@@ -383,8 +399,8 @@ mod platform {
             pixel.rotate_right(1);
         }
         Some(ksni::Icon {
-            width: TRAY_ICON_SIZE as i32,
-            height: TRAY_ICON_SIZE as i32,
+            width: i32::try_from(TRAY_ICON_SIZE).unwrap_or(i32::MAX),
+            height: i32::try_from(TRAY_ICON_SIZE).unwrap_or(i32::MAX),
             data,
         })
     }
@@ -472,16 +488,19 @@ mod platform {
     }
 
     /// Pushes the new menu model into the running ksni service.
-    pub(super) fn rebuild(items: &[TrayItem]) {
+    /// `false` (no service, or the update failed) keeps the old model.
+    pub(super) fn rebuild(items: &[TrayItem]) -> bool {
         STATE.with(|slot| {
             let slot = slot.borrow();
-            if let Some(state) = slot.as_ref() {
-                let items = items.to_vec();
-                let _ = state
-                    .handle
-                    .update(|tray: &mut LinuxTray| tray.items = items);
-            }
-        });
+            let Some(state) = slot.as_ref() else {
+                return false;
+            };
+            let items = items.to_vec();
+            state
+                .handle
+                .update(|tray: &mut LinuxTray| tray.items = items)
+                .is_some()
+        })
     }
 
     /// Drains interactions queued by ksni callbacks.
@@ -510,7 +529,9 @@ mod platform {
     }
 
     /// No tray to rebuild.
-    pub(super) fn rebuild(_items: &[TrayItem]) {}
+    pub(super) fn rebuild(_items: &[TrayItem]) -> bool {
+        false
+    }
 
     /// No tray events on this platform.
     pub(super) fn poll_events() -> Vec<TrayEvent> {

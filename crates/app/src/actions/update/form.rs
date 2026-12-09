@@ -118,8 +118,21 @@ fn pick_installer_image(studio: &mut Studio) {
             &["dmg", "img", "raw", "qcow2", "iso", "vhd", "vhdx"],
         )
         .pick_file();
-    if let Some(path) = picked {
-        studio.installer.source = path.display().to_string();
+    match picked {
+        Some(path) => studio.installer.source = path.display().to_string(),
+        None => {
+            // On Linux without an xdg-desktop-portal/zenity/kdialog
+            // backend, `rfd` returns None without ever showing a dialog,
+            // indistinguishable from Cancel — Browse would look dead.
+            // Say so and point at the typeable path field instead (the
+            // existing `cfg-custom-note` text already describes it).
+            #[cfg(target_os = "linux")]
+            {
+                let text = studio.locale.tr("cfg-custom-note");
+                studio.status = Notice::warning(text.clone());
+                studio.push_log(text);
+            }
+        }
     }
 }
 

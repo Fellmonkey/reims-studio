@@ -357,11 +357,45 @@ impl Translator {
         }
         key.to_owned()
     }
+
+    /// Formats `key` with a `{ $count }` number argument — the one
+    /// spelling every count, badge and verdict site used to hand-roll
+    /// through [`make_args`]/[`num_arg`].
+    #[must_use]
+    pub fn format_count(&self, key: &str, value: usize) -> String {
+        self.format_args(
+            key,
+            Some(&make_args([(
+                "count",
+                num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
+            )])),
+        )
+    }
+
+    /// Formats `key` with an `{ $error }` argument taken from anything
+    /// displayable (transport, I/O and parse failures on worker threads),
+    /// so call sites pass the error itself instead of pre-stringifying it.
+    #[must_use]
+    pub fn format_error(&self, key: &str, error: impl std::fmt::Display) -> String {
+        self.format_args(
+            key,
+            Some(&make_args([("error", owned_arg(error.to_string()))])),
+        )
+    }
+
+    /// [`format_error`](Self::format_error) wrapped as
+    /// [`crate::AppError::Task`], for fallible helpers returning
+    /// `AppResult` whose failures are background-task failures.
+    pub(crate) fn task_error(&self, key: &str, error: impl std::fmt::Display) -> crate::AppError {
+        crate::AppError::Task(self.format_error(key, error))
+    }
 }
 
 /// One parsed bundle. A malformed embedded source yields an empty bundle
 /// (keys render as their names, English fallback covers the rest) rather
-/// than a startup panic; the completeness test fails first in CI.
+/// than a startup panic; load errors are `debug_assert!`ed so tests and
+/// CI fail loudly on a broken bundle while a release build degrades to
+/// the fallback instead of bricking startup.
 fn bundle_for(locale: Locale) -> FluentBundle<FluentResource> {
     let tag = locale.tag();
     let langid: LanguageIdentifier = tag.parse().unwrap_or_default();
@@ -369,8 +403,24 @@ fn bundle_for(locale: Locale) -> FluentBundle<FluentResource> {
     // No FSI/PDI isolating marks: iced layout and the status-line
     // truncation count visible characters, invisible marks would lie.
     bundle.set_use_isolating(false);
-    if let Ok(resource) = FluentResource::try_new(locale.info().source.to_owned()) {
-        let _ = bundle.add_resource(resource);
+    match FluentResource::try_new(locale.info().source.to_owned()) {
+        Ok(resource) => {
+            if let Err(errors) = bundle.add_resource(resource) {
+                // Not swallowed silently: a shipped bundle that fails to
+                // load must fail tests/CI, even though release builds
+                // keep the graceful per-key English fallback.
+                debug_assert!(
+                    errors.is_empty(),
+                    "locale {tag}: embedded bundle failed to load: {errors:?}"
+                );
+            }
+        }
+        Err((_resource, errors)) => {
+            debug_assert!(
+                errors.is_empty(),
+                "locale {tag}: embedded bundle failed to parse: {errors:?}"
+            );
+        }
     }
     bundle
 }
@@ -527,6 +577,36 @@ mod tests {
         assert_eq!(one(&arabic, 4), "٤ عوائق");
         assert_eq!(one(&arabic, 15), "١٥ عائقًا");
         assert_eq!(one(&arabic, 200), "٢٠٠ عائق");
+    }
+
+    #[test]
+    fn count_error_and_task_helpers_match_the_format_args_spellings() {
+        let english = Translator::new(Locale::ENGLISH);
+        // format_count is exactly the old hand-rolled count closure.
+        assert_eq!(english.format_count("doctor-blockers", 1), "1 blocker");
+        assert_eq!(
+            english.format_count("doctor-blockers", 5),
+            english.format_args("doctor-blockers", Some(&make_args([("count", num_arg(5))])),)
+        );
+        // format_error renders any Display error under `{ $error }`.
+        assert_eq!(
+            english.format_error("vm-invalid-ram", "bogus"),
+            english.format_args(
+                "vm-invalid-ram",
+                Some(&make_args([("error", owned_arg(String::from("bogus")))])),
+            )
+        );
+        assert_eq!(
+            english.format_error("vm-invalid-ram", "bogus"),
+            "invalid RAM: bogus"
+        );
+        // task_error wraps the same rendering as an AppError::Task.
+        let task = english.task_error("vm-kexts-list", "nope");
+        assert!(matches!(task, crate::AppError::Task(_)), "{task:?}");
+        assert_eq!(
+            task.to_string(),
+            english.format_error("vm-kexts-list", "nope")
+        );
     }
 
     #[test]

@@ -653,6 +653,9 @@ month-12 = ديس
 fix-whpx-title = Windows Hypervisor Platform
 fix-whpx-done = مفعّل بالفعل. تعمل الأجهزة الظاهرية بـ WHPX.
 fix-whpx-pending = سيطلب Windows حقوق المسؤول؛ أعد التشغيل بعد التفعيل.
+fix-hyperv-hypervisor-title = Microsoft Hyper-V Hypervisor
+fix-hyperv-hypervisor-done = مفعّل بالفعل. يعمل WHPX على Hypervisor الخاص به.
+fix-hyperv-hypervisor-pending = سيطلب Windows حقوق المسؤول؛ أعد التشغيل بعد التفعيل.
 fix-udmabuf-title = تحميل وحدة udmabuf
 fix-udmabuf-detail = تصل ذاكرة نظام الضيف إلى وحدة GPU عبر /dev/udmabuf؛ وبدون هذا الجهاز قد يتعطل نظام الضيف عند دقة 4K.
 fix-kvm-title = إضافة هذا المستخدم إلى kvm
@@ -704,6 +707,14 @@ help-whpx-step-4 = بعد إعادة التشغيل، افتح Reims Studio وا
 help-whpx-doc-1 = Microsoft: نظرة عامة على WHPX API
 help-whpx-doc-2 = Microsoft: تفعيل Hyper-V
 help-whpx-doc-3 = install.ps1 من المشروع الأصلي (مرجع)
+help-hyperv-hypervisor-title = تفعيل Microsoft Hyper-V Hypervisor
+help-hyperv-hypervisor-description = يعمل WHPX على مشرّف Microsoft Hyper-V Hypervisor نفسه، لذا لا يكفي Windows Hypervisor Platform وحده. يستطيع البرنامج تفعيل الاثنين، لكن Windows سيطلب حقوق المسؤول وستلزم إعادة التشغيل.
+help-hyperv-hypervisor-step-1 = اضغط «تطبيق الإصلاح» تحت هذه المشكلة.
+help-hyperv-hypervisor-step-2 = أكّد طلب صلاحيات مسؤول Windows (UAC). لا يرفع Reims Studio صلاحياته بصمت أبدًا.
+help-hyperv-hypervisor-step-3 = عندما يعرض البرنامج «إعادة تشغيل الجهاز»، انقر مرتين للتأكيد، أو أعد تشغيل Windows بنفسك.
+help-hyperv-hypervisor-step-4 = بعد إعادة التشغيل، افتح Reims Studio واضغط «إعادة تشغيل الفحوصات».
+help-hyperv-hypervisor-doc-1 = Microsoft: نظرة عامة على WHPX API
+help-hyperv-hypervisor-doc-2 = Microsoft: تفعيل Hyper-V
 help-vulkan-title = تثبيت برنامج تشغيل وحدة GPU يدعم Vulkan
 help-vulkan-description = يُنشئ نظام الضيف الصورة عبر برنامج تشغيل Vulkan لوحدة GPU الخاصة بك. وبدونه لا يجد الجهاز الظاهري ما يرسم به.
 help-vulkan-step-1 = ثبّت أحدث برنامج تشغيل من NVIDIA أو AMD أو Intel لوحدة GPU الخاصة بك.
@@ -1240,6 +1251,7 @@ act-boot-catalog-unavailable-log = الكتالوج المحلي غير متاح
 act-boot-catalog-loaded = حُمّل كتالوج المحركات المحلي.
 act-boot-no-catalog = لا يوجد كتالوج محلي بعد. اختر محركًا للتنزيل.
 act-boot-language-log = اللغة: { $tag } (النظام: { $system })
+act-boot-pipe-unavailable-log = أنبوب النسخة المفردة غير متاح: قناة التسليم غير مرتبطة (تستمر الأوامر في العمل مباشرة)
 
 # --- Progress detail ---
 

@@ -585,6 +585,9 @@ month-12 = Dez.
 fix-whpx-title = Windows Hypervisor Platform
 fix-whpx-done = Bereits aktiviert. VMs arbeiten mit WHPX.
 fix-whpx-pending = Windows fragt nach Administratorrechten; nach dem Aktivieren neu starten.
+fix-hyperv-hypervisor-title = Microsoft Hyper-V Hypervisor
+fix-hyperv-hypervisor-done = Bereits aktiviert. WHPX verfügt über seinen Hypervisor.
+fix-hyperv-hypervisor-pending = Windows fragt nach Administratorrechten; nach dem Aktivieren neu starten.
 fix-udmabuf-title = Modul udmabuf laden
 fix-udmabuf-detail = Der Speicher des Gasts erreicht die GPU über /dev/udmabuf; ohne ihn kann der Gast mit 4K nicht ordnungsgemäß arbeiten.
 fix-kvm-title = Diesen Benutzer zu kvm hinzufügen
@@ -636,6 +639,14 @@ help-whpx-step-4 = Öffnen Sie nach dem Neustart Reims Studio und drücken Sie �
 help-whpx-doc-1 = Microsoft: WHPX-API-Übersicht
 help-whpx-doc-2 = Microsoft: Hyper-V aktivieren
 help-whpx-doc-3 = install.ps1 des Quellprojekts (Referenz)
+help-hyperv-hypervisor-title = Microsoft Hyper-V Hypervisor aktivieren
+help-hyperv-hypervisor-description = WHPX läuft auf dem Microsoft Hyper-V Hypervisor selbst, daher reicht Windows Hypervisor Platform allein nicht aus. Das Programm kann beide aktivieren, aber Windows fragt nach Administratorrechten und ein Neustart ist nötig.
+help-hyperv-hypervisor-step-1 = Drücken Sie „Korrektur anwenden“ unter diesem Befund.
+help-hyperv-hypervisor-step-2 = Bestätigen Sie die Windows-Administratoraufforderung (UAC). Reims Studio fordert niemals still Administratorrechte an.
+help-hyperv-hypervisor-step-3 = Wenn das Programm „PC neu starten“ anbietet, klicken Sie zweimal zur Bestätigung, oder starten Sie Windows selbst neu.
+help-hyperv-hypervisor-step-4 = Öffnen Sie nach dem Neustart Reims Studio und drücken Sie „Prüfungen erneut ausführen“.
+help-hyperv-hypervisor-doc-1 = Microsoft: WHPX-API-Übersicht
+help-hyperv-hypervisor-doc-2 = Microsoft: Hyper-V aktivieren
 help-vulkan-title = Vulkanfähigen GPU-Treiber installieren
 help-vulkan-description = Der Gast erzeugt das Bild über den Vulkan-Treiber Ihrer GPU. Ohne ihn hat die VM nichts, womit sie zeichnen kann.
 help-vulkan-step-1 = Installieren Sie den neuesten Treiber von NVIDIA, AMD oder Intel für Ihre GPU.
@@ -1150,6 +1161,7 @@ act-boot-catalog-unavailable-log = lokaler Katalog nicht verfügbar: { $error }
 act-boot-catalog-loaded = Lokaler Engine-Katalog geladen.
 act-boot-no-catalog = Noch kein lokaler Katalog. Wählen Sie eine Engine aus, um sie herunterzuladen.
 act-boot-language-log = Sprache: { $tag } (System: { $system })
+act-boot-pipe-unavailable-log = Einzelinstanz-Pipe nicht verfügbar: Übergabekanal nicht gebunden (Befehle werden weiterhin direkt ausgeführt)
 
 # --- Progress detail ---
 

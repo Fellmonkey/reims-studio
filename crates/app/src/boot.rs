@@ -263,9 +263,15 @@ pub(crate) fn boot() -> (Studio, Task<Message>) {
     }
     // Single-instance pipe: `--cli` invocations and second GUI launches
     // hand off to this instance instead of competing with it. A bind
-    // failure just means no handoff channel (commands still run direct).
+    // failure just means no handoff channel: `--cli` commands still run
+    // direct, focus requests never arrive, and a second launch that
+    // slips past the `run` check opens its own window. Degraded but
+    // functional everywhere, so it is logged (like the catalog failure
+    // in `boot_from`) instead of shown as a status notice.
     let pipe_root = studio.portable_root.clone();
-    let _ = pipe_server::serve(pipe_root, studio.tray.pipe_focus.clone());
+    if !pipe_server::serve(pipe_root, studio.tray.pipe_focus.clone()) {
+        studio.push_log(studio.locale.tr("act-boot-pipe-unavailable-log"));
+    }
     // Host checks run on every launch, off the UI thread. The window opens
     // immediately; the settings card reports progress and the result.
     let doctor = if studio.stage == Stage::Dashboard {

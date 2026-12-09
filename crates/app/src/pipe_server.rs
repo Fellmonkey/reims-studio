@@ -132,188 +132,17 @@ mod platform {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
-    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+    use std::sync::Arc;
     use std::time::Instant;
 
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_PIPE_CONNECTED, FALSE,
-        INVALID_HANDLE_VALUE,
-    };
+    use windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED;
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
-    use windows_sys::Win32::System::IO::CancelSynchronousIo;
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
         PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
 
-    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-        crate::qmp::lock_unpoisoned(mutex)
-    }
-
-    /// Who currently owns the idle-read race: handler, watchdog, or neither.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum IdleWatch {
-        Pending,
-        Completed,
-        TimedOut,
-    }
-
-    /// Owned duplicated thread handle: dropping it closes the handle, so
-    /// whichever side `take()`s it out of the state slot is the only
-    /// closer.
-    struct DuplicatedThreadHandle(usize);
-
-    impl Drop for DuplicatedThreadHandle {
-        fn drop(&mut self) {
-            // SAFETY: this wrapper is the sole owner of the duplicated
-            // handle (see `IdleReadGuard::install`); it is closed once here.
-            unsafe { CloseHandle(self.0 as _) };
-        }
-    }
-
-    struct IdleState {
-        watch: IdleWatch,
-        handle: Option<DuplicatedThreadHandle>,
-    }
-
-    /// Interrupts a handler blocked indefinitely in its synchronous pipe
-    /// read. Synchronous (`PIPE_WAIT`) pipe handles have no read-timeout
-    /// API, so [`IdleReadGuard::install`] duplicates the handler thread's
-    /// own handle into one mutex-owned state machine and spawns a
-    /// watchdog against a deadline computed *before* the spawn: if the
-    /// read has not finished by then, the watchdog claims `TimedOut`
-    /// under the same mutex, takes the handle, calls
-    /// `CancelSynchronousIo` on it (interrupting the pending read), and
-    /// closes it outside the lock. The handler's `disarm()` claims
-    /// `Completed` exactly once and reports whether it won; if the
-    /// timeout claimed first, the handler aborts without processing.
-    ///
-    /// Ownership: the duplicated handle lives in the single
-    /// `Mutex<IdleState>` slot; whoever `take()`s it under the mutex is
-    /// the only closer — the watchdog on timeout, the handler otherwise
-    /// — so it is closed exactly once and never used after close.
-    /// Closing a duplicated thread handle does not affect the handler
-    /// thread itself (its pseudo-handle is never closed).
-    struct IdleReadGuard {
-        state: Arc<(Mutex<IdleState>, Condvar)>,
-    }
-
-    impl IdleReadGuard {
-        /// Duplicates the current thread's handle and starts the watchdog
-        /// for the absolute `deadline`. Returns `None` only if duplication
-        /// or the watchdog spawn fails, in which case the handler keeps the
-        /// old timeout-free (still byte-capped) read behaviour rather than
-        /// losing the connection.
-        fn install(deadline: Instant) -> Option<Self> {
-            let mut duplicated = std::ptr::null_mut();
-            // SAFETY: `GetCurrentProcess`/`GetCurrentThread` return valid
-            // pseudo-handles for this process/thread and `duplicated` is a
-            // valid out-parameter. `DUPLICATE_SAME_ACCESS` turns the
-            // thread pseudo-handle into a real handle with the same
-            // access, owned by the slot below (pseudo-handles themselves
-            // are never closed).
-            let duplicated_ok = unsafe {
-                let process = GetCurrentProcess();
-                let thread = GetCurrentThread();
-                DuplicateHandle(
-                    process,
-                    thread,
-                    process,
-                    &mut duplicated,
-                    0,
-                    FALSE,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            };
-            if duplicated_ok == FALSE || duplicated.is_null() || duplicated == INVALID_HANDLE_VALUE
-            {
-                return None;
-            }
-            // The deadline is fixed before the watchdog spawns, so spawn
-            // latency counts against the same budget the handler sees.
-            let state = Arc::new((
-                Mutex::new(IdleState {
-                    watch: IdleWatch::Pending,
-                    handle: Some(DuplicatedThreadHandle(duplicated as usize)),
-                }),
-                Condvar::new(),
-            ));
-            let watchdog_state = Arc::clone(&state);
-            let spawned = std::thread::Builder::new().spawn(move || {
-                let (mutex, cvar) = &*watchdog_state;
-                let claimed = {
-                    let mut state = lock(mutex);
-                    loop {
-                        if state.watch != IdleWatch::Pending {
-                            break None;
-                        }
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            state.watch = IdleWatch::TimedOut;
-                            break state.handle.take();
-                        }
-                        let (guard, waited) = cvar
-                            .wait_timeout(state, remaining)
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state = guard;
-                        if waited.timed_out() && state.watch == IdleWatch::Pending {
-                            state.watch = IdleWatch::TimedOut;
-                            break state.handle.take();
-                        }
-                    }
-                };
-                if let Some(handle) = claimed {
-                    // No lock is held here: `take()` released the state
-                    // mutex before the handle is used or closed.
-                    // SAFETY: `take()` under the mutex made this thread
-                    // the sole owner of the duplicated handle.
-                    // `CancelSynchronousIo` runs before the RAII close,
-                    // and the handle is never used afterwards.
-                    unsafe { CancelSynchronousIo(handle.0 as _) };
-                    drop(handle);
-                }
-            });
-            if spawned.is_err() {
-                // No watchdog will ever run: close the duplicated handle
-                // via `take()` (its RAII drop) and proceed without one.
-                let handle = lock(&state.0).handle.take();
-                drop(handle);
-                return None;
-            }
-            Some(Self { state })
-        }
-
-        /// Disarms the watchdog: the read phase is over, so a long
-        /// `handle_line` (or the reply write) must never be cancelled.
-        /// Claims `Completed` exactly once and returns whether this call
-        /// won that claim; `false` means the timeout claimed first and
-        /// the caller must abort the connection without processing.
-        fn disarm(&self) -> bool {
-            let (mutex, cvar) = &*self.state;
-            let (won, handle) = {
-                let mut state = lock(mutex);
-                if state.watch == IdleWatch::Pending {
-                    state.watch = IdleWatch::Completed;
-                    (true, state.handle.take())
-                } else {
-                    (false, None)
-                }
-            };
-            cvar.notify_all();
-            // Closed outside the lock by the RAII drop.
-            drop(handle);
-            won
-        }
-    }
-
-    impl Drop for IdleReadGuard {
-        fn drop(&mut self) {
-            // Best effort: claim completion (waking a still-waiting
-            // watchdog so it exits) and close the handle if still owned.
-            let _ = self.disarm();
-        }
-    }
+    use crate::pipe_proto::IdleReadGuard;
 
     /// Whether a finished read may be processed: it must have won the
     /// watchdog race, carried a line, and finished before the absolute
@@ -379,7 +208,7 @@ mod platform {
                 let connected = unsafe { ConnectNamedPipe(server as _, std::ptr::null_mut()) };
                 if connected == 0
                     && std::io::Error::last_os_error().raw_os_error()
-                        != Some(ERROR_PIPE_CONNECTED as i32)
+                        != Some(i32::try_from(ERROR_PIPE_CONNECTED).unwrap_or(-1))
                 {
                     // Close the current server instance handle (File
                     // drop) instead of leaking it on the way out.
@@ -539,7 +368,8 @@ mod platform {
                         if reader_stream.set_read_timeout(Some(slice)).is_err() {
                             break false;
                         }
-                        let room = (super::MAX_REQUEST_BYTES as usize).saturating_sub(bytes.len());
+                        let cap = usize::try_from(super::MAX_REQUEST_BYTES).unwrap_or(usize::MAX);
+                        let room = cap.saturating_sub(bytes.len());
                         if room == 0 {
                             break true;
                         }
@@ -898,6 +728,45 @@ mod tests {
             .read_line(&mut reply)
             .expect("read reply");
         assert_eq!(reply.trim(), "reply:hello");
+    }
+
+    /// Windows client parity regression: a server that accepts and
+    /// answers far too late must surface as a timed-out `Failed`
+    /// attempt from the client's own `IdleReadGuard` watchdog — not
+    /// block the exchange until the late reply arrives (the old
+    /// timeout-free behaviour), and never as `NoInstance`.
+    #[cfg(windows)]
+    #[test]
+    fn windows_client_times_out_waiting_for_a_silent_server() {
+        use super::platform::serve as platform_serve;
+        use crate::pipe_proto::try_request_endpoint;
+        use std::time::Instant;
+
+        let (_directory, endpoint) = test_endpoint("silentclient");
+        assert!(
+            platform_serve(&endpoint, |line: &str| {
+                // Answer far too late for the client's 400 ms budget.
+                std::thread::sleep(Duration::from_secs(3));
+                format!("reply:{line}")
+            }),
+            "bind pipe"
+        );
+
+        let request = Request::new(&["vm", "status"], Vec::new(), false, false);
+        let started = Instant::now();
+        let attempt = try_request_endpoint(&endpoint, &request, Duration::from_millis(400));
+        assert!(
+            matches!(
+                &attempt,
+                PipeAttempt::Failed(reason)
+                    if reason.contains("timed out") && reason.contains("waiting for the instance reply")
+            ),
+            "silent server must time out as Failed, got {attempt:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "client waited for the late reply instead of timing out"
+        );
     }
 
     /// The Windows handler's acceptance rule: a read only counts when the

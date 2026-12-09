@@ -112,10 +112,84 @@ impl Response {
     }
 }
 
+/// Pure Windows spelling normalization for the endpoint key: folds case
+/// and separators, strips the `\\?\` extended-length prefix (folding
+/// `\\?\UNC\server\share\...` back to the plain `\\server\share\...`
+/// UNC spelling), and trims trailing separators — except the drive
+/// root (`c:\`) and the `\\server\share` floor of a UNC root, which
+/// must survive trimming.
+///
+/// Compiled on every platform (not `cfg(windows)`) so the unit tests
+/// exercise the same code on non-Windows runners; only Windows
+/// endpoint naming calls it in production.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(
+        dead_code,
+        reason = "only Windows endpoint naming uses it in production; compiled everywhere so tests cover it"
+    )
+)]
+pub(crate) fn normalize_windows_root_key(root: &str) -> String {
+    // Fold separators first so `//?/UNC/...` spellings hit the same
+    // prefix checks, then fold case before looking for the
+    // (case-insensitive) extended-length prefixes.
+    let lowered = root.replace('/', "\\").to_lowercase();
+    let without_extended = if let Some(rest) = lowered.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = lowered.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        lowered
+    };
+    // The floor is the shortest key that still names the same root:
+    // `c:\` for a drive root, `\\server\share` for a UNC root, and the
+    // first character (or nothing, for an empty key) otherwise.
+    let bytes = without_extended.as_bytes();
+    let floor = if bytes.starts_with(b"\\\\") {
+        let rest = &without_extended[2..];
+        let mut floor = without_extended.len();
+        if let Some(server_end) = rest.find('\\') {
+            let share_start = server_end + 1;
+            if let Some(share_end) = rest[share_start..].find('\\') {
+                floor = 2 + share_start + share_end;
+            }
+        }
+        floor
+    } else if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+    {
+        3
+    } else if without_extended.is_empty() {
+        0
+    } else {
+        1
+    };
+    let mut key = without_extended;
+    while key.len() > floor && key.ends_with('\\') {
+        key.pop();
+    }
+    key
+}
+
 /// The endpoint name for a portable folder: a short hash keeps different
 /// portable copies (C:, D:, test fixtures) from seeing each other's GUI.
+///
+/// The hashed key is the canonicalized root when the path exists, so
+/// spelling variants of one folder (relative vs absolute, symlinks,
+/// and on Windows case, trailing separators or the `\\?\` prefix)
+/// hash to one endpoint instead of splitting into two GUI instances.
+/// A root that does not exist yet (or cannot be canonicalized) falls
+/// back to the path as given, still Windows-normalized there.
 pub(crate) fn endpoint_for_root(root: &Path) -> String {
-    let hash = reims_engine_mgr::sha256_bytes(root.to_string_lossy().as_bytes());
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let spelling = canonical.to_string_lossy();
+    #[cfg(windows)]
+    let key = normalize_windows_root_key(&spelling);
+    #[cfg(not(windows))]
+    let key = spelling.into_owned();
+    let hash = reims_engine_mgr::sha256_bytes(key.as_bytes());
     let short: String = hash.chars().take(8).collect();
     #[cfg(windows)]
     {
@@ -187,18 +261,49 @@ pub(crate) fn try_request(root: &Path, request: &Request) -> PipeAttempt {
 
 /// [`try_request`] against an explicit endpoint and reply timeout, so tests
 /// can talk to a local listener with a short timeout.
-fn try_request_endpoint(endpoint: &str, request: &Request, read_timeout: Duration) -> PipeAttempt {
+pub(crate) fn try_request_endpoint(
+    endpoint: &str,
+    request: &Request,
+    read_timeout: Duration,
+) -> PipeAttempt {
     let Some(mut stream) = connect(endpoint) else {
         return PipeAttempt::classify(false, Err(String::new()));
     };
     #[cfg(not(windows))]
     {
+        // The `let _` discards are deliberate: failing to *set* a
+        // timeout does not mean the instance is absent, so proceed with
+        // the exchange anyway (with whatever timeout the kernel
+        // defaults to) instead of misreporting a reached instance as
+        // `NoInstance` and running the command a second time
+        // in-process. Any exchange error still classifies as `Failed`.
         let _ = stream.set_read_timeout(Some(read_timeout));
         let _ = stream.set_write_timeout(Some(read_timeout));
+        PipeAttempt::classify(true, exchange(&mut stream, request))
     }
     #[cfg(windows)]
-    let _ = read_timeout;
-    PipeAttempt::classify(true, exchange(&mut stream, request))
+    {
+        // Synchronous (`PIPE_WAIT`) pipe handles have no read-timeout
+        // API, so bound the whole exchange with [`IdleReadGuard`]:
+        // its watchdog cancels this thread's blocked write/read at the
+        // deadline instead of letting a wedged instance block the
+        // client forever. If the timeout claimed the race first the
+        // attempt is a timeout failure — never `NoInstance`, which
+        // would run the command again while the instance may still be
+        // executing it.
+        let deadline = std::time::Instant::now() + read_timeout;
+        let guard = IdleReadGuard::install(deadline);
+        let result = exchange(&mut stream, request);
+        // `None` means the guard could not be installed (duplication
+        // or watchdog spawn failed); proceed with the unguarded
+        // exchange result rather than losing a reached instance.
+        let won = guard.as_ref().is_none_or(IdleReadGuard::disarm);
+        if won {
+            PipeAttempt::classify(true, result)
+        } else {
+            PipeAttempt::Failed(String::from("timed out waiting for the instance reply"))
+        }
+    }
 }
 
 /// Writes one request line and reads one reply line over an established
@@ -237,6 +342,196 @@ pub(crate) fn try_focus_existing(root: &Path) -> bool {
     )
 }
 
+// ---------------------------------------------------------------------
+// Windows idle-read watchdog (moved from `pipe_server`, where the
+// serving side uses it for blocked handler reads; the client side
+// above uses the same guard to bound its exchange). Synchronous
+// pipe handles have no read-timeout API on either side.
+// ---------------------------------------------------------------------
+
+#[cfg(windows)]
+use std::sync::{Arc, Condvar, Mutex};
+#[cfg(windows)]
+use std::time::Instant;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FALSE, INVALID_HANDLE_VALUE,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+
+/// Who currently owns the idle-read race: handler, watchdog, or neither.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdleWatch {
+    Pending,
+    Completed,
+    TimedOut,
+}
+
+/// Owned duplicated thread handle: dropping it closes the handle, so
+/// whichever side `take()`s it out of the state slot is the only
+/// closer.
+#[cfg(windows)]
+struct DuplicatedThreadHandle(usize);
+
+#[cfg(windows)]
+impl Drop for DuplicatedThreadHandle {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper is the sole owner of the duplicated
+        // handle (see `IdleReadGuard::install`); it is closed once here.
+        unsafe { CloseHandle(self.0 as _) };
+    }
+}
+
+#[cfg(windows)]
+struct IdleState {
+    watch: IdleWatch,
+    handle: Option<DuplicatedThreadHandle>,
+}
+
+/// Interrupts a handler blocked indefinitely in its synchronous pipe
+/// read. Synchronous (`PIPE_WAIT`) pipe handles have no read-timeout
+/// API, so [`IdleReadGuard::install`] duplicates the handler thread's
+/// own handle into one mutex-owned state machine and spawns a
+/// watchdog against a deadline computed *before* the spawn: if the
+/// read has not finished by then, the watchdog claims `TimedOut`
+/// under the same mutex, takes the handle, calls
+/// `CancelSynchronousIo` on it (interrupting the pending read), and
+/// closes it outside the lock. The handler's `disarm()` claims
+/// `Completed` exactly once and reports whether it won; if the
+/// timeout claimed first, the handler aborts without processing.
+///
+/// Ownership: the duplicated handle lives in the single
+/// `Mutex<IdleState>` slot; whoever `take()`s it under the mutex is
+/// the only closer — the watchdog on timeout, the handler otherwise
+/// — so it is closed exactly once and never used after close.
+/// Closing a duplicated thread handle does not affect the handler
+/// thread itself (its pseudo-handle is never closed).
+#[cfg(windows)]
+pub(crate) struct IdleReadGuard {
+    state: Arc<(Mutex<IdleState>, Condvar)>,
+}
+
+#[cfg(windows)]
+impl IdleReadGuard {
+    /// Duplicates the current thread's handle and starts the watchdog
+    /// for the absolute `deadline`. Returns `None` only if duplication
+    /// or the watchdog spawn fails, in which case the handler keeps the
+    /// old timeout-free (still byte-capped) read behaviour rather than
+    /// losing the connection.
+    pub(crate) fn install(deadline: Instant) -> Option<Self> {
+        let mut duplicated = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess`/`GetCurrentThread` return valid
+        // pseudo-handles for this process/thread and `duplicated` is a
+        // valid out-parameter. `DUPLICATE_SAME_ACCESS` turns the
+        // thread pseudo-handle into a real handle with the same
+        // access, owned by the slot below (pseudo-handles themselves
+        // are never closed).
+        let duplicated_ok = unsafe {
+            let process = GetCurrentProcess();
+            let thread = GetCurrentThread();
+            DuplicateHandle(
+                process,
+                thread,
+                process,
+                &mut duplicated,
+                0,
+                FALSE,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if duplicated_ok == FALSE || duplicated.is_null() || duplicated == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // The deadline is fixed before the watchdog spawns, so spawn
+        // latency counts against the same budget the handler sees.
+        let state = Arc::new((
+            Mutex::new(IdleState {
+                watch: IdleWatch::Pending,
+                handle: Some(DuplicatedThreadHandle(duplicated as usize)),
+            }),
+            Condvar::new(),
+        ));
+        let watchdog_state = Arc::clone(&state);
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let (mutex, cvar) = &*watchdog_state;
+            let claimed = {
+                let mut state = crate::qmp::lock_unpoisoned(mutex);
+                loop {
+                    if state.watch != IdleWatch::Pending {
+                        break None;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        state.watch = IdleWatch::TimedOut;
+                        break state.handle.take();
+                    }
+                    let (guard, waited) = cvar
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = guard;
+                    if waited.timed_out() && state.watch == IdleWatch::Pending {
+                        state.watch = IdleWatch::TimedOut;
+                        break state.handle.take();
+                    }
+                }
+            };
+            if let Some(handle) = claimed {
+                // No lock is held here: `take()` released the state
+                // mutex before the handle is used or closed.
+                // SAFETY: `take()` under the mutex made this thread
+                // the sole owner of the duplicated handle.
+                // `CancelSynchronousIo` runs before the RAII close,
+                // and the handle is never used afterwards.
+                unsafe { CancelSynchronousIo(handle.0 as _) };
+                drop(handle);
+            }
+        });
+        if spawned.is_err() {
+            // No watchdog will ever run: close the duplicated handle
+            // via `take()` (its RAII drop) and proceed without one.
+            let handle = crate::qmp::lock_unpoisoned(&state.0).handle.take();
+            drop(handle);
+            return None;
+        }
+        Some(Self { state })
+    }
+
+    /// Disarms the watchdog: the read phase is over, so a long
+    /// `handle_line` (or the reply write) must never be cancelled.
+    /// Claims `Completed` exactly once and returns whether this call
+    /// won that claim; `false` means the timeout claimed first and
+    /// the caller must abort the connection without processing.
+    pub(crate) fn disarm(&self) -> bool {
+        let (mutex, cvar) = &*self.state;
+        let (won, handle) = {
+            let mut state = crate::qmp::lock_unpoisoned(mutex);
+            if state.watch == IdleWatch::Pending {
+                state.watch = IdleWatch::Completed;
+                (true, state.handle.take())
+            } else {
+                (false, None)
+            }
+        };
+        cvar.notify_all();
+        // Closed outside the lock by the RAII drop.
+        drop(handle);
+        won
+    }
+}
+
+#[cfg(windows)]
+impl Drop for IdleReadGuard {
+    fn drop(&mut self) {
+        // Best effort: claim completion (waking a still-waiting
+        // watchdog so it exits) and close the handle if still owned.
+        let _ = self.disarm();
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn connect(endpoint: &str) -> Option<std::fs::File> {
     use std::os::windows::ffi::OsStrExt;
@@ -255,7 +550,12 @@ pub(crate) fn connect(endpoint: &str) -> Option<std::fs::File> {
     // must look "busy", not "absent".
     let deadline = std::time::Instant::now() + CONNECT_GRACE;
     loop {
-        let waited = unsafe { WaitNamedPipeW(name.as_ptr(), CONNECT_TIMEOUT.as_millis() as u32) };
+        let waited = unsafe {
+            WaitNamedPipeW(
+                name.as_ptr(),
+                u32::try_from(CONNECT_TIMEOUT.as_millis()).unwrap_or(u32::MAX),
+            )
+        };
         if waited != 0 {
             // SAFETY: plain synchronous open of an existing pipe instance.
             // No FILE_FLAG_OVERLAPPED: the returned `File` is read
@@ -413,5 +713,86 @@ mod tests {
             );
         }
         assert_eq!(socket_base_dir(None, fallback), fallback.to_path_buf());
+    }
+
+    /// Windows endpoint keys must not depend on the spelling of the
+    /// same folder: case, trailing separators, forward slashes and the
+    /// `\\?\` extended-length prefix all fold to one key.
+    #[test]
+    fn windows_root_key_folds_case_separators_and_the_extended_prefix() {
+        use crate::pipe_proto::normalize_windows_root_key;
+
+        let expected = normalize_windows_root_key(r"C:\Foo\Bar");
+        assert_eq!(expected, r"c:\foo\bar");
+        for variant in [
+            r"c:\foo\bar",
+            r"C:\FOO\BAR\",
+            r"\\?\C:\Foo\Bar",
+            r"\\?\c:\foo\bar\",
+            "C:/Foo/Bar/",
+            "c:\\foo\\bar\\",
+        ] {
+            assert_eq!(
+                normalize_windows_root_key(variant),
+                expected,
+                "{variant:?} must fold to the same key"
+            );
+        }
+    }
+
+    /// Trimming must stop at the drive root: `C:\` is a different
+    /// folder than an empty key, and stays `c:\`.
+    #[test]
+    fn windows_root_key_keeps_the_drive_root() {
+        use crate::pipe_proto::normalize_windows_root_key;
+
+        assert_eq!(normalize_windows_root_key(r"C:\"), r"c:\");
+        assert_eq!(normalize_windows_root_key(r"\\?\C:\"), r"c:\");
+        assert_eq!(normalize_windows_root_key("C:/"), r"c:\");
+        assert_eq!(normalize_windows_root_key(r"C:\Foo\"), r"c:\foo");
+    }
+
+    /// `\\?\UNC\server\share\...` is the extended spelling of the
+    /// plain `\\server\share\...` UNC root and must fold to it,
+    /// share root included (its trailing separator still trims).
+    #[test]
+    fn windows_root_key_folds_the_extended_unc_prefix_to_plain_unc() {
+        use crate::pipe_proto::normalize_windows_root_key;
+
+        let expected = normalize_windows_root_key(r"\\Server\Share\Foo");
+        assert_eq!(expected, r"\\server\share\foo");
+        for variant in [
+            r"\\?\UNC\Server\Share\Foo\",
+            r"\\?\unc\server\share\foo",
+            "//?/UNC/Server/Share/Foo/",
+        ] {
+            assert_eq!(
+                normalize_windows_root_key(variant),
+                expected,
+                "{variant:?} must fold to the same key"
+            );
+        }
+        assert_eq!(
+            normalize_windows_root_key(r"\\?\UNC\Server\Share\"),
+            r"\\server\share"
+        );
+    }
+
+    /// End to end on Windows: spelling variants of one (even
+    /// nonexistent, so canonicalize falls back) root name one pipe.
+    #[cfg(windows)]
+    #[test]
+    fn endpoint_for_root_ignores_windows_spelling_variants() {
+        use crate::pipe_proto::endpoint_for_root;
+        use std::path::Path;
+
+        let expected = endpoint_for_root(Path::new(r"C:\Foo\Bar"));
+        for variant in [r"c:\foo\bar", r"C:\FOO\BAR\", r"\\?\C:\Foo\Bar"] {
+            assert_eq!(
+                endpoint_for_root(Path::new(variant)),
+                expected,
+                "{variant:?} must name the same endpoint"
+            );
+        }
     }
 }

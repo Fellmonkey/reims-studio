@@ -581,6 +581,9 @@ month-12 = Dec
 fix-whpx-title = Windows Hypervisor Platform
 fix-whpx-done = Already enabled. VMs run on WHPX.
 fix-whpx-pending = Windows will ask for administrator rights; restart after enabling.
+fix-hyperv-hypervisor-title = Microsoft Hyper-V Hypervisor
+fix-hyperv-hypervisor-done = Already enabled. WHPX has its hypervisor.
+fix-hyperv-hypervisor-pending = Windows will ask for administrator rights; restart after enabling.
 fix-udmabuf-title = Load udmabuf
 fix-udmabuf-detail = The guest's memory reaches the GPU through /dev/udmabuf; without it the guest can crash at 4K.
 fix-kvm-title = Add this user to kvm
@@ -632,6 +635,14 @@ help-whpx-step-4 = After the restart, open Reims Studio and press Re-run checks.
 help-whpx-doc-1 = Microsoft: WHPX API overview
 help-whpx-doc-2 = Microsoft: enable Hyper-V
 help-whpx-doc-3 = Upstream install.ps1 (reference)
+help-hyperv-hypervisor-title = Enable the Microsoft Hyper-V Hypervisor
+help-hyperv-hypervisor-description = WHPX runs on the Microsoft Hyper-V Hypervisor itself, so enabling Windows Hypervisor Platform alone is not enough. The launcher can enable both, but Windows will ask for administrator rights and a restart is required.
+help-hyperv-hypervisor-step-1 = Press Apply fix under this finding.
+help-hyperv-hypervisor-step-2 = Confirm the Windows administrator (UAC) prompt. Reims Studio never elevates silently.
+help-hyperv-hypervisor-step-3 = When the launcher offers Restart PC, click it twice to confirm, or restart Windows yourself.
+help-hyperv-hypervisor-step-4 = After the restart, open Reims Studio and press Re-run checks.
+help-hyperv-hypervisor-doc-1 = Microsoft: WHPX API overview
+help-hyperv-hypervisor-doc-2 = Microsoft: enable Hyper-V
 help-vulkan-title = Install a Vulkan-capable GPU driver
 help-vulkan-description = The guest renders through your GPU's Vulkan driver. Without it the VM has nothing to draw on.
 help-vulkan-step-1 = Install the latest driver from NVIDIA, AMD or Intel for your GPU.
@@ -1134,6 +1145,7 @@ act-boot-catalog-unavailable-log = local catalog unavailable: { $error }
 act-boot-catalog-loaded = Local engine catalog loaded.
 act-boot-no-catalog = No local catalog yet. Choose an engine to download it.
 act-boot-language-log = language: { $tag } (system: { $system })
+act-boot-pipe-unavailable-log = single-instance pipe unavailable: handoff channel not bound (commands still run direct)
 
 # --- Progress detail ---
 

@@ -12,7 +12,7 @@ use super::run;
 /// All the WMI facts upstream's doctor reads, in one PowerShell process.
 pub(super) struct WinFacts {
     pub(super) filesystem: String,
-    pub(super) color_depth: u32,
+    pub(super) color_depth: Option<u32>,
     pub(super) screen_resolution: Option<(u32, u32)>,
     pub(super) logical_cpus: usize,
     pub(super) physical_cpus: usize,
@@ -37,7 +37,6 @@ fn windows_facts_script(drive: char) -> String {
         "$f=(Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='{drive}:'\" -ErrorAction SilentlyContinue).FileSystem; \
          if(-not $f){{$f='NTFS'}}; \
          $d=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBitsPerPixel; \
-         if(-not $d){{$d=32}}; \
          $rw=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentHorizontalResolution; \
          $rh=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentVerticalResolution; \
          $cpu=(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1); \
@@ -129,7 +128,7 @@ fn parse_windows_facts(output: &str) -> Option<WinFacts> {
     let height = parts[3].trim().parse::<u32>().ok();
     Some(WinFacts {
         filesystem: parts[0].to_owned(),
-        color_depth: parts[1].trim().parse().unwrap_or(32),
+        color_depth: parts[1].trim().parse().ok(),
         screen_resolution: match (width, height) {
             (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
             _ => None,
@@ -171,6 +170,10 @@ mod tests {
         assert!(script.contains("NumberOfLogicalProcessors"), "{script}");
         assert!(script.contains("NumberOfOfCores"), "{script}");
         assert!(script.contains("CurrentHorizontalResolution"), "{script}");
+        assert!(
+            !script.contains("$d=32"),
+            "no invented depth fallback: {script}"
+        );
         assert!(script.contains("CurrentVerticalResolution"), "{script}");
     }
     #[test]
@@ -180,7 +183,7 @@ mod tests {
         )
         .expect("fixture");
         assert_eq!(facts.filesystem, "NTFS");
-        assert_eq!(facts.color_depth, 32);
+        assert_eq!(facts.color_depth, Some(32));
         assert_eq!(facts.screen_resolution, Some((1920, 1080)));
         assert_eq!(facts.logical_cpus, 8);
         assert_eq!(facts.physical_cpus, 4);
@@ -271,7 +274,8 @@ mod tests {
             "exfat|bogus|notnum|notnum|GenuineIntel|1|0|True|True|False|Running|bogus|maybe|True|0|0\n",
         )
         .expect("extra fields and garbage numbers still parse");
-        assert_eq!(facts.color_depth, 32);
+        // A malformed depth stays unknown rather than inventing 32.
+        assert_eq!(facts.color_depth, None);
         assert_eq!(facts.screen_resolution, None);
         assert_eq!(facts.logical_cpus, 0);
         assert_eq!(facts.physical_cpus, 0);

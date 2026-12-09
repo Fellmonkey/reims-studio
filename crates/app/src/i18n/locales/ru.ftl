@@ -592,6 +592,9 @@ month-12 = дек
 fix-whpx-title = Windows Hypervisor Platform
 fix-whpx-done = Уже включено. ВМ работают на WHPX.
 fix-whpx-pending = Windows запросит права администратора; после включения перезагрузитесь.
+fix-hyperv-hypervisor-title = Microsoft Hyper-V Hypervisor
+fix-hyperv-hypervisor-done = Уже включено. У WHPX есть свой гипервизор.
+fix-hyperv-hypervisor-pending = Windows запросит права администратора; после включения перезагрузитесь.
 fix-udmabuf-title = Загрузить udmabuf
 fix-udmabuf-detail = Память гостя достигает GPU через /dev/udmabuf; без него гость может падать на 4K.
 fix-kvm-title = Добавить этого пользователя в kvm
@@ -643,6 +646,14 @@ help-whpx-step-4 = После перезагрузки откройте Reims St
 help-whpx-doc-1 = Microsoft: обзор WHPX API
 help-whpx-doc-2 = Microsoft: включение Hyper-V
 help-whpx-doc-3 = install.ps1 вышестоящего проекта (справочно)
+help-hyperv-hypervisor-title = Включить Microsoft Hyper-V Hypervisor
+help-hyperv-hypervisor-description = WHPX работает на самом гипервизоре Microsoft Hyper-V Hypervisor, поэтому одного Windows Hypervisor Platform недостаточно. Программа может включить оба компонента, но Windows запросит права администратора и потребуется перезагрузка.
+help-hyperv-hypervisor-step-1 = Нажмите «Применить исправление» у этой проблемы.
+help-hyperv-hypervisor-step-2 = Подтвердите запрос администратора Windows (UAC). Reims Studio никогда не повышает права молча.
+help-hyperv-hypervisor-step-3 = Когда программа предложит перезагрузить ПК, нажмите дважды для подтверждения или перезагрузите Windows сами.
+help-hyperv-hypervisor-step-4 = После перезагрузки откройте Reims Studio и нажмите «Повторить проверку».
+help-hyperv-hypervisor-doc-1 = Microsoft: обзор WHPX API
+help-hyperv-hypervisor-doc-2 = Microsoft: включение Hyper-V
 help-vulkan-title = Установить драйвер GPU с поддержкой Vulkan
 help-vulkan-description = Гость отрисовывается через драйвер Vulkan вашего GPU. Без него ВМ нечем отображать графику.
 help-vulkan-step-1 = Установите najnowsший драйвер NVIDIA, AMD или Intel для вашего GPU.
@@ -1157,6 +1168,7 @@ act-boot-catalog-unavailable-log = локальный каталог недос�
 act-boot-catalog-loaded = Локальный каталог движков загружен.
 act-boot-no-catalog = Локального каталога пока нет. Выберите движок для загрузки.
 act-boot-language-log = язык: { $tag } (система: { $system })
+act-boot-pipe-unavailable-log = pipe единственного экземпляра недоступен: канал передачи не привязан (команды продолжают работать напрямую)
 
 # --- Progress detail ---
 

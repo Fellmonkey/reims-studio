@@ -173,12 +173,45 @@ fn split_path_env(value: &str, separator: char) -> Vec<PathBuf> {
         .collect()
 }
 
+/// User-level ICD dirs: `$XDG_DATA_HOME/vulkan/icd.d`, then
+/// `$XDG_CONFIG_HOME/vulkan/icd.d`, falling back to
+/// `$HOME/.local/share/...` / `$HOME/.config/...`.
+///
+/// Per the XDG basedir spec an empty or relative `XDG_*_HOME` is invalid
+/// and ignored (falling back to the `$HOME` default), while an absolute
+/// one is used even when `HOME` is unset. Takes env values as params so
+/// resolution is unit-testable without mutating the process env.
+fn user_icd_dirs(
+    home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    fn resolve(xdg: Option<&Path>, home: Option<&Path>, home_suffix: &str) -> Option<PathBuf> {
+        if let Some(xdg) = xdg.filter(|path| path.is_absolute()) {
+            return Some(xdg.join("vulkan/icd.d"));
+        }
+        let home = home.filter(|path| !path.as_os_str().is_empty())?;
+        Some(home.join(home_suffix).join("vulkan/icd.d"))
+    }
+    let mut dirs = Vec::new();
+    if let Some(dir) = resolve(xdg_data_home, home, ".local/share") {
+        dirs.push(dir);
+    }
+    if let Some(dir) = resolve(xdg_config_home, home, ".config") {
+        dirs.push(dir);
+    }
+    dirs
+}
+
 /// The manifests the Vulkan loader reads, in its own order.
 fn icd_files() -> Vec<PathBuf> {
     let mut files = Vec::new();
     if cfg!(windows) {
-        // Display adapters' VulkanDriverName, then HKLM\Software\Khronos\Vulkan\Drivers.
-        let script = r#"$class='SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'; $a=@(); Get-ChildItem "HKLM:\$class" -ErrorAction SilentlyContinue | ForEach-Object { $v=(Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).VulkanDriverName; if($v){$a+=$v} }; Get-ItemProperty 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -ErrorAction SilentlyContinue | ForEach-Object { $_.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' -and $_.Value -eq 0 } | ForEach-Object { $a+=$_.Name } }; if($a.Count -gt 0){$a -join '|'}"#;
+        // Display adapters' VulkanDriverName, then the Khronos\Vulkan\Drivers
+        // values (0 = enabled) under both HKLM and the per-user HKCU — the
+        // HKCU equivalent of `reg query HKCU\Software\Khronos\Vulkan\Drivers`,
+        // merged here (deduped below) so per-user ICDs are not missed.
+        let script = r#"$class='SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'; $a=@(); Get-ChildItem "HKLM:\$class" -ErrorAction SilentlyContinue | ForEach-Object { $v=(Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).VulkanDriverName; if($v){$a+=$v} }; Get-ItemProperty 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -ErrorAction SilentlyContinue | ForEach-Object { $_.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' -and $_.Value -eq 0 } | ForEach-Object { $a+=$_.Name } }; Get-ItemProperty 'HKCU:\SOFTWARE\Khronos\Vulkan\Drivers' -ErrorAction SilentlyContinue | ForEach-Object { $_.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' -and $_.Value -eq 0 } | ForEach-Object { $a+=$_.Name } }; if($a.Count -gt 0){$a -join '|'}"#;
         let mut command = Command::new("powershell.exe");
         command.args(["-NoProfile", "-Command", script]);
         host_setup::no_console_window(&mut command);
@@ -193,14 +226,20 @@ fn icd_files() -> Vec<PathBuf> {
         }
     }
     let mut dirs = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        dirs.push(home.join(".local/share/vulkan/icd.d"));
-        dirs.push(home.join(".config/vulkan/icd.d"));
-    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    dirs.extend(user_icd_dirs(
+        home.as_deref(),
+        xdg_data_home.as_deref(),
+        xdg_config_home.as_deref(),
+    ));
     dirs.push(PathBuf::from("/usr/share/vulkan/icd.d"));
     dirs.push(PathBuf::from("/etc/vulkan/icd.d"));
     dirs.push(PathBuf::from("/usr/local/share/vulkan/icd.d"));
+    // NixOS has no FHS /usr hierarchy; graphics drivers live under the
+    // /run/opengl-driver profile when hardware.graphics is enabled.
+    dirs.push(PathBuf::from("/run/opengl-driver/share/vulkan/icd.d"));
     for dir in dirs {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
@@ -233,6 +272,7 @@ mod tests {
     use crate::gpu_probe::probe;
     use crate::gpu_probe::ranked;
     use crate::gpu_probe::split_path_env;
+    use crate::gpu_probe::user_icd_dirs;
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -299,6 +339,67 @@ mod tests {
         assert_eq!(distinct.gpus.len(), 2);
     }
 
+    fn absolute(parts: &str) -> PathBuf {
+        // `Path::is_absolute` is platform-specific (`/x` is rooted-only on
+        // Windows), so build a genuinely absolute path per platform.
+        if cfg!(windows) {
+            PathBuf::from(format!(r"C:\{parts}"))
+        } else {
+            PathBuf::from(format!("/{parts}"))
+        }
+    }
+
+    fn home_icd_dirs(home: &Path) -> Vec<PathBuf> {
+        vec![
+            home.join(".local/share").join("vulkan/icd.d"),
+            home.join(".config").join("vulkan/icd.d"),
+        ]
+    }
+
+    #[test]
+    fn user_icd_dirs_honor_xdg_when_both_set() {
+        let home = absolute("home/user");
+        let data = absolute("xdg/data");
+        let config = absolute("xdg/config");
+        let expected = vec![data.join("vulkan/icd.d"), config.join("vulkan/icd.d")];
+        assert_eq!(
+            user_icd_dirs(Some(&home), Some(&data), Some(&config)),
+            expected
+        );
+        // Absolute XDG dirs are used even when HOME is unset.
+        assert_eq!(user_icd_dirs(None, Some(&data), Some(&config)), expected);
+    }
+
+    #[test]
+    fn user_icd_dirs_fall_back_to_home_when_both_unset() {
+        let home = absolute("home/user");
+        assert_eq!(user_icd_dirs(Some(&home), None, None), home_icd_dirs(&home));
+        assert!(user_icd_dirs(None, None, None).is_empty());
+        // Each variable resolves independently: set data, unset config.
+        let data = absolute("xdg/data");
+        assert_eq!(
+            user_icd_dirs(Some(&home), Some(&data), None),
+            [
+                data.join("vulkan/icd.d"),
+                home.join(".config").join("vulkan/icd.d"),
+            ]
+        );
+    }
+
+    #[test]
+    fn user_icd_dirs_ignore_relative_or_empty_xdg() {
+        // XDG spec choice: a relative (or empty) XDG_*_HOME is invalid and
+        // ignored, falling back to the $HOME defaults — not used verbatim.
+        let home = absolute("home/user");
+        let relative = Path::new("relative/data");
+        let empty = Path::new("");
+        assert_eq!(
+            user_icd_dirs(Some(&home), Some(relative), Some(empty)),
+            home_icd_dirs(&home)
+        );
+        assert!(user_icd_dirs(None, Some(relative), None).is_empty());
+    }
+
     #[test]
     fn driver_files_split_on_the_os_path_separator() {
         // Windows lists use `;` (a `:` there is a drive letter, kept intact).
@@ -334,8 +435,8 @@ mod tests {
         let raw: RawGpu = serde_json::from_str(line).expect("probe line");
         assert_eq!(raw.kind, "discrete");
         let choice = GpuChoice {
-            vendor_id: raw.vendor_id as u16,
-            device_id: raw.device_id as u16,
+            vendor_id: (raw.vendor_id & 0xffff) as u16,
+            device_id: (raw.device_id & 0xffff) as u16,
             driver_file: raw.driver_file.to_string_lossy().into_owned(),
         };
         assert_eq!((choice.vendor_id, choice.device_id), (0x10de, 0x2204));
