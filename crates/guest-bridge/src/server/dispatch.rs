@@ -1,0 +1,197 @@
+use tokio::net::TcpStream;
+
+use reims_core::contracts::is_safe_name;
+
+use super::clipboard_http;
+use super::manifest;
+use crate::dav::{dispatch_dav, is_dav_path};
+use crate::http::{authorized, base64_encode, respond};
+use crate::{
+    BridgeError, MAX_ACTIVE_WINDOW_BYTES, MAX_INPUT_QUEUE, MAX_INPUT_TEXT_BYTES,
+    MAX_NETWORK_REPORT_CHARS, State,
+};
+
+/// Decodes and validates one `/files/<name>` portal segment: clients
+/// percent-encode names containing spaces (a raw space cannot appear in
+/// a request target), and the decoded form must satisfy the shared
+/// safe-name policy before it joins the share directory.
+fn portal_name(segment: &str) -> Option<String> {
+    let decoded = crate::dav::percent_decode(segment).ok()?;
+    is_safe_name(&decoded).then_some(decoded)
+}
+
+pub(super) async fn dispatch(
+    stream: &mut TcpStream,
+    state: &State,
+    method: &str,
+    target: &str,
+    body: &[u8],
+    header: &str,
+) -> Result<(), BridgeError> {
+    if target == "/health" && method == "GET" {
+        return respond(stream, "200 OK", "text/plain", b"ok").await;
+    }
+    // Guest bootstrap. It is public because the guest has no token yet;
+    // the host is only reachable from the guest through SLIRP. Note this
+    // is a permanent guest-only credential endpoint, not one-time: anyone
+    // who can reach the bridge from inside the guest can refetch install.sh
+    // (and the token embedded in it) for the VM's lifetime — accepted
+    // under the SLIRP trust boundary.
+    if target == "/bootstrap" && method == "GET" {
+        return manifest::handle_bootstrap(stream, state).await;
+    }
+    if !authorized(header, &state.token) {
+        return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
+    }
+    if method == "GET" && target.starts_with("/dav-manifest/") {
+        return manifest::handle_manifest(stream, state, target).await;
+    }
+    if is_dav_path(target) {
+        return dispatch_dav(stream, state, method, target, header, body).await;
+    }
+
+    match (method, target) {
+        ("GET", "/clipboard") => clipboard_http::handle_clipboard_get(stream, state).await,
+        ("POST", "/clipboard") => clipboard_http::handle_clipboard_post(stream, state, body).await,
+        ("GET", "/clipboard.json") => {
+            clipboard_http::handle_clipboard_json_get(stream, state).await
+        }
+        ("POST", "/clipboard.json") => {
+            clipboard_http::handle_clipboard_json_post(stream, state, body).await
+        }
+        ("GET", "/clipboard/meta") => clipboard_http::handle_clipboard_meta(stream, state).await,
+        ("GET", "/clipboard/ack") => clipboard_http::handle_clipboard_ack_get(stream, state).await,
+        ("POST", "/clipboard/ack") => {
+            clipboard_http::handle_clipboard_ack_post(stream, state, body).await
+        }
+        ("POST", "/input/type") => {
+            let text = String::from_utf8_lossy(body).into_owned();
+            if text.is_empty() {
+                return respond(stream, "400 Bad Request", "text/plain", b"empty text").await;
+            }
+            if text.len() > MAX_INPUT_TEXT_BYTES {
+                return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
+            }
+            let queued = {
+                let mut queue = state.input_queue.lock().await;
+                if queue.len() >= MAX_INPUT_QUEUE {
+                    false
+                } else {
+                    queue.push(text);
+                    true
+                }
+            };
+            if queued {
+                respond(stream, "204 No Content", "text/plain", b"").await
+            } else {
+                respond(
+                    stream,
+                    "429 Too Many Requests",
+                    "text/plain",
+                    b"input queue full",
+                )
+                .await
+            }
+        }
+        ("GET", "/input/drain") => {
+            let drained = std::mem::take(&mut *state.input_queue.lock().await);
+            let body = drained
+                .iter()
+                .map(|text| base64_encode(text.as_bytes()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            respond(
+                stream,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                body.as_bytes(),
+            )
+            .await
+        }
+        ("POST", "/input/paste") => clipboard_http::handle_paste(stream, state, body).await,
+        ("GET", "/input/paste-pending") => {
+            clipboard_http::handle_paste_pending(stream, state).await
+        }
+        ("POST", "/input/paste-claim") => {
+            clipboard_http::handle_paste_claim(stream, state, body).await
+        }
+        ("POST", "/input/paste-done") => {
+            clipboard_http::handle_paste_done(stream, state, body).await
+        }
+        ("POST", "/active-window") => {
+            if body.len() > MAX_ACTIVE_WINDOW_BYTES {
+                return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
+            }
+            let Ok(text) = std::str::from_utf8(body) else {
+                return respond(stream, "400 Bad Request", "text/plain", b"not utf8").await;
+            };
+            if serde_json::from_slice::<serde_json::Value>(body).is_err() {
+                return respond(stream, "400 Bad Request", "text/plain", b"not json").await;
+            }
+            let text = text.trim();
+            *state.active_window.lock().await = Some(text.to_string());
+            respond(stream, "204 No Content", "text/plain", b"").await
+        }
+        ("GET", "/active-window") => {
+            let report = state.active_window.lock().await.clone();
+            match report {
+                Some(text) => respond(stream, "200 OK", "application/json", text.as_bytes()).await,
+                None => respond(stream, "404 Not Found", "text/plain", b"not reported").await,
+            }
+        }
+        ("GET", "/clipboard/image") => {
+            clipboard_http::handle_clipboard_image_get(stream, state).await
+        }
+        ("POST", "/clipboard/image") => {
+            clipboard_http::handle_clipboard_image_post(stream, state, body).await
+        }
+        ("POST", "/clipboard/from-files") => {
+            clipboard_http::handle_clipboard_from_files(stream, state, body).await
+        }
+        ("GET", path) if path.starts_with("/clipboard/bytes/") => {
+            clipboard_http::handle_clipboard_bytes(stream, state, path).await
+        }
+        ("GET", "/network") => {
+            let text = state.network_report.lock().await.clone();
+            respond(
+                stream,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                text.as_bytes(),
+            )
+            .await
+        }
+        ("POST", "/network") => {
+            let text: String = String::from_utf8_lossy(body)
+                .chars()
+                .take(MAX_NETWORK_REPORT_CHARS)
+                .collect();
+            *state.network_report.lock().await = text;
+            respond(stream, "204 No Content", "text/plain", b"").await
+        }
+        ("GET", path) if path.starts_with("/files/") => {
+            let Some(name) = portal_name(&path["/files/".len()..]) else {
+                return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
+            };
+            let file = state.share_dir.join(&name);
+            match tokio::fs::read(&file).await {
+                Ok(content) => {
+                    respond(stream, "200 OK", "application/octet-stream", &content).await
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    respond(stream, "404 Not Found", "text/plain", b"not found").await
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        ("POST", path) if path.starts_with("/files/") => {
+            let Some(name) = portal_name(&path["/files/".len()..]) else {
+                return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
+            };
+            tokio::fs::create_dir_all(&state.share_dir).await?;
+            tokio::fs::write(state.share_dir.join(&name), body).await?;
+            respond(stream, "204 No Content", "text/plain", b"").await
+        }
+        _ => respond(stream, "404 Not Found", "text/plain", b"not found").await,
+    }
+}

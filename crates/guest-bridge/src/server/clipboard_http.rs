@@ -1,0 +1,581 @@
+use tokio::net::TcpStream;
+
+use reims_core::contracts::PNG_SIGNATURE;
+
+use crate::http::{base64_decode_strict, respond};
+use crate::{
+    BridgeError, ClipboardKind, ClipboardPayload, MAX_CLIPBOARD_FILES_BYTES,
+    MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, PASTE_REQUEST_TIMEOUT, State,
+    is_valid_clipboard_name,
+};
+
+fn has_png_signature(bytes: &[u8]) -> bool {
+    bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
+}
+
+/// True when a strictly padded base64 string is longer than any encoding of
+/// `max_decoded` bytes, so oversize payloads are rejected before decoding.
+fn base64_len_exceeds(encoded_len: usize, max_decoded: usize) -> bool {
+    encoded_len > max_decoded.div_ceil(3) * 4
+}
+
+/// One file entry of a `POST /clipboard.json` files payload.
+#[derive(serde::Deserialize)]
+struct ClipboardFilePost {
+    name: String,
+    data_base64: String,
+}
+
+/// Body of `POST /clipboard.json`; fields other than `kind` are required
+/// only for the matching kind and are validated by the handler. Generic
+/// over the kind representation so the handler can re-parse with a plain
+/// `String` kind to tell an unknown kind string apart from malformed
+/// JSON (see the `POST /clipboard.json` handler).
+#[derive(serde::Deserialize)]
+struct ClipboardPost<K> {
+    kind: K,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    files: Option<Vec<ClipboardFilePost>>,
+    #[serde(default)]
+    png_base64: Option<String>,
+}
+
+/// Builds the `GET /clipboard/meta` body for the current payload.
+fn clipboard_meta_body(payload: &ClipboardPayload) -> String {
+    let mut body = format!("kind={}\nid={}\n", payload.kind().as_str(), payload.id());
+    match payload {
+        ClipboardPayload::Files { entries, .. } => {
+            for (name, _) in entries {
+                body.push_str(&format!("name={name}\n"));
+            }
+        }
+        ClipboardPayload::Image { png, .. } => {
+            body.push_str(&format!("size={}\n", png.len()));
+        }
+        ClipboardPayload::Text { .. } => {}
+    }
+    body
+}
+
+/// Parses a claim/done body of the form `<seq>:<token>`: a positive
+/// sequence and a non-empty opaque claim token (the presser's own
+/// credential for this attempt; see `PasteState`). Anything else —
+/// including the tokenless seq-only form the pre-token wire used — is
+/// rejected.
+fn parse_paste_claim(body: &[u8]) -> Option<(u64, String)> {
+    let text = String::from_utf8_lossy(body).trim().to_owned();
+    let (seq, token) = text.split_once(':')?;
+    let seq: u64 = seq.trim().parse().ok()?;
+    let token = token.trim();
+    if seq == 0 || token.is_empty() {
+        return None;
+    }
+    Some((seq, token.to_owned()))
+}
+
+/// Waits until the host confirms paste sequence `seq` (or the wait budget
+/// expires). Polls the paste state on a short cadence: the confirmation
+/// arrives through a separate connection, and the launcher notices the
+/// pending paste on its own periodic tick.
+async fn wait_for_paste_done(state: &State, seq: u64) -> bool {
+    let deadline = tokio::time::Instant::now() + PASTE_REQUEST_TIMEOUT;
+    loop {
+        if state.paste.lock().await.done_seq == seq {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+pub(super) async fn handle_clipboard_get(
+    stream: &mut TcpStream,
+    state: &State,
+) -> Result<(), BridgeError> {
+    // Legacy plaintext mirror: text payloads read as their text,
+    // files/image payloads read as an empty body.
+    let text = {
+        let clipboard = state.clipboard.lock().await;
+        match clipboard.payload() {
+            ClipboardPayload::Text { text, .. } => text.clone(),
+            ClipboardPayload::Files { .. } | ClipboardPayload::Image { .. } => String::new(),
+        }
+    };
+    respond(
+        stream,
+        "200 OK",
+        "text/plain; charset=utf-8",
+        text.as_bytes(),
+    )
+    .await
+}
+
+pub(super) async fn handle_clipboard_post(
+    stream: &mut TcpStream,
+    state: &State,
+    body: &[u8],
+) -> Result<(), BridgeError> {
+    if body.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
+    }
+    let text = String::from_utf8_lossy(body).into_owned();
+    state.clipboard.lock().await.set_text(text);
+    respond(stream, "204 No Content", "text/plain", b"").await
+}
+
+pub(super) async fn handle_clipboard_json_get(
+    stream: &mut TcpStream,
+    state: &State,
+) -> Result<(), BridgeError> {
+    let meta = {
+        let clipboard = state.clipboard.lock().await;
+        clipboard.payload().meta()
+    };
+    let body = serde_json::to_string(&meta).unwrap_or_default();
+    respond(stream, "200 OK", "application/json", body.as_bytes()).await
+}
+
+pub(super) async fn handle_clipboard_json_post(
+    stream: &mut TcpStream,
+    state: &State,
+    body: &[u8],
+) -> Result<(), BridgeError> {
+    // The typed parse rejects unknown kind strings outright. Re-
+    // parsing with a plain `String` kind separates that case from
+    // malformed JSON and field type errors: the string-kind parse
+    // succeeds exactly when the body is otherwise well-formed
+    // (every field except `kind` has the same type in both
+    // shapes), so an unknown kind keeps its pre-enum
+    // `400 unknown kind` response while everything else stays
+    // `400 bad json`, byte for byte.
+    let post = match serde_json::from_slice::<ClipboardPost<ClipboardKind>>(body) {
+        Ok(post) => post,
+        Err(_) if serde_json::from_slice::<ClipboardPost<String>>(body).is_ok() => {
+            return respond(stream, "400 Bad Request", "text/plain", b"unknown kind").await;
+        }
+        Err(_) => {
+            return respond(stream, "400 Bad Request", "text/plain", b"bad json").await;
+        }
+    };
+    match post.kind {
+        ClipboardKind::Text => {
+            let Some(text) = post.text else {
+                return respond(stream, "400 Bad Request", "text/plain", b"missing text").await;
+            };
+            if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+                return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
+            }
+            state.clipboard.lock().await.set_text(text);
+        }
+        ClipboardKind::Files => {
+            let Some(files) = post.files else {
+                return respond(stream, "400 Bad Request", "text/plain", b"missing files").await;
+            };
+            if files.is_empty() {
+                return respond(stream, "400 Bad Request", "text/plain", b"no files").await;
+            }
+            let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(files.len());
+            let mut total: usize = 0;
+            for file in &files {
+                if !is_valid_clipboard_name(&file.name) {
+                    return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
+                }
+                if entries.iter().any(|(name, _)| name == &file.name) {
+                    return respond(stream, "400 Bad Request", "text/plain", b"duplicate name")
+                        .await;
+                }
+                if base64_len_exceeds(file.data_base64.len(), MAX_CLIPBOARD_FILES_BYTES - total) {
+                    return respond(stream, "413 Payload Too Large", "text/plain", b"too large")
+                        .await;
+                }
+                let Some(bytes) = base64_decode_strict(&file.data_base64) else {
+                    return respond(stream, "400 Bad Request", "text/plain", b"bad base64").await;
+                };
+                total = total.saturating_add(bytes.len());
+                if total > MAX_CLIPBOARD_FILES_BYTES {
+                    return respond(stream, "413 Payload Too Large", "text/plain", b"too large")
+                        .await;
+                }
+                entries.push((file.name.clone(), bytes));
+            }
+            state.clipboard.lock().await.set_files(entries, None);
+        }
+        ClipboardKind::Image => {
+            let Some(png_base64) = post.png_base64 else {
+                return respond(stream, "400 Bad Request", "text/plain", b"missing image").await;
+            };
+            if base64_len_exceeds(png_base64.len(), MAX_CLIPBOARD_IMAGE_BYTES) {
+                return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
+            }
+            let Some(png) = base64_decode_strict(&png_base64) else {
+                return respond(stream, "400 Bad Request", "text/plain", b"bad base64").await;
+            };
+            if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
+            }
+            if !has_png_signature(&png) {
+                return respond(stream, "400 Bad Request", "text/plain", b"not a png").await;
+            }
+            state.clipboard.lock().await.set_image(png);
+        }
+    }
+    respond(stream, "204 No Content", "text/plain", b"").await
+}
+
+pub(super) async fn handle_clipboard_meta(
+    stream: &mut TcpStream,
+    state: &State,
+) -> Result<(), BridgeError> {
+    let body = {
+        let clipboard = state.clipboard.lock().await;
+        clipboard_meta_body(clipboard.payload())
+    };
+    respond(
+        stream,
+        "200 OK",
+        "text/plain; charset=utf-8",
+        body.as_bytes(),
+    )
+    .await
+}
+
+pub(super) async fn handle_clipboard_ack_get(
+    stream: &mut TcpStream,
+    state: &State,
+) -> Result<(), BridgeError> {
+    let id = state.clipboard.lock().await.last_acked_id();
+    respond(stream, "200 OK", "text/plain", id.to_string().as_bytes()).await
+}
+
+pub(super) async fn handle_clipboard_ack_post(
+    stream: &mut TcpStream,
+    state: &State,
+    body: &[u8],
+) -> Result<(), BridgeError> {
+    let text = String::from_utf8_lossy(body);
+    match text.trim().parse::<u64>() {
+        Ok(id) => {
+            state.clipboard.lock().await.set_last_acked_id(id);
+            respond(stream, "204 No Content", "text/plain", b"").await
+        }
+        Err(_) => respond(stream, "400 Bad Request", "text/plain", b"bad id").await,
+    }
+}
+
+pub(super) async fn handle_paste(
+    stream: &mut TcpStream,
+    state: &State,
+    body: &[u8],
+) -> Result<(), BridgeError> {
+    // The agent staged a pasteboard item and is ready for the host
+    // to press the paste chord. Hold this connection until the
+    // launcher confirms (or the wait expires): the agent must not
+    // restore its saved clipboard before the keystroke lands.
+    let seq: u64 = match String::from_utf8_lossy(body).trim().parse() {
+        Ok(seq) if seq > 0 => seq,
+        _ => {
+            return respond(stream, "400 Bad Request", "text/plain", b"bad seq").await;
+        }
+    };
+    let conflict = {
+        let mut paste = state.paste.lock().await;
+        if paste.pending.is_some() && paste.pending != Some(seq) {
+            true
+        } else {
+            paste.pending = Some(seq);
+            paste.claimed = None;
+            false
+        }
+    };
+    if conflict {
+        return respond(
+            stream,
+            "409 Conflict",
+            "text/plain",
+            b"another paste is pending",
+        )
+        .await;
+    }
+    let waited = wait_for_paste_done(state, seq).await;
+    if waited {
+        respond(stream, "200 OK", "text/plain", b"done").await
+    } else {
+        {
+            let mut paste = state.paste.lock().await;
+            if paste.pending == Some(seq) {
+                paste.pending = None;
+                paste.claimed = None;
+            }
+        }
+        respond(
+            stream,
+            "504 Gateway Timeout",
+            "text/plain",
+            b"paste not sent",
+        )
+        .await
+    }
+}
+
+pub(super) async fn handle_paste_pending(
+    stream: &mut TcpStream,
+    state: &State,
+) -> Result<(), BridgeError> {
+    let pending = state.paste.lock().await.pending;
+    let body = pending.map_or_else(String::new, |seq| seq.to_string());
+    respond(
+        stream,
+        "200 OK",
+        "text/plain; charset=utf-8",
+        body.as_bytes(),
+    )
+    .await
+}
+
+pub(super) async fn handle_paste_claim(
+    stream: &mut TcpStream,
+    state: &State,
+    body: &[u8],
+) -> Result<(), BridgeError> {
+    // Exactly one host-side presser acts on a staged paste: the
+    // first claimer wins and later claimers stand down. The claim
+    // is bound to the presser's opaque token (`<seq>:<token>`):
+    // retrying with the same `(seq, token)` is idempotent, but a
+    // different token for the same seq is refused — seq alone
+    // never proved the caller was the one that claimed.
+    let Some((seq, claim_token)) = parse_paste_claim(body) else {
+        return respond(stream, "400 Bad Request", "text/plain", b"bad seq").await;
+    };
+    let claimable = {
+        let mut paste = state.paste.lock().await;
+        let mine = (seq, claim_token.clone());
+        if paste.pending == Some(seq)
+            && (paste.claimed.is_none() || paste.claimed.as_ref() == Some(&mine))
+        {
+            paste.claimed = Some(mine);
+            true
+        } else {
+            false
+        }
+    };
+    if claimable {
+        respond(stream, "204 No Content", "text/plain", b"").await
+    } else {
+        respond(stream, "409 Conflict", "text/plain", b"not claimable").await
+    }
+}
+
+pub(super) async fn handle_paste_done(
+    stream: &mut TcpStream,
+    state: &State,
+    body: &[u8],
+) -> Result<(), BridgeError> {
+    // Only the presser whose `(seq, token)` holds the claim may
+    // confirm it; the same pair retrying after the confirmation
+    // is idempotent, any other token is refused.
+    let Some((seq, claim_token)) = parse_paste_claim(body) else {
+        return respond(stream, "400 Bad Request", "text/plain", b"bad seq").await;
+    };
+    enum DoneDecision {
+        Done,
+        TokenMismatch,
+        NotPending,
+    }
+    let decision = {
+        let mut paste = state.paste.lock().await;
+        let mine = (seq, claim_token.clone());
+        if paste.pending == Some(seq) && paste.claimed.as_ref() == Some(&mine) {
+            paste.pending = None;
+            paste.claimed = None;
+            paste.done_seq = seq;
+            paste.done_token = Some(claim_token);
+            DoneDecision::Done
+        } else if paste.done_seq == seq {
+            if paste.done_token.as_deref() == Some(claim_token.as_str()) {
+                DoneDecision::Done
+            } else {
+                DoneDecision::TokenMismatch
+            }
+        } else if paste.pending == Some(seq) {
+            DoneDecision::TokenMismatch
+        } else {
+            DoneDecision::NotPending
+        }
+    };
+    match decision {
+        DoneDecision::Done => respond(stream, "204 No Content", "text/plain", b"").await,
+        DoneDecision::TokenMismatch => {
+            respond(stream, "409 Conflict", "text/plain", b"token mismatch").await
+        }
+        DoneDecision::NotPending => {
+            respond(stream, "404 Not Found", "text/plain", b"not pending").await
+        }
+    }
+}
+
+pub(super) async fn handle_clipboard_image_get(
+    stream: &mut TcpStream,
+    state: &State,
+) -> Result<(), BridgeError> {
+    let png = {
+        let clipboard = state.clipboard.lock().await;
+        match clipboard.payload() {
+            ClipboardPayload::Image { png, .. } => Some(png.clone()),
+            _ => None,
+        }
+    };
+    match png {
+        Some(png) => respond(stream, "200 OK", "image/png", &png).await,
+        None => respond(stream, "404 Not Found", "text/plain", b"not found").await,
+    }
+}
+
+pub(super) async fn handle_clipboard_image_post(
+    stream: &mut TcpStream,
+    state: &State,
+    body: &[u8],
+) -> Result<(), BridgeError> {
+    if body.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
+    }
+    if !has_png_signature(body) {
+        return respond(stream, "400 Bad Request", "text/plain", b"not a png").await;
+    }
+    state.clipboard.lock().await.set_image(body.to_vec());
+    respond(stream, "204 No Content", "text/plain", b"").await
+}
+
+/// Handles `POST /clipboard/from-files`: text lines `id=<n>` then
+/// `name=<safe-name>` (a bare `<n>` first line and bare names are also
+/// accepted), reading every named file from the share directory into a
+/// files payload honoring the same caps as the JSON endpoint.
+pub(super) async fn handle_clipboard_from_files(
+    stream: &mut TcpStream,
+    state: &State,
+    body: &[u8],
+) -> Result<(), BridgeError> {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return respond(stream, "400 Bad Request", "text/plain", b"bad body").await;
+    };
+    let mut requested_id: Option<u64> = None;
+    let mut names: Vec<String> = Vec::new();
+    let mut first_line = true;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let was_first = first_line;
+        first_line = false;
+        if let Some(value) = line.strip_prefix("id=") {
+            if requested_id.is_some() {
+                return respond(stream, "400 Bad Request", "text/plain", b"duplicate id").await;
+            }
+            match value.trim().parse::<u64>() {
+                Ok(id) if id > 0 => requested_id = Some(id),
+                _ => {
+                    return respond(stream, "400 Bad Request", "text/plain", b"bad id").await;
+                }
+            }
+        } else if was_first && requested_id.is_none() && line.parse::<u64>().is_ok() {
+            // Bare first-line form: just the id.
+            match line.parse::<u64>() {
+                Ok(id) if id > 0 => requested_id = Some(id),
+                _ => {
+                    return respond(stream, "400 Bad Request", "text/plain", b"bad id").await;
+                }
+            }
+        } else if let Some(value) = line.strip_prefix("name=") {
+            names.push(value.trim().to_string());
+        } else {
+            names.push(line.to_string());
+        }
+    }
+    let Some(id) = requested_id else {
+        return respond(stream, "400 Bad Request", "text/plain", b"missing id").await;
+    };
+    if names.is_empty() {
+        return respond(stream, "400 Bad Request", "text/plain", b"no files").await;
+    }
+    for (index, name) in names.iter().enumerate() {
+        if !is_valid_clipboard_name(name) {
+            return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
+        }
+        if names[..index].contains(name) {
+            return respond(stream, "400 Bad Request", "text/plain", b"duplicate name").await;
+        }
+    }
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(names.len());
+    let mut total: usize = 0;
+    for name in &names {
+        let path = state.share_dir.join(name);
+        let metadata = match tokio::fs::metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return respond(stream, "404 Not Found", "text/plain", b"not found").await;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_file() {
+            return respond(stream, "404 Not Found", "text/plain", b"not found").await;
+        }
+        if (total as u64).saturating_add(metadata.len()) > MAX_CLIPBOARD_FILES_BYTES as u64 {
+            return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
+        }
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => {
+                total = total.saturating_add(bytes.len());
+                if total > MAX_CLIPBOARD_FILES_BYTES {
+                    return respond(stream, "413 Payload Too Large", "text/plain", b"too large")
+                        .await;
+                }
+                entries.push((name.clone(), bytes));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return respond(stream, "404 Not Found", "text/plain", b"not found").await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    state.clipboard.lock().await.set_files(entries, Some(id));
+    respond(stream, "204 No Content", "text/plain", b"").await
+}
+
+pub(super) async fn handle_clipboard_bytes(
+    stream: &mut TcpStream,
+    state: &State,
+    path: &str,
+) -> Result<(), BridgeError> {
+    let rest = &path["/clipboard/bytes/".len()..];
+    let requested: Option<(u64, String)> = match rest.split_once('/') {
+        Some((id_text, raw_name)) if !raw_name.contains('/') => id_text
+            .parse::<u64>()
+            .ok()
+            .zip(crate::dav::percent_decode(raw_name).ok()),
+        _ => None,
+    };
+    let bytes = match requested {
+        Some((id, name)) => {
+            let clipboard = state.clipboard.lock().await;
+            match clipboard.payload() {
+                ClipboardPayload::Files {
+                    id: payload_id,
+                    entries,
+                } if *payload_id == id => entries
+                    .iter()
+                    .find(|(entry_name, _)| entry_name == &name)
+                    .map(|(_, bytes)| bytes.clone()),
+                _ => None,
+            }
+        }
+        None => None,
+    };
+    match bytes {
+        Some(bytes) => respond(stream, "200 OK", "application/octet-stream", &bytes).await,
+        None => respond(stream, "404 Not Found", "text/plain", b"not found").await,
+    }
+}
