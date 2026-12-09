@@ -462,9 +462,12 @@ pub(crate) fn boot_from(
         });
     // Display/clipboard toggles seed from the saved config so Settings
     // opens showing exactly what vm.toml holds.
+    // Fresh installs (no saved VM yet) start with the helpful trio on —
+    // aspect lock, auto-resolution and file/image clipboard sync — and
+    // borderless off; an existing VM seeds exactly what vm.toml holds.
     let (seed_lock_aspect, seed_auto_resolution, seed_borderless, seed_clipboard_files) = vm_config
         .as_ref()
-        .map_or((false, false, false, false), |config| {
+        .map_or((true, true, false, true), |config| {
             (
                 config.lock_aspect_ratio,
                 config.auto_resolution,
@@ -505,10 +508,10 @@ pub(crate) fn boot_from(
             resolution: String::from("1920x1080"),
             bridge_port: settings.bridge_port.to_string(),
             qmp_port: settings.qmp_port.to_string(),
-            forward_ssh: false,
+            forward_ssh: true,
             forward_smb: false,
             forward_screen_sharing: false,
-            auto_guest_setup: false,
+            auto_guest_setup: true,
             lock_aspect_ratio: seed_lock_aspect,
             auto_resolution: seed_auto_resolution,
             borderless: seed_borderless,

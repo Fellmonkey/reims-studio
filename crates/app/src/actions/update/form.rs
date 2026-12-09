@@ -106,6 +106,23 @@ fn apply_display_settings(studio: &mut Studio) {
     }
 }
 
+/// Opens the native file picker for a custom installer image and stores
+/// the picked path; cancelling leaves the current source untouched. The
+/// native modal blocks the UI thread until the user answers (intentional,
+/// standard for pickers); `rfd` works on Windows and Linux.
+fn pick_installer_image(studio: &mut Studio) {
+    let picked = rfd::FileDialog::new()
+        .set_title(studio.locale.tr("cfg-image-browse"))
+        .add_filter(
+            "Disk image",
+            &["dmg", "img", "raw", "qcow2", "iso", "vhd", "vhdx"],
+        )
+        .pick_file();
+    if let Some(path) = picked {
+        studio.installer.source = path.display().to_string();
+    }
+}
+
 /// Whether two rules collide for duplicate handling: same canonical
 /// host spelling.
 fn same_rule(a: &KeyBinding, b: &KeyBinding) -> bool {
@@ -175,6 +192,10 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
         Message::Edit(field, value) => {
             apply_edit(studio, field, value);
+            Task::none()
+        }
+        Message::PickInstallerImage => {
+            pick_installer_image(studio);
             Task::none()
         }
         Message::ToggleSshForward(on) => {

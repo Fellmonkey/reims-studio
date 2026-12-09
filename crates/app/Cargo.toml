@@ -27,6 +27,7 @@ sys-locale.workspace = true
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
 # Decodes the bundled app icon PNG for the system tray.
 image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.18.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure Rust StatusNotifierItem over D-Bus (zbus): no GTK/libappindicator

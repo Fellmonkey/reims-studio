@@ -216,6 +216,7 @@ fn domain(message: &Message) -> Domain {
         | Message::ScreenCaptured(_)
         | Message::VmTuningDone(_) => Domain::Telemetry,
         Message::Edit(_, _)
+        | Message::PickInstallerImage
         | Message::SaveSettings
         | Message::ToggleSshForward(_)
         | Message::ToggleSmbForward(_)
@@ -1533,7 +1534,7 @@ mod reducer {
             }),
             Message::SetUiBase(shadcn_iced::theme::BaseColor::Zinc),
             Message::SetUiAccent(Some(shadcn_iced::theme::Accent::Blue)),
-            Message::ToggleDropdown(crate::state::Dropdown::Base),
+            Message::ToggleDropdown(crate::state::Dropdown::Language),
             Message::SetUiRadius(shadcn_iced::theme::Radius::Default),
             Message::SetLanguage(crate::i18n::Locale::RUSSIAN),
             Message::SetLanguageSystem,
@@ -1655,6 +1656,7 @@ mod reducer {
                 result: Ok(()),
             },
             Message::Edit(Field::Ram, String::from("8192")),
+            Message::PickInstallerImage,
             Message::ToggleSshForward(true),
             Message::ToggleSmbForward(false),
             Message::ToggleScreenSharingForward(true),
@@ -1835,6 +1837,7 @@ mod reducer {
             | Message::ScreenCaptured(_)
             | Message::VmTuningDone(_) => Domain::Telemetry,
             Message::Edit(_, _)
+            | Message::PickInstallerImage
             | Message::SaveSettings
             | Message::ToggleSshForward(_)
             | Message::ToggleSmbForward(_)

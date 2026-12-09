@@ -817,7 +817,7 @@ impl LocaleState {
     }
 }
 
-/// Which appearance dropdown (if any) is expanded in the Settings card.
+/// Which dropdown (if any) is expanded in the Settings card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dropdown {
     /// Interface language.
@@ -1185,6 +1185,8 @@ pub(crate) enum Message {
     RetryInstaller,
     /// Choose where the installer image comes from.
     InstallerKind(InstallerKind),
+    /// Open a native file picker for a custom installer image.
+    PickInstallerImage,
     /// Result of the automatic installer preparation.
     InstallerPrepared(Result<(), String>),
     /// Result of creating the VM on a background task: the config and the

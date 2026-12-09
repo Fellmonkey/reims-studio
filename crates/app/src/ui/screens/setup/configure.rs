@@ -10,7 +10,7 @@ use crate::ui::theme as t;
 use crate::ui::widgets::field;
 use crate::ui::{format, tokens, widgets};
 use crate::{Field, InstallerKind, Message, Studio, catalog, selected};
-use iced::widget::{checkbox, column, row, slider, text};
+use iced::widget::{checkbox, column, container, row, slider, text};
 use iced::{Length, Theme};
 use reims_core::prelude::EngineRelease;
 use reims_core::prelude::KeymapPreset;
@@ -97,13 +97,20 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             }
         ),
         format::maybe((studio.installer.kind == InstallerKind::Custom).then(|| {
-            field(
-                studio.locale.rtl(),
-                tr.tr("cfg-image-path"),
-                &studio.installer.source,
-                "C:\\path\\to\\installer.dmg",
-                |value| Message::Edit(Field::InstallerSource, value),
-            )
+            row![
+                container(field(
+                    studio.locale.rtl(),
+                    tr.tr("cfg-image-path"),
+                    &studio.installer.source,
+                    "C:\\path\\to\\installer.dmg",
+                    |value| Message::Edit(Field::InstallerSource, value),
+                ))
+                .width(Length::Fill),
+                t::secondary(tr.tr("cfg-image-browse"), Message::PickInstallerImage),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .into()
         })),
         t::divider(),
         ram,
@@ -125,7 +132,10 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         tr.tr("cfg-eyebrow"),
         tr.tr("cfg-title"),
         tr.tr("cfg-meta"),
-        body.into(),
+        // Scrollable like the Doctor step: the full form (network and
+        // display presets included) outgrows the wizard body at the
+        // default window size, and the bottom rows must stay reachable.
+        t::scroll_box_dir(studio.locale.rtl(), body),
     )
 }
 
@@ -136,18 +146,54 @@ fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     column![
         t::body(theme, tr.tr("cfg-network-title")),
-        checkbox(studio.form.forward_ssh)
-            .label(tr.tr("cfg-fwd-ssh"))
-            .on_toggle(Message::ToggleSshForward),
-        checkbox(studio.form.forward_smb)
-            .label(tr.tr("cfg-fwd-smb"))
-            .on_toggle(Message::ToggleSmbForward),
-        checkbox(studio.form.forward_screen_sharing)
-            .label(tr.tr("cfg-fwd-screen"))
-            .on_toggle(Message::ToggleScreenSharingForward),
-        checkbox(studio.form.auto_guest_setup)
-            .label(tr.tr("cfg-auto-tools"))
-            .on_toggle(Message::ToggleAutoGuestSetup),
+        t::hint(
+            row![
+                checkbox(studio.form.forward_ssh)
+                    .label(tr.tr("cfg-fwd-ssh"))
+                    .on_toggle(Message::ToggleSshForward),
+                t::badge(tr.tr("dash-scope-pc"), t::Tone::Info),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap(),
+            tr.tr("cfg-fwd-ssh-tip"),
+        ),
+        t::hint(
+            row![
+                checkbox(studio.form.forward_smb)
+                    .label(tr.tr("cfg-fwd-smb"))
+                    .on_toggle(Message::ToggleSmbForward),
+                t::badge(tr.tr("dash-scope-net"), t::Tone::Warning),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap(),
+            tr.tr("cfg-fwd-smb-tip"),
+        ),
+        t::hint(
+            row![
+                checkbox(studio.form.forward_screen_sharing)
+                    .label(tr.tr("cfg-fwd-screen"))
+                    .on_toggle(Message::ToggleScreenSharingForward),
+                t::badge(tr.tr("dash-scope-net"), t::Tone::Warning),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap(),
+            tr.tr("cfg-fwd-screen-tip"),
+        ),
+        t::hint(
+            row![
+                checkbox(studio.form.auto_guest_setup)
+                    .label(tr.tr("cfg-auto-tools"))
+                    .on_toggle(Message::ToggleAutoGuestSetup),
+                t::badge(tr.tr("cfg-recommended-badge"), t::Tone::Success),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap(),
+            tr.tr("cfg-auto-tools-tip"),
+        ),
         column![
             t::body(theme, tr.tr("cfg-keymap-title")),
             widgets::enum_tabs(
@@ -172,27 +218,59 @@ fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 }
 
 /// Display and clipboard preferences, saved into `vm.toml` with the VM.
-/// Everything here is off unless asked for: each toggle changes how the
-/// guest window or clipboard behaves, so none of it happens unasked.
+/// A fresh install starts with aspect lock, auto-resolution and clipboard
+/// file sync on (the helpful trio); borderless stays off. Each row carries
+/// an info icon whose tooltip says what the option does and when it helps.
 fn display_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     column![
         t::body(theme, tr.tr("cfg-display-title")),
-        checkbox(studio.form.lock_aspect_ratio)
-            .label(tr.tr("cfg-display-lock-aspect"))
-            .on_toggle(Message::ToggleLockAspect),
-        checkbox(studio.form.auto_resolution)
-            .label(tr.tr("cfg-display-auto-res"))
-            .on_toggle(Message::ToggleAutoResolution),
-        checkbox(studio.form.borderless)
-            .label(tr.tr("cfg-display-borderless"))
-            .on_toggle(Message::ToggleBorderless),
-        checkbox(studio.form.clipboard_files)
-            .label(tr.tr("cfg-display-clipboard-files"))
-            .on_toggle(Message::ToggleClipboardFiles),
+        display_row(
+            checkbox(studio.form.lock_aspect_ratio)
+                .label(tr.tr("cfg-display-lock-aspect"))
+                .on_toggle(Message::ToggleLockAspect)
+                .into(),
+            tr.tr("cfg-display-lock-aspect-note"),
+        ),
+        display_row(
+            checkbox(studio.form.auto_resolution)
+                .label(tr.tr("cfg-display-auto-res"))
+                .on_toggle(Message::ToggleAutoResolution)
+                .into(),
+            tr.tr("cfg-display-auto-res-note"),
+        ),
+        display_row(
+            checkbox(studio.form.borderless)
+                .label(tr.tr("cfg-display-borderless"))
+                .on_toggle(Message::ToggleBorderless)
+                .into(),
+            tr.tr("cfg-display-borderless-note"),
+        ),
+        display_row(
+            checkbox(studio.form.clipboard_files)
+                .label(tr.tr("cfg-display-clipboard-files"))
+                .on_toggle(Message::ToggleClipboardFiles)
+                .into(),
+            tr.tr("cfg-display-clipboard-files-note"),
+        ),
     ]
     .spacing(tokens::GAP_XS)
     .into()
+}
+
+/// One display-preset row: the checkbox plus an info icon whose tooltip
+/// (the setting's explanation note, shared with the Settings card) says
+/// what the option does and when it helps.
+fn display_row<'a>(control: Ui<'a>, tip: String) -> Ui<'a> {
+    let glyph: Ui<'a> = match shadcn_iced::prelude::Icon::from_name("info") {
+        Some(icon) => icon.sized(14).into(),
+        None => text("i").size(12.0).into(),
+    };
+    row![control, t::hint(glyph, tip)]
+        .spacing(tokens::GAP_XS)
+        .align_y(iced::Alignment::Center)
+        .wrap()
+        .into()
 }
 
 /// macOS version select whose options come from the selected engine.
