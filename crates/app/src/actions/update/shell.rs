@@ -15,9 +15,9 @@ use crate::state::Job;
 use crate::ui::theme::Notice;
 use crate::ui::toast::Kind as ToastKind;
 use crate::{
-    ActionKind, LOG_LINES, Message, SetupStep, Stage, Studio, apply_host_settings_sync,
-    can_continue, create_vm, load_vm_config, open_url, prepare_installer_task, run_doctor,
-    setup_succeeded, stop_bridge, vm_create_job,
+    ActionKind, Message, SetupStep, Stage, Studio, apply_host_settings_sync, can_continue,
+    create_vm, load_vm_config, open_url, prepare_installer_task, run_doctor, setup_succeeded,
+    stop_bridge, vm_create_job,
 };
 
 /// Window, navigation, logs and the setup wizard.
@@ -173,7 +173,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::CopyLogs => clipboard::write(studio.logs.page(studio.log_page, LOG_LINES)),
+        Message::CopyLogs => clipboard::write(studio.logs.page(0, studio.logs.len())),
         Message::CopyText(value) => {
             studio.status = Notice::success(studio.locale.tr("act-copied"));
             clipboard::write(value)

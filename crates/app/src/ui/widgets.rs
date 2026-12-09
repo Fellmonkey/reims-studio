@@ -49,11 +49,11 @@ pub fn placeholder<'a>() -> Ui<'a> {
     iced::widget::Space::new().into()
 }
 
-/// One `label → value` line, with the label in the muted style. In RTL
-/// the label stacks above the value (both right-aligned, full width):
-/// side by side, long Arabic labels and values overflowed narrow grid
-/// cells and drew over each other. In LTR they share one row, the value
-/// taking the remaining width and wrapping inside it.
+/// One `label → value` pair, with the label in the muted style. The label
+/// stacks above the value in both directions: side by side, the label's
+/// and the value's min-content widths summed past narrow grid cells and
+/// long values drew past the card edge. Stacked, the value wraps at the
+/// cell width in LTR and RTL alike.
 pub fn kv<'a>(
     theme: &Theme,
     rtl: bool,
@@ -68,14 +68,10 @@ pub fn kv<'a>(
         .color(shadcn_iced::tokens(theme).palette.muted_foreground)
         .into();
     let value: Ui<'a> = t::body(theme, value);
-    if rtl {
-        return column![label, value]
-            .spacing(tokens::GAP_2XS)
-            .align_x(t::align_for(rtl))
-            .into();
-    }
-    let value: Ui<'a> = container(value).width(Length::Fill).into();
-    row![label, value].spacing(tokens::GAP_LG).into()
+    column![label, value]
+        .spacing(tokens::GAP_2XS)
+        .align_x(t::align_for(rtl))
+        .into()
 }
 
 /// One metadata cell of a two-column grid: a [`kv`] row in an equal share
@@ -151,31 +147,87 @@ pub fn dropdown_list<'a>(theme: &Theme, rows: Vec<Ui<'a>>, max_height: f32) -> U
         .into()
 }
 
-/// One button list with a single highlighted entry, on a muted tray.
-///
-/// Items carry their index into the caller's own list explicitly, so a
-/// filtered view (for example one channel's builds) keeps the original
-/// indices that [`crate::Message::SelectEngine`] expects.
-pub fn choice_list<'a>(
+/// One selectable row with an optional leading element (an icon or a
+/// color swatch); without one, a blank slot keeps every label aligned.
+/// The selected entry wears the primary tint and a check at the end edge.
+pub fn icon_choice_row<'a>(
     theme: &Theme,
     rtl: bool,
-    items: impl IntoIterator<Item = (usize, String)>,
-    selected: Option<usize>,
-    on: fn(usize) -> Message,
+    leading: Option<Ui<'a>>,
+    label: String,
+    selected: bool,
+    on_pick: Message,
 ) -> Ui<'a> {
-    let rows: Vec<Ui<'a>> = items
-        .into_iter()
-        .map(|(index, label)| {
-            let label: Ui<'a> = container(text(label).align_x(t::align_for(rtl)))
-                .width(Length::Fill)
-                .into();
-            t::selectable_row(theme, is_selected(selected, index), label, on(index))
-        })
-        .collect();
-    t::list_tray(
+    let leading_el: Ui<'a> = leading.unwrap_or_else(|| {
+        iced::widget::Space::new()
+            .width(Length::Fixed(16.0))
+            .height(Length::Fixed(16.0))
+            .into()
+    });
+    let name_el: Ui<'a> = text(label).size(13.0).width(Length::Fill).into();
+    let check_el: Ui<'a> = if selected {
+        text("✓").size(13.0).into()
+    } else {
+        iced::widget::Space::new().width(Length::Fixed(16.0)).into()
+    };
+    let items = if rtl {
+        vec![check_el, name_el, leading_el]
+    } else {
+        vec![leading_el, name_el, check_el]
+    };
+    t::primary_choice_row(
         theme,
-        column(rows).spacing(tokens::GAP_XS).width(Length::Fill),
+        selected,
+        row(items)
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .into(),
+        on_pick,
     )
+}
+
+/// A trigger whose row list opens as one overlay panel over the card
+/// instead of pushing the content below it down. The panel is a single
+/// surface (no recessed tray inside it); open state is caller-controlled
+/// and dismissal (pick, Escape, outside click) reports `on_dismiss`.
+pub fn overlay_list<'a>(
+    rtl: bool,
+    trigger: Ui<'a>,
+    rows: Vec<Ui<'a>>,
+    width: f32,
+    max_height: f32,
+    open: bool,
+    on_dismiss: Message,
+) -> Ui<'a> {
+    // Fit the panel to the rows (capped at `max_height`) instead of always
+    // using the cap: a fixed cap that is not a whole number of rows leaves
+    // the final row half-cut even when the list cannot scroll any further.
+    // The pitch estimate carries slack so the last row sits fully inside.
+    const ROW_PITCH: f32 = 41.0;
+    let count = rows.len() as f32;
+    let fitted = (ROW_PITCH * count - tokens::GAP_XS + 10.0).max(ROW_PITCH);
+    // Gutter on the scrollbar side (right in LTR, left in RTL, like
+    // scroll_box_dir): the overlay scrollbar draws over the content edge,
+    // so rows must stop short of it instead of running underneath.
+    let (left, right) = if rtl { (14.0, 0.0) } else { (0.0, 14.0) };
+    let list: Ui<'a> = container(column(rows).spacing(tokens::GAP_XS).width(Length::Fill))
+        .width(Length::Fill)
+        .padding(iced::Padding {
+            top: 0.0,
+            right,
+            bottom: 0.0,
+            left,
+        })
+        .into();
+    let content: Ui<'a> = shadcn_iced::scroll_area::scroll_area(list)
+        .width(Length::Fill)
+        .height(Length::Fixed(fitted.min(max_height)))
+        .into();
+    shadcn_iced::popover::popover_with_width(trigger, content, width)
+        .open(open)
+        .on_dismiss(on_dismiss)
+        .close_on_select(true)
+        .into()
 }
 
 /// Whether the window is wide enough for two-column card grids.
@@ -229,11 +281,6 @@ pub fn masonry<'a>(is_wide: bool, rtl: bool, items: Vec<(f32, Ui<'a>)>) -> Ui<'a
     .spacing(tokens::GAP_LG)
     .width(Length::Fill)
     .into()
-}
-
-/// Whether `index` is the selected entry of a [`choice_list`].
-const fn is_selected(selected: Option<usize>, index: usize) -> bool {
-    matches!(selected, Some(value) if value == index)
 }
 
 /// Owned copies of a static label table, for [`enum_tabs`] call sites
@@ -324,16 +371,4 @@ pub fn finding_row<'a>(
         items.push(action);
     }
     column(items).spacing(tokens::GAP_XS).into()
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::ui::widgets::is_selected;
-
-    #[test]
-    fn only_the_selected_index_is_highlighted() {
-        assert!(is_selected(Some(0), 0));
-        assert!(!is_selected(Some(0), 1));
-        assert!(!is_selected(None, 0));
-    }
 }

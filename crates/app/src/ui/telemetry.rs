@@ -385,25 +385,19 @@ fn meter_row<'a>(meter: &Meter, theme: &Theme, rtl: bool) -> Ui<'a> {
     } else {
         caption_text
     };
-    // In RTL the caption drops below the title row: beside the title it
-    // overflowed the narrow card (long Arabic captions are single lines
-    // wider than the remaining row space).
-    let header: Ui<'a> = if rtl {
-        Column::with_children([
-            row![glyph, text(meter.title.clone()).size(13.0)]
-                .spacing(layout::GAP_SM)
-                .align_y(iced::Alignment::Center)
-                .into(),
-            caption,
-        ])
-        .spacing(layout::GAP_2XS)
-        .into()
-    } else {
-        row![glyph, text(meter.title.clone()).size(13.0), caption,]
+    // The caption always drops below the title row: beside the title it
+    // wrapped awkwardly mid-phrase in LTR and overflowed the narrow card
+    // in RTL (long Arabic captions are single lines wider than the
+    // remaining row space).
+    let header: Ui<'a> = Column::with_children([
+        row![glyph, text(meter.title.clone()).size(13.0)]
             .spacing(layout::GAP_SM)
             .align_y(iced::Alignment::Center)
-            .into()
-    };
+            .into(),
+        caption,
+    ])
+    .spacing(layout::GAP_2XS)
+    .into();
     let legend: Vec<Ui<'a>> = meter
         .segments
         .iter()

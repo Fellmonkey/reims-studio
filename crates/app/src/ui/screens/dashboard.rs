@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use iced::widget::{Image, Stack, Svg, checkbox, column, container, row, slider, text};
+use iced::widget::{Image, Stack, Svg, checkbox, column, container, row, text};
 use iced::{Background, Length, Padding, Theme};
 use shadcn_iced::tokens;
 
@@ -131,7 +131,8 @@ pub(crate) fn state(studio: &Studio, tr: &crate::i18n::Translator) -> (String, t
     }
 }
 
-/// Log slider position; log pages stay far below 2^24, where `f32` is exact.
+/// Log page as an `f32` position for the Latest button; log pages stay
+/// far below 2^24, where `f32` is exact.
 #[allow(
     clippy::cast_precision_loss,
     reason = "log page counts stay below 2^24"
@@ -166,7 +167,8 @@ fn uptime(since: Instant, tr: &crate::i18n::Translator) -> String {
     }
 }
 
-/// Human-readable age of a snapshot; pure so the table stays testable.
+/// Human-readable age of a snapshot; pure so the snapshot list stays
+/// testable.
 pub(crate) fn snapshot_age_label(
     created_unix: i64,
     now_unix: i64,
@@ -206,6 +208,19 @@ pub(crate) fn snapshot_age_label(
     }
 }
 
+/// Creation date without seconds (`YYYY-MM-DD HH:MM`); falls back to the
+/// recorded label when qemu-img reported no usable timestamp. Pure so the
+/// snapshot meta line stays testable.
+fn snapshot_created_short(created_at_unix: i64, created_label: &str) -> String {
+    if created_at_unix <= 0 {
+        return created_label.to_owned();
+    }
+    crate::suspend::format_unix_label(created_at_unix)
+        .chars()
+        .take(16)
+        .collect()
+}
+
 /// Renders the VM home screen.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
@@ -213,7 +228,10 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         || match studio.installed_engine_id.as_deref() {
             Some(id) => tr.tr_args(
                 "dash-engine-recorded",
-                &crate::i18n::make_args([("id", crate::i18n::str_arg(id))]),
+                &crate::i18n::make_args([(
+                    "id",
+                    crate::i18n::owned_arg(catalog::engine_label_from_id(id, &tr.translator)),
+                )]),
             ),
             None => tr.tr("dash-engine-none"),
         },
@@ -221,7 +239,10 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             tr.tr_args(
                 "dash-engine-channel",
                 &crate::i18n::make_args([
-                    ("id", crate::i18n::str_arg(&engine.engine_id)),
+                    (
+                        "id",
+                        crate::i18n::owned_arg(catalog::engine_label(engine, &tr.translator)),
+                    ),
                     (
                         "channel",
                         crate::i18n::owned_arg(engine.channel.to_string()),
@@ -499,7 +520,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             vec![
                 (34.0, machine_card),
                 (85.0, guest_tools(studio, theme)),
-                (40.0, snapshots_card(studio, theme, enabled, true)),
+                (40.0, snapshots_card(studio, theme, enabled)),
                 // Inspector and log travel together in the middle column,
                 // inspector above the log: guest tools outgrew its old
                 // weight estimate, and packing them separately put the
@@ -516,7 +537,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     } else {
         vec![
             machine_card,
-            snapshots_card(studio, theme, enabled, false),
+            snapshots_card(studio, theme, enabled),
             guest_tools(studio, theme),
             inspector_card(studio, theme),
             log_card(studio, theme),
@@ -612,7 +633,7 @@ fn engine_update_banner<'a>(studio: &'a Studio, theme: &'a Theme) -> Option<Ui<'
         return Some(
             row![
                 t::badge(tr.tr("engine-update-available"), t::Tone::Warning),
-                text(&candidate.engine_id).size(13.0),
+                text(catalog::engine_label(candidate, &tr.translator)).size(13.0),
                 t::icon_action(
                     "chevron-down",
                     tr.tr("engine-update-expand"),
@@ -629,7 +650,10 @@ fn engine_update_banner<'a>(studio: &'a Studio, theme: &'a Theme) -> Option<Ui<'
         tr.tr_args(
             "engine-update-ready-body",
             &crate::i18n::make_args([
-                ("new", crate::i18n::str_arg(&candidate.engine_id)),
+                (
+                    "new",
+                    crate::i18n::owned_arg(catalog::engine_label(candidate, &tr.translator)),
+                ),
                 ("channel", crate::i18n::owned_arg(channel)),
             ]),
         )
@@ -639,9 +663,15 @@ fn engine_update_banner<'a>(studio: &'a Studio, theme: &'a Theme) -> Option<Ui<'
             &crate::i18n::make_args([
                 (
                     "current",
-                    crate::i18n::str_arg(current_id.unwrap_or_default()),
+                    crate::i18n::owned_arg(catalog::engine_label_from_id(
+                        current_id.unwrap_or_default(),
+                        &tr.translator,
+                    )),
                 ),
-                ("new", crate::i18n::str_arg(&candidate.engine_id)),
+                (
+                    "new",
+                    crate::i18n::owned_arg(catalog::engine_label(candidate, &tr.translator)),
+                ),
                 ("channel", crate::i18n::owned_arg(channel)),
             ]),
         )
@@ -721,12 +751,7 @@ fn engine_update_banner<'a>(studio: &'a Studio, theme: &'a Theme) -> Option<Ui<'
 ///
 /// Restore and delete are disabled while the VM runs because `qemu-img` needs
 /// exclusive access to the image; the buttons say so instead of failing late.
-fn snapshots_card<'a>(
-    studio: &'a Studio,
-    theme: &'a Theme,
-    enabled: Actions,
-    paired: bool,
-) -> Ui<'a> {
+fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> Ui<'a> {
     use crate::state::Load;
 
     let tr = &studio.locale;
@@ -783,68 +808,13 @@ fn snapshots_card<'a>(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_secs() as i64);
                 let rtl = studio.locale.rtl();
-                let mut headers = vec![
-                    String::from("#"),
-                    tr.tr("snap-col-name"),
-                    tr.tr("snap-col-created"),
-                    tr.tr("snap-col-age"),
-                    tr.tr("snap-col-vm-state"),
-                    tr.tr("snap-col-actions"),
-                ];
-                let mut widths: Vec<Length> = if paired {
-                    vec![
-                        Length::Fixed(30.0),
-                        Length::Fill,
-                        Length::Fixed(122.0),
-                        Length::Fixed(64.0),
-                        Length::Fixed(80.0),
-                        Length::Fixed(152.0),
-                    ]
-                } else {
-                    vec![
-                        Length::Fixed(36.0),
-                        Length::Fill,
-                        Length::Fixed(165.0),
-                        Length::Fixed(95.0),
-                        Length::Fixed(95.0),
-                        Length::Fixed(185.0),
-                    ]
-                };
-                if rtl {
-                    headers.reverse();
-                    widths.reverse();
-                }
-                let mut table = shadcn_iced::table::table(headers)
-                    .widths(widths)
-                    .caption(tr.tr("dash-snap-caption"));
+                // Stacked per-snapshot blocks instead of a fixed-width
+                // table: at windowed/fullscreen widths the table's
+                // column widths overlapped and clipped, hiding the
+                // action buttons. Each block reads as one metadata
+                // entry: identity and actions on the first line, a
+                // single joined meta line under it.
                 for (index, snapshot) in list.snapshots.iter().enumerate() {
-                    let mut name_items: Vec<Ui<'a>> = vec![t::body(theme, snapshot.name.clone())];
-                    if index == 0 {
-                        name_items.push(t::badge(tr.tr("dash-snap-latest"), t::Tone::Success));
-                    }
-                    let name_cell: Ui<'a> = column![
-                        row(name_items)
-                            .spacing(tokens::GAP_XS)
-                            .align_y(iced::Alignment::Center),
-                        t::muted(
-                            theme,
-                            if snapshot.vm_state_bytes > 0 {
-                                tr.tr_args(
-                                    "dash-snap-with-state",
-                                    &crate::i18n::make_args([(
-                                        "size",
-                                        crate::i18n::owned_arg(crate::ui::format::bytes(
-                                            snapshot.vm_state_bytes,
-                                        )),
-                                    )]),
-                                )
-                            } else {
-                                tr.tr("dash-snap-disk-only")
-                            },
-                        ),
-                    ]
-                    .spacing(tokens::GAP_2XS)
-                    .into();
                     let restore_btn: Ui<'a> = t::secondary_enabled(
                         tr.tr("dash-restore"),
                         can_change.then(|| Message::AskRestoreSnapshot(snapshot.name.clone())),
@@ -858,27 +828,50 @@ fn snapshots_card<'a>(
                     } else {
                         vec![restore_btn, delete_btn]
                     };
-                    let actions_cell: Ui<'a> = row(action_items).spacing(tokens::GAP_XS).into();
-                    let mut cells = vec![
-                        shadcn_iced::table::Cell::Text(format!("#{}", snapshot.id)),
-                        shadcn_iced::table::Cell::Element(name_cell),
-                        shadcn_iced::table::Cell::Text(snapshot.created_label.clone()),
-                        shadcn_iced::table::Cell::Text(snapshot_age_label(
-                            snapshot.created_at_unix,
-                            now_unix,
-                            &tr.translator,
-                        )),
-                        shadcn_iced::table::Cell::Text(crate::ui::format::bytes(
-                            snapshot.vm_state_bytes,
-                        )),
-                        shadcn_iced::table::Cell::Element(actions_cell),
-                    ];
-                    if rtl {
-                        cells.reverse();
+                    // Shrink-wrapped "#id": t::muted is Fill-width and would
+                    // claim half the row, pushing the name to mid-line.
+                    let id_el: Ui<'a> = text(format!("#{}", snapshot.id))
+                        .size(13.0)
+                        .color(shadcn_iced::tokens(theme).palette.muted_foreground)
+                        .into();
+                    let mut line_items: Vec<Ui<'a>> =
+                        vec![id_el, t::body(theme, snapshot.name.clone())];
+                    if index == 0 {
+                        line_items.push(t::badge(tr.tr("dash-snap-latest"), t::Tone::Success));
                     }
-                    table = table.row(cells);
+                    line_items.push(row(action_items).spacing(tokens::GAP_XS).into());
+                    if rtl {
+                        line_items.reverse();
+                    }
+                    let line1: Ui<'a> = row(line_items)
+                        .spacing(tokens::GAP_XS)
+                        .align_y(iced::Alignment::Center)
+                        .into();
+                    let vm_state = if snapshot.vm_state_bytes > 0 {
+                        tr.tr_args(
+                            "dash-snap-with-state",
+                            &crate::i18n::make_args([(
+                                "size",
+                                crate::i18n::owned_arg(crate::ui::format::bytes(
+                                    snapshot.vm_state_bytes,
+                                )),
+                            )]),
+                        )
+                    } else {
+                        tr.tr("dash-snap-disk-only")
+                    };
+                    let meta = format!(
+                        "{} · {} · {}",
+                        snapshot_created_short(snapshot.created_at_unix, &snapshot.created_label,),
+                        snapshot_age_label(snapshot.created_at_unix, now_unix, &tr.translator),
+                        vm_state,
+                    );
+                    items.push(
+                        column![line1, t::muted(theme, meta)]
+                            .spacing(tokens::GAP_2XS)
+                            .into(),
+                    );
                 }
-                items.push(table.into());
             }
         }
     }
@@ -898,7 +891,7 @@ fn snapshots_card<'a>(
             tr.tr("dash-snap-name-ph"),
             |value| Message::Edit(crate::Field::SnapshotName, value),
         ))
-        .width(Length::Fixed(420.0))
+        .width(Length::Fill)
         .into(),
     );
     items.push(
@@ -1373,8 +1366,11 @@ fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     .into();
     let mut items: Vec<Ui<'a>> = vec![header];
     if studio.show_logs {
+        // The log always shows its last page: earlier pages stay one
+        // copy away (CopyLogs copies the whole journal), so a page
+        // slider would only let the view drift from the newest lines.
         let last_page = studio.logs.len().saturating_sub(crate::LOG_LINES);
-        let log_page = studio.log_page.min(last_page);
+        let log_page = last_page;
         items.push(
             column![
                 // Fixed height, not Fill: a Fill-height scroll area inside
@@ -1395,11 +1391,6 @@ fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     ))
                     .height(Length::Fixed(220.0))
                     .width(Length::Fill),
-                ),
-                slider(
-                    0.0..=page_position(last_page),
-                    page_position(log_page),
-                    Message::LogPage,
                 ),
                 widgets::action_bar(
                     studio.locale.rtl(),
@@ -1446,6 +1437,17 @@ fn monitor_handle() -> iced::widget::svg::Handle {
 /// Monitor art with the live screen layered inside its display rectangle.
 fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> Ui<'a> {
     let tr = &studio.locale;
+    // `t::muted` is a Fill-width, start-aligned text: inside the centered
+    // no-frame column it rendered hard left. Build the centered variant
+    // locally so the waiting / no-frame lines sit in the frame's middle.
+    let centered_muted = |value: String| -> Ui<'a> {
+        text(value)
+            .size(13.0)
+            .color(shadcn_iced::tokens(theme).palette.muted_foreground)
+            .width(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .into()
+    };
     let screen: Ui<'_> = match &studio.preview.frame {
         Some(frame) => Image::new(frame.handle.clone())
             .width(Length::Fill)
@@ -1453,7 +1455,7 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
             .into(),
         None => {
             let content: Ui<'_> = if studio.vm.launched {
-                column![t::muted(theme, tr.tr("dash-preview-waiting"))]
+                column![centered_muted(tr.tr("dash-preview-waiting"))]
                     .spacing(tokens::GAP_XS)
                     .align_x(iced::Alignment::Center)
                     .into()
@@ -1464,7 +1466,7 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
                         tr.tr("dash-preview-stopped-tip"),
                         enabled.start.then_some(Message::StartVm),
                     ),
-                    t::muted(theme, tr.tr("dash-preview-no-frame")),
+                    centered_muted(tr.tr("dash-preview-no-frame")),
                 ]
                 .spacing(tokens::GAP_XS)
                 .align_x(iced::Alignment::Center)
@@ -1529,7 +1531,9 @@ fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> U
             )
             .width(Length::Fill)
             .align_x(iced::Alignment::Center),
-            caption,
+            container(caption)
+                .width(Length::Fill)
+                .align_x(iced::Alignment::Center),
         ]
         .spacing(tokens::GAP_XS)
         .into(),
@@ -1550,6 +1554,7 @@ mod tests {
     use crate::ui::screens::dashboard::SCREEN_Y;
     use crate::ui::screens::dashboard::installer_boot_warning;
     use crate::ui::screens::dashboard::snapshot_age_label;
+    use crate::ui::screens::dashboard::snapshot_created_short;
     use crate::ui::screens::dashboard::uptime;
     use reims_core::prelude::VmConfig;
     use std::time::Instant;
@@ -1599,6 +1604,21 @@ mod tests {
         assert_eq!(snapshot_age_label(now - 90 * 86_400, now, &tr), "3 mo ago");
         assert_eq!(snapshot_age_label(now - 800 * 86_400, now, &tr), "2 y ago");
         assert_eq!(snapshot_age_label(now + 50, now, &tr), "just now");
+    }
+
+    #[test]
+    fn snapshot_created_short_drops_seconds_and_falls_back() {
+        // 1_700_000_000 is 2023-11-14 22:13:20 UTC; seconds drop off.
+        assert_eq!(
+            snapshot_created_short(1_700_000_000, "ignored"),
+            "2023-11-14 22:13"
+        );
+        // No usable timestamp: the recorded label is shown as-is.
+        assert_eq!(
+            snapshot_created_short(0, "2026-01-02 03:04:05"),
+            "2026-01-02 03:04:05"
+        );
+        assert_eq!(snapshot_created_short(-5, "recorded"), "recorded");
     }
 
     #[test]
