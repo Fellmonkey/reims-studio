@@ -92,3 +92,9 @@ local/091	Linux clipboard sequence preferred wl-paste unconditionally, pinning h
 local/092	Linux Doctor invented a 32-bit color depth instead of admitting the probe could not read it	unknown_color_depth_warns_and_holds_wgpu
 local/093	A shared NTFS portable folder was reported as an unrecognized filesystem on Linux (ntfs3/fuseblk)	linux_ntfs_fstypes_are_supported_filesystems
 local/094	The Microsoft-Hyper-V-Hypervisor blocker offered no autofix while every Linux blocker had one	hyperv_hypervisor_finding_resolves_to_its_autofix
+local/095	A failed Windows host probe defaulted WHPX to Active with the Hyper-V flag at its neutral false, inventing a DISM feature blocker	whpx_unknown_warns_without_the_hyperv_blocker
+local/096	The /dev/udmabuf blocker fired for every Linux guest although the requirement is AMD-only, blocking Intel and NVIDIA hosts	udmabuf_requirement_is_scoped_by_gpu_vendor
+local/097	Windows sound facts mirrored the output-device count into recording devices, passing hosts without a microphone as fully equipped	sound_desktop_usb_warning_table
+local/098	A malformed gpu_select setting silently disabled GPU selection instead of failing settings validation	settings_gpu_select_rejects_malformed_pairs
+local/099	The Linux tray assumed a StatusNotifier host always exists, spawning an invisible service on stock GNOME with no retry when a watcher appeared later	parse_name_has_owner_covers_gdbus_boolean_tuple
+local/100	A guest clipboard image was lost on Linux hosts without wl-copy/xclip: the payload was marked consumed although nothing had written it anywhere	guest_typed_clipboard_stages_images_before_applying
