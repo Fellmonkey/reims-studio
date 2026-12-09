@@ -1,0 +1,770 @@
+//! Guest bridge: dropped-file copying and the in-process clipboard bridge.
+mod clipboard_sync;
+mod drop_files;
+mod tasks;
+mod typing;
+
+pub(crate) use clipboard_sync::{
+    GuestTypedClipboard, HostTypedCapture, claim_paste, confirm_paste_done, new_paste_claim_token,
+    post_clipboard,
+};
+pub(crate) use drop_files::copy_dropped_file;
+pub(crate) use tasks::{
+    GuestActivity, PasteSendResult, guest_active_window_task, guest_clipboard_task,
+    guest_network_task, guest_paste_pending_task, guest_paste_send_task,
+    guest_typed_clipboard_task, host_typed_capture_task, parse_guest_activity,
+    typed_clipboard_post_task,
+};
+pub(crate) use typing::type_bootstrap_into_guest;
+
+#[cfg(test)]
+use clipboard_sync::safe_clipboard_name;
+#[cfg(test)]
+pub(crate) use clipboard_sync::{guest_typed_clipboard, typed_fingerprint};
+#[cfg(test)]
+use drop_files::{
+    DropBudget, DropRejection, MAX_DROP_ENTRIES, MAX_DROP_FILE_BYTES, MAX_DROP_TOTAL_BYTES,
+};
+
+use crate::{Message, Studio};
+use iced::Task;
+
+/// Starts the guest bridge inside the launcher process.
+///
+/// The bridge is a library in this workspace, not a separate binary that must
+/// be packaged next to the launcher: the guest only needs an HTTP endpoint
+/// on loopback, so a child process would add a packaging failure mode
+/// without adding isolation.
+pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
+    if studio.bridge.stop.is_some() {
+        return Task::none();
+    }
+    let Ok(port) = studio.form.bridge_port.trim().parse::<u16>() else {
+        studio.push_log(studio.locale.tr("act-bridge-port-invalid-log"));
+        return Task::none();
+    };
+    let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
+        .unwrap_or_else(|_| studio.bridge_token.clone());
+    let mut config = reims_guest_bridge::BridgeConfig::new(
+        port,
+        token.trim(),
+        studio.portable_root.join("share"),
+    );
+    // Additional named folders from vm.toml (`shared_folders`) mount beside
+    // the default share under /davf/<id>/. A folder whose configured path
+    // would escape the portable root was already refused by validation;
+    // resolve defensively anyway and skip anything suspicious.
+    if let Some(vm_config) = &studio.vm_config {
+        for folder in &vm_config.shared_folders {
+            let dir = studio.portable_root.join(&folder.path);
+            if dir.starts_with(&studio.portable_root) {
+                config = config.with_folder(reims_guest_bridge::SharedFolderMount {
+                    id: folder.id.clone(),
+                    dir,
+                    writable: folder.writable,
+                });
+            }
+        }
+    }
+    // Tell the guest agent which extra mounts to create: one folder id per
+    // line in <share>/.reims-folders, which it reads on its mount retries.
+    let share_dir = studio.portable_root.join("share");
+    let manifest_path = share_dir.join(".reims-folders");
+    let folder_ids: Vec<String> = studio.vm_config.as_ref().map_or_else(Vec::new, |config| {
+        config
+            .shared_folders
+            .iter()
+            .map(|folder| folder.id.clone())
+            .collect()
+    });
+    // One error collection, one log line: whichever step fails (create,
+    // tmp write, rename, remove) is reported once, not per step.
+    let folders_result: Result<(), std::io::Error> = if folder_ids.is_empty() {
+        match std::fs::remove_file(&manifest_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    } else {
+        let tmp_path = share_dir.join(".reims-folders.tmp");
+        let write_tmp = std::fs::create_dir_all(&share_dir)
+            .and_then(|()| std::fs::write(&tmp_path, folder_ids.join("\n")));
+        match write_tmp.and_then(|()| std::fs::rename(&tmp_path, &manifest_path)) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(error)
+            }
+        }
+    };
+    if let Err(error) = folders_result {
+        studio.push_log(studio.locale.tr_args(
+            "act-bridge-folders-log",
+            &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
+        ));
+    }
+    // Refresh the served guest-agent files on every bridge start, so a VM
+    // created by an older launcher picks up the current agent script the
+    // next time its bootstrap runs — not only at creation time.
+    if let Err(error) =
+        crate::vm::prepare_guest_agent(&studio.portable_root, token.trim(), &port.to_string())
+    {
+        studio.push_log(studio.locale.tr_args(
+            "act-bridge-agent-prepare-failed-log",
+            &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
+        ));
+    }
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    studio.bridge.stop = Some(stop);
+    studio.bridge.healthy = true;
+    studio.push_log(studio.locale.tr("act-bridge-started-log"));
+    Task::perform(
+        async move {
+            let server = reims_guest_bridge::serve(config);
+            tokio::select! {
+                result = server => result.map_err(|error| error.to_string()),
+                // The receiver is dropped when the VM stops; the server then
+                // exits and the task reports a clean shutdown.
+                _ = stopped => Ok(()),
+            }
+        },
+        Message::BridgeExited,
+    )
+}
+
+/// Clears the per-session clipboard/paste echo-guard state. Called when
+/// the bridge stops or exits so a restarted bridge never replays stale
+/// guards (sequences, applied ids, pending pastes) into the new session.
+pub(crate) fn reset_bridge_session(studio: &mut Studio) {
+    studio.bridge.clipboard_pending = false;
+    studio.bridge.network_pending = false;
+    studio.bridge.active_window_pending = false;
+    studio.bridge.clipboard_sequence = 0;
+    studio.bridge.clipboard_applied_id = 0;
+    studio.bridge.clipboard_posted_fingerprint.clear();
+    studio.bridge.clipboard_pending_text = None;
+    studio.bridge.paste_fetch_pending = false;
+    studio.bridge.paste_sending = false;
+    studio.bridge.paste_handled_seq = 0;
+    studio.bridge.paste_claim = None;
+}
+
+pub(crate) fn stop_bridge(studio: &mut Studio) {
+    if let Some(stop) = studio.bridge.stop.take() {
+        // The receiver may already be gone when the server failed to bind.
+        // Its exit is reported through BridgeExited either way.
+        let _ = stop.send(());
+        studio.bridge.healthy = false;
+        studio.bridge.network_report = None;
+        studio.bridge.guest_activity = None;
+        studio.bridge.auto_setup_tried = false;
+        studio.bridge.agent_active = false;
+        reset_bridge_session(studio);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DropBudget, DropRejection, GuestActivity, MAX_DROP_ENTRIES, MAX_DROP_FILE_BYTES,
+        MAX_DROP_TOTAL_BYTES, parse_guest_activity, safe_clipboard_name, typed_fingerprint,
+    };
+
+    #[test]
+    fn guest_activity_resolves_frontmost_by_pid() {
+        let report = r#"{"t":1,"sr":1,"front_pid":20,"disp":[1920,1080],"wins":[{"id":1,"pid":10,"app":"Safari","x":0,"y":0,"w":800,"h":600},{"id":2,"pid":20,"app":"Terminal","x":0,"y":0,"w":640,"h":480}]}"#;
+        assert_eq!(
+            parse_guest_activity(report),
+            Some(GuestActivity {
+                frontmost_app: Some("Terminal".to_owned()),
+                window_count: Some(2),
+                display_size: Some((1920, 1080)),
+            })
+        );
+    }
+
+    #[test]
+    fn guest_activity_without_a_matching_pid_has_no_frontmost() {
+        let report = r#"{"front_pid":99,"wins":[{"pid":10,"app":"Safari"}]}"#;
+        assert_eq!(
+            parse_guest_activity(report),
+            Some(GuestActivity {
+                frontmost_app: None,
+                window_count: Some(1),
+                display_size: None,
+            })
+        );
+        // The -1 sentinel (no frontmost application) resolves to none.
+        let report = r#"{"front_pid":-1,"disp":[1512,982],"wins":[]}"#;
+        assert_eq!(
+            parse_guest_activity(report),
+            Some(GuestActivity {
+                frontmost_app: None,
+                window_count: Some(0),
+                display_size: Some((1512, 982)),
+            })
+        );
+    }
+
+    #[test]
+    fn guest_activity_parses_the_identity_shape() {
+        let report = r#"{"bundle":"com.apple.Terminal","name":"Terminal","pid":42}"#;
+        assert_eq!(
+            parse_guest_activity(report),
+            Some(GuestActivity {
+                frontmost_app: Some("Terminal".to_owned()),
+                window_count: None,
+                display_size: None,
+            })
+        );
+    }
+
+    #[test]
+    fn guest_activity_rejects_malformed_reports() {
+        assert_eq!(parse_guest_activity("{broken"), None);
+        assert_eq!(parse_guest_activity("[]"), None);
+        assert_eq!(parse_guest_activity(""), None);
+        assert_eq!(parse_guest_activity("not json"), None);
+    }
+
+    #[test]
+    fn clipboard_names_are_made_bridge_safe_and_unique() {
+        let mut taken = Vec::new();
+        // Spaces survive (the bridge accepts internal spaces); only
+        // characters outside the clipboard-name charset become `_`.
+        assert_eq!(
+            safe_clipboard_name("my notes (final).txt", &mut taken),
+            "my notes _final_.txt"
+        );
+        assert_eq!(
+            safe_clipboard_name("my notes (final).txt", &mut taken),
+            "my notes _final_.txt-2"
+        );
+        assert_eq!(
+            safe_clipboard_name("  padded name.txt  ", &mut taken),
+            "padded name.txt"
+        );
+        assert_eq!(safe_clipboard_name("...hidden", &mut taken), "hidden");
+        // Trimming the space exposes a leading dot; the loop strips both.
+        assert_eq!(safe_clipboard_name(" .hidden", &mut taken), "hidden-2");
+        assert_eq!(safe_clipboard_name("тест.txt", &mut taken), "____.txt");
+        assert_eq!(safe_clipboard_name("", &mut taken), "file");
+
+        // The dedup suffix respects the 128-byte cap.
+        let long = "a".repeat(128);
+        assert_eq!(safe_clipboard_name(&long, &mut taken).len(), 128);
+        let deduped = safe_clipboard_name(&long, &mut taken);
+        assert_eq!(deduped.len(), 128);
+        assert!(deduped.ends_with("-2"), "{deduped}");
+        assert!(reims_guest_bridge::is_valid_clipboard_name(&deduped));
+    }
+
+    #[test]
+    fn typed_fingerprint_names_sizes() {
+        let entries = vec![
+            (String::from("a.txt"), vec![1u8, 2, 3]),
+            (String::from("b.png"), vec![9u8]),
+        ];
+        assert_eq!(typed_fingerprint(&entries), "a.txt:3,b.png:1");
+        assert_eq!(typed_fingerprint(&[]), "");
+    }
+
+    #[test]
+    fn drop_budget_counts_entries_up_to_the_limit() {
+        assert_eq!(MAX_DROP_ENTRIES, 256, "the shipped entry limit");
+        let mut budget = DropBudget::default();
+        for _ in 0..MAX_DROP_ENTRIES {
+            budget.observe(0, true).expect("entry within the limit");
+        }
+        assert_eq!(budget.entries, MAX_DROP_ENTRIES);
+        assert_eq!(
+            budget.observe(0, true),
+            Err(DropRejection::TooManyEntries),
+            "entry 257 is rejected"
+        );
+        assert_eq!(
+            budget.entries, MAX_DROP_ENTRIES,
+            "rejection commits nothing"
+        );
+    }
+
+    #[test]
+    fn drop_budget_directories_count_entries_but_not_bytes() {
+        let mut budget = DropBudget::default();
+        // A directory's metadata length is not file data: even a huge
+        // len charges no bytes and trips no per-file cap. (Symlinks and
+        // special files never reach observe at all — walk_drop skips
+        // them first — so they count toward nothing.)
+        budget.observe(u64::MAX, false).expect("directory entry");
+        assert_eq!(budget.entries, 1);
+        assert_eq!(budget.total_bytes, 0);
+        // But directories do count toward the entry limit.
+        for _ in 1..MAX_DROP_ENTRIES {
+            budget.observe(0, false).expect("entry within the limit");
+        }
+        assert_eq!(budget.observe(0, false), Err(DropRejection::TooManyEntries));
+    }
+
+    #[test]
+    fn drop_budget_rejects_a_file_over_the_per_file_limit() {
+        assert_eq!(MAX_DROP_FILE_BYTES, 2 * 1024 * 1024 * 1024);
+        let mut at_limit = DropBudget::default();
+        at_limit
+            .observe(MAX_DROP_FILE_BYTES, true)
+            .expect("exactly at the per-file limit passes");
+        let mut over = DropBudget::default();
+        assert_eq!(
+            over.observe(MAX_DROP_FILE_BYTES + 1, true),
+            Err(DropRejection::FileTooLarge)
+        );
+        assert_eq!(over.entries, 0, "rejection commits nothing");
+        assert_eq!(over.total_bytes, 0, "rejection commits nothing");
+    }
+
+    #[test]
+    fn drop_budget_rejects_total_overflow_without_wrapping() {
+        assert_eq!(MAX_DROP_TOTAL_BYTES, 4 * 1024 * 1024 * 1024);
+        // Two max-size files land exactly on the total cap; the next
+        // byte is rejected. This pure test replaces the former
+        // 3 x 1.5 GiB sparse-fixture integration test, which could
+        // fill a real disk on filesystems without sparse support;
+        // no-destination-on-rejection stays covered by the small-file
+        // entry-limit integration tests below.
+        let mut budget = DropBudget::default();
+        budget
+            .observe(MAX_DROP_FILE_BYTES, true)
+            .expect("first max-size file");
+        budget
+            .observe(MAX_DROP_FILE_BYTES, true)
+            .expect("second max-size file reaches the total cap exactly");
+        assert_eq!(budget.total_bytes, MAX_DROP_TOTAL_BYTES);
+        assert_eq!(budget.observe(1, true), Err(DropRejection::TotalTooLarge));
+        // Saturating arithmetic: a total already at u64::MAX cannot
+        // wrap around to a small (passing) sum.
+        let mut maxed = DropBudget {
+            total_bytes: u64::MAX,
+            entries: 0,
+        };
+        assert_eq!(maxed.observe(1, true), Err(DropRejection::TotalTooLarge));
+        assert_eq!(maxed.total_bytes, u64::MAX);
+        // Entry counting saturates the same way.
+        let mut full = DropBudget {
+            total_bytes: 0,
+            entries: u64::MAX,
+        };
+        assert_eq!(full.observe(0, false), Err(DropRejection::TooManyEntries));
+    }
+
+    #[test]
+    fn drop_budget_root_file_obeys_bytes_without_counting_an_entry() {
+        let mut budget = DropBudget::default();
+        assert_eq!(
+            budget.observe_root_file(MAX_DROP_FILE_BYTES + 1),
+            Err(DropRejection::FileTooLarge),
+            "root file over the per-file limit"
+        );
+        assert_eq!(budget.entries, 0);
+        budget
+            .observe_root_file(MAX_DROP_FILE_BYTES)
+            .expect("root file at the per-file limit");
+        assert_eq!(budget.entries, 0, "the root is never an entry");
+        assert_eq!(budget.total_bytes, MAX_DROP_FILE_BYTES);
+    }
+
+    #[test]
+    fn dropped_folder_is_bounded() {
+        use super::copy_dropped_file;
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("many");
+        std::fs::create_dir_all(&source).expect("source dir");
+        for index in 0..300 {
+            std::fs::write(source.join(format!("f{index}.txt")), b"x").expect("file");
+        }
+        let share = directory.path().join("share");
+        let error = copy_dropped_file(&source, &share, &tr).expect_err("too many files");
+        assert!(error.contains("too many files"), "{error}");
+    }
+
+    #[test]
+    fn dropped_folder_with_exactly_the_entry_limit_passes() {
+        use super::copy_dropped_file;
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("exact");
+        std::fs::create_dir_all(&source).expect("source dir");
+        for index in 0..256 {
+            std::fs::write(source.join(format!("f{index}.txt")), b"x").expect("file");
+        }
+        let share = directory.path().join("share");
+        let summary = copy_dropped_file(&source, &share, &tr).expect("256 files pass");
+        assert!(summary.contains("256"), "{summary}");
+        let incoming = share.join("incoming");
+        let delivered: Vec<_> = std::fs::read_dir(&incoming)
+            .expect("incoming")
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert_eq!(delivered.len(), 1, "one delivered folder: {delivered:?}");
+        let folder = delivered[0].path();
+        assert!(
+            !folder
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .starts_with(".staging-"),
+            "staging name must not be delivered: {folder:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&folder).expect("delivered").count(),
+            256,
+            "all 256 files delivered"
+        );
+    }
+
+    #[test]
+    fn two_rapid_same_name_drops_land_as_two_distinct_destinations() {
+        use super::copy_dropped_file;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let share = directory.path().join("share");
+        // Same file name, different contents, dropped concurrently (the
+        // GUI runs each drop on its own spawn_blocking worker): neither
+        // staging nor destination selection may collide or overwrite.
+        let mut sources = Vec::new();
+        for (label, body) in [("a", "first-drop-body"), ("b", "second-drop-body")] {
+            let source = directory.path().join(label).join("report.txt");
+            std::fs::create_dir_all(source.parent().expect("parent")).expect("source dir");
+            std::fs::write(&source, body).expect("source file");
+            sources.push(source);
+        }
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for source in &sources {
+                let share = share.clone();
+                handles.push(scope.spawn(move || {
+                    let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+                    copy_dropped_file(source, &share, &tr)
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("drop thread").expect("drop succeeds");
+            }
+        });
+        let incoming = share.join("incoming");
+        let mut bodies: Vec<String> = std::fs::read_dir(&incoming)
+            .expect("incoming")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| std::fs::read_to_string(entry.path()).expect("delivered file"))
+            .collect();
+        bodies.sort();
+        assert_eq!(bodies, ["first-drop-body", "second-drop-body"]);
+    }
+
+    #[test]
+    fn dropped_folder_over_the_entry_limit_leaves_no_partial_dir() {
+        use super::copy_dropped_file;
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("over");
+        std::fs::create_dir_all(&source).expect("source dir");
+        for index in 0..257 {
+            std::fs::write(source.join(format!("f{index}.txt")), b"x").expect("file");
+        }
+        let share = directory.path().join("share");
+        let error = copy_dropped_file(&source, &share, &tr).expect_err("257 files fail");
+        assert!(error.contains("too many files"), "{error}");
+        let incoming = share.join("incoming");
+        assert!(
+            !incoming.exists()
+                || std::fs::read_dir(&incoming)
+                    .expect("incoming")
+                    .next()
+                    .is_none(),
+            "no partial or staging dir left behind"
+        );
+    }
+
+    // The former total-bytes integration test (three sparse 1.5 GiB
+    // files) and the former single-file oversize integration test
+    // (`dropped_oversize_file_is_refused_before_copying`, a 2 GiB+1
+    // sparse root file) are replaced by the pure DropBudget tests
+    // above: `drop_budget_root_file_obeys_bytes_without_counting_an_entry`
+    // covers `observe_root_file(MAX_DROP_FILE_BYTES + 1)` — the exact
+    // per-file/root-cap path `walk_drop` uses for a dropped root file —
+    // and `drop_budget_rejects_a_file_over_the_per_file_limit` /
+    // `drop_budget_rejects_total_overflow_without_wrapping` cover the
+    // per-file and total caps. `copy_dropped_file`/`walk_drop` carry no
+    // separate size logic: the pre-flight walk charges `metadata.len()`
+    // to the same DropBudget before any staging or copy, so only its
+    // budget rejection ever needed multi-GiB fixtures. Those fixtures
+    // were also flaky by class — sparse files can allocate for real
+    // (NTFS under load, or filesystems without sparse support) and fill
+    // the disk. Real-IO copy behavior and refusal-before-copying (no
+    // destination left behind) stay covered by the small-file
+    // integration tests around here (`dropped_folder_is_bounded`,
+    // `dropped_folder_over_the_entry_limit_leaves_no_partial_dir`).
+
+    /// Fake bridge over a real loopback socket: serves a files payload
+    /// whose name contains a space and asserts the bytes request travels
+    /// percent-encoded (`my%20notes.txt`).
+    #[test]
+    fn guest_typed_clipboard_downloads_spaced_names_percent_encoded() {
+        use super::guest_typed_clipboard;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        // Sets the shared `done` flag on drop, so a panicking client call
+        // still ends the fake bridge instead of leaking its thread.
+        struct FinishOnDrop(Arc<AtomicBool>);
+        impl Drop for FinishOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let payload: &[u8] = b"hello";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("fake bridge listener");
+        let port = listener.local_addr().expect("address").port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        // The client pools connections, so the fake bridge speaks HTTP/1.1
+        // keep-alive: several requests per connection, a request never
+        // split from its response by a close. Closing a pooled connection
+        // under the client makes it retry on a dead socket (a reset on
+        // Windows, a refused retry once the listener is gone). `done` ends
+        // the server once the client call returned - no timer decides the
+        // outcome, and the trailing ack (only sent when the host could
+        // write its clipboard) needs no special case.
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        // A nonblocking listener can hand back a nonblocking
+                        // socket on Windows, and then reads return WouldBlock
+                        // before the client's request arrives. The read
+                        // timeout below needs blocking mode to mean
+                        // anything.
+                        stream.set_nonblocking(false).expect("blocking stream");
+                        stream
+                            .set_read_timeout(Some(Duration::from_millis(200)))
+                            .expect("read timeout");
+                        let mut buffered: Vec<u8> = Vec::new();
+                        loop {
+                            // Read one complete request head, then the body
+                            // the head announces (the ack POST has one).
+                            let head_end = loop {
+                                if let Some(at) =
+                                    buffered.windows(4).position(|window| window == b"\r\n\r\n")
+                                {
+                                    break Some(at + 4);
+                                }
+                                let mut chunk = [0_u8; 1024];
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break None,
+                                    Ok(read) => buffered.extend_from_slice(&chunk[..read]),
+                                    Err(error)
+                                        if matches!(
+                                            error.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        // No request in flight: a keep-alive
+                                        // connection may just be idle, so
+                                        // only a finished client ends us.
+                                        if server_done.load(Ordering::Relaxed) {
+                                            return;
+                                        }
+                                    }
+                                    Err(_) => break None,
+                                }
+                            };
+                            let Some(head_end) = head_end else { break };
+                            let head = String::from_utf8_lossy(&buffered[..head_end]).into_owned();
+                            buffered.drain(..head_end);
+                            let request_line = head.lines().next().unwrap_or_default();
+                            let path = request_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let length = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    if !name.trim().eq_ignore_ascii_case("content-length") {
+                                        return None;
+                                    }
+                                    value.trim().parse::<usize>().ok()
+                                })
+                                .unwrap_or(0);
+                            while buffered.len() < length {
+                                let mut chunk = [0_u8; 1024];
+                                match stream.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(read) => buffered.extend_from_slice(&chunk[..read]),
+                                }
+                            }
+                            buffered.drain(..length.min(buffered.len()));
+                            let (status, body): (&str, Vec<u8>) = if path == "/clipboard.json" {
+                                (
+                                    "200 OK",
+                                    br#"{"kind":"files","id":7,"files":[{"name":"my notes.txt","size":5}]}"#
+                                        .to_vec(),
+                                )
+                            } else if path.starts_with("/clipboard/bytes/7/") {
+                                assert!(
+                                    path.contains("my%20notes.txt"),
+                                    "spaced name must be percent-encoded in the request path: {path}"
+                                );
+                                ("200 OK", payload.to_vec())
+                            } else if path == "/clipboard/ack" {
+                                ("204 No Content", Vec::new())
+                            } else {
+                                ("404 Not Found", Vec::new())
+                            };
+                            let response = format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            // A client that went away early must not kill
+                            // the fake bridge for the remaining requests.
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.write_all(&body);
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if server_done.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fake bridge accept failed: {error}"),
+                }
+            }
+        });
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let finish = FinishOnDrop(Arc::clone(&done));
+        let outcome = guest_typed_clipboard(port, "", root, "", 0).expect("guest typed clipboard");
+        drop(finish);
+        server.join().expect("fake bridge thread");
+        match outcome {
+            super::GuestTypedClipboard::Files {
+                id,
+                dir,
+                applied: _,
+            } => {
+                assert_eq!(id, 7);
+                assert_eq!(dir, root.join("clipboard-guest").join("7"));
+                let delivered = std::fs::read(dir.join("my notes.txt")).expect("delivered file");
+                assert_eq!(delivered, payload, "file bytes round-trip");
+            }
+            other => panic!("expected Files outcome, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_root_symlink_is_a_clean_zero_file_noop() {
+        use super::copy_dropped_file;
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let outside = directory.path().join("outside-secret.txt");
+        std::fs::write(&outside, b"secret").expect("outside file");
+        let link = directory.path().join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        let share = directory.path().join("share");
+        let summary = copy_dropped_file(&link, &share, &tr).expect("root symlink drop is a no-op");
+        assert!(summary.contains('0'), "{summary}");
+        let incoming = share.join("incoming");
+        let delivered = std::fs::read_dir(&incoming)
+            .expect("incoming")
+            .filter_map(|entry| entry.ok())
+            .count();
+        assert_eq!(delivered, 0, "nothing may be delivered for a symlink root");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_fifo_is_skipped_not_copied() {
+        use super::copy_dropped_file;
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("drop");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::write(source.join("real.txt"), b"real").expect("real file");
+        let fifo = source.join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        if !made.success() {
+            // No mkfifo on this host: the code guard still applies, but
+            // there is no fixture to plant.
+            return;
+        }
+        let share = directory.path().join("share");
+        let summary = copy_dropped_file(&source, &share, &tr).expect("copy drop");
+        assert!(summary.contains('1'), "{summary}");
+        let incoming = share.join("incoming");
+        let mut names: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&incoming).expect("incoming").flatten() {
+            let folder = entry.path();
+            for inner in std::fs::read_dir(&folder)
+                .expect("delivered folder")
+                .flatten()
+            {
+                names.push(inner.file_name().to_string_lossy().into_owned());
+            }
+        }
+        assert_eq!(names, ["real.txt"], "the fifo must not be delivered");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_symlinks_are_skipped_not_followed() {
+        use super::copy_dropped_file;
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let outside = directory.path().join("outside-secret.txt");
+        std::fs::write(&outside, b"secret").expect("outside file");
+        let source = directory.path().join("drop");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::write(source.join("real.txt"), b"real").expect("real file");
+        std::os::unix::fs::symlink(&outside, source.join("link.txt")).expect("symlink");
+        let share = directory.path().join("share");
+        let summary = copy_dropped_file(&source, &share, &tr).expect("copy drop");
+        assert!(summary.contains("1"), "{summary}");
+        let incoming = share.join("incoming");
+        let copied: Vec<String> = std::fs::read_dir(&incoming)
+            .expect("incoming")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                let inner: Vec<String> = std::fs::read_dir(path)
+                    .map(|entries| {
+                        entries
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                format!("{name}:{inner:?}")
+            })
+            .collect();
+        assert!(
+            copied.iter().all(|entry| !entry.contains("link")),
+            "symlink was not followed: {copied:?}"
+        );
+    }
+}

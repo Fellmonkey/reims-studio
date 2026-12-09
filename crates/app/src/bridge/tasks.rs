@@ -1,0 +1,408 @@
+use super::clipboard_sync::{
+    HostTypedCapture, capture_typed_clipboard, claim_paste, confirm_paste_done,
+    guest_typed_clipboard, new_paste_claim_token, post_typed_clipboard,
+};
+use super::typing::press_keys;
+use crate::Message;
+use iced::Task;
+use std::path::PathBuf;
+
+/// One authenticated loopback GET against the guest bridge, returning
+/// the response body as text. Blocking; call on a worker. `read_key` /
+/// `body_key` are the caller's existing ftl failure keys, preserved
+/// verbatim per caller.
+fn bridge_get_text(
+    port: u16,
+    token: &str,
+    path: &str,
+    locale: crate::i18n::Locale,
+    read_key: &str,
+    body_key: &str,
+) -> Result<String, String> {
+    let tr = crate::i18n::Translator::new(locale);
+    let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let mut response = agent
+        .get(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .map_err(|error| tr.format_error(read_key, error))?;
+    response
+        .body_mut()
+        .read_to_string()
+        .map_err(|error| tr.format_error(body_key, error))
+}
+
+/// Reads the current guest clipboard text through the loopback bridge.
+pub(crate) fn guest_clipboard_task(
+    port: u16,
+    token: String,
+    locale: crate::i18n::Locale,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                bridge_get_text(
+                    port,
+                    &token,
+                    "/clipboard",
+                    locale,
+                    "clip-read-failed",
+                    "clip-body-failed",
+                )
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
+        },
+        Message::GuestClipboardRead,
+    )
+}
+
+/// One typed host capture on a worker thread.
+pub(crate) fn host_typed_capture_task(last_sequence: u32) -> Task<Message> {
+    // A panicked worker must fall back to the *last* sequence, not 0:
+    // reporting 0 would look like "sequence unknown" and force a full
+    // re-probe (or worse, stamp 0 over a newer sequence) next tick.
+    let fallback_sequence = last_sequence;
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || capture_typed_clipboard(last_sequence))
+                .await
+                .unwrap_or(HostTypedCapture::Unchanged(fallback_sequence))
+        },
+        Message::HostTypedClipboard,
+    )
+}
+
+/// Posts one typed capture on a worker thread.
+pub(crate) fn typed_clipboard_post_task(
+    port: u16,
+    token: String,
+    capture: HostTypedCapture,
+    locale: crate::i18n::Locale,
+) -> Task<Message> {
+    // The sequence travels with the post result: the caller stamps it
+    // only on success, so a failed post re-captures/reposts next tick
+    // instead of advancing past content the guest never received. An
+    // `Unchanged` capture posts nothing and yields the empty-fingerprint
+    // sentinel with its own sequence.
+    let sequence = match &capture {
+        HostTypedCapture::Files { sequence, .. }
+        | HostTypedCapture::Image { sequence, .. }
+        | HostTypedCapture::Unchanged(sequence) => *sequence,
+    };
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let tr = crate::i18n::Translator::new(locale);
+                post_typed_clipboard(port, &token, &capture, &tr)
+                    .map(|fingerprint| (fingerprint, sequence))
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
+        },
+        Message::TypedClipboardPosted,
+    )
+}
+
+/// Reads and applies the typed bridge clipboard on a worker thread.
+pub(crate) fn guest_typed_clipboard_task(
+    port: u16,
+    token: String,
+    root: PathBuf,
+    posted_fingerprint: String,
+    applied_id: u64,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                guest_typed_clipboard(port, &token, &root, &posted_fingerprint, applied_id)
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
+        },
+        Message::GuestTypedClipboard,
+    )
+}
+
+/// Reads the guest agent's network report through the loopback bridge: its
+/// interface addresses and default gateway, as text lines the agent posts.
+pub(crate) fn guest_network_task(
+    port: u16,
+    token: String,
+    locale: crate::i18n::Locale,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                bridge_get_text(
+                    port,
+                    &token,
+                    "/network",
+                    locale,
+                    "clip-network-read-failed",
+                    "clip-network-body-failed",
+                )
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("network task failed: {error}")))
+        },
+        Message::GuestNetworkRead,
+    )
+}
+
+/// The parsed core of the guest agent's active-window report: which
+/// app is frontmost in the guest and how many windows it reported.
+/// `window_count` is `None` for identity-mode reports (frontmost app
+/// name + pid only, no window list), where a count would be a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GuestActivity {
+    /// Name of the frontmost app, when the report resolves one.
+    pub frontmost_app: Option<String>,
+    /// Number of reported windows, when the report carries a list.
+    pub window_count: Option<usize>,
+    /// Main display size `(width, height)`, when reported.
+    pub display_size: Option<(u64, u64)>,
+}
+
+/// Parses one active-window report body into [`GuestActivity`].
+///
+/// Two agent shapes exist: the full-geometry report
+/// (`{"front_pid":P,"disp":[w,h],"wins":[{"pid":P,"app":"…",…}]}`) and
+/// the identity report (`{"bundle":"…","name":"…","pid":P}`). The
+/// frontmost app is the first window whose pid equals `front_pid`
+/// (identity reports fall back to the top-level `name`/`pid`);
+/// anything malformed — non-JSON, a non-object, or a window list that
+/// is not an array — yields `None` so the caller keeps its previous
+/// state instead of acting on a guess.
+pub(crate) fn parse_guest_activity(report: &str) -> Option<GuestActivity> {
+    let value: serde_json::Value = serde_json::from_str(report).ok()?;
+    value.as_object()?;
+    let wins = value.get("wins").and_then(serde_json::Value::as_array);
+    let front_pid = value
+        .get("front_pid")
+        .and_then(serde_json::Value::as_i64)
+        .or_else(|| value.get("pid").and_then(serde_json::Value::as_i64));
+    let frontmost_from_wins = wins.and_then(|wins| {
+        let front_pid = front_pid.filter(|pid| *pid >= 0)?;
+        wins.iter()
+            .find(|window| window.get("pid").and_then(serde_json::Value::as_i64) == Some(front_pid))
+    });
+    let frontmost_app = frontmost_from_wins
+        .and_then(|window| window.get("app"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        });
+    let display_size = value
+        .get("disp")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|disp| match (disp.first(), disp.get(1)) {
+            (Some(w), Some(h)) => Some((
+                w.as_u64().unwrap_or_default(),
+                h.as_u64().unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .filter(|(w, h)| *w > 0 && *h > 0);
+    Some(GuestActivity {
+        frontmost_app,
+        window_count: wins.map(Vec::len),
+        display_size,
+    })
+}
+
+/// Reads the guest agent's active-window report through the loopback
+/// bridge: the frontmost app and window list from the wingeom helper,
+/// or the identity-only report when no helper runs. A `404` (nothing
+/// reported yet) surfaces as `Err` and the handler keeps its previous
+/// state, exactly like the network-report read.
+pub(crate) fn guest_active_window_task(
+    port: u16,
+    token: String,
+    locale: crate::i18n::Locale,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                bridge_get_text(
+                    port,
+                    &token,
+                    "/active-window",
+                    locale,
+                    "clip-network-read-failed",
+                    "clip-network-body-failed",
+                )
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("active window task failed: {error}")))
+        },
+        Message::GuestActiveWindowRead,
+    )
+}
+
+/// Asks the bridge whether the guest agent staged a paste waiting for the
+/// host to press the paste chord. The agent holds its own request open
+/// until the chord is confirmed, so this only reports the sequence.
+pub(crate) fn guest_paste_pending_task(
+    port: u16,
+    token: String,
+    locale: crate::i18n::Locale,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let body = bridge_get_text(
+                    port,
+                    &token,
+                    "/input/paste-pending",
+                    locale,
+                    "clip-network-read-failed",
+                    "clip-network-body-failed",
+                )?;
+                let trimmed = body.trim();
+                if trimmed.is_empty() {
+                    return Ok(None);
+                }
+                let tr = crate::i18n::Translator::new(locale);
+                trimmed.parse::<u64>().map(Some).map_err(|error| {
+                    tr.format_args(
+                        "clip-network-body-failed",
+                        Some(&crate::i18n::make_args([(
+                            "error",
+                            crate::i18n::owned_arg(error.to_string()),
+                        )])),
+                    )
+                })
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("paste pending task failed: {error}")))
+        },
+        Message::GuestPastePending,
+    )
+}
+
+/// Outcome of one [`guest_paste_send_task`] run, carrying everything the
+/// update handler needs to maintain the retained claim in
+/// `BridgeUiState::paste_claim`:
+///
+/// - `Confirmed`: we held the claim, pressed (unless a retained claim said
+///   the chord had already gone out), and the bridge accepted the
+///   confirmation.
+/// - `StoodDown`: another presser (the CLI) holds the claim for this
+///   sequence; the handler drops its retained claim and stops polling
+///   this sequence.
+/// - `Failed`: transport or QMP failure. `pressed` says whether the
+///   chord already went out under `token`; the handler retains exactly
+///   that pair so the next poll retries the same phase instead of
+///   presenting a different token the server would refuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PasteSendResult {
+    /// Pressed (or confirmed on a confirm-only retry) and confirmed.
+    Confirmed(u64),
+    /// Another presser holds the claim for this sequence.
+    StoodDown(u64),
+    /// The attempt failed after (maybe) claiming; retry with this token.
+    Failed {
+        /// Sequence of the staged paste.
+        seq: u64,
+        /// Claim token to retain for the retry.
+        token: String,
+        /// Whether the chord already went out under `token`.
+        pressed: bool,
+        /// Human-readable failure text for the log.
+        error: String,
+    },
+}
+
+/// Presses the paste chord in the guest over QMP, then confirms the staged
+/// paste to the bridge so the waiting agent can restore its clipboard.
+/// Runs on a blocking thread: the QMP socket is synchronous.
+///
+/// `claim_token`/`pressed` are the retained claim from
+/// `BridgeUiState::paste_claim` for `seq`: the same token is re-presented
+/// on every retry (the bridge replays a claim idempotently for the
+/// holding token), and when `pressed` is set the chord is not pressed
+/// again — only the confirmation is retried.
+pub(crate) fn guest_paste_send_task(
+    keys: Vec<String>,
+    socket: std::path::PathBuf,
+    port: u16,
+    token: String,
+    seq: u64,
+    claim_token: String,
+    pressed: bool,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            let fallback_token = claim_token.clone();
+            let fallback_pressed = pressed;
+            tokio::task::spawn_blocking(move || {
+                let agent = crate::http::loopback_agent(std::time::Duration::from_secs(5));
+                let mut claim_token = claim_token;
+                let mut pressed = pressed;
+                let failed =
+                    |token: String, pressed: bool, error: String| PasteSendResult::Failed {
+                        seq,
+                        token,
+                        pressed,
+                        error,
+                    };
+                // Bounded claim attempts (2): a 409 on the first attempt
+                // either means another presser (the CLI) genuinely holds
+                // this sequence, or our retained token no longer matches
+                // the server's claim (it timed out server-side and the
+                // sequence was restaged). Mint a fresh token and retry
+                // once; a second 409 is a genuine stand-down.
+                for attempt in 0..2 {
+                    match claim_paste(&agent, port, &token, &claim_token, seq) {
+                        Ok(true) => {
+                            if !pressed {
+                                let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                                let session_key =
+                                    crate::qmp::SessionKey::new(Some(socket.clone()), 0);
+                                if let Err(error) =
+                                    crate::qmp::with_qmp_session(&session_key, |reader| {
+                                        press_keys(reader, &refs)
+                                    })
+                                {
+                                    return failed(claim_token, false, error);
+                                }
+                                pressed = true;
+                            }
+                            return match confirm_paste_done(&agent, port, &token, &claim_token, seq)
+                            {
+                                Ok(()) => PasteSendResult::Confirmed(seq),
+                                Err(error) => failed(claim_token, pressed, error),
+                            };
+                        }
+                        Ok(false) => {
+                            if attempt == 0 {
+                                claim_token = new_paste_claim_token();
+                                pressed = false;
+                                continue;
+                            }
+                            return PasteSendResult::StoodDown(seq);
+                        }
+                        Err(error) => return failed(claim_token, pressed, error),
+                    }
+                }
+                PasteSendResult::StoodDown(seq)
+            })
+            .await
+            .unwrap_or_else(|error| PasteSendResult::Failed {
+                seq,
+                token: fallback_token,
+                pressed: fallback_pressed,
+                error: format!("paste send task failed: {error}"),
+            })
+        },
+        Message::GuestPasteSent,
+    )
+}
