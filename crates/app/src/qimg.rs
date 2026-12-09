@@ -5,8 +5,11 @@
 //! `snapshot` (list/apply) depend on this module, never on each other.
 
 use std::path::Path;
+use std::process::Command;
 
 use crate::error::{AppError, AppResult};
+use crate::i18n::Translator;
+use crate::output;
 
 /// One internal snapshot of `disk.qcow2`, as reported by `qemu-img info`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,7 +206,7 @@ pub(crate) fn parse_snapshots_json(raw: &[u8]) -> Result<Vec<SnapshotInfo>, Stri
             .and_then(|field| {
                 field
                     .as_u64()
-                    .or_else(|| field.as_i64().map(|v| v.max(0) as u64))
+                    .or_else(|| field.as_i64().map(|v| u64::try_from(v.max(0)).unwrap_or(0)))
             })
             .unwrap_or(0);
         let icount = entry
@@ -252,7 +255,7 @@ fn created_label(entry: &serde_json::Value, created_at_unix: i64) -> String {
 /// # Errors
 ///
 /// Returns [`AppError::Invalid`] naming whichever piece is missing.
-pub(crate) fn ensure_tools(img: &Path, disk: &Path, tr: &crate::i18n::Translator) -> AppResult<()> {
+pub(crate) fn ensure_tools(img: &Path, disk: &Path, tr: &Translator) -> AppResult<()> {
     if !img.is_file() {
         return Err(AppError::Invalid(tr.format("img-no-binary")));
     }
@@ -260,6 +263,54 @@ pub(crate) fn ensure_tools(img: &Path, disk: &Path, tr: &crate::i18n::Translator
         return Err(AppError::Invalid(tr.format("img-no-disk")));
     }
     Ok(())
+}
+
+/// Runs `qemu-img info --force-share --output=json` on `disk` and parses the
+/// result, shared by disk compaction and snapshot listing.
+///
+/// Callers run [`ensure_tools`] first; this helper only spawns the tool and
+/// parses its output. The error keys are the ones both callers already
+/// surfaced (`disk-img-run` for a spawn failure, `disk-img-info` for a tool
+/// or parse failure), so the user-facing messages are unchanged.
+///
+/// # Errors
+///
+/// Returns [`AppError::Task`] with `disk-img-run` when `qemu-img` cannot be
+/// started, or `disk-img-info` when it fails or its output is not valid JSON.
+pub(crate) fn info(img: &Path, disk: &Path, tr: &Translator) -> AppResult<Qcow2Info> {
+    let mut command = Command::new(img);
+    output::no_console_window(&mut command);
+    let output = command
+        .args(["info", "--force-share", "--output=json"])
+        .arg(disk)
+        .output()
+        .map_err(|error| {
+            AppError::Task(tr.format_args(
+                "disk-img-run",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.to_string()),
+                )])),
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(AppError::Task(tr.format_args(
+            "disk-img-info",
+            Some(&crate::i18n::make_args([(
+                "error",
+                crate::i18n::owned_arg(output::detail(&output)),
+            )])),
+        )));
+    }
+    parse_qcow2_info(&output.stdout).map_err(|error| {
+        AppError::Task(tr.format_args(
+            "disk-img-info",
+            Some(&crate::i18n::make_args([(
+                "error",
+                crate::i18n::owned_arg(error.to_string()),
+            )])),
+        ))
+    })
 }
 
 #[cfg(test)]

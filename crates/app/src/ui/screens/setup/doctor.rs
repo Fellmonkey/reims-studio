@@ -7,7 +7,7 @@ use crate::ui::tokens;
 use crate::{Message, Studio, warning_signature};
 use iced::Theme;
 use iced::widget::{checkbox, column, container};
-use reims_platform::{Level, PreflightReport};
+use reims_platform::PreflightReport;
 
 /// Whether the user accepted the advisory findings currently on screen.
 ///
@@ -54,33 +54,19 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             let filtered = shown.findings.len() != report.findings.len();
             let report = &shown;
             let mut items: Vec<Ui<'a>> = Vec::new();
+            // The raw fix title, unlike Settings, which localizes it
+            // (see widgets::doctor_fix_action for the shared builder).
             let actions = |finding: &reims_platform::Finding| -> Option<Ui<'a>> {
                 let automatic = studio
                     .doctor
                     .fixes
                     .iter()
                     .find(|fix| fix.code == finding.code && !fix.done);
-                if let Some(fix) = automatic {
-                    Some(
-                        shadcn_iced::button::button(tr.tr_args(
-                            "doctor-apply-fix",
-                            &crate::i18n::make_args([(
-                                "title",
-                                crate::i18n::owned_arg(fix.title.clone()),
-                            )]),
-                        ))
-                        .variant(shadcn_iced::button::Variant::Secondary)
-                        .on_press(Message::ApplyDoctorFix(finding.code.to_string()))
-                        .into(),
-                    )
-                } else if finding.level != Level::Ok {
-                    Some(t::secondary(
-                        tr.tr("doctor-how-to-fix"),
-                        Message::ShowFixHelp(finding.code),
-                    ))
-                } else {
-                    None
-                }
+                crate::ui::widgets::doctor_fix_action(
+                    studio,
+                    finding,
+                    automatic.map(|fix| fix.title.as_str()),
+                )
             };
             items.push(crate::ui::doctor::panel(
                 theme,

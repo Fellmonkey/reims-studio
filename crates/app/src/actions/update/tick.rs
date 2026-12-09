@@ -294,11 +294,7 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
                 if studio.vm.liveness_misses >= crate::constants::VM_LIVENESS_MISSES_TO_STOP {
                     stop_bridge(studio);
                     studio.vm.mark_stopped();
-                    studio.vm.started_at = None;
-                    studio.vm.liveness_misses = 0;
-                    studio.vm.status = None;
-                    studio.metrics.vm = None;
-                    studio.preview.error = None;
+                    studio.reset_vm_run_state();
                     studio.notify(
                         Tone::Error,
                         studio.locale.tr("act-qemu-stopped-unexpectedly"),
@@ -356,8 +352,12 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         let tray_model = crate::tray::tray_menu_model(studio);
         let signature = crate::tray::tray_menu_signature(&tray_model);
         if signature != studio.tray.menu_signature {
-            crate::tray::rebuild_tray(&tray_model);
-            studio.tray.menu_signature = signature;
+            // Advance the signature only when the rebuild landed; on
+            // failure keep the old one so the next tick retries instead
+            // of believing the new menu is already in place.
+            if crate::tray::rebuild_tray(&tray_model) {
+                studio.tray.menu_signature = signature;
+            }
         }
         for event in crate::tray::poll_tray_events() {
             if let Some(message) = crate::tray::message_for_tray_event(studio, event) {

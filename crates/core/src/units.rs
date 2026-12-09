@@ -23,10 +23,22 @@ pub fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097) as u64;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "yoe is doe/365 with doe < 146097 (rem_euclid), so yoe <= 400 fits i64"
+    )]
     let year = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Hinnant's doy is in 0..366, so this day of month is in 1..=31"
+    )]
     let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Hinnant's mp is in 0..=11, so the shifted month is in 1..=12"
+    )]
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
@@ -42,7 +54,12 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// in gigabytes.
 pub fn size(bytes: u64) -> String {
     if bytes >= GIB {
-        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "GiB values render to one decimal, which cannot resolve the bits past f64's 53-bit mantissa anyway"
+        )]
+        let gib = bytes as f64 / GIB as f64;
+        format!("{:.1} GiB", gib)
     } else if bytes >= MIB {
         format!("{} MiB", bytes / MIB)
     } else if bytes >= KIB {

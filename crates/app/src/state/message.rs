@@ -1,0 +1,361 @@
+//! Messages produced by widgets and subscriptions.
+
+use super::job::Stage;
+use super::setup::{Diagnosis, Field, InstallerKind, KeyMod};
+use super::ui_state::Dropdown;
+use crate::CtlReplyKind;
+use crate::disk;
+use crate::i18n::Locale;
+use crate::screen;
+use crate::snapshot;
+use crate::suspend;
+use crate::update_check;
+use reims_core::prelude::Channel;
+use reims_core::prelude::EngineRelease;
+use reims_core::prelude::KeymapPreset;
+use reims_core::prelude::ModTarget;
+use reims_core::prelude::VmConfig;
+use reims_platform::HostMetrics;
+use shadcn_iced::prelude::Mode;
+use shadcn_iced::theme::Accent;
+use shadcn_iced::theme::BaseColor;
+use shadcn_iced::theme::Radius;
+use std::path::PathBuf;
+
+/// Messages produced by widgets and subscriptions.
+#[derive(Debug, Clone)]
+pub(crate) enum Message {
+    /// Periodic timer tick.
+    Tick,
+    /// Redraw driver for the toast spinner (no app state changes).
+    AnimationTick,
+    /// Dismiss a toast by id.
+    DismissToast(u64),
+    /// Change the visible screen.
+    Stage(Stage),
+    /// Switch between dark and light appearance.
+    SetTheme(Mode),
+    /// Follow the OS light/dark appearance.
+    SetThemeSystem,
+    /// Result of the off-thread system appearance probe.
+    SystemModeDetected(Mode),
+    /// Switch the base color preset.
+    SetUiBase(BaseColor),
+    /// Switch the accent preset from its dropdown (`None` = follow base).
+    SetUiAccent(Option<Accent>),
+    /// Expand or collapse one appearance dropdown.
+    ToggleDropdown(Dropdown),
+    /// Switch the corner radius preset.
+    SetUiRadius(Radius),
+    /// Switch the interface language to an explicit pick.
+    SetLanguage(Locale),
+    /// Follow the OS language instead of a stored choice.
+    SetLanguageSystem,
+    /// Language-picker search text.
+    LanguageQuery(String),
+    /// Advance in the setup flow.
+    SetupNext,
+    /// Go back one setup step.
+    SetupBack,
+    /// Finish setup and open the dashboard.
+    FinishSetup,
+    /// Reopen the setup flow.
+    RerunSetup,
+    /// Run host checks.
+    RunDoctor,
+    /// Result of the periodic host resource sample.
+    MetricsFetched(HostMetrics),
+    /// Result of the periodic VM process sample.
+    VmMetricsFetched(Option<reims_platform::VmMetrics>),
+    /// Off-thread guest-window discovery finished: the QEMU pid and the
+    /// guest window handle it found, each when known.
+    GuestWindowDiscovered(u64, Option<u32>, Option<reims_platform::GuestWindowHandle>),
+    /// Result of applying CPU affinity / EcoQoS / memory priority to QEMU.
+    VmTuningDone(Result<String, String>),
+    /// Result of the background host checks.
+    DoctorFinished(Result<Diagnosis, String>),
+    /// Acknowledge advisory findings.
+    AckWarnings(bool),
+    /// Forward the guest's SSH port on this host alone.
+    ToggleSshForward(bool),
+    /// Forward the guest's file sharing on every host interface.
+    ToggleSmbForward(bool),
+    /// Forward the guest's Screen Sharing on every host interface.
+    ToggleScreenSharingForward(bool),
+    /// Type the guest-tools bootstrap automatically at the first start.
+    ToggleAutoGuestSetup(bool),
+    /// Lock the guest window to the guest resolution's aspect ratio.
+    ToggleLockAspect(bool),
+    /// Resolve the guest resolution from the target display at every start.
+    ToggleAutoResolution(bool),
+    /// Start with the guest window borderless.
+    ToggleBorderless(bool),
+    /// Sync clipboard files and images, not only text.
+    ToggleClipboardFiles(bool),
+    /// Apply a whole keymap preset (Raw or macOS shortcuts) to the form
+    /// and, when a VM already exists, to its saved config — modifiers
+    /// only, bindings survive. The Custom tab sends this too: it sets
+    /// the session forced-custom flag and changes no row.
+    SetKeymapPreset(KeymapPreset),
+    /// Set one modifier row of the keymap to a new guest target.
+    SetKeymapMod(KeyMod, ModTarget),
+    /// Edit the host side of per-VM binding row by index (draft text).
+    EditKeymapBindingHost(usize, String),
+    /// Edit the guest side of per-VM binding row by index (draft text).
+    EditKeymapBindingGuest(usize, String),
+    /// Append an empty per-VM binding draft row.
+    AddKeymapBinding,
+    /// Add a complete per-VM binding from a quick-add chip (host, guest).
+    AddKeymapBindingPreset(&'static str, &'static str),
+    /// Delete per-VM binding draft row by index.
+    DeleteKeymapBinding(usize),
+    /// Add one preset forward (0 SSH, 1 file sharing, 2 Screen Sharing).
+    AddPresetForward(usize),
+    /// Remove the forward at this index from the VM's configuration.
+    RemoveForward(usize),
+    /// Switch the forward at this index between this host alone and every interface.
+    CycleForwardBind(usize),
+    /// The custom-forward form's host port, as typed.
+    ForwardDraftHost(String),
+    /// The custom-forward form's guest port, as typed.
+    ForwardDraftGuest(String),
+    /// The custom-forward form speaks UDP.
+    ForwardDraftUdp(bool),
+    /// The custom-forward form binds every host interface.
+    ForwardDraftAll(bool),
+    /// Add the custom-forward form's forward to the VM's configuration.
+    AddForward,
+    /// Result of a catalog download.
+    CatalogFetched(Result<Vec<EngineRelease>, String>),
+    /// Result of the silent background catalog refresh at boot.
+    CatalogBootRefreshed(Result<Vec<EngineRelease>, String>),
+    /// Reload the catalog from the GitHub release.
+    RefreshCatalog,
+    /// Pick an engine from the catalog.
+    SelectEngine(usize),
+    /// Reprovision the existing VM with the selected engine build.
+    ApplyEngine,
+    /// Select an engine channel.
+    Channel(Channel),
+    /// Copy the selected engine's download URL.
+    CopyEngineUrl,
+    /// Open the selected engine's release page in a browser.
+    OpenRelease,
+    /// Download Apple's recovery image and attach it as the VM's installer.
+    PrepareInstaller,
+    /// Delete a bad installer image and try again.
+    RetryInstaller,
+    /// Choose where the installer image comes from.
+    InstallerKind(InstallerKind),
+    /// Open a native file picker for a custom installer image.
+    PickInstallerImage,
+    /// Result of the automatic installer preparation.
+    InstallerPrepared(Result<(), String>),
+    /// Result of creating the VM on a background task: the config and the
+    /// host-side OpenCore settings error, when that follow-up write failed.
+    VmCreated(Result<(VmConfig, Option<String>), String>),
+    /// Result of registering and starting the VM on a background task.
+    VmStarted(Result<VmConfig, String>),
+    /// Detach the macOS installer after installation.
+    EjectInstaller,
+    /// Apply one elevated host-side fix from the Doctor advice.
+    ApplyHostFix(usize),
+    /// Result of an elevated fix running on a background task.
+    FixApplied {
+        /// Localized fix title, for the status line.
+        label: String,
+        /// Finding code of the fix; the handler marks completion by code,
+        /// never by comparing display text.
+        code: String,
+        result: Result<String, String>,
+        restart: bool,
+    },
+    /// Apply the fix attached to a Doctor finding, right where it is shown.
+    ApplyDoctorFix(String),
+    /// Apply every remaining quick fix (non-restart) in one queue.
+    ApplyAllFixes,
+    /// Open the step-by-step explanation for a finding.
+    ShowFixHelp(&'static str),
+    /// Close the explanation modal.
+    CloseFixHelp,
+    /// Open an official instruction page in the browser.
+    OpenDoc(String),
+    /// Restart the PC, with a second click as confirmation.
+    RestartHost,
+    /// Gracefully stop the VM through QMP (reims-ctl stop).
+    StopVm,
+    /// Ask QMP for the VM's current state (reims-ctl status).
+    VmStatus,
+    /// Result of a QMP screen dump for the live preview.
+    ScreenCaptured(Result<screen::Frame, String>),
+    /// The in-process guest bridge stopped, cleanly or with an error.
+    BridgeExited(Result<(), String>),
+    /// Result of a loopback health probe of the guest bridge.
+    BridgeHealth(bool),
+    /// Current host clipboard text, read for the host-to-guest direction.
+    HostClipboardRead(Option<String>),
+    /// Result of pushing host clipboard text to the bridge.
+    ClipboardPosted(Result<(), String>),
+    /// Current bridge clipboard text, read for the guest-to-host direction.
+    GuestClipboardRead(Result<String, String>),
+    /// Typed host clipboard capture (files/image), when file sync is on.
+    HostTypedClipboard(crate::bridge::HostTypedCapture),
+    /// Result of pushing a typed (files/image) payload to the bridge:
+    /// `Ok` carries `(fingerprint, sequence)` — the fingerprint to stamp
+    /// as the echo guard (empty is the `Unchanged` sentinel: stamp only
+    /// the sequence) and the clipboard sequence the post belonged to.
+    TypedClipboardPosted(Result<(String, u32), String>),
+    /// Typed bridge clipboard read for the guest-to-host direction.
+    GuestTypedClipboard(Result<crate::bridge::GuestTypedClipboard, String>),
+    /// Result of reading the guest agent's network report from the bridge.
+    GuestNetworkRead(Result<String, String>),
+    /// Result of reading the guest agent's active-window report from the bridge.
+    GuestActiveWindowRead(Result<String, String>),
+    /// The bridge reported a guest paste staged and waiting for the chord
+    /// (`Some(seq)`), or none pending (`None`).
+    GuestPastePending(Result<Option<u64>, String>),
+    /// The paste chord send finished for this sequence (or failed).
+    GuestPasteSent(crate::bridge::PasteSendResult),
+    /// The guest clipboard text was written to the host clipboard.
+    ClipboardWritten,
+    /// Ask to type the guest bootstrap command into the guest via QMP.
+    TypeGuestSetup,
+    /// Result of typing the bootstrap command into the guest.
+    GuestSetupTyped(Result<(), String>),
+    /// A file was dropped onto the launcher window.
+    FileDropped(PathBuf),
+    /// Result of copying a dropped file into the shared folder.
+    FilesDropped(Result<String, String>),
+    /// Take a disk snapshot of the stopped VM (`qemu-img snapshot -c`).
+    SnapshotVm,
+    /// List the disk snapshots of the stopped VM.
+    ListSnapshots,
+    /// Result of listing disk snapshots.
+    SnapshotsListed(Result<snapshot::SnapshotList, String>),
+    /// Ask to confirm restoring the named snapshot.
+    AskRestoreSnapshot(String),
+    /// Ask to confirm deleting the named snapshot.
+    AskDeleteSnapshot(String),
+    /// Dismiss the snapshot confirmation dialog.
+    CancelSnapshotConfirm,
+    /// Roll the disk back to the named snapshot (`qemu-img snapshot -a`).
+    RestoreSnapshot(String),
+    /// Delete the named snapshot (`qemu-img snapshot -d`).
+    DeleteSnapshot(String),
+    /// Result of a snapshot create/restore/delete operation.
+    SnapshotFinished {
+        /// Which operation finished.
+        op: snapshot::SnapshotOp,
+        /// Snapshot tag the operation named.
+        name: String,
+        /// One-line summary on success, the tool failure otherwise.
+        result: Result<String, String>,
+    },
+    /// Save the running VM's live state to disk and close QEMU.
+    SuspendVm,
+    /// Result of a suspend migration.
+    SuspendFinished(Result<suspend::SuspendInfo, String>),
+    /// Restore a suspended VM from its saved live state.
+    ResumeVm,
+    /// Result of a resume migration.
+    ResumeFinished(Result<(), String>),
+    /// Delete a suspended VM's saved state without resuming it.
+    DiscardSuspend,
+    /// Compact the stopped VM's disk, returning freed host space.
+    CompactDisk,
+    /// Result of a disk compaction.
+    CompactFinished(Result<disk::CompactResult, String>),
+    /// Result of a QMP or snapshot command.
+    VmCommandDone {
+        /// Which command produced the reply.
+        kind: CtlReplyKind,
+        /// Reply or error.
+        result: Result<String, String>,
+    },
+    /// Create an arm64 VM with the bundled reims-ctl (Linux only).
+    CreateArmVm,
+    /// Download, verify and unpack the selected engine.
+    InstallEngine,
+    /// Stop the running download at the next read.
+    CancelInstall,
+    /// Try the selected engine again after a failure or cancel.
+    RetryInstall,
+    /// Result of an engine installation for a captured engine id.
+    EngineInstalled {
+        /// Engine selected when the download started.
+        engine_id: String,
+        /// Installation result.
+        result: Result<(), String>,
+    },
+    /// Edit one field of the settings form.
+    Edit(Field, String),
+    /// Render the QEMU command for diagnostics.
+    BuildCommand,
+    /// Start the emulator for the configured VM.
+    StartVm,
+    /// Boot the attached installer even though an installed system exists.
+    ConfirmInstallerBoot,
+    /// Stay put instead of booting the installer over the installed system.
+    /// A plain dismiss that neither ejects nor boots; also the dialog's
+    /// Escape/backdrop message.
+    CancelStartConfirm,
+    /// Persist settings.toml.
+    SaveSettings,
+    /// Copy the visible log page to the clipboard.
+    CopyLogs,
+    /// Copy any guest-tool command or path to the clipboard.
+    CopyText(String),
+    /// Write a redacted diagnostics bundle (zip) into the portable folder.
+    ExportDiagnostics,
+    /// Diagnostics bundle export finished: `Ok` carries the zip path.
+    DiagnosticsExported(Result<String, String>),
+    /// Open a local file or folder in the host's file manager.
+    OpenPath(String),
+    /// Show or hide the collapsible launcher log on the dashboard.
+    ToggleLogs,
+    /// Move the log page slider.
+    LogPage(f32),
+    /// Pause or resume log updates.
+    Pause,
+    /// Close the window.
+    Exit,
+    /// Result of the periodic GitHub release check: a candidate when a newer
+    /// release exists for this OS, `None` when up to date.
+    UpdateCheckFinished(Result<Option<update_check::UpdateCandidate>, String>),
+    /// Result of the update download: the verified file in the update cache.
+    UpdateDownloadFinished(Result<PathBuf, String>),
+    /// Start downloading the available update.
+    DownloadUpdate,
+    /// Stage the downloaded update, spawn the install helper and quit.
+    InstallUpdate,
+    /// Stop the update download at the next chunk.
+    CancelUpdateDownload,
+    /// Hide the update card until a newer version is found.
+    DismissUpdate,
+    /// Expand or collapse the floating update card.
+    ToggleUpdateCard,
+    /// Enable or disable the periodic update check.
+    SetAutoUpdate(bool),
+    /// Result of fetching subscribed channels' catalogs beyond the current
+    /// catalog channel, used only to evaluate engine update offers.
+    EngineCatalogsRefreshed(Result<Vec<EngineRelease>, String>),
+    /// Hide the engine update banner until a newer build is found.
+    DismissEngineUpdate,
+    /// Expand or collapse the engine update banner.
+    ToggleEngineUpdateBanner,
+    /// Open the candidate build on the Engine page.
+    ViewEngineUpdate,
+    /// Download (if needed) and apply the offered engine build.
+    InstallEngineUpdate,
+    /// Subscribe or unsubscribe one channel's engine updates.
+    SetEngineUpdateChannel(Channel, bool),
+    /// Show/focus the main window (tray Open item or tray icon click).
+    TrayOpen,
+    /// The window's close button was requested; intercepted so the
+    /// tray-minimize preference can keep the launcher running instead.
+    WindowCloseRequested(iced::window::Id),
+    /// Enable or disable minimizing to the tray on window close.
+    SetTrayMinimize(bool),
+    /// The window was resized; carries the new size for responsive layouts.
+    WindowResized(iced::Size),
+}

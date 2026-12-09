@@ -5,7 +5,8 @@
 
 use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
-use reims_platform::Level;
+use reims_core::prelude::EngineRelease;
+use reims_platform::{Finding, Level};
 use shadcn_iced::prelude::{dialog, input};
 
 pub mod language_picker;
@@ -13,7 +14,8 @@ pub mod language_picker;
 use crate::Message;
 use crate::Studio;
 use crate::ui::element::Ui;
-use crate::ui::{theme as t, tokens};
+use crate::ui::theme::Tone;
+use crate::ui::{format, theme as t, tokens};
 use shadcn_iced::button as si_button;
 use shadcn_iced::prelude::Icon;
 
@@ -204,6 +206,10 @@ pub fn overlay_list<'a>(
     // the final row half-cut even when the list cannot scroll any further.
     // The pitch estimate carries slack so the last row sits fully inside.
     const ROW_PITCH: f32 = 41.0;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "rows is a dropdown row list (a handful of entries), far below 2^24"
+    )]
     let count = rows.len() as f32;
     let fitted = (ROW_PITCH * count - tokens::GAP_XS + 10.0).max(ROW_PITCH);
     // Gutter on the scrollbar side (right in LTR, left in RTL, like
@@ -371,4 +377,98 @@ pub fn finding_row<'a>(
         items.push(action);
     }
     column(items).spacing(tokens::GAP_XS).into()
+}
+
+/// One selectable engine build row, shared by the Engine page and the
+/// wizard's engine step: label, install state and the size/macOS-range
+/// meta line, selectable as a whole. `show_update_badge` adds the
+/// "newer build available" badge (Engine page only; the wizard flow
+/// picks a build to install, so an update candidate is noise there).
+pub fn engine_build_row<'a>(
+    studio: &'a Studio,
+    theme: &'a Theme,
+    index: usize,
+    engine: &'a EngineRelease,
+    show_update_badge: bool,
+) -> Ui<'a> {
+    let installed = crate::catalog::engine_is_installed(&studio.portable_root, engine);
+    let active = studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str());
+    let tr = &studio.locale;
+    let mut badges: Vec<Ui<'a>> = Vec::new();
+    if active {
+        badges.push(t::badge(tr.tr("ep-badge-active"), Tone::Success));
+    } else if installed {
+        badges.push(t::badge(tr.tr("engine-installed"), Tone::Info));
+    }
+    if show_update_badge
+        && studio
+            .engine_update
+            .state
+            .candidate()
+            .is_some_and(|candidate| candidate.engine_id == engine.engine_id)
+    {
+        badges.push(t::badge(tr.tr("ep-badge-newer"), Tone::Warning));
+    }
+    let content: Ui<'a> = column![
+        row![
+            text(crate::catalog::engine_label(engine, &tr.translator))
+                .size(14.0)
+                .width(Length::Fill),
+            row(badges).spacing(tokens::GAP_XS),
+        ]
+        .spacing(tokens::GAP_XS)
+        .align_y(iced::Alignment::Center),
+        t::muted(
+            theme,
+            tr.tr_args(
+                "ep-row-meta",
+                &crate::i18n::make_args([
+                    (
+                        "size",
+                        crate::i18n::owned_arg(format::bytes(engine.archive_size))
+                    ),
+                    ("range", crate::i18n::str_arg(&engine.supported_macos_range)),
+                ]),
+            ),
+        ),
+    ]
+    .spacing(2)
+    .into();
+    t::selectable_row(
+        theme,
+        studio.selected_engine == Some(index),
+        content,
+        Message::SelectEngine(index),
+    )
+}
+
+/// The action under a Doctor finding: the automatic-fix button when the
+/// finding has an undone fix, else a how-to-fix help button for non-Ok
+/// findings. `fix_title` is the undone fix's title, already localized
+/// by the caller when a translation exists; `None` when there is no
+/// automatic fix.
+pub fn doctor_fix_action<'a>(
+    studio: &Studio,
+    finding: &Finding,
+    fix_title: Option<&str>,
+) -> Option<Ui<'a>> {
+    let tr = &studio.locale;
+    if let Some(title) = fix_title {
+        Some(
+            shadcn_iced::button::button(tr.tr_args(
+                "doctor-apply-fix",
+                &crate::i18n::make_args([("title", crate::i18n::str_arg(title))]),
+            ))
+            .variant(shadcn_iced::button::Variant::Secondary)
+            .on_press(Message::ApplyDoctorFix(finding.code.to_string()))
+            .into(),
+        )
+    } else if finding.level != Level::Ok {
+        Some(t::secondary(
+            tr.tr("doctor-how-to-fix"),
+            Message::ShowFixHelp(finding.code),
+        ))
+    } else {
+        None
+    }
 }

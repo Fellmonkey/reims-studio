@@ -9,7 +9,7 @@
 //! rename so a failed swap rolls the original back into place.
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,7 +17,7 @@ use crate::error::{AppError, AppResult};
 use crate::output;
 use crate::qimg::ensure_tools;
 
-pub(crate) use crate::qimg::{Qcow2CreateOptions, Qcow2Info, parse_qcow2_info};
+pub(crate) use crate::qimg::{Qcow2CreateOptions, Qcow2Info};
 
 /// Safety headroom required on top of the compacted copy, in bytes.
 const SAFETY_MARGIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -115,46 +115,6 @@ pub(crate) fn ensure_compactable(
     Ok(())
 }
 
-fn run_info(img: &Path, disk: &Path, tr: &crate::i18n::Translator) -> AppResult<Qcow2Info> {
-    let mut command = Command::new(img);
-    output::no_console_window(&mut command);
-    let output = command
-        .args(["info", "--force-share", "--output=json"])
-        .arg(disk)
-        .output()
-        .map_err(|error| {
-            AppError::Task(tr.format_args(
-                "disk-img-run",
-                Some(&crate::i18n::make_args([(
-                    "error",
-                    crate::i18n::owned_arg(error.to_string()),
-                )])),
-            ))
-        })?;
-    if !output.status.success() {
-        return Err(AppError::Task(tr.format_args(
-            "disk-img-info",
-            Some(&crate::i18n::make_args([(
-                "error",
-                crate::i18n::owned_arg(output::detail(&output)),
-            )])),
-        )));
-    }
-    parse_qcow2_info(&output.stdout).map_err(|error| {
-        AppError::Task(tr.format_args(
-            "disk-img-info",
-            Some(&crate::i18n::make_args([(
-                "error",
-                crate::i18n::owned_arg(error.to_string()),
-            )])),
-        ))
-    })
-}
-
-fn sibling(disk: &Path, suffix: &str) -> PathBuf {
-    PathBuf::from(format!("{}.{}", disk.to_string_lossy(), suffix))
-}
-
 /// Extracts the last percentage from `qemu-img convert -p` output as permille.
 ///
 /// qemu-img writes updates like `(1024/2048) 50.00%` separated by carriage
@@ -170,7 +130,7 @@ fn progress_permille(text: &str) -> Option<u64> {
         None => (number, ""),
     };
     let whole: u64 = whole.parse().ok()?;
-    let tenths: u64 = fraction.chars().next()?.to_digit(10)? as u64;
+    let tenths: u64 = u64::from(fraction.chars().next()?.to_digit(10)?);
     Some((whole.saturating_mul(10) + tenths).min(1000))
 }
 
@@ -198,7 +158,7 @@ pub(crate) fn compact_disk(
         ))
     };
     ensure_tools(img, disk, &tr)?;
-    let before = run_info(img, disk, &tr)?;
+    let before = crate::qimg::info(img, disk, &tr)?;
     let free = reims_platform::free_bytes_at(
         disk.parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -206,8 +166,8 @@ pub(crate) fn compact_disk(
     );
     ensure_compactable(&before, free, &tr).map_err(AppError::Invalid)?;
 
-    let tmp = sibling(disk, "compact.tmp");
-    let bak = sibling(disk, "compact.bak");
+    let tmp = crate::fsutil::sibling_path(disk, "compact.tmp");
+    let bak = crate::fsutil::sibling_path(disk, "compact.bak");
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&bak);
 
@@ -288,7 +248,19 @@ pub(crate) fn compact_disk(
     std::fs::rename(disk, &bak).map_err(|error| task_err("disk-aside", error.to_string()))?;
     if let Err(error) = std::fs::rename(&tmp, disk) {
         // Roll the original back so the VM is never left without its disk.
-        let _ = std::fs::rename(&bak, disk);
+        // A failed rollback must not be swallowed: the original is then only
+        // at the `.compact.bak` path, so surface both failures (and that
+        // path) in the returned error instead of silently discarding it.
+        if let Err(rollback_error) = std::fs::rename(&bak, disk) {
+            return Err(task_err(
+                "disk-install",
+                format!(
+                    "{error}; rollback of the original disk also failed: {rollback_error} \
+                     (original disk backup kept at {})",
+                    bak.display()
+                ),
+            ));
+        }
         return Err(task_err("disk-install", error.to_string()));
     }
     // The backup is redundant once the new image is in place; leaving it
@@ -297,7 +269,7 @@ pub(crate) fn compact_disk(
     let _ = std::fs::remove_file(&bak);
 
     let after_bytes =
-        run_info(img, disk, &tr).map_or(before.actual_bytes, |after| after.actual_bytes);
+        crate::qimg::info(img, disk, &tr).map_or(before.actual_bytes, |after| after.actual_bytes);
     Ok(CompactResult {
         before_bytes: before.actual_bytes,
         after_bytes,

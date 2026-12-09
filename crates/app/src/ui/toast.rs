@@ -541,8 +541,8 @@ mod tests {
         assert!(ease(0.0).abs() < f32::EPSILON);
         assert!((ease(1.0) - 1.0).abs() < 1e-5);
         let mut previous = ease(0.0);
-        for step in 1..=100 {
-            let value = ease(step as f32 / 100.0);
+        for step in 1_u8..=100_u8 {
+            let value = ease(f32::from(step) / 100.0);
             assert!(value >= previous, "ease fell at step {step}");
             assert!((0.0..=1.0).contains(&value), "ease left 0..=1 at {step}");
             previous = value;

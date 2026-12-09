@@ -1,0 +1,383 @@
+//! Bridge, GPU, Doctor, metrics, theme, locale, update and tray UI sub-states.
+
+use crate::gpu_probe;
+use crate::host_setup;
+use crate::i18n::{Locale, Translator};
+use crate::update_check;
+use iced::Theme;
+use reims_core::prelude::Channel;
+use reims_core::prelude::EngineRelease;
+use reims_platform::HostMetrics;
+use reims_platform::PreflightReport;
+use shadcn_iced::prelude::Mode;
+use shadcn_iced::theme::Accent;
+use shadcn_iced::theme::BaseColor;
+use shadcn_iced::theme::Radius;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+
+/// In-process guest bridge and clipboard sync.
+pub(crate) struct BridgeUiState {
+    /// Sender that stops the in-process guest bridge with the VM.
+    pub(crate) stop: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Whether the bridge answered its last loopback health probe.
+    pub(crate) healthy: bool,
+    /// One health probe at a time.
+    pub(crate) health_pending: bool,
+    /// Last host clipboard text pushed to the bridge.
+    pub(crate) clipboard_local: String,
+    /// Last bridge clipboard text pulled to the host.
+    pub(crate) clipboard_remote: String,
+    /// One clipboard read at a time; prevents a read/write feedback loop.
+    pub(crate) clipboard_pending: bool,
+    /// Last host clipboard sequence the typed (files/image) capture saw;
+    /// unchanged sequences are not re-read, whatever the payload.
+    pub(crate) clipboard_sequence: u32,
+    /// Fingerprint (`name:size,…`) of the last typed payload this host
+    /// posted. The same payload coming back from the guest is our own echo
+    /// and is not re-applied to the host clipboard.
+    pub(crate) clipboard_posted_fingerprint: String,
+    /// Id of the last typed payload applied from the guest.
+    pub(crate) clipboard_applied_id: u64,
+    /// Host text read in the same tick as a typed capture; the text
+    /// decision is deferred until the capture answers.
+    pub(crate) clipboard_pending_text: Option<String>,
+    /// Whether the guest agent proved itself by pushing clipboard text that
+    /// originated in the guest. Until then clipboard sync is not proven to
+    /// work, whatever the bridge badge says.
+    pub(crate) agent_active: bool,
+    /// The guest agent's last network report (its interface addresses and default
+    /// gateway, as text lines), when it has reported one.
+    pub(crate) network_report: Option<String>,
+    /// One network-report read at a time.
+    pub(crate) network_pending: bool,
+    /// One active-window report read at a time.
+    pub(crate) active_window_pending: bool,
+    /// The guest agent's latest parsed active-window report (frontmost
+    /// app and window count), when it has reported one.
+    pub(crate) guest_activity: Option<crate::bridge::GuestActivity>,
+    /// A staged-paste poll is in flight.
+    pub(crate) paste_fetch_pending: bool,
+    /// Paste chord is being sent for this sequence.
+    pub(crate) paste_sending: bool,
+    /// Last staged-paste sequence this host already pressed the chord for.
+    pub(crate) paste_handled_seq: u64,
+    /// Retained claim for the in-progress staged paste:
+    /// `(seq, claim token, pressed)`. The token is minted once per
+    /// sequence and reused across retries so a retry after a post-claim
+    /// failure can reclaim idempotently; `pressed` records that the
+    /// chord already went out, so a confirm-only retry never presses twice.
+    pub(crate) paste_claim: Option<(u64, String, bool)>,
+    /// The automatic guest setup was already typed at this boot.
+    pub(crate) auto_setup_tried: bool,
+    /// The custom-forward form's host port, as typed.
+    pub(crate) forward_draft_host: String,
+    /// The custom-forward form's guest port, as typed.
+    pub(crate) forward_draft_guest: String,
+    /// The custom-forward form speaks UDP.
+    pub(crate) forward_draft_udp: bool,
+    /// The custom-forward form binds every host interface.
+    pub(crate) forward_draft_all: bool,
+    /// A fix that succeeded needs a restart; the user must confirm it.
+    pub(crate) restart_pending: bool,
+    /// Second click on Restart PC, so a restart is never a single accident.
+    pub(crate) restart_confirm: bool,
+}
+
+/// Vulkan GPU selection for the guest.
+pub(crate) struct GpuUiState {
+    /// Vulkan GPU handed to the guest, as `VID:DID`, or empty.
+    pub(crate) select: String,
+    /// GPUs found by the bundled `reims-ctl __vulkan-probe`.
+    pub(crate) gpus: Vec<gpu_probe::Gpu>,
+    /// Best GPU picked automatically, unless the user overrides it.
+    pub(crate) auto_choice: Option<gpu_probe::GpuChoice>,
+    /// Whether the ICD probe actually answered.
+    pub(crate) probe_ok: bool,
+}
+
+/// Last Doctor run: findings, quick fixes and their progress.
+pub(crate) struct DoctorUiState {
+    pub(crate) report: Option<PreflightReport>,
+    pub(crate) warning_signature: Option<String>,
+    /// Time of the last completed Doctor run, for the Settings card.
+    pub(crate) ran_at: Option<std::time::Instant>,
+    /// Whether the background host check is running right now.
+    pub(crate) busy: bool,
+    /// Host fixes probed once by Doctor, never during rendering.
+    pub(crate) fixes: Vec<host_setup::HostFix>,
+    /// An elevated fix is running off the UI thread.
+    pub(crate) fix_busy: bool,
+    /// Whether "Fix all" is applying the queue of quick fixes; cleared when the
+    /// queue is empty or a restart-required fix stops it.
+    pub(crate) fix_all_pending: bool,
+    pub(crate) whpx_pending_reboot: bool,
+}
+
+/// Periodic host/VM resource samples behind the dashboard meters.
+pub(crate) struct MetricsState {
+    /// Host memory available to VMs, measured by the last Doctor run.
+    pub(crate) host_available_mib: Option<u64>,
+    /// Logical processors (threads), from the last Doctor run.
+    pub(crate) cpu_logical: usize,
+    /// Physical CPU cores, from the last Doctor run.
+    pub(crate) cpu_physical: usize,
+    /// Native desktop resolution, when the last Doctor run could read it.
+    pub(crate) screen_native: Option<(u32, u32)>,
+    /// Periodic host sample behind the dashboard resource meters.
+    pub(crate) host: Option<HostMetrics>,
+    /// Whether a host sample is already running.
+    pub(crate) busy: bool,
+    /// Live sample of the VM's QEMU process (real usage while running).
+    pub(crate) vm: Option<reims_platform::VmMetrics>,
+    /// Whether a VM process sample is already running.
+    pub(crate) vm_busy: bool,
+}
+
+/// Interface language: the active locale, its translator and where the
+/// choice came from. Mirrors [`ThemeState`]: no stored choice means
+/// "follow the system", re-resolved at every launch, and an explicit pick
+/// (welcome step or Settings) persists in `ui_settings.toml`.
+pub(crate) struct LocaleState {
+    /// Locale every migrated string renders in right now.
+    pub(crate) active: Locale,
+    /// Fluent bundle chain for `active` (English fallback included).
+    pub(crate) translator: Translator,
+    /// No stored choice yet: `active` tracks the system language.
+    pub(crate) follow_system: bool,
+    /// Raw OS tag (`"ru-RU"`), shown when the system language is not
+    /// shipped yet.
+    pub(crate) system_tag: Option<String>,
+    /// Shipped locale matching `system_tag`, if any — the picker's
+    /// "System" badge target and the follow-system resolution.
+    pub(crate) system_locale: Option<Locale>,
+    /// Language-picker search text; only rendered once the registry
+    /// outgrows a scroll-free list (see the picker component).
+    pub(crate) query: String,
+}
+
+impl LocaleState {
+    /// Resolves the boot locale from the stored preference (if any) and
+    /// the OS language, in that priority order.
+    pub(crate) fn resolve(stored: Option<Locale>) -> Self {
+        let system_tag = crate::i18n::detect_system_tag();
+        let (active, system_locale) = crate::i18n::resolve(stored, system_tag.as_deref());
+        Self {
+            translator: Translator::new(active),
+            active,
+            follow_system: stored.is_none(),
+            system_tag,
+            system_locale,
+            query: String::new(),
+        }
+    }
+
+    /// Test seam: renders in `locale` without turning the pick into a
+    /// stored choice, so preference-file assertions keep their
+    /// follow-the-system shape.
+    #[cfg(test)]
+    pub(crate) fn pin(&mut self, locale: Locale) {
+        self.active = locale;
+        self.translator = Translator::new(locale);
+    }
+
+    /// Applies an explicit user pick and rebuilds the translator, so the
+    /// very next frame renders in the new language.
+    pub(crate) fn set_explicit(&mut self, locale: Locale) {
+        self.active = locale;
+        self.follow_system = false;
+        self.translator = Translator::new(locale);
+    }
+
+    /// Returns to the system language (or the English fallback when the
+    /// system language is not shipped).
+    pub(crate) fn set_follow_system(&mut self) {
+        self.follow_system = true;
+        self.active = self.system_locale.unwrap_or_default();
+        self.translator = Translator::new(self.active);
+    }
+
+    /// The preference worth persisting: `None` while following the
+    /// system, exactly like the theme's `follow_system`.
+    pub(crate) fn stored(&self) -> Option<Locale> {
+        if self.follow_system {
+            None
+        } else {
+            Some(self.active)
+        }
+    }
+
+    /// Whether the active locale lays out right-to-left. Frame containers
+    /// (rail/sidebar side, footer order) and per-widget rows mirror on
+    /// this; text alignment mirrors on [`Self::start_align`]. Text shaping
+    /// itself is the renderer's bidi handling.
+    pub(crate) fn rtl(&self) -> bool {
+        self.active.is_rtl()
+    }
+
+    /// The reading-start alignment for the active locale: right in RTL,
+    /// left otherwise. Paragraphs and headings align to it.
+    pub(crate) fn start_align(&self) -> iced::alignment::Horizontal {
+        if self.rtl() {
+            iced::alignment::Horizontal::Right
+        } else {
+            iced::alignment::Horizontal::Left
+        }
+    }
+
+    /// Rewrites ASCII digits in already-formatted text to the active
+    /// locale's numeral system (no-op for ASCII-digit locales). For
+    /// strings built outside the translator (step numbers, percents).
+    pub(crate) fn digits(&self, text: &str) -> String {
+        if self.active.uses_local_digits() {
+            crate::i18n::localize_digits(text)
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// Formats one message key in the active locale.
+    pub(crate) fn tr(&self, key: &str) -> String {
+        self.translator.format(key)
+    }
+
+    /// Formats one message key with `{ $arg }` placeables.
+    pub(crate) fn tr_args(&self, key: &str, args: &fluent_bundle::FluentArgs<'_>) -> String {
+        self.translator.format_args(key, Some(args))
+    }
+}
+
+/// Which dropdown (if any) is expanded in the Settings card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dropdown {
+    /// Interface language.
+    Language,
+    /// Base color preset.
+    Base,
+    /// Accent color preset.
+    Accent,
+}
+
+/// Appearance chosen in Settings and persisted in `ui_settings.toml`.
+pub(crate) struct ThemeState {
+    pub(crate) mode: Mode,
+    /// Current shadcn theme, cloned into iced's theme closure.
+    pub(crate) theme: Theme,
+    pub(crate) base: BaseColor,
+    /// Accent preset chosen in Settings; `None` follows the base color.
+    pub(crate) accent: Option<Accent>,
+    /// Corner radius preset chosen in Settings.
+    pub(crate) radius: Radius,
+    /// Whether the theme follows the OS appearance (no stored choice yet).
+    pub(crate) follow_system: bool,
+    /// Last known window width in pixels; drives wide/narrow layouts.
+    pub(crate) viewport_w: f32,
+    /// Currently expanded appearance dropdown, if any.
+    pub(crate) open_dropdown: Option<Dropdown>,
+}
+
+/// GitHub-release autoupdate shown by the floating update card.
+pub(crate) struct UpdateUiState {
+    pub(crate) state: update_check::UpdateState,
+    /// Whether the floating update card is expanded (versus the pill).
+    pub(crate) card_open: bool,
+    /// Version the user dismissed; suppressed until a newer one is checked.
+    pub(crate) dismissed_version: Option<String>,
+    /// When the last update check started, gating the 15-minute re-check.
+    pub(crate) last_check: Option<std::time::Instant>,
+    /// Whether a release check is already in flight.
+    pub(crate) check_pending: bool,
+    /// Kill-switch from `ui_settings.toml`: check for updates automatically.
+    pub(crate) autoupdate: bool,
+    /// Update download progress in bytes, shared with the download task.
+    pub(crate) downloaded: Arc<AtomicU64>,
+    /// Expected update size in bytes (0 when the release did not say).
+    pub(crate) total: Arc<AtomicU64>,
+    /// Smoothed update download speed in bytes per second.
+    pub(crate) speed: Arc<AtomicU64>,
+    /// Set to stop the update download at the next chunk.
+    pub(crate) cancel: Arc<AtomicBool>,
+}
+
+/// Engine build on offer in the dashboard banner, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EngineUpdateState {
+    /// No newer subscribed build than the recorded engine.
+    Idle,
+    /// A newer subscribed build was found; applying it is one click away.
+    Available {
+        /// Build that can be downloaded/applied.
+        candidate: EngineRelease,
+        /// Engine id the VM is currently recorded to use.
+        current_id: String,
+    },
+    /// The candidate is downloaded but could not be applied yet because
+    /// the VM is running or suspended; applying waits for a stopped VM.
+    ReadyToApply {
+        /// Downloaded build waiting to be applied.
+        candidate: EngineRelease,
+    },
+}
+
+impl EngineUpdateState {
+    /// Build currently on offer, when any variant carries one.
+    pub(crate) fn candidate(&self) -> Option<&EngineRelease> {
+        match self {
+            Self::Idle => None,
+            Self::Available { candidate, .. } | Self::ReadyToApply { candidate } => Some(candidate),
+        }
+    }
+}
+
+/// Engine-update prompt state: subscription, fetched extra catalogs and
+/// the offer shown on the dashboard, mirroring [`UpdateUiState`] for the
+/// launcher itself. Download progress itself stays in `EngineInstallState`.
+pub(crate) struct EngineUpdateUiState {
+    pub(crate) state: EngineUpdateState,
+    /// Whether the dashboard banner is expanded (versus its slim row).
+    pub(crate) banner_open: bool,
+    /// Engine id the user dismissed; suppressed until a newer build is seen.
+    pub(crate) dismissed_engine_id: Option<String>,
+    /// When the last extra-catalog fetch started, gating single-flight.
+    pub(crate) last_check: Option<std::time::Instant>,
+    /// Whether an extra-catalog fetch is already in flight.
+    pub(crate) check_pending: bool,
+    /// Channels whose engine updates are offered, from `ui_settings.toml`
+    /// (`engine_update_channels`). Absent means Master only.
+    pub(crate) subscribed: Vec<Channel>,
+    /// Fetched catalogs for subscribed channels other than the studio's
+    /// current catalog channel, merged with `Studio.engines` only for
+    /// evaluation so the Engine page selection UI is undisturbed.
+    pub(crate) catalogs: Vec<EngineRelease>,
+    /// Candidate engine id to apply automatically once its download
+    /// finishes, set only by the banner's update action.
+    pub(crate) pending_apply: Option<String>,
+}
+
+impl EngineUpdateUiState {
+    /// Whether `channel`'s engine updates are currently offered.
+    pub(crate) fn subscribes(&self, channel: Channel) -> bool {
+        self.subscribed.contains(&channel)
+    }
+
+    /// Whether this exact engine id was dismissed by the user.
+    pub(crate) fn is_dismissed(&self, engine_id: &str) -> bool {
+        self.dismissed_engine_id.as_deref() == Some(engine_id)
+    }
+}
+
+/// System-tray presence and the single-instance pipe focus flag.
+pub(crate) struct TrayState {
+    /// Minimize to the tray instead of quitting when the window closes,
+    /// from `ui_settings.toml`.
+    pub(crate) minimize: bool,
+    /// Signature of the tray menu model last pushed to the platform tray,
+    /// so the tick handler rebuilds the menu only when it changes.
+    pub(crate) menu_signature: String,
+    /// Whether the platform tray icon was created at boot.
+    pub(crate) available: bool,
+    /// Set by the pipe server thread when a `--cli focus` (or a second GUI
+    /// launch) asks this instance to come forward; consumed on tick.
+    pub(crate) pipe_focus: Arc<AtomicBool>,
+}

@@ -76,7 +76,15 @@ fn main() {
 /// Renders the tree at an explicit pixel size with an anti-aliased transform.
 fn render_tree(tree: &usvg::Tree, width: u32, height: u32) -> Vec<u8> {
     let size = tree.size();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "every caller passes PNG_SIZE or an ICO_SIZES frame (<= 256), exact in f32"
+    )]
     let scale_x = width as f32 / size.width();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "every caller passes PNG_SIZE or an ICO_SIZES frame (<= 256), exact in f32"
+    )]
     let scale_y = height as f32 / size.height();
     let transform = resvg::tiny_skia::Transform::from_scale(scale_x, scale_y);
 
@@ -114,14 +122,15 @@ fn scale_box(source: &image::RgbaImage, size: u32) -> Vec<u8> {
                 for sx in x0..x1 {
                     let pixel = source.get_pixel(sx, sy).0;
                     for channel in 0..4 {
-                        sum[channel] += pixel[channel] as u32;
+                        sum[channel] += u32::from(pixel[channel]);
                     }
                     count += 1;
                 }
             }
             let offset = ((y * size + x) * 4) as usize;
             for channel in 0..4 {
-                out[offset + channel] = (sum[channel] / count.max(1)) as u8;
+                out[offset + channel] =
+                    u8::try_from(sum[channel] / count.max(1)).unwrap_or(u8::MAX);
             }
         }
     }
@@ -154,12 +163,14 @@ fn dib_entry(rgba: &[u8], size: u32) -> Vec<u8> {
 
     let mut out = Vec::with_capacity(40 + xor.len() + mask_stride * size as usize);
     out.extend_from_slice(&40u32.to_le_bytes()); // biSize
-    out.extend_from_slice(&(size as i32).to_le_bytes()); // biWidth
-    out.extend_from_slice(&((size * 2) as i32).to_le_bytes()); // biHeight: XOR + AND
+    out.extend_from_slice(&i32::try_from(size).unwrap_or(i32::MAX).to_le_bytes()); // biWidth
+    // biHeight: XOR + AND
+    out.extend_from_slice(&i32::try_from(size * 2).unwrap_or(i32::MAX).to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
     out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
     out.extend_from_slice(&0u32.to_le_bytes()); // biCompression: BI_RGB
-    out.extend_from_slice(&(xor.len() as u32).to_le_bytes()); // biSizeImage
+    // biSizeImage
+    out.extend_from_slice(&u32::try_from(xor.len()).unwrap_or(u32::MAX).to_le_bytes());
     out.extend_from_slice(&0i32.to_le_bytes()); // x pixels per meter
     out.extend_from_slice(&0i32.to_le_bytes()); // y pixels per meter
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
@@ -192,21 +203,26 @@ fn write_ico(path: &Path, frames: &[(u32, Vec<u8>)]) {
     // ICONDIR: reserved(0), type=1 (icon), count.
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&(blobs.len() as u16).to_le_bytes());
+    out.extend_from_slice(&u16::try_from(blobs.len()).unwrap_or(u16::MAX).to_le_bytes());
 
-    let mut offset = (6 + 16 * blobs.len()) as u32;
+    let mut offset = u32::try_from(6 + 16 * blobs.len()).unwrap_or(u32::MAX);
     for (size, blob) in &blobs {
         // A width or height of zero means 256 pixels.
-        let dimension = if *size >= 256 { 0 } else { *size as u8 };
+        let dimension = if *size >= 256 {
+            0
+        } else {
+            u8::try_from(*size).unwrap_or(0)
+        };
         out.push(dimension);
         out.push(dimension);
         out.push(0); // color count
         out.push(0); // reserved
         out.extend_from_slice(&1u16.to_le_bytes()); // planes
         out.extend_from_slice(&32u16.to_le_bytes()); // bit count
-        out.extend_from_slice(&(blob.len() as u32).to_le_bytes()); // bytes in resource
+        // bytes in resource
+        out.extend_from_slice(&u32::try_from(blob.len()).unwrap_or(u32::MAX).to_le_bytes());
         out.extend_from_slice(&offset.to_le_bytes()); // image offset
-        offset += blob.len() as u32;
+        offset += u32::try_from(blob.len()).unwrap_or(u32::MAX);
     }
     for (_, blob) in &blobs {
         out.extend_from_slice(blob);

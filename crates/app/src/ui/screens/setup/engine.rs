@@ -27,7 +27,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .iter()
         .enumerate()
         .filter(|(_, engine)| engine.channel == studio.channel)
-        .map(|(index, engine)| build_row(studio, theme, index, engine))
+        .map(|(index, engine)| widgets::engine_build_row(studio, theme, index, engine, false))
         .collect();
     let engine_items: Ui<'a> = if rows.is_empty() {
         t::muted(theme, tr.tr("engine-none-channel"))
@@ -183,55 +183,6 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .spacing(tokens::GAP_LG)
             .width(Length::Fill),
         ),
-    )
-}
-
-/// One selectable build, mirroring the engine page's row.
-fn build_row<'a>(
-    studio: &'a Studio,
-    theme: &'a Theme,
-    index: usize,
-    engine: &'a EngineRelease,
-) -> Ui<'a> {
-    let installed = catalog::engine_is_installed(&studio.portable_root, engine);
-    let active = studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str());
-    let tr = &studio.locale;
-    let mut badges: Vec<Ui<'a>> = Vec::new();
-    if active {
-        badges.push(t::badge(tr.tr("ep-badge-active"), Tone::Success));
-    } else if installed {
-        badges.push(t::badge(tr.tr("engine-installed"), Tone::Info));
-    }
-    let content: Ui<'a> = column![
-        row![
-            text(catalog::engine_label(engine, &tr.translator))
-                .size(14.0)
-                .width(Length::Fill),
-            row(badges).spacing(tokens::GAP_XS),
-        ]
-        .spacing(tokens::GAP_XS)
-        .align_y(iced::Alignment::Center),
-        t::muted(
-            theme,
-            tr.tr_args(
-                "ep-row-meta",
-                &crate::i18n::make_args([
-                    (
-                        "size",
-                        crate::i18n::owned_arg(format::bytes(engine.archive_size))
-                    ),
-                    ("range", crate::i18n::str_arg(&engine.supported_macos_range)),
-                ]),
-            ),
-        ),
-    ]
-    .spacing(2)
-    .into();
-    t::selectable_row(
-        theme,
-        studio.selected_engine == Some(index),
-        content,
-        Message::SelectEngine(index),
     )
 }
 

@@ -65,15 +65,12 @@ pub(super) fn vm_status_outcome(root: &Path) -> CmdOutcome {
 fn qmp_query_status(root: &Path) -> Option<String> {
     let socket = crate::actions::ctl::qmp_socket_path(root, reims_engine_mgr::DEFAULT_VM);
     let mut reader = crate::qmp::connect_unix(&socket, std::time::Duration::from_secs(2)).ok()?;
-    crate::qmp::send(
-        &mut reader,
-        &serde_json::json!({ "execute": "query-status" }),
-    )
-    .ok()?;
-    let reply = crate::qmp::read_reply(&mut reader).ok()?;
-    reply
-        .get("return")
-        .and_then(|status| status.get("status"))
+    // `execute_command` returns the `return` payload and turns an error reply
+    // into `Err`, so a rejected query surfaces here as an unavailable status
+    // (`None`, which `vm_status_outcome` omits) instead of being read as data.
+    let status = crate::qmp::execute_command(&mut reader, "query-status", None).ok()?;
+    status
+        .get("status")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
 }

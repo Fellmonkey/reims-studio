@@ -33,7 +33,9 @@ pub(super) fn export_outcome(root: &Path, args: &[String]) -> CmdOutcome {
 
     let generated_at_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs().min(i64::MAX as u64) as i64);
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        });
     let target: PathBuf = args.first().map_or_else(
         || crate::diagnostics::default_export_path(root, generated_at_unix),
         PathBuf::from,

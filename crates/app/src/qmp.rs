@@ -653,6 +653,35 @@ pub(crate) fn expect_success(reply: serde_json::Value) -> Result<(), String> {
     }
 }
 
+/// Sends one `execute` command (with optional `arguments`) over `reader` and
+/// returns the reply's `return` payload (`Null` when QEMU sends none).
+///
+/// This is the one send + read + [`expect_success`] sequence every caller
+/// needs: an error reply surfaces as `QMP rejected the command: …` instead of
+/// being read as a payload.
+///
+/// # Errors
+///
+/// Returns the write/read failure, a malformed reply, or `expect_success`'s
+/// error text for an error reply.
+pub(crate) fn execute_command(
+    reader: &mut BufReader<QmpStream>,
+    name: &str,
+    args: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let mut payload = serde_json::json!({ "execute": name });
+    if let Some(args) = args {
+        payload["arguments"] = args;
+    }
+    send(reader, &payload)?;
+    let reply = read_reply(reader)?;
+    expect_success(reply.clone())?;
+    Ok(reply
+        .get("return")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null))
+}
+
 /// The guest qcode for one modifier target, side-aware: the bare (left)
 /// spellings map `Meta` to `meta_l`, the explicit right-side tokens
 /// (`ctrl_r`, `alt_r`) keep their side (`Meta` → `meta_r`). `None` drops

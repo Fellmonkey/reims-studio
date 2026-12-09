@@ -1554,7 +1554,7 @@ fn facts_fixture() -> host_facts::Facts {
         whpx: WhpxState::PendingReboot,
         virtualization_enabled: Some(true),
         hyperv_hypervisor_enabled: true,
-        color_depth: 32,
+        color_depth: Some(32),
         screen_resolution: Some((1920, 1080)),
         logical_cpus: 8,
         physical_cpus: 4,
@@ -1602,7 +1602,7 @@ fn diagnose_builds_preflight_input_from_facts() {
     assert_eq!(input.host.available_memory_mib, 12_288);
     assert_eq!(input.host.virtualization_enabled, Some(true));
     assert_eq!(input.host.whpx, WhpxState::PendingReboot);
-    assert_eq!(input.host.color_depth, 32);
+    assert_eq!(input.host.color_depth, Some(32));
     assert!(input.host.elevated);
     assert_eq!(input.host.cpu_vendor, reims_core::prelude::CpuVendor::Intel);
     assert!(input.host.desktop_session);

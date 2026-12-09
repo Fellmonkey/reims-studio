@@ -330,10 +330,21 @@ fn ram_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .unwrap_or(MIN_RAM_MIB)
         .clamp(MIN_RAM_MIB, max);
 
-    #[allow(clippy::cast_precision_loss, reason = "slider range")]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "host memory in MiB stays far below 2^24 (16 TiB), so the slider endpoints are exact in f32"
+    )]
     let range = MIN_RAM_MIB as f32..=max as f32;
-    #[allow(clippy::cast_precision_loss, reason = "slider value")]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "current is clamped into the same MiB range, exact in f32"
+    )]
     let value = current as f32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the slider emits only values inside MIN_RAM_MIB..=max, non-negative MiB counts"
+    )]
     let control: Ui<'a> = slider(range, value, |value| {
         Message::Edit(Field::Ram, format!("{}", value.round() as u64))
     })
@@ -381,12 +392,23 @@ fn cpu_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .trim()
         .parse::<u32>()
         .unwrap_or(1)
-        .clamp(1, logical as u32);
+        .clamp(1, u32::try_from(logical).unwrap_or(u32::MAX));
 
-    #[allow(clippy::cast_precision_loss, reason = "slider range")]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "logical CPU counts stay far below 2^24, so the slider endpoint is exact in f32"
+    )]
     let range = 1.0..=logical as f32;
-    #[allow(clippy::cast_precision_loss, reason = "slider value")]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "current is clamped into 1..=logical, exact in f32"
+    )]
     let value = current as f32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the slider emits only values inside 1..=logical CPUs, a small positive range"
+    )]
     let control: Ui<'a> = slider(range, value, |value| {
         Message::Edit(Field::Vcpus, format!("{}", value.round() as u32))
     })

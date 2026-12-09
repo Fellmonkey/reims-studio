@@ -693,7 +693,10 @@ impl<M> canvas::Program<M> for ProgressRing {
 ///
 /// A progress bar resolves about a thousand positions, so the precision lost
 /// when a byte counter above 2^24 is narrowed to `f32` is not visible.
-#[allow(clippy::cast_precision_loss, reason = "progress bar resolution")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "progress bar resolution: a byte counter above 2^24 narrowed to f32 is not visible at ~1000 positions"
+)]
 fn ratio(done: u64, total: u64) -> f32 {
     if total == 0 {
         0.0
@@ -818,10 +821,6 @@ pub fn inset_panel<'a>(theme: &Theme, content: impl Into<Ui<'a>>) -> Ui<'a> {
 
 /// Blends two colors; 0.0 is `a`, 1.0 is `b`.
 ///
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "color channels are clamped blends of valid colors"
-)]
 fn blend(a: iced::Color, b: iced::Color, t: f32) -> iced::Color {
     let mix = |x: f32, y: f32| x + (y - x) * t;
     iced::Color {

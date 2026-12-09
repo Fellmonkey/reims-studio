@@ -182,7 +182,9 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             let root = studio.portable_root.clone();
             let generated_at_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_secs().min(i64::MAX as u64) as i64);
+                .map_or(0, |elapsed| {
+                    i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+                });
             let findings: Vec<String> = studio
                 .doctor
                 .report
@@ -262,7 +264,13 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::LogPage(value) => {
-            studio.log_page = value as usize;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "LogPage is only built from page_position(last_page) (inspector), an integral page count far below 2^24, so the f32 value is a small non-negative integer"
+            )]
+            let page = value as usize;
+            studio.log_page = page;
             Task::none()
         }
         Message::Pause => {

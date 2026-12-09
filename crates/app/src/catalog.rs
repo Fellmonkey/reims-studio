@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::error::{AppError, AppResult};
 use crate::fsutil;
 use crate::i18n::Translator;
 use reims_core::prelude::{
@@ -279,21 +280,24 @@ pub fn fetch(root: &Path, channel: Channel) -> Result<Vec<EngineRelease>, String
         crate::constants::INDEX_TIMEOUT,
     ) {
         Ok(raw) => (raw, channel),
-        Err(error) => match master_fallback(channel, &error) {
-            Some(fallback) => {
-                let raw = crate::http::get_with_retry(
-                    &fallback,
-                    crate::constants::INDEX_TIMEOUT,
-                )
-                .map_err(|fallback_error| {
-                    format!(
-                        "{channel} catalog unavailable ({error}); {fallback} also failed: {fallback_error}"
+        Err(error) => {
+            let error = error.to_string();
+            match master_fallback(channel, &error) {
+                Some(fallback) => {
+                    let raw = crate::http::get_with_retry(
+                        &fallback,
+                        crate::constants::INDEX_TIMEOUT,
                     )
-                })?;
-                (raw, Channel::Master)
+                    .map_err(|fallback_error| {
+                        format!(
+                            "{channel} catalog unavailable ({error}); {fallback} also failed: {fallback_error}"
+                        )
+                    })?;
+                    (raw, Channel::Master)
+                }
+                None => return Err(format!("{url}: {error}")),
             }
-            None => return Err(format!("{url}: {error}")),
-        },
+        }
     };
     let index = parse_index(&raw)?;
     // Cache under the channel actually fetched: a master fallback must not
@@ -341,9 +345,9 @@ pub fn install_with_cancel(
     engine: &EngineRelease,
     downloaded: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let cache = root.join("cache");
-    std::fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&cache).map_err(|error| AppError::Task(error.to_string()))?;
     let partial = cache.join(format!("{}.tar.zst.part", engine.engine_id));
     let archive = cache.join(format!("{}.tar.zst", engine.engine_id));
 
@@ -351,17 +355,19 @@ pub fn install_with_cancel(
     let mut response = agent
         .get(&engine.url)
         .call()
-        .map_err(|error| format!("download failed: {error}"))?;
-    let mut file = File::create(&partial).map_err(|error| error.to_string())?;
+        .map_err(|error| AppError::Task(format!("download failed: {error}")))?;
+    let mut file = File::create(&partial).map_err(|error| AppError::Task(error.to_string()))?;
     let mut reader = response.body_mut().as_reader();
     downloaded.store(0, Ordering::Relaxed);
     crate::http::copy_body(&mut reader, &mut file, &downloaded, &cancel, |_| {})?;
     drop(file);
 
-    verify_archive(&partial, &engine.archive_sha256).map_err(|error| error.to_string())?;
-    std::fs::rename(&partial, &archive).map_err(|error| error.to_string())?;
+    crate::http::publish_verified(&partial, &archive, |path| {
+        verify_archive(path, &engine.archive_sha256)
+            .map_err(|error| AppError::Task(error.to_string()))
+    })?;
     let destination = engine_dir(root, &engine.engine_id);
-    unpack_tar_zst(&archive, &destination).map_err(|error| error.to_string())?;
+    unpack_tar_zst(&archive, &destination).map_err(|error| AppError::Task(error.to_string()))?;
     Ok(())
 }
 
@@ -1141,7 +1147,11 @@ mod tests {
             reims_testkit::CancellingReader::new(b"engine-archive-bytes", Arc::clone(&cancel));
         let error = crate::http::copy_body(&mut reader, &mut file, &downloaded, &cancel, |_| {})
             .expect_err("cancel must stop the copy");
-        assert_eq!(error, "cancelled by user");
+        assert!(
+            matches!(error, crate::error::AppError::Cancelled),
+            "cancel must surface the typed variant, got {error:?}"
+        );
+        assert_eq!(error.to_string(), "cancelled by user");
         drop(file);
         assert_eq!(
             downloaded.load(Ordering::Relaxed),

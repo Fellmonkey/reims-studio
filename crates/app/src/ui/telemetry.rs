@@ -102,7 +102,7 @@ pub(crate) fn meters(studio: &Studio) -> Vec<Meter> {
     let reserved_mib = parse_count(&studio.form.ram);
     let logical = metrics.logical_cpus as u64;
     let cpu_total = logical.saturating_mul(100);
-    let host_busy_pct = metrics.cpu_usage_percent as u64;
+    let host_busy_pct = u64::from(metrics.cpu_usage_percent);
 
     // Memory: the guest segment prefers the QEMU process's real RSS.
     let guest_ram = vm.map_or_else(
@@ -122,8 +122,14 @@ pub(crate) fn meters(studio: &Studio) -> Vec<Meter> {
     // are not lost to integer division. The occupied part is the *larger* of
     // the measured host load and the guest's own usage; the guest segment is
     // carved out of it, so the three segments always add up to the total.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "max(0.0) makes the percentage non-negative (NaN maps to 0.0); the saturating float cast is then bounded by cpu_total (logical CPUs * 100)"
+    )]
     let guest_cpu = vm.map_or(0, |sample| {
-        (sample.cpu_usage_percent.max(0.0) as u64).min(cpu_total)
+        u64::try_from(sample.cpu_usage_percent.max(0.0) as i64)
+            .unwrap_or(0)
+            .min(cpu_total)
     });
     let busy_cpu = host_busy_pct.saturating_mul(logical).min(cpu_total);
     let occupied_cpu = busy_cpu.max(guest_cpu);
@@ -461,11 +467,11 @@ fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
         if segment.value == 0 {
             continue;
         }
-        #[allow(
+        #[expect(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "a progress bar resolves about a thousand positions"
+            reason = "segments partition meter.total (guest/system/free derived by saturating subtraction from it), so the ratio is in 0..=1 and the portion fits u16"
         )]
         let portion = ((segment.value as f64 / meter.total as f64) * 1000.0)
             .round()

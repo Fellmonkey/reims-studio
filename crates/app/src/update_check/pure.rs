@@ -19,7 +19,6 @@ const SPEED_EMA_ALPHA: f64 = 0.2;
 /// Returns `None` for empty tags and for any part that is not a plain
 /// number, so release tags like `engines-master` are ignored instead of
 /// being compared component by component.
-#[allow(clippy::cast_possible_truncation, reason = "parts are version numbers")]
 pub(crate) fn parse_version(tag: &str) -> Option<Vec<u64>> {
     let tag = tag.trim();
     let tag = tag
@@ -184,9 +183,10 @@ pub(crate) fn should_check(
 
 /// Progress fraction for the ring widget, clamped to `0.0..=1.0`.
 /// An unknown (zero) total reads as no progress yet.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
-    reason = "a ring resolves a few hundred positions"
+    clippy::cast_possible_truncation,
+    reason = "a ring resolves a few hundred positions and the fraction is clamped to 0..=1 before narrowing to f32"
 )]
 pub(crate) fn ring_fraction(done: u64, total: u64) -> f32 {
     if total == 0 || done == 0 {
@@ -201,7 +201,7 @@ pub(crate) fn ring_fraction(done: u64, total: u64) -> f32 {
 }
 
 /// Percent label for a ring fraction; the fraction is clamped first.
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "a clamped 0..=1 fraction becomes 0..=100"
@@ -214,7 +214,7 @@ pub(crate) fn ring_percent(fraction: f32) -> u32 {
 ///
 /// The first positive sample seeds the EMA; later samples move it by
 /// [`SPEED_EMA_ALPHA`] towards the chunk's instantaneous rate.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "chunk sizes and rates only feed a display label"
 )]
@@ -247,4 +247,79 @@ pub(crate) fn parse_checksum(text: &str, filename: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+
+    use proptest::prelude::*;
+
+    use super::{compare_versions, parse_version};
+
+    fn version_string(parts: &[u64]) -> String {
+        parts
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    proptest! {
+        /// Antisymmetry and reflexivity hold for arbitrary (bounded)
+        /// strings: unparseable inputs compare as `None` on both sides,
+        /// parseable ones reverse exactly.
+        #[test]
+        fn compare_is_antisymmetric_and_reflexive_for_arbitrary_strings(
+            a in "[0-9A-Za-z. vV-]{0,16}",
+            b in "[0-9A-Za-z. vV-]{0,16}",
+        ) {
+            prop_assert_eq!(
+                compare_versions(&b, &a),
+                compare_versions(&a, &b).map(Ordering::reverse)
+            );
+            prop_assert_eq!(
+                compare_versions(&a, &a),
+                parse_version(&a).map(|_| Ordering::Equal)
+            );
+            if parse_version(&a).is_none() {
+                // Unparseable inputs never compare against a valid version.
+                prop_assert_eq!(compare_versions(&a, "1.0"), None);
+                prop_assert_eq!(compare_versions("1.0", &a), None);
+            }
+        }
+
+        /// Structured versions: trailing `.0` components and a leading
+        /// `v` do not change the comparison, and bumping the last
+        /// component makes a version strictly newer.
+        #[test]
+        fn structured_versions_compare_by_numeric_components(
+            parts in prop::collection::vec(0..=1000u64, 1..=4),
+        ) {
+            let base = version_string(&parts);
+            let mut extended = parts.clone();
+            extended.push(0);
+            extended.push(0);
+            prop_assert_eq!(
+                compare_versions(&base, &version_string(&extended)),
+                Some(Ordering::Equal)
+            );
+            prop_assert_eq!(
+                compare_versions(&format!("v{base}"), &base),
+                Some(Ordering::Equal)
+            );
+            let mut bumped = parts.clone();
+            if let Some(last) = bumped.last_mut() {
+                *last += 1;
+            }
+            prop_assert_eq!(
+                compare_versions(&version_string(&bumped), &base),
+                Some(Ordering::Greater)
+            );
+            prop_assert_eq!(
+                compare_versions(&base, &version_string(&bumped)),
+                Some(Ordering::Less)
+            );
+        }
+    }
 }

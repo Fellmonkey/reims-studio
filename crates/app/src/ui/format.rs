@@ -14,23 +14,17 @@ use crate::ui::widgets;
 
 /// Dashboard verdict and its tone; blockers outrank warnings.
 pub(crate) fn verdict(report: Option<&PreflightReport>, tr: &Translator) -> (String, Tone) {
-    let count = |key: &str, value: usize| {
-        tr.format_args(
-            key,
-            Some(&crate::i18n::make_args([(
-                "count",
-                crate::i18n::num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
-            )])),
-        )
-    };
     let Some(report) = report else {
         return (tr.format("verdict-not-run"), Tone::Warning);
     };
     let (blockers, warnings, _) = report.counts();
     if blockers > 0 {
-        (count("verdict-blockers", blockers), Tone::Error)
+        (tr.format_count("verdict-blockers", blockers), Tone::Error)
     } else if warnings > 0 {
-        (count("verdict-ready-warnings", warnings), Tone::Warning)
+        (
+            tr.format_count("verdict-ready-warnings", warnings),
+            Tone::Warning,
+        )
     } else {
         (tr.format("verdict-ready"), Tone::Success)
     }

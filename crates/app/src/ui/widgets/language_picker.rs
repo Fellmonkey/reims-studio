@@ -87,7 +87,6 @@ pub fn matches(info: &LocaleInfo, query: &str) -> bool {
 }
 
 /// Renders the picker for the studio's current locale state.
-#[allow(clippy::cast_precision_loss, reason = "a handful of locale rows")]
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, opts: PickerOpts) -> Ui<'a> {
     let locale = &studio.locale;
     let mut sections: Vec<Ui<'a>> = Vec::new();
@@ -132,6 +131,10 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, opts: PickerOpts) -> Ui<'a
     sections.push(if opts.bounded {
         // Grows with the row count up to the cap, so two locales never
         // leave a tall empty scroll region behind.
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "visible is the filtered built-in locale list (a handful of rows), far below 2^24"
+        )]
         let height = ((visible.len() as f32) * 56.0 + 20.0).clamp(64.0, 248.0);
         shadcn_iced::scroll_area::scroll_area(list)
             .width(Length::Fill)
@@ -158,7 +161,6 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, opts: PickerOpts) -> Ui<'a
 
 /// Settings mode: a dropdown trigger showing the active language; the
 /// full row list (with search) expands underneath it while open.
-#[allow(clippy::cast_precision_loss, reason = "a handful of locale rows")]
 fn dropdown_view<'a>(
     studio: &'a Studio,
     theme: &'a Theme,
@@ -201,6 +203,10 @@ fn dropdown_view<'a>(
             ),
         ));
     } else {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "visible is the filtered built-in locale list (a handful of rows), far below 2^24"
+        )]
         let height = ((visible.len() as f32) * 56.0 + 20.0).clamp(120.0, 320.0);
         items.push(crate::ui::widgets::dropdown_list(theme, rows, height));
     }

@@ -1,0 +1,248 @@
+//! Core application state: the studio model, setup steps, messages and related types.
+
+mod job;
+mod message;
+mod setup;
+mod ui_state;
+mod vm_state;
+
+pub(crate) use job::{ActionFeedback, ActionKind, ActionResult, Job, Load, Page, SetupStep, Stage};
+pub(crate) use message::Message;
+pub(crate) use setup::{
+    CatalogState, Diagnosis, Field, InstallerKind, InstallerState, KeyMod, VmCreateJob,
+};
+pub(crate) use ui_state::{
+    BridgeUiState, DoctorUiState, Dropdown, EngineUpdateState, EngineUpdateUiState, GpuUiState,
+    LocaleState, MetricsState, ThemeState, TrayState, UpdateUiState,
+};
+pub(crate) use vm_state::{
+    EngineInstallState, InstallerUiState, PreviewState, SnapshotConfirm, SnapshotUiState,
+    SuspendUiState, VmFormState, VmRuntimeState,
+};
+
+use crate::HelpEntry;
+use crate::ui::theme::Notice;
+use crate::ui::theme::Tone;
+use crate::ui::toast::Store;
+use reims_core::prelude::Channel;
+use reims_core::prelude::EngineRelease;
+use reims_core::prelude::LogBuffer;
+use reims_core::prelude::VmConfig;
+use std::path::PathBuf;
+
+pub(crate) const TICKS_TO_CLEAR_SENTINEL: u64 = 12;
+pub(crate) const LOG_LINES: usize = 72;
+/// Default guest RAM for a new VM, in MiB. Sourced from the core contract
+/// (a `u32` there); kept as `u64` here so existing app callers are unchanged.
+pub(crate) const DEFAULT_RAM_MIB: u64 = reims_core::contracts::DEFAULT_RAM_MIB as u64;
+
+/// Application state: shell-level fields plus one sub-state per domain, so a
+/// domain's progress and flags live together instead of as loose fields.
+pub(crate) struct Studio {
+    pub(crate) portable_root: PathBuf,
+    pub(crate) sentinel: PathBuf,
+    pub(crate) ticks: u64,
+    /// When this launcher session booted; gates time-based periodic work
+    /// whose cadence must not depend on the (adaptive) tick rate.
+    pub(crate) booted_at: std::time::Instant,
+    pub(crate) channel: Channel,
+    pub(crate) bridge_token: String,
+    pub(crate) stage: Stage,
+    pub(crate) engines: Vec<EngineRelease>,
+    pub(crate) selected_engine: Option<usize>,
+    pub(crate) catalog_state: CatalogState,
+    pub(crate) pending_action: Option<Job<()>>,
+    pub(crate) last_action: Option<ActionFeedback>,
+    pub(crate) installed_engine_id: Option<String>,
+    pub(crate) vm_name: String,
+    pub(crate) status: Notice,
+    pub(crate) toasts: Store,
+    pub(crate) logs: LogBuffer,
+    pub(crate) log_page: usize,
+    pub(crate) paused: bool,
+    /// The launcher log starts collapsed: guest tools own the home screen.
+    pub(crate) show_logs: bool,
+    /// Cached `vm.toml` so rendering never touches the disk.
+    pub(crate) vm_config: Option<VmConfig>,
+    pub(crate) form: VmFormState,
+    pub(crate) vm: VmRuntimeState,
+    pub(crate) snapshots: SnapshotUiState,
+    pub(crate) suspend: SuspendUiState,
+    pub(crate) preview: PreviewState,
+    pub(crate) installer: InstallerUiState,
+    pub(crate) engine_install: EngineInstallState,
+    pub(crate) bridge: BridgeUiState,
+    pub(crate) gpu: GpuUiState,
+    pub(crate) doctor: DoctorUiState,
+    pub(crate) metrics: MetricsState,
+    pub(crate) theme: ThemeState,
+    pub(crate) locale: LocaleState,
+    pub(crate) update: UpdateUiState,
+    pub(crate) engine_update: EngineUpdateUiState,
+    pub(crate) tray: TrayState,
+}
+
+/// The single blocking overlay the launcher can show.
+///
+/// One slot makes precedence explicit instead of a combination of flags.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Modal {
+    /// A Doctor finding's "How to fix this" explanation.
+    FixHelp {
+        /// Entry being rendered.
+        help: &'static HelpEntry,
+    },
+}
+
+/// The engine release currently selected in the catalog, if any.
+pub(crate) fn selected(studio: &Studio) -> Option<&EngineRelease> {
+    studio
+        .selected_engine
+        .and_then(|index| studio.engines.get(index))
+}
+
+/// Records the duration of the most recent action of a given kind and returns
+/// the id of its completion toast, so callers can retitle it with a better
+/// result message.
+pub(crate) fn finish_action(studio: &mut Studio, kind: ActionKind, outcome: ActionResult) -> u64 {
+    let elapsed_ms = match studio.pending_action.take() {
+        Some(job) if job.kind == kind => job.elapsed_ms(),
+        // An idle load measures nothing, and another action's job is not this
+        // action's clock, so both record zero.
+        _ => Load::<()>::Idle
+            .elapsed()
+            .map_or(0, |elapsed| elapsed.as_millis()),
+    };
+    let label = kind.label(&studio.locale.translator);
+    studio.last_action = Some(ActionFeedback {
+        kind,
+        label: label.clone(),
+        elapsed_ms,
+        ok: outcome == ActionResult::Succeeded,
+    });
+    let load = match outcome {
+        ActionResult::Succeeded => Load::Ready(studio.locale.tr_args(
+            "act-completed-in",
+            &crate::i18n::make_args([(
+                "ms",
+                crate::i18n::num_arg(u64::try_from(elapsed_ms).unwrap_or(u64::MAX)),
+            )]),
+        )),
+        ActionResult::Failed => Load::Failed(studio.status.text.clone()),
+    };
+    studio
+        .toasts
+        .finish(load, &label, &studio.locale.translator)
+}
+
+impl Studio {
+    /// Resets the fields that describe the current or last VM run after a
+    /// stop transition: start time, liveness misses, last QMP status, live
+    /// VM metrics and any preview error. The last preview frame is kept so
+    /// the preview stays useful while stopped.
+    ///
+    /// Deliberately does *not* call [`VmRuntimeState::mark_stopped`]:
+    /// bumping the guest-window generation is the stop transition's job, so
+    /// callers invoke `studio.vm.mark_stopped()` explicitly (as they already
+    /// did) alongside this reset. Callers that only partially reset — e.g.
+    /// the installer retry in `actions/update/install.rs`, which also
+    /// clears `launch_error` and keeps status/metrics/preview state — do
+    /// not use this helper.
+    pub(crate) fn reset_vm_run_state(&mut self) {
+        self.vm.started_at = None;
+        self.vm.liveness_misses = 0;
+        self.vm.status = None;
+        self.metrics.vm = None;
+        self.preview.error = None;
+    }
+
+    /// Replaces the status line and appends the same text to the log.
+    ///
+    /// `push_log` respects the paused state, so a paused log keeps its lines
+    /// while the footer still shows the new status.
+    pub(crate) fn notify(&mut self, tone: Tone, text: impl Into<String>) {
+        let text = text.into();
+        self.status = Notice::with_tone(tone, text.clone());
+        self.push_log(text);
+    }
+
+    /// Appends a log line unless the user paused the live view.
+    pub(crate) fn push_log(&mut self, line: impl Into<String>) {
+        if !self.paused {
+            self.logs.push(line);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_is_neither_busy_nor_settled() {
+        let load: Load<()> = Load::Idle;
+        assert!(!load.is_busy());
+        assert!(load.ready().is_none());
+        assert!(load.failed().is_none());
+        assert!(load.progress().is_none());
+        assert!(load.elapsed().is_none());
+    }
+
+    #[test]
+    fn loading_is_busy_until_it_reports_progress() {
+        let mut load: Load<()> = Load::loading();
+        assert!(load.is_busy());
+        assert_eq!(load.progress(), None);
+        load.set_progress(3, 10);
+        assert_eq!(load.progress(), Some((3, 10)));
+        assert!(load.elapsed().is_some());
+    }
+
+    #[test]
+    fn settled_loads_keep_their_payload() {
+        let ready: Load<u8> = Load::Ready(7);
+        assert!(!ready.is_busy());
+        assert_eq!(ready.ready(), Some(&7));
+        assert!(ready.failed().is_none());
+        assert_eq!(ready.progress(), None);
+
+        let failed: Load<u8> = Load::Failed(String::from("no network"));
+        assert!(!failed.is_busy());
+        assert_eq!(failed.failed(), Some("no network"));
+        assert!(failed.ready().is_none());
+    }
+
+    #[test]
+    fn progress_is_ignored_once_the_load_settled() {
+        let mut ready: Load<()> = Load::Ready(());
+        ready.set_progress(1, 2);
+        assert!(ready.progress().is_none());
+    }
+
+    #[test]
+    fn job_carries_its_action_and_reports_progress() {
+        let mut job: Job<()> = Job::start(ActionKind::Install);
+        assert_eq!(job.kind, ActionKind::Install);
+        assert!(job.is_busy());
+        assert_eq!(job.progress(), None);
+        job.set_progress(512, 1024);
+        assert_eq!(job.progress(), Some((512, 1024)));
+        assert!(job.elapsed_ms() < 5_000);
+    }
+
+    #[test]
+    fn finished_job_stops_being_busy() {
+        let job: Job<()> = Job {
+            kind: ActionKind::Doctor,
+            state: Load::Ready(()),
+        };
+        assert!(!job.is_busy());
+        assert_eq!(job.elapsed_ms(), 0);
+        let job: Job<()> = Job {
+            kind: ActionKind::Doctor,
+            state: Load::Failed(String::from("boom")),
+        };
+        assert!(!job.is_busy());
+        assert_eq!(job.elapsed_ms(), 0);
+    }
+}

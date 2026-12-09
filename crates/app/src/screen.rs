@@ -63,10 +63,10 @@ fn downscale_to_preview(width: u32, height: u32, pixels: Vec<u8>) -> (u32, u32, 
         // a 1x1 transparent frame keeps the preview black instead of failing.
         return (1, 1, vec![0, 0, 0, 0]);
     };
-    #[allow(
-        clippy::cast_precision_loss,
+    #[expect(
         clippy::cast_possible_truncation,
-        reason = "preview geometry fits u32/f32 exactly at these sizes"
+        clippy::cast_sign_loss,
+        reason = "width > PREVIEW_MAX_WIDTH here (early return above), so the scaled height is <= height <= u32::MAX and non-negative"
     )]
     let scaled_height = ((f64::from(height) * f64::from(PREVIEW_MAX_WIDTH) / f64::from(width))
         .round() as u32)

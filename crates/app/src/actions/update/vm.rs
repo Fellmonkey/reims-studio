@@ -221,11 +221,7 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                 Ok(info) => {
                     stop_bridge(studio);
                     studio.vm.mark_stopped();
-                    studio.vm.started_at = None;
-                    studio.vm.liveness_misses = 0;
-                    studio.vm.status = None;
-                    studio.metrics.vm = None;
-                    studio.preview.error = None;
+                    studio.reset_vm_run_state();
                     let text = studio.locale.tr_args(
                         "act-suspended-status",
                         &crate::i18n::make_args([(
@@ -369,7 +365,7 @@ fn vm_tuning_task(studio: &Studio) -> Task<Message> {
                 let Some(pid) = reims_platform::find_qemu_pid() else {
                     return Err(crate::i18n::Translator::new(locale).format("act-qemu-not-found"));
                 };
-                reims_platform::tune_qemu_process(pid, vcpus)
+                reims_platform::tune_qemu_process(pid, vcpus).map_err(|error| error.to_string())
             })
             .await
             .unwrap_or_else(|error| Err(format!("tuning task failed: {error}")))
@@ -460,13 +456,10 @@ fn on_vm_command_done(
             if kind == CtlReplyKind::Stop {
                 stop_bridge(studio);
                 studio.vm.mark_stopped();
-                studio.vm.started_at = None;
-                studio.vm.liveness_misses = 0;
-                studio.vm.status = None;
-                studio.metrics.vm = None;
                 // The last frame stays visible; a QMP error from the shutdown
-                // is not a preview failure and must not be shown as one.
-                studio.preview.error = None;
+                // is not a preview failure and must not be shown as one, so
+                // the reset clears `preview.error` (kept in `reset_vm_run_state`).
+                studio.reset_vm_run_state();
             }
             studio.notify(
                 Tone::Success,

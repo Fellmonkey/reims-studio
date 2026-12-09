@@ -33,11 +33,6 @@ pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// because the tick cadence slows down while the launcher is idle.
 pub(crate) const BOOT_CHECK_DELAY: Duration = Duration::from_secs(10);
 
-/// Message reported when the user cancels a download mid-stream. Defined by
-/// the shared download loop in [`crate::http`], whose cancel error every
-/// download (catalog and update alike) returns verbatim.
-pub(crate) use crate::http::CANCELLED_MESSAGE;
-
 /// One downloadable update: a newer release plus the assets needed to fetch
 /// and verify it. Built by [`candidate_from_release`] from API JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,8 +134,8 @@ mod tests {
         parse_latest_release, parse_version, ring_fraction, ring_percent, should_check,
     };
     use super::{
-        BOOT_CHECK_DELAY, CANCELLED_MESSAGE, CHECK_INTERVAL, UpdateCandidate, UpdateState,
-        cache_update_dir, download_update,
+        BOOT_CHECK_DELAY, CHECK_INTERVAL, UpdateCandidate, UpdateState, cache_update_dir,
+        download_update,
     };
 
     fn candidate(version: &str) -> UpdateCandidate {
@@ -477,7 +472,10 @@ mod tests {
         let mut reader = reims_testkit::CancellingReader::new(b"update-bytes", Arc::clone(&cancel));
         let error = copy_update_body(&mut reader, &mut file, &downloaded, &speed, &cancel)
             .expect_err("cancel must stop the copy");
-        assert_eq!(error, CANCELLED_MESSAGE);
+        assert!(
+            matches!(error, crate::error::AppError::Cancelled),
+            "cancel must surface the typed variant, got {error:?}"
+        );
         drop(file);
         assert_eq!(
             downloaded.load(Ordering::Relaxed),
@@ -500,6 +498,6 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         )
         .expect_err("missing checksums must fail");
-        assert!(error.contains("SHA256SUMS"), "{error}");
+        assert!(error.to_string().contains("SHA256SUMS"), "{error}");
     }
 }

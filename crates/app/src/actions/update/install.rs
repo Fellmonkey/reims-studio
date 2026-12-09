@@ -35,6 +35,14 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
                     return Task::none();
                 }
             }
+            // Partial reset, deliberately not `reset_vm_run_state()`: this
+            // retry is not the stop of a running VM (no bridge/QMP stop
+            // preceded it), so the last status, VM metrics and preview
+            // error are left untouched. Only launch bookkeeping for the
+            // fresh attempt is cleared — including `launch_error`, which
+            // `reset_vm_run_state()` does not touch. Unifying this site
+            // with the stop-transition reset would silently change the
+            // retry behaviour.
             studio.vm.mark_stopped();
             studio.vm.started_at = None;
             studio.vm.liveness_misses = 0;

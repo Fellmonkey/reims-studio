@@ -40,6 +40,8 @@ pub(crate) enum AppError {
     Invalid(String),
     /// A background task did not complete.
     Task(String),
+    /// The user cancelled a download mid-stream.
+    Cancelled,
 }
 
 impl AppError {
@@ -64,6 +66,11 @@ impl fmt::Display for AppError {
             Self::Config { path, source } => describe(path, source, formatter),
             Self::Contract(error) => error.fmt(formatter),
             Self::Ctl(text) | Self::Invalid(text) | Self::Task(text) => formatter.write_str(text),
+            // GUI message boundaries still carry errors as plain strings
+            // (`Message` must be `Clone`, `AppError` cannot be: the
+            // `Config` variant owns a boxed error), so the legacy cancel
+            // text is reproduced verbatim here.
+            Self::Cancelled => formatter.write_str("cancelled by user"),
         }
     }
 }
@@ -74,7 +81,7 @@ impl std::error::Error for AppError {
             Self::Io { source, .. } => Some(source),
             Self::Config { source, .. } => Some(source.as_ref()),
             Self::Contract(error) => Some(error),
-            Self::Ctl(_) | Self::Invalid(_) | Self::Task(_) => None,
+            Self::Ctl(_) | Self::Invalid(_) | Self::Task(_) | Self::Cancelled => None,
         }
     }
 }
@@ -193,5 +200,12 @@ mod tests {
             "doctor task failed"
         );
         assert!(AppError::Ctl(String::new()).source().is_none());
+    }
+
+    #[test]
+    fn cancelled_displays_the_legacy_cancel_message() {
+        let error = AppError::Cancelled;
+        assert_eq!(error.to_string(), "cancelled by user");
+        assert!(error.source().is_none());
     }
 }

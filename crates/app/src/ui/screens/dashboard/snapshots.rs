@@ -1,0 +1,242 @@
+//! Snapshots card: disk restore points of the stopped VM.
+
+use iced::widget::{column, container, row, text};
+use iced::{Length, Theme};
+
+use super::Actions;
+use crate::ui::element::Ui;
+use crate::ui::theme as t;
+use crate::ui::{tokens, widgets};
+use crate::{Message, Studio};
+
+/// Human-readable age of a snapshot; pure so the snapshot list stays
+/// testable.
+pub(crate) fn snapshot_age_label(
+    created_unix: i64,
+    now_unix: i64,
+    tr: &crate::i18n::Translator,
+) -> String {
+    let num = |key: &str, value: u64| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                "n",
+                crate::i18n::num_arg(value),
+            )])),
+        )
+    };
+    if created_unix <= 0 {
+        return tr.format("dash-unknown");
+    }
+    let diff = (now_unix - created_unix).max(0);
+    let diff = u64::try_from(diff).unwrap_or(0);
+    if diff < 60 {
+        tr.format("snap-age-just-now")
+    } else if diff < 3_600 {
+        num("snap-age-min", diff / 60)
+    } else if diff < 86_400 {
+        num("snap-age-hours", diff / 3_600)
+    } else {
+        let days = diff / 86_400;
+        if days == 1 {
+            tr.format("snap-age-yesterday")
+        } else if days < 30 {
+            num("snap-age-days", days)
+        } else if days < 365 {
+            num("snap-age-months", days / 30)
+        } else {
+            num("snap-age-years", days / 365)
+        }
+    }
+}
+
+/// Creation date without seconds (`YYYY-MM-DD HH:MM`); falls back to the
+/// recorded label when qemu-img reported no usable timestamp. Pure so the
+/// snapshot meta line stays testable.
+pub(crate) fn snapshot_created_short(created_at_unix: i64, created_label: &str) -> String {
+    if created_at_unix <= 0 {
+        return created_label.to_owned();
+    }
+    crate::suspend::format_unix_label(created_at_unix)
+        .chars()
+        .take(16)
+        .collect()
+}
+
+/// Disk restore points of the stopped VM: take one before a risky change,
+/// roll the disk back to it, or delete it when it is no longer needed.
+///
+/// Restore and delete are disabled while the VM runs because `qemu-img` needs
+/// exclusive access to the image; the buttons say so instead of failing late.
+pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Actions) -> Ui<'a> {
+    use crate::state::Load;
+
+    let tr = &studio.locale;
+    let busy = studio.snapshots.busy;
+    let mut items: Vec<Ui<'a>> = vec![t::muted(theme, tr.tr("dash-snap-intro"))];
+    match &studio.snapshots.list {
+        Load::Idle => items.push(t::empty_state(
+            tr.tr("dash-snap-not-loaded"),
+            tr.tr("dash-snap-not-loaded-hint"),
+            tr.tr("dash-refresh-list"),
+            Message::ListSnapshots,
+        )),
+        Load::Loading { .. } => {
+            items.push(t::skeleton_block(34.0));
+            items.push(t::skeleton_block(34.0));
+        }
+        Load::Failed(error) => items.push(t::callout_destructive(
+            tr.tr("dash-snap-list-failed"),
+            error.clone(),
+            "alert-circle",
+        )),
+        Load::Ready(list) => {
+            items.push(t::muted(
+                theme,
+                tr.tr_args(
+                    "dash-snap-summary",
+                    &crate::i18n::make_args([
+                        (
+                            "used",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(
+                                list.disk_actual_bytes,
+                            )),
+                        ),
+                        (
+                            "total",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(
+                                list.disk_virtual_bytes,
+                            )),
+                        ),
+                        (
+                            "count",
+                            crate::i18n::num_arg(
+                                u64::try_from(list.snapshots.len()).unwrap_or(u64::MAX),
+                            ),
+                        ),
+                    ]),
+                ),
+            ));
+            if list.snapshots.is_empty() {
+                items.push(t::muted(theme, tr.tr("dash-snap-none")));
+            } else {
+                let can_change = enabled.snapshot && !busy;
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| {
+                        i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+                    });
+                let rtl = studio.locale.rtl();
+                // Stacked per-snapshot blocks instead of a fixed-width
+                // table: at windowed/fullscreen widths the table's
+                // column widths overlapped and clipped, hiding the
+                // action buttons. Each block reads as one metadata
+                // entry: identity and actions on the first line, a
+                // single joined meta line under it.
+                for (index, snapshot) in list.snapshots.iter().enumerate() {
+                    let restore_btn: Ui<'a> = t::secondary_enabled(
+                        tr.tr("dash-restore"),
+                        can_change.then(|| Message::AskRestoreSnapshot(snapshot.name.clone())),
+                    );
+                    let delete_btn: Ui<'a> = t::destructive_enabled(
+                        tr.tr("dash-delete"),
+                        can_change.then(|| Message::AskDeleteSnapshot(snapshot.name.clone())),
+                    );
+                    let action_items = if rtl {
+                        vec![delete_btn, restore_btn]
+                    } else {
+                        vec![restore_btn, delete_btn]
+                    };
+                    // Shrink-wrapped "#id": t::muted is Fill-width and would
+                    // claim half the row, pushing the name to mid-line.
+                    let id_el: Ui<'a> = text(format!("#{}", snapshot.id))
+                        .size(13.0)
+                        .color(shadcn_iced::tokens(theme).palette.muted_foreground)
+                        .into();
+                    let mut line_items: Vec<Ui<'a>> =
+                        vec![id_el, t::body(theme, snapshot.name.clone())];
+                    if index == 0 {
+                        line_items.push(t::badge(tr.tr("dash-snap-latest"), t::Tone::Success));
+                    }
+                    line_items.push(row(action_items).spacing(tokens::GAP_XS).into());
+                    if rtl {
+                        line_items.reverse();
+                    }
+                    let line1: Ui<'a> = row(line_items)
+                        .spacing(tokens::GAP_XS)
+                        .align_y(iced::Alignment::Center)
+                        .into();
+                    let vm_state = if snapshot.vm_state_bytes > 0 {
+                        tr.tr_args(
+                            "dash-snap-with-state",
+                            &crate::i18n::make_args([(
+                                "size",
+                                crate::i18n::owned_arg(crate::ui::format::bytes(
+                                    snapshot.vm_state_bytes,
+                                )),
+                            )]),
+                        )
+                    } else {
+                        tr.tr("dash-snap-disk-only")
+                    };
+                    let meta = format!(
+                        "{} · {} · {}",
+                        snapshot_created_short(snapshot.created_at_unix, &snapshot.created_label,),
+                        snapshot_age_label(snapshot.created_at_unix, now_unix, &tr.translator),
+                        vm_state,
+                    );
+                    items.push(
+                        column![line1, t::muted(theme, meta)]
+                            .spacing(tokens::GAP_2XS)
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+    let has_snapshots =
+        matches!(&studio.snapshots.list, Load::Ready(list) if !list.snapshots.is_empty());
+    if has_snapshots {
+        items.push(t::muted(theme, tr.tr("dash-snap-compact-hint")));
+    }
+    let compactable = enabled.snapshot
+        && !busy
+        && matches!(&studio.snapshots.list, Load::Ready(list) if list.snapshots.is_empty());
+    items.push(
+        container(widgets::field(
+            studio.locale.rtl(),
+            tr.tr("cfg-name"),
+            &studio.snapshots.name,
+            tr.tr("dash-snap-name-ph"),
+            |value| Message::Edit(crate::Field::SnapshotName, value),
+        ))
+        .width(Length::Fill)
+        .into(),
+    );
+    items.push(
+        row![
+            t::secondary_enabled(
+                tr.tr("dash-snap-take"),
+                (enabled.snapshot && !busy).then_some(Message::SnapshotVm),
+            ),
+            t::secondary_enabled(
+                tr.tr("dash-snap-compact"),
+                compactable.then_some(Message::CompactDisk),
+            ),
+            t::secondary_enabled(
+                tr.tr("dash-refresh-list"),
+                (!busy).then_some(Message::ListSnapshots),
+            ),
+        ]
+        .spacing(tokens::GAP_SM)
+        .wrap()
+        .into(),
+    );
+    t::card_headed(
+        studio.locale.rtl(),
+        tr.tr("dash-snap-eyebrow"),
+        tr.tr("dash-snap-title"),
+        "",
+        column(items).spacing(tokens::GAP_SM).into(),
+    )
+}

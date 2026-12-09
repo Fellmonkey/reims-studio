@@ -107,7 +107,9 @@ pub(super) fn on_download_update(studio: &mut Studio) -> Task<Message> {
             })
             .await
             {
-                Ok(result) => result,
+                // `UpdateDownloadFinished` still carries `String`: `AppError`
+                // is not `Clone`, so it cannot satisfy `Message`'s derive.
+                Ok(result) => result.map_err(|error| error.to_string()),
                 Err(error) => Err(format!("update download task failed: {error}")),
             }
         },
@@ -144,7 +146,9 @@ pub(super) fn on_update_download_finished(
             studio.update.card_open = true;
             studio.status = Notice::success(studio.locale.tr("act-update-downloaded-status"));
         }
-        Err(error) if error == update_check::CANCELLED_MESSAGE => {
+        // The cancel arrives as the typed variant's Display text, not the
+        // variant itself (see the `Message`/Clone note in `on_download_update`).
+        Err(error) if error == crate::error::AppError::Cancelled.to_string() => {
             studio.push_log(studio.locale.tr("act-update-cancelled-log"));
             studio.update.downloaded.store(0, Ordering::Relaxed);
             studio.update.state = candidate.map_or(UpdateState::Idle, |candidate| {

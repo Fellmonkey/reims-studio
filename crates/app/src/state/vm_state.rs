@@ -1,0 +1,209 @@
+//! VM form/runtime state, plus snapshot, suspend, preview, installer and
+//! engine-install sub-states.
+
+use super::Modal;
+use super::job::Load;
+use super::setup::{InstallerKind, InstallerState};
+use crate::screen;
+use crate::snapshot;
+use crate::suspend;
+use reims_core::prelude::KeymapConfig;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+
+/// VM form values being edited in the wizard and Settings.
+pub(crate) struct VmFormState {
+    pub(crate) macos_version: String,
+    pub(crate) ram: String,
+    pub(crate) vcpus: String,
+    pub(crate) resolution: String,
+    pub(crate) bridge_port: String,
+    pub(crate) qmp_port: String,
+    /// Forward the guest's SSH port on this host alone (127.0.0.1:2222).
+    pub(crate) forward_ssh: bool,
+    /// Forward the guest's file sharing on every host interface (0.0.0.0:1445).
+    pub(crate) forward_smb: bool,
+    /// Forward the guest's Screen Sharing on every host interface (0.0.0.0:5900).
+    pub(crate) forward_screen_sharing: bool,
+    /// Type the guest-tools bootstrap automatically at the first start of the
+    /// installed system, instead of leaving it to a manual copy-paste.
+    pub(crate) auto_guest_setup: bool,
+    /// Keep the guest window at the guest resolution's aspect ratio.
+    pub(crate) lock_aspect_ratio: bool,
+    /// Resolve the guest resolution from the target display at every start.
+    pub(crate) auto_resolution: bool,
+    /// Start with the guest window borderless.
+    pub(crate) borderless: bool,
+    /// Sync clipboard files and images, not only text.
+    pub(crate) clipboard_files: bool,
+    /// Per-modifier mapping for host key chords sent to the guest, as
+    /// chosen in the wizard (preset) or Settings (per-modifier rows).
+    pub(crate) keymap: KeymapConfig,
+    /// Session-only: the user picked the Custom preset tab, so it stays
+    /// selected (and the bindings editors stay the focus) even while the
+    /// keymap still equals a preset. Never persisted — the saved config
+    /// is only modifiers + bindings. cleared by a Raw/Mac preset click.
+    pub(crate) keymap_custom_forced: bool,
+    /// Per-VM binding editor rows `(host, guest)` as typed, including
+    /// not-yet-valid rows; persisted bindings derive from the valid
+    /// rows. Seeded from the saved VM's keymap at boot.
+    pub(crate) keymap_binding_drafts: Vec<(String, String)>,
+    pub(crate) post_install_applied: bool,
+    /// The VM exists; the user still has to perform the Recovery steps.
+    pub(crate) vm_created: bool,
+    /// At most one blocking overlay, so its precedence is never implicit.
+    pub(crate) modal: Option<Modal>,
+}
+
+/// Runtime state of the configured VM process.
+pub(crate) struct VmRuntimeState {
+    pub(crate) launched: bool,
+    pub(crate) launch_error: Option<String>,
+    /// Last QMP status reply for the running VM.
+    pub(crate) status: Option<String>,
+    /// Wall-clock time of the last successful VM start, for the uptime label.
+    pub(crate) started_at: Option<std::time::Instant>,
+    /// Consecutive liveness checks that found no QEMU process. A single missed
+    /// probe must never flip the badge while the guest is actually running.
+    pub(crate) liveness_misses: u8,
+    /// QEMU pid cached for guest-window work; cleared when the VM stops.
+    pub(crate) window_pid: Option<u32>,
+    /// Engine guest window found for `window_pid`, when it has appeared.
+    pub(crate) guest_window: Option<reims_platform::GuestWindowHandle>,
+    /// Whether the borderless style was applied to `guest_window`.
+    pub(crate) borderless_applied: bool,
+    /// Last observed guest-window client size, for aspect-lock settling.
+    pub(crate) aspect_size: Option<(u32, u32)>,
+    /// Ticks the client size has been unchanged; aspect snaps only once
+    /// the resize has settled, never mid-drag.
+    pub(crate) aspect_stable: u8,
+    /// Generation of the current boot, bumped exactly once per stop
+    /// transition by [`VmRuntimeState::mark_stopped`] so a discovery
+    /// probe launched for the previous boot cannot store its (now
+    /// stale) pid/window into the next one. Probes carry the generation
+    /// they were launched under; only a matching generation may land
+    /// (see the tick handler). The tick's not-launched branch only
+    /// clears state idempotently and never bumps.
+    pub(crate) window_generation: u64,
+    /// A blocking guest-window discovery probe is in flight (pid/window
+    /// lookup runs off the UI thread; see `Message::GuestWindowDiscovered`).
+    pub(crate) window_discovery_pending: bool,
+    /// Earliest tick at which the next discovery probe may start.
+    pub(crate) window_next_probe_tick: u64,
+    /// Test seam: forces the liveness probe without spawning a real guest.
+    #[cfg(test)]
+    pub(crate) liveness_override: Option<bool>,
+}
+
+impl VmRuntimeState {
+    /// Clears the cached guest-window state (pid, window, borderless and
+    /// aspect tracking) for a runtime reset.
+    ///
+    /// Deliberately does *not* bump `window_generation`: bumping is the
+    /// stop transition's job ([`VmRuntimeState::mark_stopped`]), because
+    /// a generation bump invalidates every in-flight probe. The dead-pid
+    /// reset inside the apply path uses this helper while the VM is
+    /// still launched, and a legitimately in-flight probe for the
+    /// current boot must still be allowed to land afterwards.
+    ///
+    /// The platform-side style saved for the cached window is forgotten
+    /// first (capture before clearing), so no saved entry leaks for a
+    /// window this launcher no longer tracks. The dead-pid branch in
+    /// the apply path reaches the same forget through this helper.
+    pub(crate) fn clear_guest_window_state(&mut self) {
+        if let Some(handle) = self.guest_window {
+            reims_platform::forget_saved_window_style(&handle);
+        }
+        self.window_pid = None;
+        self.guest_window = None;
+        self.borderless_applied = false;
+        self.aspect_size = None;
+        self.aspect_stable = 0;
+    }
+
+    /// Marks the VM stopped: the one stop transition every
+    /// `launched = false` site funnels through. Bumps the window
+    /// generation exactly once (invalidating any in-flight discovery
+    /// probe from this boot), clears the cached guest-window state
+    /// (forgetting its saved platform style), and resets discovery
+    /// scheduling. Callers keep their own stopped-state fields
+    /// (`started_at`, status, liveness) as they already do.
+    pub(crate) fn mark_stopped(&mut self) {
+        self.launched = false;
+        self.window_generation = self.window_generation.wrapping_add(1);
+        self.clear_guest_window_state();
+        self.window_discovery_pending = false;
+        self.window_next_probe_tick = 0;
+    }
+}
+
+/// Internal disk snapshots and compaction of the stopped VM.
+pub(crate) struct SnapshotUiState {
+    /// Internal disk snapshots, newest first once loaded.
+    pub(crate) list: Load<snapshot::SnapshotList>,
+    /// Optional user-chosen name for the next snapshot.
+    pub(crate) name: String,
+    /// Restore/delete awaiting confirmation in the dashboard dialog.
+    pub(crate) confirm: Option<SnapshotConfirm>,
+    /// Starting would boot the attached installer over an installed system;
+    /// the dashboard dialog is waiting for the user's choice.
+    pub(crate) start_confirm_installer: bool,
+    /// A create/restore/delete operation is running.
+    pub(crate) busy: bool,
+    /// A disk compaction is running.
+    pub(crate) compacting: bool,
+    /// Compaction progress in permille, polled into the busy toast by ticks.
+    pub(crate) compact_progress: Arc<AtomicU64>,
+}
+
+/// A snapshot operation waiting for confirmation in the dashboard dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SnapshotConfirm {
+    /// Roll the disk back to this snapshot.
+    Restore(String),
+    /// Delete this snapshot.
+    Delete(String),
+}
+
+/// Sealed live state of a suspended VM and its migration progress.
+pub(crate) struct SuspendUiState {
+    pub(crate) info: Option<suspend::SuspendInfo>,
+    /// A suspend or resume migration is running.
+    pub(crate) busy: bool,
+    /// Migration progress in permille, polled into the busy toast by ticks.
+    pub(crate) progress: Arc<AtomicU64>,
+    /// Whether the selected engine advertises live migration (`vm-suspend`).
+    pub(crate) supported: bool,
+}
+
+/// Last QMP screen dump backing the dashboard preview.
+pub(crate) struct PreviewState {
+    /// Kept while stopped so the preview stays useful.
+    pub(crate) frame: Option<screen::Frame>,
+    /// Whether a screen capture is already running.
+    pub(crate) busy: bool,
+    /// Why the last screen capture failed, shown as a quiet hint.
+    pub(crate) error: Option<String>,
+}
+
+/// Automatic macOS installer preparation (distinct from engine installs).
+pub(crate) struct InstallerUiState {
+    pub(crate) state: InstallerState,
+    pub(crate) kind: InstallerKind,
+    pub(crate) source: String,
+    pub(crate) done: Arc<AtomicU64>,
+    pub(crate) total: Arc<AtomicU64>,
+    pub(crate) progress: u64,
+    pub(crate) progress_total: u64,
+}
+
+/// Download/unpack of the selected engine bundle.
+pub(crate) struct EngineInstallState {
+    pub(crate) installing: bool,
+    pub(crate) failed: bool,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) counter: Arc<AtomicU64>,
+    pub(crate) downloaded: u64,
+    pub(crate) total: u64,
+}

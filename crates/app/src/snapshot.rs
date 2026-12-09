@@ -117,36 +117,8 @@ pub(crate) fn list_snapshots(
     locale: crate::i18n::Locale,
 ) -> AppResult<SnapshotList> {
     let tr = crate::i18n::Translator::new(locale);
-    let info_err = |value: String| {
-        AppError::Task(tr.format_args(
-            "disk-img-info",
-            Some(&crate::i18n::make_args([(
-                "error",
-                crate::i18n::owned_arg(value),
-            )])),
-        ))
-    };
     ensure_tools(img, disk, &tr)?;
-    let mut command = Command::new(img);
-    output::no_console_window(&mut command);
-    let output = command
-        .args(["info", "--force-share", "--output=json"])
-        .arg(disk)
-        .output()
-        .map_err(|error| {
-            AppError::Task(tr.format_args(
-                "disk-img-run",
-                Some(&crate::i18n::make_args([(
-                    "error",
-                    crate::i18n::owned_arg(error.to_string()),
-                )])),
-            ))
-        })?;
-    if !output.status.success() {
-        return Err(info_err(output::detail(&output)));
-    }
-    let info = crate::qimg::parse_qcow2_info(&output.stdout)
-        .map_err(|error| info_err(error.to_string()))?;
+    let info = crate::qimg::info(img, disk, &tr)?;
     Ok(SnapshotList {
         snapshots: info.snapshots,
         disk_actual_bytes: info.actual_bytes,

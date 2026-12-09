@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::pure::{ema_speed_bps, parse_checksum, parse_latest_release};
 use super::{LATEST_RELEASE_URL, UpdateCandidate};
+use crate::error::{AppError, AppResult};
 
 /// Refuse absurdly large checksum files before parsing them.
 const MAX_CHECKSUM_BYTES: usize = 64 * 1024;
@@ -72,24 +73,28 @@ pub(crate) fn fetch_latest_candidate(
 /// Copies a response body into `file` via the shared
 /// [`crate::http::copy_body`] loop, additionally publishing the smoothed
 /// download speed after every chunk.
-#[allow(
-    clippy::cast_lossless,
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "chunk sizes and rates only feed a display label"
-)]
 pub(super) fn copy_update_body(
     reader: &mut impl Read,
     file: &mut File,
     downloaded: &AtomicU64,
     speed: &AtomicU64,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let mut smoothed = 0.0_f64;
     let mut last = Instant::now();
     crate::http::copy_body(reader, file, downloaded, cancel, |read| {
-        smoothed = ema_speed_bps(smoothed, read as u64, last.elapsed());
-        speed.store(smoothed as u64, Ordering::Relaxed);
+        smoothed = ema_speed_bps(
+            smoothed,
+            u64::try_from(read).unwrap_or(u64::MAX),
+            last.elapsed(),
+        );
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "ema_speed_bps never returns a negative rate (non-negative instant sample or max(0.0) seed); the cast truncates the fractional part of a display-only bps label"
+        )]
+        let rate_bps = smoothed as u64;
+        speed.store(rate_bps, Ordering::Relaxed);
         last = Instant::now();
     })
 }
@@ -99,10 +104,6 @@ pub(super) fn copy_update_body(
 /// The checksum asset is fetched first so a release without a usable
 /// `SHA256SUMS` entry fails before any large download starts. Progress,
 /// total and speed are published through the shared atomics.
-#[allow(
-    clippy::cast_lossless,
-    reason = "the header value is already a byte count"
-)]
 pub(crate) fn download_update(
     candidate: &UpdateCandidate,
     cache_dir: &Path,
@@ -110,22 +111,22 @@ pub(crate) fn download_update(
     total: Arc<AtomicU64>,
     speed: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
-) -> Result<PathBuf, String> {
+) -> AppResult<PathBuf> {
     let checksum_url = candidate.checksum_url.as_deref().ok_or_else(|| {
-        format!(
+        AppError::Task(format!(
             "release {} has no SHA256SUMS asset for this system",
             candidate.version
-        )
+        ))
     })?;
-    let sums = fetch_text(checksum_url, MAX_CHECKSUM_BYTES)?;
+    let sums = fetch_text(checksum_url, MAX_CHECKSUM_BYTES).map_err(AppError::Task)?;
     let expected = parse_checksum(&sums, &candidate.asset_name).ok_or_else(|| {
-        format!(
+        AppError::Task(format!(
             "no SHA256 checksum for {} in the release checksums",
             candidate.asset_name
-        )
+        ))
     })?;
 
-    std::fs::create_dir_all(cache_dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(cache_dir).map_err(|error| AppError::Task(error.to_string()))?;
     let destination = cache_dir.join(&candidate.asset_name);
     let mut partial_name = destination.as_os_str().to_owned();
     partial_name.push(".part");
@@ -139,7 +140,7 @@ pub(crate) fn download_update(
         .get(&candidate.asset_url)
         .header("User-Agent", USER_AGENT)
         .call()
-        .map_err(|error| format!("download failed: {error}"))?;
+        .map_err(|error| AppError::Task(format!("download failed: {error}")))?;
     if total.load(Ordering::Relaxed) == 0
         && let Some(length) = response
             .headers()
@@ -149,7 +150,7 @@ pub(crate) fn download_update(
     {
         total.store(length, Ordering::Relaxed);
     }
-    let mut file = File::create(&partial).map_err(|error| error.to_string())?;
+    let mut file = File::create(&partial).map_err(|error| AppError::Task(error.to_string()))?;
     downloaded.store(0, Ordering::Relaxed);
     speed.store(0, Ordering::Relaxed);
     {
@@ -158,10 +159,11 @@ pub(crate) fn download_update(
     }
     drop(file);
 
-    // Replacing an earlier download: rename cannot overwrite on Windows.
-    let _ = std::fs::remove_file(&destination);
-    std::fs::rename(&partial, &destination).map_err(|error| error.to_string())?;
-    reims_engine_mgr::verify_archive(&destination, &expected)
-        .map_err(|error| format!("update verification failed: {error}"))?;
+    // Verify the partial file before it lands at the destination: a bad
+    // download stays in `.part` instead of replacing the earlier one.
+    crate::http::publish_verified(&partial, &destination, |path| {
+        reims_engine_mgr::verify_archive(path, &expected)
+            .map_err(|error| AppError::Task(format!("update verification failed: {error}")))
+    })?;
     Ok(destination)
 }

@@ -1,0 +1,154 @@
+//! Guest tools card: shared folder, clipboard bootstrap and bridge address.
+
+use iced::Theme;
+use iced::widget::{column, row};
+
+use super::network::network_editor;
+use crate::ui::element::Ui;
+use crate::ui::theme as t;
+use crate::ui::{format, tokens, widgets};
+use crate::{Message, Studio};
+
+/// Shared folder, clipboard bootstrap and bridge address: the tools a user
+/// actually reaches for while macOS is running.
+pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let share = studio.portable_root.join("share").display().to_string();
+    let incoming = studio
+        .portable_root
+        .join("share")
+        .join("incoming")
+        .display()
+        .to_string();
+    let bridge_port = studio.form.bridge_port.trim();
+    let bridge_url = format!("http://{}:{bridge_port}", crate::constants::SLIRP_GATEWAY);
+    let dav_url = format!("{bridge_url}/dav");
+    let bootstrap = format!("curl -fsS {bridge_url}/bootstrap | sh");
+    let tr = &studio.locale;
+    let (bridge_state, bridge_tone) = if studio.vm.launched && studio.bridge.healthy {
+        (tr.tr("dash-bridge-running"), t::Tone::Success)
+    } else if studio.vm.launched {
+        (tr.tr("dash-bridge-unreachable"), t::Tone::Warning)
+    } else {
+        (tr.tr("dash-bridge-starts"), t::Tone::Info)
+    };
+    // Clipboard block: what sync needs from the guest, stated plainly.
+    // The agent proves itself by pushing guest-originated text
+    // (`agent_active`); until then the one-time Terminal setup is shown.
+    let clipboard_status: Ui<'a> = if studio.bridge.agent_active {
+        row![
+            t::badge(tr.tr("dash-clip-active"), t::Tone::Success),
+            t::muted(theme, tr.tr("dash-clip-active-hint")),
+        ]
+        .spacing(tokens::GAP_XS)
+        .wrap()
+        .into()
+    } else if studio.vm.launched && studio.bridge.healthy {
+        column![
+            t::badge(tr.tr("dash-clip-needs-setup"), t::Tone::Warning),
+            t::muted(theme, tr.tr("dash-clip-setup-hint")),
+        ]
+        .spacing(tokens::GAP_XS)
+        .into()
+    } else {
+        t::muted(theme, tr.tr("dash-clip-stopped-hint"))
+    };
+    let network = network_editor(studio, theme);
+    let body: Ui<'a> = column![
+        row![
+            t::badge(bridge_state, bridge_tone),
+            t::muted(theme, tr.tr("dash-tools-intro")),
+        ]
+        .spacing(tokens::GAP_XS)
+        .wrap(),
+        t::muted(theme, tr.tr("dash-tools-clipboard")),
+        clipboard_status,
+        format::maybe((!studio.bridge.agent_active).then(|| t::code(theme, bootstrap.clone()))),
+        format::maybe((!studio.bridge.agent_active).then(|| {
+            row![
+                t::secondary(
+                    tr.tr("dash-copy-command"),
+                    Message::CopyText(bootstrap.clone())
+                ),
+                t::secondary_enabled(
+                    tr.tr("dash-type-into-guest"),
+                    studio.vm.launched.then_some(Message::TypeGuestSetup),
+                ),
+            ]
+            .spacing(tokens::GAP_SM)
+            .wrap()
+            .into()
+        })),
+        network,
+        format::maybe(studio.bridge.network_report.as_ref().map(|report| {
+            let lines = report.trim().replace('\n', " · ");
+            column![
+                t::muted(theme, tr.tr("dash-guest-network")),
+                t::muted(theme, lines),
+            ]
+            .spacing(tokens::GAP_XS)
+            .into()
+        })),
+        format::maybe(studio.bridge.guest_activity.as_ref().map(|activity| {
+            column![
+                format::maybe(activity.frontmost_app.as_ref().map(|app| {
+                    widgets::kv(
+                        theme,
+                        studio.locale.rtl(),
+                        tr.tr("dash-kv-frontmost"),
+                        app.clone(),
+                    )
+                })),
+                format::maybe(activity.window_count.map(|count| {
+                    widgets::kv(
+                        theme,
+                        studio.locale.rtl(),
+                        tr.tr("dash-kv-guest-windows"),
+                        count.to_string(),
+                    )
+                })),
+            ]
+            .spacing(tokens::GAP_XS)
+            .into()
+        })),
+        t::divider(),
+        t::muted(theme, tr.tr("dash-tools-share-title")),
+        widgets::kv(
+            theme,
+            studio.locale.rtl(),
+            tr.tr("dash-kv-on-this-pc"),
+            share.clone()
+        ),
+        t::muted(theme, tr.tr("dash-share-mount-note")),
+        widgets::kv(
+            theme,
+            studio.locale.rtl(),
+            tr.tr("dash-kv-incoming"),
+            incoming.clone()
+        ),
+        t::muted(theme, tr.tr("dash-share-incoming-note")),
+        row![
+            t::secondary(tr.tr("dash-open-share"), Message::OpenPath(share)),
+            t::secondary(tr.tr("dash-open-incoming"), Message::OpenPath(incoming)),
+        ]
+        .spacing(tokens::GAP_SM)
+        .wrap(),
+        widgets::kv(
+            theme,
+            studio.locale.rtl(),
+            tr.tr("dash-kv-guest-url"),
+            bridge_url
+        ),
+        t::muted(theme, tr.tr("dash-bridge-portal-note")),
+        widgets::kv(theme, studio.locale.rtl(), tr.tr("dash-kv-dav"), dav_url),
+        t::muted(theme, tr.tr("dash-dav-note")),
+    ]
+    .spacing(tokens::GAP_SM)
+    .into();
+    t::card_headed(
+        studio.locale.rtl(),
+        tr.tr("dash-tools-eyebrow"),
+        tr.tr("dash-tools-title"),
+        "",
+        body,
+    )
+}

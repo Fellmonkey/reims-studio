@@ -274,9 +274,22 @@ pub(crate) struct VmResumeJob {
     pub(crate) locale: crate::i18n::Locale,
 }
 
-pub(crate) fn stop_failed_incoming(client: &CtlClient, name: &str, socket: &Path) {
-    if suspend::quit_vm(socket).is_err() {
-        let _ = client.stop(name);
+/// Stops a failed incoming-resume QEMU: QMP `quit` first, `reims-ctl stop`
+/// when the quit fails. Cleanup stays best-effort — the resume has already
+/// failed, so it must not replace the primary error — but a double failure
+/// is returned for the caller to append to that error (surfaced to the user
+/// as a status notice and log line) instead of vanishing silently.
+pub(crate) fn stop_failed_incoming(
+    client: &CtlClient,
+    name: &str,
+    socket: &Path,
+) -> Option<String> {
+    let quit_error = suspend::quit_vm(socket).err()?;
+    match client.stop(name) {
+        Ok(_) => None,
+        Err(stop_error) => Some(format!(
+            "QMP quit failed: {quit_error}; reims-ctl stop also failed: {stop_error}"
+        )),
     }
 }
 
@@ -311,26 +324,23 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
     let restore_result = client.set_extra_args(&job.name, &original_args);
     let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, &job.name);
     let tr = crate::i18n::Translator::new(job.locale);
-    let with_error = |key: &str, error: String| {
-        tr.format_args(
-            key,
-            Some(&crate::i18n::make_args([(
-                "error",
-                crate::i18n::owned_arg(error),
-            )])),
-        )
+    // A failed cleanup never replaces the primary resume error; when both
+    // the QMP quit and the `reims-ctl stop` fallback fail, its detail is
+    // appended so the still-running QEMU is visible in the reported error.
+    let with_cleanup = |primary: String| -> String {
+        match stop_failed_incoming(&client, &job.name, &socket) {
+            Some(detail) => format!("{primary} ({detail})"),
+            None => primary,
+        }
     };
     if let Err(error) = start_result {
-        stop_failed_incoming(&client, &job.name, &socket);
-        return Err(with_error("vm-start-incoming", error.to_string()));
+        return Err(with_cleanup(tr.format_error("vm-start-incoming", error)));
     }
     if let Err(error) = restore_result {
-        stop_failed_incoming(&client, &job.name, &socket);
-        return Err(with_error("vm-restore-args", error.to_string()));
+        return Err(with_cleanup(tr.format_error("vm-restore-args", error)));
     }
     if let Err(error) = suspend::resume_from_file(&socket, &dir, &state, &media, &job.progress) {
-        stop_failed_incoming(&client, &job.name, &socket);
-        return Err(error);
+        return Err(with_cleanup(error));
     }
     // The state is consumed now; a leftover pair would resurrect the same
     // guest at the next boot, so removal failures are worth a log line but
@@ -456,23 +466,14 @@ impl VmForm<'_> {
     /// Parses and validates the form without touching the disk.
     pub(crate) fn config(&self) -> AppResult<VmConfig> {
         let tr = crate::i18n::Translator::new(self.locale);
-        let with_error = |key: &str, error: std::num::ParseIntError| {
-            AppError::Invalid(tr.format_args(
-                key,
-                Some(&crate::i18n::make_args([(
-                    "error",
-                    crate::i18n::owned_arg(error.to_string()),
-                )])),
-            ))
-        };
         let ram = self
             .ram
             .parse::<u64>()
-            .map_err(|error| with_error("vm-invalid-ram", error))?;
+            .map_err(|error| AppError::Invalid(tr.format_error("vm-invalid-ram", error)))?;
         let vcpus = self
             .vcpus
             .parse::<u32>()
-            .map_err(|error| with_error("vm-invalid-vcpus", error))?;
+            .map_err(|error| AppError::Invalid(tr.format_error("vm-invalid-vcpus", error)))?;
         let (width, height) = self
             .resolution
             .split_once('x')
@@ -635,15 +636,7 @@ pub(crate) fn kexts_in_order(
         }
     }
     let mut kexts = std::fs::read_dir(guest)
-        .map_err(|error| {
-            AppError::Task(tr.format_args(
-                "vm-kexts-list",
-                Some(&crate::i18n::make_args([(
-                    "error",
-                    crate::i18n::owned_arg(error.to_string()),
-                )])),
-            ))
-        })?
+        .map_err(|error| tr.task_error("vm-kexts-list", error))?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.is_dir() && path.extension().is_some_and(|ext| ext == "kext"))

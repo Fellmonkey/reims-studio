@@ -25,7 +25,6 @@ use reims_core::prelude::Channel;
 use reims_core::prelude::KeymapConfig;
 use reims_core::prelude::KeymapPreset;
 use reims_core::prelude::ModTarget;
-use reims_platform::Level;
 use shadcn_iced::theme::{Accent, BaseColor, Radius};
 
 /// Renders the settings screen.
@@ -427,55 +426,27 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         || tr.tr("set-no-report"),
         |report| {
             let (blockers, warnings, passed) = report.counts();
-            let count = |key: &str, value: usize| {
-                tr.tr_args(
-                    key,
-                    &crate::i18n::make_args([(
-                        "count",
-                        crate::i18n::num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
-                    )]),
-                )
-            };
             format!(
                 "{} · {} · {}",
-                count("doctor-blockers", blockers),
-                count("doctor-warnings", warnings),
-                count("doctor-passed", passed)
+                tr.translator.format_count("doctor-blockers", blockers),
+                tr.translator.format_count("doctor-warnings", warnings),
+                tr.translator.format_count("doctor-passed", passed)
             )
         },
     );
     let findings: Ui<'a> = match &studio.doctor.report {
         Some(report) => {
+            // Settings localizes the fix title, unlike the setup wizard,
+            // which passes the raw producer title (widgets::doctor_fix_action).
             let actions = |finding: &reims_platform::Finding| -> Option<Ui<'a>> {
                 let automatic = studio
                     .doctor
                     .fixes
                     .iter()
                     .find(|fix| fix.code == finding.code && !fix.done);
-                if let Some(fix) = automatic {
-                    Some(
-                        shadcn_iced::button::button(tr.tr_args(
-                            "doctor-apply-fix",
-                            &crate::i18n::make_args([(
-                                "title",
-                                crate::i18n::owned_arg(crate::ui::doctor::localized_fix_title(
-                                    fix,
-                                    &tr.translator,
-                                )),
-                            )]),
-                        ))
-                        .variant(shadcn_iced::button::Variant::Secondary)
-                        .on_press(Message::ApplyDoctorFix(finding.code.to_string()))
-                        .into(),
-                    )
-                } else if finding.level != Level::Ok {
-                    Some(t::secondary(
-                        tr.tr("doctor-how-to-fix"),
-                        Message::ShowFixHelp(finding.code),
-                    ))
-                } else {
-                    None
-                }
+                let title = automatic
+                    .map(|fix| crate::ui::doctor::localized_fix_title(fix, &tr.translator));
+                crate::ui::widgets::doctor_fix_action(studio, finding, title.as_deref())
             };
             // No inner scroll box: the page scrolls, and a Fill-height
             // scroll area inside a grid cell collapses to zero height.
