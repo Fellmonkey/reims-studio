@@ -27,6 +27,7 @@ mod tests;
 
 pub use dav::percent_encode_segment;
 pub use http::base64_encode;
+pub use reims_core::contracts::SLIRP_GATEWAY;
 pub use server::{serve, serve_on};
 
 use std::path::PathBuf;
@@ -35,8 +36,6 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-/// Address of the host in the SLIRP network.
-pub const SLIRP_GATEWAY: &str = "10.0.2.2";
 /// Maximum accepted request body for clipboard and file-portal uploads.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum kept length of the guest agent's network report, in characters.
@@ -135,8 +134,11 @@ pub struct BridgeConfig {
     pub share_dir: PathBuf,
     /// Shared folders served over WebDAV. [`BridgeConfig::new`] seeds this
     /// with one writable mount, `{ id: "share", dir: share_dir }`, which is
-    /// also the target of the legacy `/dav/...` paths.
-    pub folders: Vec<SharedFolderMount>,
+    /// also the target of the legacy `/dav/...` paths. Private so mounts
+    /// can only enter through [`BridgeConfig::with_folder`], which enforces
+    /// the id-validity and first-registration-wins guards; read them back
+    /// through [`BridgeConfig::folders`].
+    folders: Vec<SharedFolderMount>,
 }
 
 impl BridgeConfig {
@@ -153,6 +155,36 @@ impl BridgeConfig {
             }],
             share_dir,
         }
+    }
+
+    /// The shared-folder mounts served over WebDAV, in registration order
+    /// (the seeded `share` mount first).
+    pub fn folders(&self) -> &[SharedFolderMount] {
+        &self.folders
+    }
+
+    /// Validates this configuration at the serve boundary. An empty (or
+    /// whitespace-only) bearer token is always refused: the bridge is
+    /// token-authenticated, so an empty credential would accept a bare
+    /// `Bearer ` header. When `port_must_be_bindable` is set (the
+    /// [`serve`] entry point, which binds `port` itself) port 0 is also
+    /// refused; [`serve_on`] passes `false` because its listener is
+    /// already bound and the configured port is never consulted there.
+    pub(crate) fn validate_for_serve(
+        &self,
+        port_must_be_bindable: bool,
+    ) -> Result<(), BridgeError> {
+        if port_must_be_bindable && self.port == 0 {
+            return Err(BridgeError::InvalidRequest(String::from(
+                "bridge port must not be 0",
+            )));
+        }
+        if self.token.trim().is_empty() {
+            return Err(BridgeError::InvalidRequest(String::from(
+                "bridge token must not be empty",
+            )));
+        }
+        Ok(())
     }
 
     /// Adds a shared-folder mount served under `/davf/<mount.id>/...`.
@@ -174,6 +206,41 @@ impl BridgeConfig {
         }
         self.folders.push(mount);
         self
+    }
+}
+
+/// Kind of a typed clipboard payload, as named on the wire: the `kind`
+/// field of `GET`/`POST /clipboard.json` and the `kind=` line of
+/// `GET /clipboard/meta`. The serde renames pin the wire spellings
+/// (`"text"` / `"files"` / `"image"`), which predate this enum and are
+/// also what the guest agent speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ClipboardKind {
+    /// Plain text.
+    #[serde(rename = "text")]
+    Text,
+    /// One or more files copied as files.
+    #[serde(rename = "files")]
+    Files,
+    /// A PNG image.
+    #[serde(rename = "image")]
+    Image,
+}
+
+impl ClipboardKind {
+    /// The wire spelling of this kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Files => "files",
+            Self::Image => "image",
+        }
+    }
+}
+
+impl std::fmt::Display for ClipboardKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -213,11 +280,11 @@ impl ClipboardPayload {
         }
     }
 
-    pub(crate) fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> ClipboardKind {
         match self {
-            Self::Text { .. } => "text",
-            Self::Files { .. } => "files",
-            Self::Image { .. } => "image",
+            Self::Text { .. } => ClipboardKind::Text,
+            Self::Files { .. } => ClipboardKind::Files,
+            Self::Image { .. } => ClipboardKind::Image,
         }
     }
 
@@ -225,7 +292,7 @@ impl ClipboardPayload {
     pub(crate) fn meta(&self) -> ClipboardMeta {
         match self {
             Self::Text { id, text } => ClipboardMeta {
-                kind: self.kind().to_owned(),
+                kind: self.kind(),
                 id: *id,
                 text: Some(text.clone()),
                 files: Vec::new(),
@@ -233,7 +300,7 @@ impl ClipboardPayload {
                 mime: None,
             },
             Self::Files { id, entries } => ClipboardMeta {
-                kind: self.kind().to_owned(),
+                kind: self.kind(),
                 id: *id,
                 text: None,
                 files: entries
@@ -247,7 +314,7 @@ impl ClipboardPayload {
                 mime: None,
             },
             Self::Image { id, png } => ClipboardMeta {
-                kind: self.kind().to_owned(),
+                kind: self.kind(),
                 id: *id,
                 text: None,
                 files: Vec::new(),
@@ -263,20 +330,21 @@ impl ClipboardPayload {
 /// and the launcher's parser so the two cannot drift apart.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClipboardMeta {
-    /// `"text"`, `"files"` or `"image"`.
-    pub kind: String,
+    /// Payload kind; serialized with its wire spelling (`"text"`,
+    /// `"files"` or `"image"` — see [`ClipboardKind`]).
+    pub kind: ClipboardKind,
     /// Monotonic payload id.
     pub id: u64,
-    /// Present for `kind == "text"`.
+    /// Present for [`ClipboardKind::Text`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// Present for `kind == "files"`.
+    /// Present for [`ClipboardKind::Files`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ClipboardFileMeta>,
-    /// Present for `kind == "image"`: PNG byte length.
+    /// Present for [`ClipboardKind::Image`]: PNG byte length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    /// Present for `kind == "image"`: always `"image/png"` today.
+    /// Present for [`ClipboardKind::Image`]: always `"image/png"` today.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime: Option<String>,
 }

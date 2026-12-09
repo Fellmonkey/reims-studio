@@ -19,10 +19,11 @@ use crate::http::{
     parse_request_line, respond,
 };
 use crate::{
-    BridgeConfig, BridgeError, ClipboardPayload, ClipboardState, MAX_ACTIVE_WINDOW_BYTES,
-    MAX_BODY_BYTES, MAX_CLIPBOARD_FILES_BYTES, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
-    MAX_HEADER_BYTES, MAX_INPUT_QUEUE, MAX_INPUT_TEXT_BYTES, MAX_NETWORK_REPORT_CHARS,
-    PASTE_REQUEST_TIMEOUT, REQUEST_TIMEOUT, State, is_valid_clipboard_name,
+    BridgeConfig, BridgeError, ClipboardKind, ClipboardPayload, ClipboardState,
+    MAX_ACTIVE_WINDOW_BYTES, MAX_BODY_BYTES, MAX_CLIPBOARD_FILES_BYTES, MAX_CLIPBOARD_IMAGE_BYTES,
+    MAX_CLIPBOARD_TEXT_BYTES, MAX_HEADER_BYTES, MAX_INPUT_QUEUE, MAX_INPUT_TEXT_BYTES,
+    MAX_NETWORK_REPORT_CHARS, PASTE_REQUEST_TIMEOUT, REQUEST_TIMEOUT, State,
+    is_valid_clipboard_name,
 };
 
 fn has_png_signature(bytes: &[u8]) -> bool {
@@ -52,10 +53,13 @@ struct ClipboardFilePost {
 }
 
 /// Body of `POST /clipboard.json`; fields other than `kind` are required
-/// only for the matching kind and are validated by the handler.
+/// only for the matching kind and are validated by the handler. Generic
+/// over the kind representation so the handler can re-parse with a plain
+/// `String` kind to tell an unknown kind string apart from malformed
+/// JSON (see the `POST /clipboard.json` handler).
 #[derive(serde::Deserialize)]
-struct ClipboardPost {
-    kind: String,
+struct ClipboardPost<K> {
+    kind: K,
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
@@ -66,7 +70,7 @@ struct ClipboardPost {
 
 /// Builds the `GET /clipboard/meta` body for the current payload.
 fn clipboard_meta_body(payload: &ClipboardPayload) -> String {
-    let mut body = format!("kind={}\nid={}\n", payload.kind(), payload.id());
+    let mut body = format!("kind={}\nid={}\n", payload.kind().as_str(), payload.id());
     match payload {
         ClipboardPayload::Files { entries, .. } => {
             for (name, _) in entries {
@@ -284,11 +288,25 @@ async fn dispatch(
             respond(stream, "200 OK", "application/json", body.as_bytes()).await
         }
         ("POST", "/clipboard.json") => {
-            let Ok(post) = serde_json::from_slice::<ClipboardPost>(body) else {
-                return respond(stream, "400 Bad Request", "text/plain", b"bad json").await;
+            // The typed parse rejects unknown kind strings outright. Re-
+            // parsing with a plain `String` kind separates that case from
+            // malformed JSON and field type errors: the string-kind parse
+            // succeeds exactly when the body is otherwise well-formed
+            // (every field except `kind` has the same type in both
+            // shapes), so an unknown kind keeps its pre-enum
+            // `400 unknown kind` response while everything else stays
+            // `400 bad json`, byte for byte.
+            let post = match serde_json::from_slice::<ClipboardPost<ClipboardKind>>(body) {
+                Ok(post) => post,
+                Err(_) if serde_json::from_slice::<ClipboardPost<String>>(body).is_ok() => {
+                    return respond(stream, "400 Bad Request", "text/plain", b"unknown kind").await;
+                }
+                Err(_) => {
+                    return respond(stream, "400 Bad Request", "text/plain", b"bad json").await;
+                }
             };
-            match post.kind.as_str() {
-                "text" => {
+            match post.kind {
+                ClipboardKind::Text => {
                     let Some(text) = post.text else {
                         return respond(stream, "400 Bad Request", "text/plain", b"missing text")
                             .await;
@@ -304,7 +322,7 @@ async fn dispatch(
                     }
                     state.clipboard.lock().await.set_text(text);
                 }
-                "files" => {
+                ClipboardKind::Files => {
                     let Some(files) = post.files else {
                         return respond(stream, "400 Bad Request", "text/plain", b"missing files")
                             .await;
@@ -363,7 +381,7 @@ async fn dispatch(
                     }
                     state.clipboard.lock().await.set_files(entries, None);
                 }
-                "image" => {
+                ClipboardKind::Image => {
                     let Some(png_base64) = post.png_base64 else {
                         return respond(stream, "400 Bad Request", "text/plain", b"missing image")
                             .await;
@@ -395,9 +413,6 @@ async fn dispatch(
                             .await;
                     }
                     state.clipboard.lock().await.set_image(png);
-                }
-                _ => {
-                    return respond(stream, "400 Bad Request", "text/plain", b"unknown kind").await;
                 }
             }
             respond(stream, "204 No Content", "text/plain", b"").await
@@ -437,18 +452,26 @@ async fn dispatch(
             if text.len() > MAX_INPUT_TEXT_BYTES {
                 return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
             }
-            let mut queue = state.input_queue.lock().await;
-            if queue.len() >= MAX_INPUT_QUEUE {
-                return respond(
+            let queued = {
+                let mut queue = state.input_queue.lock().await;
+                if queue.len() >= MAX_INPUT_QUEUE {
+                    false
+                } else {
+                    queue.push(text);
+                    true
+                }
+            };
+            if queued {
+                respond(stream, "204 No Content", "text/plain", b"").await
+            } else {
+                respond(
                     stream,
                     "429 Too Many Requests",
                     "text/plain",
                     b"input queue full",
                 )
-                .await;
+                .await
             }
-            queue.push(text);
-            respond(stream, "204 No Content", "text/plain", b"").await
         }
         ("GET", "/input/drain") => {
             let drained = std::mem::take(&mut *state.input_queue.lock().await);
@@ -476,28 +499,35 @@ async fn dispatch(
                     return respond(stream, "400 Bad Request", "text/plain", b"bad seq").await;
                 }
             };
-            {
+            let conflict = {
                 let mut paste = state.paste.lock().await;
                 if paste.pending.is_some() && paste.pending != Some(seq) {
-                    return respond(
-                        stream,
-                        "409 Conflict",
-                        "text/plain",
-                        b"another paste is pending",
-                    )
-                    .await;
+                    true
+                } else {
+                    paste.pending = Some(seq);
+                    paste.claimed = None;
+                    false
                 }
-                paste.pending = Some(seq);
-                paste.claimed = None;
+            };
+            if conflict {
+                return respond(
+                    stream,
+                    "409 Conflict",
+                    "text/plain",
+                    b"another paste is pending",
+                )
+                .await;
             }
             let waited = wait_for_paste_done(state, seq).await;
             if waited {
                 respond(stream, "200 OK", "text/plain", b"done").await
             } else {
-                let mut paste = state.paste.lock().await;
-                if paste.pending == Some(seq) {
-                    paste.pending = None;
-                    paste.claimed = None;
+                {
+                    let mut paste = state.paste.lock().await;
+                    if paste.pending == Some(seq) {
+                        paste.pending = None;
+                        paste.claimed = None;
+                    }
                 }
                 respond(
                     stream,
@@ -529,12 +559,19 @@ async fn dispatch(
             let Some((seq, claim_token)) = parse_paste_claim(body) else {
                 return respond(stream, "400 Bad Request", "text/plain", b"bad seq").await;
             };
-            let mut paste = state.paste.lock().await;
-            let mine = (seq, claim_token.clone());
-            if paste.pending == Some(seq)
-                && (paste.claimed.is_none() || paste.claimed.as_ref() == Some(&mine))
-            {
-                paste.claimed = Some(mine);
+            let claimable = {
+                let mut paste = state.paste.lock().await;
+                let mine = (seq, claim_token.clone());
+                if paste.pending == Some(seq)
+                    && (paste.claimed.is_none() || paste.claimed.as_ref() == Some(&mine))
+                {
+                    paste.claimed = Some(mine);
+                    true
+                } else {
+                    false
+                }
+            };
+            if claimable {
                 respond(stream, "204 No Content", "text/plain", b"").await
             } else {
                 respond(stream, "409 Conflict", "text/plain", b"not claimable").await
@@ -547,24 +584,40 @@ async fn dispatch(
             let Some((seq, claim_token)) = parse_paste_claim(body) else {
                 return respond(stream, "400 Bad Request", "text/plain", b"bad seq").await;
             };
-            let mut paste = state.paste.lock().await;
-            let mine = (seq, claim_token.clone());
-            if paste.pending == Some(seq) && paste.claimed.as_ref() == Some(&mine) {
-                paste.pending = None;
-                paste.claimed = None;
-                paste.done_seq = seq;
-                paste.done_token = Some(claim_token);
-                respond(stream, "204 No Content", "text/plain", b"").await
-            } else if paste.done_seq == seq {
-                if paste.done_token.as_deref() == Some(claim_token.as_str()) {
-                    respond(stream, "204 No Content", "text/plain", b"").await
+            enum DoneDecision {
+                Done,
+                TokenMismatch,
+                NotPending,
+            }
+            let decision = {
+                let mut paste = state.paste.lock().await;
+                let mine = (seq, claim_token.clone());
+                if paste.pending == Some(seq) && paste.claimed.as_ref() == Some(&mine) {
+                    paste.pending = None;
+                    paste.claimed = None;
+                    paste.done_seq = seq;
+                    paste.done_token = Some(claim_token);
+                    DoneDecision::Done
+                } else if paste.done_seq == seq {
+                    if paste.done_token.as_deref() == Some(claim_token.as_str()) {
+                        DoneDecision::Done
+                    } else {
+                        DoneDecision::TokenMismatch
+                    }
+                } else if paste.pending == Some(seq) {
+                    DoneDecision::TokenMismatch
                 } else {
+                    DoneDecision::NotPending
+                }
+            };
+            match decision {
+                DoneDecision::Done => respond(stream, "204 No Content", "text/plain", b"").await,
+                DoneDecision::TokenMismatch => {
                     respond(stream, "409 Conflict", "text/plain", b"token mismatch").await
                 }
-            } else if paste.pending == Some(seq) {
-                respond(stream, "409 Conflict", "text/plain", b"token mismatch").await
-            } else {
-                respond(stream, "404 Not Found", "text/plain", b"not pending").await
+                DoneDecision::NotPending => {
+                    respond(stream, "404 Not Found", "text/plain", b"not pending").await
+                }
             }
         }
         ("POST", "/active-window") => {
@@ -892,18 +945,25 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<State>) -> Result<(
 ///
 /// # Errors
 ///
-/// Returns [`BridgeError::Io`] when the port cannot be bound.
+/// Returns [`BridgeError::InvalidRequest`] when `config.port` is 0 or the
+/// bearer token is empty, and [`BridgeError::Io`] when the port cannot be
+/// bound.
 pub async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
+    config.validate_for_serve(true)?;
     let listener = TcpListener::bind(("127.0.0.1", config.port)).await?;
     serve_on(listener, config).await
 }
 
-/// Serves the bridge on an already bound listener; useful for tests.
+/// Serves the bridge on an already bound listener; useful for tests. The
+/// configured port is not consulted (the listener is already bound), so
+/// port 0 is accepted here; it is refused by [`serve`] instead.
 ///
 /// # Errors
 ///
-/// Returns [`BridgeError::Io`] when an accept fails.
+/// Returns [`BridgeError::InvalidRequest`] when the bearer token is empty,
+/// and [`BridgeError::Io`] when an accept fails.
 pub async fn serve_on(listener: TcpListener, config: BridgeConfig) -> Result<(), BridgeError> {
+    config.validate_for_serve(false)?;
     // Probe each share root once: case folding of lock keys must follow the
     // filesystem, not the OS (a Linux host can serve exFAT, which is
     // case-insensitive, while a case-sensitive filesystem on Windows or

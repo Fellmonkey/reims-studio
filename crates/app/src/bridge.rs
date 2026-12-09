@@ -244,10 +244,65 @@ const MAX_DROP_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_DROP_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_DROP_ENTRIES: u64 = 256;
 
+/// Why a [`DropBudget`] rejected an entry; `walk_drop` maps each variant
+/// onto its existing ftl message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropRejection {
+    /// More than [`MAX_DROP_ENTRIES`] entries in one drop.
+    TooManyEntries,
+    /// One file over [`MAX_DROP_FILE_BYTES`].
+    FileTooLarge,
+    /// Cumulative file bytes over [`MAX_DROP_TOTAL_BYTES`].
+    TotalTooLarge,
+}
+
+/// Pure accounting for one drop: entry count plus charged file bytes,
+/// checked with saturating arithmetic so no sequence of lengths can wrap
+/// past a cap. Checks precede mutation — a rejected entry leaves the
+/// budget unchanged.
 #[derive(Default)]
 struct DropBudget {
     total_bytes: u64,
     entries: u64,
+}
+
+impl DropBudget {
+    /// Records one non-root entry of length `len`. Every entry counts
+    /// toward [`MAX_DROP_ENTRIES`]; files additionally charge `len`
+    /// bytes, directories charge none (a directory's metadata length is
+    /// not file data). Symlinks and special files never reach here:
+    /// `walk_drop` skips them before budgeting, so they count toward
+    /// neither entries nor bytes.
+    fn observe(&mut self, len: u64, is_file: bool) -> Result<(), DropRejection> {
+        if self.entries.saturating_add(1) > MAX_DROP_ENTRIES {
+            return Err(DropRejection::TooManyEntries);
+        }
+        if is_file {
+            self.add_file_bytes(len)?;
+        }
+        self.entries = self.entries.saturating_add(1);
+        Ok(())
+    }
+
+    /// Charges one dropped root *file*'s bytes: the root itself is not
+    /// counted as an entry (a folder holding exactly
+    /// [`MAX_DROP_ENTRIES`] entries must pass), but a single dropped
+    /// file still obeys both byte caps.
+    fn observe_root_file(&mut self, len: u64) -> Result<(), DropRejection> {
+        self.add_file_bytes(len)
+    }
+
+    fn add_file_bytes(&mut self, len: u64) -> Result<(), DropRejection> {
+        if len > MAX_DROP_FILE_BYTES {
+            return Err(DropRejection::FileTooLarge);
+        }
+        let total = self.total_bytes.saturating_add(len);
+        if total > MAX_DROP_TOTAL_BYTES {
+            return Err(DropRejection::TotalTooLarge);
+        }
+        self.total_bytes = total;
+        Ok(())
+    }
 }
 
 fn remove_staging(staging: &Path) {
@@ -263,7 +318,7 @@ fn remove_staging(staging: &Path) {
 /// copies into the staging tree at `dest` (each file staged as
 /// `<dest>.part` and renamed into place, so the guest never sees a
 /// half-copied file). Entry-count, per-file and total-byte budget checks
-/// live here exactly once and apply identically in both modes. Returns
+/// live in [`DropBudget`] and apply identically in both modes. Returns
 /// the number of files copied (or, in validate mode, that would be).
 /// Symlinks are skipped, never followed.
 fn walk_drop(
@@ -293,19 +348,37 @@ fn walk_drop(
     if !metadata.is_dir() && !metadata.is_file() {
         return Ok(0);
     }
-    // The dropped root itself is not counted: a folder holding exactly
-    // MAX_DROP_ENTRIES files must pass.
-    if !is_root {
-        budget.entries += 1;
-        if budget.entries > MAX_DROP_ENTRIES {
-            return Err(tr.format_args(
+    // Budget accounting lives in DropBudget; this walk only maps its
+    // rejections onto the ftl wording. The dropped root itself is not
+    // counted as an entry (a folder holding exactly MAX_DROP_ENTRIES
+    // entries must pass), but a single dropped file still obeys the
+    // byte caps.
+    let rejection = if is_root {
+        if metadata.is_file() {
+            budget.observe_root_file(metadata.len())
+        } else {
+            Ok(())
+        }
+    } else {
+        budget.observe(metadata.len(), metadata.is_file())
+    };
+    if let Err(rejection) = rejection {
+        return Err(match rejection {
+            DropRejection::TooManyEntries => tr.format_args(
                 "act-drop-too-many",
                 Some(&crate::i18n::make_args([(
                     "limit",
                     crate::i18n::num_arg(MAX_DROP_ENTRIES),
                 )])),
-            ));
-        }
+            ),
+            DropRejection::FileTooLarge | DropRejection::TotalTooLarge => tr.format_args(
+                "act-drop-too-large",
+                Some(&crate::i18n::make_args([(
+                    "path",
+                    crate::i18n::owned_arg(source.display().to_string()),
+                )])),
+            ),
+        });
     }
     if metadata.is_dir() {
         if let Some(destination) = destination {
@@ -336,18 +409,7 @@ fn walk_drop(
         }
         Ok(count)
     } else {
-        if metadata.len() > MAX_DROP_FILE_BYTES
-            || budget.total_bytes.saturating_add(metadata.len()) > MAX_DROP_TOTAL_BYTES
-        {
-            return Err(tr.format_args(
-                "act-drop-too-large",
-                Some(&crate::i18n::make_args([(
-                    "path",
-                    crate::i18n::owned_arg(source.display().to_string()),
-                )])),
-            ));
-        }
-        budget.total_bytes += metadata.len();
+        // Byte budget was already charged by the observe call above.
         let Some(destination) = destination else {
             // Validate-only mode: the budget checks above are the whole job.
             return Ok(1);
@@ -543,26 +605,17 @@ fn bridge_get_text(
     body_key: &str,
 ) -> Result<String, String> {
     let tr = crate::i18n::Translator::new(locale);
-    let with_error = |key: &str, error: String| {
-        tr.format_args(
-            key,
-            Some(&crate::i18n::make_args([(
-                "error",
-                crate::i18n::owned_arg(error),
-            )])),
-        )
-    };
     let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
     let url = format!("http://127.0.0.1:{port}{path}");
     let mut response = agent
         .get(&url)
         .header("Authorization", format!("Bearer {token}"))
         .call()
-        .map_err(|error| with_error(read_key, error.to_string()))?;
+        .map_err(|error| tr.format_error(read_key, error))?;
     response
         .body_mut()
         .read_to_string()
-        .map_err(|error| with_error(body_key, error.to_string()))
+        .map_err(|error| tr.format_error(body_key, error))
 }
 
 /// Reads the current guest clipboard text through the loopback bridge.
@@ -802,7 +855,7 @@ pub(crate) fn post_typed_clipboard(
     let (value, fingerprint) = match capture {
         HostTypedCapture::Files { entries, .. } => (
             serde_json::json!({
-                "kind": "files",
+                "kind": reims_guest_bridge::ClipboardKind::Files.as_str(),
                 "files": entries
                     .iter()
                     .map(|(name, bytes)| {
@@ -817,7 +870,7 @@ pub(crate) fn post_typed_clipboard(
         ),
         HostTypedCapture::Image { png, .. } => (
             serde_json::json!({
-                "kind": "image",
+                "kind": reims_guest_bridge::ClipboardKind::Image.as_str(),
                 "png_base64": reims_guest_bridge::base64_encode(png),
             }),
             image_fingerprint(png.len() as u64),
@@ -937,8 +990,10 @@ pub(crate) fn guest_typed_clipboard(
     let meta: reims_guest_bridge::ClipboardMeta =
         serde_json::from_str(&body).map_err(|error| error.to_string())?;
     let id = meta.id;
-    match meta.kind.as_str() {
-        "text" => {
+    // Exhaustive over the typed kind: an unknown kind string now fails
+    // the `ClipboardMeta` parse above instead of reaching this match.
+    match meta.kind {
+        reims_guest_bridge::ClipboardKind::Text => {
             if id == applied_id && id != 0 {
                 return Ok(GuestTypedClipboard::Unchanged);
             }
@@ -946,7 +1001,7 @@ pub(crate) fn guest_typed_clipboard(
             post_clipboard_ack(&agent, port, token, id);
             Ok(GuestTypedClipboard::Text { id, text })
         }
-        "files" => {
+        reims_guest_bridge::ClipboardKind::Files => {
             let files = &meta.files;
             let fingerprint =
                 files_fingerprint(files.iter().map(|entry| (entry.name.as_str(), entry.size)));
@@ -1023,7 +1078,7 @@ pub(crate) fn guest_typed_clipboard(
             }
             Ok(GuestTypedClipboard::Files { id, dir, applied })
         }
-        "image" => {
+        reims_guest_bridge::ClipboardKind::Image => {
             let size = meta.size.unwrap_or(0);
             let fingerprint = image_fingerprint(size);
             if id == applied_id || fingerprint == posted_fingerprint {
@@ -1046,7 +1101,6 @@ pub(crate) fn guest_typed_clipboard(
             }
             Ok(GuestTypedClipboard::Image { id, applied })
         }
-        _ => Ok(GuestTypedClipboard::Unchanged),
     }
 }
 
@@ -1098,7 +1152,6 @@ pub(crate) fn typed_clipboard_post_task(
 }
 
 /// Reads and applies the typed bridge clipboard on a worker thread.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn guest_typed_clipboard_task(
     port: u16,
     token: String,
@@ -1488,7 +1541,10 @@ pub(crate) fn type_bootstrap_into_guest(socket: &Path, command: &str) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{GuestActivity, parse_guest_activity, safe_clipboard_name, typed_fingerprint};
+    use super::{
+        DropBudget, DropRejection, GuestActivity, MAX_DROP_ENTRIES, MAX_DROP_FILE_BYTES,
+        MAX_DROP_TOTAL_BYTES, parse_guest_activity, safe_clipboard_name, typed_fingerprint,
+    };
 
     #[test]
     fn guest_activity_resolves_frontmost_by_pid() {
@@ -1587,6 +1643,108 @@ mod tests {
         ];
         assert_eq!(typed_fingerprint(&entries), "a.txt:3,b.png:1");
         assert_eq!(typed_fingerprint(&[]), "");
+    }
+
+    #[test]
+    fn drop_budget_counts_entries_up_to_the_limit() {
+        assert_eq!(MAX_DROP_ENTRIES, 256, "the shipped entry limit");
+        let mut budget = DropBudget::default();
+        for _ in 0..MAX_DROP_ENTRIES {
+            budget.observe(0, true).expect("entry within the limit");
+        }
+        assert_eq!(budget.entries, MAX_DROP_ENTRIES);
+        assert_eq!(
+            budget.observe(0, true),
+            Err(DropRejection::TooManyEntries),
+            "entry 257 is rejected"
+        );
+        assert_eq!(
+            budget.entries, MAX_DROP_ENTRIES,
+            "rejection commits nothing"
+        );
+    }
+
+    #[test]
+    fn drop_budget_directories_count_entries_but_not_bytes() {
+        let mut budget = DropBudget::default();
+        // A directory's metadata length is not file data: even a huge
+        // len charges no bytes and trips no per-file cap. (Symlinks and
+        // special files never reach observe at all — walk_drop skips
+        // them first — so they count toward nothing.)
+        budget.observe(u64::MAX, false).expect("directory entry");
+        assert_eq!(budget.entries, 1);
+        assert_eq!(budget.total_bytes, 0);
+        // But directories do count toward the entry limit.
+        for _ in 1..MAX_DROP_ENTRIES {
+            budget.observe(0, false).expect("entry within the limit");
+        }
+        assert_eq!(budget.observe(0, false), Err(DropRejection::TooManyEntries));
+    }
+
+    #[test]
+    fn drop_budget_rejects_a_file_over_the_per_file_limit() {
+        assert_eq!(MAX_DROP_FILE_BYTES, 2 * 1024 * 1024 * 1024);
+        let mut at_limit = DropBudget::default();
+        at_limit
+            .observe(MAX_DROP_FILE_BYTES, true)
+            .expect("exactly at the per-file limit passes");
+        let mut over = DropBudget::default();
+        assert_eq!(
+            over.observe(MAX_DROP_FILE_BYTES + 1, true),
+            Err(DropRejection::FileTooLarge)
+        );
+        assert_eq!(over.entries, 0, "rejection commits nothing");
+        assert_eq!(over.total_bytes, 0, "rejection commits nothing");
+    }
+
+    #[test]
+    fn drop_budget_rejects_total_overflow_without_wrapping() {
+        assert_eq!(MAX_DROP_TOTAL_BYTES, 4 * 1024 * 1024 * 1024);
+        // Two max-size files land exactly on the total cap; the next
+        // byte is rejected. This pure test replaces the former
+        // 3 x 1.5 GiB sparse-fixture integration test, which could
+        // fill a real disk on filesystems without sparse support;
+        // no-destination-on-rejection stays covered by the small-file
+        // entry-limit integration tests below.
+        let mut budget = DropBudget::default();
+        budget
+            .observe(MAX_DROP_FILE_BYTES, true)
+            .expect("first max-size file");
+        budget
+            .observe(MAX_DROP_FILE_BYTES, true)
+            .expect("second max-size file reaches the total cap exactly");
+        assert_eq!(budget.total_bytes, MAX_DROP_TOTAL_BYTES);
+        assert_eq!(budget.observe(1, true), Err(DropRejection::TotalTooLarge));
+        // Saturating arithmetic: a total already at u64::MAX cannot
+        // wrap around to a small (passing) sum.
+        let mut maxed = DropBudget {
+            total_bytes: u64::MAX,
+            entries: 0,
+        };
+        assert_eq!(maxed.observe(1, true), Err(DropRejection::TotalTooLarge));
+        assert_eq!(maxed.total_bytes, u64::MAX);
+        // Entry counting saturates the same way.
+        let mut full = DropBudget {
+            total_bytes: 0,
+            entries: u64::MAX,
+        };
+        assert_eq!(full.observe(0, false), Err(DropRejection::TooManyEntries));
+    }
+
+    #[test]
+    fn drop_budget_root_file_obeys_bytes_without_counting_an_entry() {
+        let mut budget = DropBudget::default();
+        assert_eq!(
+            budget.observe_root_file(MAX_DROP_FILE_BYTES + 1),
+            Err(DropRejection::FileTooLarge),
+            "root file over the per-file limit"
+        );
+        assert_eq!(budget.entries, 0);
+        budget
+            .observe_root_file(MAX_DROP_FILE_BYTES)
+            .expect("root file at the per-file limit");
+        assert_eq!(budget.entries, 0, "the root is never an entry");
+        assert_eq!(budget.total_bytes, MAX_DROP_FILE_BYTES);
     }
 
     #[test]
@@ -1701,58 +1859,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dropped_folder_over_the_total_bytes_leaves_no_destination() {
-        use super::copy_dropped_file;
-        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
-        let directory = tempfile::tempdir().expect("temp dir");
-        let source = directory.path().join("sparse-total");
-        std::fs::create_dir_all(&source).expect("source dir");
-        // Three sparse 1.5 GiB files: each under the 2 GiB per-file cap,
-        // together over the 4 GiB total cap. set_len only — the metadata
-        // pre-flight must reject this before any copying happens.
-        for index in 0..3 {
-            let file = std::fs::File::create(source.join(format!("sparse{index}.bin")))
-                .expect("sparse file");
-            file.set_len(3 * 512 * 1024 * 1024).expect("sparse length");
-        }
-        let share = directory.path().join("share");
-        let error = copy_dropped_file(&source, &share, &tr).expect_err("total too large");
-        assert!(error.contains("too large"), "{error}");
-        let incoming = share.join("incoming");
-        assert!(
-            !incoming.exists()
-                || std::fs::read_dir(&incoming)
-                    .expect("incoming")
-                    .next()
-                    .is_none(),
-            "no destination or staging dir after a metadata rejection"
-        );
-    }
-
-    #[test]
-    fn dropped_oversize_file_is_refused_before_copying() {
-        use super::copy_dropped_file;
-        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
-        let directory = tempfile::tempdir().expect("temp dir");
-        let source = directory.path().join("huge.bin");
-        let sparse = std::fs::File::create(&source).expect("sparse file");
-        sparse
-            .set_len(2 * 1024 * 1024 * 1024 + 1)
-            .expect("sparse length");
-        drop(sparse);
-        let share = directory.path().join("share");
-        let error = copy_dropped_file(&source, &share, &tr).expect_err("oversize file");
-        assert!(error.contains("too large"), "{error}");
-        assert!(
-            !share.join("incoming").exists()
-                || std::fs::read_dir(share.join("incoming"))
-                    .expect("incoming")
-                    .next()
-                    .is_none(),
-            "nothing was copied"
-        );
-    }
+    // The former total-bytes integration test (three sparse 1.5 GiB
+    // files) and the former single-file oversize integration test
+    // (`dropped_oversize_file_is_refused_before_copying`, a 2 GiB+1
+    // sparse root file) are replaced by the pure DropBudget tests
+    // above: `drop_budget_root_file_obeys_bytes_without_counting_an_entry`
+    // covers `observe_root_file(MAX_DROP_FILE_BYTES + 1)` — the exact
+    // per-file/root-cap path `walk_drop` uses for a dropped root file —
+    // and `drop_budget_rejects_a_file_over_the_per_file_limit` /
+    // `drop_budget_rejects_total_overflow_without_wrapping` cover the
+    // per-file and total caps. `copy_dropped_file`/`walk_drop` carry no
+    // separate size logic: the pre-flight walk charges `metadata.len()`
+    // to the same DropBudget before any staging or copy, so only its
+    // budget rejection ever needed multi-GiB fixtures. Those fixtures
+    // were also flaky by class — sparse files can allocate for real
+    // (NTFS under load, or filesystems without sparse support) and fill
+    // the disk. Real-IO copy behavior and refusal-before-copying (no
+    // destination left behind) stay covered by the small-file
+    // integration tests around here (`dropped_folder_is_bounded`,
+    // `dropped_folder_over_the_entry_limit_leaves_no_partial_dir`).
 
     /// Fake bridge over a real loopback socket: serves a files payload
     /// whose name contains a space and asserts the bytes request travels

@@ -123,7 +123,7 @@ fn dav_response_xml(href: &str, display_name: &str, metadata: &std::fs::Metadata
     {
         xml.push_str(&format!(
             "<D:getlastmodified>{}</D:getlastmodified>",
-            http_date(seconds.as_secs() as i64)
+            http_date(i64::try_from(seconds.as_secs()).unwrap_or(i64::MAX))
         ));
     }
     xml.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
@@ -655,7 +655,10 @@ pub(crate) async fn dispatch_dav(
             if !lock_allows(state, &root, &segments, header).await {
                 return respond(stream, "423 Locked", "text/plain", b"locked").await;
             }
-            if resolved.is_file() {
+            if tokio::fs::metadata(&resolved)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+            {
                 return respond(
                     stream,
                     "405 Method Not Allowed",
@@ -734,7 +737,10 @@ pub(crate) async fn dispatch_dav(
 /// overwrite the first client's token. The lock is therefore reserved
 /// before the lock-null file is touched, and removed again if creating
 /// that file fails.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "LOCK needs the stream, state, target parts, writability, header and body as separate inputs"
+)]
 async fn handle_lock(
     stream: &mut TcpStream,
     state: &State,
@@ -827,19 +833,21 @@ async fn handle_lock(
                 )
                 .await;
             }
-            if !resolved.exists() {
-                match resolved.parent() {
-                    Some(parent) if parent.is_dir() => {
-                        if let Err(error) = tokio::fs::write(resolved, b"").await {
-                            let _ = state.dav_locks.lock().await.remove(&key);
-                            return Err(error.into());
-                        }
-                    }
-                    _ => {
+            if tokio::fs::metadata(resolved).await.is_err() {
+                let parent_is_dir = match resolved.parent() {
+                    Some(parent) => tokio::fs::metadata(parent)
+                        .await
+                        .is_ok_and(|metadata| metadata.is_dir()),
+                    None => false,
+                };
+                if parent_is_dir {
+                    if let Err(error) = tokio::fs::write(resolved, b"").await {
                         let _ = state.dav_locks.lock().await.remove(&key);
-                        return respond(stream, "409 Conflict", "text/plain", b"parent missing")
-                            .await;
+                        return Err(error.into());
                     }
+                } else {
+                    let _ = state.dav_locks.lock().await.remove(&key);
+                    return respond(stream, "409 Conflict", "text/plain", b"parent missing").await;
                 }
             }
             token
@@ -860,7 +868,10 @@ async fn handle_lock(
 
 /// The 200 LOCK response: lockdiscovery carrying the token and owner,
 /// with the granted timeout refreshed in the lock table on refreshes.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the LOCK response needs the stream, state, target parts, token and granted timeout as separate inputs"
+)]
 async fn lock_response(
     stream: &mut TcpStream,
     state: &State,
@@ -885,14 +896,17 @@ async fn lock_response(
             Some(lock) if lock.token == token => {
                 lock.expires =
                     std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-                lock.owner.clone()
+                Some(lock.owner.clone())
             }
-            _ => {
-                return respond(stream, "423 Locked", "text/plain", b"locked").await;
-            }
+            _ => None,
         }
     };
-    let is_dir = resolved.is_dir();
+    let Some(owner) = owner else {
+        return respond(stream, "423 Locked", "text/plain", b"locked").await;
+    };
+    let is_dir = tokio::fs::metadata(resolved)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir());
     let href = dav_href(href_prefix, segments, is_dir);
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
@@ -936,13 +950,28 @@ async fn handle_unlock(
         return respond(stream, "400 Bad Request", "text/plain", b"no lock token").await;
     };
     let key = lock_key(root, segments, root_case_insensitive(state, root));
-    let mut locks = state.dav_locks.lock().await;
-    match locks.get(&key) {
-        Some(existing) if existing.token == token => {
+    enum UnlockDecision {
+        Removed,
+        Mismatch,
+        NoLock,
+    }
+    let decision = {
+        let mut locks = state.dav_locks.lock().await;
+        if locks
+            .get(&key)
+            .is_some_and(|existing| existing.token == token)
+        {
             locks.remove(&key);
-            respond(stream, "204 No Content", "text/plain", b"").await
+            UnlockDecision::Removed
+        } else if locks.contains_key(&key) {
+            UnlockDecision::Mismatch
+        } else {
+            UnlockDecision::NoLock
         }
-        Some(_) => {
+    };
+    match decision {
+        UnlockDecision::Removed => respond(stream, "204 No Content", "text/plain", b"").await,
+        UnlockDecision::Mismatch => {
             respond(
                 stream,
                 "403 Forbidden",
@@ -951,7 +980,9 @@ async fn handle_unlock(
             )
             .await
         }
-        None => respond(stream, "400 Bad Request", "text/plain", b"no lock held").await,
+        UnlockDecision::NoLock => {
+            respond(stream, "400 Bad Request", "text/plain", b"no lock held").await
+        }
     }
 }
 
@@ -1011,7 +1042,10 @@ pub(crate) async fn handle_dav_put(
         )
         .await;
     }
-    if resolved.is_dir() {
+    if tokio::fs::metadata(&resolved)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
         return respond(
             stream,
             "405 Method Not Allowed",
@@ -1023,7 +1057,7 @@ pub(crate) async fn handle_dav_put(
     if let Some(parent) = resolved.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let existed = resolved.exists();
+    let existed = tokio::fs::metadata(&resolved).await.is_ok();
     // Unique temp name per PUT: concurrent uploads to the same target
     // must not share (and clobber) one `.part` file.
     let tmp = PathBuf::from(format!(
@@ -1059,7 +1093,11 @@ pub(crate) async fn handle_dav_put(
     written += first.len() as u64;
     let mut chunk = [0_u8; 8192];
     let mut truncated = false;
-    while (written as usize) < content_length {
+    // `written` stays in u64 so the loop bounds need no narrowing cast;
+    // it never exceeds `content_length` (each `take` is capped by the
+    // remaining count and the initial chunk by `min(content_length)`).
+    let content_length_u64 = u64::try_from(content_length).unwrap_or(u64::MAX);
+    while written < content_length_u64 {
         let read = timeout(REQUEST_TIMEOUT, stream.read(&mut chunk))
             .await
             .map_err(|_| BridgeError::Timeout)??;
@@ -1067,7 +1105,7 @@ pub(crate) async fn handle_dav_put(
             truncated = true;
             break;
         }
-        let take = read.min(content_length - written as usize);
+        let take = read.min(usize::try_from(content_length_u64 - written).unwrap_or(usize::MAX));
         file.write_all(&chunk[..take]).await?;
         written += take as u64;
         if written > MAX_DAV_BYTES {
@@ -1147,8 +1185,8 @@ pub(crate) async fn handle_dav_put(
                         std::process::id(),
                         next_unique()
                     ));
-                    let backed_up =
-                        resolved.exists() && tokio::fs::rename(&resolved, &backup).await.is_ok();
+                    let backed_up = tokio::fs::metadata(&resolved).await.is_ok()
+                        && tokio::fs::rename(&resolved, &backup).await.is_ok();
                     let mut backup_guard = BackupGuard {
                         path: backup.clone(),
                         armed: backed_up,
