@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use iced::Task;
 
 use super::current_ui_prefs;
+use crate::error::AppError;
 use crate::ui::theme::Notice;
 use crate::update_check::{self, UpdateState};
 use crate::{Message, Studio};
@@ -107,10 +108,10 @@ pub(super) fn on_download_update(studio: &mut Studio) -> Task<Message> {
             })
             .await
             {
-                // `UpdateDownloadFinished` still carries `String`: `AppError`
-                // is not `Clone`, so it cannot satisfy `Message`'s derive.
-                Ok(result) => result.map_err(|error| error.to_string()),
-                Err(error) => Err(format!("update download task failed: {error}")),
+                Ok(result) => result,
+                Err(error) => Err(AppError::Task(format!(
+                    "update download task failed: {error}"
+                ))),
             }
         },
         Message::UpdateDownloadFinished,
@@ -121,7 +122,7 @@ pub(super) fn on_download_update(studio: &mut Studio) -> Task<Message> {
 /// after a user cancel, or failed with the card (and retry) kept visible.
 pub(super) fn on_update_download_finished(
     studio: &mut Studio,
-    result: Result<std::path::PathBuf, String>,
+    result: Result<std::path::PathBuf, AppError>,
 ) -> Task<Message> {
     studio.update.speed.store(0, Ordering::Relaxed);
     let candidate = studio.update.state.candidate().cloned();
@@ -146,9 +147,7 @@ pub(super) fn on_update_download_finished(
             studio.update.card_open = true;
             studio.status = Notice::success(studio.locale.tr("act-update-downloaded-status"));
         }
-        // The cancel arrives as the typed variant's Display text, not the
-        // variant itself (see the `Message`/Clone note in `on_download_update`).
-        Err(error) if error == crate::error::AppError::Cancelled.to_string() => {
+        Err(AppError::Cancelled) => {
             studio.push_log(studio.locale.tr("act-update-cancelled-log"));
             studio.update.downloaded.store(0, Ordering::Relaxed);
             studio.update.state = candidate.map_or(UpdateState::Idle, |candidate| {
@@ -157,18 +156,16 @@ pub(super) fn on_update_download_finished(
             studio.update.card_open = true;
         }
         Err(error) => {
+            let message = error.to_string();
             studio.push_log(studio.locale.tr_args(
                 "act-update-download-failed-log",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(message.clone()))]),
             ));
             studio.status = Notice::error(studio.locale.tr_args(
                 "act-update-download-failed-status",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(message.clone()))]),
             ));
-            studio.update.state = UpdateState::Failed {
-                message: error,
-                candidate,
-            };
+            studio.update.state = UpdateState::Failed { message, candidate };
             studio.update.card_open = true;
         }
     }

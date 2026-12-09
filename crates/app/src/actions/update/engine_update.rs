@@ -16,6 +16,7 @@ use reims_core::prelude::{Channel, EngineRelease};
 
 use super::catalog::apply_engine_to_vm;
 use super::current_ui_prefs;
+use crate::error::{AppError, AppResult};
 use crate::state::EngineUpdateState;
 use crate::ui::theme::Notice;
 use crate::{Message, Stage, Studio, catalog, vm_is_running};
@@ -145,7 +146,7 @@ pub(crate) fn engine_catalogs_task(studio: &mut Studio) -> Task<Message> {
         async move {
             match tokio::task::spawn_blocking(move || {
                 let mut fetched: Vec<EngineRelease> = Vec::new();
-                let mut failure: Option<String> = None;
+                let mut failure: Option<AppError> = None;
                 for channel in targets {
                     match catalog::fetch(&root, channel) {
                         Ok(list) => fetched.extend(list),
@@ -160,7 +161,9 @@ pub(crate) fn engine_catalogs_task(studio: &mut Studio) -> Task<Message> {
             .await
             {
                 Ok(result) => result,
-                Err(error) => Err(format!("engine catalog task failed: {error}")),
+                Err(error) => Err(AppError::Task(format!(
+                    "engine catalog task failed: {error}"
+                ))),
             }
         },
         Message::EngineCatalogsRefreshed,
@@ -172,7 +175,7 @@ pub(crate) fn engine_catalogs_task(studio: &mut Studio) -> Task<Message> {
 /// are log-only, like the boot catalog refresh.
 pub(super) fn on_engine_catalogs_refreshed(
     studio: &mut Studio,
-    result: Result<Vec<EngineRelease>, String>,
+    result: AppResult<Vec<EngineRelease>>,
 ) -> Task<Message> {
     studio.engine_update.check_pending = false;
     match result {
@@ -187,7 +190,7 @@ pub(super) fn on_engine_catalogs_refreshed(
         Err(error) => {
             studio.push_log(studio.locale.tr_args(
                 "act-engine-update-check-failed-log",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
             ));
         }
     }

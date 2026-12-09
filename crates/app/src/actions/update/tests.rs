@@ -582,7 +582,9 @@ fn failed_update_download_keeps_the_retry_candidate() {
 
     let _ = update(
         &mut studio,
-        Message::UpdateDownloadFinished(Err(String::from("network down"))),
+        Message::UpdateDownloadFinished(Err(crate::error::AppError::Task(String::from(
+            "network down",
+        )))),
     );
     assert_eq!(
         studio.update.state,
@@ -611,7 +613,7 @@ fn cancelled_update_download_returns_to_available() {
 
     let _ = update(
         &mut studio,
-        Message::UpdateDownloadFinished(Err(crate::error::AppError::Cancelled.to_string())),
+        Message::UpdateDownloadFinished(Err(crate::error::AppError::Cancelled)),
     );
     assert!(matches!(studio.update.state, UpdateState::Available { .. }));
     assert_eq!(studio.update.downloaded.load(Ordering::Relaxed), 0);
@@ -1026,7 +1028,7 @@ fn engine_update_failed_download_keeps_the_offer_without_pending_apply() {
         &mut studio,
         Message::EngineInstalled {
             engine_id: newer.engine_id.clone(),
-            result: Err(String::from("network down")),
+            result: Err(crate::error::AppError::Task(String::from("network down"))),
         },
     );
     assert!(studio.engine_update.pending_apply.is_none());
@@ -1305,9 +1307,9 @@ fn every_message() -> Vec<Message> {
         Message::VmMetricsFetched(None),
         Message::GuestWindowDiscovered(0, None, None),
         Message::AckWarnings(false),
-        Message::CatalogFetched(Err(String::from("x"))),
-        Message::CatalogBootRefreshed(Err(String::from("x"))),
-        Message::EngineCatalogsRefreshed(Err(String::from("x"))),
+        Message::CatalogFetched(Err(crate::error::AppError::Task(String::from("x")))),
+        Message::CatalogBootRefreshed(Err(crate::error::AppError::Task(String::from("x")))),
+        Message::EngineCatalogsRefreshed(Err(crate::error::AppError::Task(String::from("x")))),
         Message::DismissEngineUpdate,
         Message::ToggleEngineUpdateBanner,
         Message::ViewEngineUpdate,
@@ -1444,7 +1446,7 @@ fn every_message() -> Vec<Message> {
         Message::Pause,
         Message::Exit,
         Message::UpdateCheckFinished(Ok(None)),
-        Message::UpdateDownloadFinished(Err(String::from("x"))),
+        Message::UpdateDownloadFinished(Err(crate::error::AppError::Task(String::from("x")))),
         Message::DownloadUpdate,
         Message::InstallUpdate,
         Message::CancelUpdateDownload,

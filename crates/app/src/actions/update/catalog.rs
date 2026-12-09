@@ -4,6 +4,7 @@ use iced::{Task, clipboard};
 
 use super::engine_update::evaluate_engine_update;
 use crate::catalog::engine_is_installed;
+use crate::error::AppError;
 use crate::state::Job;
 use crate::ui::theme::Notice;
 use crate::{
@@ -70,7 +71,7 @@ fn catalog_task(studio: &mut Studio) -> Task<Message> {
         async move {
             match tokio::task::spawn_blocking(move || catalog::fetch(&root, channel)).await {
                 Ok(result) => result,
-                Err(error) => Err(format!("catalog task failed: {error}")),
+                Err(error) => Err(AppError::Task(format!("catalog task failed: {error}"))),
             }
         },
         Message::CatalogFetched,
@@ -83,7 +84,9 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
         Message::RefreshCatalog => catalog_task(studio),
         Message::CatalogFetched(result) => {
             let outcome = ActionResult::of(&result);
-            apply_catalog(studio, result);
+            // `apply_catalog` keeps its legacy `String` boundary for direct
+            // callers; the message arrives typed, so convert at this edge.
+            apply_catalog(studio, result.map_err(|error| error.to_string()));
             finish_action(studio, ActionKind::Catalog, outcome);
             evaluate_engine_update(studio);
             Task::none()
@@ -112,7 +115,10 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
                 Err(error) => {
                     studio.push_log(studio.locale.tr_args(
                         "act-catalog-refresh-failed-log",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+                        &crate::i18n::make_args([(
+                            "error",
+                            crate::i18n::owned_arg(error.to_string()),
+                        )]),
                     ));
                 }
             }

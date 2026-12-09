@@ -5,6 +5,7 @@ use super::setup::{Diagnosis, Field, InstallerKind, KeyMod};
 use super::ui_state::Dropdown;
 use crate::CtlReplyKind;
 use crate::disk;
+use crate::error::AppError;
 use crate::i18n::Locale;
 use crate::screen;
 use crate::snapshot;
@@ -126,9 +127,9 @@ pub(crate) enum Message {
     /// Add the custom-forward form's forward to the VM's configuration.
     AddForward,
     /// Result of a catalog download.
-    CatalogFetched(Result<Vec<EngineRelease>, String>),
+    CatalogFetched(Result<Vec<EngineRelease>, AppError>),
     /// Result of the silent background catalog refresh at boot.
-    CatalogBootRefreshed(Result<Vec<EngineRelease>, String>),
+    CatalogBootRefreshed(Result<Vec<EngineRelease>, AppError>),
     /// Reload the catalog from the GitHub release.
     RefreshCatalog,
     /// Pick an engine from the catalog.
@@ -285,7 +286,7 @@ pub(crate) enum Message {
         /// Engine selected when the download started.
         engine_id: String,
         /// Installation result.
-        result: Result<(), String>,
+        result: Result<(), AppError>,
     },
     /// Edit one field of the settings form.
     Edit(Field, String),
@@ -323,7 +324,7 @@ pub(crate) enum Message {
     /// release exists for this OS, `None` when up to date.
     UpdateCheckFinished(Result<Option<update_check::UpdateCandidate>, String>),
     /// Result of the update download: the verified file in the update cache.
-    UpdateDownloadFinished(Result<PathBuf, String>),
+    UpdateDownloadFinished(Result<PathBuf, AppError>),
     /// Start downloading the available update.
     DownloadUpdate,
     /// Stage the downloaded update, spawn the install helper and quit.
@@ -338,7 +339,7 @@ pub(crate) enum Message {
     SetAutoUpdate(bool),
     /// Result of fetching subscribed channels' catalogs beyond the current
     /// catalog channel, used only to evaluate engine update offers.
-    EngineCatalogsRefreshed(Result<Vec<EngineRelease>, String>),
+    EngineCatalogsRefreshed(Result<Vec<EngineRelease>, AppError>),
     /// Hide the engine update banner until a newer build is found.
     DismissEngineUpdate,
     /// Expand or collapse the engine update banner.

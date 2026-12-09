@@ -1,11 +1,14 @@
 //! One error type for the launcher's I/O, configuration and tool calls.
 //!
-//! The GUI still speaks plain strings: [`AppError::to_string`] at the message
-//! boundary keeps the text users already saw, while the variants keep the
-//! path and the underlying cause for logs and tests.
+//! [`Message`](crate::Message) carries `AppError` directly, so handlers can
+//! match on the variant (for example a user cancel) instead of comparing
+//! display text. [`fmt::Display`] output is unchanged from the string era:
+//! i18n boundaries still call [`AppError::to_string`] for the exact text
+//! users already saw.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use reims_core::prelude::ContractError;
 
@@ -13,7 +16,13 @@ use reims_core::prelude::ContractError;
 pub(crate) type AppResult<T> = Result<T, AppError>;
 
 /// A launcher-side failure with the data needed to explain it.
-#[derive(Debug)]
+///
+/// `Clone` so `Message` can carry it: the typed sources are shared through
+/// [`Arc`] because neither [`std::io::Error`] nor [`ContractError`] is itself
+/// `Clone` (their `serde_json::Error` / custom-error payloads cannot be
+/// copied), while the `Config` source is captured as display text at
+/// construction.
+#[derive(Debug, Clone)]
 pub(crate) enum AppError {
     /// A filesystem operation failed.
     ///
@@ -22,18 +31,19 @@ pub(crate) enum AppError {
     Io {
         /// File or folder that failed.
         path: PathBuf,
-        /// Underlying I/O failure.
-        source: std::io::Error,
+        /// Underlying I/O failure, shared so clones keep the exact error.
+        source: Arc<std::io::Error>,
     },
     /// A TOML or JSON document could not be parsed or serialised.
     Config {
         /// Document that failed; empty when the caller's text names it.
         path: PathBuf,
-        /// TOML or JSON failure.
-        source: Box<dyn std::error::Error + Send + Sync>,
+        /// Display text of the TOML or JSON failure, captured at construction
+        /// (the boxed error itself is dropped: it is not `Clone`).
+        message: String,
     },
-    /// A contract rejected its input.
-    Contract(ContractError),
+    /// A contract rejected its input, shared so clones keep the exact error.
+    Contract(Arc<ContractError>),
     /// `reims-ctl` could not be started or reported a failure.
     Ctl(String),
     /// User-editable input did not validate.
@@ -54,7 +64,7 @@ impl AppError {
     pub(crate) fn io_at(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Self::Io {
             path: path.into(),
-            source,
+            source: Arc::new(source),
         }
     }
 }
@@ -62,14 +72,13 @@ impl AppError {
 impl fmt::Display for AppError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, source } => describe(path, source, formatter),
-            Self::Config { path, source } => describe(path, source, formatter),
-            Self::Contract(error) => error.fmt(formatter),
+            Self::Io { path, source } => describe(path, source.as_ref(), formatter),
+            Self::Config { path, message } => describe(path, message.as_str(), formatter),
+            Self::Contract(error) => write!(formatter, "{error}"),
             Self::Ctl(text) | Self::Invalid(text) | Self::Task(text) => formatter.write_str(text),
-            // GUI message boundaries still carry errors as plain strings
-            // (`Message` must be `Clone`, `AppError` cannot be: the
-            // `Config` variant owns a boxed error), so the legacy cancel
-            // text is reproduced verbatim here.
+            // Legacy cancel text, reproduced verbatim: GUI boundaries
+            // compared against this string before `AppError` travelled
+            // through `Message` directly.
             Self::Cancelled => formatter.write_str("cancelled by user"),
         }
     }
@@ -78,9 +87,11 @@ impl fmt::Display for AppError {
 impl std::error::Error for AppError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
-            Self::Config { source, .. } => Some(source.as_ref()),
-            Self::Contract(error) => Some(error),
+            Self::Io { source, .. } => Some(&**source),
+            // The boxed cause was captured as display text at construction
+            // (see the `Config` variant), so there is no error left to chain.
+            Self::Config { .. } => None,
+            Self::Contract(error) => Some(&**error),
             Self::Ctl(_) | Self::Invalid(_) | Self::Task(_) | Self::Cancelled => None,
         }
     }
@@ -94,7 +105,7 @@ impl From<std::io::Error> for AppError {
 
 impl From<ContractError> for AppError {
     fn from(source: ContractError) -> Self {
-        Self::Contract(source)
+        Self::Contract(Arc::new(source))
     }
 }
 
@@ -102,7 +113,7 @@ impl From<toml::de::Error> for AppError {
     fn from(source: toml::de::Error) -> Self {
         Self::Config {
             path: PathBuf::new(),
-            source: Box::new(source),
+            message: source.to_string(),
         }
     }
 }
@@ -111,7 +122,7 @@ impl From<toml::ser::Error> for AppError {
     fn from(source: toml::ser::Error) -> Self {
         Self::Config {
             path: PathBuf::new(),
-            source: Box::new(source),
+            message: source.to_string(),
         }
     }
 }
@@ -120,7 +131,7 @@ impl From<serde_json::Error> for AppError {
     fn from(source: serde_json::Error) -> Self {
         Self::Config {
             path: PathBuf::new(),
-            source: Box::new(source),
+            message: source.to_string(),
         }
     }
 }
@@ -153,6 +164,7 @@ mod tests {
         let error = AppError::io_at("settings.toml", io_error());
         assert_eq!(error.to_string(), "settings.toml: denied");
         assert!(error.source().is_some());
+        assert_eq!(error.clone().to_string(), "settings.toml: denied");
     }
 
     #[test]
@@ -160,6 +172,7 @@ mod tests {
         let error: AppError = io_error().into();
         assert_eq!(error.to_string(), "denied");
         assert!(error.source().is_some());
+        assert_eq!(error.clone().to_string(), "denied");
     }
 
     #[test]
@@ -169,10 +182,12 @@ mod tests {
         let error = AppError::from(contract);
         assert_eq!(error.to_string(), "ram_mib: out of range");
         assert!(error.source().is_some());
+        assert_eq!(error.clone().to_string(), "ram_mib: out of range");
+        assert!(error.clone().source().is_some());
     }
 
     #[test]
-    fn config_errors_keep_the_toml_cause() {
+    fn config_errors_keep_the_toml_text_without_a_cause() {
         struct Broken;
         impl serde::Serialize for Broken {
             fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
@@ -182,7 +197,10 @@ mod tests {
         let toml_error = toml::to_string(&Broken).expect_err("not serialisable");
         let error = AppError::from(toml_error);
         assert!(error.to_string().contains("unsupported value"), "{error}");
-        assert!(error.source().is_some());
+        // The boxed cause is captured as text at construction so the error
+        // stays `Clone` for `Message`; no source chain remains to expose.
+        assert!(error.source().is_none());
+        assert_eq!(error.clone().to_string(), error.to_string());
     }
 
     #[test]
@@ -207,5 +225,6 @@ mod tests {
         let error = AppError::Cancelled;
         assert_eq!(error.to_string(), "cancelled by user");
         assert!(error.source().is_none());
+        assert_eq!(error.clone().to_string(), "cancelled by user");
     }
 }

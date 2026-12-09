@@ -26,7 +26,7 @@ const MAX_INDEX_BYTES: usize = 1024 * 1024;
 /// Returns the contract error when the index is missing or invalid.
 pub fn load(path: &Path) -> Result<Vec<EngineRelease>, String> {
     let index: EngineIndex = load_json(path).map_err(|error| error.to_string())?;
-    host_engines(index)
+    host_engines(index).map_err(|error| error.to_string())
 }
 
 /// Cache file of one channel's index next to the portable executable.
@@ -273,7 +273,7 @@ pub(crate) fn resolve_engine_id(
 /// # Errors
 ///
 /// Returns a network, size or contract error; callers fall back to [`load`].
-pub fn fetch(root: &Path, channel: Channel) -> Result<Vec<EngineRelease>, String> {
+pub fn fetch(root: &Path, channel: Channel) -> AppResult<Vec<EngineRelease>> {
     let url = index_url(channel);
     let (raw, actual_channel) = match crate::http::get_with_retry(
         &url,
@@ -289,13 +289,13 @@ pub fn fetch(root: &Path, channel: Channel) -> Result<Vec<EngineRelease>, String
                         crate::constants::INDEX_TIMEOUT,
                     )
                     .map_err(|fallback_error| {
-                        format!(
+                        AppError::Task(format!(
                             "{channel} catalog unavailable ({error}); {fallback} also failed: {fallback_error}"
-                        )
+                        ))
                     })?;
                     (raw, Channel::Master)
                 }
-                None => return Err(format!("{url}: {error}")),
+                None => return Err(AppError::Task(format!("{url}: {error}"))),
             }
         }
     };
@@ -313,11 +313,11 @@ fn master_fallback(channel: Channel, error: &str) -> Option<String> {
 }
 
 /// Rejects an implausibly large body before parsing the release index contract.
-fn parse_index(raw: &str) -> Result<EngineIndex, String> {
+fn parse_index(raw: &str) -> AppResult<EngineIndex> {
     if raw.len() > MAX_INDEX_BYTES {
-        return Err(String::from("release index is too large"));
+        return Err(AppError::Task(String::from("release index is too large")));
     }
-    parse_json(raw, Path::new("release/index.json")).map_err(|error| error.to_string())
+    Ok(parse_json(raw, Path::new("release/index.json"))?)
 }
 
 /// Release asset for a channel; tags are published as `engines-<channel>`.
@@ -327,9 +327,10 @@ fn index_url(channel: Channel) -> String {
 
 /// Writes the downloaded index to the portable folder atomically, under the
 /// channel it was fetched from.
-fn cache(root: &Path, channel: Channel, raw: &[u8]) -> Result<(), String> {
-    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
-    fsutil::write_atomic(&cache_path(root, channel), raw).map_err(|error| error.to_string())
+fn cache(root: &Path, channel: Channel, raw: &[u8]) -> AppResult<()> {
+    std::fs::create_dir_all(root)?;
+    fsutil::write_atomic(&cache_path(root, channel), raw)?;
+    Ok(())
 }
 
 /// Downloads, verifies and unpacks an engine archive into the portable folder.
@@ -376,8 +377,8 @@ pub fn install_with_cancel(
 /// `built_at` is a UTC timestamp and sorts chronologically; older indexes may
 /// lack it, so fall back to ``` engine_id (which sorted correctly when every id
 /// was the same shape).
-fn host_engines(index: EngineIndex) -> Result<Vec<EngineRelease>, String> {
-    index.validate().map_err(|error| error.to_string())?;
+fn host_engines(index: EngineIndex) -> AppResult<Vec<EngineRelease>> {
+    index.validate()?;
     let host = HostOs::current();
     let mut engines: Vec<EngineRelease> = index
         .engines
@@ -1129,10 +1130,10 @@ mod tests {
     fn fetch_rejects_oversized_index() {
         let oversized = "x".repeat(MAX_INDEX_BYTES + 1);
         let error = parse_index(&oversized).expect_err("oversized index");
-        assert!(error.contains("too large"), "{error}");
+        assert!(error.to_string().contains("too large"), "{error}");
         let boundary = "x".repeat(MAX_INDEX_BYTES);
         let error = parse_index(&boundary).expect_err("garbage index at the size limit");
-        assert!(!error.contains("too large"), "{error}");
+        assert!(!error.to_string().contains("too large"), "{error}");
         assert!(parse_index(r#"{"schema_version":1,"engines":[]}"#).is_ok());
     }
 

@@ -19,6 +19,7 @@ use crate::cli_cmd;
 use crate::console;
 use crate::constants;
 use crate::engine_supports_suspend;
+use crate::error::AppError;
 use crate::fsutil;
 use crate::fsutil::portable_root;
 use crate::load_vm_config;
@@ -304,7 +305,7 @@ pub(crate) fn boot() -> (Studio, Task<Message>) {
             .await
             {
                 Ok(result) => result,
-                Err(error) => Err(format!("catalog task failed: {error}")),
+                Err(error) => Err(AppError::Task(format!("catalog task failed: {error}"))),
             }
         },
         Message::CatalogBootRefreshed,

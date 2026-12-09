@@ -7,6 +7,7 @@ use crate::InstallerState;
 use crate::Message;
 use crate::Studio;
 use crate::catalog;
+use crate::error::AppError;
 use crate::host_setup;
 use crate::output;
 use crate::selected;
@@ -24,6 +25,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+// The `String` payload is the retained boundary for direct callers that
+// still speak the legacy text form; the `CatalogFetched` message handler
+// converts its typed `AppError` to this text before calling here.
 pub(crate) fn apply_catalog(studio: &mut Studio, result: Result<Vec<EngineRelease>, String>) {
     match result {
         Ok(engines) => {
@@ -112,10 +116,8 @@ pub(crate) fn start_install_engine(studio: &mut Studio, engine: EngineRelease) -
             })
             .await
             {
-                // `EngineInstalled` still carries `String`: `AppError` is not
-                // `Clone`, so it cannot satisfy `Message`'s derive yet.
-                Ok(result) => result.map_err(|error| error.to_string()),
-                Err(error) => Err(format!("install task failed: {error}")),
+                Ok(result) => result,
+                Err(error) => Err(AppError::Task(format!("install task failed: {error}"))),
             };
             (engine_id, result)
         },

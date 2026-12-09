@@ -110,11 +110,17 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
                 Err(error) => {
                     studio.status = Notice::error(studio.locale.tr_args(
                         "act-engine-install-failed",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.clone()))]),
+                        &crate::i18n::make_args([(
+                            "error",
+                            crate::i18n::owned_arg(error.to_string()),
+                        )]),
                     ));
                     studio.push_log(studio.locale.tr_args(
                         "act-engine-install-failed-log",
-                        &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+                        &crate::i18n::make_args([(
+                            "error",
+                            crate::i18n::owned_arg(error.to_string()),
+                        )]),
                     ));
                 }
             }
