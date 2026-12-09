@@ -42,6 +42,10 @@ Crash signatures are not decoded in the launcher: `SignatureCatalog` exists in `
 | Host CPU at 1000–1600% idle | CPU topology must use `threads=1` |
 | Slow disk on Windows | Add the VM folder to Defender exclusions; avoid `FAT32`, compact `exFAT` images periodically |
 | Launcher UI freezes while reading logs | Keep `tiny-skia` active and use the single deduplicated text block |
+| Files dropped into the host `share/` do not appear in the guest `~/ReimsShare` | The guest agent syncs over HTTP when the kernel WebDAV mount is unavailable headlessly; give it a few seconds, then check the `sync_downloaded`/`sync_uploaded` counters in the bridge network report. A file edited on both sides counts as a conflict and the host copy wins on download (the guest edit is overwritten; watch `sync_conflicts`) |
+| Clipboard files/images do not sync (text is fine) | Typed clipboard needs `clipboard_files` on; host→guest files land in `~/ReimsClipboard-<id>/` in the guest (not `~/Downloads`, which TCC blocks for the launchd agent). The bridge network report's `typed_files_*`/`typed_image_*` counters show whether applies succeeded |
+| Queued unicode typing does nothing | Typing goes through a staged paste (the launcher presses Cmd+V over QMP), so no Accessibility grant is needed; if the staged paste is never confirmed the agent falls back to System Events keystrokes, which do need Accessibility — either way failures count up in `input_failed` in the network report instead of failing silently |
+| `~/ReimsShare` in the guest is a symlink | By design: it points at the live WebDAV mount node, or at the HTTP-synced fallback directory when the mount is unreachable (the agent flips it back and drains the fallback first). `~/Desktop/ReimsShare` links to the same canonical path |
 
 The VM disk can be rolled back with a snapshot. A snapshot covers `disk.qcow2` only; OVMF variables and `vm.toml` are not included. Compacting a QCOW2 image has no launcher command yet: use `qemu-img convert` from the engine bundle while the VM is stopped.
 
@@ -55,6 +59,6 @@ These errors mean the engine bundle does not match the host. Use an official rel
 
 ## Reporting a problem
 
-The launcher has no one-click report export yet. In the debug panel, use **Copy page** for the current log block, and attach the active `vm.toml`, the engine `manifest.json` and the exact commands you ran. Do not attach tokens from `settings.toml` or the guest bridge.
+Export a diagnostics bundle: **About → Export diagnostics bundle** in the GUI, or `reims-studio --cli diagnostics export [path.zip]` headlessly (default: `reports/` in the portable folder). The zip contains the summary, Doctor findings, known log-signature findings, and the VM config when readable, plus tailed logs — the GUI export adds the in-memory launcher log alongside the on-disk launch/QEMU/serial logs, while the CLI export packs only those on-disk logs. Redaction before packing covers recognized secret keys/values and known roots (portable-folder and home paths, bridge and authorization tokens, MAC/UUID/serial-like values); still glance through the bundle before posting it publicly. The shorter `Copy diagnostics` text on the same screen is redacted the same way. Still attach the exact commands you ran, and never attach `settings.toml` tokens or the guest bridge token.
 
 CI runs the same launcher headlessly: `reims-studio --check` prints the selected engine, ABI, channel, QEMU command length and VM directory, and `--e2e` also re-hashes the engine archive. Both are useful evidence in a report.

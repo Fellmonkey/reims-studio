@@ -55,7 +55,7 @@ Crash decoding and a one-click report export are planned; the debug panel curren
 - `FAT32` is rejected. `exFAT` needs periodic compaction.
 - Windows needs the VA-API module for video acceleration. Video encoding is unavailable on Windows; NVDEC is Linux-only.
 - `wgpu` is disabled below 24-bit color depth. 16-bit RDP keeps `tiny-skia`.
-- Kernel versions are not probed; AMD GPUs need `/dev/udmabuf` writable by the `kvm` group.
+- Kernel releases before 7.2 are rejected (udmabuf over large pages is malformed); AMD GPUs need `/dev/udmabuf` writable by the `kvm` group.
 - The GPU selection layer is ignored when the launcher runs elevated.
 - GPU driver bugs are tracked upstream, not fixed in the launcher.
 - The `patched` channel applies `patches/*.patch`; the repository ships no patches yet, and the build fails while `patches/` is empty.

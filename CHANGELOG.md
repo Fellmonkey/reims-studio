@@ -20,6 +20,80 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Display and clipboard preferences in `vm.toml` (wizard Configure step and
+  Settings → Display & sharing): lock the guest window to the guest
+  resolution's aspect ratio, resolve the guest resolution from the target
+  display at every start (`target_display`, stored resolution as fallback),
+  borderless guest window while the VM runs, and typed clipboard sync for
+  files and PNG images between host and guest (opt-in; the host OS
+  clipboard on Windows, `wl-copy`/`xclip` elsewhere when present, a staged
+  folder otherwise).
+- Additional named shared folders: `[[shared_folders]]` entries in
+  `vm.toml` mount beside ReimsShare in the guest at `~/ReimsShare-<id>`,
+  read-only supported; listed read-only in Settings.
+- Diagnostics export: About → Export diagnostics bundle and
+  `reims-studio --cli diagnostics export [path.zip]` write a redacted zip
+  (summary, Doctor findings, known log-signature findings, the VM config
+  when readable, and tailed logs — the GUI bundle also includes the in-memory launcher
+  log) to `reports/` by default; the CLI accepts an explicit path. The copied About
+  diagnostics text is redacted the same way (paths, tokens, MAC/UUID/
+  serial-like values).
+- Unicode typing: the CLI `type` command queues text that has no QMP qcode
+  for the guest agent to type through the guest's own input stack.
+  Interactive typing in the engine window is unchanged.
+- Architecture boundary tests (`crates/app/tests/architecture.rs`):
+  Win32 confinement to the platform layer, process-spawning and
+  console-printing surfaces, crate dependency direction, and a source
+  file-size ratchet.
+
+### Fixed
+
+- Registration now passes `--graphics` to `reims-ctl create` when the
+  bundled tool supports it, so Safe Mode (`vmware-svga`) actually takes
+  effect at start instead of only in the rendered `--check` command; a
+  graphics change also refreshes a stale registration. An engine without
+  the flag refuses Safe Mode with a clear error instead of silently
+  booting the accelerated device.
+- Suspend/resume reconcile unknown QMP outcomes: a migration whose
+  connection dropped is classified from `query-migrate` before anyone
+  continues or quits the source (completed → seal and quit, failed →
+  resume the guest, unknown → leave the VM paused with a pending marker
+  for the next attempt), and a lost resume `cont` reply is verified
+  against the guest's actual state.
+- Files dropped onto the launcher window are bounded (256 entries,
+  2 GiB per file, 4 GiB total), symlinks are skipped instead of followed,
+  and copies rename into place so the guest never sees a partial file.
+- Guest shared-folder sync no longer depends solely on the kernel
+  WebDAV mount: the mount itself now works headlessly on current macOS
+  (credentials travel in an fd-3 descriptor, never in the URL), behind a
+  canonical symlink with a probe watchdog that flips to HTTP manifest
+  sync (`/dav-manifest/<id>`, conflict-counted) when the mount hangs, and
+  the background-sync lock carries the owner pid so a lock orphaned by an
+  agent restart is taken over at once (a pid-less leftover instead fails
+  safe and stays held until removed). WebDAV `LOCK`/`UNLOCK` are
+  implemented for real (a locked path rejects writes that do not present
+  the lock token) instead of advertised only — advertised honestly as
+  DAV class 1, with `COPY`/`MOVE` not implemented — and guest clipboard
+  files/images move through
+  AppKit pasteboard APIs because the classic AppleScript idioms are
+  rejected on current macOS.
+- Queued unicode typing inserts through a staged-paste handshake (the
+  guest stages the text with stealth pasteboard markers, the launcher
+  presses Cmd+V over QMP, the guest restores the user's clipboard), so
+  it no longer needs Accessibility permission in the guest; the guest
+  also reports its frontmost window to the bridge, which stores the
+  latest report at `GET /active-window` for host automation/clients.
+- The single-instance pipe between the GUI and `--cli` now bounds its
+  handlers (64 concurrent, 64 KiB per request line, 30-second read
+  timeout on both platforms), so a stuck client can no longer hold the
+  GUI's command path open indefinitely.
+- The cached QMP session is keyed by its dial endpoint alone: callers
+  that disagree on the legacy TCP port no longer split one connection
+  into two (which dropped keystrokes to greeting races), while the
+  configured port remains the TCP fallback when no socket answers.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

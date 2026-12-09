@@ -25,7 +25,7 @@ Planned behaviour is marked as planned in the text; a claim in these documents i
 | Headless `--check` / `--e2e` | ARCHITECTURE.md, "Diagnostics and safety"; CONTRIBUTING.md |
 | iced 0.14 UI rules | ARCHITECTURE.md, "UI layer"; UI_STYLE.md |
 | Languages, `ui_settings.toml` `language` | I18N.md |
-| Quality gates and Windows CI | `.github/actions/rust-gates`, `.github/workflows/ci.yml`, CONTRIBUTING.md |
+| Quality gates and CI (Linux and Windows) | `.github/actions/rust-gates`, `.github/workflows/ci.yml`, CONTRIBUTING.md |
 | Nightly ignored tests | `.github/workflows/nightly.yml` |
 | Release artifacts, checksums, provenance | RESULT.md; `.github/workflows/release-app.yml` |
 | Release notes and history | [CHANGELOG.md](../CHANGELOG.md) |
