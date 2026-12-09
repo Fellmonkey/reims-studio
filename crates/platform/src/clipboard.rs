@@ -195,7 +195,7 @@ const HDROP_HEADER_SIZE: usize = 20;
 /// slice produces the header plus one terminating null wide character.
 pub(crate) fn build_hdrop(paths: &[PathBuf]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(HDROP_HEADER_SIZE);
-    bytes.extend_from_slice(&(HDROP_HEADER_SIZE as u32).to_le_bytes());
+    bytes.extend_from_slice(&u32::try_from(HDROP_HEADER_SIZE).unwrap_or(20).to_le_bytes());
     bytes.extend_from_slice(&0i32.to_le_bytes());
     bytes.extend_from_slice(&0i32.to_le_bytes());
     bytes.extend_from_slice(&0u32.to_le_bytes());
@@ -326,8 +326,8 @@ pub(crate) fn rgba_to_dib(width: u32, height: u32, rgba_top_down: &[u8]) -> Opti
     if width == 0 || height == 0 {
         return None;
     }
-    i32::try_from(width).ok()?;
-    i32::try_from(height).ok()?;
+    let width_i32 = i32::try_from(width).ok()?;
+    let height_i32 = i32::try_from(height).ok()?;
     let width_usize = width as usize;
     let row_bytes = width_usize.checked_mul(4)?;
     let expected = row_bytes.checked_mul(height as usize)?;
@@ -336,9 +336,9 @@ pub(crate) fn rgba_to_dib(width: u32, height: u32, rgba_top_down: &[u8]) -> Opti
     }
     let mut dib = Vec::with_capacity(40 + expected);
     dib.extend_from_slice(&40u32.to_le_bytes());
-    dib.extend_from_slice(&(width as i32).to_le_bytes());
+    dib.extend_from_slice(&width_i32.to_le_bytes());
     // Positive height: bottom-up. 32bpp rows need no padding.
-    dib.extend_from_slice(&(height as i32).to_le_bytes());
+    dib.extend_from_slice(&height_i32.to_le_bytes());
     dib.extend_from_slice(&1u16.to_le_bytes());
     dib.extend_from_slice(&32u16.to_le_bytes());
     dib.extend_from_slice(&0u32.to_le_bytes());
@@ -442,7 +442,7 @@ mod linux_clipboard {
     /// 0 outcome to 1: 0 is the callers' "unavailable/disabled"
     /// sentinel and must never be produced for a present selection.
     pub(crate) fn fold_sequence_hash(hash: u64) -> u32 {
-        let folded = ((hash >> 32) ^ hash) as u32;
+        let folded = u32::try_from(((hash >> 32) ^ hash) & 0xFFFF_FFFF).unwrap_or(0);
         if folded == 0 { 1 } else { folded }
     }
 
@@ -556,150 +556,19 @@ mod linux_clipboard {
 /// (`None` / `false` / sequence 0); nothing here panics.
 #[cfg(target_os = "linux")]
 mod linux_impl {
-    use std::io::{Read, Write};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use reims_core::contracts::PNG_SIGNATURE;
 
     use crate::clipboard::linux_clipboard::{
         build_text_uri_list, parse_clipboard_targets, parse_text_uri_list, sequence_fingerprint,
     };
+    use crate::proc::{find_executable, run_bounded};
 
-    /// First executable named in `names` found on `PATH`, checking each
-    /// name in order. `None` when `PATH` is unset/empty or no name hits —
-    /// callers then keep their no-tool fallback without spawning.
-    fn find_tool(names: &[&str]) -> Option<PathBuf> {
-        let path_var = std::env::var_os("PATH")?;
-        let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
-        for name in names {
-            for dir in &dirs {
-                let candidate = dir.join(name);
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
-    }
-
-    /// Whether `path` is a regular file with any execute bit set.
-    fn is_executable_file(path: &Path) -> bool {
-        std::fs::metadata(path)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    }
-
-    /// One bounded tool invocation's outcome.
-    struct ToolRun {
-        /// Process exit status.
-        status: std::process::ExitStatus,
-        /// Captured stdout bytes (empty when stdout was discarded).
-        stdout: Vec<u8>,
-        /// Whether the stdin payload (when any) was written completely.
-        stdin_written: bool,
-    }
-
-    /// Runs `tool` with `args`, optionally feeding `payload` on stdin.
-    ///
-    /// The whole invocation (spawn, stdin write, stdout read, wait) is
-    /// bounded by `timeout`: on expiry the child is killed and reaped and
-    /// `None` is returned. Pipe work runs on helper threads and reports
-    /// through channels, so even a descendant that keeps a pipe open
-    /// after the child exits cannot stall the caller past the deadline.
-    /// `capture_stdout` selects whether stdout is drained into the result
-    /// (writes discard it, so a daemonized tool holding the pipe cannot
-    /// delay them).
-    fn run_tool_bounded(
-        tool: &Path,
-        args: &[&str],
-        payload: Option<&[u8]>,
-        capture_stdout: bool,
-        timeout: Duration,
-    ) -> Option<ToolRun> {
-        let deadline = Instant::now() + timeout;
-        let mut child = Command::new(tool)
-            .args(args)
-            .stdin(if payload.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(if capture_stdout {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let (writer_tx, writer_rx) = std::sync::mpsc::channel();
-        match payload {
-            Some(bytes) => {
-                let Some(mut stdin) = child.stdin.take() else {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                };
-                let payload = bytes.to_vec();
-                std::thread::spawn(move || {
-                    let _ = writer_tx.send(stdin.write_all(&payload).is_ok());
-                });
-            }
-            None => {
-                let _ = writer_tx.send(true);
-            }
-        }
-        let reader_rx = if capture_stdout {
-            let Some(mut stdout) = child.stdout.take() else {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            };
-            let (reader_tx, reader_rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                let _ = stdout.read_to_end(&mut bytes);
-                let _ = reader_tx.send(bytes);
-            });
-            Some(reader_rx)
-        } else {
-            None
-        };
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return None;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        };
-        let stdout = match reader_rx {
-            Some(reader_rx) => reader_rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .ok()?,
-            None => Vec::new(),
-        };
-        let stdin_written = writer_rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or(false);
-        Some(ToolRun {
-            status,
-            stdout,
-            stdin_written,
-        })
-    }
+    // PATH lookup and the bounded tool runner live in `crate::proc`:
+    // the monitor probes share both, and a wedged tool must degrade to
+    // the no-tool fallback instead of stalling the caller.
 
     /// Per-spawn budget for payload reads and writes: a healthy tool
     /// answers in milliseconds, so 10 s only ever fires on a wedged
@@ -727,7 +596,7 @@ mod linux_impl {
         payload: &[u8],
         timeout: Duration,
     ) -> bool {
-        run_tool_bounded(tool, args, Some(payload), false, timeout)
+        run_bounded(tool, args, Some(payload), false, timeout)
             .is_some_and(|run| run.stdin_written && run.status.success())
     }
 
@@ -744,8 +613,7 @@ mod linux_impl {
         args: &[&str],
         timeout: Duration,
     ) -> Option<Vec<u8>> {
-        let run = run_tool_bounded(tool, args, None, true, timeout)?;
-        run.status.success().then_some(run.stdout)
+        crate::proc::run_read_bounded(tool, args, timeout)
     }
 
     /// Publishes `payload` under `mime` with the first working tool:
@@ -753,12 +621,12 @@ mod linux_impl {
     /// but fails (wrong session type, no compositor) falls through to
     /// the next one.
     fn write_payload(payload: &[u8], mime: &str) -> bool {
-        if let Some(tool) = find_tool(&["wl-copy"])
+        if let Some(tool) = find_executable(&["wl-copy"])
             && run_write(&tool, &["--type", mime], payload)
         {
             return true;
         }
-        if let Some(tool) = find_tool(&["xclip"])
+        if let Some(tool) = find_executable(&["xclip"])
             && run_write(&tool, &["-selection", "clipboard", "-t", mime], payload)
         {
             return true;
@@ -769,32 +637,52 @@ mod linux_impl {
     /// Reads `mime` with the first tool that yields output:
     /// `wl-paste` (Wayland), else `xclip -o` (X11).
     fn read_payload(mime: &str) -> Option<Vec<u8>> {
-        if let Some(tool) = find_tool(&["wl-paste"])
+        if let Some(tool) = find_executable(&["wl-paste"])
             && let Some(bytes) = run_read(&tool, &["-t", mime])
         {
             return Some(bytes);
         }
-        let tool = find_tool(&["xclip"])?;
+        let tool = find_executable(&["xclip"])?;
         run_read(&tool, &["-o", "-selection", "clipboard", "-t", mime])
     }
 
-    /// The one paste tool a sequence probe talks to: `wl-paste` when
-    /// present, else `xclip`. Unlike the read/write paths there is no
-    /// fall-through to the second tool within one call — the spawn
-    /// budget is two (targets + at most one content read) and a
-    /// failed probe simply reports sequence 0 for that tick, with the
-    /// next tick free to try again.
+    /// Whether the sequence probe should try `xclip` before `wl-paste`:
+    /// an X11 session (`DISPLAY` set, no `WAYLAND_DISPLAY`) can have
+    /// `wl-clipboard` installed but unusable, and preferring it there
+    /// pinned the sequence at 0 forever even though `xclip` worked.
+    /// Pure, so the session mapping is tested on any host.
+    pub(super) fn xclip_first(wayland_display: bool, display: bool) -> bool {
+        display && !wayland_display
+    }
+
+    /// The paste tools a sequence probe may talk to, in preference
+    /// order for the current session. A tool whose targets probe
+    /// *fails* (wrong session type, no compositor) falls through to
+    /// the next one within the same tick, exactly like the read/write
+    /// paths; a tool that answers — even with an empty target list —
+    /// is authoritative and ends the probe.
     enum PasteTool {
         Wayland(PathBuf),
         Xclip(PathBuf),
     }
 
     impl PasteTool {
-        fn find() -> Option<Self> {
-            if let Some(tool) = find_tool(&["wl-paste"]) {
-                return Some(Self::Wayland(tool));
+        fn find_ordered() -> Vec<Self> {
+            let wayland = find_executable(&["wl-paste"]).map(Self::Wayland);
+            let xclip = find_executable(&["xclip"]).map(Self::Xclip);
+            let first_xclip = xclip_first(
+                std::env::var_os("WAYLAND_DISPLAY").is_some(),
+                std::env::var_os("DISPLAY").is_some(),
+            );
+            let mut tools = Vec::with_capacity(2);
+            if first_xclip {
+                tools.extend(xclip);
+                tools.extend(wayland);
+            } else {
+                tools.extend(wayland);
+                tools.extend(xclip);
             }
-            find_tool(&["xclip"]).map(Self::Xclip)
+            tools
         }
 
         fn tool(&self) -> &Path {
@@ -827,17 +715,27 @@ mod linux_impl {
     /// either way — no tool reports a length without serving the
     /// bytes — so the full bytes are hashed, not just measured).
     pub(super) fn clipboard_sequence() -> u32 {
-        let Some(tool) = PasteTool::find() else {
-            return 0;
-        };
-        let Some(target_bytes) =
-            run_read_with_timeout(tool.tool(), tool.targets_args(), SEQUENCE_READ_TIMEOUT)
-        else {
-            return 0;
-        };
+        // First tool (in session preference order) whose targets probe
+        // answers wins; a failed probe falls through to the next tool
+        // in the same tick instead of pinning the sequence at 0 until
+        // the tool disappears from PATH.
+        for tool in PasteTool::find_ordered() {
+            if let Some(sequence) = sequence_with_tool(&tool) {
+                return sequence;
+            }
+        }
+        0
+    }
+
+    /// One tool's sequence probe: `None` when its targets listing
+    /// failed (the caller tries the next tool), `Some(sequence)`
+    /// otherwise — `Some(0)` for an answered-but-empty selection.
+    fn sequence_with_tool(tool: &PasteTool) -> Option<u32> {
+        let target_bytes =
+            run_read_with_timeout(tool.tool(), tool.targets_args(), SEQUENCE_READ_TIMEOUT)?;
         let targets = parse_clipboard_targets(&target_bytes);
         if targets.is_empty() {
-            return 0;
+            return Some(0);
         }
         let offers = |name: &str| {
             targets
@@ -864,8 +762,11 @@ mod linux_impl {
                 &tool.read_args(target),
                 SEQUENCE_READ_TIMEOUT,
             ) {
-                Some(bytes) => sequence_fingerprint(&targets, Some(&bytes), None),
-                None => 0,
+                Some(bytes) => Some(sequence_fingerprint(&targets, Some(&bytes), None)),
+                // The targets listing answered, so this tool is the
+                // session's tool; a failed content read is sequence 0
+                // for the tick, not a reason to try the other tool.
+                None => Some(0),
             };
         }
         if offers("image/png") {
@@ -874,11 +775,11 @@ mod linux_impl {
                 &tool.read_args("image/png"),
                 SEQUENCE_READ_TIMEOUT,
             ) {
-                Some(bytes) => sequence_fingerprint(&targets, None, Some(&bytes)),
-                None => 0,
+                Some(bytes) => Some(sequence_fingerprint(&targets, None, Some(&bytes))),
+                None => Some(0),
             };
         }
-        sequence_fingerprint(&targets, None, None)
+        Some(sequence_fingerprint(&targets, None, None))
     }
 
     /// Publishes `paths` as a `text/uri-list` file list.
@@ -919,7 +820,10 @@ mod linux_impl {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "Win32 clipboard/HGLOBAL calls are confined to this module; each block carries a SAFETY invariant"
+)]
 mod windows_impl {
     use std::path::PathBuf;
 
@@ -939,6 +843,9 @@ mod windows_impl {
 
     impl Drop for ClipboardGuard {
         fn drop(&mut self) {
+            // SAFETY: the guard is constructed only after a successful
+            // `OpenClipboard` and dropped exactly once on the opening
+            // thread, so this pairs that open with its close.
             unsafe {
                 CloseClipboard();
             }
@@ -951,6 +858,9 @@ mod windows_impl {
     /// failed open is retried a few times before giving up.
     fn open_clipboard() -> Option<ClipboardGuard> {
         for attempt in 0..10 {
+            // SAFETY: a null owner window is the documented
+            // no-owner form of `OpenClipboard`; the `ClipboardGuard`
+            // is built only when the returned BOOL is nonzero.
             let ok = unsafe { OpenClipboard(core::ptr::null_mut()) };
             if ok != 0 {
                 return Some(ClipboardGuard);
@@ -971,15 +881,29 @@ mod windows_impl {
             return None;
         }
         let global = handle.cast::<core::ffi::c_void>();
+        // SAFETY: `handle` is non-null (checked above) and is a
+        // borrowed clipboard `HGLOBAL` from `GetClipboardData`; the
+        // caller holds the clipboard open, so the allocation stays
+        // valid and owned by the system for this query.
         let size = unsafe { GlobalSize(global) };
         if size == 0 {
             return None;
         }
+        // SAFETY: same borrowed, clipboard-owned handle as the
+        // `GlobalSize` query above, still under the open clipboard;
+        // the null result is checked before any dereference.
         let ptr = unsafe { GlobalLock(global) };
         if ptr.is_null() {
             return None;
         }
+        // SAFETY: `ptr` is non-null from a successful `GlobalLock` of
+        // an allocation whose size is `size` (from `GlobalSize`); the
+        // slice is copied into an owned `Vec` before the unlock below
+        // and never outlives the lock or the open clipboard.
         let owned = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec();
+        // SAFETY: this `GlobalUnlock` pairs the successful
+        // `GlobalLock` above exactly once, after the copy-out, while
+        // the clipboard is still open.
         unsafe {
             GlobalUnlock(global);
         }
@@ -994,17 +918,32 @@ mod windows_impl {
         if bytes.is_empty() {
             return None;
         }
+        // SAFETY: `bytes` is non-empty (checked above), so the size
+        // is nonzero; `GMEM_MOVEABLE` matches the clipboard's
+        // requirement, and a null result is checked before use.
         let global = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
         if global.is_null() {
             return None;
         }
+        // SAFETY: `global` is the fresh, solely-owned allocation
+        // from `GlobalAlloc` above (non-null, checked), not yet
+        // published to the clipboard; a null lock is checked next.
         let ptr = unsafe { GlobalLock(global) };
         if ptr.is_null() {
+            // SAFETY: lock failure means the fresh allocation was
+            // never published or handed off, so freeing it once here
+            // cannot free clipboard-owned memory.
             unsafe {
                 GlobalFree(global);
             }
             return None;
         }
+        // SAFETY: `bytes.as_ptr()` is valid for `bytes.len()` reads
+        // (it is the caller's live slice) and `ptr` is valid for
+        // `bytes.len()` writes (the locked allocation was sized to
+        // exactly that); the two allocations are distinct, so the
+        // copy cannot overlap, and the unlock pairs the lock above
+        // before ownership is returned to the caller.
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
             GlobalUnlock(global);
@@ -1022,8 +961,16 @@ mod windows_impl {
         let Some(global) = alloc_global(bytes) else {
             return false;
         };
+        // SAFETY: `global` is a fresh owned moveable allocation
+        // from `alloc_global`; the caller holds the clipboard open
+        // (after `EmptyClipboard`). Success transfers ownership to
+        // the system, so the handle is freed below only on the
+        // null-result path where no transfer happened.
         let result = unsafe { SetClipboardData(format, global.cast()) };
         if result.is_null() {
+            // SAFETY: a null `SetClipboardData` result means ownership
+            // was not transferred, so `global` is still solely ours
+            // and is freed exactly once here.
             unsafe {
                 GlobalFree(global);
             }
@@ -1035,12 +982,19 @@ mod windows_impl {
 
     /// Clipboard change counter via `GetClipboardSequenceNumber`.
     pub(super) fn clipboard_sequence() -> u32 {
+        // SAFETY: `GetClipboardSequenceNumber` takes no arguments or
+        // handles and has no caller preconditions; it only reads the
+        // system change counter.
         unsafe { GetClipboardSequenceNumber() }
     }
 
     /// Reads and parses a `CF_HDROP` file list.
     pub(super) fn read_clipboard_files() -> Option<Vec<PathBuf>> {
         let _guard = open_clipboard()?;
+        // SAFETY: `_guard` holds the clipboard open for this whole
+        // read and `CF_HDROP` is a valid format id; the returned
+        // handle is borrowed (never freed here) and `read_global`
+        // copies it out before the guard drops.
         let handle = unsafe { GetClipboardData(u32::from(CF_HDROP)) };
         let bytes = read_global(handle)?;
         let paths = crate::clipboard::parse_hdrop(&bytes);
@@ -1050,6 +1004,9 @@ mod windows_impl {
     /// The registered `"PNG"` clipboard format id, 0 when unavailable.
     fn png_format() -> u32 {
         let format_name: Vec<u16> = "PNG".encode_utf16().chain(core::iter::once(0)).collect();
+        // SAFETY: `format_name` is a NUL-terminated UTF-16 buffer
+        // (`"PNG"` plus a trailing 0) owned by this frame and alive
+        // for the call; the API only reads the name string.
         unsafe { RegisterClipboardFormatW(format_name.as_ptr()) }
     }
 
@@ -1058,6 +1015,9 @@ mod windows_impl {
     pub(super) fn read_clipboard_image_png() -> Option<Vec<u8>> {
         let png_format = png_format();
         let _guard = open_clipboard()?;
+        // SAFETY: `_guard` holds the clipboard open for this whole
+        // read and `CF_DIB` is a valid format id; the borrowed handle
+        // is only read via `read_global` before the guard drops.
         let dib_handle = unsafe { GetClipboardData(u32::from(CF_DIB)) };
         if let Some(bytes) = read_global(dib_handle)
             && let Some(png) = dib_bytes_to_png(&bytes)
@@ -1065,6 +1025,10 @@ mod windows_impl {
             return Some(png);
         }
         if png_format != 0 {
+            // SAFETY: `png_format` is nonzero (checked above; 0 is
+            // the registration-failure sentinel), the clipboard is
+            // held open by `_guard`, and the borrowed handle is only
+            // read via `read_global` before the guard drops.
             let handle = unsafe { GetClipboardData(png_format) };
             let bytes = read_global(handle)?;
             if bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE {
@@ -1104,6 +1068,9 @@ mod windows_impl {
         let Some(_guard) = open_clipboard() else {
             return false;
         };
+        // SAFETY: `_guard` holds the clipboard open, which is
+        // `EmptyClipboard`'s only precondition; it is called before
+        // any allocation is published, so no handle ownership moves.
         if unsafe { EmptyClipboard() } == 0 {
             return false;
         }
@@ -1126,6 +1093,9 @@ mod windows_impl {
         let Some(_guard) = open_clipboard() else {
             return false;
         };
+        // SAFETY: `_guard` holds the clipboard open, which is
+        // `EmptyClipboard`'s only precondition; it is called before
+        // `set_clipboard_data` publishes any allocation below.
         if unsafe { EmptyClipboard() } == 0 {
             return false;
         }
@@ -1141,6 +1111,8 @@ mod windows_impl {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use proptest::prelude::*;
 
     use super::linux_clipboard::{
         build_text_uri_list, fold_sequence_hash, parse_clipboard_targets, parse_text_uri_list,
@@ -1381,6 +1353,28 @@ mod tests {
         assert_eq!(fold_sequence_hash(0x0000_0001_0000_0000), 1);
     }
 
+    /// X11 sessions prefer `xclip` for the sequence probe even when
+    /// `wl-clipboard` is installed; Wayland (or no session at all)
+    /// keeps the `wl-paste` preference.
+    #[cfg(all(target_os = "linux", test))]
+    #[test]
+    fn sequence_probe_prefers_xclip_only_on_x11() {
+        use super::linux_impl::xclip_first;
+        assert!(
+            xclip_first(false, true),
+            "X11-only session tries xclip first"
+        );
+        assert!(!xclip_first(true, true), "Wayland wins when both are set");
+        assert!(
+            !xclip_first(true, false),
+            "Wayland-only keeps wl-paste first"
+        );
+        assert!(
+            !xclip_first(false, false),
+            "no session keeps the wl-paste default"
+        );
+    }
+
     /// Stub `wl-paste`/`wl-copy` scripts that never finish must not hang
     /// the read/write entry points: both are bounded by the injected
     /// timeout. The stubs are invoked by absolute path, so the test needs
@@ -1576,5 +1570,52 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- proptest round-trips ---
+    //
+    // Generator restrictions, verified against the implementations above:
+    // - `text/uri-list`: the parser only accepts `file://` URIs whose part
+    //   after the scheme starts with `/` (or is `localhost/...`), so a
+    //   relative path builds a URI with a non-empty authority and is
+    //   skipped on parse; an empty path builds `file://` and is likewise
+    //   skipped. Paths must therefore be absolute. Trailing/inner spaces
+    //   are fine: they are percent-encoded (`%20`), so the parser's
+    //   `line.trim()` cannot eat them.
+    // - `CF_HDROP`: the wide parser stops at the first empty string (a
+    //   zero unit with an empty accumulator breaks the loop), so an empty
+    //   path truncates the list, and an embedded NUL would split a path.
+    //   Non-empty paths without NUL/control characters round-trip.
+    // Both are satisfied by absolute paths built from non-empty segments
+    // over an alphabet with spaces and non-ASCII characters but no path
+    // separators, newlines or other control characters.
+    fn segment_strategy() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop::sample::select(vec![
+                'a', 'B', '0', ' ', '.', '-', '_', '#', '%', '~', '+', '=', 'é', 'ü', '中', '😀',
+            ]),
+            1..=10,
+        )
+        .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    fn absolute_paths_strategy() -> impl Strategy<Value = Vec<PathBuf>> {
+        prop::collection::vec(
+            prop::collection::vec(segment_strategy(), 1..=3)
+                .prop_map(|segments| PathBuf::from(format!("/{}", segments.join("/")))),
+            0..=3,
+        )
+    }
+
+    proptest! {
+        #[test]
+        fn uri_list_round_trips_absolute_paths(paths in absolute_paths_strategy()) {
+            prop_assert_eq!(parse_text_uri_list(&build_text_uri_list(&paths)), paths);
+        }
+
+        #[test]
+        fn hdrop_round_trips_absolute_paths(paths in absolute_paths_strategy()) {
+            prop_assert_eq!(parse_hdrop(&build_hdrop(&paths)), paths);
+        }
     }
 }

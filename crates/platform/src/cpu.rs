@@ -13,6 +13,8 @@
 
 use std::fmt;
 
+use thiserror::Error;
+
 /// How a VM's QEMU process should be placed on the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AffinityMode {
@@ -25,7 +27,7 @@ pub enum AffinityMode {
 }
 
 /// One sampling of the host's CPU layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuTopology {
     /// Logical processors visible to the process.
     pub logical_cpus: usize,
@@ -131,6 +133,81 @@ impl fmt::Display for AffinityMode {
     }
 }
 
+/// Why one QEMU-process tuning step failed.
+///
+/// [`tune_qemu_process`] runs each step independently and reports failures
+/// as lines in its returned text, so these errors normally surface through
+/// that report (via [`std::fmt::Display`], byte-identical to the strings
+/// the steps used before this type existed) rather than as the function's
+/// own `Err`.
+#[derive(Debug, Error)]
+pub enum TuneError {
+    /// The process could not be opened for tuning.
+    #[cfg(windows)]
+    #[error("OpenProcess({pid}) failed")]
+    OpenProcessFailed {
+        /// Process that could not be opened.
+        pid: u32,
+    },
+    /// Setting the affinity mask failed.
+    #[cfg(windows)]
+    #[error("SetProcessAffinityMask({pid}, 0x{mask:X}) failed")]
+    SetAffinityFailed {
+        /// Process whose affinity was rejected.
+        pid: u32,
+        /// Mask that was rejected (group 0).
+        mask: u64,
+    },
+    /// Disabling EcoQoS power throttling failed.
+    #[cfg(windows)]
+    #[error("SetProcessInformation({pid}, power throttling) failed")]
+    PowerThrottlingFailed {
+        /// Process that stayed throttled.
+        pid: u32,
+    },
+    /// Setting the memory priority failed.
+    #[cfg(windows)]
+    #[error("SetProcessInformation({pid}, memory priority) failed")]
+    MemoryPriorityFailed {
+        /// Process whose priority was rejected.
+        pid: u32,
+    },
+    /// The affinity mask named no CPUs, so `taskset` was never spawned.
+    #[cfg(not(windows))]
+    #[error("empty affinity mask")]
+    EmptyAffinityMask,
+    /// `taskset` could not be spawned.
+    #[cfg(not(windows))]
+    #[error("spawn taskset: {error}")]
+    SpawnTasksetFailed {
+        /// Spawn failure from the `taskset` invocation.
+        #[source]
+        error: std::io::Error,
+    },
+    /// `taskset` ran but exited nonzero with nothing on stderr.
+    #[cfg(not(windows))]
+    #[error("taskset -pac {cpu_list} {pid} exited {status}")]
+    TasksetExited {
+        /// CPU list passed to `taskset -c`.
+        cpu_list: String,
+        /// Process `taskset` was aimed at.
+        pid: u32,
+        /// How `taskset` exited.
+        status: std::process::ExitStatus,
+    },
+    /// `taskset` ran but exited nonzero, reporting the failure on stderr.
+    #[cfg(not(windows))]
+    #[error("taskset -pac {cpu_list} {pid} failed: {detail}")]
+    TasksetFailed {
+        /// CPU list passed to `taskset -c`.
+        cpu_list: String,
+        /// Process `taskset` was aimed at.
+        pid: u32,
+        /// Trimmed stderr from `taskset`.
+        detail: String,
+    },
+}
+
 /// Applies the plan to a running process, then opts it out of Windows power
 /// throttling and raises its memory priority. Each step is independent:
 /// a failure reports it but does not mask the others.
@@ -147,9 +224,10 @@ impl fmt::Display for AffinityMode {
 ///
 /// # Errors
 ///
-/// Returns a joined description when a step fails; `pid` missing or gone is
-/// reported, not panicked on.
-pub fn tune_qemu_process(pid: u32, vcpus: usize) -> Result<String, String> {
+/// Returns [`TuneError`] for a failed tuning step; in practice each step
+/// reports its own failure in the returned lines (see above), so a missing
+/// or dead `pid` is reported, not panicked on.
+pub fn tune_qemu_process(pid: u32, vcpus: usize) -> Result<String, TuneError> {
     let mut lines: Vec<String> = Vec::new();
     let topology = CpuTopology::probe();
     let plan = topology.select_safe_affinity(vcpus);
@@ -194,8 +272,12 @@ pub fn tune_qemu_process(pid: u32, vcpus: usize) -> Result<String, String> {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "Win32 process/topology calls are confined to this module; each block carries a SAFETY invariant"
+)]
 mod windows_impl {
+    use super::TuneError;
     use crate::CpuTopology;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::SystemInformation::{
@@ -223,28 +305,35 @@ mod windows_impl {
     }
 
     /// Opens a process for tuning and returns the handle.
-    fn open_tune_handle(pid: u32) -> Result<HANDLE, String> {
+    fn open_tune_handle(pid: u32) -> Result<HANDLE, TuneError> {
+        // SAFETY: `PROCESS_SET_INFORMATION` with inherit=0 is a valid
+        // request; the kernel validates `pid` and the null result is
+        // checked before the handle is returned. On success the
+        // caller owns the handle and closes it exactly once.
         unsafe {
             let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
             if handle.is_null() {
-                return Err(format!("OpenProcess({pid}) failed"));
+                return Err(TuneError::OpenProcessFailed { pid });
             }
             Ok(handle)
         }
     }
 
     /// Sets the process affinity mask (group 0).
-    pub(super) fn set_process_affinity(pid: u32, mask: u64) -> Result<(), String> {
+    pub(super) fn set_process_affinity(pid: u32, mask: u64) -> Result<(), TuneError> {
+        // SAFETY: `handle` is a fresh owned handle from
+        // `open_tune_handle` (or an error return); `CloseHandle`
+        // pairs it exactly once after the single affinity call.
         unsafe {
             let handle = open_tune_handle(pid)?;
-            #[allow(
+            #[expect(
                 clippy::cast_possible_truncation,
-                reason = "affinity masks are limited to the first 64 logical CPUs"
+                reason = "mask is the group-0 KAFFINITY over at most 64 logical CPUs; SetProcessAffinityMask takes the pointer-sized DWORD_PTR"
             )]
             let ok = SetProcessAffinityMask(handle, mask as usize);
             CloseHandle(handle);
             if ok == 0 {
-                return Err(format!("SetProcessAffinityMask({pid}, 0x{mask:X}) failed"));
+                return Err(TuneError::SetAffinityFailed { pid, mask });
             }
         }
         Ok(())
@@ -252,7 +341,13 @@ mod windows_impl {
 
     /// Opts the process out of EcoQoS execution-speed throttling so the
     /// scheduler does not park unfocused QEMU threads on E/LP-E cores.
-    pub(super) fn disable_eco_qos(pid: u32) -> Result<(), String> {
+    pub(super) fn disable_eco_qos(pid: u32) -> Result<(), TuneError> {
+        // SAFETY: `handle` is fresh and owned as in
+        // `set_process_affinity`; `state` is a stack-local `#[repr(C)]`
+        // value alive for the call and the size passed is exactly
+        // `size_of::<ProcessPowerThrottlingState>()`, so the kernel
+        // reads only that initialized struct. The handle is closed
+        // exactly once after the call.
         unsafe {
             let handle = open_tune_handle(pid)?;
             let state = ProcessPowerThrottlingState {
@@ -264,20 +359,24 @@ mod windows_impl {
                 handle,
                 PROCESS_POWER_THROTTLING_CLASS,
                 &state as *const _ as *const core::ffi::c_void,
-                core::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+                u32::try_from(core::mem::size_of::<ProcessPowerThrottlingState>()).unwrap_or(0),
             );
             CloseHandle(handle);
             if ok == 0 {
-                return Err(format!(
-                    "SetProcessInformation({pid}, power throttling) failed"
-                ));
+                return Err(TuneError::PowerThrottlingFailed { pid });
             }
         }
         Ok(())
     }
 
     /// Raises the process memory priority (5 = below high, above normal).
-    pub(super) fn set_memory_priority(pid: u32, priority: u32) -> Result<(), String> {
+    pub(super) fn set_memory_priority(pid: u32, priority: u32) -> Result<(), TuneError> {
+        // SAFETY: `handle` is fresh and owned as in
+        // `set_process_affinity`; `info` is a stack-local `#[repr(C)]`
+        // value alive for the call and the size passed is exactly
+        // `size_of::<ProcessMemoryPriorityInformation>()`, so the
+        // kernel reads only that initialized struct. The handle is
+        // closed exactly once after the call.
         unsafe {
             let handle = open_tune_handle(pid)?;
             let info = ProcessMemoryPriorityInformation {
@@ -287,13 +386,12 @@ mod windows_impl {
                 handle,
                 PROCESS_MEMORY_PRIORITY_CLASS,
                 &info as *const _ as *const core::ffi::c_void,
-                core::mem::size_of::<ProcessMemoryPriorityInformation>() as u32,
+                u32::try_from(core::mem::size_of::<ProcessMemoryPriorityInformation>())
+                    .unwrap_or(0),
             );
             CloseHandle(handle);
             if ok == 0 {
-                return Err(format!(
-                    "SetProcessInformation({pid}, memory priority) failed"
-                ));
+                return Err(TuneError::MemoryPriorityFailed { pid });
             }
         }
         Ok(())
@@ -309,6 +407,10 @@ mod windows_impl {
         const RELATION_PROCESSOR_CORE: i32 = 0;
         // First call asks for the buffer size.
         let mut needed: u32 = 0;
+        // SAFETY: a null buffer with `&mut needed` is the documented
+        // size-query form: the kernel writes only the required byte
+        // count into the valid stack `u32` and reports failure via
+        // the return code checked below.
         let rc = unsafe {
             GetLogicalProcessorInformationEx(
                 RELATION_PROCESSOR_CORE,
@@ -320,6 +422,12 @@ mod windows_impl {
             return CpuTopology::homogeneous_fallback();
         }
         let mut buffer = vec![0u8; needed as usize];
+        // SAFETY: `buffer` has `needed` bytes (as reported by the
+        // size query above and still held in `needed` on entry), so
+        // its pointer is valid for the kernel to write that many
+        // bytes for the call's duration; on failure the kernel
+        // writes at most the buffer size and updates `needed`,
+        // which is checked below before any parsing.
         let rc = unsafe {
             GetLogicalProcessorInformationEx(
                 RELATION_PROCESSOR_CORE,
@@ -403,7 +511,7 @@ fn probe_unix() -> CpuTopology {
 }
 
 /// One logical CPU's sysfs readings (Linux probe input).
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 struct LinuxCpuReading {
     /// Logical CPU index (`cpuN`); also its bit position in the masks.
     index: usize,
@@ -419,7 +527,7 @@ struct LinuxCpuReading {
 /// Enumerates `cpu[0-9]+` directories under a sysfs CPU root and buckets
 /// them into a topology. A missing/unreadable root yields the homogeneous
 /// fallback, exactly like the Windows probe's failure path.
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 fn probe_unix_from_sysfs_root(root: &std::path::Path) -> CpuTopology {
     let Ok(entries) = std::fs::read_dir(root) else {
         return CpuTopology::homogeneous_fallback();
@@ -442,7 +550,7 @@ fn probe_unix_from_sysfs_root(root: &std::path::Path) -> CpuTopology {
 /// Parses the `cpuN` suffix of a sysfs CPU directory name. Anything that
 /// is not exactly `cpu` followed by decimal digits (`cpufreq`, `cpuidle`,
 /// `cpuhp`, …) is not a logical CPU.
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 fn linux_cpu_index(name: &str) -> Option<usize> {
     let digits = name.strip_prefix("cpu")?;
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -455,7 +563,7 @@ fn linux_cpu_index(name: &str) -> Option<usize> {
 /// maximum frequency from `cpufreq/`. Every file is best-effort — a
 /// missing file (a VM without cpufreq, a container without topology)
 /// leaves that reading `None` instead of failing the probe.
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 fn read_linux_cpu_reading(dir: &std::path::Path, index: usize) -> LinuxCpuReading {
     let read_trimmed = |relative: &str| {
         std::fs::read_to_string(dir.join(relative))
@@ -489,7 +597,7 @@ fn read_linux_cpu_reading(dir: &std::path::Path, index: usize) -> LinuxCpuReadin
 /// whose frequency is unreadable (its tier cannot be known, so claiming
 /// a hybrid split would be a guess). All cpus then count as P-tier for
 /// the physical-core total, matching the single-tier Windows outcome.
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 fn linux_topology_from_readings(readings: &[LinuxCpuReading]) -> CpuTopology {
     if readings.is_empty() {
         return CpuTopology::homogeneous_fallback();
@@ -573,7 +681,7 @@ fn linux_topology_from_readings(readings: &[LinuxCpuReading]) -> CpuTopology {
 }
 
 /// Renders a `u64` affinity mask as a `taskset -c` cpu-list (`0,1,3`).
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 fn mask_cpu_list(mask: u64) -> String {
     (0..64u32)
         .filter(|cpu| mask & (1u64 << cpu) != 0)
@@ -592,27 +700,33 @@ fn mask_cpu_list(mask: u64) -> String {
 /// this module spawns nothing on Windows, where the Win32 arm needs no
 /// subprocess.
 #[cfg(not(windows))]
-fn apply_affinity_taskset(pid: u32, mask: u64) -> Result<(), String> {
+fn apply_affinity_taskset(pid: u32, mask: u64) -> Result<(), TuneError> {
     let cpu_list = mask_cpu_list(mask);
     if cpu_list.is_empty() {
-        return Err(String::from("empty affinity mask"));
+        return Err(TuneError::EmptyAffinityMask);
     }
     let output = std::process::Command::new("taskset")
         .args(["-pac", &cpu_list, &pid.to_string()])
         .output()
-        .map_err(|error| format!("spawn taskset: {error}"))?;
+        .map_err(|error| TuneError::SpawnTasksetFailed { error })?;
     if output.status.success() {
         return Ok(());
     }
+    let status = output.status;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = stderr.trim();
     if detail.is_empty() {
-        Err(format!(
-            "taskset -pac {cpu_list} {pid} exited {}",
-            output.status
-        ))
+        Err(TuneError::TasksetExited {
+            cpu_list,
+            pid,
+            status,
+        })
     } else {
-        Err(format!("taskset -pac {cpu_list} {pid} failed: {detail}"))
+        Err(TuneError::TasksetFailed {
+            cpu_list,
+            pid,
+            detail: detail.to_owned(),
+        })
     }
 }
 
@@ -811,11 +925,82 @@ mod tests {
         assert!(report.contains("scheduler-managed"), "{report}");
     }
 
+    /// The typed step errors must render byte-identically to the `format!`
+    /// strings the helpers returned before [`super::TuneError`] existed:
+    /// `tune_qemu_process` reports them as lines and the UI shows them.
+    #[test]
+    fn tune_error_display_preserves_step_messages() {
+        #[cfg(windows)]
+        {
+            use super::TuneError;
+            assert_eq!(
+                TuneError::OpenProcessFailed { pid: 42 }.to_string(),
+                "OpenProcess(42) failed"
+            );
+            assert_eq!(
+                TuneError::SetAffinityFailed {
+                    pid: 42,
+                    mask: 0xFF
+                }
+                .to_string(),
+                "SetProcessAffinityMask(42, 0xFF) failed"
+            );
+            assert_eq!(
+                TuneError::PowerThrottlingFailed { pid: 42 }.to_string(),
+                "SetProcessInformation(42, power throttling) failed"
+            );
+            assert_eq!(
+                TuneError::MemoryPriorityFailed { pid: 42 }.to_string(),
+                "SetProcessInformation(42, memory priority) failed"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            use super::TuneError;
+            assert_eq!(
+                TuneError::EmptyAffinityMask.to_string(),
+                "empty affinity mask"
+            );
+            let spawn = TuneError::SpawnTasksetFailed {
+                error: std::io::Error::new(std::io::ErrorKind::NotFound, "no taskset"),
+            };
+            assert_eq!(spawn.to_string(), "spawn taskset: no taskset");
+            assert!(std::error::Error::source(&spawn).is_some());
+            assert_eq!(
+                TuneError::TasksetFailed {
+                    cpu_list: String::from("0,1"),
+                    pid: 42,
+                    detail: String::from("bogus"),
+                }
+                .to_string(),
+                "taskset -pac 0,1 42 failed: bogus"
+            );
+        }
+    }
+
+    /// Unix-only companion: an `ExitStatus` can only be built by running a
+    /// command there, so the exited-`taskset` wording is locked here.
+    #[cfg(unix)]
+    #[test]
+    fn tune_error_taskset_exited_message_preserved() {
+        let status = std::process::Command::new("sh")
+            .args(["-c", "exit 3"])
+            .status()
+            .expect("sh exit status");
+        assert_eq!(
+            super::TuneError::TasksetExited {
+                cpu_list: String::from("0,1"),
+                pid: 42,
+                status,
+            }
+            .to_string(),
+            "taskset -pac 0,1 42 exited exit status: 3"
+        );
+    }
+
     /// `(index, package_id, core_id, max_freq_khz)` for one fake CPU.
-    #[cfg(not(windows))]
     type FakeCpuSpec = (usize, Option<i64>, Option<i64>, Option<u64>);
 
-    #[cfg(not(windows))]
     fn fake_sysfs_tree(tag: &str, cpus: &[FakeCpuSpec]) -> std::path::PathBuf {
         // No tempfile dev-dependency in this crate, so the fixture tree
         // is built by hand under the shared temp dir (the monitors
@@ -846,7 +1031,6 @@ mod tests {
         root
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn linux_two_tier_sysfs_buckets_p_and_e_cores() {
         // 2 physical P-cores (SMT pairs cpu0/1 and cpu2/3) at 5 GHz and
@@ -879,7 +1063,6 @@ mod tests {
         assert_eq!(topology.select_safe_affinity(4).mode, AffinityMode::All);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn linux_three_tier_sysfs_buckets_lpe_cores() {
         // The two-tier layout plus 2 LP-E cores at 1.5 GHz: the lowest
@@ -918,7 +1101,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn linux_homogeneous_and_hybridless_sysfs_stays_all_p() {
         // One distinct frequency (and non-CPU sysfs entries that must be
@@ -947,7 +1129,6 @@ mod tests {
         assert_eq!(topology.select_safe_affinity(2).mode, AffinityMode::All);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn linux_sysfs_without_cpufreq_derives_homogeneous() {
         // The WSL/VM shape: topology files exist, `cpufreq/` does not.
@@ -971,7 +1152,6 @@ mod tests {
         assert_eq!(topology.non_lpe_mask, None);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn linux_partial_cpufreq_is_homogeneous_not_guessed() {
         // Two readable tiers but cpu4's frequency is unreadable: its
@@ -995,7 +1175,6 @@ mod tests {
         assert_eq!(topology.non_lpe_mask, None);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn linux_missing_sysfs_root_is_the_homogeneous_fallback() {
         let missing = std::env::temp_dir().join("reims-platform-no-such-cpu-tree");
@@ -1005,7 +1184,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn taskset_cpu_list_renders_mask_bits() {
         assert_eq!(super::mask_cpu_list(0b1011), "0,1,3");

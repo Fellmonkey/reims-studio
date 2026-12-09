@@ -17,7 +17,7 @@
 //!         virtualization_enabled: Some(true),
 //!         hyperv_hypervisor_enabled: true,
 //!         whpx: WhpxState::Active,
-//!         color_depth: 32,
+//!         color_depth: Some(32),
 //!         elevated: false,
 //!         cpu_vendor: CpuVendor::Intel,
 //!         desktop_session: true,
@@ -204,8 +204,10 @@ pub struct HostInput {
     pub hyperv_hypervisor_enabled: bool,
     /// WHPX capability state on Windows.
     pub whpx: WhpxState,
-    /// Host color depth in bits per pixel.
-    pub color_depth: u32,
+    /// Host color depth in bits per pixel. `None` when no probe could
+    /// read it (e.g. a Wayland session without `xdpyinfo`): the Doctor
+    /// then warns "unknown" instead of inventing a passing depth.
+    pub color_depth: Option<u32>,
     /// Whether the launcher runs elevated.
     pub elevated: bool,
     /// CPU vendor of the host.
@@ -445,7 +447,7 @@ impl PreflightDoctor {
         PreflightReport {
             findings: context.findings,
             disable_video_decode: context.disable_video_decode,
-            allow_wgpu: input.host.color_depth >= 24,
+            allow_wgpu: input.host.color_depth.is_some_and(|depth| depth >= 24),
             gpu_selection: context.gpu_selection,
         }
     }
@@ -492,7 +494,7 @@ fn virtualization_rule(input: &PreflightInput, context: &mut CheckContext) {
 /// process to the safe cores, so the Doctor only reports the topology.
 fn hybrid_cpu_rule(input: &PreflightInput, context: &mut CheckContext) {
     let topology = match &input.host.hybrid_cpu {
-        Some(topology) => topology.clone(),
+        Some(topology) => *topology,
         None => CpuTopology::probe(),
     };
     if !topology.has_hybrid {
@@ -560,6 +562,7 @@ fn whpx_reset_rule(input: &PreflightInput, context: &mut CheckContext) {
 fn probe_whpx_reset_partition() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     unsafe {
+        // SAFETY: the module is never freed, and the proc address is only checked for presence (never called), so it stays valid for the probe's use.
         let module = LoadLibraryW(windows_sys::core::w!("WinHvPlatform.dll"));
         if module.is_null() {
             return true;
@@ -755,7 +758,9 @@ fn filesystem_check(label: &str) -> Finding {
             "exFAT needs periodic Compact QCOW2 to reclaim space.",
             Vec::new(),
         ),
-        "NTFS" | "EXT4" | "APFS" | "BTRFS" | "XFS" | "ZFS" | "F2FS" => {
+        // NTFS3 (in-kernel) and FUSEBLK (ntfs-3g) are the Linux fstypes for
+        // the shared NTFS portable folder, so they pass like NTFS itself.
+        "NTFS" | "NTFS3" | "FUSEBLK" | "EXT4" | "APFS" | "BTRFS" | "XFS" | "ZFS" | "F2FS" => {
             Finding::new("filesystem", Level::Ok, "Filesystem is supported.")
         }
         other => Finding::keyed(
@@ -813,14 +818,25 @@ fn whpx_check(state: WhpxState) -> Finding {
     }
 }
 
-fn color_depth_findings(depth: u32) -> (Finding, Option<Finding>) {
-    if depth >= 24 {
-        (
+fn color_depth_findings(depth: Option<u32>) -> (Finding, Option<Finding>) {
+    match depth {
+        None => (
+            Finding::new(
+                "color_depth",
+                Level::Warning,
+                "Color depth unknown: no probe could read the display depth.",
+            ),
+            Some(Finding::new(
+                "wgpu",
+                Level::Warning,
+                "wgpu availability is unverified without a color-depth reading.",
+            )),
+        ),
+        Some(depth) if depth >= 24 => (
             Finding::new("color_depth", Level::Ok, "Color depth allows wgpu."),
             None,
-        )
-    } else {
-        (
+        ),
+        Some(_) => (
             Finding::new(
                 "color_depth",
                 Level::Warning,
@@ -831,7 +847,7 @@ fn color_depth_findings(depth: u32) -> (Finding, Option<Finding>) {
                 Level::Warning,
                 "The UI stays on tiny-skia at 16-bit color depth.",
             )),
-        )
+        ),
     }
 }
 
@@ -1090,7 +1106,7 @@ mod tests {
                 virtualization_enabled: Some(true),
                 hyperv_hypervisor_enabled: true,
                 whpx: WhpxState::Active,
-                color_depth: 32,
+                color_depth: Some(32),
                 elevated: false,
                 cpu_vendor: CpuVendor::Amd,
                 desktop_session: true,
@@ -1163,7 +1179,12 @@ mod tests {
         // Linux hosts commonly run on filesystems beyond ext4; each is a
         // first-class Ok (case-insensitive, like the entries above), and
         // only a genuinely unknown label stays a warning.
-        for filesystem in ["btrfs", "BTRFS", "xfs", "XFS", "zfs", "ZFS", "f2fs", "F2FS"] {
+        for filesystem in [
+            "btrfs", "BTRFS", "xfs", "XFS", "zfs", "ZFS", "f2fs", "F2FS",
+            // Linux fstypes for the shared NTFS portable folder: the
+            // in-kernel ntfs3 driver and ntfs-3g over FUSE (fuseblk).
+            "ntfs3", "NTFS3", "fuseblk", "FUSEBLK",
+        ] {
             // `input` here is the test's local binding, so clone it and
             // switch the OS instead of calling the helper again.
             let mut linux = input.clone();
@@ -1206,10 +1227,36 @@ mod tests {
     #[test]
     fn sixteen_bit_depth_keeps_tiny_skia() {
         let mut input = input(HostOs::Windows);
-        input.host.color_depth = 16;
+        input.host.color_depth = Some(16);
         let report = PreflightDoctor.check(&input);
         assert!(!report.allow_wgpu);
         assert!(report.findings.iter().any(|f| f.code == "wgpu"));
+    }
+
+    #[test]
+    fn linux_ntfs_fstypes_are_supported_filesystems() {
+        // ntfs3 is the in-kernel driver and fuseblk is ntfs-3g over FUSE;
+        // both are how the shared NTFS portable folder appears on Linux.
+        assert_eq!(super::filesystem_check("ntfs3").level, Level::Ok);
+        assert_eq!(super::filesystem_check("fuseblk").level, Level::Ok);
+    }
+
+    /// An unreadable depth is unknown, not a 32-bit pass: it warns and
+    /// holds wgpu back until a probe can read the display again.
+    #[test]
+    fn unknown_color_depth_warns_and_holds_wgpu() {
+        let (depth_finding, wgpu_finding) = super::color_depth_findings(None);
+        assert_eq!(depth_finding.code, "color_depth");
+        assert_eq!(depth_finding.level, Level::Warning);
+        let wgpu = wgpu_finding.expect("unknown depth must hold wgpu back");
+        assert_eq!(wgpu.code, "wgpu");
+        assert_eq!(wgpu.level, Level::Warning);
+
+        let mut input = input(HostOs::Windows);
+        input.host.color_depth = None;
+        let report = PreflightDoctor.check(&input);
+        assert!(!report.allow_wgpu);
+        assert_eq!(level_of(&report, "color_depth"), Some(Level::Warning));
     }
 
     #[test]
@@ -1529,7 +1576,7 @@ mod tests {
                 virtualization_enabled: Some(true),
                 hyperv_hypervisor_enabled: true,
                 whpx: WhpxState::Active,
-                color_depth: 32,
+                color_depth: Some(32),
                 elevated: false,
                 cpu_vendor: CpuVendor::Amd,
                 desktop_session: true,

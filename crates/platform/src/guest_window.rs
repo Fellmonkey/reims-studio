@@ -17,7 +17,10 @@
 //! `GetGeometry`; borderless mode sets the `_MOTIF_WM_HINTS`
 //! decorations hint — the portable client-set message that
 //! Mutter/KWin/Metacity honour, though the effect is still the
-//! window manager's to apply; aspect-resizing issues
+//! window manager's to apply — and, when the root geometry is
+//! readable, moves the window onto the full root rectangle via
+//! `ConfigureWindow` (restoring hints and geometry on "off"),
+//! mirroring the Windows monitor-fill; aspect-resizing issues
 //! `ConfigureWindow`. Every operation opens a fresh X11 connection
 //! (honouring `$DISPLAY`), uses it, and drops it, so the handle stays
 //! an opaque integer like Windows' `HWND` and no connection state is
@@ -64,13 +67,14 @@ impl GuestWindowHandle {
 /// Finds the largest visible guest window owned by `pid`.
 ///
 /// A window qualifies when it is visible, belongs to `pid`, and has a
-/// non-zero client area. On Linux/X11 the first `_NET_CLIENT_LIST`
-/// window whose `_NET_WM_PID` matches wins (the fast path under any
-/// window manager); when that list is absent or has no match (bare
+/// non-zero client area. On Linux/X11 the largest visible
+/// `_NET_CLIENT_LIST` window whose `_NET_WM_PID` matches wins (the
+/// fast path under any window manager, mirroring Windows); when that
+/// list is absent, has no match, or has no visible match (bare
 /// Xvfb/WSLg without a window manager), a bounded walk of the X tree
 /// looks for mapped top-level windows owned by `pid` and picks the
-/// largest visible one, mirroring the Windows strategy (see the module
-/// docs). Returns `None` for `pid == 0`, when no window qualifies,
+/// largest visible one (see the module docs). Returns `None` for
+/// `pid == 0`, when no window qualifies,
 /// when no X11 display is reachable on Linux, and on platforms
 /// without an implementation — guessing a handle from the pid would
 /// be worse than `None`, because callers would cache and act on a
@@ -94,8 +98,9 @@ pub fn find_guest_window(pid: u32) -> Option<GuestWindowHandle> {
 /// Forgets any style/placement saved for `handle` by
 /// [`set_borderless`], when present. Idempotent and never panics, for
 /// unknown and null handles included. On Linux/X11 this drops the
-/// original `_MOTIF_WM_HINTS` saved on the first borderless "on", so a
-/// later "off" falls back to the generic decorated hint instead of
+/// original `_MOTIF_WM_HINTS` and geometry saved on the first
+/// borderless "on", so a later "off" falls back to the generic
+/// decorated hint (and leaves the geometry alone) instead of
 /// restoring a stale value. Callers that drop a cached window handle
 /// for a dead or restarted guest use this so a stale entry cannot leak
 /// (or be restored onto a recycled window id) later.
@@ -123,9 +128,13 @@ pub fn forget_saved_window_style(handle: &GuestWindowHandle) {
 /// moves the window onto the full rectangle of its nearest monitor.
 /// Turning it off restores the saved style and placement. On
 /// Linux/X11 the first "on" saves the window's original
-/// `_MOTIF_WM_HINTS` property and "off" restores it byte for byte (or
-/// removes it again when the window had none); a window with nothing
-/// saved gets the generic `MWM_DECOR_ALL` decorated hint instead. The
+/// `_MOTIF_WM_HINTS` property and `GetGeometry` rectangle and moves
+/// the window to `(0, 0)` at the root window's size; "off" restores
+/// the hints byte for byte (or removes them again when the window
+/// had none) and the saved geometry. When a geometry read fails the
+/// Linux path degrades to hints-only (best effort); a window with
+/// nothing saved gets the generic `MWM_DECOR_ALL` decorated hint
+/// instead. The
 /// borderless hint itself is 0 decorations; whether the window manager
 /// honours it is WM-dependent (see the module docs). Returns `false`
 /// on any failure, for a null handle, when there is nothing saved to
@@ -313,6 +322,30 @@ fn select_largest(candidates: &[(u32, u64)]) -> Option<u32> {
     best.map(|(window, _)| window)
 }
 
+/// Picks the largest visible window for `pid` from Windows-enumeration
+/// candidates `(hwnd, pid, visible, area)`, mirroring [`select_largest`]
+/// semantics: candidates owned by another pid, invisible candidates and
+/// non-positive areas are skipped, the largest remaining area wins, and
+/// ties keep the first candidate. `pid == 0` never matches. Pure so the
+/// `EnumWindows` selection in `windows_impl` is testable without a
+/// desktop.
+#[cfg(any(windows, test))]
+fn select_largest_visible_for_pid(candidates: &[(u64, u32, bool, i64)], pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let mut best: Option<(u64, i64)> = None;
+    for &(hwnd, owner, visible, area) in candidates {
+        if owner != pid || !visible || area <= 0 {
+            continue;
+        }
+        if best.is_none_or(|(_, best_area)| area > best_area) {
+            best = Some((hwnd, area));
+        }
+    }
+    best.map(|(hwnd, _)| hwnd)
+}
+
 /// Picks the first `(window_id, owner_pid)` candidate whose owner is
 /// `pid`. Candidates without a readable pid (`None`) never match.
 /// Pure so the X11 client-list scan in `linux_impl` is testable
@@ -355,7 +388,7 @@ mod windows_impl {
     };
     use windows_sys::core::BOOL;
 
-    use crate::guest_window::GuestWindowHandle;
+    use crate::guest_window::{GuestWindowHandle, select_largest_visible_for_pid};
 
     /// Style and placement saved when borderless mode is turned on.
     #[derive(Clone, Copy)]
@@ -419,9 +452,15 @@ mod windows_impl {
             return None;
         }
         struct Search {
-            pid: u32,
-            best: Option<(HWND, u64)>,
+            candidates: Vec<(u64, u32, bool, i64)>,
         }
+        // SAFETY: `visit` is only ever passed to `EnumWindows` below,
+        // which invokes it synchronously on this thread with the LPARAM
+        // supplied there while the `Search` it names is alive; the cast
+        // back to `*mut Search` therefore points at a live struct for
+        // the whole enumeration, and `hwnd` is a valid top-level window
+        // handle for the duration of the callback. The callback never
+        // stores the pointer beyond the call.
         unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
             if hwnd.is_null() || data == 0 {
                 return 1;
@@ -430,45 +469,42 @@ mod windows_impl {
             if search.is_null() {
                 return 1;
             }
+            // SAFETY: per the contract above, `search` points at the
+            // live `Search` owned by `find_guest_window` for the whole
+            // `EnumWindows` call and is exclusively borrowed by this
+            // callback, so the push cannot race or alias; `hwnd` is a
+            // valid window supplied by the OS for this callback.
             unsafe {
-                if IsWindowVisible(hwnd) == 0 {
-                    return 1;
-                }
+                let visible = IsWindowVisible(hwnd) != 0;
                 let mut owner: u32 = 0;
                 GetWindowThreadProcessId(hwnd, &mut owner);
-                if owner != (*search).pid {
-                    return 1;
-                }
+                let mut area: i64 = 0;
                 let mut client = RECT::default();
-                if GetClientRect(hwnd, &mut client) == 0 {
-                    return 1;
+                if GetClientRect(hwnd, &mut client) != 0 {
+                    let width = i64::from(client.right.saturating_sub(client.left));
+                    let height = i64::from(client.bottom.saturating_sub(client.top));
+                    if width > 0 && height > 0 {
+                        area = width * height;
+                    }
                 }
-                let width = i64::from(client.right.saturating_sub(client.left));
-                let height = i64::from(client.bottom.saturating_sub(client.top));
-                if width <= 0 || height <= 0 {
-                    return 1;
-                }
-                #[allow(
-                    clippy::cast_possible_wrap,
-                    clippy::cast_sign_loss,
-                    reason = "both spans are positive checked i64 values"
-                )]
-                let area = (width * height) as u64;
-                let best = (*search).best;
-                if best.is_none_or(|(_, best_area)| area > best_area) {
-                    (*search).best = Some((hwnd, area));
-                }
+                let raw = u64::try_from(hwnd as usize).unwrap_or(0);
+                (*search).candidates.push((raw, owner, visible, area));
             }
             1
         }
-        let mut search = Search { pid, best: None };
+        let mut search = Search {
+            candidates: Vec::new(),
+        };
+        // SAFETY: `search` lives on this stack frame until after
+        // `EnumWindows` returns, and the callback only dereferences
+        // the pointer synchronously during the call (see `visit`).
         let ok = unsafe { EnumWindows(Some(visit), (&mut search as *mut Search) as LPARAM) };
         if ok == 0 {
             return None;
         }
-        search
-            .best
-            .map(|(hwnd, _)| GuestWindowHandle::from_raw(hwnd as usize))
+        let raw = select_largest_visible_for_pid(&search.candidates, pid)?;
+        let raw_usize = usize::try_from(raw).ok()?;
+        Some(GuestWindowHandle::from_raw(raw_usize))
     }
 
     /// Turns borderless mode on or off; see the public wrapper.
@@ -479,6 +515,9 @@ mod windows_impl {
         // Prune-on-use: an entry saved for a window that has since been
         // destroyed is stale (and its HWND value may be recycled), so
         // drop it before doing anything else with this handle.
+        // SAFETY: `handle` was checked non-null above, and `IsWindow`
+        // only queries the value (returning 0 for an invalid handle),
+        // so the probe cannot cause UB.
         if has_saved(handle.0) && unsafe { IsWindow(handle.0 as HWND) } == 0 {
             forget_saved(handle.0);
         }
@@ -497,9 +536,15 @@ mod windows_impl {
             length: u32::try_from(core::mem::size_of::<WINDOWPLACEMENT>()).unwrap_or(0),
             ..Default::default()
         };
+        // SAFETY: `hwnd` comes from a non-null handle (checked by the
+        // caller); `placement` is a valid `WINDOWPLACEMENT` with its
+        // `length` field set before the call, as the API requires.
         if unsafe { GetWindowPlacement(hwnd, &mut placement) } == 0 {
             return false;
         }
+        // SAFETY: `hwnd` is the same validated non-null handle;
+        // `MONITOR_DEFAULTTONEAREST` covers every window, and the
+        // (possibly null) result is checked below before use.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         if monitor.is_null() {
             return false;
@@ -508,6 +553,9 @@ mod windows_impl {
             cbSize: u32::try_from(core::mem::size_of::<MONITORINFO>()).unwrap_or(0),
             ..Default::default()
         };
+        // SAFETY: `monitor` was checked non-null just above; `info`
+        // is a valid `MONITORINFO` with `cbSize` set to its size
+        // before the call, as the API requires.
         if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
             return false;
         }
@@ -518,10 +566,13 @@ mod windows_impl {
         ) else {
             return false;
         };
+        // SAFETY: `hwnd` is the validated non-null handle; reading
+        // `GWL_STYLE` from an existing window needs no other pointer.
         let style_raw = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
-        #[allow(
+        #[expect(
+            clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "window styles are unsigned bit masks stored in a signed long"
+            reason = "GWL_STYLE is a 32-bit DWORD mask returned in LONG_PTR; its low 32 bits are the window style"
         )]
         let style = style_raw as u32;
         let saved = SavedState {
@@ -553,11 +604,20 @@ mod windows_impl {
             }
         }
         let stripped = style & !(WS_CAPTION | WS_THICKFRAME);
-        #[allow(
-            clippy::cast_sign_loss,
-            reason = "applying the unsigned style mask back through the signed-long API"
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "stripped is the 32-bit GWL_STYLE DWORD read above; SetWindowLongPtrW consumes its low 32 bits through LONG_PTR"
         )]
+        // SAFETY: `hwnd` is validated; the new style is the current
+        // style read above with the caption/frame bits cleared. The
+        // result is intentionally unchecked (best effort): the
+        // `SetWindowPos` below decides success, and a failure there
+        // rolls the style back.
         let _ = unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, stripped as isize) };
+        // SAFETY: `hwnd` is validated; the rectangle is the checked
+        // monitor rect (positive spans above, sizes clamped via
+        // `try_from`), and a null insert-after handle is valid with
+        // `SWP_FRAMECHANGED`.
         let moved = unsafe {
             SetWindowPos(
                 hwnd,
@@ -572,6 +632,12 @@ mod windows_impl {
         if moved == 0 {
             // Best effort: put the frame back so the window is not left
             // caption-less but unpositioned.
+            // SAFETY: `hwnd` is validated; restores the exact style
+            // read above before the move was attempted.
+            #[expect(
+                clippy::cast_possible_wrap,
+                reason = "style is the 32-bit GWL_STYLE DWORD read above; SetWindowLongPtrW consumes its low 32 bits through LONG_PTR"
+            )]
             let _ = unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize) };
             return false;
         }
@@ -590,6 +656,14 @@ mod windows_impl {
         let Some(saved) = saved else {
             return false;
         };
+        // SAFETY: the caller (`set_borderless`) rejected null handles,
+        // and `saved.style` is the style saved for this window when
+        // borderless was turned on. Unchecked best effort: the
+        // placement restore below decides success.
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "saved.style is the 32-bit GWL_STYLE DWORD saved when borderless was turned on"
+        )]
         let _ = unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, saved.style as isize) };
         let placement = WINDOWPLACEMENT {
             length: u32::try_from(core::mem::size_of::<WINDOWPLACEMENT>()).unwrap_or(0),
@@ -599,6 +673,9 @@ mod windows_impl {
             ptMaxPosition: saved.max_position,
             rcNormalPosition: saved.normal_position,
         };
+        // SAFETY: `hwnd` is validated as above; `placement` is fully
+        // initialised from the saved state with `length` set, as the
+        // API requires.
         if unsafe { SetWindowPlacement(hwnd, &placement) } == 0 {
             return false;
         }
@@ -613,12 +690,16 @@ mod windows_impl {
         if handle.0 == 0 {
             return None;
         }
+        // SAFETY: `handle.0 != 0` was checked just above, and
+        // `hwnd_of` converts it to the `HWND` the API expects.
         let raw = unsafe { GetWindowLongPtrW(hwnd_of(handle), GWL_STYLE) };
-        #[allow(
+        #[expect(
+            clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "window styles are unsigned bit masks stored in a signed long"
+            reason = "GWL_STYLE is a 32-bit DWORD mask returned in LONG_PTR; its low 32 bits are the window style"
         )]
-        Some(raw as u32)
+        let style = raw as u32;
+        Some(style)
     }
 
     /// Client-area size via `GetClientRect`.
@@ -627,6 +708,8 @@ mod windows_impl {
             return None;
         }
         let mut rect = RECT::default();
+        // SAFETY: `handle.0 != 0` was checked just above; `rect` is
+        // a valid mutable `RECT` for the call to fill.
         if unsafe { GetClientRect(hwnd_of(handle), &mut rect) } == 0 {
             return None;
         }
@@ -646,10 +729,14 @@ mod windows_impl {
         }
         let hwnd = hwnd_of(handle);
         let mut outer = RECT::default();
+        // SAFETY: `handle.0 != 0` and the guest dimensions were
+        // checked above; `outer` is a valid mutable `RECT`.
         if unsafe { GetWindowRect(hwnd, &mut outer) } == 0 {
             return false;
         }
         let mut client = RECT::default();
+        // SAFETY: same validated handle as above; `client` is a
+        // valid mutable `RECT` for this call.
         if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
             return false;
         }
@@ -668,6 +755,10 @@ mod windows_impl {
         let (new_w, new_h) = crate::guest_window::corrected_outer_size(
             client_w, client_h, outer_w, outer_h, guest_w, guest_h,
         );
+        // SAFETY: `hwnd` is validated; the sizes come from positive
+        // spans via `corrected_outer_size` (clamped via `try_from`),
+        // the coordinates are unused under `SWP_NOMOVE`, and a null
+        // insert-after handle is valid with `SWP_NOZORDER`.
         let moved = unsafe {
             SetWindowPos(
                 hwnd,
@@ -759,11 +850,12 @@ mod linux_impl {
 
     /// Finds a guest window by owner pid; see the public wrapper.
     ///
-    /// Fast path: the first `_NET_CLIENT_LIST` window owned by `pid`
-    /// (present under any EWMH window manager). Fallback: a bounded walk
-    /// of the X tree for mapped `InputOutput` windows owned by `pid`,
-    /// choosing the largest visible one (bare Xvfb/WSLg have no client
-    /// list at all).
+    /// Fast path: the largest visible `_NET_CLIENT_LIST` window owned
+    /// by `pid` (present under any EWMH window manager), mirroring the
+    /// Windows strategy. Fallback: a bounded walk of the X tree for
+    /// mapped `InputOutput` windows owned by `pid`, choosing the
+    /// largest visible one (bare Xvfb/WSLg have no client list at
+    /// all).
     pub(super) fn find_guest_window(pid: u32) -> Option<GuestWindowHandle> {
         if pid == 0 {
             return None;
@@ -775,8 +867,11 @@ mod linux_impl {
         Some(GuestWindowHandle::from_raw(usize::try_from(window).ok()?))
     }
 
-    /// Fast path: first `_NET_CLIENT_LIST` window whose `_NET_WM_PID`
-    /// is `pid`. The list is absent without an EWMH window manager.
+    /// Fast path: largest visible `_NET_CLIENT_LIST` window whose
+    /// `_NET_WM_PID` is `pid`, mirroring the Windows strategy. The
+    /// list is absent without an EWMH window manager, and `None` is
+    /// returned when no pid-matching window is visible so the tree
+    /// fallback gets its turn.
     fn find_in_client_list(conn: &RustConnection, root: u32, wm_pid: u32, pid: u32) -> Option<u32> {
         let client_list = intern(conn, b"_NET_CLIENT_LIST")?;
         // 4096 dwords = 16384 client windows — far beyond any real
@@ -788,7 +883,18 @@ mod linux_impl {
                 .and_then(|values| values.first().copied());
             candidates.push((window, owner));
         }
-        select_window_by_pid(&candidates, pid)
+        // No pid match at all -> let the tree fallback run.
+        select_window_by_pid(&candidates, pid)?;
+        let mut visible: Vec<(u32, u64)> = Vec::new();
+        for (window, owner) in &candidates {
+            if *owner != Some(pid) {
+                continue;
+            }
+            if let Some(area) = visible_pid_window_area(conn, *window, wm_pid, pid) {
+                visible.push((*window, area));
+            }
+        }
+        select_largest(&visible)
     }
 
     /// Fallback without a window manager: breadth-first walk of the X tree
@@ -877,13 +983,26 @@ mod linux_impl {
         },
     }
 
-    /// Saved hints keyed by XID.
-    static SAVED_HINTS: Mutex<Vec<(u32, SavedHints)>> = Mutex::new(Vec::new());
+    /// Borderless state saved on the first "on": the original Motif
+    /// hints plus the window's original `GetGeometry` rectangle
+    /// `(x, y, width, height)` when it could be read (the Linux mirror
+    /// of the Windows saved placement). `None` geometry means the
+    /// read failed and borderless runs hints-only, best effort.
+    #[derive(Clone)]
+    struct SavedBorderless {
+        /// Original `_MOTIF_WM_HINTS` property.
+        hints: SavedHints,
+        /// Original `(x, y, width, height)`, when readable.
+        geometry: Option<(i16, i16, u16, u16)>,
+    }
 
-    /// Locks the saved-hints table, recovering from a poisoned lock: the
+    /// Saved borderless state keyed by XID.
+    static SAVED_BORDERLESS: Mutex<Vec<(u32, SavedBorderless)>> = Mutex::new(Vec::new());
+
+    /// Locks the saved-state table, recovering from a poisoned lock: the
     /// operations under it are plain retain/find/push on a `Vec`.
-    fn saved_lock() -> MutexGuard<'static, Vec<(u32, SavedHints)>> {
-        SAVED_HINTS
+    fn saved_lock() -> MutexGuard<'static, Vec<(u32, SavedBorderless)>> {
+        SAVED_BORDERLESS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -894,11 +1013,46 @@ mod linux_impl {
     }
 
     /// A clone of the saved entry for `window`, when present.
-    fn saved_hints_for(window: u32) -> Option<SavedHints> {
+    fn saved_for(window: u32) -> Option<SavedBorderless> {
         saved_lock()
             .iter()
             .find(|(key, _)| *key == window)
             .map(|(_, saved)| saved.clone())
+    }
+
+    /// `GetGeometry` of `window` as `(x, y, width, height)`; `None`
+    /// when the request or reply fails.
+    fn window_geometry(conn: &RustConnection, window: u32) -> Option<(i16, i16, u16, u16)> {
+        let reply = conn.get_geometry(window).ok()?.reply().ok()?;
+        Some((reply.x, reply.y, reply.width, reply.height))
+    }
+
+    /// `ConfigureWindow` to the given rectangle, checking the request.
+    fn configure_geometry(
+        conn: &RustConnection,
+        window: u32,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+    ) -> bool {
+        let cookie = match conn.configure_window(
+            window,
+            &ConfigureWindowAux {
+                x: Some(i32::from(x)),
+                y: Some(i32::from(y)),
+                width: Some(u32::from(width)),
+                height: Some(u32::from(height)),
+                ..Default::default()
+            },
+        ) {
+            Ok(cookie) => cookie,
+            Err(_) => return false,
+        };
+        if conn.flush().is_err() {
+            return false;
+        }
+        cookie.check().is_ok()
     }
 
     /// Whether an entry exists for `window`.
@@ -906,7 +1060,8 @@ mod linux_impl {
         saved_lock().iter().any(|(key, _)| *key == window)
     }
 
-    /// Forgets any saved hints for `handle`; see the public wrapper.
+    /// Forgets any saved borderless state for `handle`; see the public
+    /// wrapper.
     pub(super) fn forget_saved_window_style(handle: &GuestWindowHandle) {
         if let Some(window) = window_id(handle) {
             forget_saved(window);
@@ -991,13 +1146,14 @@ mod linux_impl {
         }
     }
 
-    /// Saves the original `_MOTIF_WM_HINTS` on the first "on" and restores
-    /// it on "off"; see the public wrapper.
+    /// Saves the original `_MOTIF_WM_HINTS` (and geometry, when
+    /// readable) on the first "on", moves the window onto the root
+    /// rectangle, and restores both on "off"; see the public wrapper.
     pub(super) fn set_borderless(handle: &GuestWindowHandle, on: bool) -> bool {
         let Some(window) = window_id(handle) else {
             return false;
         };
-        let Some((conn, _root)) = connect() else {
+        let Some((conn, root)) = connect() else {
             return false;
         };
         let Some(atom) = intern(&conn, b"_MOTIF_WM_HINTS") else {
@@ -1005,17 +1161,41 @@ mod linux_impl {
         };
         if on {
             // First "on" only: a second one while already borderless must
-            // not save the borderless hint as the original (same guard as
-            // the Windows saved style).
+            // not save the borderless hint (or the root-filled geometry)
+            // as the original (same guard as the Windows saved style).
             if !has_saved(window) {
-                let saved = read_hints(&conn, window, atom);
-                saved_lock().push((window, saved));
+                let hints = read_hints(&conn, window, atom);
+                // Best effort: an unreadable geometry saves `None` and
+                // borderless proceeds hints-only.
+                let geometry = window_geometry(&conn, window);
+                saved_lock().push((window, SavedBorderless { hints, geometry }));
             }
-            write_hints(&conn, window, atom, &motif_hints(true))
+            if !write_hints(&conn, window, atom, &motif_hints(true)) {
+                return false;
+            }
+            // Parity with Windows' monitor fill: move onto the root
+            // window's full rectangle. Best effort: an unreadable or
+            // degenerate root geometry leaves the hints-only effect.
+            let Some((_, _, root_w, root_h)) = window_geometry(&conn, root) else {
+                return true;
+            };
+            if root_w == 0 || root_h == 0 {
+                return true;
+            }
+            configure_geometry(&conn, window, 0, 0, root_w, root_h)
         } else {
-            match saved_hints_for(window) {
+            match saved_for(window) {
                 Some(saved) => {
-                    let restored = restore_hints(&conn, window, atom, &saved);
+                    let hints_restored = restore_hints(&conn, window, atom, &saved.hints);
+                    // Restore the saved geometry when one was saved;
+                    // hints-only when the first "on" could not read it.
+                    let geometry_restored = match saved.geometry {
+                        Some((x, y, width, height)) => {
+                            configure_geometry(&conn, window, x, y, width, height)
+                        }
+                        None => true,
+                    };
+                    let restored = hints_restored && geometry_restored;
                     if restored {
                         forget_saved(window);
                     }
@@ -1201,8 +1381,17 @@ mod linux_impl {
                 let hints = property32(&conn, window, atom, atom, 5)
                     .expect("motif hints readable after borderless on");
                 assert_eq!(hints, motif_hints(true).to_vec(), "borderless hints");
+                assert_eq!(
+                    client_size(&handle),
+                    Some((
+                        u32::from(root_geometry.width),
+                        u32::from(root_geometry.height)
+                    )),
+                    "borderless on fills the root geometry"
+                );
                 // A second "on" while already borderless must not save the
-                // borderless hint as the original.
+                // borderless hint (or the root-filled geometry) as the
+                // original.
                 assert!(set_borderless(&handle, true), "borderless on again");
 
                 assert!(set_borderless(&handle, false), "borderless off restores");
@@ -1210,6 +1399,11 @@ mod linux_impl {
                     read_raw(),
                     before,
                     "motif hints byte-identical after on->off"
+                );
+                assert_eq!(
+                    client_size(&handle),
+                    Some((120, 90)),
+                    "borderless off restores the saved geometry"
                 );
 
                 // Forgetting the saved entry makes "off" fall back to the
@@ -1223,6 +1417,16 @@ mod linux_impl {
                 let hints = property32(&conn, window, atom, atom, 5)
                     .expect("motif hints readable after fallback off");
                 assert_eq!(hints, motif_hints(false).to_vec(), "fallback hints");
+
+                // Borderless "on" above moved the probe window onto the
+                // root geometry, and forgetting the saved entry
+                // intentionally dropped the geometry restore, so put
+                // the probe window back at its created size directly
+                // before the resize check below.
+                assert!(
+                    configure_geometry(&conn, window, 0, 0, 120, 90),
+                    "probe geometry reset"
+                );
 
                 assert!(
                     resize_preserving_aspect(&handle, 800, 600),
@@ -1392,6 +1596,83 @@ mod tests {
     }
 
     #[test]
+    fn largest_visible_window_for_pid() {
+        // (hwnd, owner pid, visible, area); mirrors the Linux
+        // `select_largest` semantics through the Windows candidate
+        // shape: pid filter, invisible skipped, non-positive areas
+        // skipped, largest wins, ties keep the first, pid 0 -> None.
+        type Candidate = (u64, u32, bool, i64);
+        let cases: Vec<(&str, Vec<Candidate>, u32, Option<u64>)> = vec![
+            (
+                "pid zero never matches",
+                vec![(10, 0, true, 9_999)],
+                0,
+                None,
+            ),
+            ("empty candidate list", vec![], 42, None),
+            (
+                "no candidate owned by pid",
+                vec![(10, 7, true, 500), (11, 8, true, 500)],
+                42,
+                None,
+            ),
+            (
+                "invisible candidates are skipped",
+                vec![(10, 42, false, 10_000), (11, 42, true, 100)],
+                42,
+                Some(11),
+            ),
+            (
+                "only invisible windows -> None",
+                vec![(10, 42, false, 500), (11, 7, true, 500)],
+                42,
+                None,
+            ),
+            (
+                "non-positive areas are skipped",
+                vec![(10, 42, true, 0), (11, 42, true, -5), (12, 42, true, 50)],
+                42,
+                Some(12),
+            ),
+            (
+                "only non-positive areas -> None",
+                vec![(10, 42, true, 0), (11, 42, true, -5)],
+                42,
+                None,
+            ),
+            (
+                "largest visible area wins",
+                vec![
+                    (10, 42, true, 100),
+                    (11, 42, true, 900),
+                    (12, 42, true, 400),
+                ],
+                42,
+                Some(11),
+            ),
+            (
+                "larger window of another pid is ignored",
+                vec![(10, 99, true, 9_999), (11, 42, true, 10)],
+                42,
+                Some(11),
+            ),
+            (
+                "ties keep the first candidate",
+                vec![(10, 42, true, 900), (11, 42, true, 900)],
+                42,
+                Some(10),
+            ),
+        ];
+        for (label, candidates, pid, expected) in cases {
+            assert_eq!(
+                super::select_largest_visible_for_pid(&candidates, pid),
+                expected,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
     fn geometry_size_rejects_zero_areas() {
         assert_eq!(super::geometry_size(120, 90), Some((120, 90)));
         assert_eq!(super::geometry_size(0, 90), None);
@@ -1444,8 +1725,6 @@ mod tests {
     #[test]
     #[ignore = "spawns a visible PowerShell window; run with --ignored on an interactive desktop"]
     #[allow(
-        clippy::cast_sign_loss,
-        clippy::cast_possible_wrap,
         clippy::expect_used,
         clippy::unwrap_used,
         reason = "HWND values round-trip through i64 text lines in the probe script; the probe asserts via expect"
@@ -1486,7 +1765,7 @@ mod tests {
             .expect("probe printed a handle line");
         let hwnd_value: i64 = line.trim().parse().expect("hwnd line is an integer");
         assert_ne!(hwnd_value, 0);
-        let handle = GuestWindowHandle(hwnd_value as usize);
+        let handle = GuestWindowHandle(usize::try_from(hwnd_value).expect("probe HWND fits usize"));
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             std::thread::sleep(Duration::from_millis(300));

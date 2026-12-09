@@ -13,6 +13,7 @@ thiserror.workspace = true
 sysinfo.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 # PNG codecs for clipboard images (guest-supplied bytes are untrusted, so
 # decoding goes through explicit `image::Limits`): the Windows backend uses
 # them at runtime, the cross-OS unit tests use them everywhere.

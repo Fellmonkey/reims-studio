@@ -59,7 +59,12 @@ pub fn sample(root: &Path, tracked_file: Option<&Path>) -> HostMetrics {
     let available_memory_mib = system.available_memory() / (1024 * 1024);
     let logical_cpus = system.cpus().len();
     let physical_cpus = System::physical_core_count().ok();
-    let cpu_usage_percent = (system.global_cpu_usage().round() as i64).clamp(0, 100) as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "sysinfo reports a CPU percentage; the 0..=100 clamp and round() make it a small integral value before the saturating float cast"
+    )]
+    let cpu_usage_percent =
+        u32::try_from(system.global_cpu_usage().clamp(0.0, 100.0).round() as i64).unwrap_or(0);
     let (volume_total_bytes, volume_free_bytes, volume_mount) = Disks::new_with_refreshed_list()
         .ok()
         .and_then(|disks| {
@@ -143,8 +148,22 @@ fn pick_volume<'a>(volumes: &'a [Volume], root: &Path) -> Option<&'a Volume> {
 /// Windows canonicalization prefixes paths with `\\?\`; `sysinfo` reports plain
 /// drive roots. Compare normalized strings there and real path components on
 /// other hosts.
-fn contains_path(mount: &Path, target: &Path) -> bool {
-    if cfg!(windows) {
+pub(crate) fn contains_path(mount: &Path, target: &Path) -> bool {
+    contains_path_mode(mount, target, cfg!(windows))
+}
+
+/// Pure containment check with an explicit host mode, so both branches are
+/// table-tested on any host (see the `contains_path_mode` test below).
+///
+/// The windows branch is the original string normalization: strip a
+/// leading `\\?\` (with `\\?\UNC\` unwrapping to `\\`), case-fold to
+/// ASCII-lowercase, trim trailing separators from the mount, then require
+/// equality or a separator-boundary prefix — so `C:\foo` contains
+/// `C:\foo\bar` but not the sibling `C:\foobar`. The unix branch uses
+/// real path components (`target.starts_with(mount)`), which gives the
+/// same sibling guarantee and is case-sensitive.
+fn contains_path_mode(mount: &Path, target: &Path, windows: bool) -> bool {
+    if windows {
         let normalize = |path: &Path| {
             let text = path.to_string_lossy().replace("\\\\?\\UNC\\", "\\\\");
             text.replace("\\\\?\\", "").to_ascii_lowercase()
@@ -246,11 +265,9 @@ fn is_qemu_name(name: &str) -> bool {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    #[cfg(windows)]
-    use super::contains_path;
     use super::{
-        Volume, find_qemu_pid, free_bytes_at, is_qemu_name, pick_volume, process_created_at,
-        qemu_process_is_alive, sample,
+        Volume, contains_path_mode, find_qemu_pid, free_bytes_at, is_qemu_name, pick_volume,
+        process_created_at, qemu_process_is_alive, sample,
     };
 
     fn volume(mount: &str) -> Volume {
@@ -282,17 +299,135 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    /// Both containment modes run on any host: the windows branch is
+    /// pure string normalization (long-path prefix, UNC unwrap, case
+    /// fold, separator boundary), the unix branch is component-wise.
     #[test]
-    fn windows_long_paths_match_drive_mounts() {
-        assert!(contains_path(
-            Path::new("C:\\"),
-            Path::new("\\\\?\\C:\\Users\\reims")
-        ));
-        assert!(!contains_path(
-            Path::new("D:\\"),
-            Path::new("\\\\?\\C:\\Users\\reims")
-        ));
+    fn contains_path_mode_both_branches_on_any_host() {
+        struct Case {
+            label: &'static str,
+            mount: &'static str,
+            target: &'static str,
+            windows: bool,
+            expected: bool,
+        }
+        let cases = [
+            // Windows branch.
+            Case {
+                label: "windows: long-path target under trailing-slash drive root",
+                mount: "C:\\",
+                target: "\\\\?\\C:\\Users\\reims",
+                windows: true,
+                expected: true,
+            },
+            Case {
+                label: "windows: long-path target not under a different drive",
+                mount: "D:\\",
+                target: "\\\\?\\C:\\Users\\reims",
+                windows: true,
+                expected: false,
+            },
+            Case {
+                label: "windows: UNC long-path mount unwraps to plain UNC root",
+                mount: "\\\\?\\UNC\\server\\share",
+                target: "\\\\server\\share\\folder\\file",
+                windows: true,
+                expected: true,
+            },
+            Case {
+                label: "windows: UNC long-path target unwraps and case-folds",
+                mount: "\\\\server\\share",
+                target: "\\\\?\\UNC\\SERVER\\share\\folder",
+                windows: true,
+                expected: true,
+            },
+            Case {
+                label: "windows: case-folded drive path matches",
+                mount: "C:\\Foo",
+                target: "\\\\?\\c:\\fOO\\bar",
+                windows: true,
+                expected: true,
+            },
+            Case {
+                label: "windows: sibling C:\\foobar is not under C:\\foo",
+                mount: "C:\\foo",
+                target: "C:\\foobar\\baz",
+                windows: true,
+                expected: false,
+            },
+            Case {
+                label: "windows: trailing slash on mount still contains children",
+                mount: "C:\\foo\\",
+                target: "C:\\foo\\bar",
+                windows: true,
+                expected: true,
+            },
+            Case {
+                label: "windows: mount equals target after normalization",
+                mount: "C:\\foo",
+                target: "\\\\?\\C:\\foo",
+                windows: true,
+                expected: true,
+            },
+            Case {
+                label: "windows: forward-slash separator is a boundary too",
+                mount: "C:/foo",
+                target: "C:/foo/bar",
+                windows: true,
+                expected: true,
+            },
+            // Unix branch (component-wise, case-sensitive).
+            Case {
+                label: "unix: child under mount",
+                mount: "/home/user",
+                target: "/home/user/reims",
+                windows: false,
+                expected: true,
+            },
+            Case {
+                label: "unix: filesystem root contains everything",
+                mount: "/",
+                target: "/etc/hosts",
+                windows: false,
+                expected: true,
+            },
+            Case {
+                label: "unix: mount equals target",
+                mount: "/home/user",
+                target: "/home/user",
+                windows: false,
+                expected: true,
+            },
+            Case {
+                label: "unix: trailing slash mount still contains children",
+                mount: "/home/user/",
+                target: "/home/user/reims",
+                windows: false,
+                expected: true,
+            },
+            Case {
+                label: "unix: sibling component prefix is not containment",
+                mount: "/home/us",
+                target: "/home/user/reims",
+                windows: false,
+                expected: false,
+            },
+            Case {
+                label: "unix: unrelated path is not contained",
+                mount: "/home/user",
+                target: "/home/other",
+                windows: false,
+                expected: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                contains_path_mode(Path::new(case.mount), Path::new(case.target), case.windows),
+                case.expected,
+                "case: {}",
+                case.label
+            );
+        }
     }
 
     #[test]

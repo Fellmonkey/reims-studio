@@ -128,6 +128,18 @@ pub fn pick_target_monitor(monitors: &[MonitorInfo], target: Option<&str>) -> Op
     )
 }
 
+/// `dimension * scale` as a pixel count. Callers pass a `scale` in
+/// `0.0..=1.0` with a positive dimension, so the product stays within
+/// `0..=dimension` and fits `u32`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "scale is min(1.0, positive ratios) and dimension > 0, so the f64 product is in 0..=dimension <= u32::MAX"
+)]
+fn scaled_dimension(dimension: u32, scale: f64) -> u32 {
+    (f64::from(dimension) * scale) as u32
+}
+
 /// Recommends a guest resolution for `monitor`.
 ///
 /// Pure model: the physical resolution is the monitor's native mode capped
@@ -151,8 +163,8 @@ pub fn recommend_resolution(monitor: &MonitorInfo) -> ResolutionAdvice {
             2160.0 / f64::from(monitor.height),
         ),
     );
-    let capped_width = (f64::from(monitor.width) * scale) as u32;
-    let capped_height = (f64::from(monitor.height) * scale) as u32;
+    let capped_width = scaled_dimension(monitor.width, scale);
+    let capped_height = scaled_dimension(monitor.height, scale);
     ResolutionAdvice {
         width: even_down(capped_width),
         height: even_down(capped_height),
@@ -164,6 +176,66 @@ pub fn recommend_resolution(monitor: &MonitorInfo) -> ResolutionAdvice {
 fn even_down(value: u32) -> u32 {
     let even = value & !1;
     if even == 0 { 2 } else { even }
+}
+
+/// Zero or positive `right - left` / `bottom - top` spans as `u32`.
+///
+/// Negative or zero spans clamp to 0; the saturating subtraction keeps
+/// extreme origins (for example `i32::MIN` to `i32::MAX`) from
+/// overflowing.
+#[cfg(any(windows, test))]
+fn span(start: i32, end: i32) -> u32 {
+    u32::try_from(end.saturating_sub(start).max(0)).unwrap_or(0)
+}
+
+/// Pure field mapping behind the Windows monitor description: turns the
+/// raw device-name units, monitor/work rectangles, primary flag,
+/// effective DPI-x and the current-mode size (when the OS reported one)
+/// into a [`MonitorInfo`].
+///
+/// This is the exact mapping `windows_impl::describe_monitor` applies,
+/// extracted so it is unit-tested on every host. Semantics preserved
+/// from the Windows probe: the name stops at the first NUL unit
+/// (lossy UTF-16); a reported current mode wins over the monitor-rect
+/// span, which is the fallback; origins (`x`, `y`) are kept verbatim,
+/// including negative ones; zero/negative spans become 0 (see [`span`]);
+/// and the scale is `dpi_x * 100 / 96` (saturating, truncating) for
+/// `dpi_x > 0`, else 100% — so a zero/unknown DPI reports 100% and
+/// 144 DPI reports 150%. The Windows caller passes `dpi_x = 0` when
+/// `GetDpiForMonitor` fails, which lands on the same 100% fallback.
+#[cfg(any(windows, test))]
+fn monitor_info_from_fields(
+    device_name: &[u16],
+    monitor_rect: (i32, i32, i32, i32),
+    work_rect: (i32, i32, i32, i32),
+    primary: bool,
+    dpi_x: u32,
+    current_mode: Option<(u32, u32)>,
+) -> MonitorInfo {
+    let name_end = device_name
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(device_name.len());
+    let name = String::from_utf16_lossy(&device_name[..name_end]);
+    let (left, top, right, bottom) = monitor_rect;
+    let (work_left, work_top, work_right, work_bottom) = work_rect;
+    let (width, height) = current_mode.unwrap_or((span(left, right), span(top, bottom)));
+    let scale_percent = if dpi_x > 0 {
+        dpi_x.saturating_mul(100) / 96
+    } else {
+        100
+    };
+    MonitorInfo {
+        name,
+        width,
+        height,
+        scale_percent,
+        primary,
+        x: left,
+        y: top,
+        work_width: span(work_left, work_right),
+        work_height: span(work_top, work_bottom),
+    }
 }
 
 /// Parses a DRM `modes` file, returning the first valid `WIDTHxHEIGHT`
@@ -384,7 +456,7 @@ fn parse_xft_dpi_scale(text: &str) -> u32 {
             continue;
         }
         let dpi = dpi.clamp(XFT_DPI_MIN, XFT_DPI_MAX);
-        #[allow(
+        #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "clamped to 96..=384, so the rounded percentage is a small positive integer"
@@ -460,11 +532,16 @@ fn clipped_work_area(monitor: &MonitorInfo, work: (i32, i32, u32, u32)) -> (u32,
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::path::Path;
+    use std::time::Duration;
 
     use super::MonitorInfo;
+    use crate::proc::{find_executable, run_read_bounded};
+
+    /// Per-probe budget shared with the clipboard tools: a healthy
+    /// `xrandr` answers in milliseconds, so 10 s only fires on a wedged
+    /// XWayland; the caller then keeps its sysfs fallback.
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Linux enumeration: `xrandr` first (real geometry/primary), DRM
     /// sysfs as the fallback. Result of the preferred source wins when
@@ -491,16 +568,9 @@ mod linux_impl {
     /// `PATH`, cannot be spawned, or exits unsuccessfully (Wayland
     /// sessions and headless hosts land here).
     fn monitors_via_xrandr() -> Option<Vec<MonitorInfo>> {
-        let tool = find_tool("xrandr")?;
-        let output = Command::new(tool)
-            .arg("--query")
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let tool = find_executable(&["xrandr"])?;
+        let stdout = run_read_bounded(&tool, &["--query"], PROBE_TIMEOUT)?;
+        let text = String::from_utf8_lossy(&stdout);
         Some(super::parse_xrandr_output(&text, xrdb_scale_percent()))
     }
 
@@ -508,56 +578,29 @@ mod linux_impl {
     /// percentage. 100 when `xrdb` is absent, fails, or reports no
     /// usable value (the documented fallback).
     fn xrdb_scale_percent() -> u32 {
-        let Some(tool) = find_tool("xrdb") else {
+        let Some(tool) = find_executable(&["xrdb"]) else {
             return 100;
         };
-        let Ok(output) = Command::new(tool)
-            .arg("-query")
-            .stderr(Stdio::null())
-            .output()
-        else {
+        let Some(stdout) = run_read_bounded(&tool, &["-query"], PROBE_TIMEOUT) else {
             return 100;
         };
-        if !output.status.success() {
-            return 100;
-        }
-        super::parse_xft_dpi_scale(&String::from_utf8_lossy(&output.stdout))
+        super::parse_xft_dpi_scale(&String::from_utf8_lossy(&stdout))
     }
 
     /// Desktop 0's work area from `xprop -root _NET_WORKAREA`, when
     /// `xprop` is present and reports a usable rectangle.
     fn work_area_via_xprop() -> Option<(i32, i32, u32, u32)> {
-        let tool = find_tool("xprop")?;
-        let output = Command::new(tool)
-            .args(["-root", "_NET_WORKAREA"])
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        super::parse_net_workarea(&String::from_utf8_lossy(&output.stdout))
-    }
-
-    /// First executable named `name` on `PATH` (same resolution rule
-    /// as the clipboard tools: regular file with an execute bit).
-    /// `None` when `PATH` is unset or has no hit — no spawn attempted.
-    fn find_tool(name: &str) -> Option<PathBuf> {
-        let path_var = std::env::var_os("PATH")?;
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(name);
-            if std::fs::metadata(&candidate).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            }) {
-                return Some(candidate);
-            }
-        }
-        None
+        let tool = find_executable(&["xprop"])?;
+        let stdout = run_read_bounded(&tool, &["-root", "_NET_WORKAREA"], PROBE_TIMEOUT)?;
+        super::parse_net_workarea(&String::from_utf8_lossy(&stdout))
     }
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "Win32 GDI/HiDpi calls are confined to this module; each block carries a SAFETY invariant"
+)]
 mod windows_impl {
     use windows_sys::Win32::Foundation::{LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -571,11 +614,6 @@ mod windows_impl {
 
     /// Primary flag in `MONITORINFO.dwFlags`.
     const MONITORINFOF_PRIMARY: u32 = 1;
-
-    /// Zero or positive `right - left` / `bottom - top` spans as `u32`.
-    fn span(start: i32, end: i32) -> u32 {
-        u32::try_from(end.saturating_sub(start).max(0)).unwrap_or(0)
-    }
 
     /// Collects `HMONITOR` handles through the enumeration callback.
     unsafe extern "system" fn collect_monitor(
@@ -591,6 +629,12 @@ mod windows_impl {
         if handles.is_null() {
             return 0;
         }
+        // SAFETY: `EnumDisplayMonitors` invokes this callback
+        // synchronously on the enumerating thread, and `data` is the
+        // `&mut Vec<HMONITOR>` pointer from `enumerate_monitors`
+        // (null/0 checked above), alive and unmoved for the whole
+        // enumeration; `monitor` is the OS-supplied handle for this
+        // callback invocation.
         unsafe {
             (*handles).push(monitor);
         }
@@ -600,6 +644,11 @@ mod windows_impl {
     /// Windows monitor enumeration via GDI and the HiDpi scaling API.
     pub(super) fn enumerate_monitors() -> Vec<MonitorInfo> {
         let mut handles: Vec<HMONITOR> = Vec::new();
+        // SAFETY: null `HDC`/clip-rect selects the whole virtual
+        // screen (documented), `collect_monitor` matches the
+        // `MONITORENUMPROC` signature, and the `LPARAM` points at
+        // the stack-local `handles` vec, which stays alive and
+        // unborrowed elsewhere for this synchronous call.
         let ok = unsafe {
             EnumDisplayMonitors(
                 core::ptr::null_mut(),
@@ -626,39 +675,47 @@ mod windows_impl {
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize =
             u32::try_from(core::mem::size_of::<MONITORINFOEXW>()).unwrap_or(0);
+        // SAFETY: `monitor` is non-null (checked at entry) and came
+        // from the enumeration above; `info` is a stack-local
+        // zeroed `MONITORINFOEXW` whose `cbSize` was just set to the
+        // struct size, and its `monitorInfo` field is valid writable
+        // storage for the `MONITORINFO` the API fills.
         let ok = unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo as *mut MONITORINFO) };
         if ok == 0 {
             return None;
         }
         let monitor_rect = info.monitorInfo.rcMonitor;
         let work_rect = info.monitorInfo.rcWork;
-        let raw_width = span(monitor_rect.left, monitor_rect.right);
-        let raw_height = span(monitor_rect.top, monitor_rect.bottom);
-        let (width, height) = current_mode(&info).unwrap_or((raw_width, raw_height));
-        let name_end = info
-            .szDevice
-            .iter()
-            .position(|unit| *unit == 0)
-            .unwrap_or(info.szDevice.len());
-        let name = String::from_utf16_lossy(&info.szDevice[..name_end]);
+        let mode = current_mode(&info);
         let mut dpi_x: u32 = 0;
         let mut dpi_y: u32 = 0;
-        let scale_percent =
-            match unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } {
-                0 if dpi_x > 0 => dpi_x.saturating_mul(100) / 96,
-                _ => 100,
-            };
-        Some(MonitorInfo {
-            name,
-            width,
-            height,
-            scale_percent,
-            primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
-            x: monitor_rect.left,
-            y: monitor_rect.top,
-            work_width: span(work_rect.left, work_rect.right),
-            work_height: span(work_rect.top, work_rect.bottom),
-        })
+        // SAFETY: `monitor` is non-null (checked at entry),
+        // `MDT_EFFECTIVE_DPI` is a valid monitor-DPI enum, and
+        // `dpi_x`/`dpi_y` are valid stack `u32`s alive for the call.
+        // The result code is checked below before `dpi_x` is read as
+        // a scale; a failed call passes 0, which the pure mapping
+        // turns into the 100% fallback (the previous match behaviour).
+        let dpi_result =
+            unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        let effective_dpi_x = if dpi_result == 0 { dpi_x } else { 0 };
+        Some(super::monitor_info_from_fields(
+            &info.szDevice,
+            (
+                monitor_rect.left,
+                monitor_rect.top,
+                monitor_rect.right,
+                monitor_rect.bottom,
+            ),
+            (
+                work_rect.left,
+                work_rect.top,
+                work_rect.right,
+                work_rect.bottom,
+            ),
+            info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+            effective_dpi_x,
+            mode,
+        ))
     }
 
     /// Physical mode size from `EnumDisplaySettingsW` for `ENUM_CURRENT_SETTINGS`.
@@ -667,6 +724,11 @@ mod windows_impl {
             dmSize: u16::try_from(core::mem::size_of::<DEVMODEW>()).unwrap_or(u16::MAX),
             ..Default::default()
         };
+        // SAFETY: `info.szDevice` is the NUL-terminated device array
+        // inside the caller's stack `MONITORINFOEXW`, alive for the
+        // call; `mode` is a stack `DEVMODEW` with `dmSize` preset to
+        // its struct size and valid writable for that many bytes;
+        // `ENUM_CURRENT_SETTINGS` is a valid mode index.
         let ok = unsafe {
             EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode)
         };
@@ -681,9 +743,12 @@ mod windows_impl {
 mod tests {
     use super::{
         MonitorInfo, apply_work_area, clipped_work_area, connector_name, enumerate_from_sysfs_root,
-        enumerate_monitors, monitors_from_connected, parse_net_workarea, parse_sysfs_modes,
-        parse_xft_dpi_scale, parse_xrandr_output, pick_target_monitor, recommend_resolution,
+        enumerate_monitors, monitor_info_from_fields, monitors_from_connected, parse_net_workarea,
+        parse_sysfs_modes, parse_xft_dpi_scale, parse_xrandr_output, pick_target_monitor,
+        recommend_resolution,
     };
+
+    use proptest::prelude::*;
 
     fn monitor(
         name: &str,
@@ -1065,5 +1130,192 @@ USB-C-1 connected (normal)
             (monitors[0].work_width, monitors[0].work_height),
             (1920, 1040)
         );
+    }
+
+    /// The pure Windows field mapping (`monitor_info_from_fields`) is
+    /// table-tested on every host: device-name NUL handling, current-mode
+    /// winning over the rect span, negative origins kept, zero/negative
+    /// spans clamped to 0, and the DPI scale (`* 100 / 96`, 0 -> 100%).
+    #[test]
+    fn windows_monitor_mapping_spans_names_and_scale() {
+        let device = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
+        let mut nul_terminated = device(r"\\.\DISPLAY1");
+        nul_terminated.push(0);
+        nul_terminated.extend(device("ignored-after-nul"));
+        struct Case {
+            label: &'static str,
+            device_name: Vec<u16>,
+            monitor_rect: (i32, i32, i32, i32),
+            work_rect: (i32, i32, i32, i32),
+            primary: bool,
+            dpi_x: u32,
+            current_mode: Option<(u32, u32)>,
+            expected: MonitorInfo,
+        }
+        let cases = [
+            Case {
+                label: "primary, negative origin, mode wins, 144dpi -> 150%",
+                device_name: nul_terminated,
+                monitor_rect: (-1920, -1080, 0, 0),
+                work_rect: (-1920, -1080, 0, -40),
+                primary: true,
+                dpi_x: 144,
+                current_mode: Some((3840, 2160)),
+                expected: MonitorInfo {
+                    name: r"\\.\DISPLAY1".to_owned(),
+                    width: 3840,
+                    height: 2160,
+                    scale_percent: 150,
+                    primary: true,
+                    x: -1920,
+                    y: -1080,
+                    work_width: 1920,
+                    work_height: 1040,
+                },
+            },
+            Case {
+                label: "no mode falls back to span, no NUL, dpi 0 -> 100%",
+                device_name: device(r"\\.\DISPLAY2"),
+                monitor_rect: (1920, 0, 3840, 1080),
+                work_rect: (1920, 0, 3840, 1080),
+                primary: false,
+                dpi_x: 0,
+                current_mode: None,
+                expected: MonitorInfo {
+                    name: r"\\.\DISPLAY2".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    scale_percent: 100,
+                    primary: false,
+                    x: 1920,
+                    y: 0,
+                    work_width: 1920,
+                    work_height: 1080,
+                },
+            },
+            Case {
+                label: "zero and negative spans clamp to 0, empty name, 96dpi -> 100%",
+                device_name: vec![0, u16::from(b'A')],
+                monitor_rect: (100, 200, 100, 200),
+                work_rect: (500, 500, 400, 300),
+                primary: false,
+                dpi_x: 96,
+                current_mode: None,
+                expected: MonitorInfo {
+                    name: String::new(),
+                    width: 0,
+                    height: 0,
+                    scale_percent: 100,
+                    primary: false,
+                    x: 100,
+                    y: 200,
+                    work_width: 0,
+                    work_height: 0,
+                },
+            },
+            Case {
+                label: "unicode name survives lossy decode, 100dpi truncates to 104%",
+                device_name: device(r"\\.\DISPLAYé😀"),
+                monitor_rect: (0, 0, 2560, 1440),
+                work_rect: (0, 0, 2560, 1400),
+                primary: true,
+                dpi_x: 100,
+                current_mode: None,
+                expected: MonitorInfo {
+                    name: r"\\.\DISPLAYé😀".to_owned(),
+                    width: 2560,
+                    height: 1440,
+                    scale_percent: 104,
+                    primary: true,
+                    x: 0,
+                    y: 0,
+                    work_width: 2560,
+                    work_height: 1400,
+                },
+            },
+            Case {
+                label: "saturating dpi scale does not wrap",
+                device_name: device(r"\\.\DISPLAY3"),
+                monitor_rect: (0, 0, 1920, 1080),
+                work_rect: (0, 0, 1920, 1080),
+                primary: false,
+                dpi_x: u32::MAX,
+                current_mode: None,
+                expected: MonitorInfo {
+                    name: r"\\.\DISPLAY3".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    scale_percent: u32::MAX / 96,
+                    primary: false,
+                    x: 0,
+                    y: 0,
+                    work_width: 1920,
+                    work_height: 1080,
+                },
+            },
+        ];
+        for case in cases {
+            let mapped = monitor_info_from_fields(
+                &case.device_name,
+                case.monitor_rect,
+                case.work_rect,
+                case.primary,
+                case.dpi_x,
+                case.current_mode,
+            );
+            assert_eq!(mapped, case.expected, "case: {}", case.label);
+        }
+    }
+
+    // Property test for the pure clipping behind `apply_work_area`
+    // (`clipped_work_area` itself): the clipped work area never exceeds
+    // the monitor mode, disjoint rectangles keep the full-mode fallback,
+    // and a positive overlap yields exactly the overlap size. Rectangles
+    // are generated as bounded tuples so negative origins, zero sizes and
+    // disjoint layouts all occur.
+    proptest! {
+        #[test]
+        fn clipped_work_area_stays_in_bounds_and_falls_back_when_disjoint(
+            (mx, my, mw, mh, wx, wy, ww, wh) in (
+                -3000..=3000i32,
+                -3000..=3000i32,
+                0..=3000u32,
+                0..=3000u32,
+                -3000..=3000i32,
+                -3000..=3000i32,
+                0..=3000u32,
+                0..=3000u32
+            ),
+        ) {
+            let mon = MonitorInfo {
+                name: String::new(),
+                width: mw,
+                height: mh,
+                scale_percent: 100,
+                primary: false,
+                x: mx,
+                y: my,
+                work_width: mw,
+                work_height: mh,
+            };
+            let (cw, ch) = clipped_work_area(&mon, (wx, wy, ww, wh));
+            prop_assert!(cw <= mw);
+            prop_assert!(ch <= mh);
+            // Independent overlap computation in i64 (bounded inputs, so
+            // every sum fits easily and converts back to u32 below).
+            let left = i64::from(mx).max(i64::from(wx));
+            let top = i64::from(my).max(i64::from(wy));
+            let right = (i64::from(mx) + i64::from(mw)).min(i64::from(wx) + i64::from(ww));
+            let bottom = (i64::from(my) + i64::from(mh)).min(i64::from(wy) + i64::from(wh));
+            let overlap_w = right.saturating_sub(left).max(0);
+            let overlap_h = bottom.saturating_sub(top).max(0);
+            if overlap_w == 0 || overlap_h == 0 {
+                prop_assert_eq!((cw, ch), (mw, mh));
+            } else {
+                prop_assert!(cw > 0 && ch > 0);
+                prop_assert_eq!(cw, u32::try_from(overlap_w).unwrap_or(u32::MAX));
+                prop_assert_eq!(ch, u32::try_from(overlap_h).unwrap_or(u32::MAX));
+            }
+        }
     }
 }

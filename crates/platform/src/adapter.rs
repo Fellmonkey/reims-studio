@@ -16,14 +16,37 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use reims_core::contracts::{
-    ContractError, EngineManifest, GraphicsMode, HiDpi, HostOs, Validate, VmConfig,
+    ContractError, EngineManifest, GraphicsMode, HiDpi, HostOs, SLIRP_GATEWAY, Validate, VmConfig,
 };
 use thiserror::Error;
 
 /// Highest ABI version understood by this adapter.
 pub const LATEST_ABI: u32 = 1;
 
-const SLIRP_NETWORK: &str = "net=10.0.2.0/24,host=10.0.2.2";
+// `concat!` only accepts literals, so build the network string's bytes in a
+// const fn to derive it from the core gateway constant.
+const SLIRP_NETWORK_PREFIX: &[u8] = b"net=10.0.2.0/24,host=";
+const SLIRP_NETWORK_LEN: usize = SLIRP_NETWORK_PREFIX.len() + SLIRP_GATEWAY.len();
+const fn slirp_network_bytes() -> [u8; SLIRP_NETWORK_LEN] {
+    let gateway = SLIRP_GATEWAY.as_bytes();
+    let mut bytes = [0u8; SLIRP_NETWORK_LEN];
+    let mut i = 0;
+    while i < SLIRP_NETWORK_PREFIX.len() {
+        bytes[i] = SLIRP_NETWORK_PREFIX[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < gateway.len() {
+        bytes[SLIRP_NETWORK_PREFIX.len() + j] = gateway[j];
+        j += 1;
+    }
+    bytes
+}
+const SLIRP_NETWORK_BYTES: [u8; SLIRP_NETWORK_LEN] = slirp_network_bytes();
+const SLIRP_NETWORK: &str = match core::str::from_utf8(&SLIRP_NETWORK_BYTES) {
+    Ok(value) => value,
+    Err(_) => panic!("SLIRP network is not valid UTF-8"),
+};
 const APPLE_SMC_OSK: &str = "ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc";
 const ENGINE_LOG: &str = "warn,reims_vgpu_core::device::lifecycle=info";
 
@@ -170,140 +193,151 @@ impl EngineAdapter {
         let safe_mode = spec.vm.graphics == GraphicsMode::SvgaSafe;
 
         let mut args = Vec::new();
-        if safe_mode {
-            args.push(String::from("-machine"));
-            args.push(machine_arg(spec.os, spec.vm.graphics));
-        } else {
-            args.push(String::from("-machine"));
-            args.push(machine_arg(spec.os, spec.vm.graphics));
-            args.push(String::from("-display"));
-            args.push(String::from("none"));
-            args.push(String::from("-vga"));
-            args.push(String::from("none"));
+        pair(
+            &mut args,
+            "-machine",
+            machine_arg(spec.os, spec.vm.graphics),
+        );
+        if !safe_mode {
+            pair(&mut args, "-display", "none");
+            pair(&mut args, "-vga", "none");
         }
-        args.push(String::from("-smp"));
-        args.push(format!("{vcpus},sockets=1,cores={vcpus},threads=1"));
-        args.push(String::from("-rtc"));
-        args.push(String::from("base=utc,clock=host"));
-        args.push(String::from("-m"));
-        args.push(ram.clone());
-        args.push(String::from("-object"));
-        args.push(memory_backend(spec, &vcpus, &ram));
-        args.push(String::from("-accel"));
-        args.push(String::from(if spec.os == HostOs::Windows {
-            "whpx"
-        } else {
-            "kvm"
-        }));
-        args.push(String::from("-cpu"));
-        args.push(cpu_arg(spec.os));
-        args.push(String::from("-global"));
-        args.push(String::from(
+        pair(
+            &mut args,
+            "-smp",
+            format!("{vcpus},sockets=1,cores={vcpus},threads=1"),
+        );
+        pair(&mut args, "-rtc", "base=utc,clock=host");
+        pair(&mut args, "-m", ram.clone());
+        pair(&mut args, "-object", memory_backend(spec, &vcpus, &ram));
+        pair(
+            &mut args,
+            "-accel",
+            if spec.os == HostOs::Windows {
+                "whpx"
+            } else {
+                "kvm"
+            },
+        );
+        pair(&mut args, "-cpu", cpu_arg(spec.os));
+        pair(
+            &mut args,
+            "-global",
             "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
-        ));
-        args.push(String::from("-global"));
-        args.push(String::from("ICH9-LPC.disable_s3=1"));
-        args.push(String::from("-device"));
-        args.push(String::from(
+        );
+        pair(&mut args, "-global", "ICH9-LPC.disable_s3=1");
+        pair(
+            &mut args,
+            "-device",
             "pcie-root-port,bus=pcie.0,addr=0x1,slot=1,speed=16,width=32",
-        ));
+        );
         // Upstream runs every disk on an AHCI controller. The legacy ISA IDE
         // bus makes QEMU look for kvmvapic.bin, which is absent from the
         // portable bundle, and the VM exits before firmware starts.
-        args.push(String::from("-device"));
-        args.push(String::from("ich9-ahci,id=sata,addr=0x2"));
+        pair(&mut args, "-device", "ich9-ahci,id=sata,addr=0x2");
 
-        args.push(String::from("-drive"));
-        args.push(format!(
-            "if=pflash,format=raw,readonly=on,file={engine}/firmware/OVMF_CODE.fd"
-        ));
-        args.push(String::from("-drive"));
-        args.push(String::from("if=pflash,format=raw,file=OVMF_VARS.fd"));
+        pair(
+            &mut args,
+            "-drive",
+            format!("if=pflash,format=raw,readonly=on,file={engine}/firmware/OVMF_CODE.fd"),
+        );
+        pair(
+            &mut args,
+            "-drive",
+            "if=pflash,format=raw,file=OVMF_VARS.fd",
+        );
 
-        args.push(String::from("-drive"));
-        args.push(String::from(
+        pair(
+            &mut args,
+            "-drive",
             "if=none,id=opencore,format=qcow2,file=OpenCore.qcow2",
-        ));
-        args.push(String::from("-device"));
-        args.push(String::from("ide-hd,bus=sata.0,drive=opencore,bootindex=1"));
+        );
+        pair(
+            &mut args,
+            "-device",
+            "ide-hd,bus=sata.0,drive=opencore,bootindex=1",
+        );
 
         if let Some(image) = &spec.installer_image {
-            args.push(String::from("-drive"));
-            args.push(format!(
-                "if=none,id=installer,format=raw,snapshot=on,file={image}"
-            ));
-            args.push(String::from("-device"));
-            args.push(String::from("ide-hd,bus=sata.1,drive=installer"));
+            pair(
+                &mut args,
+                "-drive",
+                format!("if=none,id=installer,format=raw,snapshot=on,file={image}"),
+            );
+            pair(&mut args, "-device", "ide-hd,bus=sata.1,drive=installer");
         }
 
-        args.push(String::from("-drive"));
-        args.push(String::from(
+        pair(
+            &mut args,
+            "-drive",
             "if=none,id=disk0,format=qcow2,file=disk.qcow2,discard=unmap,detect-zeroes=unmap,aio=threads,cache=writeback",
-        ));
-        args.push(String::from("-device"));
-        if spec.vm.disk_bus == reims_core::contracts::DiskBus::Nvme {
-            args.push(String::from(
-                "nvme,addr=0xa,id=nvme0,serial=REIMSSTUDIO1,drive=disk0",
-            ));
-        } else {
-            args.push(String::from(
-                "ide-hd,bus=sata.2,drive=disk0,rotation_rate=1",
-            ));
-        }
+        );
+        pair(
+            &mut args,
+            "-device",
+            if spec.vm.disk_bus == reims_core::contracts::DiskBus::Nvme {
+                "nvme,addr=0xa,id=nvme0,serial=REIMSSTUDIO1,drive=disk0"
+            } else {
+                "ide-hd,bus=sata.2,drive=disk0,rotation_rate=1"
+            },
+        );
 
-        args.push(String::from("-device"));
-        args.push(graphics_device(spec, &engine));
+        pair(&mut args, "-device", graphics_device(spec, &engine));
 
-        args.push(String::from("-device"));
-        args.push(format!(
-            "virtio-net-pci,addr=0x4,netdev=net0,ctrl_vq=off,mac={},romfile=",
-            spec.vm.mac
-        ));
-        args.push(String::from("-netdev"));
+        pair(
+            &mut args,
+            "-device",
+            format!(
+                "virtio-net-pci,addr=0x4,netdev=net0,ctrl_vq=off,mac={},romfile=",
+                spec.vm.mac
+            ),
+        );
         let mut netdev = format!("user,id=net0,{SLIRP_NETWORK}");
         for forward in &spec.vm.forwards {
             netdev.push_str(&format!(",hostfwd={}", forward.hostfwd()));
         }
-        args.push(netdev);
+        pair(&mut args, "-netdev", netdev);
 
-        args.push(String::from("-device"));
-        args.push(String::from(
+        pair(
+            &mut args,
+            "-device",
             "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7",
-        ));
-        args.push(String::from("-device"));
-        args.push(String::from("usb-kbd,bus=xhci.0"));
-        args.push(String::from("-device"));
-        args.push(String::from("usb-tablet,bus=xhci.0"));
+        );
+        pair(&mut args, "-device", "usb-kbd,bus=xhci.0");
+        pair(&mut args, "-device", "usb-tablet,bus=xhci.0");
         for device in &spec.vm.usb_devices {
-            args.push(String::from("-device"));
-            args.push(format!(
-                "usb-host,bus=xhci.0,vendorid=0x{},productid=0x{}",
-                device.vid, device.pid
-            ));
+            pair(
+                &mut args,
+                "-device",
+                format!(
+                    "usb-host,bus=xhci.0,vendorid=0x{},productid=0x{}",
+                    device.vid, device.pid
+                ),
+            );
         }
 
         if spec.vm.audio {
-            args.push(String::from("-device"));
-            args.push(String::from("virtio-sound-pci,addr=0x7,streams=1"));
-            args.push(String::from("-device"));
-            args.push(String::from(
+            pair(&mut args, "-device", "virtio-sound-pci,addr=0x7,streams=1");
+            pair(
+                &mut args,
+                "-device",
                 "virtio-sound-pci,addr=0x8,streams=1,input-streams=1",
-            ));
+            );
         }
 
-        args.push(String::from("-device"));
-        args.push(format!("isa-applesmc,osk={APPLE_SMC_OSK}"));
-        args.push(String::from("-serial"));
-        args.push(String::from("none"));
-        args.push(String::from("-monitor"));
-        args.push(String::from("none"));
-        args.push(String::from("-pidfile"));
-        args.push(String::from("qemu.pid"));
-        args.push(String::from("-qmp"));
-        args.push(format!(
-            "tcp:127.0.0.1:{},server=on,wait=off",
-            spec.qmp_port
-        ));
+        pair(
+            &mut args,
+            "-device",
+            format!("isa-applesmc,osk={APPLE_SMC_OSK}"),
+        );
+        pair(&mut args, "-serial", "none");
+        pair(&mut args, "-monitor", "none");
+        pair(&mut args, "-pidfile", "qemu.pid");
+        pair(
+            &mut args,
+            "-qmp",
+            format!("tcp:127.0.0.1:{},server=on,wait=off", spec.qmp_port),
+        );
 
         Ok(CommandSpec {
             program: format!("{engine}/bin/{binary}"),
@@ -312,6 +346,15 @@ impl EngineAdapter {
             working_dir: format!("vms/{}", spec.vm.name),
         })
     }
+}
+
+fn pair(args: &mut Vec<String>, flag: &str, value: impl Into<String>) {
+    args.push(String::from(flag));
+    args.push(value.into());
+}
+
+fn env_set(env: &mut BTreeMap<String, String>, key: &str, value: impl Into<String>) {
+    env.insert(String::from(key), value.into());
 }
 
 fn machine_arg(os: HostOs, graphics: GraphicsMode) -> String {
@@ -369,78 +412,68 @@ fn graphics_device(spec: &VmSpec, engine: &str) -> String {
 
 fn environment(spec: &VmSpec, engine: &str) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    env.insert(String::from("REIMS_VGPU_LOG"), String::from(ENGINE_LOG));
-    env.insert(String::from("REIMS_VGPU_STRICT"), String::from("0"));
+    env_set(&mut env, "REIMS_VGPU_LOG", ENGINE_LOG);
+    env_set(&mut env, "REIMS_VGPU_STRICT", "0");
     if spec.vm.lock_aspect_ratio && spec.vm.graphics.supports_aspect_lock() {
-        env.insert(
-            String::from("REIMS_VGPU_WINDOW_LOCK_ASPECT"),
-            String::from("1"),
-        );
+        env_set(&mut env, "REIMS_VGPU_WINDOW_LOCK_ASPECT", "1");
     }
-    env.insert(String::from("__GL_SHADER_DISK_CACHE"), String::from("1"));
-    env.insert(
-        String::from("__GL_SHADER_DISK_CACHE_PATH"),
+    env_set(&mut env, "__GL_SHADER_DISK_CACHE", "1");
+    env_set(
+        &mut env,
+        "__GL_SHADER_DISK_CACHE_PATH",
         spec.shader_cache_dir.clone(),
     );
-    env.insert(
-        String::from("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP"),
-        String::from("1"),
-    );
-    env.insert(
-        String::from("MESA_SHADER_CACHE_DIR"),
+    env_set(&mut env, "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1");
+    env_set(
+        &mut env,
+        "MESA_SHADER_CACHE_DIR",
         spec.shader_cache_dir.clone(),
     );
-    env.insert(
-        String::from("MESA_SHADER_CACHE_MAX_SIZE"),
-        String::from("2G"),
-    );
+    env_set(&mut env, "MESA_SHADER_CACHE_MAX_SIZE", "2G");
     if spec.os == HostOs::Linux {
-        env.insert(String::from("XDG_CACHE_HOME"), String::from("../../cache"));
+        env_set(&mut env, "XDG_CACHE_HOME", "../../cache");
         if spec.vm.graphics == GraphicsMode::Lavapipe {
-            env.insert(
-                String::from("VK_LOADER_DRIVERS_SELECT"),
-                String::from("lavapipe"),
-            );
+            env_set(&mut env, "VK_LOADER_DRIVERS_SELECT", "lavapipe");
         }
     }
     // reims-ctl's device-select path: the bundled layer exposes the guest to
     // one GPU even where several report identical VID:DID pairs. Without this
     // the guest window can stay black or never open at all.
     if spec.vm.graphics != GraphicsMode::SvgaSafe {
-        env.insert(
-            String::from("VK_LOADER_LAYERS_ENABLE"),
-            String::from("VK_LAYER_REIMS_gpu_select"),
+        env_set(
+            &mut env,
+            "VK_LOADER_LAYERS_ENABLE",
+            "VK_LAYER_REIMS_gpu_select",
         );
-        env.insert(String::from("VK_ADD_LAYER_PATH"), format!("{engine}/bin"));
+        env_set(&mut env, "VK_ADD_LAYER_PATH", format!("{engine}/bin"));
         if !spec.gpu_select.is_empty() {
-            env.insert(String::from("REIMS_GPU_SELECT"), spec.gpu_select.clone());
+            env_set(&mut env, "REIMS_GPU_SELECT", spec.gpu_select.clone());
         }
         if let Some((vendor, device)) = spec.gpu_ids {
             // Upstream sets Mesa's variable and the loader's, in that order.
-            env.insert(
-                String::from("MESA_VK_DEVICE_SELECT"),
+            env_set(
+                &mut env,
+                "MESA_VK_DEVICE_SELECT",
                 format!("{vendor:04x}:{device:04x}"),
             );
-            env.insert(
-                String::from("VK_LOADER_DEVICE_SELECT"),
+            env_set(
+                &mut env,
+                "VK_LOADER_DEVICE_SELECT",
                 format!("{vendor:#06x}:{device:#06x}"),
             );
         }
     }
     if let Some(file) = &spec.gpu_driver_file {
         // Loaders before 1.3.207 read VK_ICD_FILENAMES instead.
-        env.insert(String::from("VK_DRIVER_FILES"), file.clone());
-        env.insert(String::from("VK_ICD_FILENAMES"), file.clone());
+        env_set(&mut env, "VK_DRIVER_FILES", file.clone());
+        env_set(&mut env, "VK_ICD_FILENAMES", file.clone());
     }
     if let (Some(name), Some(path)) = (
         &spec.manifest.va_driver_name,
         &spec.manifest.va_drivers_relpath,
     ) {
-        env.insert(String::from("LIBVA_DRIVER_NAME"), name.clone());
-        env.insert(
-            String::from("LIBVA_DRIVERS_PATH"),
-            format!("{engine}/{path}"),
-        );
+        env_set(&mut env, "LIBVA_DRIVER_NAME", name.clone());
+        env_set(&mut env, "LIBVA_DRIVERS_PATH", format!("{engine}/{path}"));
     }
     env
 }

@@ -43,6 +43,7 @@ pub(crate) mod guest_window;
 pub mod metrics;
 pub(crate) mod monitors;
 pub mod preflight;
+pub(crate) mod proc;
 
 pub use adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
 // The pure clipboard codecs (build_hdrop/parse_hdrop/dib_to_png/png_to_dib/
@@ -69,3 +70,4 @@ pub use preflight::{
     PreflightInput, PreflightReport, VulkanInput, WhpxState, available_memory_mib,
     map_count_target,
 };
+pub use proc::find_executable;
