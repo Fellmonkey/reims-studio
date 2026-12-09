@@ -724,6 +724,7 @@ act-clipboard-files-applied-log =
 act-clipboard-files-staged = Файлы гостя сохранены в { $path } (помещение файлов в буфер обмена хоста возможно только в Windows)
 act-clipboard-image-applied-log = Изображение из буфера обмена гостя помещено в буфер обмена хоста
 act-clipboard-image-not-applied = Не удалось поместить изображение гостя в буфер обмена хоста
+act-clipboard-image-staged = Изображение гостя сохранено в { $path } (помещение изображений в буфер обмена хоста здесь недоступно)
 settings-display-eyebrow = Дисплей и общий доступ
 settings-display-title = Дисплей гостя и буфер обмена
 cfg-display-title = Дисплей и буфер обмена

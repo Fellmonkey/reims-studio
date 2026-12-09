@@ -711,6 +711,7 @@ act-clipboard-files-applied-log =
 act-clipboard-files-staged = Archivos del invitado guardados en { $path } (copiar archivos al portapapeles del equipo anfitrión solo es posible en Windows)
 act-clipboard-image-applied-log = La imagen del portapapeles del invitado se copió en el portapapeles del equipo anfitrión
 act-clipboard-image-not-applied = No se pudo copiar la imagen del invitado al portapapeles del equipo anfitrión
+act-clipboard-image-staged = Imagen del invitado guardada en { $path } (pegar imágenes en el portapapeles del equipo no está disponible aquí)
 settings-display-eyebrow = Pantalla y recursos compartidos
 settings-display-title = Pantalla del invitado y portapapeles
 cfg-display-title = Pantalla y portapapeles

@@ -189,6 +189,18 @@ pub(crate) fn poll_tray_events() -> Vec<TrayEvent> {
     platform::poll_events()
 }
 
+/// Parses `gdbus call ... org.freedesktop.DBus.NameHasOwner` output:
+/// `(true,)` when the named service has an owner, `(false,)` when it
+/// does not, and `None` for anything else (probe indeterminate).
+#[cfg(any(target_os = "linux", test))]
+fn parse_name_has_owner(text: &str) -> Option<bool> {
+    match text.trim() {
+        "(true,)" => Some(true),
+        "(false,)" => Some(false),
+        _ => None,
+    }
+}
+
 /// Pixel size of the rendered tray icon (square).
 #[cfg(any(windows, target_os = "linux"))]
 const TRAY_ICON_SIZE: u32 = 32;
@@ -363,7 +375,7 @@ mod platform {
 
     use ksni::blocking::TrayMethods as _;
 
-    use super::{TRAY_ICON_SIZE, TrayEvent, TrayItem, tray_icon_rgba};
+    use super::{TRAY_ICON_SIZE, TrayEvent, TrayItem, parse_name_has_owner, tray_icon_rgba};
 
     /// Live ksni state: the service handle plus the event receiver the
     /// menu callbacks send into.
@@ -469,6 +481,36 @@ mod platform {
             if slot.is_some() {
                 return true;
             }
+            // Probe for a StatusNotifierWatcher (absent on a stock GNOME
+            // session): with one present, `assume_sni_available(false)`
+            // fails fast when the host never answers; with none present,
+            // do not spawn an invisible service at all — the tick
+            // handler's retry re-probes when a watcher/extension appears.
+            // An indeterminate probe (gdbus missing/timed out/unparsable)
+            // keeps the old soft-wait fallback.
+            let has_watcher = crate::output::run_bounded(
+                "gdbus",
+                &[
+                    "call",
+                    "--timeout",
+                    "2",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.DBus",
+                    "--object-path",
+                    "/org/freedesktop/DBus",
+                    "--method",
+                    "org.freedesktop.DBus.NameHasOwner",
+                    "org.kde.StatusNotifierWatcher",
+                ],
+                std::time::Duration::from_secs(3),
+            )
+            .and_then(|output| parse_name_has_owner(&String::from_utf8_lossy(&output.stdout)));
+            let assume_sni_available = match has_watcher {
+                Some(true) => false,
+                Some(false) => return false,
+                None => true,
+            };
             let (sender, events) = channel();
             let tray = LinuxTray {
                 sender,
@@ -476,8 +518,9 @@ mod platform {
                 icon: argb_icon(),
             };
             // Keep the service alive across a not-yet-ready desktop
-            // (watcher/host may appear moments after login launch).
-            match tray.assume_sni_available(true).spawn() {
+            // (watcher/host may appear moments after login launch) when
+            // only the indeterminate-probe fallback spawned it.
+            match tray.assume_sni_available(assume_sni_available).spawn() {
                 Ok(handle) => {
                     *slot = Some(State { handle, events });
                     true
@@ -559,6 +602,7 @@ mod tests {
     use crate::tray::TrayEvent;
     use crate::tray::TrayItem;
     use crate::tray::message_for_tray_event;
+    use crate::tray::parse_name_has_owner;
     use crate::tray::tray_icon_rgba;
     use crate::tray::tray_menu_model;
     use crate::tray::tray_menu_signature;
@@ -730,6 +774,15 @@ mod tests {
         // A stale click while a migration runs maps to nothing.
         studio.suspend.busy = true;
         assert!(message_for_tray_event(&studio, TrayEvent::VmAction).is_none());
+    }
+
+    #[test]
+    fn parse_name_has_owner_covers_gdbus_boolean_tuple() {
+        assert_eq!(parse_name_has_owner("(true,)"), Some(true));
+        assert_eq!(parse_name_has_owner("(false,)"), Some(false));
+        assert_eq!(parse_name_has_owner("(true,)\n"), Some(true));
+        assert_eq!(parse_name_has_owner("garbage"), None);
+        assert_eq!(parse_name_has_owner(""), None);
     }
 
     #[cfg(any(windows, target_os = "linux"))]

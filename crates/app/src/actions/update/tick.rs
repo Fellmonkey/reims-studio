@@ -348,22 +348,35 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     // through the existing messages. Both are no-ops without a tray
     // (other platforms, tray creation failed, or tests), and the model
     // is computed after the liveness updates above so it is fresh.
-    if studio.tray.available {
+    // A tray that could not be created at boot (e.g. no
+    // StatusNotifierWatcher on a stock GNOME session yet) is retried
+    // here: boot already called `init_tray` once, so the first tick
+    // retry is immediate, and later retries wait out `init_retry_ticks`
+    // (counted down in the else branch) before probing again.
+    if studio.tray.available || studio.tray.init_retry_ticks == 0 {
         let tray_model = crate::tray::tray_menu_model(studio);
-        let signature = crate::tray::tray_menu_signature(&tray_model);
-        if signature != studio.tray.menu_signature {
-            // Advance the signature only when the rebuild landed; on
-            // failure keep the old one so the next tick retries instead
-            // of believing the new menu is already in place.
-            if crate::tray::rebuild_tray(&tray_model) {
-                studio.tray.menu_signature = signature;
+        if !studio.tray.available {
+            studio.tray.available = crate::tray::init_tray(&tray_model);
+            studio.tray.init_retry_ticks = 20;
+        }
+        if studio.tray.available {
+            let signature = crate::tray::tray_menu_signature(&tray_model);
+            if signature != studio.tray.menu_signature {
+                // Advance the signature only when the rebuild landed; on
+                // failure keep the old one so the next tick retries instead
+                // of believing the new menu is already in place.
+                if crate::tray::rebuild_tray(&tray_model) {
+                    studio.tray.menu_signature = signature;
+                }
+            }
+            for event in crate::tray::poll_tray_events() {
+                if let Some(message) = crate::tray::message_for_tray_event(studio, event) {
+                    tasks.push(Task::done(message));
+                }
             }
         }
-        for event in crate::tray::poll_tray_events() {
-            if let Some(message) = crate::tray::message_for_tray_event(studio, event) {
-                tasks.push(Task::done(message));
-            }
-        }
+    } else {
+        studio.tray.init_retry_ticks -= 1;
     }
     // A `--cli focus` (or a second GUI launch) asked this instance forward.
     if studio.tray.pipe_focus.swap(false, Ordering::Relaxed) {

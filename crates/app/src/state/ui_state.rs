@@ -377,6 +377,10 @@ pub(crate) struct TrayState {
     pub(crate) menu_signature: String,
     /// Whether the platform tray icon was created at boot.
     pub(crate) available: bool,
+    /// Ticks until the next tray-init retry while no tray is available
+    /// (e.g. a StatusNotifierWatcher that appears after launch); zero
+    /// means a retry is due on the next tick.
+    pub(crate) init_retry_ticks: u8,
     /// Set by the pipe server thread when a `--cli focus` (or a second GUI
     /// launch) asks this instance to come forward; consumed on tick.
     pub(crate) pipe_focus: Arc<AtomicBool>,

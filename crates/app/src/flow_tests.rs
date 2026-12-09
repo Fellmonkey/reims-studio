@@ -1571,8 +1571,8 @@ fn facts_fixture() -> host_facts::Facts {
         vulkan_ge_13: None,
         vulkan_min_version: None,
         nvidia: false,
-        sound_output: true,
-        sound_input: false,
+        sound_output: Some(true),
+        sound_input: Some(false),
         udev_rule_present: true,
         usb_devices_usable: false,
         vm_max_map_count: Some(65530),
@@ -1631,8 +1631,10 @@ fn diagnose_builds_preflight_input_from_facts() {
         std::env::var_os("WAYLAND_DISPLAY").is_some()
     );
     assert!(input.audio.audio_enabled);
-    assert!(input.audio.sound_output);
-    assert!(!input.audio.sound_input);
+    assert_eq!(input.audio.sound_output, Some(true));
+    assert_eq!(input.audio.sound_input, Some(false));
+    // A probed NVIDIA-only list is a confirmed non-AMD host.
+    assert_eq!(input.gpu.amd_gpu, Some(false));
 }
 
 #[test]

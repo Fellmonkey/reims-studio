@@ -715,6 +715,7 @@ act-clipboard-files-applied-log =
 act-clipboard-files-staged = Dateien des Gasts gespeichert unter { $path } (Dateien in die Zwischenablage des Wirtsystems zu kopieren ist nur unter Windows möglich)
 act-clipboard-image-applied-log = Das Bild aus der Zwischenablage des Gasts wurde in die Zwischenablage des Wirtsystems übernommen
 act-clipboard-image-not-applied = Das Bild des Gasts konnte nicht in die Zwischenablage des Wirtsystems übernommen werden
+act-clipboard-image-staged = Gastbild gespeichert unter { $path } (Bilder können hier nicht in die Zwischenablage des Wirtsystems übernommen werden)
 settings-display-eyebrow = Anzeige & Freigabe
 settings-display-title = Anzeige des Gasts und Zwischenablage
 cfg-display-title = Anzeige und Zwischenablage

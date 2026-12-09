@@ -715,6 +715,7 @@ act-clipboard-files-applied-log =
 act-clipboard-files-staged = Fichiers de l'invité enregistrés dans { $path } (la copie de fichiers dans le presse-papiers de l'hôte n'est possible que sous Windows)
 act-clipboard-image-applied-log = Image du presse-papiers de l'invité copiée dans le presse-papiers de l'hôte
 act-clipboard-image-not-applied = Impossible de copier l'image de l'invité dans le presse-papiers de l'hôte
+act-clipboard-image-staged = Image de l'invité enregistrée dans { $path } (la copie d'images dans le presse-papiers de l'hôte n'est pas disponible ici)
 settings-display-eyebrow = Affichage et partage
 settings-display-title = Affichage de l'invité et presse-papiers
 cfg-display-title = Affichage et presse-papiers

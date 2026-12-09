@@ -287,7 +287,13 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     }
                     Task::none()
                 }
-                crate::GuestTypedClipboard::Image { id, applied } => {
+                crate::GuestTypedClipboard::Image { id, dir, applied } => {
+                    // Same contract as Files above: the staged `image.png`
+                    // IS the delivery when the platform write is unavailable
+                    // (no wl-copy/xclip on Linux), so the payload may be
+                    // marked consumed off Windows. On Windows a failed write
+                    // keeps the payload for the next poll instead of acking
+                    // the staged file away.
                     if applied || !cfg!(windows) {
                         studio.bridge.clipboard_applied_id = id;
                     }
@@ -296,8 +302,13 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     if applied {
                         studio.push_log(studio.locale.tr("act-clipboard-image-applied-log"));
                     } else {
-                        studio.status =
-                            Notice::warning(studio.locale.tr("act-clipboard-image-not-applied"));
+                        studio.status = Notice::warning(studio.locale.tr_args(
+                            "act-clipboard-image-staged",
+                            &crate::i18n::make_args([(
+                                "path",
+                                crate::i18n::owned_arg(dir.join("image.png").display().to_string()),
+                            )]),
+                        ));
                     }
                     Task::none()
                 }

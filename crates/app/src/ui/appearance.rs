@@ -7,17 +7,19 @@ use shadcn_iced::prelude::Mode;
 pub fn detect_system_mode() -> Mode {
     #[cfg(windows)]
     {
-        let mut command = std::process::Command::new("reg.exe");
-        crate::output::no_console_window(&mut command);
-        let query = command
-            .args([
+        // Bounded like every other host probe: a wedged reg.exe must not hang
+        // the follow-system worker forever.
+        let query = crate::output::run_bounded(
+            "reg.exe",
+            &[
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
                 "/v",
                 "AppsUseLightTheme",
-            ])
-            .output();
-        if let Ok(output) = query
+            ],
+            crate::output::PROBE_TIMEOUT,
+        );
+        if let Some(output) = query
             && let Some(mode) =
                 parse_reg_apps_use_light_theme(&String::from_utf8_lossy(&output.stdout))
         {
@@ -26,19 +28,43 @@ pub fn detect_system_mode() -> Mode {
     }
     #[cfg(target_os = "linux")]
     {
-        // Preference order: GNOME `gsettings`, KDE `kdeglobals`, then the
-        // `GTK_THEME` hint. Other desktops expose neither schema nor file,
-        // so under follow-system they resolve to Dark (the fallthrough
-        // below) unless `GTK_THEME` carries `:dark`. Reading the
-        // freedesktop appearance portal (`org.freedesktop.appearance`)
-        // would cover them too, but it needs a D-Bus dependency this
-        // launcher otherwise avoids on the theme path.
-        let mut command = std::process::Command::new("gsettings");
-        crate::output::no_console_window(&mut command);
-        let query = command
-            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-            .output();
-        if let Ok(output) = query
+        // Preference order: the freedesktop appearance portal
+        // (`org.freedesktop.appearance`), GNOME `gsettings`, KDE
+        // `kdeglobals`, then the `GTK_THEME` hint. The portal is read
+        // through a bounded `gdbus` subprocess (`output::run_bounded`),
+        // so no D-Bus dependency is needed on the theme path; its
+        // `color-scheme` of 0 (no preference) falls through to the
+        // remaining sources. Other desktops expose neither portal
+        // answer, schema, nor file, so under follow-system they resolve
+        // to Dark (the fallthrough below) unless `GTK_THEME` carries
+        // `:dark`.
+        if let Some(output) = crate::output::run_bounded(
+            "gdbus",
+            &[
+                "call",
+                "--timeout",
+                "2",
+                "--session",
+                "--dest",
+                "org.freedesktop.portal.Desktop",
+                "--object-path",
+                "/org/freedesktop/portal/desktop",
+                "--method",
+                "org.freedesktop.portal.Settings.Read",
+                "org.freedesktop.appearance",
+                "color-scheme",
+            ],
+            std::time::Duration::from_secs(3),
+        ) && let Some(mode) = parse_portal_color_scheme(&String::from_utf8_lossy(&output.stdout))
+        {
+            return mode;
+        }
+        let query = crate::output::run_bounded(
+            "gsettings",
+            &["get", "org.gnome.desktop.interface", "color-scheme"],
+            crate::output::PROBE_TIMEOUT,
+        );
+        if let Some(output) = query
             && let Some(mode) =
                 parse_gsettings_color_scheme(&String::from_utf8_lossy(&output.stdout))
         {
@@ -72,6 +98,22 @@ fn parse_reg_apps_use_light_theme(text: &str) -> Option<Mode> {
         return Some(Mode::Dark);
     }
     None
+}
+
+/// Parses `gdbus call ... org.freedesktop.portal.Settings.Read
+/// org.freedesktop.appearance color-scheme` output: the unsigned after
+/// `uint32` is 1 for prefer-dark and 2 for prefer-light (per the portal
+/// spec); 0 (no preference) and anything else fall through to the next
+/// appearance source.
+#[cfg(any(target_os = "linux", test))]
+fn parse_portal_color_scheme(text: &str) -> Option<Mode> {
+    let rest = text.split("uint32").nth(1)?.trim_start();
+    let token: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    match token.parse::<u32>().ok()? {
+        1 => Some(Mode::Dark),
+        2 => Some(Mode::Light),
+        _ => None,
+    }
 }
 
 /// Parses `gsettings get org.gnome.desktop.interface color-scheme`:
@@ -132,7 +174,8 @@ mod tests {
     #[test]
     fn appearance_probe_parsers_cover_each_desktop_source() {
         use super::{
-            parse_gsettings_color_scheme, parse_kdeglobals, parse_reg_apps_use_light_theme,
+            parse_gsettings_color_scheme, parse_kdeglobals, parse_portal_color_scheme,
+            parse_reg_apps_use_light_theme,
         };
 
         // reg.exe: a DWORD value line, 0x1 light / 0x0 dark.
@@ -141,6 +184,19 @@ mod tests {
         assert_eq!(parse_reg_apps_use_light_theme(light), Some(Mode::Light));
         assert_eq!(parse_reg_apps_use_light_theme(&dark), Some(Mode::Dark));
         assert_eq!(parse_reg_apps_use_light_theme("value not found"), None);
+
+        // Portal: live gdbus answers — 0 no-preference falls through.
+        assert_eq!(parse_portal_color_scheme("(<<uint32 0>>,)"), None);
+        assert_eq!(
+            parse_portal_color_scheme("(<<uint32 1>>,)"),
+            Some(Mode::Dark)
+        );
+        assert_eq!(
+            parse_portal_color_scheme("(<<uint32 2>>,)"),
+            Some(Mode::Light)
+        );
+        assert_eq!(parse_portal_color_scheme("garbage"), None);
+        assert_eq!(parse_portal_color_scheme("(<<uint32 7>>,)"), None);
 
         // gsettings: prefer-light / prefer-dark / default.
         assert_eq!(

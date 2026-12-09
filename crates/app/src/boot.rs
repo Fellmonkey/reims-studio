@@ -675,6 +675,7 @@ pub(crate) fn boot_from(
             minimize: prefs.tray_minimize,
             menu_signature: String::new(),
             available: false,
+            init_retry_ticks: 0,
             pipe_focus: Arc::new(AtomicBool::new(false)),
         },
     };

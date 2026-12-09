@@ -711,6 +711,7 @@ act-clipboard-files-applied-log =
 act-clipboard-files-staged = Guest files saved to { $path } (files can be placed on the host clipboard only on Windows)
 act-clipboard-image-applied-log = Guest clipboard image applied to the host clipboard
 act-clipboard-image-not-applied = Guest image could not be placed on the host clipboard
+act-clipboard-image-staged = Guest image saved to { $path } (placing images on the host clipboard is unavailable here)
 settings-display-eyebrow = Display & sharing
 settings-display-title = Guest display and clipboard
 cfg-display-title = Display and clipboard

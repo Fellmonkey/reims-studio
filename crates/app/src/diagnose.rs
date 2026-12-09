@@ -123,6 +123,18 @@ pub(crate) fn preflight_input(
             .gpus
             .iter()
             .any(|device| device.label.to_ascii_lowercase().contains("nvidia"));
+    // Vendor scope for the /dev/udmabuf rule: confirmed AMD (vendor id
+    // 0x1002, or a Radeon label) blocks, a fully probed non-AMD list clears,
+    // anything else stays unknown and only warns.
+    let amd_gpu = if gpu.gpus.iter().any(|device| {
+        device.vendor_id == 0x1002 || device.label.to_ascii_lowercase().contains("radeon")
+    }) {
+        Some(true)
+    } else if gpu.answered && !gpu.gpus.is_empty() {
+        Some(false)
+    } else {
+        None
+    };
     PreflightInput {
         host: HostInput {
             os,
@@ -175,6 +187,7 @@ pub(crate) fn preflight_input(
         },
         gpu: GpuInput {
             nvidia_gpu: nvidia,
+            amd_gpu,
             planned_memory_mib: planned_memory.unwrap_or(0),
             wayland_nvidia: nvidia && std::env::var_os("WAYLAND_DISPLAY").is_some(),
         },

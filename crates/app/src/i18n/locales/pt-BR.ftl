@@ -715,6 +715,7 @@ act-clipboard-files-applied-log =
 act-clipboard-files-staged = Arquivos do convidado salvos em { $path } (copiar arquivos para a área de transferência do anfitrião só é possível no Windows)
 act-clipboard-image-applied-log = Imagem da área de transferência do convidado copiada para a área de transferência do anfitrião
 act-clipboard-image-not-applied = Não foi possível copiar a imagem do convidado para a área de transferência do anfitrião
+act-clipboard-image-staged = Imagem do convidado salva em { $path } (copiar imagens para a área de transferência do anfitrião está indisponível aqui)
 settings-display-eyebrow = Tela e compartilhamento
 settings-display-title = Tela do convidado e área de transferência
 cfg-display-title = Tela e área de transferência

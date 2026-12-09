@@ -46,13 +46,14 @@
 //!     },
 //!     gpu: GpuInput {
 //!         nvidia_gpu: false,
+//!         amd_gpu: Some(false),
 //!         planned_memory_mib: 8192,
 //!         wayland_nvidia: false,
 //!     },
 //!     audio: AudioInput {
 //!         audio_enabled: true,
-//!         sound_output: true,
-//!         sound_input: true,
+//!         sound_output: Some(true),
+//!         sound_input: Some(true),
 //!     },
 //! };
 //! let report = PreflightDoctor.check(&input);
@@ -150,6 +151,10 @@ pub enum WhpxState {
     Disabled,
     /// The feature is on, but virtualization is off in the PC's firmware.
     NoHypervisor,
+    /// The host probe failed, so the WHPX state is unknown. Distinct from
+    /// `Disabled`: an unknown state warns instead of blocking startup on a
+    /// guessed feature state.
+    Unknown,
 }
 
 /// GPU selection decided by Pre-Flight.
@@ -184,8 +189,8 @@ pub struct PreflightInput {
 
 /// Machine-wide host facts that every check may need.
 ///
-/// There is no `Default`: [`WhpxState`] has no neutral value, so guessing one
-/// would silently invent a WHPX state.
+/// There is no `Default`: a guessed [`WhpxState`] would silently invent a
+/// WHPX state. A failed probe is [`WhpxState::Unknown`], stated explicitly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostInput {
     /// Host operating system.
@@ -271,6 +276,10 @@ pub struct VulkanInput {
 pub struct GpuInput {
     /// Whether an NVIDIA GPU is present, where the map-count note applies.
     pub nvidia_gpu: bool,
+    /// Whether an AMD GPU is present, which is what the `/dev/udmabuf`
+    /// requirement applies to. `None` when the GPU probe did not answer, so
+    /// the udmabuf rule warns instead of blocking a possibly Intel/NVIDIA host.
+    pub amd_gpu: Option<bool>,
     /// Memory of the largest configured VM, for the map-count note.
     pub planned_memory_mib: u64,
     /// Whether Wayland is combined with an NVIDIA GPU.
@@ -282,10 +291,14 @@ pub struct GpuInput {
 pub struct AudioInput {
     /// Whether guest audio is enabled.
     pub audio_enabled: bool,
-    /// Whether the host has an audio output device.
-    pub sound_output: bool,
-    /// Whether the host has a recording device (a microphone).
-    pub sound_input: bool,
+    /// Whether the host has an audio output device. `None` when the probe
+    /// could not enumerate devices (notably a failed Windows facts batch).
+    pub sound_output: Option<bool>,
+    /// Whether the host has a recording device (a microphone). `None` when
+    /// the probe cannot tell: the Windows `Win32_SoundDevice` count covers
+    /// output devices only, so input stays unknown there instead of mirroring
+    /// the output answer.
+    pub sound_input: Option<bool>,
 }
 
 /// Result of all Pre-Flight checks.
@@ -524,7 +537,10 @@ fn whpx_rule(input: &PreflightInput, context: &mut CheckContext) {
 /// create virtual processors (`whpx_init_vcpu failed: Invalid argument`) even
 /// though the HypervisorPlatform feature looks enabled.
 fn hyperv_hypervisor_rule(input: &PreflightInput, context: &mut CheckContext) {
-    if input.host.whpx != WhpxState::Disabled && !input.host.hyperv_hypervisor_enabled {
+    if input.host.whpx != WhpxState::Disabled
+        && input.host.whpx != WhpxState::Unknown
+        && !input.host.hyperv_hypervisor_enabled
+    {
         context.push(Finding::new(
             "hyperv_hypervisor",
             Level::Blocker,
@@ -616,11 +632,25 @@ fn udmabuf_rule(input: &PreflightInput, context: &mut CheckContext) {
             Level::Ok,
             "/dev/udmabuf is accessible.",
         ));
-    } else {
+    } else if input.gpu.amd_gpu == Some(false) {
+        context.push(Finding::new(
+            "udmabuf",
+            Level::Ok,
+            "/dev/udmabuf is not accessible, but no AMD GPU is present, so AMD guests are not in play.",
+        ));
+    } else if input.gpu.amd_gpu == Some(true) {
         context.push(Finding::new(
             "udmabuf",
             Level::Blocker,
             "Grant read and write access to /dev/udmabuf for AMD guests.",
+        ));
+    } else {
+        context.push(Finding::keyed(
+            "udmabuf",
+            Level::Warning,
+            "unknown-vendor",
+            "/dev/udmabuf is not accessible and the GPU vendor is unknown; AMD guests would be blocked.",
+            Vec::new(),
         ));
     }
 }
@@ -815,6 +845,13 @@ fn whpx_check(state: WhpxState) -> Finding {
             "WHPX is on but no hypervisor runs: enable VT-x or AMD-V in the PC's firmware.",
             Vec::new(),
         ),
+        WhpxState::Unknown => Finding::keyed(
+            "whpx",
+            Level::Warning,
+            "unknown",
+            "WHPX state is unknown: the Windows host probe did not answer.",
+            Vec::new(),
+        ),
     }
 }
 
@@ -983,7 +1020,7 @@ fn sound_check(input: &PreflightInput) -> Finding {
             Vec::new(),
         );
     }
-    if !input.audio.sound_output {
+    if input.audio.sound_output == Some(false) {
         return Finding::keyed(
             "audio",
             Level::Warning,
@@ -992,12 +1029,21 @@ fn sound_check(input: &PreflightInput) -> Finding {
             Vec::new(),
         );
     }
-    if !input.audio.sound_input {
+    if input.audio.sound_input == Some(false) {
         return Finding::keyed(
             "audio",
             Level::Warning,
             "no-input",
             "No recording device (a microphone): VMs record silence.",
+            Vec::new(),
+        );
+    }
+    if input.audio.sound_output.is_none() || input.audio.sound_input.is_none() {
+        return Finding::keyed(
+            "audio",
+            Level::Warning,
+            "unknown",
+            "Audio devices are unknown: the host probe could not enumerate them.",
             Vec::new(),
         );
     }
@@ -1135,13 +1181,14 @@ mod tests {
             },
             gpu: GpuInput {
                 nvidia_gpu: false,
+                amd_gpu: Some(true),
                 planned_memory_mib: 8192,
                 wayland_nvidia: false,
             },
             audio: AudioInput {
                 audio_enabled: true,
-                sound_output: true,
-                sound_input: true,
+                sound_output: Some(true),
+                sound_input: Some(true),
             },
         }
     }
@@ -1315,6 +1362,52 @@ mod tests {
         assert!(report.findings.iter().any(|f| f.code == "desktop"));
     }
 
+    /// The udmabuf requirement is an AMD-guest requirement: scoped down for
+    /// known non-AMD hosts, a warning (not a blocker) when the vendor probe
+    /// did not answer, blocking only for a confirmed AMD GPU.
+    #[test]
+    fn udmabuf_requirement_is_scoped_by_gpu_vendor() {
+        let mut base = input(HostOs::Linux);
+        base.linux.udmabuf_accessible = false;
+
+        let mut intel = base.clone();
+        intel.gpu.amd_gpu = Some(false);
+        assert_eq!(
+            level_of(&PreflightDoctor.check(&intel), "udmabuf"),
+            Some(Level::Ok)
+        );
+
+        let mut unknown = base.clone();
+        unknown.gpu.amd_gpu = None;
+        assert_eq!(
+            level_of(&PreflightDoctor.check(&unknown), "udmabuf"),
+            Some(Level::Warning)
+        );
+
+        let mut amd = base;
+        amd.gpu.amd_gpu = Some(true);
+        assert_eq!(
+            level_of(&PreflightDoctor.check(&amd), "udmabuf"),
+            Some(Level::Blocker)
+        );
+    }
+
+    /// A failed Windows probe reports `WhpxState::Unknown`: warning only, and
+    /// never the Hyper-V feature blocker that a guessed `Active` plus the
+    /// neutral `false` used to produce.
+    #[test]
+    fn whpx_unknown_warns_without_the_hyperv_blocker() {
+        let mut input = input(HostOs::Windows);
+        input.host.whpx = WhpxState::Unknown;
+        input.host.hyperv_hypervisor_enabled = false;
+        let report = PreflightDoctor.check(&input);
+        assert_eq!(level_of(&report, "whpx"), Some(Level::Warning));
+        assert!(
+            !codes(&report).contains(&"hyperv_hypervisor"),
+            "unknown WHPX state must not invent the Hyper-V blocker"
+        );
+    }
+
     #[test]
     fn nvidia_map_count_and_mglru_are_advisory() {
         let mut input = input(HostOs::Linux);
@@ -1468,11 +1561,15 @@ mod tests {
 
         let mut sound = base.clone();
         for (audio_enabled, sound_output, sound_input, level) in [
-            (true, true, true, Level::Ok),
-            (true, true, false, Level::Warning),
-            (true, false, true, Level::Warning),
-            (true, false, false, Level::Warning),
-            (false, true, true, Level::Warning),
+            (true, Some(true), Some(true), Level::Ok),
+            (true, Some(true), Some(false), Level::Warning),
+            (true, Some(false), Some(true), Level::Warning),
+            (true, Some(false), Some(false), Level::Warning),
+            (false, Some(true), Some(true), Level::Warning),
+            // Unknown is probed-honest, not a pass: the Windows facts batch
+            // reports output but not recording devices.
+            (true, Some(true), None, Level::Warning),
+            (true, None, None, Level::Warning),
         ] {
             sound.audio = AudioInput {
                 audio_enabled,
@@ -1482,7 +1579,7 @@ mod tests {
             assert_eq!(
                 sound_check(&sound).level,
                 level,
-                "audio enabled={audio_enabled} out={sound_output} in={sound_input}"
+                "audio enabled={audio_enabled} out={sound_output:?} in={sound_input:?}"
             );
         }
 
@@ -1605,13 +1702,14 @@ mod tests {
             },
             gpu: GpuInput {
                 nvidia_gpu: false,
+                amd_gpu: Some(true),
                 planned_memory_mib: 8192,
                 wayland_nvidia: false,
             },
             audio: AudioInput {
                 audio_enabled: true,
-                sound_output: true,
-                sound_input: true,
+                sound_output: Some(true),
+                sound_input: Some(true),
             },
         };
         let report = PreflightDoctor.check(&grouped);

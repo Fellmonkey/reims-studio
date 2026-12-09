@@ -763,6 +763,9 @@ pub enum CpuVendor {
     Intel,
     /// AMD.
     Amd,
+    /// The probe could not determine the vendor (for example the Windows
+    /// host-facts batch failed), so no vendor-specific claim is made.
+    Unknown,
 }
 
 /// Hardware backend used by the VM.

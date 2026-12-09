@@ -787,6 +787,7 @@ act-clipboard-files-applied-log =
 act-clipboard-files-staged = تم حفظ ملفات الضيف في { $path } (نسخ الملفات إلى حافظة المضيف ممكن فقط في Windows)
 act-clipboard-image-applied-log = نُسخت صورة حافظة الضيف إلى حافظة المضيف
 act-clipboard-image-not-applied = تعذّر نسخ صورة الضيف إلى حافظة المضيف
+act-clipboard-image-staged = تم حفظ صورة الضيف في { $path } (نسخ الصور إلى حافظة المضيف غير متاح هنا)
 settings-display-eyebrow = العرض والمشاركة
 settings-display-title = عرض الضيف والحافظة
 cfg-display-title = العرض والحافظة

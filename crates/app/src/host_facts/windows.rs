@@ -23,8 +23,10 @@ pub(super) struct WinFacts {
     /// virtual processors even when HypervisorPlatform is enabled.
     pub(super) hyperv_hypervisor_enabled: bool,
     pub(super) whpx: WhpxState,
-    pub(super) sound_output: bool,
-    pub(super) sound_input: bool,
+    pub(super) sound_output: Option<bool>,
+    /// Always `None` from this probe: `Win32_SoundDevice` mixes input and
+    /// output devices, so the count cannot honestly answer for recording.
+    pub(super) sound_input: Option<bool>,
     pub(super) desktop_session: bool,
     pub(super) elevated: bool,
 }
@@ -143,8 +145,10 @@ fn parse_windows_facts(output: &str) -> Option<WinFacts> {
         virtualization_enabled: virtualization,
         hyperv_hypervisor_enabled: parts[6].trim() == "1",
         whpx,
-        sound_output: devices > 0,
-        sound_input: devices > 0,
+        sound_output: Some(devices > 0),
+        // The device count says nothing about recording devices; the Doctor
+        // warns "unknown" instead of mirroring the output answer.
+        sound_input: None,
         desktop_session: parts[12].trim() == "True",
         elevated: parts[13].trim() == "True",
     })
@@ -191,8 +195,9 @@ mod tests {
         assert_eq!(facts.virtualization_enabled, Some(true));
         assert!(facts.hyperv_hypervisor_enabled);
         assert_eq!(facts.whpx, WhpxState::Active);
-        assert!(facts.sound_output);
-        assert!(facts.sound_input);
+        assert_eq!(facts.sound_output, Some(true));
+        // Recording devices stay unknown: the count covers output only.
+        assert_eq!(facts.sound_input, None);
         assert!(facts.desktop_session);
         assert!(facts.elevated);
     }
@@ -279,8 +284,8 @@ mod tests {
         assert_eq!(facts.screen_resolution, None);
         assert_eq!(facts.logical_cpus, 0);
         assert_eq!(facts.physical_cpus, 0);
-        assert!(!facts.sound_output);
-        assert!(!facts.sound_input);
+        assert_eq!(facts.sound_output, Some(false));
+        assert_eq!(facts.sound_input, None);
         assert!(!facts.desktop_session);
         assert!(facts.elevated);
     }

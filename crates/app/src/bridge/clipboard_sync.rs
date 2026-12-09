@@ -71,13 +71,52 @@ pub(crate) enum GuestTypedClipboard {
         /// Whether the OS clipboard now holds the files.
         applied: bool,
     },
-    /// Guest image; `applied` says whether the OS clipboard holds it.
+    /// Guest image downloaded to a staging folder; `applied` says whether
+    /// it also reached the OS clipboard. The staged `image.png` is the
+    /// delivery when the platform clipboard write is unavailable (no
+    /// `wl-copy`/`xclip` on Linux), so the payload is never lost.
     Image {
         /// Bridge payload id.
         id: u64,
+        /// Staging folder holding `image.png`.
+        dir: PathBuf,
         /// Whether the OS clipboard now holds the image.
         applied: bool,
     },
+}
+
+/// Drops every older payload's staging dir under `clipboard_guest` after a
+/// successful delivery. Precision matters: only siblings whose names parse
+/// as u64 payload ids (other than the current one) are ours to remove —
+/// anything else in `clipboard-guest/` is not a payload dir — and symlinks
+/// are skipped, never followed.
+fn cleanup_stale_payload_dirs(parent: &Path, keep_id: u64) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry.path();
+        let Some(name) = stale.file_name() else {
+            continue;
+        };
+        let Ok(payload_id) = name.to_string_lossy().parse::<u64>() else {
+            continue;
+        };
+        if payload_id == keep_id {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(&stale) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        // Payload dirs only: a numeric regular file in clipboard-guest/ is
+        // not a staging dir we made and is left alone.
+        if metadata.is_dir() {
+            let _ = std::fs::remove_dir_all(&stale);
+        }
+    }
 }
 
 /// Maps a host file name onto the bridge's clipboard-name charset
@@ -426,37 +465,8 @@ pub(crate) fn guest_typed_clipboard(
             if applied {
                 post_clipboard_ack(&agent, port, token, id);
                 // The staging folder for this payload is delivered; drop
-                // every *older payload's* staging dir so they do not leak.
-                // Precision matters: only siblings whose names parse as
-                // u64 payload ids (other than the current one) are ours
-                // to remove — anything else in clipboard-guest/ is not a
-                // payload dir — and symlinks are skipped, never followed.
-                if let Ok(entries) = std::fs::read_dir(dir.parent().unwrap_or(&dir)) {
-                    for entry in entries.flatten() {
-                        let stale = entry.path();
-                        let Some(name) = stale.file_name() else {
-                            continue;
-                        };
-                        let Ok(payload_id) = name.to_string_lossy().parse::<u64>() else {
-                            continue;
-                        };
-                        if payload_id == id {
-                            continue;
-                        }
-                        let Ok(metadata) = std::fs::symlink_metadata(&stale) else {
-                            continue;
-                        };
-                        if metadata.file_type().is_symlink() {
-                            continue;
-                        }
-                        // Payload dirs only: a numeric regular file in
-                        // clipboard-guest/ is not a staging dir we made
-                        // and is left alone.
-                        if metadata.is_dir() {
-                            let _ = std::fs::remove_dir_all(&stale);
-                        }
-                    }
-                }
+                // every older payload's staging dir so they do not leak.
+                cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
             }
             Ok(GuestTypedClipboard::Files { id, dir, applied })
         }
@@ -477,11 +487,19 @@ pub(crate) fn guest_typed_clipboard(
                 .body_mut()
                 .read_to_vec()
                 .map_err(|error| error.to_string())?;
+            // Stage before applying, exactly like the Files branch: when the
+            // platform write is unavailable (no wl-copy/xclip on Linux) the
+            // staged PNG is the delivery, and the handler may mark the
+            // payload consumed without losing the image.
+            let dir = root.join("clipboard-guest").join(id.to_string());
+            std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+            std::fs::write(dir.join("image.png"), &png).map_err(|error| error.to_string())?;
             let applied = reims_platform::write_clipboard_png(&png);
             if applied {
                 post_clipboard_ack(&agent, port, token, id);
+                cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
             }
-            Ok(GuestTypedClipboard::Image { id, applied })
+            Ok(GuestTypedClipboard::Image { id, dir, applied })
         }
     }
 }

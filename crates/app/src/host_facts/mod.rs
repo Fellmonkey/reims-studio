@@ -117,9 +117,11 @@ pub struct Facts {
     pub vulkan_min_version: Option<(u32, u32, u32)>,
     /// An NVIDIA device is present (the `vm.max_map_count` note applies).
     pub nvidia: bool,
-    /// Output and recording devices.
-    pub sound_output: bool,
-    pub sound_input: bool,
+    /// Output devices found. `None` when no device probe answered.
+    pub sound_output: Option<bool>,
+    /// Recording devices found. `None` when the probe cannot tell (the
+    /// Windows sound-device count covers output devices only).
+    pub sound_input: Option<bool>,
     /// Upstream's USB passthrough rule is installed.
     pub udev_rule_present: bool,
     /// The USB devices currently plugged in can be opened by this user.
@@ -168,14 +170,23 @@ pub fn collect(root: &Path) -> Facts {
     // Secondary: vulkaninfo, when the SDK happens to be installed, gives
     // device names and the loader version.
     let vulkan = vulkan_probe();
-    let sound = sound_probe(win.as_ref());
+    let sound = sound_probe(win.as_ref(), windows);
     let kvm = openable("/dev/kvm");
     let udmabuf = openable("/dev/udmabuf");
     let linux_filesystem = if linux { Some(filesystem(root)) } else { None };
-    let whpx = win.as_ref().map_or(WhpxState::Active, |facts| facts.whpx);
-    let cpu_vendor = win
-        .as_ref()
-        .map_or_else(cpu_vendor_from_proc, |facts| facts.cpu_vendor);
+    // Branch on the OS flag, not on `win.is_some()`: a failed Windows facts
+    // batch (blocked PowerShell) must not fall through to the Linux probes,
+    // which would report Linux-shaped facts and invent blockers.
+    let whpx = match (windows, win.as_ref()) {
+        (_, Some(facts)) => facts.whpx,
+        (true, None) => WhpxState::Unknown,
+        (false, None) => WhpxState::Active,
+    };
+    let cpu_vendor = match win.as_ref() {
+        Some(facts) => facts.cpu_vendor,
+        None if windows => CpuVendor::Unknown,
+        None => cpu_vendor_from_proc(),
+    };
     let screen_resolution = match win.as_ref() {
         Some(facts) => facts.screen_resolution,
         None if linux => linux_screen_resolution(),
@@ -188,6 +199,7 @@ pub fn collect(root: &Path) -> Facts {
     };
     let (logical_cpus, physical_cpus) = match win.as_ref() {
         Some(facts) => (facts.logical_cpus, facts.physical_cpus),
+        None if windows => (0, 0),
         None => linux_cpu_counts(),
     };
     let vulkan_versions = if !direct.versions.is_empty() {
@@ -213,7 +225,11 @@ pub fn collect(root: &Path) -> Facts {
         logical_cpus,
         physical_cpus,
         cpu_vendor,
-        elevated: win.as_ref().map_or_else(elevated, |f| f.elevated),
+        elevated: match win.as_ref() {
+            Some(facts) => facts.elevated,
+            None if windows => false,
+            None => elevated(),
+        },
         // Firmware capability comes from the CPU flags (`vmx`/`svm`); it is
         // not the same fact as being able to open `/dev/kvm`, which stays in
         // `kvm_accessible` below (group membership can lag until relogin
@@ -279,28 +295,36 @@ fn elevated() -> bool {
     run("id", &["-u"]).as_deref() == Some("0")
 }
 
-fn sound_probe(win: Option<&WinFacts>) -> Sound {
+fn sound_probe(win: Option<&WinFacts>, windows: bool) -> Sound {
     if let Some(facts) = win {
         return Sound {
             output: facts.sound_output,
             input: facts.sound_input,
         };
     }
-    let mut sound = Sound::default();
+    if windows {
+        // The Windows facts batch failed: /dev/snd does not exist here, and
+        // "no devices" would be a guessed negative, not an answer.
+        return Sound::default();
+    }
+    let (mut output, mut input) = (false, false);
     if let Ok(entries) = std::fs::read_dir("/dev/snd") {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            sound.output |= name.starts_with("pcmC") && name.contains('p');
-            sound.input |= name.starts_with("pcmC") && name.contains('c');
+            output |= name.starts_with("pcmC") && name.contains('p');
+            input |= name.starts_with("pcmC") && name.contains('c');
         }
     }
-    sound
+    Sound {
+        output: Some(output),
+        input: Some(input),
+    }
 }
 
 #[derive(Default)]
 struct Sound {
-    output: bool,
-    input: bool,
+    output: Option<bool>,
+    input: Option<bool>,
 }
 
 fn usb_devices_usable() -> bool {
