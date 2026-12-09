@@ -216,11 +216,13 @@ pub(crate) fn localized_fix_detail(
 }
 
 /// Renders the whole Doctor panel: a summary strip, a status bar and one
-/// collapsible section per area.
+/// collapsible section per area. The report borrow is independent of the
+/// returned elements' lifetime (findings render to owned text), so callers
+/// may pass a locally built report.
 pub(crate) fn panel<'a>(
     theme: &Theme,
     tr: &crate::i18n::Translator,
-    report: &'a PreflightReport,
+    report: &PreflightReport,
     action: &impl Fn(&Finding) -> Option<Ui<'a>>,
 ) -> Ui<'a> {
     let (blockers, warnings, passed) = report.counts();
@@ -334,7 +336,7 @@ fn status_bar<'a>(
 fn area_section<'a>(
     theme: &Theme,
     tr: &crate::i18n::Translator,
-    group: &AreaGroup<'a>,
+    group: &AreaGroup<'_>,
     action: &impl Fn(&Finding) -> Option<Ui<'a>>,
 ) -> Ui<'a> {
     let header = |expanded: bool| area_header(theme, tr, group, expanded);
@@ -378,10 +380,10 @@ fn area_section<'a>(
 }
 
 /// Section header: icon, title, worst-severity badge and a chevron.
-fn area_header<'a>(
+fn area_header<'a, 'g>(
     theme: &Theme,
     tr: &crate::i18n::Translator,
-    group: &AreaGroup<'a>,
+    group: &AreaGroup<'g>,
     expanded: bool,
 ) -> Ui<'a> {
     let glyph: Ui<'a> = match Icon::from_name(group.area.icon()) {

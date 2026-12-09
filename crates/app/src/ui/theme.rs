@@ -479,7 +479,7 @@ pub fn skeleton_block<'a>(height: f32) -> Ui<'a> {
 }
 
 /// Returns a small round color swatch with a border ring, for color
-/// pickers (base/accent dropdown rows and triggers).
+/// pickers (base/accent popover rows and triggers).
 pub fn swatch<'a>(theme: &Theme, color: iced::Color, size: f32) -> Ui<'a> {
     let border = tokens(theme).palette.border;
     container(text(""))

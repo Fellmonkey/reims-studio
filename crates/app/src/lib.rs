@@ -73,7 +73,8 @@ pub(crate) use installer::{
     apply_catalog, open_path, open_url, prepare_installer_task, start_install,
 };
 pub(crate) use settings::{
-    apply_edit, can_continue, progress_detail, save_settings, setup_succeeded,
+    apply_edit, can_continue, doctor_report_for_setup, progress_detail, save_settings,
+    setup_succeeded,
 };
 // Items reached from crate root only by tests (`use super::*` in `flow_tests` and
 // `provision_tests`); their home modules keep them `pub(crate)` for all builds.

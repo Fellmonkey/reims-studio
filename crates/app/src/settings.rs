@@ -41,6 +41,26 @@ pub(crate) fn apply_edit(studio: &mut Studio, field: Field, value: String) {
     }
 }
 
+/// The Doctor report as the setup Doctor step judges it. On a fresh install
+/// (no engine installed yet) the engine bundle's not-ready finding — code
+/// `"engine"`, a "cannot read …manifest.json" message — is expected noise:
+/// the next setup step installs the engine. The view, the ack signature and
+/// the continue gate all read the report through this one filter so they can
+/// never disagree (an unfiltered signature would demand an ack for a
+/// checkbox the step never shows). The stored report itself is untouched.
+pub(crate) fn doctor_report_for_setup(
+    studio: &Studio,
+    report: &reims_platform::PreflightReport,
+) -> reims_platform::PreflightReport {
+    let mut shown = report.clone();
+    if studio.installed_engine_id.is_none() {
+        shown
+            .findings
+            .retain(|finding| !(finding.code == "engine" && finding.message.contains("manifest")));
+    }
+    shown
+}
+
 /// Returns whether a setup step may advance and why it may not.
 pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
     let tr = |key: &str| studio.locale.tr(key);
@@ -56,15 +76,22 @@ pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
         }
         SetupStep::Doctor => match &studio.doctor.report {
             None => (false, tr("continue-doctor-first")),
-            Some(report) if report.has_blocker() => (false, tr("continue-doctor-blockers")),
-            Some(report) => match warning_signature(report) {
-                Some(signature)
-                    if studio.doctor.warning_signature.as_deref() != Some(signature.as_str()) =>
-                {
-                    (false, tr("continue-doctor-ack"))
+            Some(report) => {
+                let shown = doctor_report_for_setup(studio, report);
+                if shown.has_blocker() {
+                    (false, tr("continue-doctor-blockers"))
+                } else {
+                    match warning_signature(&shown) {
+                        Some(signature)
+                            if studio.doctor.warning_signature.as_deref()
+                                != Some(signature.as_str()) =>
+                        {
+                            (false, tr("continue-doctor-ack"))
+                        }
+                        _ => (true, String::new()),
+                    }
                 }
-                _ => (true, String::new()),
-            },
+            }
         },
         SetupStep::Engine => {
             if engine_ready(studio) {

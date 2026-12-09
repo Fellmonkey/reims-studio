@@ -1,7 +1,7 @@
 //! The language picker: one row per shipped locale, shared by the welcome
-//! step (bounded, with a live preview) and Settings (flowing with the
-//! page). Keeping a single component is the point — a new locale appears
-//! in both places by adding one registry row, never by editing a screen.
+//! step (bounded) and Settings (flowing with the page). Keeping a single
+//! component is the point — a new locale appears in both places by
+//! adding one registry row, never by editing a screen.
 //!
 //! Row anatomy, left to right: a radio disc (primary-filled with a check
 //! when selected), the native name over the English name, an optional
@@ -25,8 +25,6 @@ use crate::ui::tokens;
 pub struct PickerOpts {
     /// Section heading + subtitle + follow-system button.
     pub header: bool,
-    /// Live preview line under the list (the welcome sentence).
-    pub preview: bool,
     /// Cap the list height with its own scrollbar (welcome), instead of
     /// letting rows flow into the page scroll (Settings list mode).
     pub bounded: bool,
@@ -36,10 +34,9 @@ pub struct PickerOpts {
 }
 
 impl PickerOpts {
-    /// Welcome step: full section, preview, bounded list.
+    /// Welcome step: full section, bounded list.
     pub const WELCOME: Self = Self {
         header: true,
-        preview: true,
         bounded: true,
         dropdown: false,
     };
@@ -47,7 +44,6 @@ impl PickerOpts {
     /// list expanded underneath while open.
     pub const SETTINGS: Self = Self {
         header: false,
-        preview: false,
         bounded: false,
         dropdown: true,
     };
@@ -154,20 +150,6 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, opts: PickerOpts) -> Ui<'a
             ),
         ));
     }
-    if opts.preview {
-        sections.push(
-            container(
-                text(locale.tr("welcome-title"))
-                    .size(13.0)
-                    .color(shadcn_iced::tokens(theme).palette.primary)
-                    .align_x(locale.start_align()),
-            )
-            .width(Length::Fill)
-            .align_x(locale.start_align())
-            .into(),
-        );
-    }
-
     column(sections)
         .spacing(tokens::GAP_MD)
         .width(Length::Fill)

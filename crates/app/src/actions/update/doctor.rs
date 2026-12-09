@@ -38,13 +38,14 @@ pub(super) fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> 
             Task::none()
         }
         Message::AckWarnings(value) => {
+            // Sign the report as the setup step shows it (fresh-install
+            // engine filter), matching can_continue's gate.
             studio.doctor.warning_signature = value
                 .then(|| {
-                    studio
-                        .doctor
-                        .report
-                        .as_ref()
-                        .and_then(crate::warning_signature)
+                    studio.doctor.report.as_ref().and_then(|report| {
+                        let shown = crate::doctor_report_for_setup(studio, report);
+                        crate::warning_signature(&shown)
+                    })
                 })
                 .flatten();
             Task::none()

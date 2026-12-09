@@ -7,7 +7,7 @@
 
 use std::time::Instant;
 
-use iced::widget::{Space, column, container, row, text};
+use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
 use shadcn_iced::Mode;
 
@@ -16,7 +16,9 @@ use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
 use crate::ui::widgets::language_picker::{PickerOpts, view as language_picker};
-use crate::ui::widgets::{dropdown_list, dropdown_trigger, enum_tabs, field, masonry, wide};
+use crate::ui::widgets::{
+    dropdown_trigger, enum_tabs, field, icon_choice_row, masonry, overlay_list, wide,
+};
 use crate::ui::{format, tokens};
 use crate::{Field, Message, Stage, Studio, catalog, selected};
 use reims_core::prelude::Channel;
@@ -120,15 +122,16 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 theme,
                 "appearance-autoupdate",
                 studio.update.autoupdate,
-                Message::SetAutoUpdate(!studio.update.autoupdate),
+                Message::SetAutoUpdate,
                 "appearance-autoupdate-note",
             ),
+            t::divider(),
             toggle_row(
                 studio,
                 theme,
                 "appearance-tray",
                 studio.tray.minimize,
-                Message::SetTrayMinimize(!studio.tray.minimize),
+                Message::SetTrayMinimize,
                 "appearance-tray-note",
             ),
             t::divider(),
@@ -148,35 +151,35 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     )
 }
 
-/// One labelled on/off setting: label + toggle button on one line, the
-/// explanatory note wrapped underneath (a single row overflowed in RTL).
+/// One labelled on/off setting: label at the reading start, a switch at
+/// the end edge on one line, the explanatory note wrapped underneath (a
+/// single row overflowed in RTL).
 fn toggle_row<'a>(
     studio: &'a Studio,
     theme: &'a Theme,
     label_key: &'static str,
     on: bool,
-    message: Message,
+    on_toggle: fn(bool) -> Message,
     note_key: &'static str,
 ) -> Ui<'a> {
     let rtl = studio.locale.rtl();
-    // Shrink-wrapped label: a Fill label here swallowed the row width and
-    // its right-aligned Arabic text rendered past the card edge.
-    let label: Ui<'a> = text(studio.locale.tr(label_key))
-        .size(13.0)
-        .color(shadcn_iced::tokens(theme).palette.muted_foreground)
-        .into();
-    let button: Ui<'a> = t::secondary(
-        studio.locale.tr(if on {
-            "appearance-on"
-        } else {
-            "appearance-off"
-        }),
-        message,
-    );
+    // The label carries the remaining row width itself (Fill text inside a
+    // Fill container), so long labels wrap inside the card instead of
+    // running single-line under the switch and past its edge. Foreground
+    // (not muted) so the label reads apart from the note under it.
+    let label: Ui<'a> = container(
+        text(studio.locale.tr(label_key))
+            .size(13.0)
+            .color(shadcn_iced::tokens(theme).palette.foreground)
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .into();
+    let switch: Ui<'a> = shadcn_iced::switch::switch(on).on_toggle(on_toggle).into();
     let items = if rtl {
-        vec![button, Space::new().width(Length::Fill).into(), label]
+        vec![switch, label]
     } else {
-        vec![label, button]
+        vec![label, switch]
     };
     column![
         row(items)
@@ -188,9 +191,10 @@ fn toggle_row<'a>(
     .into()
 }
 
-/// One engine-update channel subscription row: channel name + on/off,
-/// without the per-row note [`toggle_row`] carries (the three channels
-/// share the single explanatory note under the group).
+/// One engine-update channel subscription row: channel name at the
+/// reading start, a switch at the end edge, without the per-row note
+/// [`toggle_row`] carries (the three channels share the single
+/// explanatory note under the group).
 fn engine_channel_row<'a>(
     studio: &'a Studio,
     theme: &'a Theme,
@@ -198,22 +202,21 @@ fn engine_channel_row<'a>(
     label_key: &'static str,
 ) -> Ui<'a> {
     let on = studio.engine_update.subscribes(channel);
-    let label: Ui<'a> = text(studio.locale.tr(label_key))
-        .size(13.0)
-        .color(shadcn_iced::tokens(theme).palette.muted_foreground)
+    let label: Ui<'a> = container(
+        text(studio.locale.tr(label_key))
+            .size(13.0)
+            .color(shadcn_iced::tokens(theme).palette.foreground)
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .into();
+    let switch: Ui<'a> = shadcn_iced::switch::switch(on)
+        .on_toggle(move |value| Message::SetEngineUpdateChannel(channel, value))
         .into();
-    let button: Ui<'a> = t::secondary(
-        studio.locale.tr(if on {
-            "appearance-on"
-        } else {
-            "appearance-off"
-        }),
-        Message::SetEngineUpdateChannel(channel, !on),
-    );
     let items = if studio.locale.rtl() {
-        vec![button, Space::new().width(Length::Fill).into(), label]
+        vec![switch, label]
     } else {
-        vec![label, button]
+        vec![label, switch]
     };
     row(items)
         .spacing(tokens::GAP_SM)
@@ -221,8 +224,8 @@ fn engine_channel_row<'a>(
         .into()
 }
 
-/// Base color and accent dropdowns side by side (each collapses to a
-/// trigger when closed, so the card stays compact).
+/// Base color and accent overlay selects side by side (the option list
+/// opens as a popover, so the card never grows while picking).
 fn color_columns<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let base_col: Ui<'a> = container(base_dropdown(studio, theme))
         .width(Length::FillPortion(1))
@@ -259,41 +262,9 @@ fn accent_color_of(studio: &Studio, accent: Accent) -> iced::Color {
     shadcn_iced::tokens(&theme).palette.primary
 }
 
-/// One selectable color row: swatch, name, and a check when selected.
-fn color_row<'a>(
-    theme: &'a Theme,
-    rtl: bool,
-    color: iced::Color,
-    label: String,
-    selected: bool,
-    on_pick: Message,
-) -> Ui<'a> {
-    let swatch_el: Ui<'a> = t::swatch(theme, color, 16.0);
-    let name_el: Ui<'a> = text(label).size(13.0).into();
-    let filler: Ui<'a> = Space::new().width(Length::Fill).into();
-    let check_el: Ui<'a> = if selected {
-        text("✓").size(13.0).into()
-    } else {
-        Space::new().width(Length::Fixed(16.0)).into()
-    };
-    let items = if rtl {
-        vec![check_el, filler, name_el, swatch_el]
-    } else {
-        vec![swatch_el, name_el, filler, check_el]
-    };
-    t::primary_choice_row(
-        theme,
-        selected,
-        row(items)
-            .spacing(tokens::GAP_SM)
-            .align_y(iced::Alignment::Center)
-            .into(),
-        on_pick,
-    )
-}
-
-/// Base color dropdown: trigger shows the current preset's swatch and
-/// name; the expanded list shows every preset the same way.
+/// Base color picker: a swatch trigger whose list opens as a popover over
+/// the card (controlled open state, so picking, Escape and outside clicks
+/// all close it through the same toggle message).
 fn base_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let rtl = studio.locale.rtl();
     let open = studio.theme.open_dropdown == Some(crate::state::Dropdown::Base);
@@ -309,33 +280,38 @@ fn base_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         None,
         Message::ToggleDropdown(crate::state::Dropdown::Base),
     );
-    let mut items: Vec<Ui<'a>> = vec![
-        t::muted(theme, studio.locale.tr("appearance-base-color")),
+    let rows: Vec<Ui<'a>> = BaseColor::ALL
+        .iter()
+        .map(|base| {
+            icon_choice_row(
+                theme,
+                rtl,
+                Some(t::swatch(theme, base_color_of(studio, *base), 16.0)),
+                base.to_string(),
+                studio.theme.base == *base,
+                Message::SetUiBase(*base),
+            )
+        })
+        .collect();
+    let picker = overlay_list(
+        rtl,
         trigger,
-    ];
-    if open {
-        let rows: Vec<Ui<'a>> = BaseColor::ALL
-            .iter()
-            .map(|base| {
-                color_row(
-                    theme,
-                    rtl,
-                    base_color_of(studio, *base),
-                    base.to_string(),
-                    studio.theme.base == *base,
-                    Message::SetUiBase(*base),
-                )
-            })
-            .collect();
-        items.push(dropdown_list(theme, rows, 260.0));
-    }
-    column(items)
-        .spacing(tokens::GAP_XS)
-        .width(Length::Fill)
-        .into()
+        rows,
+        260.0,
+        320.0,
+        open,
+        Message::ToggleDropdown(crate::state::Dropdown::Base),
+    );
+    column![
+        t::muted(theme, studio.locale.tr("appearance-base-color")),
+        picker
+    ]
+    .spacing(tokens::GAP_XS)
+    .width(Length::Fill)
+    .into()
 }
 
-/// Accent dropdown: like [`base_dropdown`], plus the `None` entry that
+/// Accent picker: like [`base_dropdown`], plus the `None` entry that
 /// follows the base color (its swatch is the current primary).
 fn accent_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let rtl = studio.locale.rtl();
@@ -356,35 +332,44 @@ fn accent_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         None,
         Message::ToggleDropdown(crate::state::Dropdown::Accent),
     );
-    let mut items: Vec<Ui<'a>> = vec![
-        t::muted(theme, studio.locale.tr("appearance-accent-label")),
-        trigger,
-    ];
-    if open {
-        let mut rows: Vec<Ui<'a>> = vec![color_row(
+    let mut rows: Vec<Ui<'a>> = vec![icon_choice_row(
+        theme,
+        rtl,
+        Some(t::swatch(
+            theme,
+            shadcn_iced::tokens(&studio.theme.theme).palette.primary,
+            16.0,
+        )),
+        studio.locale.tr("appearance-accent-none"),
+        studio.theme.accent.is_none(),
+        Message::SetUiAccent(None),
+    )];
+    for accent in Accent::ALL {
+        rows.push(icon_choice_row(
             theme,
             rtl,
-            shadcn_iced::tokens(&studio.theme.theme).palette.primary,
-            studio.locale.tr("appearance-accent-none"),
-            studio.theme.accent.is_none(),
-            Message::SetUiAccent(None),
-        )];
-        for accent in Accent::ALL {
-            rows.push(color_row(
-                theme,
-                rtl,
-                accent_color_of(studio, *accent),
-                accent.to_string(),
-                studio.theme.accent == Some(*accent),
-                Message::SetUiAccent(Some(*accent)),
-            ));
-        }
-        items.push(dropdown_list(theme, rows, 260.0));
+            Some(t::swatch(theme, accent_color_of(studio, *accent), 16.0)),
+            accent.to_string(),
+            studio.theme.accent == Some(*accent),
+            Message::SetUiAccent(Some(*accent)),
+        ));
     }
-    column(items)
-        .spacing(tokens::GAP_XS)
-        .width(Length::Fill)
-        .into()
+    let picker = overlay_list(
+        rtl,
+        trigger,
+        rows,
+        260.0,
+        254.0,
+        open,
+        Message::ToggleDropdown(crate::state::Dropdown::Accent),
+    );
+    column![
+        t::muted(theme, studio.locale.tr("appearance-accent-label")),
+        picker
+    ]
+    .spacing(tokens::GAP_XS)
+    .width(Length::Fill)
+    .into()
 }
 
 /// Corner radius tab labels, in [`Radius::ALL`] order.
@@ -989,31 +974,34 @@ fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 theme,
                 "cfg-display-lock-aspect",
                 studio.form.lock_aspect_ratio,
-                Message::ToggleLockAspect(!studio.form.lock_aspect_ratio),
+                Message::ToggleLockAspect,
                 "cfg-display-lock-aspect-note",
             ),
+            t::divider(),
             toggle_row(
                 studio,
                 theme,
                 "cfg-display-auto-res",
                 studio.form.auto_resolution,
-                Message::ToggleAutoResolution(!studio.form.auto_resolution),
+                Message::ToggleAutoResolution,
                 "cfg-display-auto-res-note",
             ),
+            t::divider(),
             toggle_row(
                 studio,
                 theme,
                 "cfg-display-borderless",
                 studio.form.borderless,
-                Message::ToggleBorderless(!studio.form.borderless),
+                Message::ToggleBorderless,
                 "cfg-display-borderless-note",
             ),
+            t::divider(),
             toggle_row(
                 studio,
                 theme,
                 "cfg-display-clipboard-files",
                 studio.form.clipboard_files,
-                Message::ToggleClipboardFiles(!studio.form.clipboard_files),
+                Message::ToggleClipboardFiles,
                 "cfg-display-clipboard-files-note",
             ),
             t::divider(),

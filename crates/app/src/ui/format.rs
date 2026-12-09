@@ -4,7 +4,7 @@
 //! matching on that state themselves, so the same wording cannot drift between
 //! the dashboard, the wizard and the settings screen.
 
-use reims_platform::{Level, PreflightReport};
+use reims_platform::PreflightReport;
 
 use crate::InstallerState;
 use crate::i18n::Translator;
@@ -60,24 +60,6 @@ pub(crate) fn badge_for(installer: &InstallerState, tr: &Translator) -> (String,
     }
 }
 
-/// Severity rank used by [`count_findings`]; `Ok` is the lowest level.
-const fn rank(level: Level) -> u8 {
-    match level {
-        Level::Ok => 0,
-        Level::Warning => 1,
-        Level::Blocker => 2,
-    }
-}
-
-/// Counts findings at or above `min_level`.
-pub(crate) fn count_findings(report: &PreflightReport, min_level: Level) -> usize {
-    report
-        .findings
-        .iter()
-        .filter(|finding| rank(finding.level) >= rank(min_level))
-        .count()
-}
-
 /// Renders an optional slot, keeping the layout when it is absent.
 pub(crate) fn maybe<'a>(element: Option<Ui<'a>>) -> Ui<'a> {
     element.unwrap_or_else(widgets::placeholder)
@@ -89,7 +71,6 @@ mod tests {
     use crate::InstallerState;
     use crate::ui::element::Ui;
     use crate::ui::format::badge_for;
-    use crate::ui::format::count_findings;
     use crate::ui::format::maybe;
     use crate::ui::format::verdict;
     use crate::ui::theme::Tone;
@@ -132,15 +113,6 @@ mod tests {
             verdict(Some(&report(&[Level::Warning, Level::Blocker])), &tr),
             (String::from("host has 1 blocker"), Tone::Error)
         );
-    }
-
-    #[test]
-    fn counts_stop_at_the_requested_level() {
-        let sample = report(&[Level::Ok, Level::Ok, Level::Warning, Level::Blocker]);
-        assert_eq!(count_findings(&sample, Level::Ok), 4);
-        assert_eq!(count_findings(&sample, Level::Warning), 2);
-        assert_eq!(count_findings(&sample, Level::Blocker), 1);
-        assert_eq!(count_findings(&report(&[]), Level::Ok), 0);
     }
 
     #[test]

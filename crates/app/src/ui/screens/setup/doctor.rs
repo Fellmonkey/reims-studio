@@ -3,10 +3,10 @@
 use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
-use crate::ui::{format, tokens};
+use crate::ui::tokens;
 use crate::{Message, Studio, warning_signature};
 use iced::Theme;
-use iced::widget::{checkbox, column, container, row};
+use iced::widget::{checkbox, column, container};
 use reims_platform::{Level, PreflightReport};
 
 /// Whether the user accepted the advisory findings currently on screen.
@@ -45,27 +45,15 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             }
         }
         Some(report) => {
-            let blockers = format::count_findings(report, Level::Blocker);
-            let warnings = format::count_findings(report, Level::Warning) - blockers;
-            let passed = report.findings.len() - blockers - warnings;
-            let count = |key: &str, value: usize| {
-                tr.tr_args(
-                    key,
-                    &crate::i18n::make_args([(
-                        "count",
-                        crate::i18n::num_arg(u64::try_from(value).unwrap_or(u64::MAX)),
-                    )]),
-                )
-            };
-            let mut items: Vec<Ui<'a>> = vec![
-                row![
-                    t::badge(count("doctor-blockers", blockers), Tone::Error),
-                    t::badge(count("doctor-warnings", warnings), Tone::Warning),
-                    t::badge(count("doctor-passed", passed), Tone::Success),
-                ]
-                .spacing(tokens::GAP_SM)
-                .into(),
-            ];
+            // Fresh installs reach this step before the engine step has
+            // run, so the engine bundle's not-ready finding is expected
+            // noise here (see doctor_report_for_setup — the ack handler
+            // and the continue gate apply the same filter). The panel
+            // renders the counts itself, so no badge row here.
+            let shown = crate::doctor_report_for_setup(studio, report);
+            let filtered = shown.findings.len() != report.findings.len();
+            let report = &shown;
+            let mut items: Vec<Ui<'a>> = Vec::new();
             let actions = |finding: &reims_platform::Finding| -> Option<Ui<'a>> {
                 let automatic = studio
                     .doctor
@@ -100,6 +88,9 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 report,
                 &actions,
             ));
+            if filtered {
+                items.push(t::muted(theme, tr.tr("doctor-engine-after-choice")));
+            }
             if studio.bridge.restart_pending || studio.doctor.whpx_pending_reboot {
                 items.push(
                     shadcn_iced::button::button(tr.tr(if studio.bridge.restart_confirm {
