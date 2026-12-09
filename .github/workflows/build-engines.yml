@@ -142,17 +142,12 @@ jobs:
       # pins.
       - name: Point master/development at the snapshot forks
         if: ${{ env.CHANNEL == 'development' || env.CHANNEL == 'master' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          {
-            echo "VGPU_REPO=$VGPU_REPO_DEVELOPMENT"
-            echo "VGPU_REF=$VGPU_REF_DEVELOPMENT"
-            echo "QEMU_REPO=$QEMU_REPO_DEVELOPMENT"
-            echo "QEMU_REF=$QEMU_REF_DEVELOPMENT"
-            echo "QEMU_REF_WINDOWS=$QEMU_REF_DEVELOPMENT"
-            echo "ENGINE_CAPABILITIES=vm-suspend"
-          } >> "$GITHUB_ENV"
+        uses: ./.github/actions/point-snapshot-forks
+        with:
+          vgpu-repo-development: ${{ env.VGPU_REPO_DEVELOPMENT }}
+          vgpu-ref-development: ${{ env.VGPU_REF_DEVELOPMENT }}
+          qemu-repo-development: ${{ env.QEMU_REPO_DEVELOPMENT }}
+          qemu-ref-development: ${{ env.QEMU_REF_DEVELOPMENT }}
 
       # One UTC stamp for the whole run. Archives, changelogs and build state
       # carry it so builds accumulate instead of replacing each other.
@@ -238,17 +233,12 @@ jobs:
 
       - name: Point master/development at the snapshot forks
         if: ${{ needs.decide.outputs.channel == 'development' || needs.decide.outputs.channel == 'master' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          {
-            echo "VGPU_REPO=$VGPU_REPO_DEVELOPMENT"
-            echo "VGPU_REF=$VGPU_REF_DEVELOPMENT"
-            echo "QEMU_REPO=$QEMU_REPO_DEVELOPMENT"
-            echo "QEMU_REF=$QEMU_REF_DEVELOPMENT"
-            echo "QEMU_REF_WINDOWS=$QEMU_REF_DEVELOPMENT"
-            echo "ENGINE_CAPABILITIES=vm-suspend"
-          } >> "$GITHUB_ENV"
+        uses: ./.github/actions/point-snapshot-forks
+        with:
+          vgpu-repo-development: ${{ env.VGPU_REPO_DEVELOPMENT }}
+          vgpu-ref-development: ${{ env.VGPU_REF_DEVELOPMENT }}
+          qemu-repo-development: ${{ env.QEMU_REPO_DEVELOPMENT }}
+          qemu-ref-development: ${{ env.QEMU_REF_DEVELOPMENT }}
 
       - name: Clone pinned upstream revisions
         shell: bash
@@ -295,30 +285,9 @@ jobs:
       # already present in the pinned checkout is skipped instead of failing, so
       # a future upstream merge of these fixes removes the conflict (CI-11).
       - name: Apply the patch queue
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          patches=(patches/*.patch)
-          if [ "${#patches[@]}" -eq 0 ]; then
-            if [ "$CHANNEL" = "patched" ]; then
-              echo "::error::channel 'patched' requires at least one patches/*.patch file"
-              exit 1
-            fi
-            echo "No patches to apply."
-            exit 0
-          fi
-          for patch in "${patches[@]}"; do
-            if git -C upstream/reims-vgpu apply --check "../../$patch" 2>/dev/null; then
-              git -C upstream/reims-vgpu apply "../../$patch"
-              echo "applied $patch"
-            elif git -C upstream/reims-vgpu apply --reverse --check "../../$patch" 2>/dev/null; then
-              echo "already applied, skipping $patch"
-            else
-              echo "::error::patch $patch does not apply cleanly"
-              exit 1
-            fi
-          done
+        uses: ./.github/actions/apply-patch-queue
+        with:
+          channel: ${{ needs.decide.outputs.channel }}
 
       - name: Build QEMU and the engine tools
         shell: msys2 {0}
@@ -445,17 +414,12 @@ jobs:
 
       - name: Point master/development at the snapshot forks
         if: ${{ needs.decide.outputs.channel == 'development' || needs.decide.outputs.channel == 'master' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          {
-            echo "VGPU_REPO=$VGPU_REPO_DEVELOPMENT"
-            echo "VGPU_REF=$VGPU_REF_DEVELOPMENT"
-            echo "QEMU_REPO=$QEMU_REPO_DEVELOPMENT"
-            echo "QEMU_REF=$QEMU_REF_DEVELOPMENT"
-            echo "QEMU_REF_WINDOWS=$QEMU_REF_DEVELOPMENT"
-            echo "ENGINE_CAPABILITIES=vm-suspend"
-          } >> "$GITHUB_ENV"
+        uses: ./.github/actions/point-snapshot-forks
+        with:
+          vgpu-repo-development: ${{ env.VGPU_REPO_DEVELOPMENT }}
+          vgpu-ref-development: ${{ env.VGPU_REF_DEVELOPMENT }}
+          qemu-repo-development: ${{ env.QEMU_REPO_DEVELOPMENT }}
+          qemu-ref-development: ${{ env.QEMU_REF_DEVELOPMENT }}
 
       - name: Clone pinned upstream revisions
         run: bash scripts/ci/clone-upstream.sh
@@ -469,30 +433,9 @@ jobs:
       # Same patch-queue contract as Windows (CI-11): applied on every channel,
       # idempotently, so a future upstream merge of the fixes is a no-op.
       - name: Apply the patch queue
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          patches=(patches/*.patch)
-          if [ "${#patches[@]}" -eq 0 ]; then
-            if [ "$CHANNEL" = "patched" ]; then
-              echo "::error::channel 'patched' requires at least one patches/*.patch file"
-              exit 1
-            fi
-            echo "No patches to apply."
-            exit 0
-          fi
-          for patch in "${patches[@]}"; do
-            if git -C upstream/reims-vgpu apply --check "../../$patch" 2>/dev/null; then
-              git -C upstream/reims-vgpu apply "../../$patch"
-              echo "applied $patch"
-            elif git -C upstream/reims-vgpu apply --reverse --check "../../$patch" 2>/dev/null; then
-              echo "already applied, skipping $patch"
-            else
-              echo "::error::patch $patch does not apply cleanly"
-              exit 1
-            fi
-          done
+        uses: ./.github/actions/apply-patch-queue
+        with:
+          channel: ${{ needs.decide.outputs.channel }}
 
       - name: Install Python 3.12 for QEMU's meson
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -501,8 +444,12 @@ jobs:
 
       - name: Build QEMU and the engine tools
         # Mirror upstream scripts/install-ctl.sh: rustup proxies first on PATH,
-        # no RUSTUP_TOOLCHAIN override, and stock GNU binutils nm with the
+        # RUSTUP_TOOLCHAIN pinned to the nightly GNU toolchain via env (the
+        # install step above registers "$NIGHTLY" under its host triple,
+        # x86_64-unknown-linux-gnu), and stock GNU binutils nm with the
         # LLVM plugin hidden and Python >= 3.12 from setup-python.
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY }}-x86_64-unknown-linux-gnu
         run: |
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -531,11 +478,13 @@ jobs:
       - name: Collect binaries and assert device support
         id: collect
         env:
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY }}-x86_64-unknown-linux-gnu
           BINARY_SUFFIX: ""
         run: bash scripts/ci/collect-bundle.sh
 
       - name: Build the static GPU selection layer
         env:
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY }}-x86_64-unknown-linux-gnu
           TARGET: x86_64-unknown-linux-gnu
         run: bash scripts/ci/build-layer.sh
 

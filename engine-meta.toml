@@ -6,7 +6,6 @@
 #   scripts/make_manifest.py --abi-version      (default: this file)
 #   scripts/make_index.py     --abi-version     (default: this file)
 #   scripts/ci/generate-manifest.sh             (reads this file via release_tools)
-#   scripts/ci/generate-index.sh                (reads this file via release_tools)
 #
 # `abi_version` bumps whenever the mapping from manifest fields to QEMU command
 # line arguments changes. `supported_macos_range` is the guest macOS range the

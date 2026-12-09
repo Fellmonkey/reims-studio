@@ -1,0 +1,46 @@
+name: Point master/development at the snapshot forks
+description: >-
+  Re-point the engine source variables at the Fellmonkey device-snapshot
+  forks and enable the vm-suspend capability for the master and development
+  channels. The calling step keeps its own `if:` channel guard; this action
+  only writes the variables to $GITHUB_ENV for the steps that follow.
+
+# The fork repositories/revisions are workflow-level env vars in
+# build-engines.yml; they are passed in as inputs (mapped back to the same
+# env names below) so the shell contract here never depends on env
+# inheritance through a composite action.
+
+inputs:
+  vgpu-repo-development:
+    description: Fork repository for reims-vgpu (snapshot fork).
+    required: true
+  vgpu-ref-development:
+    description: Pinned revision of the reims-vgpu snapshot fork.
+    required: true
+  qemu-repo-development:
+    description: Repository carrying the merged QEMU snapshot changes.
+    required: true
+  qemu-ref-development:
+    description: Pinned revision of the merged QEMU.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Point master/development at the snapshot forks
+      shell: bash
+      env:
+        VGPU_REPO_DEVELOPMENT: ${{ inputs.vgpu-repo-development }}
+        VGPU_REF_DEVELOPMENT: ${{ inputs.vgpu-ref-development }}
+        QEMU_REPO_DEVELOPMENT: ${{ inputs.qemu-repo-development }}
+        QEMU_REF_DEVELOPMENT: ${{ inputs.qemu-ref-development }}
+      run: |
+        set -euo pipefail
+        {
+          echo "VGPU_REPO=$VGPU_REPO_DEVELOPMENT"
+          echo "VGPU_REF=$VGPU_REF_DEVELOPMENT"
+          echo "QEMU_REPO=$QEMU_REPO_DEVELOPMENT"
+          echo "QEMU_REF=$QEMU_REF_DEVELOPMENT"
+          echo "QEMU_REF_WINDOWS=$QEMU_REF_DEVELOPMENT"
+          echo "ENGINE_CAPABILITIES=vm-suspend"
+        } >> "$GITHUB_ENV"

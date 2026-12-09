@@ -1,0 +1,42 @@
+name: Apply the patch queue
+description: >-
+  Apply every patches/*.patch to the upstream/reims-vgpu checkout,
+  idempotently (CI-11): a patch whose changes are already present is
+  skipped, a patch that neither applies nor reverse-applies fails the step.
+  The patched channel requires at least one patch file.
+
+inputs:
+  channel:
+    description: Engine channel being built (master, development or patched).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Apply the patch queue
+      shell: bash
+      env:
+        CHANNEL: ${{ inputs.channel }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        patches=(patches/*.patch)
+        if [ "${#patches[@]}" -eq 0 ]; then
+          if [ "$CHANNEL" = "patched" ]; then
+            echo "::error::channel 'patched' requires at least one patches/*.patch file"
+            exit 1
+          fi
+          echo "No patches to apply."
+          exit 0
+        fi
+        for patch in "${patches[@]}"; do
+          if git -C upstream/reims-vgpu apply --check "../../$patch" 2>/dev/null; then
+            git -C upstream/reims-vgpu apply "../../$patch"
+            echo "applied $patch"
+          elif git -C upstream/reims-vgpu apply --reverse --check "../../$patch" 2>/dev/null; then
+            echo "already applied, skipping $patch"
+          else
+            echo "::error::patch $patch does not apply cleanly"
+            exit 1
+          fi
+        done
