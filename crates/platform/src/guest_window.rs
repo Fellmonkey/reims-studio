@@ -944,11 +944,8 @@ mod linux_impl {
         value: &[u8],
     ) -> bool {
         let unit = usize::from(format) / 8;
-        let data_len = if unit == 0 {
-            0
-        } else {
-            u32::try_from(value.len() / unit).unwrap_or(u32::MAX)
-        };
+        let data_len =
+            u32::try_from(value.len().checked_div(unit).unwrap_or(0)).unwrap_or(u32::MAX);
         let cookie = match conn.change_property(
             PropMode::REPLACE,
             window,

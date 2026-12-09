@@ -13,6 +13,8 @@ use std::time::Duration;
 pub(crate) const PROTOCOL_VERSION: u32 = 1;
 /// How long a client waits for the pipe to appear before giving up and
 /// running the command itself (or launching the GUI).
+/// Connect grace for the Windows named-pipe client (`WaitNamedPipeW`).
+#[cfg(windows)]
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 /// Total grace for reaching a live instance that is still starting up
 /// (binding its endpoint) or whose handler thread is slow to answer (a

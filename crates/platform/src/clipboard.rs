@@ -178,9 +178,15 @@ pub fn write_clipboard_png(png: &[u8]) -> bool {
     }
 }
 
+// Windows clipboard codecs. The Linux backend transfers `text/uri-list` and
+// PNG as-is, so these are only reachable on Windows - except in tests, which
+// exercise them on every OS. Gating on `test` keeps the Linux library free of
+// dead code while the cross-platform unit tests keep running.
+#[cfg(any(windows, test))]
 /// Size of a `DROPFILES` header (the `pFiles` payload offset used here).
 const HDROP_HEADER_SIZE: usize = 20;
 
+#[cfg(any(windows, test))]
 /// Builds a `CF_HDROP` (`DROPFILES`) payload for `paths`.
 ///
 /// Layout: a 20-byte header (`pFiles = 20`, point 0,0, `fNC = 0`,
@@ -204,6 +210,7 @@ pub(crate) fn build_hdrop(paths: &[PathBuf]) -> Vec<u8> {
     bytes
 }
 
+#[cfg(any(windows, test))]
 /// Parses a `CF_HDROP` (`DROPFILES`) payload back into paths.
 ///
 /// Pure inverse of `build_hdrop`, tolerant in two ways: an ANSI payload
@@ -250,6 +257,7 @@ pub(crate) fn parse_hdrop(bytes: &[u8]) -> Vec<PathBuf> {
     paths
 }
 
+#[cfg(any(windows, test))]
 /// Encodes BGRA pixels as PNG bytes.
 ///
 /// Pure encoder used for clipboard DIBs: `bgra` holds 32bpp pixels in
@@ -286,6 +294,7 @@ pub(crate) fn dib_to_png(width: u32, height: u32, top_down: bool, bgra: &[u8]) -
     Some(png)
 }
 
+#[cfg(any(windows, test))]
 /// Decodes PNG bytes into a bottom-up 32bpp `BI_RGB` DIB payload
 /// (`BITMAPINFOHEADER` plus BGRA pixels) for `CF_DIB` publication.
 ///
@@ -306,6 +315,7 @@ pub(crate) fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
     rgba_to_dib(rgba.width(), rgba.height(), rgba.as_raw())
 }
 
+#[cfg(any(windows, test))]
 /// Builds a bottom-up 32bpp `BI_RGB` DIB payload from top-down RGBA
 /// pixels (inverse of `dib_to_png`'s pixel handling).
 ///

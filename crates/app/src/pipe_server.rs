@@ -589,10 +589,7 @@ mod platform {
                 }
             }
         });
-        if accept_spawned.is_err() {
-            return false;
-        }
-        true
+        accept_spawned.is_ok()
     }
 }
 
