@@ -70,16 +70,22 @@ fn xml_escape(text: &str) -> String {
     }
     escaped
 }
+/// The normalized segments of a path or segment list: empty and `.`
+/// segments carry no meaning and are dropped. Callers add their own
+/// rules on top: unsafe-segment rejection in `resolve_share_path` and
+/// ASCII case-folding in `lock_key_segments`.
+fn normalized_segments<'a>(
+    segments: impl Iterator<Item = &'a str> + 'a,
+) -> impl Iterator<Item = &'a str> + 'a {
+    segments.filter(|segment| !segment.is_empty() && *segment != ".")
+}
 /// Resolves a decoded WebDAV relative path inside the share directory.
 ///
 /// Every segment must be a plain component: no traversal, separators, absolute
 /// roots or controls, so a request can never escape the shared folder.
 fn resolve_share_path(share_dir: &std::path::Path, relative: &str) -> Result<PathBuf, String> {
     let mut resolved = share_dir.to_path_buf();
-    for segment in relative.split('/') {
-        if segment.is_empty() || segment == "." {
-            continue;
-        }
+    for segment in normalized_segments(relative.split('/')) {
         if segment == ".."
             || segment.contains('\\')
             || segment.contains('\0')
@@ -211,9 +217,7 @@ fn resolve_dav_target(state: &State, target: &str) -> Result<DavTarget, DavTarge
     // Normalize exactly like `resolve_share_path`: empty and `.`
     // segments carry no meaning, so `/dav/./file.txt` and
     // `/dav/file.txt` are the same target (and the same lock key).
-    let segments: Vec<String> = relative
-        .split('/')
-        .filter(|segment| !segment.is_empty() && *segment != ".")
+    let segments: Vec<String> = normalized_segments(relative.split('/'))
         .map(str::to_owned)
         .collect();
     Ok(DavTarget {
@@ -295,14 +299,12 @@ pub(crate) fn case_insensitive_root(root: &std::path::Path) -> bool {
 /// share root's filesystem is case-insensitive, so `FILE.txt` and
 /// `file.txt` share one lock there.
 fn lock_key_segments(segments: &[String], case_insensitive: bool) -> Vec<String> {
-    segments
-        .iter()
-        .filter(|segment| !segment.is_empty() && segment.as_str() != ".")
+    normalized_segments(segments.iter().map(String::as_str))
         .map(|segment| {
             if case_insensitive {
                 segment.to_ascii_lowercase()
             } else {
-                segment.clone()
+                segment.to_owned()
             }
         })
         .collect()

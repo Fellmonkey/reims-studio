@@ -9,7 +9,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use reims_core::units::{MONTH_ABBR, civil_from_days};
+use reims_core::units::{MONTH_ABBR, civil_from_days, split_unix};
 
 use crate::{BridgeError, REQUEST_TIMEOUT};
 
@@ -136,24 +136,25 @@ pub fn base64_encode(input: &[u8]) -> String {
     }
     out
 }
+/// The six-bit value of one standard-alphabet base64 byte.
+fn base64_value(byte: u8) -> Option<u32> {
+    match byte {
+        b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+        b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+        b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
 /// Decodes standard-alphabet base64, tolerating missing padding.
 pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    fn value(byte: u8) -> Option<u32> {
-        match byte {
-            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
-            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
-            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
     let bytes: Vec<u8> = input.bytes().filter(|byte| *byte != b'=').collect();
     let mut output = Vec::with_capacity(bytes.len() * 3 / 4);
     for chunk in bytes.chunks(4) {
         let mut accumulator: u32 = 0;
         for (index, byte) in chunk.iter().enumerate() {
-            accumulator |= value(*byte)? << (18 - 6 * index);
+            accumulator |= base64_value(*byte)? << (18 - 6 * index);
         }
         let full = chunk.len() == 4;
         // The accumulator packs three 8-bit groups into its low 24 bits
@@ -176,16 +177,6 @@ pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
 /// whitespace or other characters are tolerated. The empty string decodes
 /// to an empty output (an empty clipboard file).
 pub(crate) fn base64_decode_strict(input: &str) -> Option<Vec<u8>> {
-    fn value(byte: u8) -> Option<u32> {
-        match byte {
-            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
-            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
-            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         return Some(Vec::new());
@@ -205,7 +196,7 @@ pub(crate) fn base64_decode_strict(input: &str) -> Option<Vec<u8>> {
             if index < bytes.len() - padding {
                 return None;
             }
-        } else if value(*byte).is_none() {
+        } else if base64_value(*byte).is_none() {
             return None;
         }
     }
@@ -216,14 +207,18 @@ pub(crate) fn base64_decode_strict(input: &str) -> Option<Vec<u8>> {
         1 => 0b11,
         _ => 0,
     };
-    if padding > 0 && value(bytes[last_data - 1])? & trailing_mask != 0 {
+    if padding > 0 && base64_value(bytes[last_data - 1])? & trailing_mask != 0 {
         return None;
     }
     let mut output = Vec::with_capacity(bytes.len() / 4 * 3);
     for chunk in bytes.chunks(4) {
         let mut accumulator: u32 = 0;
         for (index, byte) in chunk.iter().enumerate() {
-            let bits = if *byte == b'=' { 0 } else { value(*byte)? };
+            let bits = if *byte == b'=' {
+                0
+            } else {
+                base64_value(*byte)?
+            };
             accumulator |= bits << (18 - 6 * index);
         }
         let packed = accumulator.to_be_bytes();
@@ -261,8 +256,7 @@ pub(crate) fn authorized(header: &str, token: &str) -> bool {
 pub(crate) fn http_date(unix_seconds: i64) -> String {
     const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let seconds = unix_seconds.max(0);
-    let days = seconds.div_euclid(86_400);
-    let day_seconds = seconds.rem_euclid(86_400);
+    let (days, day_seconds) = split_unix(u64::try_from(seconds).unwrap_or(0));
     let weekday = WEEKDAYS[usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0)];
     let (year, month, day) = civil_from_days(days);
     format!(

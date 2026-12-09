@@ -28,50 +28,59 @@ struct Fixture {
     readonly: PathBuf,
 }
 
-async fn fixture() -> Fixture {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let share = directory.path().join("share");
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("address");
-    let config = BridgeConfig::new(0, "secret", share.clone());
-    let server = tokio::spawn(serve_on(listener, config));
-    let unused = directory.path().join("unused");
-    Fixture {
-        _directory: directory,
-        address,
-        server,
-        share,
-        extra: unused.clone(),
-        readonly: unused,
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
     }
+}
+
+async fn fixture() -> Fixture {
+    fixture_inner(false).await
 }
 
 /// A fixture whose config adds a writable `extra` folder and a read-only
 /// `readonly` folder next to the default share for `/davf/...` tests.
 async fn fixture_with_folders() -> Fixture {
+    fixture_inner(true).await
+}
+
+async fn fixture_inner(extra_folders: bool) -> Fixture {
     let directory = tempfile::tempdir().expect("temp dir");
     let share = directory.path().join("share");
-    let extra = directory.path().join("extra");
-    let readonly = directory.path().join("readonly");
-    tokio::fs::create_dir_all(&readonly)
-        .await
-        .expect("readonly dir");
-    tokio::fs::write(readonly.join("kept.txt"), b"kept")
-        .await
-        .expect("kept file");
+    let extra = if extra_folders {
+        directory.path().join("extra")
+    } else {
+        directory.path().join("unused")
+    };
+    let readonly = if extra_folders {
+        directory.path().join("readonly")
+    } else {
+        extra.clone()
+    };
+    if extra_folders {
+        tokio::fs::create_dir_all(&readonly)
+            .await
+            .expect("readonly dir");
+        tokio::fs::write(readonly.join("kept.txt"), b"kept")
+            .await
+            .expect("kept file");
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");
-    let config = BridgeConfig::new(0, "secret", share.clone())
-        .with_folder(SharedFolderMount {
-            id: String::from("extra"),
-            dir: extra.clone(),
-            writable: true,
-        })
-        .with_folder(SharedFolderMount {
-            id: String::from("readonly"),
-            dir: readonly.clone(),
-            writable: false,
-        });
+    let mut config = BridgeConfig::new(0, "secret", share.clone());
+    if extra_folders {
+        config = config
+            .with_folder(SharedFolderMount {
+                id: String::from("extra"),
+                dir: extra.clone(),
+                writable: true,
+            })
+            .with_folder(SharedFolderMount {
+                id: String::from("readonly"),
+                dir: readonly.clone(),
+                writable: false,
+            });
+    }
     let server = tokio::spawn(serve_on(listener, config));
     Fixture {
         _directory: directory,
@@ -84,11 +93,7 @@ async fn fixture_with_folders() -> Fixture {
 }
 
 async fn request(address: SocketAddr, raw: &[u8]) -> String {
-    let mut stream = TcpStream::connect(address).await.expect("connect");
-    stream.write_all(raw).await.expect("write");
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.expect("read");
-    String::from_utf8_lossy(&response).into_owned()
+    String::from_utf8_lossy(&request_bytes(address, raw).await).into_owned()
 }
 
 async fn request_bytes(address: SocketAddr, raw: &[u8]) -> Vec<u8> {
@@ -135,7 +140,6 @@ async fn health_is_public() {
     .await;
     assert!(response.contains("200 OK"));
     assert!(response.ends_with("ok"));
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -154,7 +158,6 @@ async fn bootstrap_script_is_public() {
     .await;
     assert!(response.contains("200 OK"));
     assert!(response.ends_with("echo bootstrap"));
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -166,7 +169,6 @@ async fn token_is_required() {
     )
     .await;
     assert!(response.contains("401 Unauthorized"));
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -181,7 +183,6 @@ async fn clipboard_round_trips() {
     )
     .await;
     assert!(response.ends_with("hello"));
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -231,7 +232,6 @@ async fn network_report_round_trips_and_needs_the_token() {
             .await
             .contains("401 Unauthorized")
     );
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -255,7 +255,6 @@ async fn files_upload_and_download() {
     )
     .await;
     assert!(response.ends_with("content"));
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -267,7 +266,6 @@ async fn traversal_is_rejected() {
     )
     .await;
     assert!(response.contains("400 Bad Request"));
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -283,7 +281,6 @@ async fn wrong_token_is_unauthorized() {
         response.contains("WWW-Authenticate: Basic"),
         "got: {response}"
     );
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -295,7 +292,6 @@ async fn an_unknown_path_is_not_found() {
     )
     .await;
     assert!(response.contains("404 Not Found"));
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -305,7 +301,6 @@ async fn oversized_headers_are_rejected() {
     let raw = format!("GET /health HTTP/1.1\r\nX-Fill: {padding}\r\n\r\n");
     let response = request(fixture.address, raw.as_bytes()).await;
     assert!(response.contains("431 Too Large"), "got: {response}");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -321,7 +316,6 @@ async fn unsafe_file_names_are_rejected() {
             "{name} was not rejected: {response}"
         );
     }
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -336,7 +330,6 @@ async fn oversized_body_is_rejected() {
         response.contains("413 Payload Too Large"),
         "got: {response}"
     );
-    fixture.server.abort();
 }
 
 /// Clipboard basenames keep internal spaces (real file names have them)
@@ -490,7 +483,6 @@ async fn dav_propfind_lists_the_share_root() {
         "got: {response}"
     );
     assert!(response.contains("GMT"), "got: {response}");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -522,7 +514,6 @@ async fn dav_put_get_delete_round_trips_with_basic_auth() {
     .await;
     assert!(response.contains("204 No Content"), "got: {response}");
     assert!(!fixture.share.join("incoming/hello.txt").exists());
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -556,7 +547,6 @@ async fn dav_requires_auth_and_rejects_traversal() {
     .await;
     assert!(response.contains("200 OK"), "got: {response}");
     assert!(response.contains("DAV: 1\r\n"), "got: {response}");
-    fixture.server.abort();
 }
 
 #[test]
@@ -638,7 +628,6 @@ async fn clipboard_json_text_round_trips_and_mirrors_legacy() {
     )
     .await;
     assert!(response.ends_with("kind=text\nid=2\n"), "got: {response:?}");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -719,7 +708,6 @@ async fn clipboard_json_files_round_trip_with_bytes_and_meta() {
     // The legacy endpoint reads files payloads as empty.
     let response = request(fixture.address, &http_request("GET", "/clipboard", b"")).await;
     assert!(response.ends_with("\r\n\r\n"), "got: {response:?}");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -823,7 +811,6 @@ async fn clipboard_image_json_and_raw_round_trip_and_signature_checks() {
     )
     .await;
     assert_eq!(response_body(&response), other.as_slice());
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -843,7 +830,6 @@ async fn clipboard_image_endpoint_is_404_for_text_payloads() {
     )
     .await;
     assert!(response.contains("404 Not Found"), "got: {response}");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -885,7 +871,6 @@ async fn legacy_post_clears_typed_payloads_to_text() {
     )
     .await;
     assert!(response.contains("404 Not Found"), "got: {response}");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -934,7 +919,6 @@ async fn clipboard_oversize_is_rejected_never_truncated() {
         response.contains("413 Payload Too Large"),
         "got: {response}"
     );
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1004,7 +988,6 @@ async fn clipboard_bad_names_base64_and_kinds_are_rejected() {
             String::from_utf8_lossy(&body)
         );
     }
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1032,7 +1015,6 @@ async fn clipboard_ack_round_trips() {
     assert!(response.contains("400 Bad Request"), "got: {response}");
     let response = request(fixture.address, &http_request("GET", "/clipboard/ack", b"")).await;
     assert!(response.ends_with("42"), "got: {response:?}");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1068,7 +1050,6 @@ async fn input_queue_round_trips_unicode_and_drains_once() {
         response.contains("413 Payload Too Large"),
         "got: {response}"
     );
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1170,7 +1151,6 @@ async fn staged_paste_waits_for_host_confirmation() {
     )
     .await;
     assert!(response.contains("400 Bad Request"), "got: {response}");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1210,7 +1190,6 @@ async fn active_window_report_round_trips() {
     let response =
         request_bytes(fixture.address, &http_request("GET", "/active-window", b"")).await;
     assert_eq!(response_body(&response), report);
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1331,7 +1310,6 @@ async fn clipboard_from_files_reads_share_dir_files() {
     )
     .await;
     assert_eq!(response_body(&response), b"spaced");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1367,7 +1345,6 @@ async fn files_portal_percent_decodes_spaced_names() {
     )
     .await;
     assert!(response.contains("400 Bad Request"), "got: {response}");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1425,7 +1402,6 @@ async fn dav_named_folder_round_trips_with_prefixed_hrefs() {
     let response = request(fixture.address, &http_request("PROPFIND", "/dav/", b"")).await;
     assert!(response.contains("/dav/legacy.txt"), "got: {response}");
     assert!(!response.contains("/davf/"), "unexpected: {response}");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1466,7 +1442,6 @@ async fn dav_readonly_folder_rejects_writes_and_unknown_folder_is_404() {
             "{method} {path}: got: {response}"
         );
     }
-    fixture.server.abort();
 }
 
 #[test]
@@ -1609,7 +1584,6 @@ async fn dav_lock_blocks_others_and_unlock_releases() {
     .await;
     assert!(response.contains("200 OK"), "got: {response}");
     assert!(fixture.share.join("fresh.txt").is_file());
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1660,7 +1634,6 @@ async fn dav_manifest_lists_files_with_sizes_and_mtimes() {
     )
     .await;
     assert!(response.contains("404 Not Found"), "got: {response}");
-    fixture.server.abort();
 }
 
 /// Extracts the `opaquelocktoken:…` token from a LOCK response (the token
@@ -1706,7 +1679,6 @@ async fn dav_concurrent_locks_exactly_one_wins() {
         (1, 1),
         "expected exactly one 200 and one 423, got wins={wins} refused={refused}:\n{first}\n---\n{second}"
     );
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1768,7 +1740,6 @@ async fn dav_ancestor_lock_covers_children_and_options_advertises_dav1() {
             .expect("child written"),
         b"mine"
     );
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1823,7 +1794,6 @@ async fn dav_overlapping_locks_are_rejected_in_both_directions() {
     )
     .await;
     assert!(response.contains("423 Locked"), "got: {response}");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1874,7 +1844,6 @@ async fn dav_dot_segment_shares_the_files_lock() {
     )
     .await;
     assert!(response.contains("423 Locked"), "got: {response}");
-    fixture.server.abort();
 }
 
 #[cfg(windows)]
@@ -1911,7 +1880,6 @@ async fn dav_case_variant_shares_the_lock_on_windows() {
     )
     .await;
     assert!(response.contains("204 No Content"), "got: {response}");
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1956,7 +1924,6 @@ async fn dav_delete_of_a_locked_parent_requires_the_child_token() {
     .await;
     assert!(response.contains("204 No Content"), "got: {response}");
     assert!(!fixture.share.join("a").exists());
-    fixture.server.abort();
 }
 
 #[tokio::test]
@@ -1993,5 +1960,4 @@ async fn dav_ancestor_holder_cannot_mint_an_overlapping_child_lock() {
     )
     .await;
     assert!(response.contains("200 OK"), "got: {response}");
-    fixture.server.abort();
 }
