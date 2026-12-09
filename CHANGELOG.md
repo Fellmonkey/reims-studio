@@ -18,6 +18,42 @@ All notable changes to Reims Studio are recorded here. The format follows
 - Versions are compared by tag, so the tag must be `v<major>.<minor>.<patch>`
   without a second `v`.
 
+## [0.4.1] - 2026-12-10
+
+### Added
+
+- Doctor one-click fix for the `Microsoft-Hyper-V-Hypervisor` blocker on
+  Windows: enabling `HypervisorPlatform` alone was not enough for WHPX, so
+  the fix now enables both features elevated (with the required restart),
+  matching the complete Linux fix set. The finding also gained a help
+  entry.
+
+### Fixed
+
+- `--cli` commands against a running instance that never replies now time
+  out and report the failure instead of hanging forever (the Windows pipe
+  client ignored its reply timeout); the instance endpoint also hashes a
+  canonicalized root path, so spelling variants of one portable folder no
+  longer look like two instances.
+- Host→guest clipboard capture on Linux X11 sessions: the sequence probe
+  preferred `wl-paste` unconditionally, pinning capture at zero when
+  wl-clipboard was installed but unused; it now prefers `xclip` on X11 and
+  falls through when the first tool fails, like reads and writes already did.
+- Doctor color depth on Linux is probed (`xdpyinfo`) instead of invented
+  as 32-bit; when no probe can read it, the finding warns "unknown"
+  instead of reporting a passing depth.
+- A shared NTFS portable folder on Linux is no longer reported as an
+  unrecognized filesystem (`ntfs3`/`fuseblk` are supported).
+- Borderless guest window on Linux now fills the target display and
+  restores the original geometry on exit, matching Windows; window
+  discovery picks the largest visible guest window on both OSes.
+- A failed update download no longer overwrites a previously downloaded
+  update: archives are verified before publishing, not after.
+- Host probes (Doctor, monitors) are bounded by a timeout and degrade to
+  "unknown" instead of hanging the launcher when a tool wedges.
+- Suspend resume/quit failures and a failed disk-compaction rollback are
+  now reported in the error instead of being silently swallowed.
+
 ## [0.4.0] - 2026-12-09
 
 ### Added
