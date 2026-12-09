@@ -143,14 +143,29 @@ fn launcher_does_not_reimplement_the_vm_lifecycle() {
         if source.path.ends_with("regressions.rs") {
             continue;
         }
-        for forbidden in ["QmpClient", "VmLock", "vm.lock"] {
+        for forbidden in ["QmpClient", "VmLock"] {
             assert!(
                 !source.text.contains(forbidden),
                 "{} reimplements {forbidden}; reims-ctl owns the VM lifecycle",
                 source.path.display()
             );
         }
+        assert!(
+            !contains_bare_vm_lock(&source.text),
+            "{} reimplements vm.lock; reims-ctl owns the VM lifecycle",
+            source.path.display()
+        );
     }
+}
+
+/// Whether `text` mentions the bare `vm.lock` token. A field access like
+/// `vm.lock_aspect_ratio` is not the lifecycle lock file this guard exists
+/// for, so the match must not be followed by an identifier character.
+fn contains_bare_vm_lock(text: &str) -> bool {
+    text.match_indices("vm.lock").any(|(index, _)| {
+        let after = text[index + "vm.lock".len()..].chars().next();
+        !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
 }
 
 #[test]

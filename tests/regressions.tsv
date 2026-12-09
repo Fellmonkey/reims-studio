@@ -67,3 +67,23 @@ local/066	QMP socket resolution hardcoded the VM directory, so suspend/shot/inpu
 local/067	Forwarded host ports had no saved config or registration path, so a guest service could not be made reachable from the host's network	vm_config_forwards_round_trip_and_spell_as_hostfwd
 local/068	A stale registration kept the old forwards and a re-registration silently changed the VM's MAC (random per registration), replacing the identity its installed system knows	registration_is_stale_after_a_portable_move_or_engine_switch
 local/069	CLI key chords passed spellings through literally, so cmd+c/meta+c were rejected by QEMU (no bare meta qcode) and ctrl+c sent literal Ctrl to the macOS guest; chords now normalize aliases and apply the VM keymap mapping	fake_qmp_cmd_chord_sends_meta_l_with_hold_time
+local/070	Safe Mode graphics existed in the config and Doctor but registration never passed --graphics to reims-ctl, so the VM booted the accelerated device anyway	create_command_passes_the_graphics_flag_when_the_tool_supports_it
+local/071	A suspend whose QMP connection dropped mid-migration was rolled back blindly, risking cont into postmigrate state or a stranded VM	migration_failure_action_only_seals_on_proven_completion
+local/072	A lost cont reply after snapshot restore failed a working resume and the caller quit the restored guest	cont_outcome_trusts_only_a_running_guest
+local/073	Bug reports asked users to hand-redact logs and paths, leaking bridge tokens and home directories	build_bundle_contains_expected_entries_without_secrets_or_roots
+local/074	Dropped folders were copied without bounds	dropped_folder_is_bounded
+local/075	An oversize dropped file was copied in full before any limit applied	dropped_oversize_file_is_refused_before_copying
+local/076	WebDAV advertised LOCK but never enforced it, so a second writer could overwrite a locked file mid-edit	dav_lock_blocks_others_and_unlock_releases
+local/077	Guest PNG clipboard images had no host DIB conversion	rgba_to_dib_builds_a_bottom_up_header_and_pixels
+local/078	Crate dependency direction was convention-only and eroded silently	crate_dependencies_point_downwards
+local/079	A staged paste had no confirmation handshake, so the agent restored its clipboard before the host chord landed and the frontmost app silently pasted the old content	staged_paste_waits_for_host_confirmation
+local/080	The host had no guest frontmost-window report and queued typing depended on an Accessibility grant the launchd agent cannot hold	active_window_report_round_trips
+local/081	A single-instance pipe client that connected and sent nothing held a handler thread without bound (no read timeout on Windows, per-read timeout on Unix)	pipe_idle_client_is_disconnected_after_the_read_timeout
+local/082	Clipboard file names with internal spaces were rejected by the bridge or renamed with underscores	clipboard_name_allows_internal_spaces_only
+local/083	Guest clipboard files with spaced names were fetched over an unencoded URL, so the download failed	guest_typed_clipboard_downloads_spaced_names_percent_encoded
+local/084	The cached QMP session keyed by (socket, port) split one connection into two when callers disagreed on the port, dropping keystrokes to greeting races	session_key_ignores_the_port_when_the_socket_matches
+local/085	Dropped symlinks were followed out of the picked tree	dropped_symlinks_are_skipped_not_followed
+local/086	A connected pipe client that timed out executed the command again in-process while the running GUI still executed it, opening two QMP sessions on one VM	only_an_unreached_instance_allows_the_in_process_fallback
+local/087	On Windows the pipe watchdog only cancelled idle reads, so a client dripping bytes kept a handler thread past the absolute deadline	pipe_slow_drip_client_is_disconnected_at_the_absolute_deadline
+local/088	Registration staleness folded path case on Linux, so a wrong-case registration looked fresh and the VM failed to start	registration_paths_follow_the_host_case_rules
+local/089	WebDAV lock keys folded case only on Windows, so a case-insensitive share on Linux let a second writer bypass a held lock	lock_keys_fold_ascii_case_only_under_the_case_insensitive_policy
