@@ -68,6 +68,23 @@ jobs:
         shell: bash
         run: cargo build --release --locked -p reims-studio -p vk-gpu-select
 
+      # The engine workflow runs the Python tooling on Windows too, so the
+      # scripts are compiled and their unit tests run here as well. The
+      # shell-helper tests self-skip when the bash on PATH cannot see the
+      # repository (WSL bash does not mount C:/... under the same path);
+      # ShellCheck and actionlint stay Linux-only.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Compile the Python scripts
+        shell: bash
+        run: python -m compileall scripts
+
+      - name: Python unit tests
+        shell: bash
+        run: python -m unittest discover -s scripts/tests -v
+
   msrv:
     # Both OSes: a post-MSRV std API used only in `cfg(windows)` code would
     # pass a Linux-only MSRV check (and the stable Windows job) while still
@@ -119,8 +136,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      # guest-agent/clip-agent.sh is a zsh script for the guest; it is owned by
-      # the guest-agent work and is not linted here.
+      # guest-agent/clip-agent.sh is a POSIX sh script for the guest (run
+      # via /bin/sh by launchd); it is parsed and linted here like every
+      # other script — scripts/tests/test_guest_agent.py pins its contract.
       - name: Parse every shell script
         shell: bash
         run: |
@@ -128,7 +146,7 @@ jobs:
           while IFS= read -r script; do
             echo "bash -n ${script}"
             bash -n "$script"
-          done < <(git ls-files '*.sh' ':!guest-agent/*')
+          done < <(git ls-files '*.sh')
 
       - name: ShellCheck
         shell: bash
@@ -139,7 +157,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends shellcheck
-          mapfile -t scripts < <(git ls-files '*.sh' ':!guest-agent/*')
+          mapfile -t scripts < <(git ls-files '*.sh')
           shellcheck --severity=error "${scripts[@]}"
 
       - name: Install actionlint

@@ -32,7 +32,29 @@ import make_index  # noqa: E402
 import release_tools as rt  # noqa: E402
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
-BASH = shutil.which("bash")
+
+
+def usable_bash() -> str | None:
+    """The bash on PATH, but only when it can see this repository.
+
+    Windows can put several bashes on PATH; a WSL bash without the Windows
+    drive mounted at the same path cannot source ``scripts/ci/lib.sh``, so
+    the shell-helper tests would fail for environmental reasons. Git Bash,
+    the shell the Windows CI job provides, resolves the native path and
+    runs them.
+    """
+    bash = shutil.which("bash")
+    if not bash:
+        return None
+    probe = subprocess.run(
+        [bash, "-c", 'test -f "$1"', "-", (SCRIPTS / "ci" / "lib.sh").as_posix()],
+        capture_output=True,
+        check=False,
+    )
+    return bash if probe.returncode == 0 else None
+
+
+BASH = usable_bash()
 
 
 def native_path(value: str) -> Path:
@@ -669,7 +691,7 @@ class CheckRebuildCliTests(TempDirTestCase):
         self.assertIn("--qemu-ref-windows", result.stdout)
 
 
-@unittest.skipUnless(BASH, "bash is not available")
+@unittest.skipUnless(BASH, "no bash that can see the repository")
 class ShellLibraryTests(TempDirTestCase):
     """Exercises scripts/ci/lib.sh without shellcheck."""
 

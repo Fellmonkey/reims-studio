@@ -60,7 +60,7 @@ runs:
 
     - name: Install gate tools
       if: inputs.gates == 'true' || inputs.install-tools == 'true'
-      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+      uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
       with:
         # Prebuilt binaries instead of `cargo install`: no compile on every run.
         # Versions are pinned so a tool release cannot change the gate result.

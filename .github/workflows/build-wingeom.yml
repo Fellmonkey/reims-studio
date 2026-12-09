@@ -1,0 +1,43 @@
+name: Build wingeom
+
+# The guest window-geometry helper (guest-agent/wingeom.swift) must be an
+# x86_64 Mach-O: the macOS guests this launcher drives are Intel under
+# QEMU and cannot run arm64 binaries. GitHub's macOS runners are arm64,
+# so swiftc cross-compiles with -target. Download the artifact and drop
+# the binary next to share/wingeom.swift in the portable folder; the
+# guest installer prefers a served prebuilt binary and only falls back
+# to compiling with a guest-local swiftc. Run manually, or on pushes
+# touching the helper source.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - guest-agent/wingeom.swift
+      - .github/workflows/build-wingeom.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build wingeom (x86_64)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Compile for x86_64
+        run: |
+          swiftc -O -target x86_64-apple-macosx14.0 \
+            guest-agent/wingeom.swift -o wingeom
+          codesign --force --sign - wingeom
+          file wingeom
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wingeom-x86_64
+          path: wingeom
+          if-no-files-found: error

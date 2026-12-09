@@ -53,6 +53,16 @@ jobs:
           gates: "false"
           install-tools: "true"
 
+      # The ignored X11/clipboard probes only do real work under a display;
+      # without one they self-skip. Xvfb provides a virtual X server and
+      # xclip a clipboard tool to talk to it, so the probes execute here.
+      - name: Install X11 and clipboard helpers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xclip
+
       - name: GPU, network and binary tests
         id: tests
         continue-on-error: true
@@ -60,7 +70,20 @@ jobs:
         # `--run-ignored all` also runs tests marked ignored by default. The
         # JUnit file is written even when tests fail, so the report steps
         # below run either way; the final step re-fails the leg.
-        run: cargo nextest run --workspace --profile nightly --run-ignored all --locked
+        #
+        # On Linux the whole nextest run is wrapped in `xvfb-run -a`: nextest
+        # spawns the test binaries itself, so wrapping it keeps every test in
+        # one virtual display and the JUnit path unchanged, instead of
+        # needing per-test wrappers. A virtual display is harmless for tests
+        # that never touch X11, while the X11/clipboard probes now run
+        # instead of self-skipping. The Windows leg runs unwrapped.
+        run: |
+          set -euo pipefail
+          runner=()
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            runner=(xvfb-run -a)
+          fi
+          "${runner[@]}" cargo nextest run --workspace --profile nightly --run-ignored all --locked
 
       - name: Summarize the leg into a report fragment
         if: ${{ always() }}

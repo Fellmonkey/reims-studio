@@ -3,3 +3,7 @@
 # Guest scripts run under zsh on macOS: CRLF from a Windows checkout breaks them.
 guest-agent/*.sh text eol=lf
 guest-agent/*.plist text eol=lf
+# Shell and Python scripts run on Linux and in Git Bash (CI, WSL): keep LF even
+# when a Windows checkout has core.autocrlf=true.
+*.sh text eol=lf
+*.py text eol=lf

@@ -20,6 +20,9 @@ id="$(engine_id "$ENGINE_PREFIX" "$CHANNEL" "$ENGINE_BUILD_ID")"
       --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner \
       --format=gnu -cf -) | zstd -T0 -19 -q > "$id.tar.zst"
 sha="$(sha256sum "$id.tar.zst" | cut -d' ' -f1)"
-printf '%s  %s\n' "$sha" "$id.tar.zst" > "SHA256SUMS-${BINARY_SUFFIX:-unknown}"
+# Name the checksum file after the engine platform (win64/linux64):
+# BINARY_SUFFIX is the executable extension (".exe"/empty) and is unset in
+# the pack steps, which used to leave SHA256SUMS-unknown on both legs.
+printf '%s  %s\n' "$sha" "$id.tar.zst" > "SHA256SUMS-${ENGINE_PREFIX}"
 printf 'archive=%s.tar.zst\n' "$id" >> "${GITHUB_OUTPUT:-/dev/null}"
 printf 'archive_sha256=%s\n' "$sha" >> "${GITHUB_OUTPUT:-/dev/null}"
