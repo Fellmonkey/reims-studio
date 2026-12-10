@@ -8,9 +8,12 @@ convention), with PR/issue references linked — direct-to-main commits
 and merged PRs (squash subjects ``Area: … (#NN)``) alike — followed by
 links to the changelog / compare view / previous release. Nothing else:
 no changelog parsing (the curated ``CHANGELOG.md`` is linked, not
-quoted), no build metadata (legs, toolchains, targets), no verification
-section — the JSON report and the workflow outcome carry that, and
-nobody acts on toolchain strings.
+quoted — with one exception: the version section's ``### Highlights``
+and ``### Breaking`` sections, when present, head the release notes),
+no build
+metadata (legs, toolchains, targets), no verification section - the
+JSON report and the workflow outcome carry that, and nobody acts on
+toolchain strings.
 
 * ``--kind release-report`` runs in the publish job of ``release-app.yml``
   after the per-OS artifacts and the merged ``SHA256SUMS`` are collected. It
@@ -330,10 +333,52 @@ def make_nightly_fragment(args: argparse.Namespace) -> int:
     return 0
 
 
+def changelog_subsection(changelog: Path, version: str, heading: str) -> list[str]:
+    """The lines under ``### <heading>`` in a changelog version section:
+    ``## [<version>]`` when it exists, else ``## [Unreleased]``. A version
+    section without the heading yields nothing — it never falls back to
+    an unrelated Unreleased one."""
+    if not changelog.is_file():
+        return []
+    try:
+        lines = changelog.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    for header in (f"## [{version}]", "## [Unreleased]"):
+        start = next(
+            (
+                i
+                for i, line in enumerate(lines)
+                if line.strip() == header or line.strip().startswith(header + " ")
+            ),
+            None,
+        )
+        if start is None:
+            continue
+        for i in range(start + 1, len(lines)):
+            if lines[i].startswith("## "):
+                break
+            if lines[i].strip() == heading:
+                body = []
+                for line in lines[i + 1 :]:
+                    if line.startswith("##"):
+                        break
+                    body.append(line)
+                while body and not body[0].strip():
+                    body.pop(0)
+                while body and not body[-1].strip():
+                    body.pop()
+                return body
+        return []
+    return []
+
+
 def make_release_notes(args: argparse.Namespace) -> int:
-    """Writes the GitHub Release notes body: the range's commits grouped by
-    area plus links. Fails when there are no commits, so a release never
-    ships with empty notes."""
+    """Writes the GitHub Release notes body: the changelog's
+    ``### Highlights`` line (as a GitHub alert) and ``### Breaking``
+    section when the version section has them, the range's commits
+    grouped by area, plus links. Fails when there are no commits, so a
+    release never ships with empty notes."""
     if not args.version or not args.tag:
         raise ReleaseError("--version and --tag are required for --kind release-notes", EXIT_USAGE)
     context = run_context(args)
@@ -344,7 +389,19 @@ def make_release_notes(args: argparse.Namespace) -> int:
         )
     previous = args.previous_tag or ""
     links = release_links(context["base_url"], args.tag, previous)
-    lines = [body, ""]
+    lines = []
+    highlight = [
+        line.strip()
+        for line in changelog_subsection(args.changelog, args.version, "### Highlights")
+        if line.strip()
+    ]
+    if highlight:
+        lines += ["## Highlights", "", "> [!IMPORTANT]", f"> {highlight[0]}", ""]
+    breaking = changelog_subsection(args.changelog, args.version, "### Breaking")
+    if breaking:
+        lines += ["## Breaking", ""] + breaking + [""]
+    lines.append(body)
+    lines.append("")
     lines += render_links(links, previous, args.tag)
     atomic_write_text(args.output, "\n".join(lines).rstrip() + "\n")
     LOGGER.info("wrote release notes to %s", args.output)
@@ -542,6 +599,12 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help="one commit subject per line, used when the changelog has no section",
+    )
+    parser.add_argument(
+        "--changelog",
+        type=Path,
+        default=Path("CHANGELOG.md"),
+        help="curated changelog the release-notes highlight line is lifted from",
     )
     parser.add_argument(
         "--repo",

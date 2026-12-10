@@ -397,6 +397,57 @@ class ReleaseNotesTests(TempDirTestCase):
         self.assertLess(notes.index("### Studio"), notes.index("## Links"))
         self.assertTrue(notes.endswith("\n"))
 
+    def test_highlight_line_heads_the_notes(self) -> None:
+        commits = self._write("COMMITS.tmp", COMMITS_FIXTURE)
+        changelog = self._write(
+            "CHANGELOG.md",
+            "# Changelog\n\n"
+            "## [1.2.3] - 2026-12-10\n\n"
+            "### Highlights\n\n"
+            "**The headline: highlighted line.**\n\n"
+            "### Breaking\n\n"
+            "- The thing that breaks.\n\n"
+            "| Metric | Before | After |\n"
+            "| --- | --- | --- |\n"
+            "| RAM | 100 MB | 10 MB |\n\n"
+            "### Changed\n\n"
+            "- Something.\n\n"
+            "## [1.2.2] - 2026-12-01\n",
+        )
+        result = run_script(
+            *self._notes_args(commits),
+            "--changelog",
+            str(changelog),
+            env=self.REPO_ENV,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = (self.tmp / "RELEASE_NOTES.tmp").read_text(encoding="utf-8")
+        self.assertTrue(
+            notes.startswith(
+                "## Highlights\n\n> [!IMPORTANT]\n> **The headline: highlighted line.**\n"
+            )
+        )
+        self.assertIn("## Breaking\n\n- The thing that breaks.", notes)
+        self.assertIn("| RAM | 100 MB | 10 MB |", notes)
+        self.assertLess(notes.index("**The headline"), notes.index("### Studio"))
+        self.assertLess(notes.index("## Breaking"), notes.index("### Studio"))
+
+    def test_no_highlight_without_a_highlights_heading(self) -> None:
+        commits = self._write("COMMITS.tmp", COMMITS_FIXTURE)
+        changelog = self._write(
+            "CHANGELOG.md",
+            "# Changelog\n\n## [1.2.3] - 2026-12-10\n\n### Changed\n\n- Something.\n",
+        )
+        result = run_script(
+            *self._notes_args(commits),
+            "--changelog",
+            str(changelog),
+            env=self.REPO_ENV,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = (self.tmp / "RELEASE_NOTES.tmp").read_text(encoding="utf-8")
+        self.assertTrue(notes.startswith("### Studio"))
+
     def test_refs_stay_plain_without_repo(self) -> None:
         commits = self._write("COMMITS.tmp", COMMITS_FIXTURE)
         result = run_script(*self._notes_args(commits))

@@ -322,6 +322,7 @@ jobs:
           set -euo pipefail
           python scripts/make_build_report.py \
             --kind release-notes \
+            --changelog CHANGELOG.md \
             --commits-file COMMITS.tmp \
             --version "$VERSION" \
             --tag "$TAG" \
