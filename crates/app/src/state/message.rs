@@ -2,7 +2,7 @@
 
 use super::job::Stage;
 use super::setup::{Diagnosis, Field, InstallerKind, KeyMod};
-use super::ui_state::Dropdown;
+use super::ui_state::{DiagnosticsDialogData, Dropdown};
 use crate::CtlReplyKind;
 use crate::disk;
 use crate::error::AppError;
@@ -361,21 +361,70 @@ pub(crate) enum Message {
     CancelStartConfirm,
     /// Persist settings.toml.
     SaveSettings,
-    /// Copy the visible log page to the clipboard.
-    CopyLogs,
+    /// Copy the currently visible log text to the clipboard.
+    CopyLogsVisible,
+    /// Copy the whole active log tab to the clipboard.
+    CopyLogsAll,
     /// Copy any guest-tool command or path to the clipboard.
     CopyText(String),
     /// Write a redacted diagnostics bundle (zip) into the portable folder.
     ExportDiagnostics,
-    /// Diagnostics bundle export finished: `Ok` carries the zip path.
-    DiagnosticsExported(Result<String, String>),
+    /// Diagnostics bundle export finished: `Ok` carries the dialog
+    /// payload (export outcome plus the non-`Ok` Doctor findings).
+    DiagnosticsExported(Result<DiagnosticsDialogData, String>),
+    /// Dismiss the post-export diagnostics dialog.
+    CloseDiagnosticsExport,
     /// Open a local file or folder in the host's file manager.
     OpenPath(String),
     /// Show or hide the collapsible launcher log on the dashboard.
     ToggleLogs,
-    /// Move the log page slider.
-    LogPage(f32),
-    /// Pause or resume log updates.
+    /// Select a log tab (App, QEMU, Serial).
+    LogTabSelected(crate::log_view::LogTab),
+    /// Log search text as typed.
+    LogQueryChanged(String),
+    /// Toggle the errors-only log filter.
+    LogErrorsOnly(bool),
+    /// The log scroll viewport moved; carries the pixel distance from
+    /// the end (`content_bottom - viewport_bottom`).
+    LogScrolled(f32),
+    /// Jump to the latest line: unfreeze, refollow, snap to the end.
+    LogJumpLatest,
+    /// Re-read the active file tab (and the vm-launch section on App).
+    LogRefresh,
+    /// Step the match pager by a signed delta (pages of visible lines).
+    LogMatchesPage(i32),
+    /// Off-thread tail read finished: the generation it was minted
+    /// under, its tab, the bytes read, the file size observed and
+    /// whether the read started at a line-aligned initial window.
+    LogTailLoaded {
+        /// Generation minted when the read was spawned.
+        generation: u64,
+        /// Tab the read belongs to.
+        tab: crate::log_view::LogTab,
+        /// Byte offset of the first byte read.
+        start: u64,
+        /// Bytes read.
+        bytes: Vec<u8>,
+        /// File size observed when read.
+        file_size: u64,
+        /// True for an initial window read (reseed), false for follow
+        /// chunks (append at the tail offset).
+        initial: bool,
+    },
+    /// Resize drag started on the log pane handle.
+    LogResizeStart,
+    /// Resize drag pointer moved to this local Y on the handle.
+    LogResizeMove(f32),
+    /// Resize drag ended; persist the height.
+    LogResizeEnd,
+    /// Double-click on the handle: back to the default height.
+    LogResizeReset,
+    /// Dismiss the large-copy confirmation modal.
+    CloseLargeCopy,
+    /// Copy the pending large log text anyway.
+    CopyLargeAnyway,
+    /// Pause or resume the log view (freezes the App view in place;
+    /// ingest keeps appending underneath).
     Pause,
     /// Close the window.
     Exit,

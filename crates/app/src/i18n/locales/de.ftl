@@ -585,8 +585,69 @@ dash-log-empty = Noch keine Einträge.
 dash-log-pause = Pausieren
 dash-log-resume = Fortsetzen
 dash-log-latest = Neueste
-dash-log-copy = Journal kopieren
 dash-log-title = Programmprotokoll
+dash-log-tab-app = App
+dash-log-tab-qemu = QEMU
+dash-log-tab-serial = Seriell
+dash-log-search-placeholder = Protokolle durchsuchen…
+dash-log-errors-only = Nur Fehler
+dash-log-matches =
+    { $count ->
+        [one] { $count } Treffer
+       *[other] { $count } Treffer
+    }
+dash-log-match-prev = Vorheriger Treffer
+dash-log-match-next = Nächster Treffer
+dash-log-copy-visible = Sichtbares kopieren
+dash-log-copy-all = Alles kopieren
+dash-log-refresh = Aktualisieren
+dash-log-export = Diagnose exportieren
+dash-log-empty-app = Noch keine Protokolleinträge.
+dash-log-empty-qemu = Noch kein QEMU-Protokoll.
+dash-log-empty-serial = Noch kein serielles Protokoll.
+dash-log-truncated = Protokoll gekürzt — ältere Zeilen wurden verworfen.
+dash-log-vm-launch = VM-Start
+dash-log-unseen =
+    { $count ->
+        [one] 1 ungesehener Fehler
+       *[other] { $count } ungesehene Fehler
+    }
+dash-log-large-copy-title = Großes Protokoll kopieren?
+dash-log-large-copy-body =
+    { $count ->
+        [one] Dieser Protokolltext ist groß (1 Zeile). Beim Kopieren landet der gesamte Text in der Zwischenablage.
+       *[other] Dieser Protokolltext ist groß ({ $count } Zeilen). Beim Kopieren landet der gesamte Text in der Zwischenablage.
+    }
+dash-log-large-copy-anyway = Trotzdem kopieren
+dash-log-resize-hint = Ziehen zum Ändern der Höhe; Doppelklick für die Standardhöhe.
+diag-export-title = Diagnose-Paket exportiert
+diag-export-running = Diagnose wird exportiert…
+diag-export-host = Host-Prüfungen (Doctor)
+diag-export-log = Log-Funde
+diag-export-files = Enthaltene Dateien
+diag-export-summary = Zusammenfassung
+diag-export-checklist = Vor dem Senden
+diag-export-check-attach = Hängen Sie das exportierte .zip-Archiv unverändert an.
+diag-export-check-steps = Beschreiben Sie die Schritte, mit denen sich das Problem reproduzieren lässt.
+diag-export-check-vmjson = Die vm.json im Archiv ist bereits bereinigt (Geheimnisse entfernt).
+diag-export-check-secrets = Hängen Sie settings.toml und Tokens nicht separat an.
+diagfinding-gpu-device-lost-title = Grafikgerät verloren
+diagfinding-gpu-device-lost-desc = Das Grafikgerät meldete einen Device-Lost-Fehler und reagierte nicht mehr. Ein Neustart der VM behebt einen einmaligen Geräteverlust oft.
+diagfinding-gpu-vulkan-floor-title = Kein geeignetes Grafikgerät
+diagfinding-gpu-vulkan-floor-desc = Kein physisches GPU-Gerät oder Treiber erfüllte die Mindestanforderungen an Vulkan, sodass die Anzeige nicht ordnungsgemäß starten konnte.
+diagfinding-whpx-unavailable-title = Hardwarebeschleunigung nicht verfügbar
+diagfinding-whpx-unavailable-desc = Windows meldete, dass der WHPX-Hypervisor nicht verfügbar ist, sodass die Hardware-Virtualisierungsbeschleunigung nicht verwendet werden kann.
+diagfinding-qmp-closed-title = Steuerkanal geschlossen
+diagfinding-qmp-closed-desc = Der QMP-Steuerkanal wurde während des Betriebs der VM geschlossen, was Start-, Stopp- oder Vorschauvorgänge unterbrechen kann.
+diagfinding-host-memory-limit-title = Limit für Host-Speicher erreicht
+diagfinding-host-memory-limit-desc = Eine Speicherzuweisung wurde über dem Host-Speicherlimit der VM abgelehnt, das sich aus dem Gast-RAM ergibt. Mehr Gast-RAM erhöht das Limit.
+diagfinding-low-memory-hint-title = Speichermangel in den Logs
+diagfinding-low-memory-hint-desc = Die Logs erwähnen Speicherknappheit oder fehlgeschlagene Zuweisungen. Das Schließen speicherhungriger Apps auf dem Host oder mehr Gast-RAM kann helfen.
+diag-export-copy-summary = Zusammenfassung kopieren
+diag-export-copy-path = Archivpfad kopieren
+diag-export-show-folder = Berichteordner anzeigen
+diag-export-no-log-findings = Keine bekannten Log-Signaturen gefunden.
+diag-export-host-ok = Host-Prüfungen sind in Ordnung — keine Blocker oder Warnungen.
 dash-preview-waiting = Warten auf das erste Echtzeitbild…
 dash-preview-stopped-tip = VM ist gestoppt
 dash-preview-no-frame = Noch kein Echtzeitbild

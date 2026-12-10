@@ -592,8 +592,75 @@ dash-log-empty = Записей пока нет.
 dash-log-pause = Пауза
 dash-log-resume = Продолжить
 dash-log-latest = Последняя
-dash-log-copy = Копировать журнал
 dash-log-title = Журнал программы
+dash-log-tab-app = Приложение
+dash-log-tab-qemu = QEMU
+dash-log-tab-serial = Serial
+dash-log-search-placeholder = Поиск по журналу…
+dash-log-errors-only = Только ошибки
+dash-log-matches =
+    { $count ->
+        [one] { $count } совпадение
+        [few] { $count } совпадения
+        [many] { $count } совпадений
+       *[other] { $count } совпадения
+    }
+dash-log-match-prev = Предыдущее совпадение
+dash-log-match-next = Следующее совпадение
+dash-log-copy-visible = Копировать видимое
+dash-log-copy-all = Копировать всё
+dash-log-refresh = Обновить
+dash-log-export = Экспорт диагностики
+dash-log-empty-app = Записей пока нет.
+dash-log-empty-qemu = Журнала QEMU пока нет.
+dash-log-empty-serial = Последовательного журнала пока нет.
+dash-log-truncated = Журнал обрезан — старые строки отброшены.
+dash-log-vm-launch = Запуск ВМ
+dash-log-unseen =
+    { $count ->
+        [one] { $count } непросмотренная ошибка
+        [few] { $count } непросмотренные ошибки
+        [many] { $count } непросмотренных ошибок
+       *[other] { $count } непросмотренные ошибки
+    }
+dash-log-large-copy-title = Копировать большой журнал?
+dash-log-large-copy-body =
+    { $count ->
+        [one] Этот текст журнала большой (1 строка). Копирование поместит весь текст в буфер обмена.
+        [few] Этот текст журнала большой ({ $count } строки). Копирование поместит весь текст в буфер обмена.
+        [many] Этот текст журнала большой ({ $count } строк). Копирование поместит весь текст в буфер обмена.
+       *[other] Этот текст журнала большой ({ $count } строки). Копирование поместит весь текст в буфер обмена.
+    }
+dash-log-large-copy-anyway = Копировать всё равно
+dash-log-resize-hint = Тяните, чтобы изменить высоту; двойной щелчок — высота по умолчанию.
+diag-export-title = Диагностический архив экспортирован
+diag-export-running = Экспорт диагностики…
+diag-export-host = Проверки хоста (Doctor)
+diag-export-log = Находки в логах
+diag-export-files = Включённые файлы
+diag-export-summary = Сводка
+diag-export-checklist = Перед отправкой
+diag-export-check-attach = Приложите экспортированный .zip-архив как есть.
+diag-export-check-steps = Опишите шаги, которые воспроизводят проблему.
+diag-export-check-vmjson = Файл vm.json внутри архива уже очищен от секретов.
+diag-export-check-secrets = Не прикладывайте settings.toml и токены отдельно.
+diagfinding-gpu-device-lost-title = Потеряно графическое устройство
+diagfinding-gpu-device-lost-desc = Графическое устройство сообщило об ошибке device-lost и перестало отвечать. Перезапуск виртуальной машины часто устраняет единичную потерю устройства.
+diagfinding-gpu-vulkan-floor-title = Нет подходящего графического устройства
+diagfinding-gpu-vulkan-floor-desc = Ни один физический GPU или драйвер не соответствовал минимальным требованиям Vulkan, поэтому дисплей не мог правильно запуститься.
+diagfinding-whpx-unavailable-title = Аппаратное ускорение недоступно
+diagfinding-whpx-unavailable-desc = Windows сообщила, что гипервизор WHPX недоступен, поэтому аппаратное ускорение виртуализации использовать нельзя.
+diagfinding-qmp-closed-title = Закрыт канал управления
+diagfinding-qmp-closed-desc = Канал управления QMP был закрыт во время работы виртуальной машины, что может прерывать операции запуска, остановки или предпросмотра.
+diagfinding-host-memory-limit-title = Достигнут лимит памяти хоста
+diagfinding-host-memory-limit-desc = Аллокация была отклонена за пределами лимита памяти хоста виртуальной машины, который зависит от RAM гостя. Увеличение RAM виртуальной машины повышает лимит.
+diagfinding-low-memory-hint-title = Недостаток памяти в логах
+diagfinding-low-memory-hint-desc = В логах упоминаются нехватка памяти или сбои выделения памяти. Может помочь закрытие ресурсоёмких приложений на хосте или увеличение RAM виртуальной машины.
+diag-export-copy-summary = Копировать сводку
+diag-export-copy-path = Копировать путь архива
+diag-export-show-folder = Показать папку отчётов
+diag-export-no-log-findings = Известных сигнатур в логах не найдено.
+diag-export-host-ok = Проверки хоста в порядке — нет блокирующих проблем и предупреждений.
 dash-preview-waiting = Ожидание первого живого кадра…
 dash-preview-stopped-tip = ВМ остановлена
 dash-preview-no-frame = Живого кадра пока нет

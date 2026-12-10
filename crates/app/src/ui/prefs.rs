@@ -33,6 +33,26 @@ pub struct UiPrefs {
     /// the comma-separated `engine_update_channels` string. Absent from
     /// the file means Master only; an empty string means no offers.
     pub engine_update_channels: Vec<reims_core::prelude::Channel>,
+    /// Dashboard log pane height in pixels, or `None` for the default.
+    /// Persisted as `log_height_px`; clamped to 120..=520 when loaded.
+    pub log_height_px: Option<f32>,
+}
+
+/// Smallest persisted log pane height.
+pub const LOG_HEIGHT_MIN: f32 = 120.0;
+/// Largest persisted log pane height.
+pub const LOG_HEIGHT_MAX: f32 = 520.0;
+/// Default log pane height in pixels.
+pub const LOG_HEIGHT_DEFAULT: f32 = 220.0;
+
+/// Clamps a log pane height into the supported range (NaN → default).
+#[must_use]
+pub fn clamp_log_height(height: f32) -> f32 {
+    if height.is_nan() {
+        LOG_HEIGHT_DEFAULT
+    } else {
+        height.clamp(LOG_HEIGHT_MIN, LOG_HEIGHT_MAX)
+    }
 }
 
 impl Default for UiPrefs {
@@ -47,6 +67,7 @@ impl Default for UiPrefs {
             tray_minimize: true,
             language: None,
             engine_update_channels: vec![reims_core::prelude::Channel::Master],
+            log_height_px: None,
         }
     }
 }
@@ -61,6 +82,7 @@ struct UiPreferences {
     tray_minimize: Option<bool>,
     language: Option<String>,
     engine_update_channels: Option<String>,
+    log_height_px: Option<f32>,
 }
 
 /// Engine channels in subscription order: the canonical order the
@@ -125,6 +147,7 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         tray_minimize: None,
         language: None,
         engine_update_channels: None,
+        log_height_px: None,
     });
     let (mode, follow_system) = match stored.theme.as_deref() {
         Some("light") => (Mode::Light, false),
@@ -177,6 +200,7 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         engine_update_channels: parse_engine_update_channels(
             stored.engine_update_channels.as_deref(),
         ),
+        log_height_px: stored.log_height_px.map(clamp_log_height),
     }
 }
 
@@ -204,10 +228,14 @@ pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), Stri
         Some(locale) => format!("language = \"{}\"\n", locale.tag()),
         None => String::new(),
     };
+    let log_height_line = match prefs.log_height_px {
+        Some(height) => format!("log_height_px = {}\n", clamp_log_height(height)),
+        None => String::new(),
+    };
     crate::fsutil::write_atomic(
         &root.join("ui_settings.toml"),
         format!(
-            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_minimize = {}\nengine_update_channels = \"{}\"\n{language_line}",
+            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_minimize = {}\nengine_update_channels = \"{}\"\n{language_line}{log_height_line}",
             prefs.base.name(),
             prefs.radius.to_string().to_lowercase(),
             prefs.autoupdate,
@@ -283,6 +311,7 @@ mod tests {
                 reims_core::prelude::Channel::Master,
                 reims_core::prelude::Channel::Development,
             ],
+            log_height_px: None,
         };
         save_ui_prefs(directory.path(), &custom).expect("save prefs");
         assert_eq!(load_ui_prefs(directory.path()), custom);
@@ -398,5 +427,30 @@ mod tests {
         save_ui_prefs(directory.path(), &none).expect("save prefs");
         let raw = std::fs::read_to_string(&settings).expect("read prefs");
         assert!(raw.contains("engine_update_channels = \"\""), "{raw}");
+    }
+
+    #[test]
+    fn log_height_defaults_none_round_trips_and_clamps() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let settings = directory.path().join("ui_settings.toml");
+        // Absent from a pre-existing file: no stored height.
+        std::fs::write(&settings, "theme = \"dark\"\n").expect("write fixture");
+        assert_eq!(load_ui_prefs(directory.path()).log_height_px, None);
+
+        let custom = UiPrefs {
+            follow_system: false,
+            log_height_px: Some(340.0),
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &custom).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(raw.contains("log_height_px = 340"), "{raw}");
+        assert_eq!(load_ui_prefs(directory.path()).log_height_px, Some(340.0));
+
+        // Out-of-range stored values clamp on load.
+        std::fs::write(&settings, "log_height_px = 9999.0\n").expect("write fixture");
+        assert_eq!(load_ui_prefs(directory.path()).log_height_px, Some(520.0));
+        std::fs::write(&settings, "log_height_px = 1.0\n").expect("write fixture");
+        assert_eq!(load_ui_prefs(directory.path()).log_height_px, Some(120.0));
     }
 }

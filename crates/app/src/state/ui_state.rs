@@ -7,6 +7,7 @@ use crate::update_check;
 use iced::Theme;
 use reims_core::prelude::Channel;
 use reims_core::prelude::EngineRelease;
+use reims_platform::Finding;
 use reims_platform::HostMetrics;
 use reims_platform::PreflightReport;
 use shadcn_iced::prelude::Mode;
@@ -394,6 +395,111 @@ impl EngineUpdateUiState {
     /// Whether this exact engine id was dismissed by the user.
     pub(crate) fn is_dismissed(&self, engine_id: &str) -> bool {
         self.dismissed_engine_id.as_deref() == Some(engine_id)
+    }
+}
+
+/// Payload of the post-export diagnostics dialog: the finished export's
+/// core outcome plus the Doctor findings worth showing (the non-`Ok`
+/// ones, kept as typed [`Finding`]s so the dialog renders them through
+/// the same localized-message path as the Doctor panel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiagnosticsDialogData {
+    /// The finished bundle export (path, entries, summary, log findings).
+    pub(crate) outcome: crate::diagnostics::ExportOutcome,
+    /// Doctor findings that are not `Ok`, in report order.
+    pub(crate) findings: Vec<Finding>,
+}
+
+/// View state of the dashboard log panel: selected tab, search/filter,
+/// follow mode, pane height, unseen-error badge, pause freeze point, the
+/// filtered-index cache (recomputed in handlers, never in view), the two
+/// file tails and the large-copy guard.
+pub(crate) struct LogUiState {
+    /// Active tab.
+    pub(crate) tab: crate::log_view::LogTab,
+    /// Search text as typed (case-insensitive substring match).
+    pub(crate) query: String,
+    /// Errors-only filter toggle.
+    pub(crate) errors_only: bool,
+    /// Follow the newest line (scroll near the end / latest jump).
+    pub(crate) follow: bool,
+    /// Log pane height in pixels, clamped 120..=520 (persisted).
+    pub(crate) height_px: f32,
+    /// Error lines appended while the panel was collapsed.
+    pub(crate) unseen_errors: usize,
+    /// App-tab freeze point while paused: the view shows only the first
+    /// this many logical lines. Ingest never drops; only the view freezes.
+    pub(crate) frozen_len: Option<usize>,
+    /// Indices into the active tab's logical lines surviving the current
+    /// query/errors-only filter; recomputed on every relevant update.
+    pub(crate) filtered_cache: Vec<usize>,
+    /// Match page for the prev/next pager (clamped at render).
+    pub(crate) match_page: usize,
+    /// File tails: index 0 = QEMU, 1 = serial (`LogTab::file_index`).
+    pub(crate) tails: [crate::log_view::FileTail; 2],
+    /// Whether each file tail had its initial read (so tab switches do
+    /// not re-read a file that is already loaded).
+    pub(crate) tails_loaded: [bool; 2],
+    /// The `vm-launch.log` text shown under the App tab header.
+    pub(crate) vm_launch_text: String,
+    /// Text awaiting the large-copy confirmation modal, when shown.
+    pub(crate) large_copy_pending: Option<String>,
+    /// One diagnostics export in flight; a second export request while
+    /// this is set is ignored.
+    pub(crate) export_in_flight: bool,
+    /// Payload of the post-export diagnostics dialog, when shown.
+    pub(crate) diagnostics_dialog: Option<DiagnosticsDialogData>,
+    /// One tail read in flight.
+    pub(crate) tail_in_flight: bool,
+    /// Mint for tail-read generations: bumped per spawn (superseding any
+    /// in-flight read) and on VM boot changes, so stale results drop.
+    pub(crate) tail_generation: u64,
+    /// VM boot generation last seen by the tail gate.
+    pub(crate) tail_boot_seen: u64,
+    /// Last tail poll instant (the ≥1 s follow gate).
+    pub(crate) last_tail_poll: Option<std::time::Instant>,
+    /// Resize press seen, awaiting the first move to anchor it.
+    pub(crate) resize_pending: bool,
+    /// Resize drag anchor: the handle-local Y where the drag started.
+    /// Moves resolve against the current height plus this offset, which
+    /// is invariant under the handle chasing the cursor as it grows.
+    pub(crate) resize_press_y: Option<f32>,
+}
+
+impl LogUiState {
+    /// Fresh state at the persisted (already clamped) pane height.
+    pub(crate) fn new(height_px: f32) -> Self {
+        Self {
+            tab: crate::log_view::LogTab::App,
+            query: String::new(),
+            errors_only: false,
+            follow: true,
+            height_px,
+            unseen_errors: 0,
+            frozen_len: None,
+            filtered_cache: Vec::new(),
+            match_page: 0,
+            tails: [
+                crate::log_view::FileTail::new(),
+                crate::log_view::FileTail::new(),
+            ],
+            tails_loaded: [false, false],
+            vm_launch_text: String::new(),
+            large_copy_pending: None,
+            export_in_flight: false,
+            diagnostics_dialog: None,
+            tail_in_flight: false,
+            tail_generation: 0,
+            tail_boot_seen: 0,
+            last_tail_poll: None,
+            resize_pending: false,
+            resize_press_y: None,
+        }
+    }
+
+    /// The file tail for `tab`, when it is a file tab.
+    pub(crate) fn tail(&self, tab: crate::log_view::LogTab) -> Option<&crate::log_view::FileTail> {
+        tab.file_index().map(|index| &self.tails[index])
     }
 }
 

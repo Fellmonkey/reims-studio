@@ -33,6 +33,7 @@ mod host_setup;
 mod http;
 pub mod i18n;
 mod installer;
+mod log_view;
 mod output;
 mod pipe_proto;
 mod pipe_server;
@@ -91,8 +92,8 @@ pub(crate) use installer::{
 pub(crate) use settings::Ports;
 pub(crate) use state::{
     ActionFeedback, ActionKind, ActionResult, CatalogState, DEFAULT_RAM_MIB, Diagnosis,
-    DiskImportState, Field, InstallerKind, InstallerState, LOG_LINES, Message, Modal, Page,
-    PendingResizeView, SetupStep, SnapshotConfirm, Stage, Studio, TICKS_TO_CLEAR_SENTINEL,
+    DiagnosticsDialogData, DiskImportState, Field, InstallerKind, InstallerState, Message, Modal,
+    Page, PendingResizeView, SetupStep, SnapshotConfirm, Stage, Studio, TICKS_TO_CLEAR_SENTINEL,
     VmConfirm, VmCreateJob, finish_action, selected,
 };
 pub(crate) use vm::{

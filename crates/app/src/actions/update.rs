@@ -73,6 +73,7 @@ fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
         tray_minimize: studio.tray.minimize,
         language: studio.locale.stored(),
         engine_update_channels: studio.engine_update.subscribed.clone(),
+        log_height_px: Some(crate::ui::clamp_log_height(studio.logs_ui.height_px)),
     }
 }
 
@@ -110,13 +111,28 @@ fn domain(message: &Message) -> Domain {
         | Message::FinishSetup
         | Message::RerunSetup
         | Message::OpenDoc(_)
-        | Message::CopyLogs
+        | Message::CopyLogsVisible
+        | Message::CopyLogsAll
         | Message::CopyText(_)
         | Message::ExportDiagnostics
         | Message::DiagnosticsExported(_)
+        | Message::CloseDiagnosticsExport
         | Message::OpenPath(_)
         | Message::ToggleLogs
-        | Message::LogPage(_)
+        | Message::LogTabSelected(_)
+        | Message::LogQueryChanged(_)
+        | Message::LogErrorsOnly(_)
+        | Message::LogScrolled(_)
+        | Message::LogJumpLatest
+        | Message::LogRefresh
+        | Message::LogMatchesPage(_)
+        | Message::LogTailLoaded { .. }
+        | Message::LogResizeStart
+        | Message::LogResizeMove(_)
+        | Message::LogResizeEnd
+        | Message::LogResizeReset
+        | Message::CloseLargeCopy
+        | Message::CopyLargeAnyway
         | Message::Pause
         | Message::Exit
         | Message::UpdateCheckFinished(_)

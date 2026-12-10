@@ -2,7 +2,9 @@
 //! API, stream the platform asset into `cache/update/` and verify it
 //! against the release `SHA256SUMS` asset. Runs on blocking threads.
 
+#[cfg(test)]
 use std::fs::File;
+#[cfg(test)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -72,7 +74,11 @@ pub(crate) fn fetch_latest_candidate(
 
 /// Copies a response body into `file` via the shared
 /// [`crate::http::copy_body`] loop, additionally publishing the smoothed
-/// download speed after every chunk.
+/// download speed after every chunk. Kept for the unit test in
+/// `update_check::tests`; production downloads go through
+/// [`crate::http::download_resumable_verified`], which takes the same EMA
+/// as its `on_chunk` closure instead.
+#[cfg(test)]
 pub(super) fn copy_update_body(
     reader: &mut impl Read,
     file: &mut File,
@@ -82,7 +88,7 @@ pub(super) fn copy_update_body(
 ) -> AppResult<()> {
     let mut smoothed = 0.0_f64;
     let mut last = Instant::now();
-    crate::http::copy_body(reader, file, downloaded, cancel, |read| {
+    crate::http::copy_body(reader, file, downloaded, 0, cancel, |read| {
         smoothed = ema_speed_bps(
             smoothed,
             u64::try_from(read).unwrap_or(u64::MAX),
@@ -128,42 +134,52 @@ pub(crate) fn download_update(
 
     std::fs::create_dir_all(cache_dir).map_err(|error| AppError::Task(error.to_string()))?;
     let destination = cache_dir.join(&candidate.asset_name);
-    let mut partial_name = destination.as_os_str().to_owned();
-    partial_name.push(".part");
-    let partial = PathBuf::from(partial_name);
+    // The version is the release tag with its leading `v` stripped; the
+    // candidate only exists when the tag parsed as a dotted numeric
+    // version (see `pure::candidate_from_release`), so it is a safe file
+    // name segment. Naming the partial per version keeps a stale partial
+    // of another release from being resumed into this one.
+    let partial = cache_dir.join(format!(
+        "{}.{}.part",
+        candidate.asset_name, candidate.version
+    ));
 
-    if candidate.asset_size > 0 {
-        total.store(candidate.asset_size, Ordering::Relaxed);
-    }
-    let agent = crate::http::agent(DOWNLOAD_TIMEOUT);
-    let mut response = agent
-        .get(&candidate.asset_url)
-        .header("User-Agent", USER_AGENT)
-        .call()
-        .map_err(|error| AppError::Task(format!("download failed: {error}")))?;
-    if total.load(Ordering::Relaxed) == 0
-        && let Some(length) = response
-            .headers()
-            .get("content-length")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-    {
-        total.store(length, Ordering::Relaxed);
-    }
-    let mut file = File::create(&partial).map_err(|error| AppError::Task(error.to_string()))?;
-    downloaded.store(0, Ordering::Relaxed);
+    let agent = crate::http::download_agent(DOWNLOAD_TIMEOUT);
     speed.store(0, Ordering::Relaxed);
-    {
-        let mut reader = response.body_mut().as_reader();
-        copy_update_body(&mut reader, &mut file, &downloaded, &speed, &cancel)?;
-    }
-    drop(file);
-
-    // Verify the partial file before it lands at the destination: a bad
-    // download stays in `.part` instead of replacing the earlier one.
-    crate::http::publish_verified(&partial, &destination, |path| {
-        reims_engine_mgr::verify_archive(path, &expected)
-            .map_err(|error| AppError::Task(format!("update verification failed: {error}")))
-    })?;
+    let mut smoothed = 0.0_f64;
+    let mut last = Instant::now();
+    crate::http::download_resumable_verified(
+        &agent,
+        crate::http::ResumableSpec {
+            url: &candidate.asset_url,
+            partial: &partial,
+            dest: &destination,
+            expected_total: candidate.asset_size,
+            expected_sha256: &expected,
+            user_agent: Some(USER_AGENT),
+        },
+        &downloaded,
+        Some(&total),
+        &cancel,
+        |read| {
+            smoothed = ema_speed_bps(
+                smoothed,
+                u64::try_from(read).unwrap_or(u64::MAX),
+                last.elapsed(),
+            );
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "ema_speed_bps never returns a negative rate (non-negative instant sample or max(0.0) seed); the cast truncates the fractional part of a display-only bps label"
+            )]
+            let rate_bps = smoothed as u64;
+            speed.store(rate_bps, Ordering::Relaxed);
+            last = Instant::now();
+        },
+        |path| {
+            reims_engine_mgr::verify_archive(path, &expected)
+                .map_err(|error| AppError::Task(format!("update verification failed: {error}")))
+        },
+    )?;
     Ok(destination)
 }

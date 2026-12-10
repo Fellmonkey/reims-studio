@@ -672,7 +672,7 @@ fn set_theme_saves_file() {
         .expect("ui_settings.toml");
     assert_eq!(
         raw,
-        "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\nengine_update_channels = \"master\"\n"
+        "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\nengine_update_channels = \"master\"\nlog_height_px = 220\n"
     );
     assert_eq!(studio.status.tone, Tone::Success);
 
@@ -1688,6 +1688,23 @@ fn guest_active_window_read_updates_activity_and_logs_only_frontmost_changes() {
     assert!(studio.logs.page(0, 256).contains("Safari"));
 }
 
+/// A finished-export payload fixture for the routing table below.
+fn diagnostics_export_fixture() -> crate::DiagnosticsDialogData {
+    crate::DiagnosticsDialogData {
+        outcome: crate::diagnostics::ExportOutcome {
+            path: std::path::PathBuf::from("reports/x.zip"),
+            bytes: 42,
+            entries: vec![crate::diagnostics::ExportEntry {
+                name: String::from("summary.txt"),
+                size: 42,
+            }],
+            summary_text: String::from("summary"),
+            log_findings: Vec::new(),
+        },
+        findings: Vec::new(),
+    }
+}
+
 /// Every `Message` variant, once, for the routing table below.
 fn every_message() -> Vec<Message> {
     vec![
@@ -1893,13 +1910,35 @@ fn every_message() -> Vec<Message> {
         Message::ConfirmInstallerBoot,
         Message::CancelStartConfirm,
         Message::SaveSettings,
-        Message::CopyLogs,
+        Message::CopyLogsVisible,
+        Message::CopyLogsAll,
         Message::CopyText(String::from("copy")),
         Message::ExportDiagnostics,
-        Message::DiagnosticsExported(Ok(String::from("reports/x.zip"))),
+        Message::DiagnosticsExported(Ok(diagnostics_export_fixture())),
+        Message::CloseDiagnosticsExport,
         Message::OpenPath(String::from("C:\\")),
         Message::ToggleLogs,
-        Message::LogPage(0.0),
+        Message::LogTabSelected(crate::log_view::LogTab::App),
+        Message::LogQueryChanged(String::from("qemu")),
+        Message::LogErrorsOnly(true),
+        Message::LogScrolled(0.0),
+        Message::LogJumpLatest,
+        Message::LogRefresh,
+        Message::LogMatchesPage(1),
+        Message::LogTailLoaded {
+            generation: 0,
+            tab: crate::log_view::LogTab::Qemu,
+            start: 0,
+            bytes: Vec::new(),
+            file_size: 0,
+            initial: true,
+        },
+        Message::LogResizeStart,
+        Message::LogResizeMove(12.0),
+        Message::LogResizeEnd,
+        Message::LogResizeReset,
+        Message::CloseLargeCopy,
+        Message::CopyLargeAnyway,
         Message::Pause,
         Message::Exit,
         Message::UpdateCheckFinished(Ok(None)),
@@ -1939,13 +1978,28 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::FinishSetup
         | Message::RerunSetup
         | Message::OpenDoc(_)
-        | Message::CopyLogs
+        | Message::CopyLogsVisible
+        | Message::CopyLogsAll
         | Message::CopyText(_)
         | Message::ExportDiagnostics
         | Message::DiagnosticsExported(_)
+        | Message::CloseDiagnosticsExport
         | Message::OpenPath(_)
         | Message::ToggleLogs
-        | Message::LogPage(_)
+        | Message::LogTabSelected(_)
+        | Message::LogQueryChanged(_)
+        | Message::LogErrorsOnly(_)
+        | Message::LogScrolled(_)
+        | Message::LogJumpLatest
+        | Message::LogRefresh
+        | Message::LogMatchesPage(_)
+        | Message::LogTailLoaded { .. }
+        | Message::LogResizeStart
+        | Message::LogResizeMove(_)
+        | Message::LogResizeEnd
+        | Message::LogResizeReset
+        | Message::CloseLargeCopy
+        | Message::CopyLargeAnyway
         | Message::Pause
         | Message::Exit
         | Message::UpdateCheckFinished(_)

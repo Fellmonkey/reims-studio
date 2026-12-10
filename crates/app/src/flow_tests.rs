@@ -1079,7 +1079,7 @@ fn dismissing_a_toast_twice_is_harmless() {
 }
 
 #[test]
-fn notify_updates_status_and_respects_the_paused_log() {
+fn notify_updates_status_and_appends_even_while_paused() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     let before = studio.logs.len();
@@ -1087,10 +1087,36 @@ fn notify_updates_status_and_respects_the_paused_log() {
     assert_eq!(studio.status, Notice::warning("check this"));
     assert_eq!(studio.logs.len(), before + 1);
     assert!(studio.logs.page(before, 1).contains("check this"));
-    studio.paused = true;
+    // Pause freezes the view, never the ingest: the line is appended
+    // underneath and becomes visible again on resume.
+    let _ = update(&mut studio, Message::Pause);
+    assert!(studio.paused);
+    assert_eq!(studio.logs_ui.frozen_len, Some(before + 1));
     studio.notify(Tone::Error, "still shown");
     assert_eq!(studio.status, Notice::error("still shown"));
-    assert_eq!(studio.logs.len(), before + 1);
+    assert_eq!(studio.logs.len(), before + 3);
+    assert!(studio.logs.page(before + 2, 1).contains("still shown"));
+    let _ = update(&mut studio, Message::Pause);
+    assert!(!studio.paused);
+    assert_eq!(studio.logs_ui.frozen_len, None);
+    assert!(studio.logs.page(before + 2, 1).contains("still shown"));
+}
+
+#[test]
+fn unseen_errors_grow_only_while_the_panel_is_collapsed() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    assert!(!studio.show_logs);
+    studio.push_log("ordinary line");
+    assert_eq!(studio.logs_ui.unseen_errors, 0);
+    studio.push_log("fatal: something failed");
+    assert_eq!(studio.logs_ui.unseen_errors, 1);
+    // Expanding the panel acknowledges the badge.
+    let _ = update(&mut studio, Message::ToggleLogs);
+    assert!(studio.show_logs);
+    assert_eq!(studio.logs_ui.unseen_errors, 0);
+    studio.push_log("another fatal failure");
+    assert_eq!(studio.logs_ui.unseen_errors, 0);
 }
 
 #[test]
@@ -1415,6 +1441,109 @@ fn help_opened_from_doctor_closes_cleanly() {
     ));
     let _ = update(&mut studio, Message::CloseFixHelp);
     assert!(studio.form.modal.is_none());
+}
+
+/// A finished-export payload with one non-`Ok` Doctor finding.
+fn diagnostics_dialog_fixture() -> crate::DiagnosticsDialogData {
+    crate::DiagnosticsDialogData {
+        outcome: crate::diagnostics::ExportOutcome {
+            path: PathBuf::from("reports/reims-diagnostics-1.zip"),
+            bytes: 123,
+            entries: vec![
+                crate::diagnostics::ExportEntry {
+                    name: String::from("summary.txt"),
+                    size: 10,
+                },
+                crate::diagnostics::ExportEntry {
+                    name: String::from("logs/app.log"),
+                    size: 20,
+                },
+            ],
+            summary_text: String::from("app_version: test\n"),
+            log_findings: vec![crate::diagnostics::LogFinding {
+                code: "QMP_CLOSED",
+                detail: String::from("qmp channel closed"),
+            }],
+        },
+        findings: vec![Finding {
+            code: "whpx",
+            level: Level::Warning,
+            variant: "",
+            params: Vec::new(),
+            message: String::from("WHPX is not available"),
+        }],
+    }
+}
+
+#[test]
+fn diagnostics_exported_opens_the_dialog_with_its_payload() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.logs_ui.export_in_flight = true;
+    let _ = update(
+        &mut studio,
+        Message::DiagnosticsExported(Ok(diagnostics_dialog_fixture())),
+    );
+    assert!(!studio.logs_ui.export_in_flight);
+    assert!(matches!(studio.form.modal, Some(Modal::DiagnosticsExport)));
+    let data = studio
+        .logs_ui
+        .diagnostics_dialog
+        .as_ref()
+        .expect("dialog payload stored");
+    assert_eq!(data.findings.len(), 1);
+    assert_eq!(data.findings[0].code, "whpx");
+    assert_eq!(data.outcome.log_findings.len(), 1);
+    assert_eq!(data.outcome.entries.len(), 2);
+    assert!(
+        studio.status.text.contains("reims-diagnostics-1.zip"),
+        "{}",
+        studio.status.text
+    );
+
+    let _ = update(&mut studio, Message::CloseDiagnosticsExport);
+    assert!(studio.form.modal.is_none());
+    assert!(studio.logs_ui.diagnostics_dialog.is_none());
+}
+
+#[test]
+fn diagnostics_export_error_keeps_the_dialog_closed() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.logs_ui.export_in_flight = true;
+    let _ = update(
+        &mut studio,
+        Message::DiagnosticsExported(Err(String::from("disk full"))),
+    );
+    assert!(!studio.logs_ui.export_in_flight);
+    assert!(studio.form.modal.is_none());
+    assert!(studio.logs_ui.diagnostics_dialog.is_none());
+    assert_eq!(studio.status.tone, crate::ui::theme::Tone::Error);
+}
+
+#[test]
+fn export_start_closes_large_copy_and_a_repeat_is_ignored() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.logs_ui.large_copy_pending = Some(String::from("pending log text"));
+    studio.form.modal = Some(Modal::LargeLogCopy);
+
+    let _ = update(&mut studio, Message::ExportDiagnostics);
+    assert!(studio.logs_ui.export_in_flight);
+    assert!(studio.form.modal.is_none());
+    assert!(studio.logs_ui.large_copy_pending.is_none());
+
+    // A second request while the export runs must not touch state (the
+    // large-copy slot it would clear at start stays exactly as set).
+    studio.logs_ui.large_copy_pending = Some(String::from("second pending"));
+    studio.form.modal = Some(Modal::LargeLogCopy);
+    let _ = update(&mut studio, Message::ExportDiagnostics);
+    assert!(studio.logs_ui.export_in_flight);
+    assert!(matches!(studio.form.modal, Some(Modal::LargeLogCopy)));
+    assert_eq!(
+        studio.logs_ui.large_copy_pending.as_deref(),
+        Some("second pending")
+    );
 }
 
 #[test]

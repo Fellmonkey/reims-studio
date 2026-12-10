@@ -585,8 +585,69 @@ dash-log-empty = Nenhuma entrada ainda.
 dash-log-pause = Pausar
 dash-log-resume = Retomar
 dash-log-latest = Última
-dash-log-copy = Copiar registro
 dash-log-title = Registro do programa
+dash-log-tab-app = App
+dash-log-tab-qemu = QEMU
+dash-log-tab-serial = Serial
+dash-log-search-placeholder = Pesquisar nos logs…
+dash-log-errors-only = Somente erros
+dash-log-matches =
+    { $count ->
+        [one] { $count } correspondência
+       *[other] { $count } correspondências
+    }
+dash-log-match-prev = Correspondência anterior
+dash-log-match-next = Correspondência seguinte
+dash-log-copy-visible = Copiar visível
+dash-log-copy-all = Copiar tudo
+dash-log-refresh = Atualizar
+dash-log-export = Exportar diagnósticos
+dash-log-empty-app = Nenhuma entrada ainda.
+dash-log-empty-qemu = Nenhum log do QEMU ainda.
+dash-log-empty-serial = Nenhum log serial ainda.
+dash-log-truncated = Log truncado — linhas antigas foram descartadas.
+dash-log-vm-launch = Inicialização da VM
+dash-log-unseen =
+    { $count ->
+        [one] 1 erro não visto
+       *[other] { $count } erros não vistos
+    }
+dash-log-large-copy-title = Copiar um log grande?
+dash-log-large-copy-body =
+    { $count ->
+        [one] Este texto de log é grande (1 linha). Copiá-lo coloca o texto inteiro na área de transferência.
+       *[other] Este texto de log é grande ({ $count } linhas). Copiá-lo coloca o texto inteiro na área de transferência.
+    }
+dash-log-large-copy-anyway = Copiar mesmo assim
+dash-log-resize-hint = Arraste para redimensionar; clique duplo para a altura padrão.
+diag-export-title = Pacote de diagnóstico exportado
+diag-export-running = Exportando diagnósticos…
+diag-export-host = Verificações do host (Doctor)
+diag-export-log = Achados nos logs
+diag-export-files = Arquivos incluídos
+diag-export-summary = Resumo
+diag-export-checklist = Antes de enviar
+diag-export-check-attach = Anexe o arquivo .zip exportado como está.
+diag-export-check-steps = Descreva as etapas que reproduzem o problema.
+diag-export-check-vmjson = O vm.json dentro do arquivo já está redigido (segredos removidos).
+diag-export-check-secrets = Não anexe settings.toml nem tokens separadamente.
+diagfinding-gpu-device-lost-title = Dispositivo gráfico perdido
+diagfinding-gpu-device-lost-desc = O dispositivo gráfico relatou um erro de perda de dispositivo e parou de responder. Reiniciar a VM geralmente resolve uma perda pontual do dispositivo.
+diagfinding-gpu-vulkan-floor-title = Nenhum dispositivo gráfico adequado
+diagfinding-gpu-vulkan-floor-desc = Nenhuma GPU física ou driver atendia aos requisitos mínimos do Vulkan, então a tela não pôde iniciar corretamente.
+diagfinding-whpx-unavailable-title = Aceleração de hardware indisponível
+diagfinding-whpx-unavailable-desc = O Windows relatou o hipervisor WHPX indisponível, então a aceleração de virtualização por hardware não pode ser usada.
+diagfinding-qmp-closed-title = Canal de controle fechado
+diagfinding-qmp-closed-desc = O canal de controle QMP foi fechado durante o uso da VM, o que pode interromper operações de início, parada ou prévia.
+diagfinding-host-memory-limit-title = Limite de memória do host atingido
+diagfinding-host-memory-limit-desc = Uma alocação foi recusada além do limite de memória do host da VM, derivado da RAM do convidado. Aumentar a RAM da VM aumenta o limite.
+diagfinding-low-memory-hint-title = Falta de memória nos logs
+diagfinding-low-memory-hint-desc = Os logs mencionam falta de memória ou falhas de alocação. Fechar aplicativos que consomem muita memória no host ou aumentar a RAM da VM pode ajudar.
+diag-export-copy-summary = Copiar resumo
+diag-export-copy-path = Copiar caminho do arquivo
+diag-export-show-folder = Mostrar pasta de relatórios
+diag-export-no-log-findings = Nenhuma assinatura conhecida encontrada nos logs.
+diag-export-host-ok = As verificações do host estão bem — sem bloqueios ou avisos.
 dash-preview-waiting = Aguardando o primeiro quadro ao vivo…
 dash-preview-stopped-tip = A VM está parada
 dash-preview-no-frame = Nenhum quadro ao vivo ainda

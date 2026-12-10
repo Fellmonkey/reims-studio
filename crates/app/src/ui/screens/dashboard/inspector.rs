@@ -1,23 +1,15 @@
 //! Inspector and launcher-log cards.
 
 use iced::advanced::Widget as _;
-use iced::widget::{column, container, row, text};
+use iced::widget::{column, container, mouse_area, row, text};
 use iced::{Length, Theme};
+use shadcn_iced::prelude::input;
 
+use crate::log_view::{LogTab, visible_page_size};
 use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::{tokens, widgets};
 use crate::{Message, Studio};
-
-/// Log page as an `f32` position for the Latest button; log pages stay
-/// far below 2^24, where `f32` is exact.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "log page counts stay below 2^24"
-)]
-fn page_position(page: usize) -> f32 {
-    page as f32
-}
 
 /// Session details that are cheap to show and expensive to dig out by hand.
 pub(super) fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
@@ -124,9 +116,13 @@ pub(super) fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
 }
 
 /// The launcher log is a troubleshooting tool, not home-screen content: it
-/// stays collapsed to one line until the user asks for the full buffer.
+/// stays collapsed to one line until the user asks for the full panel.
+/// Expanded it offers App/QEMU/Serial tabs, search with an errors-only
+/// filter and match pager, follow-the-tail scrolling, a resizable pane
+/// and copy/export actions.
 pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
+    let ui = &studio.logs_ui;
     let toggle = t::icon_action(
         if studio.show_logs {
             "chevron-up"
@@ -145,64 +141,175 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     } else {
         studio.logs.page(studio.logs.len() - 1, 1)
     };
-    let header: Ui<'a> = row![
-        container(t::muted(theme, summary)).width(Length::Fill),
-        toggle,
-    ]
-    .spacing(tokens::GAP_SM)
-    .align_y(iced::Alignment::Center)
-    ._boxed();
+    let mut header_items: Vec<Ui<'a>> = vec![
+        container(t::muted(theme, summary))
+            .width(Length::Fill)
+            ._boxed(),
+    ];
+    if !studio.show_logs && ui.unseen_errors > 0 {
+        let badge: Ui<'a> = t::hint(
+            t::badge(
+                studio.locale.digits(&ui.unseen_errors.to_string()),
+                t::Tone::Error,
+            ),
+            tr.tr_count("dash-log-unseen", ui.unseen_errors as u64),
+        );
+        header_items.push(badge);
+    }
+    header_items.push(toggle);
+    let header: Ui<'a> = row(header_items)
+        .spacing(tokens::GAP_SM)
+        .align_y(iced::Alignment::Center)
+        ._boxed();
     let mut items: Vec<Ui<'a>> = vec![header];
     if studio.show_logs {
-        // The log always shows its last page: earlier pages stay one
-        // copy away (CopyLogs copies the whole journal), so a page
-        // slider would only let the view drift from the newest lines.
-        let last_page = studio.logs.len().saturating_sub(crate::LOG_LINES);
-        let log_page = last_page;
-        items.push(
-            column![
-                // Fixed height, not Fill: a Fill-height scroll area inside
-                // the masonry column measured against an unbounded parent
-                // collapsed the whole column's layout.
-                t::list_tray(
-                    theme,
-                    container(t::scroll_box_dir(
-                        studio.locale.rtl(),
-                        text(studio.logs.page(log_page, crate::LOG_LINES))
-                            .size(12.0)
-                            .font(iced::Font::MONOSPACE)
-                            .width(Length::Fill)
-                            // Log lines are LTR data (commands, paths,
-                            // timestamps) even in an RTL locale; left
-                            // alignment keeps their bidi order sane.
-                            .align_x(iced::alignment::Horizontal::Left),
-                    ))
-                    .height(Length::Fixed(220.0))
-                    .width(Length::Fill),
-                ),
-                widgets::action_bar(
-                    studio.locale.rtl(),
-                    Vec::new(),
-                    vec![
-                        t::secondary(
-                            tr.tr(if studio.paused {
-                                "dash-log-resume"
-                            } else {
-                                "dash-log-pause"
-                            }),
-                            Message::Pause
-                        ),
-                        t::secondary(
-                            tr.tr("dash-log-latest"),
-                            Message::LogPage(page_position(last_page)),
-                        ),
-                        t::secondary(tr.tr("dash-log-copy"), Message::CopyLogs),
-                    ],
-                ),
-            ]
-            .spacing(tokens::GAP_SM)
-            ._boxed(),
+        let rtl = studio.locale.rtl();
+        let tabs: Ui<'a> = widgets::enum_tabs(
+            vec![
+                tr.tr("dash-log-tab-app"),
+                tr.tr("dash-log-tab-qemu"),
+                tr.tr("dash-log-tab-serial"),
+            ],
+            ui.tab,
+            LogTab::from_index,
+            Message::LogTabSelected,
         );
+        let search: Ui<'a> = input(tr.tr("dash-log-search-placeholder"), &ui.query)
+            .on_input(Message::LogQueryChanged)
+            .width(Length::Fill)
+            .into();
+        let errors_switch: Ui<'a> = shadcn_iced::switch::switch(ui.errors_only)
+            .on_toggle(Message::LogErrorsOnly)
+            .into();
+        let errors_row: Ui<'a> = row![
+            errors_switch,
+            text(tr.tr("dash-log-errors-only")).size(13.0),
+        ]
+        .spacing(tokens::GAP_XS)
+        .align_y(iced::Alignment::Center)
+        ._boxed();
+        let mut controls: Vec<Ui<'a>> = vec![tabs, search, errors_row];
+        if !ui.query.trim().is_empty() {
+            let page_size = visible_page_size(ui.height_px);
+            let pages = crate::log_view::page_count(ui.filtered_cache.len(), page_size);
+            let at_first = ui.match_page == 0;
+            let at_last = pages == 0 || ui.match_page + 1 >= pages;
+            controls.push(
+                row![
+                    t::muted(
+                        theme,
+                        tr.tr_count("dash-log-matches", ui.filtered_cache.len() as u64),
+                    ),
+                    t::secondary_enabled(
+                        tr.tr("dash-log-match-prev"),
+                        (!at_first).then_some(Message::LogMatchesPage(-1)),
+                    ),
+                    t::secondary_enabled(
+                        tr.tr("dash-log-match-next"),
+                        (!at_last).then_some(Message::LogMatchesPage(1)),
+                    ),
+                ]
+                .spacing(tokens::GAP_XS)
+                .align_y(iced::Alignment::Center)
+                ._boxed(),
+            );
+        }
+        if let Some(tail) = ui.tail(ui.tab)
+            && tail.truncated
+        {
+            controls.push(t::badge(tr.tr("dash-log-truncated"), t::Tone::Warning));
+        }
+        let lines = crate::log_view::visible_lines(studio);
+        let body: Ui<'a> = if lines.is_empty() {
+            let key = match ui.tab {
+                LogTab::App => "dash-log-empty-app",
+                LogTab::Qemu => "dash-log-empty-qemu",
+                LogTab::Serial => "dash-log-empty-serial",
+            };
+            t::muted(theme, tr.tr(key))
+        } else {
+            text(lines.join("\n"))
+                .size(12.0)
+                .font(iced::Font::MONOSPACE)
+                .width(Length::Fill)
+                // Log lines are LTR data (commands, paths, timestamps)
+                // even in an RTL locale; left alignment keeps their
+                // bidi order sane.
+                .align_x(iced::alignment::Horizontal::Left)
+                ._boxed()
+        };
+        // Own scroll area (id + on_scroll): follow mode needs the
+        // distance-to-end on every scroll, which scroll_box_dir cannot
+        // report. Fixed height, not Fill: a Fill-height scroll area
+        // inside the masonry column measured against an unbounded
+        // parent collapsed the whole column's layout.
+        let scroll: Ui<'a> = shadcn_iced::scroll_area::scroll_area(
+            container(body)
+                .width(Length::Fill)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: if rtl { 0.0 } else { 14.0 },
+                    bottom: 0.0,
+                    left: if rtl { 14.0 } else { 0.0 },
+                })
+                ._boxed(),
+        )
+        .id(iced::widget::Id::new(crate::log_view::LOG_SCROLL_ID))
+        .on_scroll(|viewport| Message::LogScrolled(viewport.distance_to_end().y.max(0.0)))
+        .width(Length::Fill)
+        .height(Length::Fixed(ui.height_px))
+        .into();
+        let grip: Ui<'a> = container(text("⋯").size(12.0).font(iced::Font::MONOSPACE))
+            .width(Length::Fill)
+            .height(Length::Fixed(14.0))
+            .align_x(if rtl {
+                iced::alignment::Horizontal::Right
+            } else {
+                iced::alignment::Horizontal::Left
+            })
+            .align_y(iced::alignment::Vertical::Center)
+            ._boxed();
+        let handle: Ui<'a> = t::hint(
+            mouse_area(grip)
+                .on_press(Message::LogResizeStart)
+                .on_move(|point| Message::LogResizeMove(point.y))
+                .on_release(Message::LogResizeEnd)
+                .on_exit(Message::LogResizeEnd)
+                .on_double_click(Message::LogResizeReset)
+                .interaction(iced::mouse::Interaction::ResizingVertically)
+                ._boxed(),
+            tr.tr("dash-log-resize-hint"),
+        );
+        let mut actions: Vec<Ui<'a>> = vec![
+            t::secondary(
+                tr.tr(if studio.paused {
+                    "dash-log-resume"
+                } else {
+                    "dash-log-pause"
+                }),
+                Message::Pause,
+            ),
+            t::secondary(tr.tr("dash-log-refresh"), Message::LogRefresh),
+            t::secondary(tr.tr("dash-log-copy-visible"), Message::CopyLogsVisible),
+            t::secondary(tr.tr("dash-log-copy-all"), Message::CopyLogsAll),
+            t::secondary_enabled(
+                tr.tr(if ui.export_in_flight {
+                    "diag-export-running"
+                } else {
+                    "dash-log-export"
+                }),
+                (!ui.export_in_flight).then_some(Message::ExportDiagnostics),
+            ),
+        ];
+        if !ui.follow {
+            actions.insert(
+                1,
+                t::secondary(tr.tr("dash-log-latest"), Message::LogJumpLatest),
+            );
+        }
+        controls.push(t::list_tray(theme, column![scroll, handle].spacing(0)));
+        controls.push(widgets::action_bar(rtl, Vec::new(), actions));
+        items.push(column(controls).spacing(tokens::GAP_SM)._boxed());
     }
     t::card(
         studio.locale.rtl(),

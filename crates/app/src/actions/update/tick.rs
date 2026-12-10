@@ -430,6 +430,39 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
             tasks.push(crate::start_bridge(studio));
         }
     }
+    // Log tail-follow: a VM boot change invalidates any in-flight tail
+    // read (its generation no longer matches), and a followed file tab
+    // of a running VM polls its log at most once a second, one read in
+    // flight. A stopped VM never polls — switching to its tab already
+    // did the single initial read.
+    if studio.vm.window_generation != studio.logs_ui.tail_boot_seen {
+        studio.logs_ui.tail_boot_seen = studio.vm.window_generation;
+        studio.logs_ui.tail_generation = studio.logs_ui.tail_generation.wrapping_add(1);
+        studio.logs_ui.tail_in_flight = false;
+    }
+    // The App buffer grows outside message handling (direct pushes), so
+    // its filtered cache refreshes here while the panel is open.
+    if studio.show_logs && studio.logs_ui.tab == crate::log_view::LogTab::App {
+        super::shell::recompute_log_filter(studio);
+    }
+    if studio.show_logs
+        && studio.vm.launched
+        && studio.logs_ui.follow
+        && !studio.logs_ui.tail_in_flight
+        && let Some(index) = studio.logs_ui.tab.file_index()
+        && studio.logs_ui.tails_loaded[index]
+        && studio
+            .logs_ui
+            .last_tail_poll
+            .is_none_or(|polled| polled.elapsed() >= std::time::Duration::from_secs(1))
+    {
+        studio.logs_ui.last_tail_poll = Some(std::time::Instant::now());
+        tasks.push(super::shell::spawn_tail_read(
+            studio,
+            studio.logs_ui.tab,
+            false,
+        ));
+    }
     Task::batch(tasks)
 }
 

@@ -38,12 +38,55 @@ const CRC_TABLE: [u32; 256] = {
     table
 };
 
-/// One named file to place in a diagnostics bundle.
-pub(crate) struct ExportEntry {
+/// One named file to place in a diagnostics bundle: the in-flight entry
+/// the stored `ZIP` writer consumes (see [`build_bundle_detailed`] for the
+/// post-write metadata form, [`ExportEntry`]).
+pub(crate) struct ZipEntry {
     /// Bundle-relative entry name.
     pub name: String,
     /// Entry bytes. Text entries are UTF-8 encoded by [`build_bundle`].
     pub body: Vec<u8>,
+}
+
+/// Metadata about one entry of a finished bundle: its bundle-relative name
+/// and its size in bytes after tailing and redaction — exactly what
+/// [`zip_store`] wrote into the archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExportEntry {
+    /// Bundle-relative entry name (for example `summary.txt` or
+    /// `logs/qemu.log`).
+    pub name: String,
+    /// Entry size in bytes.
+    pub size: u64,
+}
+
+/// One known log signature matched in the exported logs: its stable code
+/// (one of the six [`analyze_logs`] codes) and the first matching log line,
+/// already passed through [`redact_text`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LogFinding {
+    /// Signature code, for example `GPU_DEVICE_LOST`.
+    pub code: &'static str,
+    /// First matching log line, redacted; never raw log text.
+    pub detail: String,
+}
+
+/// The outcome of a diagnostics export: where the archive landed, how big
+/// it is, what it contains, and the texts the post-export dialog shows.
+/// Doctor findings are deliberately not part of this core outcome — the
+/// handler attaches them for the dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExportOutcome {
+    /// Archive path written by [`write_export_detailed`].
+    pub path: std::path::PathBuf,
+    /// Archive size in bytes (the file size).
+    pub bytes: u64,
+    /// Final entries after tailing/redaction, in archive order.
+    pub entries: Vec<ExportEntry>,
+    /// The finished bundle's `summary.txt` text.
+    pub summary_text: String,
+    /// Known log signatures matched in the exported logs, redacted.
+    pub log_findings: Vec<LogFinding>,
 }
 
 /// Raw inputs for [`build_bundle`].
@@ -106,6 +149,14 @@ pub(crate) fn redact_text(input: &str, roots: &[String]) -> String {
     text = redact_key_values(&text, is_serial_key, 1);
     text = redact_serial_phrase_values(&text);
     text
+}
+
+/// The text a "copy summary" action puts on the clipboard: the bundle's
+/// summary passed through [`redact_text`] once more, so a summary built
+/// under different roots (or a hand-built fixture) cannot leak a path or
+/// credential that the current roots would scrub.
+pub(crate) fn summary_for_clipboard(text: &str, roots: &[String]) -> String {
+    redact_text(text, roots)
 }
 
 /// Recursively redacts values under sensitive object keys.
@@ -202,6 +253,60 @@ pub(crate) fn format_doctor_findings(findings: &[reims_platform::Finding]) -> Ve
         .collect()
 }
 
+/// `GPU_DEVICE_LOST` substrings (lowercase), shared by [`analyze_logs`]
+/// (body-wide) and the log view classifier (per line).
+pub(crate) const DEVICE_LOST_TOKENS: &[&str] =
+    &["device lost", "vkerror_device_lost", "vk_queue_submit2"];
+/// `GPU_VULKAN_FLOOR` substrings (lowercase).
+pub(crate) const GRAPHICS_FLOOR_TOKENS: &[&str] = &[
+    "no physical device",
+    "incompatible driver",
+    "below the floor",
+];
+/// `WHPX_UNAVAILABLE` anchor: the hypervisor token.
+pub(crate) const WHPX_TOKEN: &str = "whpx";
+/// `WHPX_UNAVAILABLE` failure phrases paired with [`WHPX_TOKEN`].
+pub(crate) const WHPX_FAILURE_TOKENS: &[&str] =
+    &["not available", "failed", "0x80070057", "invalid parameter"];
+/// `QMP_CLOSED` anchors: both must appear.
+pub(crate) const QMP_TOKEN: &str = "qmp";
+/// `QMP_CLOSED` second anchor.
+pub(crate) const QMP_CLOSED_TOKEN: &str = "closed";
+/// `HOST_MEMORY_LIMIT` token (detail-line form).
+pub(crate) const HOST_MEMORY_TOKENS: &[&str] = &["limit-hostmemory"];
+/// `HOST_MEMORY_LIMIT` display-sentence anchors: both must appear.
+pub(crate) const HOST_MEMORY_DISPLAY_TOKENS: (&str, &str) =
+    ("bytes of host memory", "would pass the consumer's limit");
+/// `LOW_MEMORY_HINT` substrings (lowercase).
+pub(crate) const LOW_MEMORY_TOKENS: &[&str] = &[
+    "out of memory",
+    "cannot allocate",
+    "out-of-host-memory",
+    "outofmemory",
+    "error_out_of_host_memory",
+    "calls answered as when memory runs out",
+];
+
+/// Whether one already-lowercased line carries any known failure signature
+/// from the table above. The paired anchors (`whpx` + failure phrase,
+/// `qmp` + `closed`, the host-memory display pair) must co-occur on the
+/// same line here, unlike [`analyze_logs`]' body-wide pairing.
+pub(crate) fn line_has_signature(lower: &str) -> bool {
+    DEVICE_LOST_TOKENS.iter().any(|token| lower.contains(token))
+        || GRAPHICS_FLOOR_TOKENS
+            .iter()
+            .any(|token| lower.contains(token))
+        || (lower.contains(WHPX_TOKEN)
+            && WHPX_FAILURE_TOKENS
+                .iter()
+                .any(|token| lower.contains(token)))
+        || (lower.contains(QMP_TOKEN) && lower.contains(QMP_CLOSED_TOKEN))
+        || HOST_MEMORY_TOKENS.iter().any(|token| lower.contains(token))
+        || (lower.contains(HOST_MEMORY_DISPLAY_TOKENS.0)
+            && lower.contains(HOST_MEMORY_DISPLAY_TOKENS.1))
+        || LOW_MEMORY_TOKENS.iter().any(|token| lower.contains(token))
+}
+
 /// Scans log bodies for known failure signatures.
 ///
 /// Returns at most one `CODE: sentence` line per signature, deduplicated by
@@ -214,20 +319,19 @@ pub(crate) fn analyze_logs(logs: &[(String, String)]) -> Vec<String> {
     let bodies: Vec<String> = logs.iter().map(|(_, body)| body.to_lowercase()).collect();
     let mut findings = Vec::new();
 
-    if bodies.iter().any(|body| {
-        body.contains("device lost")
-            || body.contains("vkerror_device_lost")
-            || body.contains("vk_queue_submit2")
-    }) {
+    if bodies
+        .iter()
+        .any(|body| DEVICE_LOST_TOKENS.iter().any(|token| body.contains(token)))
+    {
         findings
             .push("GPU_DEVICE_LOST: The graphics device reported a device-lost error.".to_owned());
     }
     if bodies.iter().any(|body| {
         body.lines().any(|line| {
             !line.contains("precision")
-                && (line.contains("no physical device")
-                    || line.contains("incompatible driver")
-                    || line.contains("below the floor"))
+                && GRAPHICS_FLOOR_TOKENS
+                    .iter()
+                    .any(|token| line.contains(token))
         })
     }) {
         findings.push(
@@ -236,25 +340,21 @@ pub(crate) fn analyze_logs(logs: &[(String, String)]) -> Vec<String> {
         );
     }
     if bodies.iter().any(|body| {
-        body.contains("whpx")
-            && (body.contains("not available")
-                || body.contains("failed")
-                || body.contains("0x80070057")
-                || body.contains("invalid parameter"))
+        body.contains(WHPX_TOKEN) && WHPX_FAILURE_TOKENS.iter().any(|token| body.contains(token))
     }) {
         findings
             .push("WHPX_UNAVAILABLE: Hypervisor acceleration was reported unavailable.".to_owned());
     }
     if bodies
         .iter()
-        .any(|body| body.contains("qmp") && body.contains("closed"))
+        .any(|body| body.contains(QMP_TOKEN) && body.contains(QMP_CLOSED_TOKEN))
     {
         findings.push("QMP_CLOSED: The control channel closed while in use.".to_owned());
     }
     if bodies.iter().any(|body| {
-        body.contains("limit-hostmemory")
-            || (body.contains("bytes of host memory")
-                && body.contains("would pass the consumer's limit"))
+        HOST_MEMORY_TOKENS.iter().any(|token| body.contains(token))
+            || (body.contains(HOST_MEMORY_DISPLAY_TOKENS.0)
+                && body.contains(HOST_MEMORY_DISPLAY_TOKENS.1))
     }) {
         findings.push(
             "HOST_MEMORY_LIMIT: An allocation was refused past the VM's host-memory limit, \
@@ -262,16 +362,131 @@ pub(crate) fn analyze_logs(logs: &[(String, String)]) -> Vec<String> {
                 .to_owned(),
         );
     }
-    if bodies.iter().any(|body| {
-        body.contains("out of memory")
-            || body.contains("cannot allocate")
-            || body.contains("out-of-host-memory")
-            || body.contains("outofmemory")
-            || body.contains("error_out_of_host_memory")
-            || body.contains("calls answered as when memory runs out")
-    }) {
+    if bodies
+        .iter()
+        .any(|body| LOW_MEMORY_TOKENS.iter().any(|token| body.contains(token)))
+    {
         findings.push(
             "LOW_MEMORY_HINT: The logs suggest memory ran out or allocation failed.".to_owned(),
+        );
+    }
+
+    findings
+}
+
+/// The first log line whose lowercase form satisfies `matches`, in log
+/// order. The original (non-lowercased) line is returned.
+fn first_matching_line<'a>(
+    logs: &'a [(String, String)],
+    matches: &dyn Fn(&str) -> bool,
+) -> Option<&'a str> {
+    logs.iter()
+        .flat_map(|(_, body)| body.lines())
+        .find(|line| matches(&line.to_lowercase()))
+}
+
+/// Scans log bodies for the same known signatures as [`analyze_logs`],
+/// but returns structured findings: the signature code plus the first
+/// matching log line, passed through [`redact_text`] with `roots` — the
+/// detail is safe to show in a dialog, never raw log text. Codes, order
+/// and matching rules (including the paired anchors and the `precision`
+/// exclusion) mirror [`analyze_logs`] exactly; `analyze_logs` itself is
+/// untouched so `findings.txt` cannot drift.
+pub(crate) fn analyze_logs_detailed(
+    logs: &[(String, String)],
+    roots: &[String],
+) -> Vec<LogFinding> {
+    let bodies: Vec<String> = logs.iter().map(|(_, body)| body.to_lowercase()).collect();
+    let mut findings: Vec<LogFinding> = Vec::new();
+    let mut add = |code: &'static str, detail: Option<&str>| {
+        if let Some(line) = detail {
+            findings.push(LogFinding {
+                code,
+                detail: redact_text(line, roots),
+            });
+        }
+    };
+
+    if bodies
+        .iter()
+        .any(|body| DEVICE_LOST_TOKENS.iter().any(|token| body.contains(token)))
+    {
+        add(
+            "GPU_DEVICE_LOST",
+            first_matching_line(logs, &|lower| {
+                DEVICE_LOST_TOKENS.iter().any(|token| lower.contains(token))
+            }),
+        );
+    }
+    if bodies.iter().any(|body| {
+        body.lines().any(|line| {
+            !line.contains("precision")
+                && GRAPHICS_FLOOR_TOKENS
+                    .iter()
+                    .any(|token| line.contains(token))
+        })
+    }) {
+        add(
+            "GPU_VULKAN_FLOOR",
+            first_matching_line(logs, &|lower| {
+                !lower.contains("precision")
+                    && GRAPHICS_FLOOR_TOKENS
+                        .iter()
+                        .any(|token| lower.contains(token))
+            }),
+        );
+    }
+    if bodies.iter().any(|body| {
+        body.contains(WHPX_TOKEN) && WHPX_FAILURE_TOKENS.iter().any(|token| body.contains(token))
+    }) {
+        add(
+            "WHPX_UNAVAILABLE",
+            first_matching_line(logs, &|lower| lower.contains(WHPX_TOKEN)).or_else(|| {
+                first_matching_line(logs, &|lower| {
+                    WHPX_FAILURE_TOKENS
+                        .iter()
+                        .any(|token| lower.contains(token))
+                })
+            }),
+        );
+    }
+    if bodies
+        .iter()
+        .any(|body| body.contains(QMP_TOKEN) && body.contains(QMP_CLOSED_TOKEN))
+    {
+        add(
+            "QMP_CLOSED",
+            first_matching_line(logs, &|lower| lower.contains(QMP_TOKEN))
+                .or_else(|| first_matching_line(logs, &|lower| lower.contains(QMP_CLOSED_TOKEN))),
+        );
+    }
+    if bodies.iter().any(|body| {
+        HOST_MEMORY_TOKENS.iter().any(|token| body.contains(token))
+            || (body.contains(HOST_MEMORY_DISPLAY_TOKENS.0)
+                && body.contains(HOST_MEMORY_DISPLAY_TOKENS.1))
+    }) {
+        add(
+            "HOST_MEMORY_LIMIT",
+            first_matching_line(logs, &|lower| {
+                HOST_MEMORY_TOKENS.iter().any(|token| lower.contains(token))
+            })
+            .or_else(|| {
+                first_matching_line(logs, &|lower| lower.contains(HOST_MEMORY_DISPLAY_TOKENS.0))
+            })
+            .or_else(|| {
+                first_matching_line(logs, &|lower| lower.contains(HOST_MEMORY_DISPLAY_TOKENS.1))
+            }),
+        );
+    }
+    if bodies
+        .iter()
+        .any(|body| LOW_MEMORY_TOKENS.iter().any(|token| body.contains(token)))
+    {
+        add(
+            "LOW_MEMORY_HINT",
+            first_matching_line(logs, &|lower| {
+                LOW_MEMORY_TOKENS.iter().any(|token| lower.contains(token))
+            }),
         );
     }
 
@@ -286,19 +501,59 @@ pub(crate) fn analyze_logs(logs: &[(String, String)]) -> Vec<String> {
 /// to 512 KiB by [`tail_text`] before redaction. The summary entry count
 /// and bundle byte total are computed to a fixed point so the recorded
 /// total matches the returned bytes exactly.
+#[allow(
+    dead_code,
+    reason = "pinned bundle-bytes contract; write paths use the detailed builder"
+)]
 pub(crate) fn build_bundle(input: &DiagnosticsInput) -> Vec<u8> {
+    build_bundle_detailed(input).0
+}
+
+/// Builds the bundle and also reports its final entries (name and
+/// post-processing size, in archive order). The bytes are exactly
+/// [`build_bundle`]'s — this only surfaces the entries the finished
+/// archive was written from, filtered the way [`zip_store`] filters them.
+#[allow(
+    dead_code,
+    reason = "pinned detailed-entries contract; the write path reads entries from the shared builder"
+)]
+pub(crate) fn build_bundle_detailed(input: &DiagnosticsInput) -> (Vec<u8>, Vec<ExportEntry>) {
+    let (zip, entries) = build_bundle_with_entries(input);
+    let infos = entry_infos(&entries);
+    (zip, infos)
+}
+
+/// The [`ExportEntry`] metadata of the entries [`zip_store`] would write:
+/// storable entries only, capped at the format's entry count.
+fn entry_infos(entries: &[ZipEntry]) -> Vec<ExportEntry> {
+    entries
+        .iter()
+        .filter(|entry| is_storable_entry(entry))
+        .take(usize::from(u16::MAX))
+        .map(|entry| ExportEntry {
+            name: entry.name.clone(),
+            size: u64::try_from(entry.body.len()).unwrap_or(u64::MAX),
+        })
+        .collect()
+}
+
+/// The shared builder behind [`build_bundle`] and
+/// [`build_bundle_detailed`]: returns the finished archive bytes together
+/// with the final entries (summary first) they were written from.
+fn build_bundle_with_entries(input: &DiagnosticsInput) -> (Vec<u8>, Vec<ZipEntry>) {
     // The log-signature findings are identical for every entry and every
     // fixed-point iteration: compute their text once here and pass it
     // into both builders instead of re-scanning the logs per entry.
     let findings_text = findings_text(input);
     let mut bundle_bytes = 0usize;
     let mut zip = Vec::new();
+    let mut entries: Vec<ZipEntry> = Vec::new();
     for _ in 0..10 {
         let rest = build_rest(input, &findings_text);
         let accepted_rest = rest.iter().filter(|entry| is_storable_entry(entry)).count();
         let entry_count = (accepted_rest + 1).min(usize::from(u16::MAX));
         let summary = build_summary(input, entry_count, bundle_bytes, &findings_text);
-        let mut entries = Vec::with_capacity(entry_count);
+        entries = Vec::with_capacity(entry_count);
         entries.push(summary);
         entries.extend(rest);
         zip = zip_store(&entries);
@@ -307,7 +562,7 @@ pub(crate) fn build_bundle(input: &DiagnosticsInput) -> Vec<u8> {
         }
         bundle_bytes = zip.len();
     }
-    zip
+    (zip, entries)
 }
 
 /// Packs entries as a deterministic stored (uncompressed) `ZIP` archive.
@@ -328,7 +583,7 @@ pub(crate) fn build_bundle(input: &DiagnosticsInput) -> Vec<u8> {
 /// churn and feature tree (compression backends included by default) for
 /// no behavioral gain at this size. Revisit only if bundles ever need
 /// compression or ZIP64.
-pub(crate) fn zip_store(entries: &[ExportEntry]) -> Vec<u8> {
+pub(crate) fn zip_store(entries: &[ZipEntry]) -> Vec<u8> {
     let mut prepared = Vec::new();
     for entry in entries {
         let Ok(size) = u32::try_from(entry.body.len()) else {
@@ -404,12 +659,12 @@ pub(crate) fn zip_store(entries: &[ExportEntry]) -> Vec<u8> {
 }
 
 struct PreparedEntry<'a> {
-    entry: &'a ExportEntry,
+    entry: &'a ZipEntry,
     size: u32,
     crc: u32,
 }
 
-fn is_storable_entry(entry: &ExportEntry) -> bool {
+fn is_storable_entry(entry: &ZipEntry) -> bool {
     u32::try_from(entry.body.len()).is_ok() && u16::try_from(entry.name.len()).is_ok()
 }
 
@@ -952,15 +1207,15 @@ fn findings_text(input: &DiagnosticsInput) -> String {
     }
 }
 
-fn build_rest(input: &DiagnosticsInput, findings_text: &str) -> Vec<ExportEntry> {
+fn build_rest(input: &DiagnosticsInput, findings_text: &str) -> Vec<ZipEntry> {
     let mut entries = Vec::new();
 
-    entries.push(ExportEntry {
+    entries.push(ZipEntry {
         name: "doctor.txt".to_owned(),
         body: redacted_doctor_text(input).into_bytes(),
     });
 
-    entries.push(ExportEntry {
+    entries.push(ZipEntry {
         name: "findings.txt".to_owned(),
         body: findings_text.as_bytes().to_vec(),
     });
@@ -970,7 +1225,7 @@ fn build_rest(input: &DiagnosticsInput, findings_text: &str) -> Vec<ExportEntry>
         redact_json(&mut value);
         redact_json_strings(&mut value, &input.roots);
         let serialized = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned());
-        entries.push(ExportEntry {
+        entries.push(ZipEntry {
             name: "vm.json".to_owned(),
             body: redact_text(&serialized, &input.roots).into_bytes(),
         });
@@ -978,7 +1233,7 @@ fn build_rest(input: &DiagnosticsInput, findings_text: &str) -> Vec<ExportEntry>
 
     for (name, body) in &input.logs {
         let tailed = tail_text(body, MAX_LOG_BYTES);
-        entries.push(ExportEntry {
+        entries.push(ZipEntry {
             name: format!("logs/{}.log", sanitize_log_name(name)),
             body: redact_text(&tailed, &input.roots).into_bytes(),
         });
@@ -992,7 +1247,7 @@ fn build_summary(
     entry_count: usize,
     bundle_bytes: usize,
     findings_text: &str,
-) -> ExportEntry {
+) -> ZipEntry {
     let doctor_text = redacted_doctor_text(input);
     let doctor_section = if doctor_text.is_empty() {
         "(none)".to_owned()
@@ -1008,7 +1263,7 @@ fn build_summary(
         findings_text,
         doctor_section
     );
-    ExportEntry {
+    ZipEntry {
         name: "summary.txt".to_owned(),
         body: body.into_bytes(),
     }
@@ -1039,22 +1294,61 @@ pub(crate) fn write_export(
     logs: Vec<(String, String)>,
     config_json: Option<Value>,
 ) -> Result<usize, String> {
+    let outcome = write_export_detailed(
+        root,
+        target,
+        generated_at_unix,
+        doctor_findings,
+        logs,
+        config_json,
+    )?;
+    Ok(usize::try_from(outcome.bytes).unwrap_or(usize::MAX))
+}
+
+/// Like [`write_export`], but returns the full [`ExportOutcome`]: the
+/// archive path and size, the final entries, the finished `summary.txt`
+/// text (taken from the entries actually written, not rebuilt), and the
+/// redacted log findings. The written bytes are identical to
+/// [`write_export`]'s.
+pub(crate) fn write_export_detailed(
+    root: &std::path::Path,
+    target: &std::path::Path,
+    generated_at_unix: i64,
+    doctor_findings: Vec<String>,
+    logs: Vec<(String, String)>,
+    config_json: Option<Value>,
+) -> Result<ExportOutcome, String> {
+    let roots = default_roots(root);
+    let log_findings = analyze_logs_detailed(&logs, &roots);
     let input = DiagnosticsInput {
         generated_at_unix,
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
         config_json,
         doctor_findings,
         logs,
-        roots: default_roots(root),
+        roots,
     };
-    let bundle = build_bundle(&input);
+    let (bundle, entries) = build_bundle_with_entries(&input);
+    let summary_text = entries
+        .iter()
+        .find(|entry| entry.name == "summary.txt")
+        .map_or_else(String::new, |entry| {
+            String::from_utf8_lossy(&entry.body).into_owned()
+        });
+    let infos = entry_infos(&entries);
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
     std::fs::write(target, &bundle)
         .map_err(|error| format!("cannot write {}: {error}", target.display()))?;
-    Ok(bundle.len())
+    Ok(ExportOutcome {
+        path: target.to_path_buf(),
+        bytes: u64::try_from(bundle.len()).unwrap_or(u64::MAX),
+        entries: infos,
+        summary_text,
+        log_findings,
+    })
 }
 
 /// The default export path inside a portable folder:
@@ -1091,23 +1385,153 @@ pub(crate) fn read_log_file(path: &std::path::Path) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// The three on-disk log paths of one VM: the launcher's own start-attempt
+/// log under `vms/<name>/`, and the `reims-ctl` QEMU/serial logs under
+/// `reims-ctl/vms/<name>/logs/` (that `logs/` segment is where the live
+/// writer appends; without it the tail reads nothing). The single source
+/// both [`collect_logs`] and the dashboard log tabs read through.
+pub(crate) struct LogPaths {
+    /// `vms/<name>/vm-launch.log`.
+    pub vm_launch: std::path::PathBuf,
+    /// `reims-ctl/vms/<name>/logs/qemu.log`.
+    pub qemu: std::path::PathBuf,
+    /// `reims-ctl/vms/<name>/logs/serial.log`.
+    pub serial: std::path::PathBuf,
+}
+
+/// Resolves [`LogPaths`] for `vm_name` under `root`.
+pub(crate) fn log_paths(root: &std::path::Path, vm_name: &str) -> LogPaths {
+    let ctl_logs = crate::actions::ctl::ctl_vm_dir(root, vm_name).join("logs");
+    LogPaths {
+        vm_launch: root.join("vms").join(vm_name).join("vm-launch.log"),
+        qemu: ctl_logs.join("qemu.log"),
+        serial: ctl_logs.join("serial.log"),
+    }
+}
+
 /// Collects the on-disk logs of one VM (`vm-launch`, `qemu`, `serial`) as
 /// `(name, text)` pairs, skipping logs that are missing or empty.
 pub(crate) fn collect_logs(root: &std::path::Path, vm_name: &str) -> Vec<(String, String)> {
-    let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, vm_name);
-    let vm_dir = root.join("vms").join(vm_name);
+    let paths = log_paths(root, vm_name);
     let mut logs: Vec<(String, String)> = Vec::new();
     for (name, path) in [
-        ("vm-launch", vm_dir.join("vm-launch.log")),
-        ("qemu", ctl_dir.join("qemu.log")),
-        ("serial", ctl_dir.join("serial.log")),
+        ("vm-launch", &paths.vm_launch),
+        ("qemu", &paths.qemu),
+        ("serial", &paths.serial),
     ] {
-        let text = read_log_file(&path);
+        let text = read_log_file(path);
         if !text.is_empty() {
             logs.push((name.to_owned(), text));
         }
     }
     logs
+}
+
+/// Bytes read for one tail-follow poll window.
+pub(crate) const INITIAL_TAIL_WINDOW_BYTES: u64 = 1024 * 1024;
+/// Cap on bytes read per follow poll chunk.
+pub(crate) const TAIL_CHUNK_CAP_BYTES: u64 = 256 * 1024;
+
+/// One seek-based tail read: the bytes read (starting at some byte offset),
+/// the file size observed, and whether the window start was aligned to a
+/// line boundary (initial reads) or the file shrank below the read offset
+/// (follow reads never set this — the accumulator resets on shrink).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TailRead {
+    /// Offset of the first byte returned, in the file.
+    pub start: u64,
+    /// Bytes read, starting at `start`.
+    pub bytes: Vec<u8>,
+    /// File size when read.
+    pub file_size: u64,
+}
+
+/// Reads the last `window_bytes` of `path`, aligned forward to the next
+/// line boundary after the window start (a partial first line is dropped
+/// by starting after its newline rather than mid-line). A missing file
+/// reads as empty at size 0.
+pub(crate) fn initial_tail(path: &std::path::Path, window_bytes: u64) -> TailRead {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return TailRead {
+            start: 0,
+            bytes: Vec::new(),
+            file_size: 0,
+        };
+    };
+    let file_size = file.metadata().map_or(0, |meta| meta.len());
+    let mut start = file_size.saturating_sub(window_bytes);
+    if start > 0
+        && file.seek(SeekFrom::Start(start)).is_ok()
+        && let Some(aligned) = align_to_line_start(&mut file, start)
+    {
+        start = aligned;
+    } else if start > 0 {
+        let _ = file.seek(SeekFrom::Start(start));
+    }
+    let mut bytes = Vec::new();
+    if start < file_size {
+        let _ = (&mut file).take(file_size - start).read_to_end(&mut bytes);
+    }
+    TailRead {
+        start,
+        bytes,
+        file_size,
+    }
+}
+
+/// After seeking to `start` (mid-file), reads forward to just past the
+/// next `\n` and returns that offset — or `start` itself when the next
+/// newline is beyond a small probe budget, so alignment never scans a
+/// runaway single line. The file cursor is left at the returned offset.
+fn align_to_line_start(file: &mut std::fs::File, start: u64) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const PROBE_CAP: u64 = 64 * 1024;
+    let mut probe = Vec::new();
+    let _ = (&mut *file).take(PROBE_CAP).read_to_end(&mut probe);
+    let offset = probe.iter().position(|byte| *byte == b'\n')?;
+    let aligned = start + offset as u64 + 1;
+    let _ = file.seek(SeekFrom::Start(aligned));
+    Some(aligned)
+}
+
+/// Reads up to `cap` bytes of `path` starting at `offset`. A missing file
+/// or an offset past EOF reads as empty at the observed size (0 when
+/// missing), so the caller can detect shrink (`file_size < offset`).
+pub(crate) fn tail_chunk(path: &std::path::Path, offset: u64, cap: u64) -> TailRead {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return TailRead {
+            start: offset,
+            bytes: Vec::new(),
+            file_size: 0,
+        };
+    };
+    let file_size = file.metadata().map_or(0, |meta| meta.len());
+    if offset >= file_size {
+        return TailRead {
+            start: offset,
+            bytes: Vec::new(),
+            file_size,
+        };
+    }
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return TailRead {
+            start: offset,
+            bytes: Vec::new(),
+            file_size,
+        };
+    }
+    let mut bytes = Vec::new();
+    let _ = (&mut file).take(cap).read_to_end(&mut bytes);
+    TailRead {
+        start: offset,
+        bytes,
+        file_size,
+    }
 }
 
 #[cfg(test)]
@@ -1225,15 +1649,15 @@ mod tests {
     #[test]
     fn zip_store_round_trips_and_points_central_offsets_at_local_headers() {
         let entries = vec![
-            ExportEntry {
+            ZipEntry {
                 name: "a.txt".to_owned(),
                 body: b"hello".to_vec(),
             },
-            ExportEntry {
+            ZipEntry {
                 name: "dir/b.log".to_owned(),
                 body: Vec::new(),
             },
-            ExportEntry {
+            ZipEntry {
                 name: "bin.dat".to_owned(),
                 body: vec![0, 255, 10],
             },
@@ -1724,6 +2148,134 @@ mod tests {
     }
 
     #[test]
+    fn build_bundle_detailed_entries_match_the_zip_and_stay_deterministic() {
+        let input = DiagnosticsInput {
+            generated_at_unix: 1_700_000_000,
+            app_version: "9.9.9-test".to_owned(),
+            config_json: Some(serde_json::json!({ "keep": "yes" })),
+            doctor_findings: vec![String::from("[ok] host: fine")],
+            logs: vec![(
+                "qemu".to_owned(),
+                "device lost here\nordinary line\n".to_owned(),
+            )],
+            roots: vec![String::from("C:\\Users\\alice\\PrivateApp")],
+        };
+
+        let (bundle, entries) = build_bundle_detailed(&input);
+        // The detailed bytes are the plain builder's bytes, every time.
+        assert_eq!(bundle, build_bundle(&input));
+        assert_eq!(
+            build_bundle_detailed(&input),
+            (bundle.clone(), entries.clone())
+        );
+
+        let parsed = parse_zip(&bundle);
+        assert_eq!(parsed.len(), entries.len());
+        for (parsed_entry, info) in parsed.iter().zip(entries.iter()) {
+            assert_eq!(parsed_entry.name, info.name);
+            assert_eq!(parsed_entry.body.len() as u64, info.size);
+        }
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "summary.txt",
+                "doctor.txt",
+                "findings.txt",
+                "vm.json",
+                "logs/qemu.log"
+            ]
+        );
+    }
+
+    #[test]
+    fn write_export_detailed_outcome_matches_the_written_archive() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let target = directory.path().join("reports/bundle.zip");
+        let outcome = write_export_detailed(
+            directory.path(),
+            &target,
+            1_700_000_000,
+            vec![String::from("finding one")],
+            vec![(
+                String::from("qemu"),
+                String::from("device lost: serial is C02FDGY9PN5T token=TOPSECRETVALUE99\nplain\n"),
+            )],
+            Some(serde_json::json!({ "keep": "yes" })),
+        )
+        .expect("write detailed export");
+
+        let bytes = std::fs::read(&target).expect("read export");
+        assert_eq!(outcome.path, target);
+        assert_eq!(outcome.bytes, bytes.len() as u64);
+        // write_export stays a byte-identical thin wrapper.
+        let plain_target = directory.path().join("reports/plain.zip");
+        let plain_bytes = write_export(
+            directory.path(),
+            &plain_target,
+            1_700_000_000,
+            vec![String::from("finding one")],
+            vec![(
+                String::from("qemu"),
+                String::from("device lost: serial is C02FDGY9PN5T token=TOPSECRETVALUE99\nplain\n"),
+            )],
+            Some(serde_json::json!({ "keep": "yes" })),
+        )
+        .expect("write plain export");
+        assert_eq!(plain_bytes, bytes.len());
+        assert_eq!(std::fs::read(&plain_target).expect("read plain"), bytes);
+
+        let parsed = parse_zip(&bytes);
+        let zip_names: Vec<&str> = entry_names(&parsed);
+        let info_names: Vec<&str> = outcome
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(zip_names, info_names);
+        for (parsed_entry, info) in parsed.iter().zip(outcome.entries.iter()) {
+            assert_eq!(parsed_entry.body.len() as u64, info.size);
+        }
+
+        let summary_in_zip = String::from_utf8_lossy(&parsed[0].body).into_owned();
+        assert_eq!(outcome.summary_text, summary_in_zip);
+        assert!(outcome.summary_text.contains("entries: 5"));
+
+        // The signature line carried a serial phrase and a token: the
+        // finding's detail must show the redactions, never the secrets.
+        assert_eq!(outcome.log_findings.len(), 1);
+        let finding = &outcome.log_findings[0];
+        assert_eq!(finding.code, "GPU_DEVICE_LOST");
+        assert!(finding.detail.contains("device lost"), "{}", finding.detail);
+        assert!(finding.detail.contains("<redacted>"), "{}", finding.detail);
+        assert!(
+            !finding.detail.contains("C02FDGY9PN5T"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            !finding.detail.contains("TOPSECRETVALUE99"),
+            "{}",
+            finding.detail
+        );
+        assert!(!outcome.summary_text.contains("TOPSECRETVALUE99"));
+    }
+
+    #[test]
+    fn summary_for_clipboard_redacts_secrets_and_roots() {
+        let text = "serial is C02FDGY9PN5T token=TOPSECRETVALUE99 \
+                    at C:\\Users\\alice\\PrivateApp\\reports\\x.zip";
+        let copied = summary_for_clipboard(text, &[String::from("C:\\Users\\alice\\PrivateApp")]);
+        assert!(!copied.contains("C02FDGY9PN5T"), "{copied}");
+        assert!(!copied.contains("TOPSECRETVALUE99"), "{copied}");
+        assert!(!copied.contains("alice"), "{copied}");
+        assert!(copied.contains("<redacted>"), "{copied}");
+        assert!(copied.contains("<path>"), "{copied}");
+    }
+
+    #[test]
     fn build_bundle_without_config_uses_findings_fallback() {
         let input = DiagnosticsInput {
             generated_at_unix: 42,
@@ -1741,5 +2293,87 @@ mod tests {
         );
         let findings = String::from_utf8_lossy(&parsed[2].body).into_owned();
         assert_eq!(findings, "no known signatures matched");
+    }
+
+    #[test]
+    fn log_paths_match_collect_logs_locations() {
+        let root = std::path::Path::new("portable");
+        let paths = log_paths(root, "macos-tahoe");
+        assert_eq!(
+            paths.vm_launch,
+            root.join("vms").join("macos-tahoe").join("vm-launch.log")
+        );
+        assert_eq!(
+            paths.qemu,
+            root.join("reims-ctl")
+                .join("vms")
+                .join("macos-tahoe")
+                .join("logs")
+                .join("qemu.log")
+        );
+        assert_eq!(
+            paths.serial,
+            root.join("reims-ctl")
+                .join("vms")
+                .join("macos-tahoe")
+                .join("logs")
+                .join("serial.log")
+        );
+    }
+
+    #[test]
+    fn collect_logs_reads_the_logs_segment_in_order() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let paths = log_paths(directory.path(), "testvm");
+        for (path, text) in [
+            (&paths.vm_launch, "launch output"),
+            (&paths.qemu, "qemu output"),
+            (&paths.serial, "serial output"),
+        ] {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("log parent");
+            }
+            std::fs::write(path, text).expect("seed log");
+        }
+        let logs = collect_logs(directory.path(), "testvm");
+        let names: Vec<&str> = logs.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["vm-launch", "qemu", "serial"]);
+        assert_eq!(logs[1].1, "qemu output");
+    }
+
+    #[test]
+    fn initial_tail_aligns_to_a_line_boundary_and_reads_the_end() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("qemu.log");
+        std::fs::write(&path, "first line\nsecond line\nthird\n").expect("seed");
+        // Window starts mid-"first line": the partial line is dropped.
+        let read = initial_tail(&path, 20);
+        assert_eq!(read.file_size, 29);
+        assert_eq!(String::from_utf8_lossy(&read.bytes), "second line\nthird\n");
+        assert_eq!(read.start + read.bytes.len() as u64, read.file_size);
+
+        let whole = initial_tail(&path, 4096);
+        assert_eq!(whole.start, 0);
+        assert_eq!(whole.bytes.len(), 29);
+
+        let missing = initial_tail(&directory.path().join("nope.log"), 4096);
+        assert_eq!(missing.file_size, 0);
+        assert!(missing.bytes.is_empty());
+    }
+
+    #[test]
+    fn tail_chunk_reads_from_offset_capped_and_reports_size() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("qemu.log");
+        std::fs::write(&path, b"abcdefghij").expect("seed");
+        let read = tail_chunk(&path, 4, 3);
+        assert_eq!(read.bytes, b"efg");
+        assert_eq!(read.file_size, 10);
+        let past_end = tail_chunk(&path, 10, 3);
+        assert!(past_end.bytes.is_empty());
+        assert_eq!(past_end.file_size, 10);
+        let missing = tail_chunk(&directory.path().join("nope.log"), 5, 3);
+        assert_eq!(missing.file_size, 0);
+        assert!(missing.bytes.is_empty());
     }
 }

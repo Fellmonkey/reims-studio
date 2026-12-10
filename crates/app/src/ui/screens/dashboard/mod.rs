@@ -518,7 +518,11 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 // log in the middle column with the inspector under the
                 // guest tools instead.
                 (
-                    23.0 + if studio.show_logs { 14.0 } else { 3.0 },
+                    23.0 + if studio.show_logs {
+                        8.0 + studio.logs_ui.height_px / 24.0
+                    } else {
+                        3.0
+                    },
                     column![inspector_card(studio, theme), log_card(studio, theme),]
                         .spacing(tokens::GAP_MD)
                         ._boxed(),

@@ -22,6 +22,27 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ### Added
 
+- Full dashboard log panel: the collapsed launcher log expands into a
+  searchable, resizable viewer with App/QEMU/Serial tabs (the VM-launch
+  output rides along on the App tab), an errors-only filter with a match
+  pager, tail-follow for the live QEMU and serial logs, copy-visible /
+  copy-all behind a large-text confirmation, and an unseen-errors badge
+  while collapsed. Pausing now freezes the view instead of dropping new
+  lines.
+- After a diagnostics export the launcher now opens a summary dialog
+  instead of only a status line: the matched log signatures in plain
+  language (with the redacted matching line), the non-passing Doctor
+  findings, the archive's file list with sizes, the bundle summary, and
+  a short sending checklist — plus copy-summary (re-redacted),
+  copy-archive-path and show-reports-folder actions. When no Doctor run
+  is stored yet, the export runs a fresh diagnosis first, like the CLI.
+- Resumable engine-bundle and launcher-autoupdate downloads: an interrupted
+  download keeps its `.part` file (plus a `.part.meta` sidecar naming the URL,
+  SHA-256 and expected size) and the next attempt continues it with an HTTP
+  `Range` request instead of starting over. A resumed download whose checksum
+  verification fails — or whose sidecar no longer matches the request — is
+  discarded and fetched once from scratch; cancelling keeps the partial file
+  so a later retry still resumes where the download stopped.
 - Engine/launcher version compatibility gating: engine manifests and index
   entries gain an optional `min_launcher_version` (sourced from
   `engine-meta.toml`, currently `0.6.0`). A launcher older than the stated

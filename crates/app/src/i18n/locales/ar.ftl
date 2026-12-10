@@ -653,8 +653,81 @@ dash-log-empty = لا توجد إدخالات بعد.
 dash-log-pause = إيقاف مؤقت
 dash-log-resume = استئناف
 dash-log-latest = الأحدث
-dash-log-copy = نسخ السجل
 dash-log-title = سجل البرنامج
+dash-log-tab-app = التطبيق
+dash-log-tab-qemu = QEMU
+dash-log-tab-serial = التسلسلي
+dash-log-search-placeholder = البحث في السجل…
+dash-log-errors-only = الأخطاء فقط
+dash-log-matches =
+    { $count ->
+        [zero] لا نتائج مطابقة
+        [one] نتيجة مطابقة واحدة
+        [two] نتيجتان مطابقتان
+        [few] { $count } نتائج مطابقة
+        [many] { $count } نتيجة مطابقة
+       *[other] { $count } نتيجة مطابقة
+    }
+dash-log-match-prev = النتيجة السابقة
+dash-log-match-next = النتيجة التالية
+dash-log-copy-visible = نسخ المرئي
+dash-log-copy-all = نسخ الكل
+dash-log-refresh = تحديث
+dash-log-export = تصدير التشخيص
+dash-log-empty-app = لا توجد إدخالات بعد.
+dash-log-empty-qemu = لا يوجد سجل QEMU بعد.
+dash-log-empty-serial = لا يوجد سجل تسلسلي بعد.
+dash-log-truncated = تم اقتطاع السجل — تم تجاهل الأسطر الأقدم.
+dash-log-vm-launch = تشغيل الجهاز الظاهري
+dash-log-unseen =
+    { $count ->
+        [zero] لا أخطاء غير مشاهدة
+        [one] خطأ واحد غير مشاهد
+        [two] خطآن غير مشاهدان
+        [few] { $count } أخطاء غير مشاهدة
+        [many] { $count } خطأ غير مشاهد
+       *[other] { $count } خطأ غير مشاهد
+    }
+dash-log-large-copy-title = نسخ سجل كبير؟
+dash-log-large-copy-body =
+    { $count ->
+        [zero] لا شيء للنسخ.
+        [one] هذا النص كبير (سطر واحد). نسخه سيضع النص كاملًا في الحافظة.
+        [two] هذا النص كبير (سطران). نسخه سيضع النص كاملًا في الحافظة.
+        [few] هذا النص كبير ({ $count } أسطر). نسخه سيضع النص كاملًا في الحافظة.
+        [many] هذا النص كبير ({ $count } سطرًا). نسخه سيضع النص كاملًا في الحافظة.
+       *[other] هذا النص كبير ({ $count } سطرًا). نسخه سيضع النص كاملًا في الحافظة.
+    }
+dash-log-large-copy-anyway = انسخ على أي حال
+dash-log-resize-hint = اسحب لتغيير الارتفاع؛ انقر مرتين للارتفاع الافتراضي.
+diag-export-title = تم تصدير حزمة التشخيص
+diag-export-running = جارٍ تصدير التشخيص…
+diag-export-host = فحوصات المضيف (Doctor)
+diag-export-log = نتائج السجلات
+diag-export-files = الملفات المضمّنة
+diag-export-summary = الملخص
+diag-export-checklist = قبل الإرسال
+diag-export-check-attach = أرفق أرشيف .zip المصدَّر كما هو.
+diag-export-check-steps = صف الخطوات التي تعيد إنتاج المشكلة.
+diag-export-check-vmjson = ملف vm.json داخل الأرشيف مُنقّح مسبقاً (الأسرار محذوفة).
+diag-export-check-secrets = لا ترفق settings.toml أو الرموز المميزة بشكل منفصل.
+diagfinding-gpu-device-lost-title = فقدان جهاز الرسوميات
+diagfinding-gpu-device-lost-desc = أبلغ جهاز الرسوميات عن خطأ فقدان الجهاز وتوقف عن الاستجابة. إعادة تشغيل الجهاز الظاهري غالباً ما تحل فقدان الجهاز لمرة واحدة.
+diagfinding-gpu-vulkan-floor-title = لا يوجد جهاز رسوميات مناسب
+diagfinding-gpu-vulkan-floor-desc = لم يستوفِ أي وحدة GPU فعلية أو برنامج تشغيل متطلبات Vulkan الدنيا، لذا تعذّر تشغيل الشاشة بشكل صحيح.
+diagfinding-whpx-unavailable-title = تسريع الأجهزة غير متاح
+diagfinding-whpx-unavailable-desc = أبلغ Windows أن برنامج WHPX غير متاح، لذا لا يمكن استخدام تسريع المحاكاة الافتراضية بالأجهزة.
+diagfinding-qmp-closed-title = إغلاق قناة التحكم
+diagfinding-qmp-closed-desc = أُغلقت قناة تحكم QMP أثناء استخدام الجهاز الظاهري، مما قد يقطع عمليات البدء أو الإيقاف أو المعاينة.
+diagfinding-host-memory-limit-title = بلوغ حدّ ذاكرة المضيف
+diagfinding-host-memory-limit-desc = رُفض تخصيص تجاوز حدّ ذاكرة المضيف للجهاز الظاهري، المشتق من ذاكرة الضيف. زيادة ذاكرة الجهاز الظاهري ترفع الحدّ.
+diagfinding-low-memory-hint-title = نفاد الذاكرة في السجلات
+diagfinding-low-memory-hint-desc = تذكر السجلات نفاد الذاكرة أو فشل التخصيص. إغلاق التطبيقات كثيفة الذاكرة على المضيف أو زيادة ذاكرة الجهاز الظاهري قد يساعد.
+diag-export-copy-summary = نسخ الملخص
+diag-export-copy-path = نسخ مسار الأرشيف
+diag-export-show-folder = إظهار مجلد التقارير
+diag-export-no-log-findings = لم يتم العثور على أي توقيع معروف في السجلات.
+diag-export-host-ok = فحوصات المضيف تبدو جيدة — لا عوائق ولا تحذيرات.
 dash-preview-waiting = في انتظار أول إطار مباشر…
 dash-preview-stopped-tip = الجهاز الظاهري متوقف
 dash-preview-no-frame = لا إطار مباشر بعد

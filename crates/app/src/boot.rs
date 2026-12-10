@@ -554,7 +554,11 @@ pub(crate) fn boot_from(
         status,
         toasts: Store::default(),
         logs,
-        log_page: 0,
+        logs_ui: crate::state::LogUiState::new(
+            prefs
+                .log_height_px
+                .map_or(crate::ui::LOG_HEIGHT_DEFAULT, crate::ui::clamp_log_height),
+        ),
         paused: false,
         show_logs: false,
         vm_config,

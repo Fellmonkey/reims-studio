@@ -21,7 +21,9 @@ mod liveness_tests;
 pub use appearance::detect_system_mode;
 use iced::advanced::Widget as _;
 pub(crate) use prefs::ENGINE_UPDATE_CHANNEL_ORDER;
-pub use prefs::{UiPrefs, load_ui_prefs, save_ui_prefs, theme_for};
+pub use prefs::{
+    LOG_HEIGHT_DEFAULT, UiPrefs, clamp_log_height, load_ui_prefs, save_ui_prefs, theme_for,
+};
 
 use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
@@ -53,6 +55,8 @@ pub fn view(studio: &Studio) -> Ui<'_> {
     let modal: Ui<'_> = match studio.form.modal {
         None => page,
         Some(Modal::FixHelp { help }) => fix_help(page, studio, theme, help),
+        Some(Modal::LargeLogCopy) => large_log_copy(page, studio, theme),
+        Some(Modal::DiagnosticsExport) => screens::diagnostics_dialog::view(page, studio, theme),
     };
     let modal = update_card_overlay(modal, studio, theme);
     toast::toaster(
@@ -61,6 +65,39 @@ pub fn view(studio: &Studio) -> Ui<'_> {
         Message::DismissToast,
         theme,
         studio.locale.rtl(),
+    )
+}
+
+/// Copying a large log text needs one explicit confirmation: copy it
+/// anyway, export diagnostics instead, or cancel.
+fn large_log_copy<'a>(page: Ui<'a>, studio: &Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    let pending = studio.logs_ui.large_copy_pending.as_deref().unwrap_or("");
+    let lines = crate::log_view::count_lines(pending);
+    let preview: Ui<'a> = theme::code(theme, pending.lines().next().unwrap_or("").to_owned());
+    let body: Ui<'a> = column![preview].spacing(tokens::GAP_SM)._boxed();
+    widgets::modal(
+        tr.rtl(),
+        page,
+        tr.tr("dash-log-large-copy-title"),
+        tr.tr_count("dash-log-large-copy-body", lines as u64),
+        body,
+        vec![
+            theme::secondary(tr.tr("update-cancel"), Message::CloseLargeCopy),
+            theme::secondary_enabled(
+                tr.tr(if studio.logs_ui.export_in_flight {
+                    "diag-export-running"
+                } else {
+                    "dash-log-export"
+                }),
+                (!studio.logs_ui.export_in_flight).then_some(Message::ExportDiagnostics),
+            ),
+            theme::primary(
+                tr.tr("dash-log-large-copy-anyway"),
+                Message::CopyLargeAnyway,
+            ),
+        ],
+        Message::CloseLargeCopy,
     )
 }
 

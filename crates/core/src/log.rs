@@ -75,6 +75,13 @@ impl LogBuffer {
         self.entries.is_empty()
     }
 
+    /// One logical line: its text and how many times it repeated.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.text.as_str(), entry.repeats))
+    }
+
     /// Renders `count` lines starting at `start` as one text block.
     ///
     /// The returned string is intended for a single `iced::widget::text`
@@ -85,13 +92,7 @@ impl LogBuffer {
             .iter()
             .skip(start)
             .take(count)
-            .map(|entry| {
-                if entry.repeats == 1 {
-                    entry.text.clone()
-                } else {
-                    format!("{} (x{})", entry.text, entry.repeats)
-                }
-            })
+            .map(|entry| render_entry(&entry.text, entry.repeats))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -99,6 +100,15 @@ impl LogBuffer {
     /// Removes all buffered lines.
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+}
+
+/// Renders one logical entry: repeats collapse into a ` (xN)` suffix.
+fn render_entry(text: &str, repeats: usize) -> String {
+    if repeats == 1 {
+        text.to_owned()
+    } else {
+        format!("{text} (x{repeats})")
     }
 }
 
@@ -230,6 +240,17 @@ mod tests {
 
         buffer.push("three");
         assert_eq!(buffer.page(0, 4), "three");
+    }
+
+    #[test]
+    fn entries_exposes_text_and_repeats_without_changing_page() {
+        let mut buffer = LogBuffer::new(4);
+        buffer.push("one");
+        buffer.push("one");
+        buffer.push("two");
+        let entries: Vec<(&str, usize)> = buffer.entries().collect();
+        assert_eq!(entries, vec![("one", 2), ("two", 1)]);
+        assert_eq!(buffer.page(0, 10), "one (x2)\ntwo");
     }
 
     #[test]

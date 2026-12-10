@@ -12,8 +12,9 @@ pub(crate) use setup::{
     CatalogState, Diagnosis, Field, InstallerKind, InstallerState, KeyMod, VmCreateJob,
 };
 pub(crate) use ui_state::{
-    BridgeUiState, DoctorUiState, Dropdown, EngineUpdateState, EngineUpdateUiState, GpuUiState,
-    LocaleState, MetricsState, ThemeState, TrayState, UpdateUiState,
+    BridgeUiState, DiagnosticsDialogData, DoctorUiState, Dropdown, EngineUpdateState,
+    EngineUpdateUiState, GpuUiState, LocaleState, LogUiState, MetricsState, ThemeState, TrayState,
+    UpdateUiState,
 };
 pub(crate) use vm_state::{
     DiskImportState, DiskImportUiState, EngineInstallState, InstallerUiState, PendingResizeView,
@@ -32,7 +33,6 @@ use reims_core::prelude::VmConfig;
 use std::path::PathBuf;
 
 pub(crate) const TICKS_TO_CLEAR_SENTINEL: u64 = 12;
-pub(crate) const LOG_LINES: usize = 72;
 /// Default guest RAM for a new VM, in MiB. Sourced from the core contract
 /// (a `u32` there); kept as `u64` here so existing app callers are unchanged.
 pub(crate) const DEFAULT_RAM_MIB: u64 = reims_core::contracts::DEFAULT_RAM_MIB as u64;
@@ -59,7 +59,8 @@ pub(crate) struct Studio {
     pub(crate) status: Notice,
     pub(crate) toasts: Store,
     pub(crate) logs: LogBuffer,
-    pub(crate) log_page: usize,
+    /// Log panel view state (tabs, search, follow, tails); see [`LogUiState`].
+    pub(crate) logs_ui: LogUiState,
     pub(crate) paused: bool,
     /// The launcher log starts collapsed: guest tools own the home screen.
     pub(crate) show_logs: bool,
@@ -94,6 +95,13 @@ pub(crate) enum Modal {
         /// Entry being rendered.
         help: &'static HelpEntry,
     },
+    /// Copying a large log text needs explicit confirmation first; the
+    /// pending text lives in `LogUiState::large_copy_pending`.
+    LargeLogCopy,
+    /// A finished diagnostics export, summarized for the user before they
+    /// attach the archive; the payload lives in
+    /// `LogUiState::diagnostics_dialog`.
+    DiagnosticsExport,
 }
 
 /// The engine release currently selected in the catalog, if any.
@@ -169,20 +177,25 @@ impl Studio {
     }
 
     /// Replaces the status line and appends the same text to the log.
-    ///
-    /// `push_log` respects the paused state, so a paused log keeps its lines
-    /// while the footer still shows the new status.
     pub(crate) fn notify(&mut self, tone: Tone, text: impl Into<String>) {
         let text = text.into();
         self.status = Notice::with_tone(tone, text.clone());
         self.push_log(text);
     }
 
-    /// Appends a log line unless the user paused the live view.
+    /// Appends a log line. Ingest is never dropped: pausing only freezes
+    /// the App-tab view (`logs_ui.frozen_len`), so lines appended while
+    /// paused appear on resume instead of vanishing. An error line
+    /// appended while the panel is collapsed counts toward the
+    /// unseen-errors badge.
     pub(crate) fn push_log(&mut self, line: impl Into<String>) {
-        if !self.paused {
-            self.logs.push(line);
+        let line = line.into();
+        if !self.show_logs
+            && crate::log_view::classify_line(&line) == crate::log_view::LogLevel::Error
+        {
+            self.logs_ui.unseen_errors = self.logs_ui.unseen_errors.saturating_add(1);
         }
+        self.logs.push(line);
     }
 }
 

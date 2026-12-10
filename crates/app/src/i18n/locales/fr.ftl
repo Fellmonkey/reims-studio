@@ -585,8 +585,69 @@ dash-log-empty = Aucune entrée pour l'instant.
 dash-log-pause = Mettre en pause
 dash-log-resume = Reprendre
 dash-log-latest = Dernière
-dash-log-copy = Copier le journal
 dash-log-title = Journal du lanceur
+dash-log-tab-app = App
+dash-log-tab-qemu = QEMU
+dash-log-tab-serial = Série
+dash-log-search-placeholder = Rechercher dans le journal…
+dash-log-errors-only = Erreurs uniquement
+dash-log-matches =
+    { $count ->
+        [one] { $count } correspondance
+       *[other] { $count } correspondances
+    }
+dash-log-match-prev = Correspondance précédente
+dash-log-match-next = Correspondance suivante
+dash-log-copy-visible = Copier le visible
+dash-log-copy-all = Tout copier
+dash-log-refresh = Actualiser
+dash-log-export = Exporter les diagnostics
+dash-log-empty-app = Aucune entrée pour l'instant.
+dash-log-empty-qemu = Aucun journal QEMU pour l'instant.
+dash-log-empty-serial = Aucun journal série pour l'instant.
+dash-log-truncated = Journal tronqué — les anciennes lignes ont été supprimées.
+dash-log-vm-launch = Lancement de la VM
+dash-log-unseen =
+    { $count ->
+        [one] 1 erreur non vue
+       *[other] { $count } erreurs non vues
+    }
+dash-log-large-copy-title = Copier un gros journal ?
+dash-log-large-copy-body =
+    { $count ->
+        [one] Ce texte de journal est volumineux (1 ligne). Le copier place tout le texte dans le presse-papiers.
+       *[other] Ce texte de journal est volumineux ({ $count } lignes). Le copier place tout le texte dans le presse-papiers.
+    }
+dash-log-large-copy-anyway = Copier quand même
+dash-log-resize-hint = Glisser pour redimensionner ; double-clic pour la hauteur par défaut.
+diag-export-title = Archive de diagnostic exportée
+diag-export-running = Export des diagnostics…
+diag-export-host = Vérifications de l'hôte (Doctor)
+diag-export-log = Signatures dans les journaux
+diag-export-files = Fichiers inclus
+diag-export-summary = Résumé
+diag-export-checklist = Avant l'envoi
+diag-export-check-attach = Joignez l'archive .zip exportée telle quelle.
+diag-export-check-steps = Décrivez les étapes qui reproduisent le problème.
+diag-export-check-vmjson = Le vm.json dans l'archive est déjà expurgé (secrets masqués).
+diag-export-check-secrets = N'joignez pas settings.toml ni les jetons séparément.
+diagfinding-gpu-device-lost-title = Appareil graphique perdu
+diagfinding-gpu-device-lost-desc = L'appareil graphique a signalé une erreur de perte d'appareil et ne répond plus. Redémarrer la machine virtuelle résout souvent une perte ponctuelle.
+diagfinding-gpu-vulkan-floor-title = Aucun appareil graphique adapté
+diagfinding-gpu-vulkan-floor-desc = Aucun GPU physique ni pilote ne répondait aux exigences minimales de Vulkan, l'affichage n'a donc pas pu démarrer correctement.
+diagfinding-whpx-unavailable-title = Accélération matérielle indisponible
+diagfinding-whpx-unavailable-desc = Windows a signalé l'hyperviseur WHPX indisponible, l'accélération matérielle de la virtualisation ne peut donc pas être utilisée.
+diagfinding-qmp-closed-title = Canal de contrôle fermé
+diagfinding-qmp-closed-desc = Le canal de contrôle QMP s'est fermé pendant l'utilisation de la machine virtuelle, ce qui peut interrompre le démarrage, l'arrêt ou l'aperçu.
+diagfinding-host-memory-limit-title = Limite de mémoire hôte atteinte
+diagfinding-host-memory-limit-desc = Une allocation a été refusée au-delà de la limite de mémoire hôte de la machine virtuelle, dérivée de la RAM invitée. Augmenter la RAM de la machine virtuelle augmente la limite.
+diagfinding-low-memory-hint-title = Mémoire insuffisante dans les journaux
+diagfinding-low-memory-hint-desc = Les journaux mentionnent un manque de mémoire ou des échecs d'allocation. Fermer des applications gourmandes en mémoire sur l'hôte ou augmenter la RAM de la machine virtuelle peut aider.
+diag-export-copy-summary = Copier le résumé
+diag-export-copy-path = Copier le chemin de l'archive
+diag-export-show-folder = Afficher le dossier des rapports
+diag-export-no-log-findings = Aucune signature connue dans les journaux.
+diag-export-host-ok = Les vérifications de l'hôte semblent correctes — aucun blocage ni avertissement.
 dash-preview-waiting = En attente de la première image en direct…
 dash-preview-stopped-tip = La VM est arrêtée
 dash-preview-no-frame = Aucune image en direct pour l'instant

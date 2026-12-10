@@ -581,8 +581,69 @@ dash-log-empty = Aún sin entradas.
 dash-log-pause = Pausar
 dash-log-resume = Reanudar
 dash-log-latest = Última
-dash-log-copy = Copiar registro
 dash-log-title = Registro del lanzador
+dash-log-tab-app = App
+dash-log-tab-qemu = QEMU
+dash-log-tab-serial = Serie
+dash-log-search-placeholder = Buscar en el registro…
+dash-log-errors-only = Solo errores
+dash-log-matches =
+    { $count ->
+        [one] { $count } coincidencia
+       *[other] { $count } coincidencias
+    }
+dash-log-match-prev = Coincidencia anterior
+dash-log-match-next = Coincidencia siguiente
+dash-log-copy-visible = Copiar visible
+dash-log-copy-all = Copiar todo
+dash-log-refresh = Actualizar
+dash-log-export = Exportar diagnósticos
+dash-log-empty-app = Aún sin entradas en el registro.
+dash-log-empty-qemu = Aún sin registro QEMU.
+dash-log-empty-serial = Aún sin registro serie.
+dash-log-truncated = Registro truncado: se descartaron líneas antiguas.
+dash-log-vm-launch = Arranque de la VM
+dash-log-unseen =
+    { $count ->
+        [one] 1 error sin ver
+       *[other] { $count } errores sin ver
+    }
+dash-log-large-copy-title = ¿Copiar un registro grande?
+dash-log-large-copy-body =
+    { $count ->
+        [one] Este texto de registro es grande (1 línea). Al copiarlo, todo el texto irá al portapapeles.
+       *[other] Este texto de registro es grande ({ $count } líneas). Al copiarlo, todo el texto irá al portapapeles.
+    }
+dash-log-large-copy-anyway = Copiar de todos modos
+dash-log-resize-hint = Arrastra para cambiar la altura; doble clic para la altura predeterminada.
+diag-export-title = Paquete de diagnóstico exportado
+diag-export-running = Exportando diagnósticos…
+diag-export-host = Comprobaciones del host (Doctor)
+diag-export-log = Hallazgos en los registros
+diag-export-files = Archivos incluidos
+diag-export-summary = Resumen
+diag-export-checklist = Antes de enviarlo
+diag-export-check-attach = Adjunta el archivo .zip exportado tal cual.
+diag-export-check-steps = Describe los pasos que reproducen el problema.
+diag-export-check-vmjson = El vm.json dentro del archivo ya está redactado (secretos eliminados).
+diag-export-check-secrets = No adjuntes settings.toml ni tokens por separado.
+diagfinding-gpu-device-lost-title = Dispositivo gráfico perdido
+diagfinding-gpu-device-lost-desc = El dispositivo gráfico informó de un error de pérdida del dispositivo y dejó de responder. Reiniciar la máquina virtual suele resolver una pérdida puntual del dispositivo.
+diagfinding-gpu-vulkan-floor-title = Sin dispositivo gráfico adecuado
+diagfinding-gpu-vulkan-floor-desc = Ninguna GPU física ni controlador cumplía los requisitos mínimos de Vulkan, por lo que la pantalla no pudo iniciarse correctamente.
+diagfinding-whpx-unavailable-title = Aceleración por hardware no disponible
+diagfinding-whpx-unavailable-desc = Windows informó de que el hipervisor WHPX no está disponible, por lo que no se puede usar la aceleración de virtualización por hardware.
+diagfinding-qmp-closed-title = Canal de control cerrado
+diagfinding-qmp-closed-desc = El canal de control QMP se cerró mientras la máquina virtual estaba en uso, lo que puede interrumpir operaciones de inicio, parada o vista previa.
+diagfinding-host-memory-limit-title = Límite de memoria del host alcanzado
+diagfinding-host-memory-limit-desc = Se rechazó una asignación más allá del límite de memoria del host de la máquina virtual, que se deriva de la RAM del invitado. Aumentar la RAM de la máquina virtual aumenta el límite.
+diagfinding-low-memory-hint-title = Memoria insuficiente en los registros
+diagfinding-low-memory-hint-desc = Los registros mencionan falta de memoria o fallos de asignación. Cerrar aplicaciones que consumen mucha memoria en el host o aumentar la RAM de la máquina virtual puede ayudar.
+diag-export-copy-summary = Copiar resumen
+diag-export-copy-path = Copiar ruta del archivo
+diag-export-show-folder = Mostrar carpeta de informes
+diag-export-no-log-findings = No se encontró ninguna firma conocida en los registros.
+diag-export-host-ok = Las comprobaciones del host están bien: sin bloqueos ni advertencias.
 dash-preview-waiting = Esperando el primer fotograma en vivo…
 dash-preview-stopped-tip = La VM está detenida
 dash-preview-no-frame = Todavía no hay fotograma en vivo

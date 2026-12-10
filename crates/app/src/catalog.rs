@@ -1,9 +1,8 @@
 //! Reading and presenting the engine catalog shown in the launcher.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use crate::error::{AppError, AppResult};
 use crate::fsutil;
@@ -409,21 +408,26 @@ pub fn install_with_cancel(
     let partial = cache.join(format!("{}.tar.zst.part", engine.engine_id));
     let archive = cache.join(format!("{}.tar.zst", engine.engine_id));
 
-    let agent = crate::http::agent(crate::constants::ARCHIVE_TIMEOUT);
-    let mut response = agent
-        .get(&engine.url)
-        .call()
-        .map_err(|error| AppError::Task(format!("download failed: {error}")))?;
-    let mut file = File::create(&partial).map_err(|error| AppError::Task(error.to_string()))?;
-    let mut reader = response.body_mut().as_reader();
-    downloaded.store(0, Ordering::Relaxed);
-    crate::http::copy_body(&mut reader, &mut file, &downloaded, &cancel, |_| {})?;
-    drop(file);
-
-    crate::http::publish_verified(&partial, &archive, |path| {
-        verify_archive(path, &engine.archive_sha256)
-            .map_err(|error| AppError::Task(error.to_string()))
-    })?;
+    let agent = crate::http::download_agent(crate::constants::ARCHIVE_TIMEOUT);
+    crate::http::download_resumable_verified(
+        &agent,
+        crate::http::ResumableSpec {
+            url: &engine.url,
+            partial: &partial,
+            dest: &archive,
+            expected_total: engine.archive_size,
+            expected_sha256: &engine.archive_sha256,
+            user_agent: None,
+        },
+        &downloaded,
+        None,
+        &cancel,
+        |_| {},
+        |path| {
+            verify_archive(path, &engine.archive_sha256)
+                .map_err(|error| AppError::Task(error.to_string()))
+        },
+    )?;
     let destination = engine_dir(root, &engine.engine_id);
     unpack_tar_zst(&archive, &destination).map_err(|error| AppError::Task(error.to_string()))?;
     // The index is only a claim about the archive; the manifest unpacked
@@ -1613,7 +1617,7 @@ mod tests {
         let mut file = File::create(&partial).expect("create part");
         let mut reader =
             reims_testkit::CancellingReader::new(b"engine-archive-bytes", Arc::clone(&cancel));
-        let error = crate::http::copy_body(&mut reader, &mut file, &downloaded, &cancel, |_| {})
+        let error = crate::http::copy_body(&mut reader, &mut file, &downloaded, 0, &cancel, |_| {})
             .expect_err("cancel must stop the copy");
         assert!(
             matches!(error, crate::error::AppError::Cancelled),

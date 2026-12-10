@@ -170,9 +170,14 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                             tr.tr("about-copy-diagnostics"),
                             Message::CopyText(diagnostics),
                         ),
-                        t::secondary(
-                            tr.tr("about-export-diagnostics"),
-                            Message::ExportDiagnostics,
+                        t::secondary_enabled(
+                            tr.tr(if studio.logs_ui.export_in_flight {
+                                "diag-export-running"
+                            } else {
+                                "about-export-diagnostics"
+                            }),
+                            (!studio.logs_ui.export_in_flight)
+                                .then_some(Message::ExportDiagnostics),
                         ),
                     ]
                     .spacing(tokens::GAP_SM)

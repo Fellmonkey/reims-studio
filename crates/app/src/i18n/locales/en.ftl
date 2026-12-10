@@ -581,8 +581,69 @@ dash-log-empty = No entries yet.
 dash-log-pause = Pause
 dash-log-resume = Resume
 dash-log-latest = Latest
-dash-log-copy = Copy journal
 dash-log-title = Launcher log
+dash-log-tab-app = App
+dash-log-tab-qemu = QEMU
+dash-log-tab-serial = Serial
+dash-log-search-placeholder = Search logs…
+dash-log-errors-only = Errors only
+dash-log-matches =
+    { $count ->
+        [one] { $count } match
+       *[other] { $count } matches
+    }
+dash-log-match-prev = Previous match
+dash-log-match-next = Next match
+dash-log-copy-visible = Copy visible
+dash-log-copy-all = Copy all
+dash-log-refresh = Refresh
+dash-log-export = Export diagnostics
+dash-log-empty-app = No log entries yet.
+dash-log-empty-qemu = No QEMU log yet.
+dash-log-empty-serial = No serial log yet.
+dash-log-truncated = Log truncated — older lines were dropped.
+dash-log-vm-launch = VM launch
+dash-log-unseen =
+    { $count ->
+        [one] 1 unseen error
+       *[other] { $count } unseen errors
+    }
+dash-log-large-copy-title = Copy a large log?
+dash-log-large-copy-body =
+    { $count ->
+        [one] This log text is large (1 line). Copying it puts the whole text on the clipboard.
+       *[other] This log text is large ({ $count } lines). Copying it puts the whole text on the clipboard.
+    }
+dash-log-large-copy-anyway = Copy anyway
+dash-log-resize-hint = Drag to resize the log pane; double-click for the default height.
+diag-export-title = Diagnostics bundle exported
+diag-export-running = Exporting diagnostics…
+diag-export-host = Host checks (Doctor)
+diag-export-log = Log findings
+diag-export-files = Included files
+diag-export-summary = Summary
+diag-export-checklist = Before you send it
+diag-export-check-attach = Attach the exported .zip archive as it is.
+diag-export-check-steps = Describe the steps that reproduce the problem.
+diag-export-check-vmjson = vm.json inside the archive is already redacted.
+diag-export-check-secrets = Do not attach settings.toml or tokens separately.
+diagfinding-gpu-device-lost-title = Graphics device lost
+diagfinding-gpu-device-lost-desc = The graphics device reported a device-lost error and stopped responding. Restarting the VM often clears a one-off device loss.
+diagfinding-gpu-vulkan-floor-title = No suitable graphics device
+diagfinding-gpu-vulkan-floor-desc = No physical GPU or driver met the minimum Vulkan requirements, so the display could not start properly.
+diagfinding-whpx-unavailable-title = Hardware acceleration unavailable
+diagfinding-whpx-unavailable-desc = Windows reported the WHPX hypervisor unavailable, so hardware virtualization acceleration cannot be used.
+diagfinding-qmp-closed-title = Control channel closed
+diagfinding-qmp-closed-desc = The QMP control channel closed while the VM was in use, which can interrupt start, stop, or preview operations.
+diagfinding-host-memory-limit-title = Host-memory limit reached
+diagfinding-host-memory-limit-desc = An allocation was refused past the VM's host-memory limit, which is derived from the guest RAM. Raising the VM's RAM raises the limit.
+diagfinding-low-memory-hint-title = Out of memory in the logs
+diagfinding-low-memory-hint-desc = The logs mention out-of-memory or allocation failures. Closing memory-heavy apps on the host or raising the VM's RAM may help.
+diag-export-copy-summary = Copy summary
+diag-export-copy-path = Copy archive path
+diag-export-show-folder = Show reports folder
+diag-export-no-log-findings = No known log signatures matched.
+diag-export-host-ok = Host checks look fine — no blockers or warnings.
 dash-preview-waiting = Waiting for the first live frame…
 dash-preview-stopped-tip = VM is stopped
 dash-preview-no-frame = No live frame yet
