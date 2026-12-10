@@ -24,10 +24,12 @@
 //!         windowed_vms: 0,
 //!         hybrid_cpu: None,
 //!         whpx_reset_partition: None,
+//!         xkbcommon_x11: true,
 //!     },
 //!     linux: LinuxInput {
 //!         kernel_release: None,
 //!         kvm_accessible: false,
+//!         kvm_ignore_msrs: Some(true),
 //!         udmabuf_accessible: false,
 //!         vm_max_map_count: Some(1_048_576),
 //!         min_ttl_ms: Some(0),
@@ -227,6 +229,12 @@ pub struct HostInput {
     /// Whether `WinHvPlatform.dll` exports `WHvResetPartition`. `None` probes
     /// live; Windows 10 builds without it need the cold-reboot workaround.
     pub whpx_reset_partition: Option<bool>,
+    /// Whether `libxkbcommon-x11.so.0` is present where the dynamic loader
+    /// finds it (Linux only). winit's `xkbcommon-dl` dlopens it during GUI
+    /// initialisation, so on a clean install without the
+    /// `libxkbcommon-x11-0` package the launcher panics before any window
+    /// opens. Non-Linux probes set `true`: the library is irrelevant there.
+    pub xkbcommon_x11: bool,
 }
 
 /// Linux-only facts. Windows probes leave every field empty, so the only one
@@ -237,6 +245,10 @@ pub struct LinuxInput {
     pub kernel_release: Option<String>,
     /// Whether `/dev/kvm` is readable and writable.
     pub kvm_accessible: bool,
+    /// The `kvm.ignore_msrs` module parameter: whether the kernel ignores
+    /// MSR accesses it does not handle. `None` means unknown — the sysfs
+    /// parameter could not be read (module not loaded, or not readable).
+    pub kvm_ignore_msrs: Option<bool>,
     /// Whether `/dev/udmabuf` is readable and writable.
     pub udmabuf_accessible: bool,
     /// Current `vm.max_map_count`.
@@ -377,13 +389,14 @@ const COMMON_RULES: &[Rule] = &[
     memory_rule,
     virtualization_rule,
     hybrid_cpu_rule,
+    xkbcommon_x11_rule,
 ];
 
 /// Rules that only Windows runs.
 const WINDOWS_RULES: &[Rule] = &[whpx_rule, hyperv_hypervisor_rule, whpx_reset_rule];
 
 /// Rules that only Linux runs: the kernel and its device nodes.
-const LINUX_RULES: &[Rule] = &[kernel_rule, kvm_rule, udmabuf_rule];
+const LINUX_RULES: &[Rule] = &[kernel_rule, kvm_rule, kvm_ignore_msrs_rule, udmabuf_rule];
 
 /// Renderer and GPU visibility rules, run on every host after the OS block.
 const RENDER_RULES: &[Rule] = &[color_depth_rule, vulkan_rule];
@@ -528,6 +541,35 @@ fn hybrid_cpu_rule(input: &PreflightInput, context: &mut CheckContext) {
     ));
 }
 
+/// `libxkbcommon-x11.so.0` is dlopen'ed by winit's `xkbcommon-dl` while the
+/// GUI initialises, before any window opens. This is a common rule gated on
+/// Linux, like [`whpx_reset_rule`]'s Windows gate inside the rules: the
+/// library only exists on Linux, and non-Linux probes report it present.
+///
+/// Missing is a Blocker, not a Warning: both render paths (wgpu and the
+/// tiny-skia fallback) go through winit, so there is no degraded mode to
+/// fall back to — the launcher panics at startup either way. Observed live
+/// on a clean Xubuntu 24.04 install: `Library libxkbcommon-x11.so could not
+/// be loaded`, from the absent `libxkbcommon-x11-0` package.
+fn xkbcommon_x11_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if input.host.os != HostOs::Linux {
+        return;
+    }
+    if input.host.xkbcommon_x11 {
+        context.push(Finding::new(
+            "xkbcommon_x11",
+            Level::Ok,
+            "libxkbcommon-x11.so.0 is installed; winit can load the X11 keyboard extension.",
+        ));
+    } else {
+        context.push(Finding::new(
+            "xkbcommon_x11",
+            Level::Blocker,
+            "libxkbcommon-x11.so.0 is missing: the GUI panics at startup before any window opens. Install libxkbcommon-x11-0 (on Debian/Ubuntu: sudo apt install libxkbcommon-x11-0).",
+        ));
+    }
+}
+
 fn whpx_rule(input: &PreflightInput, context: &mut CheckContext) {
     context.push(whpx_check(input.host.whpx));
 }
@@ -622,6 +664,51 @@ fn kvm_rule(input: &PreflightInput, context: &mut CheckContext) {
             Level::Blocker,
             "Add the user to the kvm group and check /dev/kvm.",
         ));
+    }
+}
+
+/// `kvm.ignore_msrs=Y` is the manual recommendation for USB passthrough:
+/// without it the kernel refuses MSR accesses it does not handle, which
+/// can abort a guest talking to a passed-through device. It stays a
+/// warning, never a blocker — passthrough may still work without it.
+///
+/// The unknown case is only reported when `/dev/kvm` is accessible: on a
+/// host without KVM the `kvm` blocker already says what is wrong, and an
+/// unreadable module parameter (not loaded, hidden sysfs) would be noise.
+/// Unknown is therefore a warning on doubt, never a blocker. No
+/// `host_setup` fix answers this finding yet; a future one could write
+/// `Y` to the sysfs parameter, mirroring the `min_ttl_ms` fix.
+fn kvm_ignore_msrs_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if let Some(finding) =
+        kvm_ignore_msrs_check(input.linux.kvm_ignore_msrs, input.linux.kvm_accessible)
+    {
+        context.push(finding);
+    }
+}
+
+fn kvm_ignore_msrs_check(value: Option<bool>, kvm_accessible: bool) -> Option<Finding> {
+    match value {
+        Some(true) => Some(Finding::new(
+            "kvm_ignore_msrs",
+            Level::Ok,
+            "kvm.ignore_msrs=Y: unsupported MSR accesses are ignored, as USB passthrough recommends.",
+        )),
+        Some(false) => Some(Finding::keyed(
+            "kvm_ignore_msrs",
+            Level::Warning,
+            "off",
+            "kvm.ignore_msrs is N: USB passthrough can fail when the kernel meets an MSR it does not handle. Enable the kvm module parameter (write Y to /sys/module/kvm/parameters/ignore_msrs, or persist options kvm ignore_msrs=Y) to ignore them.",
+            Vec::new(),
+        )),
+        // Unknown only matters where KVM itself works; see the rule above.
+        None if kvm_accessible => Some(Finding::keyed(
+            "kvm_ignore_msrs",
+            Level::Warning,
+            "unknown",
+            "kvm.ignore_msrs could not be read, so USB passthrough support is unverified.",
+            Vec::new(),
+        )),
+        None => None,
     }
 }
 
@@ -1159,10 +1246,12 @@ mod tests {
                 windowed_vms: 0,
                 hybrid_cpu: Some(CpuTopology::homogeneous_fallback()),
                 whpx_reset_partition: Some(true),
+                xkbcommon_x11: true,
             },
             linux: LinuxInput {
                 kernel_release: Some(String::from("7.2.0-generic")),
                 kvm_accessible: true,
+                kvm_ignore_msrs: Some(true),
                 udmabuf_accessible: true,
                 vm_max_map_count: Some(1_048_576),
                 min_ttl_ms: Some(0),
@@ -1392,6 +1481,60 @@ mod tests {
         );
     }
 
+    /// `kvm.ignore_msrs` is a manual recommendation, not a requirement:
+    /// enabled passes, disabled warns with the module-parameter hint, and
+    /// unknown warns only where KVM itself works — never a blocker.
+    #[test]
+    fn kvm_ignore_msrs_states() {
+        let mut enabled = input(HostOs::Linux);
+        enabled.linux.kvm_ignore_msrs = Some(true);
+        let report = PreflightDoctor.check(&enabled);
+        assert_eq!(level_of(&report, "kvm_ignore_msrs"), Some(Level::Ok));
+        assert!(!report.has_blocker());
+
+        let mut disabled = input(HostOs::Linux);
+        disabled.linux.kvm_ignore_msrs = Some(false);
+        let report = PreflightDoctor.check(&disabled);
+        assert_eq!(level_of(&report, "kvm_ignore_msrs"), Some(Level::Warning));
+        assert!(!report.has_blocker(), "disabled must not block startup");
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == "kvm_ignore_msrs")
+            .expect("kvm_ignore_msrs finding");
+        assert_eq!(finding.variant, "off");
+        assert!(
+            finding.message.contains("ignore_msrs=Y"),
+            "{}",
+            finding.message
+        );
+        assert!(
+            finding
+                .message
+                .contains("/sys/module/kvm/parameters/ignore_msrs"),
+            "{}",
+            finding.message
+        );
+
+        let mut unknown = input(HostOs::Linux);
+        unknown.linux.kvm_ignore_msrs = None;
+        let report = PreflightDoctor.check(&unknown);
+        assert_eq!(level_of(&report, "kvm_ignore_msrs"), Some(Level::Warning));
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == "kvm_ignore_msrs")
+            .expect("kvm_ignore_msrs finding");
+        assert_eq!(finding.variant, "unknown");
+
+        // Without KVM the parameter is noise next to the `kvm` blocker.
+        let mut no_kvm = input(HostOs::Linux);
+        no_kvm.linux.kvm_ignore_msrs = None;
+        no_kvm.linux.kvm_accessible = false;
+        let report = PreflightDoctor.check(&no_kvm);
+        assert_eq!(level_of(&report, "kvm_ignore_msrs"), None);
+    }
+
     /// A failed Windows probe reports `WhpxState::Unknown`: warning only, and
     /// never the Hyper-V feature blocker that a guessed `Active` plus the
     /// neutral `false` used to produce.
@@ -1514,6 +1657,51 @@ mod tests {
     fn present_whpx_reset_is_silent() {
         let report = PreflightDoctor.check(&input(HostOs::Windows));
         assert_eq!(level_of(&report, "whpx_reset"), None);
+    }
+
+    /// winit dlopens `libxkbcommon-x11.so.0` at GUI init on both render
+    /// paths, so a missing library is fatal before any window opens — a
+    /// Blocker on Linux, never a warning with a fallback. Non-Linux hosts
+    /// have no such library; the rule stays silent there whatever the
+    /// (probe-set-to-`true`) field says.
+    #[test]
+    fn missing_xkbcommon_x11_blocks_linux_only() {
+        let mut missing = input(HostOs::Linux);
+        missing.host.xkbcommon_x11 = false;
+        let report = PreflightDoctor.check(&missing);
+        assert!(report.has_blocker());
+        assert_eq!(level_of(&report, "xkbcommon_x11"), Some(Level::Blocker));
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == "xkbcommon_x11")
+            .expect("xkbcommon_x11 finding");
+        assert!(
+            finding.message.contains("libxkbcommon-x11.so.0"),
+            "{}",
+            finding.message
+        );
+        assert!(
+            finding.message.contains("libxkbcommon-x11-0"),
+            "{}",
+            finding.message
+        );
+
+        let present = PreflightDoctor.check(&input(HostOs::Linux));
+        assert_eq!(level_of(&present, "xkbcommon_x11"), Some(Level::Ok));
+        assert!(!present.has_blocker());
+
+        for present_on_windows in [true, false] {
+            let mut windows = input(HostOs::Windows);
+            windows.host.xkbcommon_x11 = present_on_windows;
+            let report = PreflightDoctor.check(&windows);
+            assert_eq!(
+                level_of(&report, "xkbcommon_x11"),
+                None,
+                "Windows must not report the Linux-only library (present={present_on_windows})"
+            );
+            assert!(!report.has_blocker());
+        }
     }
 
     #[test]
@@ -1680,10 +1868,12 @@ mod tests {
                 windowed_vms: 0,
                 hybrid_cpu: Some(CpuTopology::homogeneous_fallback()),
                 whpx_reset_partition: Some(true),
+                xkbcommon_x11: true,
             },
             linux: LinuxInput {
                 kernel_release: Some(String::from("7.2.0-generic")),
                 kvm_accessible: true,
+                kvm_ignore_msrs: Some(true),
                 udmabuf_accessible: true,
                 vm_max_map_count: Some(1_048_576),
                 min_ttl_ms: Some(0),
@@ -1730,10 +1920,12 @@ mod tests {
         for code in [
             "kernel",
             "kvm",
+            "kvm_ignore_msrs",
             "udmabuf",
             "vm.max_map_count",
             "lru_gen min_ttl_ms",
             "usb",
+            "xkbcommon_x11",
         ] {
             assert!(
                 !windows.contains(&code),
@@ -1755,7 +1947,14 @@ mod tests {
             },
             ..broken_linux
         }));
-        for code in ["kernel", "kvm", "udmabuf", "usb"] {
+        for code in [
+            "kernel",
+            "kvm",
+            "kvm_ignore_msrs",
+            "udmabuf",
+            "usb",
+            "xkbcommon_x11",
+        ] {
             assert!(
                 !windows.contains(&code),
                 "Windows report has a Linux finding: {code}"
@@ -1789,8 +1988,10 @@ mod tests {
                 "filesystem",
                 "memory",
                 "virtualization",
+                "xkbcommon_x11",
                 "kernel",
                 "kvm",
+                "kvm_ignore_msrs",
                 "udmabuf",
                 "color_depth",
                 "vulkan",

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/platform", "crates/engine-mgr", "crates/vk-gpu-select", "crates/guest-bridge", "crates/app", "crates/testkit"]
+members = ["crates/core", "crates/platform", "crates/clip-tool", "crates/engine-mgr", "crates/vk-gpu-select", "crates/guest-bridge", "crates/app", "crates/testkit"]
 resolver = "3"
 
 [workspace.package]
@@ -24,6 +24,9 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 fluent-bundle = "0.16.0"
 unic-langid = "0.9"
 sys-locale = "0.3.2"
+# Shared with crates/platform (Linux-only X11) and crates/clip-tool: same
+# pinned version everywhere so the bundled helper reuses the tree's x11rb.
+x11rb = "0.14"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

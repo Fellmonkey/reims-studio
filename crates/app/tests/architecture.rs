@@ -417,6 +417,12 @@ fn process_spawning_stays_in_known_modules() {
         // proc.rs is platform's shared bounded tool runner + PATH
         // lookup; clipboard.rs/monitors.rs delegate their spawns here.
         "crates/platform/src/proc.rs",
+        // reims-clip-tool delegates to wl-copy/wl-paste on Wayland by
+        // design (the bundled helper owns the session-tool choice) and
+        // self-spawns its serving daemon (x11/daemon.rs).
+        "crates/clip-tool/src/main.rs",
+        "crates/clip-tool/src/wayland.rs",
+        "crates/clip-tool/src/x11/daemon.rs",
     ];
     let bad = offenders(&root, &files, "Command::new(", ALLOWLIST);
     assert!(
@@ -462,6 +468,11 @@ fn console_printing_stays_at_the_cli_surface() {
         "crates/app/src/flow_tests.rs",
         "crates/app/src/gpu_probe.rs",
         "crates/app/src/host_facts/vulkan.rs",
+        // reims-clip-tool is a headless CLI binary by design: its
+        // stdout/stderr IS the xclip-compatible interface.
+        "crates/clip-tool/src/main.rs",
+        "crates/clip-tool/src/x11/mod.rs",
+        "crates/clip-tool/src/x11/daemon.rs",
     ];
     let mut bad = Vec::new();
     for path in &files {

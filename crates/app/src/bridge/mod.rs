@@ -676,8 +676,9 @@ mod tests {
 
     /// Regression: a guest image is staged to `clipboard-guest/<id>/image.png`
     /// before the platform clipboard write is attempted, so a host without a
-    /// clipboard tool (Linux without wl-copy/xclip) still delivers the image
-    /// instead of losing it behind a consumed ack.
+    /// clipboard tool (on Linux: neither the bundled helper nor a system
+    /// clipboard tool) still delivers the image instead of losing it
+    /// behind a consumed ack.
     #[test]
     fn guest_typed_clipboard_stages_images_before_applying() {
         use super::guest_typed_clipboard;

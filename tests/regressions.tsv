@@ -88,7 +88,7 @@ local/087	On Windows the pipe watchdog only cancelled idle reads, so a client dr
 local/088	Registration staleness folded path case on Linux, so a wrong-case registration looked fresh and the VM failed to start	registration_paths_follow_the_host_case_rules
 local/089	WebDAV lock keys folded case only on Windows, so a case-insensitive share on Linux let a second writer bypass a held lock	lock_keys_fold_ascii_case_only_under_the_case_insensitive_policy
 local/090	Windows pipe client ignored the reply timeout and blocked forever on a silent instance	windows_client_times_out_waiting_for_a_silent_server
-local/091	Linux clipboard sequence preferred wl-paste unconditionally, pinning host capture at zero on X11 sessions	sequence_probe_prefers_xclip_only_on_x11
+local/091	Linux clipboard sequence preferred wl-paste unconditionally, pinning host capture at zero on X11 sessions	linux_clipboard_sequence_tracks_stub_content
 local/092	Linux Doctor invented a 32-bit color depth instead of admitting the probe could not read it	unknown_color_depth_warns_and_holds_wgpu
 local/093	A shared NTFS portable folder was reported as an unrecognized filesystem on Linux (ntfs3/fuseblk)	linux_ntfs_fstypes_are_supported_filesystems
 local/094	The Microsoft-Hyper-V-Hypervisor blocker offered no autofix while every Linux blocker had one	hyperv_hypervisor_finding_resolves_to_its_autofix
@@ -98,3 +98,14 @@ local/097	Windows sound facts mirrored the output-device count into recording de
 local/098	A malformed gpu_select setting silently disabled GPU selection instead of failing settings validation	settings_gpu_select_rejects_malformed_pairs
 local/099	The Linux tray assumed a StatusNotifier host always exists, spawning an invisible service on stock GNOME with no retry when a watcher appeared later	parse_name_has_owner_covers_gdbus_boolean_tuple
 local/100	A guest clipboard image was lost on Linux hosts without wl-copy/xclip: the payload was marked consumed although nothing had written it anywhere	guest_typed_clipboard_stages_images_before_applying
+local/101	Linux installs without libxkbcommon-x11-0 panicked at GUI startup before any window opened, with no Doctor blocker naming the package	missing_xkbcommon_x11_blocks_linux_only
+local/102	The libxkbcommon-x11 probe accepted the base libxkbcommon.so.0 or missed the multiarch directory, passing hosts whose GUI would still panic	xkbcommon_x11_probe_searches_candidate_dirs_for_the_exact_soname
+local/103	A Linux menu launch starting in $HOME kept engines, VMs and cache in the home directory instead of the portable folder beside the executable	portable_root_from_env_wins_then_exe_dir_then_cwd
+local/104	Linux tray init failed silently with no StatusNotifierWatcher host, leaving a missing tray icon unexplained at boot	tray_init_outcome_maps_probe_and_spawn_results
+local/105	An Xfce theme name without a -dark/-light marker was guessed as a colour scheme, overriding follow-system detection	xfconf_theme_name_only_explicit_suffixes_answer
+local/106	Xfce /Xft/DPI scaling bypassed the Xft.dpi clamping, so extreme DPI values produced out-of-range HiDPI recommendations	xfconf_dpi_scale_reuses_xft_clamping
+local/107	Xfce WindowScalingFactor values at or below 1 were treated as scaling overrides, distorting monitor scale recommendations	xfconf_window_scaling_factor_only_above_one
+local/108	Xfce DPI and window-scaling answers were not combined, so a factor-only desktop stayed at 100%	xfconf_scaling_combines_dpi_and_window_factor
+local/109	Non-kernel spellings in kvm.ignore_msrs were guessed instead of reported unknown, misreporting USB passthrough support	ignore_msrs_parses_kernel_bool_spellings_and_rejects_the_rest
+local/110	Doctor warned about unreadable kvm.ignore_msrs even without KVM access, adding a spurious warning on non-KVM hosts	kvm_ignore_msrs_states
+local/111	A dead REIMS_CLIP_TOOL override shadowed the bundled clipboard helper, dropping Linux clipboard delivery to staging	bundled_clip_tool_resolution_prefers_override_then_exe_dir

@@ -16,22 +16,23 @@
 //! Linux CI too.
 //!
 //! Linux status: there is no file-based clipboard, so the Linux entry
-//! points shell out to the session's clipboard tool — `wl-copy` /
-//! `wl-paste` on Wayland, `xclip` on X11 — resolved on `PATH` per call,
-//! with the pure `text/uri-list` codecs in `linux_clipboard` below.
-//! This file is deliberately allowlisted in the architecture spawn
-//! ratchet for exactly that; the Windows paths spawn nothing. When no
-//! tool exists (headless, WSL) or every tool fails, the entry points
-//! keep the old stub answers (`None` / `false`), so the app's staging
-//! fallback is unchanged: guest files land in a folder the user can
-//! open. `clipboard_sequence()` on Linux has no pollable compositor
-//! counter to read, so when a tool is present it derives a content
+//! points shell out to the bundled `reims-clip-tool` helper beside the
+//! launcher (it owns the X11 side natively and delegates to
+//! `wl-copy`/`wl-paste` on Wayland), with the pure `text/uri-list`
+//! codecs in `linux_clipboard` below. This file is
+//! deliberately allowlisted in the architecture spawn ratchet for
+//! exactly that; the Windows paths spawn nothing. When the helper is
+//! absent (headless, WSL) or fails, the entry points keep the old stub
+//! answers (`None` / `false`), so the app's staging fallback is
+//! unchanged: guest files land in a folder the user can open.
+//! `clipboard_sequence()` on Linux has no pollable compositor counter
+//! to read, so when the helper answers it derives a content
 //! fingerprint instead (one targets query plus at most one content
 //! read, both bounded — see [`clipboard_sequence`]); the app's
 //! sequence-gated typed host-capture loop therefore fires on Linux
-//! exactly when a tool is present, and stays dormant (sequence 0)
-//! when none is. Guest-to-host writes need no sequence and work with
-//! a tool present either way.
+//! exactly when the helper answers, and stays dormant (sequence 0)
+//! when it does not. Guest-to-host writes need no sequence and work
+//! whenever the helper is present.
 
 use std::path::PathBuf;
 
@@ -44,17 +45,19 @@ use std::path::PathBuf;
 /// only, so any nonzero value, wrapping included, works).
 ///
 /// On Linux there is no pollable selection-owner counter (ownership
-/// lives in the compositor / the clipboard helper process), so with a
-/// clipboard tool on `PATH` this derives a content fingerprint
-/// instead: one targets query (`wl-paste --list-types`, else
-/// `xclip -t TARGETS`) plus, only in the branch the targets select,
-/// one bounded content read (the `text/uri-list` or text payload, or
-/// the `image/png` bytes for an image-only selection), hashed by the
-/// pure FNV-1a fingerprint in `linux_clipboard`. At most two tool
-/// spawns per call and no fall-through between tools within a call;
-/// no tool, an empty target list, or any failed/timed-out read yields
-/// 0 (the caller simply retries next tick). The fingerprint stays
-/// nonzero whenever a tool answers, and because it is content-derived
+/// lives in the compositor / the clipboard helper process), so when the
+/// bundled helper answers (it delegates to the session's `wl-paste` on
+/// Wayland) this derives a content fingerprint instead: one targets
+/// query plus, only in the branch the targets select, one bounded
+/// content read (the `text/uri-list` or text payload, or the
+/// `image/png` bytes for an image-only selection), hashed by the pure
+/// FNV-1a fingerprint in `linux_clipboard`. An absent or failing helper
+/// yields 0 for this tick — there is no next tool to try, so the caller
+/// simply retries next tick; a helper that answers is
+/// authoritative. An empty target list, or any failed/timed-out
+/// content read after an answered targets probe, also yields 0. The
+/// fingerprint stays nonzero whenever the helper answers with a
+/// nonempty selection, and because it is content-derived
 /// it is stable across polls of an unchanged selection — including
 /// right after this crate's own guest-to-host writes, which is what
 /// the app's echo guard relies on. Remaining limits: a selection
@@ -82,11 +85,12 @@ pub fn clipboard_sequence() -> u32 {
 /// Returns `None` when no file list is present, the clipboard cannot be
 /// opened, or the payload parses to no paths.
 ///
-/// On Linux this reads `text/uri-list` via `wl-paste`, else `xclip`,
-/// when one is on `PATH`; no tool or a failed/empty read yields `None`
-/// as before. (The app's host-capture loop that would call this is
-/// sequence-gated — see [`clipboard_sequence`], which fingerprints the
-/// selection on Linux when a tool is present.)
+/// On Linux this reads `text/uri-list` via the bundled
+/// `reims-clip-tool` helper (which delegates to the session's
+/// `wl-paste` on Wayland); a missing helper or a failed/empty read
+/// yields `None` as before. (The app's host-capture loop that would
+/// call this is sequence-gated — see [`clipboard_sequence`], which
+/// fingerprints the selection on Linux when the helper answers.)
 pub fn read_clipboard_files() -> Option<Vec<PathBuf>> {
     #[cfg(windows)]
     {
@@ -108,9 +112,9 @@ pub fn read_clipboard_files() -> Option<Vec<PathBuf>> {
 /// no DIB is present, a directly published `PNG` format is returned
 /// as-is after a signature check. Anything else yields `None`.
 ///
-/// On Linux this reads `image/png` via `wl-paste`, else `xclip`, and
-/// applies the same PNG signature check; no tool or bad bytes yield
-/// `None` as before.
+/// On Linux this reads `image/png` via the bundled `reims-clip-tool`
+/// helper and applies the same PNG signature check; a missing helper
+/// or bad bytes yield `None` as before.
 pub fn read_clipboard_image_png() -> Option<Vec<u8>> {
     #[cfg(windows)]
     {
@@ -131,10 +135,10 @@ pub fn read_clipboard_image_png() -> Option<Vec<u8>> {
 /// Returns `false` for an empty list, when the clipboard cannot be
 /// opened, or when allocation or publication fails.
 ///
-/// On Linux this publishes `text/uri-list` via `wl-copy`, else `xclip`,
-/// when one is on `PATH` and exits successfully; otherwise `false`, so
-/// the app falls back to staging the files in a folder (the payload
-/// the guest sent is already on disk there).
+/// On Linux this publishes `text/uri-list` via the bundled
+/// `reims-clip-tool` helper; when it is absent or the write fails,
+/// `false`, so the app falls back to staging the files in a folder
+/// (the payload the guest sent is already on disk there).
 pub fn write_clipboard_files(paths: &[PathBuf]) -> bool {
     #[cfg(windows)]
     {
@@ -159,9 +163,8 @@ pub fn write_clipboard_files(paths: &[PathBuf]) -> bool {
 /// `PNG` format alone. Returns `true` when at least one format was
 /// published; `false` for empty input, when the clipboard cannot be
 /// opened, or when every publication fails. Off Windows always `false`
-/// on non-Linux platforms; on Linux this publishes `image/png` via
-/// `wl-copy --type image/png`, else `xclip -t image/png`, when one is
-/// on `PATH` and exits successfully.
+/// on non-Linux platforms; on Linux this publishes `image/png` via the
+/// bundled `reims-clip-tool` helper.
 pub fn write_clipboard_png(png: &[u8]) -> bool {
     #[cfg(windows)]
     {
@@ -418,8 +421,7 @@ mod linux_clipboard {
         paths
     }
 
-    /// Splits a tool's targets listing (`wl-paste --list-types` or
-    /// `xclip -t TARGETS`) into target names: both tools print one
+    /// Splits a targets listing (one target per line) into target names:
     /// target per line, and whitespace-splitting also tolerates
     /// space-separated listings and lossy non-UTF8 bytes.
     pub(crate) fn parse_clipboard_targets(bytes: &[u8]) -> Vec<String> {
@@ -539,30 +541,40 @@ mod linux_clipboard {
     }
 }
 
-/// Whether the sequence probe should try `xclip` before `wl-paste`:
-/// an X11 session (`DISPLAY` set, no `WAYLAND_DISPLAY`) can have
-/// `wl-clipboard` installed but unusable, and preferring it there
-/// pinned the sequence at 0 forever even though `xclip` worked.
-/// Pure, so the session mapping is tested on any host.
+/// Resolves the bundled `reims-clip-tool` helper (the X11-native
+/// clipboard tool shipped next to the launcher, so minimal X11
+/// installs with no system clipboard tool at all still work):
+/// `override_path` (the `REIMS_CLIP_TOOL` env override, checked by
+/// the caller) wins when it is an executable file, then
+/// `exe_dir/reims-clip-tool` when executable. A set-but-not-executable
+/// override is ignored rather than shadowing working fallbacks.
+/// Pure apart from the executable-file stat, so the precedence is
+/// unit-tested on any host; `linux_impl::bundled_clip_tool` feeds it
+/// the real environment and `current_exe` directory.
 #[cfg(any(target_os = "linux", test))]
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(dead_code, reason = "called by the Linux path, tested everywhere")
-)]
-pub(crate) fn xclip_first(wayland_display: bool, display: bool) -> bool {
-    display && !wayland_display
+pub(crate) fn resolve_bundled_clip_tool(
+    override_path: Option<&std::path::Path>,
+    exe_dir: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path.filter(|path| !path.as_os_str().is_empty())
+        && crate::proc::is_executable_file(path)
+    {
+        return Some(path.to_path_buf());
+    }
+    let candidate = exe_dir?.join("reims-clip-tool");
+    crate::proc::is_executable_file(&candidate).then_some(candidate)
 }
 
-/// Linux clipboard via the session's helper tool (`wl-copy`/`wl-paste`
-/// on Wayland, `xclip` on X11), resolved on `PATH` per call — these
-/// entry points run on per-change worker threads, never the UI thread,
-/// and tool detection is a `PATH` stat walk, so there is no cache to
-/// invalidate when tools appear mid-session. `xsel` is deliberately not
-/// in the chain: it cannot publish/request a chosen MIME target the
-/// way the other three can, so a uri-list/image round-trip through it
-/// would be guesswork. Every failure (no tool, spawn error, nonzero
-/// exit, unparsable payload) degrades to the pre-tool answers
-/// (`None` / `false` / sequence 0); nothing here panics.
+/// Linux clipboard via the bundled `reims-clip-tool` helper next to
+/// the current executable (override: `REIMS_CLIP_TOOL`) — it serves
+/// X11 natively and delegates to the session's `wl-copy`/`wl-paste`
+/// on Wayland, so no system clipboard tool is required. These entry
+/// points run on per-change worker threads, never the UI thread, and
+/// helper resolution is a stat walk per call, so there is no cache to
+/// invalidate when the helper appears mid-session. Every failure
+/// (helper absent, spawn error, nonzero exit, unparsable payload)
+/// degrades to the pre-tool answers (`None` / `false` / sequence 0);
+/// nothing here panics.
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use std::path::{Path, PathBuf};
@@ -573,7 +585,7 @@ mod linux_impl {
     use crate::clipboard::linux_clipboard::{
         build_text_uri_list, parse_clipboard_targets, parse_text_uri_list, sequence_fingerprint,
     };
-    use crate::proc::{find_executable, run_bounded};
+    use crate::proc::run_bounded;
 
     // PATH lookup and the bounded tool runner live in `crate::proc`:
     // the monitor probes share both, and a wedged tool must degrade to
@@ -589,16 +601,58 @@ mod linux_impl {
     /// session; the caller then reports sequence 0 for that tick.
     const SEQUENCE_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-    /// Feeds `payload` to `tool args...` on stdin and waits for exit,
-    /// bounded by [`PAYLOAD_TIMEOUT`]. `true` only when the payload was
-    /// written completely and the tool exited successfully. The tools
-    /// daemonize to own the selection, so their parent process exits
-    /// promptly after consuming stdin.
-    fn run_write(tool: &Path, args: &[&str], payload: &[u8]) -> bool {
-        run_write_with_timeout(tool, args, payload, PAYLOAD_TIMEOUT)
+    /// Text targets tried, in order, for the sequence fingerprint's
+    /// content read.
+    ///
+    /// Must stay a subset of reims-clip-tool's `TEXT_ALIASES`
+    /// (`crates/clip-tool/src/main.rs`) — the helper refuses targets it
+    /// does not advertise, which would silently zero the sequence
+    /// fingerprint. Asymmetry: the helper's `is_text_mime` also treats
+    /// `compound_text` as text, but `compound_text` is in neither
+    /// `TEXT_ALIASES` nor this list — a helper-owned `compound_text`
+    /// payload still advertises these aliases alongside it (so the
+    /// read finds one), while a foreign selection offering only
+    /// `compound_text` has none to read here and is fingerprinted by
+    /// its targets alone.
+    const TEXT_READ_PREFERENCE: [&str; 4] = [
+        "UTF8_STRING",
+        "STRING",
+        "text/plain",
+        "text/plain;charset=utf-8",
+    ];
+
+    /// The read-argument shape shared by every payload read through
+    /// the helper (`-o -selection clipboard -t <target>`); writes use
+    /// the same shape without `-o` (see `write_payload`).
+    fn read_args(target: &str) -> [&str; 5] {
+        ["-o", "-selection", "clipboard", "-t", target]
     }
 
-    /// [`run_write`] with an explicit deadline (tests inject a short one).
+    /// The targets-listing read: [`read_args`] at `TARGETS`.
+    const TARGETS_ARGS: [&str; 5] = ["-o", "-selection", "clipboard", "-t", "TARGETS"];
+
+    /// The bundled `reims-clip-tool` next to the current executable,
+    /// or the executable at `REIMS_CLIP_TOOL` when that override is
+    /// set (tests point it at a stub/helper build). Resolution order
+    /// lives in [`super::resolve_bundled_clip_tool`]; `None` means no
+    /// helper is reported, so callers answer `false`/`None`/sequence 0
+    /// and the app's staging fallback carries the delivery.
+    pub(super) fn bundled_clip_tool() -> Option<PathBuf> {
+        let override_path = std::env::var_os("REIMS_CLIP_TOOL")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        super::resolve_bundled_clip_tool(override_path.as_deref(), exe_dir.as_deref())
+    }
+
+    /// Feeds `payload` to `tool args...` on stdin and waits for exit,
+    /// bounded by `timeout`. `true` only when the payload was written
+    /// completely and the tool exited successfully. The tools
+    /// daemonize to own the selection, so their parent process exits
+    /// promptly after consuming stdin. Tests inject a short deadline
+    /// via this seam; production callers pass [`PAYLOAD_TIMEOUT`].
     pub(super) fn run_write_with_timeout(
         tool: &Path,
         args: &[&str],
@@ -609,14 +663,10 @@ mod linux_impl {
             .is_some_and(|run| run.stdin_written && run.status.success())
     }
 
-    /// Runs `tool args...` capturing stdout, bounded by
-    /// [`PAYLOAD_TIMEOUT`]; `Some(bytes)` only on a successful exit.
-    fn run_read(tool: &Path, args: &[&str]) -> Option<Vec<u8>> {
-        run_read_with_timeout(tool, args, PAYLOAD_TIMEOUT)
-    }
-
-    /// [`run_read`] with an explicit deadline: the sequence probe keeps
-    /// its shorter [`SEQUENCE_READ_TIMEOUT`], tests inject a short one.
+    /// Runs `tool args...` capturing stdout, bounded by `timeout`;
+    /// `Some(bytes)` only on a successful exit. The sequence probe
+    /// passes its shorter [`SEQUENCE_READ_TIMEOUT`], payload reads
+    /// [`PAYLOAD_TIMEOUT`], and tests inject a short one via this seam.
     pub(super) fn run_read_with_timeout(
         tool: &Path,
         args: &[&str],
@@ -625,85 +675,33 @@ mod linux_impl {
         crate::proc::run_read_bounded(tool, args, timeout)
     }
 
-    /// Publishes `payload` under `mime` with the first working tool:
-    /// `wl-copy` (Wayland), else `xclip` (X11). A tool that is present
-    /// but fails (wrong session type, no compositor) falls through to
-    /// the next one.
+    /// Publishes `payload` under `mime` through the bundled helper.
+    /// `false` when the helper is absent or the write fails; the app's
+    /// staging fallback then carries the delivery.
     fn write_payload(payload: &[u8], mime: &str) -> bool {
-        if let Some(tool) = find_executable(&["wl-copy"])
-            && run_write(&tool, &["--type", mime], payload)
-        {
-            return true;
-        }
-        if let Some(tool) = find_executable(&["xclip"])
-            && run_write(&tool, &["-selection", "clipboard", "-t", mime], payload)
-        {
-            return true;
-        }
-        false
+        let Some(tool) = bundled_clip_tool() else {
+            return false;
+        };
+        run_write_with_timeout(
+            &tool,
+            &["-selection", "clipboard", "-t", mime],
+            payload,
+            PAYLOAD_TIMEOUT,
+        )
     }
 
-    /// Reads `mime` with the first tool that yields output:
-    /// `wl-paste` (Wayland), else `xclip -o` (X11).
+    /// Reads `mime` from `tool` bounded by `timeout`: the shared
+    /// [`read_args`] shape over the [`run_read_with_timeout`] seam.
+    /// `None` when the read fails or times out.
+    fn read_payload_with_timeout(tool: &Path, mime: &str, timeout: Duration) -> Option<Vec<u8>> {
+        run_read_with_timeout(tool, &read_args(mime), timeout)
+    }
+
+    /// Reads `mime` through the bundled helper; `None` when it is
+    /// absent or the read fails.
     fn read_payload(mime: &str) -> Option<Vec<u8>> {
-        if let Some(tool) = find_executable(&["wl-paste"])
-            && let Some(bytes) = run_read(&tool, &["-t", mime])
-        {
-            return Some(bytes);
-        }
-        let tool = find_executable(&["xclip"])?;
-        run_read(&tool, &["-o", "-selection", "clipboard", "-t", mime])
-    }
-
-    /// The paste tools a sequence probe may talk to, in preference
-    /// order for the current session. A tool whose targets probe
-    /// *fails* (wrong session type, no compositor) falls through to
-    /// the next one within the same tick, exactly like the read/write
-    /// paths; a tool that answers — even with an empty target list —
-    /// is authoritative and ends the probe.
-    enum PasteTool {
-        Wayland(PathBuf),
-        Xclip(PathBuf),
-    }
-
-    impl PasteTool {
-        fn find_ordered() -> Vec<Self> {
-            let wayland = find_executable(&["wl-paste"]).map(Self::Wayland);
-            let xclip = find_executable(&["xclip"]).map(Self::Xclip);
-            let first_xclip = super::xclip_first(
-                std::env::var_os("WAYLAND_DISPLAY").is_some(),
-                std::env::var_os("DISPLAY").is_some(),
-            );
-            let mut tools = Vec::with_capacity(2);
-            if first_xclip {
-                tools.extend(xclip);
-                tools.extend(wayland);
-            } else {
-                tools.extend(wayland);
-                tools.extend(xclip);
-            }
-            tools
-        }
-
-        fn tool(&self) -> &Path {
-            match self {
-                Self::Wayland(path) | Self::Xclip(path) => path,
-            }
-        }
-
-        fn targets_args(&self) -> &'static [&'static str] {
-            match self {
-                Self::Wayland(_) => &["--list-types"],
-                Self::Xclip(_) => &["-o", "-selection", "clipboard", "-t", "TARGETS"],
-            }
-        }
-
-        fn read_args(&self, target: &'static str) -> Vec<&'static str> {
-            match self {
-                Self::Wayland(_) => vec!["-t", target],
-                Self::Xclip(_) => vec!["-o", "-selection", "clipboard", "-t", target],
-            }
-        }
+        let tool = bundled_clip_tool()?;
+        read_payload_with_timeout(&tool, mime, PAYLOAD_TIMEOUT)
     }
 
     /// Content-fingerprint sequence; see the public
@@ -712,27 +710,20 @@ mod linux_impl {
     /// never transfers image bytes: the second spawn reads
     /// `image/png` only for an image-only selection, where presence
     /// alone would miss a same-targets image swap (the read is paid
-    /// either way — no tool reports a length without serving the
+    /// either way — the helper reports no length without serving the
     /// bytes — so the full bytes are hashed, not just measured).
     pub(super) fn clipboard_sequence() -> u32 {
-        // First tool (in session preference order) whose targets probe
-        // answers wins; a failed probe falls through to the next tool
-        // in the same tick instead of pinning the sequence at 0 until
-        // the tool disappears from PATH.
-        for tool in PasteTool::find_ordered() {
-            if let Some(sequence) = sequence_with_tool(&tool) {
-                return sequence;
-            }
-        }
-        0
+        let Some(tool) = bundled_clip_tool() else {
+            return 0;
+        };
+        sequence_with_tool(&tool).unwrap_or(0)
     }
 
-    /// One tool's sequence probe: `None` when its targets listing
-    /// failed (the caller tries the next tool), `Some(sequence)`
-    /// otherwise — `Some(0)` for an answered-but-empty selection.
-    fn sequence_with_tool(tool: &PasteTool) -> Option<u32> {
-        let target_bytes =
-            run_read_with_timeout(tool.tool(), tool.targets_args(), SEQUENCE_READ_TIMEOUT)?;
+    /// The helper's sequence probe: `None` when its targets listing
+    /// failed, `Some(sequence)` otherwise — `Some(0)` for an
+    /// answered-but-empty selection.
+    fn sequence_with_tool(tool: &Path) -> Option<u32> {
+        let target_bytes = run_read_with_timeout(tool, &TARGETS_ARGS, SEQUENCE_READ_TIMEOUT)?;
         let targets = parse_clipboard_targets(&target_bytes);
         if targets.is_empty() {
             return Some(0);
@@ -742,12 +733,6 @@ mod linux_impl {
                 .iter()
                 .any(|target| target.eq_ignore_ascii_case(name))
         };
-        const TEXT_READ_PREFERENCE: [&str; 4] = [
-            "UTF8_STRING",
-            "STRING",
-            "text/plain",
-            "text/plain;charset=utf-8",
-        ];
         let read_target: Option<&'static str> = if offers("text/uri-list") {
             Some("text/uri-list")
         } else {
@@ -757,24 +742,16 @@ mod linux_impl {
                 .copied()
         };
         if let Some(target) = read_target {
-            return match run_read_with_timeout(
-                tool.tool(),
-                &tool.read_args(target),
-                SEQUENCE_READ_TIMEOUT,
-            ) {
+            return match read_payload_with_timeout(tool, target, SEQUENCE_READ_TIMEOUT) {
                 Some(bytes) => Some(sequence_fingerprint(&targets, Some(&bytes), None)),
-                // The targets listing answered, so this tool is the
-                // session's tool; a failed content read is sequence 0
-                // for the tick, not a reason to try the other tool.
+                // The targets listing answered, so the helper is
+                // authoritative for this tick; a failed content read
+                // is sequence 0 for the tick (retried next tick).
                 None => Some(0),
             };
         }
         if offers("image/png") {
-            return match run_read_with_timeout(
-                tool.tool(),
-                &tool.read_args("image/png"),
-                SEQUENCE_READ_TIMEOUT,
-            ) {
+            return match read_payload_with_timeout(tool, "image/png", SEQUENCE_READ_TIMEOUT) {
                 Some(bytes) => Some(sequence_fingerprint(&targets, None, Some(&bytes))),
                 None => Some(0),
             };
@@ -1353,29 +1330,94 @@ mod tests {
         assert_eq!(fold_sequence_hash(0x0000_0001_0000_0000), 1);
     }
 
-    /// X11 sessions prefer `xclip` for the sequence probe even when
-    /// `wl-clipboard` is installed; Wayland (or no session at all)
-    /// keeps the `wl-paste` preference.
+    /// Bundled-helper resolution: the `REIMS_CLIP_TOOL` override wins
+    /// over `exe_dir/reims-clip-tool`, both only when executable; a
+    /// missing or non-executable candidate resolves to `None` (the
+    /// platform then honestly reports no tool). The stub files are
+    /// real temp files so `is_executable_file` decides (on non-Unix
+    /// every regular file counts, so the rejection cases are
+    /// Unix-only assertions).
     #[test]
-    fn sequence_probe_prefers_xclip_only_on_x11() {
-        use super::xclip_first;
-        assert!(
-            xclip_first(false, true),
-            "X11-only session tries xclip first"
+    fn bundled_clip_tool_resolution_prefers_override_then_exe_dir() {
+        use super::resolve_bundled_clip_tool;
+        use std::path::Path;
+
+        let dir =
+            std::env::temp_dir().join(format!("reims-clipboard-helper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let write_stub = |path: &Path, executable: bool| {
+            std::fs::write(path, b"stub").expect("stub file");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if executable { 0o755 } else { 0o644 };
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                    .expect("stub permissions");
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = executable;
+            }
+        };
+
+        let exe_dir = dir.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        let bundled = exe_dir.join("reims-clip-tool");
+        let override_tool = dir.join("override-tool");
+
+        // Nothing present: no helper, no tool is reported.
+        assert_eq!(resolve_bundled_clip_tool(None, Some(&exe_dir)), None);
+        assert_eq!(
+            resolve_bundled_clip_tool(Some(&override_tool), Some(&exe_dir)),
+            None
         );
-        assert!(!xclip_first(true, true), "Wayland wins when both are set");
-        assert!(
-            !xclip_first(true, false),
-            "Wayland-only keeps wl-paste first"
+        assert_eq!(resolve_bundled_clip_tool(None, None), None);
+
+        // Bundled next to the exe is found.
+        write_stub(&bundled, true);
+        assert_eq!(
+            resolve_bundled_clip_tool(None, Some(&exe_dir)),
+            Some(bundled.clone())
         );
-        assert!(
-            !xclip_first(false, false),
-            "no session keeps the wl-paste default"
+
+        // An executable override beats the bundled candidate.
+        write_stub(&override_tool, true);
+        assert_eq!(
+            resolve_bundled_clip_tool(Some(&override_tool), Some(&exe_dir)),
+            Some(override_tool.clone())
         );
+
+        #[cfg(unix)]
+        {
+            // A non-executable override is ignored (falls back to the
+            // bundled candidate, never shadows it with a dead path).
+            write_stub(&override_tool, false);
+            assert_eq!(
+                resolve_bundled_clip_tool(Some(&override_tool), Some(&exe_dir)),
+                Some(bundled.clone())
+            );
+            // And a non-executable bundled candidate does not count.
+            write_stub(&bundled, false);
+            assert_eq!(resolve_bundled_clip_tool(None, Some(&exe_dir)), None);
+            assert_eq!(
+                resolve_bundled_clip_tool(Some(&override_tool), Some(&exe_dir)),
+                None
+            );
+        }
+
+        // Empty override path behaves as unset on every platform.
+        write_stub(&bundled, true);
+        assert_eq!(
+            resolve_bundled_clip_tool(Some(Path::new("")), Some(&exe_dir)),
+            Some(bundled)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Stub `wl-paste`/`wl-copy` scripts that never finish must not hang
-    /// the read/write entry points: both are bounded by the injected
+    /// Stub tool scripts that never finish must not hang the
+    /// read/write entry points: both are bounded by the injected
     /// timeout. The stubs are invoked by absolute path, so the test needs
     /// no `PATH` mutation and no real clipboard session (Linux only
     /// because the tools are shell scripts).
@@ -1396,8 +1438,8 @@ mod tests {
                 .expect("stub executable");
             path
         };
-        let paste = stub("wl-paste");
-        let copy = stub("wl-copy");
+        let paste = stub("reims-clip-tool");
+        let copy = stub("reims-clip-tool-copy");
         let bound = Duration::from_millis(100);
 
         let started = Instant::now();
@@ -1428,44 +1470,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Live probe for the Linux tool wiring: writes a file list and a
-    /// PNG through whichever clipboard tool is on `PATH`, then reads
-    /// them back. Ignored by default because it needs a real session
-    /// (`wl-copy`/`wl-paste` under Wayland or `xclip` under X11/Xvfb);
-    /// stub `wl-copy`/`wl-paste` scripts that copy stdin to a file and
-    /// back work too and are what CI-less local checks can use:
-    /// `PATH=<stub-bin>:$PATH cargo test -p reims-platform
+    /// Live probe for the Linux helper wiring: writes a file list and
+    /// a PNG through the bundled `reims-clip-tool` (point
+    /// `REIMS_CLIP_TOOL` at a build, or run beside the released
+    /// binary), then reads them back. Ignored by default because it
+    /// needs a real session (X11/Xvfb natively, or Wayland with the
+    /// `wl-clipboard` tools the helper delegates to):
+    /// `REIMS_CLIP_TOOL=<path> cargo test -p reims-platform
     /// linux_clipboard_tools_round_trip -- --ignored`
     ///
-    /// When no write/read tool is on `PATH` at all the probe returns
-    /// early (pass): session-less `--run-ignored` CI has nothing to
-    /// round-trip through, while stub tools on `PATH` still run it.
+    /// When no helper resolves at all the probe returns early (pass):
+    /// session-less `--run-ignored` CI has nothing to round-trip
+    /// through. The stub-helper sequence probe below needs no such
+    /// guard: it creates and points the override at its own stub.
     #[cfg(all(target_os = "linux", test))]
     #[test]
-    #[ignore = "needs a clipboard tool/session on PATH; run with --ignored"]
+    #[ignore = "needs the bundled clip helper and a session; run with --ignored"]
     #[allow(clippy::expect_used, reason = "live probe asserts via expect")]
     fn linux_clipboard_tools_round_trip() {
-        // Session-less runners (nightly CI with `--run-ignored`) have no
-        // clipboard tool on `PATH`; there is nothing to round-trip
-        // through, so pass instead of failing the write asserts below.
-        // The stub-`wl-paste` sequence probe below needs no such guard:
-        // it creates and prepends its own tool, so it keeps running.
-        fn tool_on_path(name: &str) -> bool {
-            use std::os::unix::fs::PermissionsExt;
-
-            let Some(path_var) = std::env::var_os("PATH") else {
-                return false;
-            };
-            std::env::split_paths(&path_var).any(|dir| {
-                let candidate = dir.join(name);
-                std::fs::metadata(&candidate).is_ok_and(|metadata| {
-                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-                })
-            })
-        }
-        let can_write = tool_on_path("wl-copy") || tool_on_path("xclip");
-        let can_read = tool_on_path("wl-paste") || tool_on_path("xclip");
-        if !can_write || !can_read {
+        if super::linux_impl::bundled_clip_tool().is_none() {
             return;
         }
         let paths = vec![PathBuf::from("/tmp/reims-clipboard-probe.txt")];
@@ -1477,22 +1500,23 @@ mod tests {
         assert_eq!(super::read_clipboard_image_png(), Some(png));
     }
 
-    /// Stub-tool probe for the Linux sequence fingerprint: a fake
-    /// `wl-paste` serves a targets listing plus the contents of a
-    /// backing file, so the probe needs no compositor. Verifies the
-    /// sequence is nonzero with a tool present, stable across polls
-    /// of unchanged content, flips when the content changes, and
-    /// flips for a same-length image-only swap (full-byte hashing).
+    /// Stub-helper probe for the Linux sequence fingerprint: a fake
+    /// `reims-clip-tool` (via the `REIMS_CLIP_TOOL` override) serves a
+    /// targets listing plus the contents of a backing file, so the
+    /// probe needs no compositor. Verifies the sequence is nonzero
+    /// with a helper present, stable across polls of unchanged
+    /// content, flips when the content changes, and flips for a
+    /// same-length image-only swap (full-byte hashing).
     /// Run with:
     /// `cargo test -p reims-platform
     /// linux_clipboard_sequence_tracks_stub_content -- --ignored`
     #[cfg(all(target_os = "linux", test))]
     #[test]
-    #[ignore = "stub-tool probe; run with --ignored"]
+    #[ignore = "stub-helper probe; run with --ignored"]
     #[allow(
         clippy::expect_used,
         unsafe_code,
-        reason = "live probe asserts via expect and mutates PATH (edition 2024)"
+        reason = "live probe asserts via expect and mutates env (edition 2024)"
     )]
     fn linux_clipboard_sequence_tracks_stub_content() {
         use std::os::unix::fs::PermissionsExt;
@@ -1502,7 +1526,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("stub dir");
         let backing = dir.join("backing.txt");
-        let paste = dir.join("wl-paste");
+        let paste = dir.join("reims-clip-tool");
         // The stub embeds both paths in single quotes; a temp path
         // containing a quote or newline would break the script, so
         // probe setup refuses such an environment instead of
@@ -1514,27 +1538,20 @@ mod tests {
             let script = format!(
                 "#!/bin/sh\n\
                  for arg in \"$@\"; do\n\
-                 if [ \"$arg\" = \"--list-types\" ]; then printf '%s\\n' '{targets}'; exit 0; fi\n\
+                 if [ \"$arg\" = \"TARGETS\" ]; then printf '%s\\n' '{targets}'; exit 0; fi\n\
                  done\n\
                  cat '{backing_text}'\n"
             );
-            std::fs::write(&paste, script).expect("stub wl-paste");
+            std::fs::write(&paste, script).expect("stub clip tool");
             std::fs::set_permissions(&paste, std::fs::Permissions::from_mode(0o755))
                 .expect("stub executable");
         };
 
-        let old_path = std::env::var_os("PATH");
-        let mut path_entries = vec![dir.clone()];
-        if let Some(old) = &old_path {
-            path_entries.extend(std::env::split_paths(old));
-        }
+        let old_override = std::env::var_os("REIMS_CLIP_TOOL");
         // SAFETY: edition 2024 makes env mutation unsafe; this probe
-        // is ignored by default and restores PATH before returning.
+        // is ignored by default and restores the override on return.
         unsafe {
-            std::env::set_var(
-                "PATH",
-                std::env::join_paths(path_entries).expect("join PATH"),
-            );
+            std::env::set_var("REIMS_CLIP_TOOL", &paste);
         }
 
         let sequence = || super::clipboard_sequence();
@@ -1561,11 +1578,11 @@ mod tests {
             "same-length image swap must flip the sequence"
         );
 
-        // SAFETY: see the set_var above; PATH is restored here.
+        // SAFETY: see the set_var above; the override is restored here.
         unsafe {
-            match old_path {
-                Some(old) => std::env::set_var("PATH", old),
-                None => std::env::remove_var("PATH"),
+            match old_override {
+                Some(old) => std::env::set_var("REIMS_CLIP_TOOL", old),
+                None => std::env::remove_var("REIMS_CLIP_TOOL"),
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

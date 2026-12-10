@@ -18,6 +18,49 @@ All notable changes to Reims Studio are recorded here. The format follows
 - Versions are compared by tag, so the tag must be `v<major>.<minor>.<patch>`
   without a second `v`.
 
+## [0.4.2] - 2026-12-10
+
+### Added
+
+- Bundled `reims-clip-tool` clipboard helper on Linux, shipped beside the
+  launcher (and staged there by the Linux autoupdater): it owns the X11
+  side natively and delegates to `wl-copy`/`wl-paste` on Wayland.
+  Platform clipboard access goes through this helper alone — system
+  tools are used only inside the helper's Wayland delegation — and when
+  no helper is present or it fails, guest files/images fall back to the
+  staged `clipboard-guest/<id>/` folder, so host↔guest clipboard
+  transfer still works on minimal installs with no clipboard tool.
+- Doctor probe for `libxkbcommon-x11.so.0` on Linux: a missing library
+  is now a blocker naming the `libxkbcommon-x11-0` package (Debian/
+  Ubuntu: `sudo apt install libxkbcommon-x11-0`) instead of the GUI
+  panicking before any window opens. The base `libxkbcommon.so.0` does
+  not satisfy winit's `xkbcommon-dl` loader.
+- Doctor probe for `kvm.ignore_msrs` on Linux: the finding now reads
+  `/sys/module/kvm/parameters/ignore_msrs` and reports whether
+  unsupported MSR accesses are ignored (as USB passthrough recommends),
+  warns when the parameter reads off, or unreadable on a KVM-capable
+  host, instead of leaving it an unchecked manual recommendation.
+- Tray watcher diagnostics on Linux: startup now logs once when no
+  `StatusNotifierWatcher` host is found or the host cannot be verified
+  (and logs when a retry later finds one), and Settings shows a hint
+  when no tray host is detected, instead of the tray icon silently
+  never appearing on desktops such as stock GNOME.
+
+### Fixed
+
+- Portable root on Linux now also resolves beside the executable when a
+  `settings.toml`, `engines/` or `vms/` there marks a portable root:
+  a menu launch starting in `$HOME` finds its engines, VMs and cache in
+  the bundle folder instead of the home directory.
+  `REIMS_PORTABLE_DIR` still wins when set.
+- Xfce fallbacks for system appearance and display scaling on Linux:
+  follow-system theme detection now reads the Xfce `xfconf` theme name
+  (only an explicit `-dark`/`-light` marker counts; a bare name falls
+  through), and monitor scaling falls back to Xfce `xfconf-query`
+  (`/Xft/DPI`, then `/Gdk/WindowScalingFactor`) when `xrdb` yields no
+  usable `Xft.dpi`, before GNOME `gsettings` — so HiDPI recommendations
+  are no longer stuck at 100% on Xfce.
+
 ## [0.4.1] - 2026-12-10
 
 ### Added

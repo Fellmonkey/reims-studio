@@ -46,6 +46,7 @@ Our goal is a **predictable, cross-platform macOS VM manager** without runtime b
 The launcher's sizing presets are **recommendations**, not hard limits—you can tune VM resources freely down to the minimum:
 
 - **OS:** Windows 10/11 (x64) or Linux x86-64 (`glibc 2.35+` / Ubuntu 22.04+)
+- **Linux GUI library:** `libxkbcommon-x11` is needed for the window to open (`libxkbcommon-x11-0` on Debian/Ubuntu); Doctor names the package when it is missing
 - **CPU:** Hardware virtualization enabled in BIOS (`WHPX` on Windows, `KVM` on Linux)
 - **RAM:** **2 GB minimum** (8–16 GB recommended for smoother macOS multitasking)
 - **Storage:** 60+ GB of free disk space recommended for the VM disk and Apple installer

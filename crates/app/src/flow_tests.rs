@@ -1560,6 +1560,7 @@ fn facts_fixture() -> host_facts::Facts {
         physical_cpus: 4,
         kernel_release: Some(String::from("7.2.0-debug+")),
         kvm_accessible: true,
+        kvm_ignore_msrs: Some(true),
         udmabuf_accessible: false,
         udmabuf_group: Some(String::from("kvm")),
         desktop_session: true,
@@ -1577,6 +1578,7 @@ fn facts_fixture() -> host_facts::Facts {
         usb_devices_usable: false,
         vm_max_map_count: Some(65530),
         min_ttl_ms: Some(1000),
+        xkbcommon_x11_present: true,
     }
 }
 

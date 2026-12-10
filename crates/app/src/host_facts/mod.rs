@@ -18,8 +18,8 @@ mod vulkan;
 mod windows;
 
 use linux::{
-    cpu_vendor_from_proc, filesystem, linux_color_depth, linux_cpu_counts, linux_screen_resolution,
-    linux_virtualization_enabled,
+    cpu_vendor_from_proc, filesystem, linux_color_depth, linux_cpu_counts, linux_kvm_ignore_msrs,
+    linux_screen_resolution, linux_virtualization_enabled, linux_xkbcommon_x11_present,
 };
 use vulkan::{direct_vulkan_probe, vulkan_probe};
 use windows::{WinFacts, windows_facts};
@@ -31,6 +31,10 @@ pub(crate) const UDEV_FILE: &str = "/etc/udev/rules.d/70-reims-ctl-usb.rules";
 /// Sysfs switch the `lru_gen` min_ttl fix writes; also used by `host_setup`
 /// to build that fix's command.
 pub(crate) const MIN_TTL_FILE: &str = "/sys/kernel/mm/lru_gen/min_ttl_ms";
+/// Sysfs switch for the `kvm.ignore_msrs` module parameter. A future
+/// `host_setup` fix can reuse it the way the min_ttl fix reuses
+/// [`MIN_TTL_FILE`].
+pub(crate) const KVM_IGNORE_MSRS_FILE: &str = "/sys/module/kvm/parameters/ignore_msrs";
 
 /// Whether upstream's USB passthrough rule is installed.
 pub(crate) fn udev_rule_present() -> bool {
@@ -94,6 +98,10 @@ pub struct Facts {
     pub kernel_release: Option<String>,
     /// Whether this user can open `/dev/kvm` read-write.
     pub kvm_accessible: bool,
+    /// The `kvm.ignore_msrs` module parameter. `None` when the sysfs
+    /// parameter could not be read (module not loaded); Doctor then
+    /// treats it as unknown instead of guessing.
+    pub kvm_ignore_msrs: Option<bool>,
     /// Whether this user can open `/dev/udmabuf` read-write.
     pub udmabuf_accessible: bool,
     /// Owner group of `/dev/udmabuf`, for a useful hint.
@@ -130,6 +138,11 @@ pub struct Facts {
     pub vm_max_map_count: Option<u64>,
     /// MGLRU thrashing guard, in milliseconds.
     pub min_ttl_ms: Option<u64>,
+    /// Whether `libxkbcommon-x11.so.0` is installed where the dynamic
+    /// loader finds it. Linux only: `true` on every other host, where
+    /// winit never loads it. Missing on Linux means the GUI panics at
+    /// startup before any window opens.
+    pub xkbcommon_x11_present: bool,
 }
 
 /// Primary (or first) monitor's mode from a platform enumeration, when it
@@ -250,6 +263,7 @@ pub fn collect(root: &Path) -> Facts {
         whpx,
         kernel_release: std::fs::read_to_string("/proc/sys/kernel/osrelease").ok(),
         kvm_accessible: kvm,
+        kvm_ignore_msrs: if linux { linux_kvm_ignore_msrs() } else { None },
         udmabuf_accessible: udmabuf,
         udmabuf_group: std::fs::metadata("/dev/udmabuf")
             .ok()
@@ -280,6 +294,11 @@ pub fn collect(root: &Path) -> Facts {
         usb_devices_usable: usb_devices_usable(),
         vm_max_map_count: read_trim_parse("/proc/sys/vm/max_map_count"),
         min_ttl_ms: read_trim_parse(MIN_TTL_FILE),
+        xkbcommon_x11_present: if linux {
+            linux_xkbcommon_x11_present()
+        } else {
+            true
+        },
     }
 }
 

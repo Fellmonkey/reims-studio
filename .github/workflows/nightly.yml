@@ -54,19 +54,28 @@ jobs:
           install-tools: "true"
 
       # The ignored X11/clipboard probes only do real work under a display;
-      # without one they self-skip. Xvfb provides a virtual X server and
-      # xclip a clipboard tool to talk to it, so the probes execute here.
+      # without one they self-skip. Xvfb provides a virtual X server for
+      # them; clipboard probes go through the bundled reims-clip-tool
+      # (built below on Linux and exported as REIMS_CLIP_TOOL on the test
+      # step), so no system clipboard tool is needed here.
       - name: Install X11 and clipboard helpers
         if: runner.os == 'Linux'
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xclip
+          sudo apt-get install -y --no-install-recommends xvfb
+
+      - name: Build bundled clipboard helper
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo build -p reims-clip-tool
 
       - name: GPU, network and binary tests
         id: tests
         continue-on-error: true
         shell: bash
+        env:
+          REIMS_CLIP_TOOL: ${{ github.workspace }}/target/debug/reims-clip-tool
         # `--run-ignored all` also runs tests marked ignored by default. The
         # JUnit file is written even when tests fail, so the report steps
         # below run either way; the final step re-fails the leg.

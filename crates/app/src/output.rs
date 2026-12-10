@@ -70,6 +70,71 @@ pub(crate) fn run_trimmed(program: &str, args: &[&str]) -> Option<String> {
     output.status.success().then(|| stdout(&output))
 }
 
+/// Outer budget for a `gdbus call` probe: `gdbus` itself gets an inner
+/// `--timeout 2`, and this 3 s bound kills and reaps it if that answer
+/// never arrives; the caller then keeps its probe-unknown fallback.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only the Linux gdbus probes use it")
+)]
+pub(crate) const GDBUS_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Arguments for the shared session-bus probe shape:
+/// `gdbus call --timeout 2 --session --dest <dest> --object-path
+/// <object_path> --method <method> <extra_args...>`.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "only the Linux gdbus probes call it, tested everywhere"
+    )
+)]
+pub(crate) fn gdbus_call_args(
+    dest: &str,
+    object_path: &str,
+    method: &str,
+    extra_args: &[&str],
+) -> Vec<String> {
+    let mut args = vec![
+        "call".to_owned(),
+        "--timeout".to_owned(),
+        "2".to_owned(),
+        "--session".to_owned(),
+        "--dest".to_owned(),
+        dest.to_owned(),
+        "--object-path".to_owned(),
+        object_path.to_owned(),
+        "--method".to_owned(),
+        method.to_owned(),
+    ];
+    args.extend(extra_args.iter().copied().map(str::to_owned));
+    args
+}
+
+/// Runs one bounded session-bus `gdbus call` probe via [`run_bounded`]
+/// with [`GDBUS_TIMEOUT`], returning the lossy (untrimmed) stdout on a
+/// successful exit — `None` on spawn failure, timeout, or nonzero exit,
+/// the probe-unknown answer the portal and tray-watcher callers already
+/// fall back from.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only the Linux gdbus probes call it")
+)]
+pub(crate) fn run_gdbus(
+    dest: &str,
+    object_path: &str,
+    method: &str,
+    extra_args: &[&str],
+) -> Option<String> {
+    let args = gdbus_call_args(dest, object_path, method, extra_args);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_bounded("gdbus", &arg_refs, GDBUS_TIMEOUT)?;
+    output
+        .status
+        .success()
+        .then(|| text(&output.stdout).into_owned())
+}
+
 /// Trimmed stderr, or the exit status when the command printed nothing.
 pub(crate) fn detail(output: &Output) -> String {
     let text = stderr(output);
@@ -82,7 +147,9 @@ pub(crate) fn detail(output: &Output) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{combined, detail, run_bounded, run_trimmed, stderr, stdout};
+    use super::{
+        GDBUS_TIMEOUT, combined, detail, gdbus_call_args, run_bounded, run_trimmed, stderr, stdout,
+    };
     use std::process::Output;
     use std::time::Duration;
 
@@ -129,5 +196,80 @@ mod tests {
             .is_none()
         );
         assert!(run_trimmed("reims-studio-nonexistent-probe-program", &[]).is_none());
+    }
+
+    #[test]
+    fn gdbus_call_args_build_the_shared_session_call_shape() {
+        // Outer bound sits just past gdbus's inner `--timeout 2`.
+        assert_eq!(GDBUS_TIMEOUT, Duration::from_secs(3));
+
+        // Portal appearance probe (appearance.rs).
+        assert_eq!(
+            gdbus_call_args(
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings.Read",
+                &["org.freedesktop.appearance", "color-scheme"],
+            ),
+            [
+                "call",
+                "--timeout",
+                "2",
+                "--session",
+                "--dest",
+                "org.freedesktop.portal.Desktop",
+                "--object-path",
+                "/org/freedesktop/portal/desktop",
+                "--method",
+                "org.freedesktop.portal.Settings.Read",
+                "org.freedesktop.appearance",
+                "color-scheme",
+            ]
+        );
+
+        // Tray watcher probe (tray.rs).
+        assert_eq!(
+            gdbus_call_args(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.NameHasOwner",
+                &["org.kde.StatusNotifierWatcher"],
+            ),
+            [
+                "call",
+                "--timeout",
+                "2",
+                "--session",
+                "--dest",
+                "org.freedesktop.DBus",
+                "--object-path",
+                "/org/freedesktop/DBus",
+                "--method",
+                "org.freedesktop.DBus.NameHasOwner",
+                "org.kde.StatusNotifierWatcher",
+            ]
+        );
+
+        // No extra arguments: just the ten setup tokens.
+        assert_eq!(
+            gdbus_call_args(
+                "org.example.Dest",
+                "/org/example",
+                "org.example.Method",
+                &[]
+            ),
+            [
+                "call",
+                "--timeout",
+                "2",
+                "--session",
+                "--dest",
+                "org.example.Dest",
+                "--object-path",
+                "/org/example",
+                "--method",
+                "org.example.Method",
+            ]
+        );
     }
 }

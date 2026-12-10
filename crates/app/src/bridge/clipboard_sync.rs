@@ -62,7 +62,7 @@ pub(crate) enum GuestTypedClipboard {
         text: String,
     },
     /// Guest files downloaded to a staging folder; `applied` says whether
-    /// they also reached the OS clipboard (Windows only today).
+    /// they also reached the OS clipboard.
     Files {
         /// Bridge payload id.
         id: u64,
@@ -73,8 +73,9 @@ pub(crate) enum GuestTypedClipboard {
     },
     /// Guest image downloaded to a staging folder; `applied` says whether
     /// it also reached the OS clipboard. The staged `image.png` is the
-    /// delivery when the platform clipboard write is unavailable (no
-    /// `wl-copy`/`xclip` on Linux), so the payload is never lost.
+    /// delivery when the platform clipboard write is unavailable (neither
+    /// the bundled helper nor a system clipboard tool on Linux), so the
+    /// payload is never lost.
     Image {
         /// Bridge payload id.
         id: u64,
@@ -488,9 +489,10 @@ pub(crate) fn guest_typed_clipboard(
                 .read_to_vec()
                 .map_err(|error| error.to_string())?;
             // Stage before applying, exactly like the Files branch: when the
-            // platform write is unavailable (no wl-copy/xclip on Linux) the
-            // staged PNG is the delivery, and the handler may mark the
-            // payload consumed without losing the image.
+            // platform write is unavailable (neither the bundled helper
+            // nor a system clipboard tool on Linux) the staged PNG is the
+            // delivery, and the handler may mark the payload consumed
+            // without losing the image.
             let dir = root.join("clipboard-guest").join(id.to_string());
             std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
             std::fs::write(dir.join("image.png"), &png).map_err(|error| error.to_string())?;

@@ -133,6 +133,15 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 Message::SetTrayMinimize,
                 "appearance-tray-note",
             ),
+            // Linux without a tray host: the toggle can never hide to a
+            // tray icon, so say what is missing instead of leaving the
+            // setting looking broken.
+            format::maybe(
+                (cfg!(target_os = "linux") && !studio.tray.available).then(|| t::muted(
+                    theme,
+                    studio.locale.tr("act-settings-tray-unavailable-hint")
+                )),
+            ),
             t::divider(),
             t::body(theme, studio.locale.tr("engine-updates-title")),
             engine_channel_row(studio, theme, Channel::Master, "engine-channel-master"),

@@ -292,6 +292,8 @@ finding-kernel-too-old = Linux { $version } es demasiado antiguo: en las version
 finding-kernel-unparseable = No se puede interpretar la versión del núcleo.
 finding-kernel-unknown = Se desconoce la versión del núcleo.
 finding-kvm-blocker = Añade el usuario al grupo kvm y comprueba /dev/kvm.
+finding-xkbcommon-x11-ok = libxkbcommon-x11 está presente: la interfaz gráfica puede iniciarse.
+finding-xkbcommon-x11-blocker = Falta libxkbcommon-x11.so.0: la interfaz gráfica se cierra al iniciar antes de abrir ninguna ventana. Instala libxkbcommon-x11-0 (en Debian/Ubuntu: sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = Concede acceso de lectura y escritura a /dev/udmabuf para invitados con AMD.
 finding-udmabuf-group = Concede acceso de lectura y escritura a /dev/udmabuf para invitados con AMD. Pertenece al grupo { $group }.
 finding-vulkan-no-loader = No se encontró el cargador Vulkan; instala el entorno de ejecución de Vulkan para el controlador de tu GPU.
@@ -708,7 +710,7 @@ act-clipboard-files-applied-log =
         [one] { $count } archivo en { $path }
         *[other] { $count } archivos en { $path }
     })
-act-clipboard-files-staged = Archivos del invitado guardados en { $path } (copiar archivos al portapapeles del equipo anfitrión solo es posible en Windows)
+act-clipboard-files-staged = Archivos del invitado guardados en { $path }
 act-clipboard-image-applied-log = La imagen del portapapeles del invitado se copió en el portapapeles del equipo anfitrión
 act-clipboard-image-not-applied = No se pudo copiar la imagen del invitado al portapapeles del equipo anfitrión
 act-clipboard-image-staged = Imagen del invitado guardada en { $path } (pegar imágenes en el portapapeles del equipo no está disponible aquí)
@@ -897,6 +899,7 @@ act-cancelling-update = Cancelando la descarga de la actualización…
 act-window-minimized-log = cierre de ventana solicitado; minimizado en la bandeja del sistema en lugar de salir
 act-tray-minimize-on = Cerrar la ventana minimizará en la bandeja del sistema.
 act-tray-minimize-off = Cerrar la ventana cerrará el lanzador.
+act-settings-tray-unavailable-hint = No se detectó ningún host de bandeja en este escritorio; minimizar a la bandeja necesita un host StatusNotifier (p. ej., un complemento de bandeja del panel o la extensión AppIndicator de GNOME).
 act-tray-not-saved = El ajuste de la bandeja del sistema no se guardó: { $error }
 act-creating-vm = Creando VM
 act-writing-vm = Escribiendo { $name } y su imagen OpenCore
@@ -1159,6 +1162,9 @@ act-boot-catalog-loaded = Catálogo local de motores cargado.
 act-boot-no-catalog = Aún no hay catálogo local. Elige un motor para descargarlo.
 act-boot-language-log = idioma: { $tag } (sistema: { $system })
 act-boot-pipe-unavailable-log = canal pipe de instancia única no disponible: canal de traspaso no vinculado (los comandos siguen ejecutándose directamente)
+act-boot-tray-watcher-absent-log = No se encontró ningún host de bandeja del sistema (StatusNotifierWatcher ausente): el icono de la bandeja permanecerá oculto hasta que aparezca uno (p. ej., la extensión AppIndicator de GNOME). Cerrar la ventana no minimizará a la bandeja.
+act-boot-tray-unverified-log = No se pudo verificar el host de bandeja del sistema al iniciar; reintentándolo en segundo plano.
+act-boot-tray-ready-log = El host de bandeja del sistema apareció; el icono de la bandeja ya está disponible.
 
 # --- Progress detail ---
 

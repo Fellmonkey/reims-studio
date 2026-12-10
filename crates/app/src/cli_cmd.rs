@@ -316,7 +316,8 @@ Usage: reims-studio --cli [--json] [--yes] [--keymap <raw|mac>] [--portable <dir
 
 Without --cli the GUI opens; a second launch focuses the running instance
 instead. The portable folder comes from --portable, REIMS_PORTABLE_DIR,
-or the current directory.";
+the folder next to the executable (when it holds settings.toml, engines/
+or vms/), or otherwise the current directory.";
 
 fn help_outcome() -> CmdOutcome {
     CmdOutcome::ok(

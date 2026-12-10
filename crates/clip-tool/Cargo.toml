@@ -1,0 +1,24 @@
+[package]
+name = "reims-clip-tool"
+version = "0.4.2"
+description = "Bundled clipboard helper for Reims Studio (X11-native, Wayland-delegating)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "reims-clip-tool"
+path = "src/main.rs"
+
+# The one dependency, and only on Linux: pure-Rust X11 (no C libraries).
+# The crate still builds and unit-tests the pure parsing/TARGETS logic on
+# other platforms; the X11 backend is cfg(target_os = "linux"). On Wayland
+# any platform delegates to wl-copy/wl-paste and exits with that tool's
+# code; only when no wl tool is usable (and there is no X11 backend) does
+# the helper exit nonzero so the platform caller falls back to system tools.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb.workspace = true
+
+[lints]
+workspace = true

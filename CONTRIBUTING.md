@@ -45,7 +45,7 @@ REIMS_PORTABLE_DIR=/path/to/ReimsStudio cargo run -p reims-studio -- --check
 REIMS_PORTABLE_DIR=/path/to/ReimsStudio cargo run -p reims-studio -- --e2e
 ```
 
-`--check` validates the selected engine, manifest, OVMF pair and the rendered QEMU command. `--e2e` additionally re-hashes the engine archive. Without `REIMS_PORTABLE_DIR` the current directory is used. `crates/app/tests/e2e.rs` builds a fixture folder and asserts both modes, including a corrupted-archive failure; `scripts/e2e_harness.py` runs the same flow against a built binary and is used by the release workflow.
+`--check` validates the selected engine, manifest, OVMF pair and the rendered QEMU command. `--e2e` additionally re-hashes the engine archive. Without `REIMS_PORTABLE_DIR` the folder next to the executable is used when it looks like a portable root (`settings.toml`, `engines/` or `vms/` present); otherwise the current directory is used. `crates/app/tests/e2e.rs` builds a fixture folder and asserts both modes, including a corrupted-archive failure; `scripts/e2e_harness.py` runs the same flow against a built binary and is used by the release workflow.
 
 ## UI changes
 

@@ -245,13 +245,35 @@ pub(crate) fn boot() -> (Studio, Task<Message>) {
     let (settings, notice) = bootstrap_settings(&root, &boot_tr);
     let (mut studio, task) = boot_from(root, settings, notice);
     // System tray, created on this (the future event-loop) thread before
-    // the window opens. Failure is silent: no tray icon appears, while
-    // the close-to-tray preference still minimizes to the taskbar.
-    // Tests go through `boot_from` directly and never create a real tray.
+    // the window opens. On Linux a missing watcher or an unverifiable
+    // host is logged once here (a stock GNOME session has no
+    // StatusNotifierWatcher, so the icon can never appear): the
+    // close-to-tray preference still minimizes to the taskbar, but the
+    // user is told why there is no tray icon. Other platforms keep the
+    // old silent failure. Tests go through `boot_from` directly and
+    // never create a real tray.
     let tray_model = tray::tray_menu_model(&studio);
-    studio.tray.available = tray::init_tray(&tray_model);
+    let tray_status = tray::init_tray_status(&tray_model);
+    studio.tray.available = tray_status.available();
     if studio.tray.available {
         studio.tray.menu_signature = tray::tray_menu_signature(&tray_model);
+    }
+    #[cfg(target_os = "linux")]
+    match tray_status {
+        tray::TrayInit::NoWatcher => {
+            studio.tray.tray_watcher_absent_logged = true;
+            studio.push_log(studio.locale.tr("act-boot-tray-watcher-absent-log"));
+        }
+        tray::TrayInit::Indeterminate { running: false } => {
+            studio.tray.tray_watcher_absent_logged = true;
+            studio.push_log(studio.locale.tr("act-boot-tray-unverified-log"));
+        }
+        // Running on the unverified fallback: say so once, but there is
+        // no absent tray for a later retry to announce.
+        tray::TrayInit::Indeterminate { running: true } => {
+            studio.push_log(studio.locale.tr("act-boot-tray-unverified-log"));
+        }
+        tray::TrayInit::Ready => {}
     }
     // Single-instance pipe: `--cli` invocations and second GUI launches
     // hand off to this instance instead of competing with it. A bind
@@ -663,6 +685,7 @@ pub(crate) fn boot_from(
             menu_signature: String::new(),
             available: false,
             init_retry_ticks: 0,
+            tray_watcher_absent_logged: false,
             pipe_focus: Arc::new(AtomicBool::new(false)),
         },
     };

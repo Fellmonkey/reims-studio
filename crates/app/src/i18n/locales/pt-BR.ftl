@@ -296,6 +296,8 @@ finding-kernel-too-old = O Linux { $version } é antigo demais: nas versões ant
 finding-kernel-unparseable = Não foi possível interpretar a versão do núcleo.
 finding-kernel-unknown = Versão do núcleo desconhecida.
 finding-kvm-blocker = Adicione o usuário ao grupo kvm e verifique /dev/kvm.
+finding-xkbcommon-x11-ok = libxkbcommon-x11 está presente: a interface gráfica pode iniciar.
+finding-xkbcommon-x11-blocker = libxkbcommon-x11.so.0 está ausente: a interface gráfica fecha ao iniciar antes de qualquer janela. Instale libxkbcommon-x11-0 (no Debian/Ubuntu: sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = Conceda acesso de leitura e escrita a /dev/udmabuf para convidados AMD.
 finding-udmabuf-group = Conceda acesso de leitura e escrita a /dev/udmabuf para convidados AMD. O usuário pertence ao grupo { $group }.
 finding-vulkan-no-loader = Nenhum carregador Vulkan encontrado; instale o ambiente de execução Vulkan para o driver da sua GPU.
@@ -712,7 +714,7 @@ act-clipboard-files-applied-log =
         [one] { $count } arquivo em { $path }
         *[other] { $count } arquivos em { $path }
     })
-act-clipboard-files-staged = Arquivos do convidado salvos em { $path } (copiar arquivos para a área de transferência do anfitrião só é possível no Windows)
+act-clipboard-files-staged = Arquivos do convidado salvos em { $path }
 act-clipboard-image-applied-log = Imagem da área de transferência do convidado copiada para a área de transferência do anfitrião
 act-clipboard-image-not-applied = Não foi possível copiar a imagem do convidado para a área de transferência do anfitrião
 act-clipboard-image-staged = Imagem do convidado salva em { $path } (copiar imagens para a área de transferência do anfitrião está indisponível aqui)
@@ -901,6 +903,7 @@ act-cancelling-update = Cancelando o download da atualização…
 act-window-minimized-log = fechamento da janela solicitado; minimizada para a bandeja do sistema em vez de sair
 act-tray-minimize-on = Ao fechar, a janela será minimizada para a bandeja do sistema.
 act-tray-minimize-off = Ao fechar, a janela encerrará o programa.
+act-settings-tray-unavailable-hint = Nenhum host de bandeja detectado nesta área de trabalho; minimizar para a bandeja precisa de um host StatusNotifier (por exemplo, um plugin de bandeja do painel ou a extensão GNOME AppIndicator).
 act-tray-not-saved = A configuração da bandeja do sistema não foi salva: { $error }
 act-creating-vm = Criando a VM
 act-writing-vm = Escrevendo { $name } e sua imagem OpenCore
@@ -1163,6 +1166,9 @@ act-boot-catalog-loaded = Catálogo local de motores carregado.
 act-boot-no-catalog = Ainda não há catálogo local. Escolha um motor para baixar.
 act-boot-language-log = idioma: { $tag } (sistema: { $system })
 act-boot-pipe-unavailable-log = pipe de instância única indisponível: canal de transferência não vinculado (comandos continuam executando diretamente)
+act-boot-tray-watcher-absent-log = Nenhum host da bandeja do sistema encontrado (StatusNotifierWatcher ausente): o ícone da bandeja ficará oculto até um aparecer (por exemplo, a extensão GNOME AppIndicator). Fechar a janela não minimizará para a bandeja.
+act-boot-tray-unverified-log = Não foi possível verificar o host da bandeja do sistema na inicialização; tentando novamente em segundo plano.
+act-boot-tray-ready-log = O host da bandeja do sistema apareceu; o ícone da bandeja está disponível.
 
 # --- Progress detail ---
 

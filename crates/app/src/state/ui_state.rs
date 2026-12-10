@@ -408,6 +408,12 @@ pub(crate) struct TrayState {
     /// (e.g. a StatusNotifierWatcher that appears after launch); zero
     /// means a retry is due on the next tick.
     pub(crate) init_retry_ticks: u8,
+    /// Whether boot already explained a missing/unverified tray host in
+    /// the log (Linux watcher absent, or tray unavailable after an
+    /// indeterminate probe). Retries stay silent while this holds; the
+    /// tick handler clears it when it announces the tray became
+    /// available, so the ready line is logged exactly once.
+    pub(crate) tray_watcher_absent_logged: bool,
     /// Set by the pipe server thread when a `--cli focus` (or a second GUI
     /// launch) asks this instance to come forward; consumed on tick.
     pub(crate) pipe_focus: Arc<AtomicBool>,

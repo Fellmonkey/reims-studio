@@ -94,18 +94,55 @@ pub(crate) fn xdg_runtime_dir(value: Option<&std::ffi::OsStr>, fallback: &Path) 
         .unwrap_or_else(|| fallback.to_path_buf())
 }
 
-/// The portable root: `$REIMS_STUDIO_PORTABLE_DIR` when set (see
-/// [`crate::constants::PORTABLE_DIR_ENV`]), otherwise the current directory.
+/// Whether `dir` looks like a portable root: a sibling `settings.toml`, or
+/// an `engines/` or `vms/` directory. `settings.toml` alone is the strongest
+/// signal (the wizard writes it on first run); `engines/` and `vms/` cover a
+/// fresh download before the wizard runs, where the executable and those
+/// directories were extracted together.
+pub(crate) fn is_portable_root(dir: &Path) -> bool {
+    dir.join("settings.toml").is_file() || dir.join("engines").is_dir() || dir.join("vms").is_dir()
+}
+
+/// The portable root, resolved in order: `$REIMS_PORTABLE_DIR` when set (see
+/// [`crate::constants::PORTABLE_DIR_ENV`], kept verbatim even when relative),
+/// else the executable's directory when it [`is_portable_root`], else the
+/// current directory. The executable-relative step matters for menu launches
+/// (a `.desktop` entry without `Path=` starts in `$HOME`, and the portable
+/// folder sits beside the executable, not in the working directory). Only
+/// the executable's own directory is probed, never its ancestors, so
+/// `cargo run` (executable under `target/debug/`) and tests are unaffected.
+/// A failed `current_exe()` skips straight to the current directory.
 pub(crate) fn portable_root() -> PathBuf {
-    std::env::var_os(crate::constants::PORTABLE_DIR_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    let env = std::env::var_os(crate::constants::PORTABLE_DIR_ENV);
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(Path::parent);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    portable_root_from(env.as_deref(), exe_dir, &cwd)
+}
+
+/// The resolution order of [`portable_root`], with the environment, the
+/// executable directory, and the current directory supplied by the caller.
+fn portable_root_from(
+    env: Option<&std::ffi::OsStr>,
+    exe_dir: Option<&Path>,
+    cwd: &Path,
+) -> PathBuf {
+    if let Some(root) = env {
+        return PathBuf::from(root);
+    }
+    if let Some(dir) = exe_dir
+        && is_portable_root(dir)
+    {
+        return dir.to_path_buf();
+    }
+    cwd.to_path_buf()
 }
 
 #[cfg(test)]
 mod tests {
     use crate::fsutil::{
-        canonical_or_self, sibling_path, stage_bytes, write_atomic, xdg_runtime_dir,
+        canonical_or_self, is_portable_root, portable_root_from, sibling_path, stage_bytes,
+        write_atomic, xdg_runtime_dir,
     };
     use std::path::Path;
 
@@ -180,5 +217,73 @@ mod tests {
             );
         }
         assert_eq!(xdg_runtime_dir(None, fallback), fallback.to_path_buf());
+    }
+
+    #[test]
+    fn is_portable_root_accepts_any_marker_combination() {
+        // Every subset of {settings.toml, engines/, vms/}: only the empty
+        // subset is not a portable root.
+        for mask in 0u8..8 {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let root = directory.path();
+            if mask & 0b001 != 0 {
+                std::fs::write(root.join("settings.toml"), "").expect("settings marker");
+            }
+            if mask & 0b010 != 0 {
+                std::fs::create_dir(root.join("engines")).expect("engines marker");
+            }
+            if mask & 0b100 != 0 {
+                std::fs::create_dir(root.join("vms")).expect("vms marker");
+            }
+            assert_eq!(
+                is_portable_root(root),
+                mask != 0,
+                "marker mask {mask:#05b} misclassified"
+            );
+        }
+        // A missing directory is not a portable root either.
+        assert!(!is_portable_root(Path::new("no-such-portable-root")));
+    }
+
+    #[test]
+    fn is_portable_root_ignores_markers_of_the_wrong_kind() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        std::fs::create_dir(root.join("settings.toml")).expect("settings dir");
+        std::fs::write(root.join("engines"), "").expect("engines file");
+        std::fs::write(root.join("vms"), "").expect("vms file");
+        assert!(!is_portable_root(root));
+    }
+
+    #[test]
+    fn portable_root_from_env_wins_then_exe_dir_then_cwd() {
+        let cwd = tempfile::tempdir().expect("cwd dir");
+        let exe_dir = tempfile::tempdir().expect("exe dir");
+        std::fs::write(exe_dir.path().join("settings.toml"), "").expect("seed portable exe dir");
+        let bare_exe_dir = tempfile::tempdir().expect("bare exe dir");
+
+        // (a) The env var wins over a portable exe dir, and is kept verbatim
+        // even when relative.
+        assert_eq!(
+            portable_root_from(
+                Some(std::ffi::OsStr::new("relative/root")),
+                Some(exe_dir.path()),
+                cwd.path()
+            ),
+            Path::new("relative/root")
+        );
+        // (b) Without the env var, a portable exe dir beats the cwd — the
+        // menu-launch case, where the cwd is $HOME.
+        assert_eq!(
+            portable_root_from(None, Some(exe_dir.path()), cwd.path()),
+            exe_dir.path()
+        );
+        // (c) A bare exe dir (e.g. target/debug under `cargo run`) and a
+        // missing exe both fall back to the cwd.
+        assert_eq!(
+            portable_root_from(None, Some(bare_exe_dir.path()), cwd.path()),
+            cwd.path()
+        );
+        assert_eq!(portable_root_from(None, None, cwd.path()), cwd.path());
     }
 }

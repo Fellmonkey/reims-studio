@@ -150,10 +150,12 @@ pub(crate) fn preflight_input(
             windowed_vms,
             hybrid_cpu: None,
             whpx_reset_partition: None,
+            xkbcommon_x11: facts.xkbcommon_x11_present,
         },
         linux: LinuxInput {
             kernel_release: facts.kernel_release.clone(),
             kvm_accessible: facts.kvm_accessible,
+            kvm_ignore_msrs: facts.kvm_ignore_msrs,
             udmabuf_accessible: facts.udmabuf_accessible,
             vm_max_map_count: facts.vm_max_map_count,
             min_ttl_ms: facts.min_ttl_ms,

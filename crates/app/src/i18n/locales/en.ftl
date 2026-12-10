@@ -296,6 +296,8 @@ finding-kernel-too-old = Linux { $version } is too old: before 7.2 a udmabuf ove
 finding-kernel-unparseable = Cannot parse the kernel release.
 finding-kernel-unknown = Kernel release is unknown.
 finding-kvm-blocker = Add the user to the kvm group and check /dev/kvm.
+finding-xkbcommon-x11-ok = libxkbcommon-x11 is present: the GUI can start.
+finding-xkbcommon-x11-blocker = libxkbcommon-x11.so.0 is missing: the GUI panics at startup before any window opens. Install libxkbcommon-x11-0 (on Debian/Ubuntu: sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = Grant read and write access to /dev/udmabuf for AMD guests.
 finding-udmabuf-group = Grant read and write access to /dev/udmabuf for AMD guests. It belongs to group { $group }.
 finding-vulkan-no-loader = No Vulkan loader found; install your GPU driver's Vulkan runtime.
@@ -708,7 +710,7 @@ act-clipboard-files-applied-log =
         [one] { $count } file in { $path }
         *[other] { $count } files in { $path }
     })
-act-clipboard-files-staged = Guest files saved to { $path } (files can be placed on the host clipboard only on Windows)
+act-clipboard-files-staged = Guest files saved to { $path }
 act-clipboard-image-applied-log = Guest clipboard image applied to the host clipboard
 act-clipboard-image-not-applied = Guest image could not be placed on the host clipboard
 act-clipboard-image-staged = Guest image saved to { $path } (placing images on the host clipboard is unavailable here)
@@ -897,6 +899,7 @@ act-cancelling-update = Cancelling the update download...
 act-window-minimized-log = window close requested; minimized to the system tray instead of exiting
 act-tray-minimize-on = Closing the window will minimize to the tray.
 act-tray-minimize-off = Closing the window will quit the launcher.
+act-settings-tray-unavailable-hint = No tray host detected on this desktop; minimize-to-tray needs a StatusNotifier host (e.g. a panel tray plugin or GNOME AppIndicator extension).
 act-tray-not-saved = Tray setting not saved: { $error }
 act-creating-vm = Creating VM
 act-writing-vm = Writing { $name } and its OpenCore image
@@ -1147,6 +1150,9 @@ act-boot-catalog-loaded = Local engine catalog loaded.
 act-boot-no-catalog = No local catalog yet. Choose an engine to download it.
 act-boot-language-log = language: { $tag } (system: { $system })
 act-boot-pipe-unavailable-log = single-instance pipe unavailable: handoff channel not bound (commands still run direct)
+act-boot-tray-watcher-absent-log = No system tray host found (StatusNotifierWatcher absent): the tray icon stays hidden until one appears (e.g. GNOME AppIndicator extension). Closing the window will not minimize to tray.
+act-boot-tray-unverified-log = System tray host could not be verified at startup; retrying in the background.
+act-boot-tray-ready-log = System tray host appeared; tray icon is now available.
 
 # --- Progress detail ---
 

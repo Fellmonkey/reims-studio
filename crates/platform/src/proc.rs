@@ -62,8 +62,13 @@ pub fn run_bounded_output(
     use std::time::Instant;
 
     let mut command = Command::new(program);
+    // Strip the clip-tool daemonize vars (see `run_bounded`): a leaked
+    // launcher env must not turn a spawned helper into an undying
+    // daemon; harmless for the non-clip probes this runner serves.
     command
         .args(args)
+        .env_remove("REIMS_CLIP_TOOL_DAEMON")
+        .env_remove("REIMS_CLIP_TOOL_READY")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -158,8 +163,14 @@ pub(crate) fn run_bounded(
     use std::time::Instant;
 
     let deadline = Instant::now() + timeout;
+    // Strip the clip-tool daemonize vars so a leaked launcher env
+    // cannot turn a spawned helper into an undying daemon (the helper
+    // sets them only on its own serving child; its nonce protocol is
+    // defense in depth on top of this strip).
     let mut child = Command::new(tool)
         .args(args)
+        .env_remove("REIMS_CLIP_TOOL_DAEMON")
+        .env_remove("REIMS_CLIP_TOOL_READY")
         .stdin(if payload.is_some() {
             Stdio::piped()
         } else {

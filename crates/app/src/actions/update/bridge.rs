@@ -255,9 +255,10 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     // Only a successful OS-clipboard write may mark the
                     // payload consumed; a failed write is retried on the
                     // next poll instead of acked away. Off Windows the
-                    // platform write may be unavailable (no wl-copy/xclip
-                    // on Linux), so there the staged folder IS the
-                    // delivery and the payload is still marked consumed.
+                    // platform write may be unavailable (neither the
+                    // bundled helper nor a system clipboard tool on Linux),
+                    // so there the staged folder IS the delivery and the
+                    // payload is still marked consumed.
                     if applied || !cfg!(windows) {
                         studio.bridge.clipboard_applied_id = id;
                     }
@@ -286,8 +287,9 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                 crate::GuestTypedClipboard::Image { id, dir, applied } => {
                     // Same contract as Files above: the staged `image.png`
                     // IS the delivery when the platform write is unavailable
-                    // (no wl-copy/xclip on Linux), so the payload may be
-                    // marked consumed off Windows. On Windows a failed write
+                    // (neither the bundled helper nor a system clipboard
+                    // tool on Linux), so the payload may be marked consumed
+                    // off Windows. On Windows a failed write
                     // keeps the payload for the next poll instead of acking
                     // the staged file away.
                     if applied || !cfg!(windows) {

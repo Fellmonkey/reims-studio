@@ -296,6 +296,8 @@ finding-kernel-too-old = Linux { $version } ist zu alt: In Versionen vor 7.2 wir
 finding-kernel-unparseable = Die Version des Betriebssystemkerns kann nicht gelesen werden.
 finding-kernel-unknown = Die Version des Betriebssystemkerns ist unbekannt.
 finding-kvm-blocker = Fügen Sie den Benutzer zur kvm-Gruppe hinzu und prüfen Sie /dev/kvm.
+finding-xkbcommon-x11-ok = libxkbcommon-x11 ist vorhanden: die GUI kann starten.
+finding-xkbcommon-x11-blocker = libxkbcommon-x11.so.0 fehlt: die GUI stürzt beim Start vor jedem Fenster ab. Installieren Sie libxkbcommon-x11-0 (unter Debian/Ubuntu: sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = Gewähren Sie Lese- und Schreibzugriff auf /dev/udmabuf für AMD-Gäste.
 finding-udmabuf-group = Gewähren Sie Lese- und Schreibzugriff auf /dev/udmabuf für AMD-Gäste. Der Benutzer gehört zur Gruppe { $group }.
 finding-vulkan-no-loader = Kein Vulkan-Ladeprogramm gefunden; installieren Sie die Vulkan-Laufzeitumgebung für den Treiber Ihrer GPU.
@@ -712,7 +714,7 @@ act-clipboard-files-applied-log =
         [one] { $count } Datei in { $path }
         *[other] { $count } Dateien in { $path }
     })
-act-clipboard-files-staged = Dateien des Gasts gespeichert unter { $path } (Dateien in die Zwischenablage des Wirtsystems zu kopieren ist nur unter Windows möglich)
+act-clipboard-files-staged = Dateien des Gasts gespeichert unter { $path }
 act-clipboard-image-applied-log = Das Bild aus der Zwischenablage des Gasts wurde in die Zwischenablage des Wirtsystems übernommen
 act-clipboard-image-not-applied = Das Bild des Gasts konnte nicht in die Zwischenablage des Wirtsystems übernommen werden
 act-clipboard-image-staged = Gastbild gespeichert unter { $path } (Bilder können hier nicht in die Zwischenablage des Wirtsystems übernommen werden)
@@ -901,6 +903,7 @@ act-cancelling-update = Das Herunterladen der Aktualisierung wird abgebrochen…
 act-window-minimized-log = Schließen des Fensters angefordert; in den Infobereich minimiert statt beendet
 act-tray-minimize-on = Das Schließen des Fensters minimiert in den Infobereich.
 act-tray-minimize-off = Das Schließen des Fensters beendet das Programm.
+act-settings-tray-unavailable-hint = Auf diesem Desktop wurde kein Tray-Host erkannt; Minimieren in den Infobereich braucht einen StatusNotifier-Host (z. B. ein Panel-Tray-Plugin oder die GNOME-Erweiterung AppIndicator).
 act-tray-not-saved = Die Einstellung für den Infobereich wurde nicht gespeichert: { $error }
 act-creating-vm = VM wird erstellt
 act-writing-vm = Schreiben von { $name } und dem zugehörigen OpenCore-Abbild
@@ -1163,6 +1166,9 @@ act-boot-catalog-loaded = Lokaler Engine-Katalog geladen.
 act-boot-no-catalog = Noch kein lokaler Katalog. Wählen Sie eine Engine aus, um sie herunterzuladen.
 act-boot-language-log = Sprache: { $tag } (System: { $system })
 act-boot-pipe-unavailable-log = Einzelinstanz-Pipe nicht verfügbar: Übergabekanal nicht gebunden (Befehle werden weiterhin direkt ausgeführt)
+act-boot-tray-watcher-absent-log = Kein System-Tray-Host gefunden (StatusNotifierWatcher fehlt): Das Tray-Symbol bleibt ausgeblendet, bis eines erscheint (z. B. die GNOME-Erweiterung AppIndicator). Das Schließen des Fensters minimiert dann nicht in den Infobereich.
+act-boot-tray-unverified-log = System-Tray-Host konnte beim Start nicht überprüft werden; wird im Hintergrund erneut versucht.
+act-boot-tray-ready-log = Der System-Tray-Host ist erschienen; das Tray-Symbol ist jetzt verfügbar.
 
 # --- Progress detail ---
 

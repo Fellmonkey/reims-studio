@@ -176,6 +176,59 @@ pub(super) fn linux_virtualization_enabled() -> Option<bool> {
     parse_cpu_flags(&info)
 }
 
+/// Parses the `kvm.ignore_msrs` sysfs parameter. The kernel renders a
+/// boolean module parameter as `Y`/`N`; `1`/`0` are accepted too, and
+/// anything else (empty, garbage) stays unknown rather than guessed.
+pub(super) fn parse_ignore_msrs(text: &str) -> Option<bool> {
+    match text.trim() {
+        "Y" | "y" | "1" => Some(true),
+        "N" | "n" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Reads `/sys/module/kvm/parameters/ignore_msrs`; `None` when the kvm
+/// module is not loaded or the parameter cannot be read.
+pub(super) fn linux_kvm_ignore_msrs() -> Option<bool> {
+    let text = std::fs::read_to_string(super::KVM_IGNORE_MSRS_FILE).ok()?;
+    parse_ignore_msrs(&text)
+}
+
+/// The soname winit's `xkbcommon-dl` dlopens during GUI initialisation.
+/// The exact `.so.0` name matters: the base `libxkbcommon.so.0` does not
+/// satisfy it, and on a clean Xubuntu 24.04 the `-x11` package is absent by
+/// default, so the GUI panics (`Library libxkbcommon-x11.so could not be
+/// loaded`) before any window opens.
+pub(super) const XKBCOMMON_X11_SONAME: &str = "libxkbcommon-x11.so.0";
+
+/// Whether the soname exists as a file in any of `dirs`. Pure over the
+/// directory list so the candidate search is table-tested without touching
+/// the host's library directories. `is_file` follows symlinks (the `.so.0`
+/// entry is normally a symlink to the versioned library) and rejects a
+/// directory that happens to carry the soname.
+fn xkbcommon_x11_present_in(dirs: &[&Path]) -> bool {
+    dirs.iter()
+        .any(|dir| dir.join(XKBCOMMON_X11_SONAME).is_file())
+}
+
+/// Whether `libxkbcommon-x11.so.0` is installed where the dynamic loader
+/// finds it. File existence over the multiarch library dirs, the same
+/// style as the Vulkan loader probe (`host_facts::vulkan`): Debian/Ubuntu
+/// put the library in `lib/<triplet>/`, which dlopen finds but a bare
+/// `/usr/lib` check misses; Fedora/RHEL use `lib64`, Arch the merged
+/// `/usr/lib`.
+pub(super) fn linux_xkbcommon_x11_present() -> bool {
+    xkbcommon_x11_present_in(&[
+        Path::new("/usr/lib/x86_64-linux-gnu"),
+        Path::new("/usr/lib/aarch64-linux-gnu"),
+        Path::new("/lib/x86_64-linux-gnu"),
+        Path::new("/lib/aarch64-linux-gnu"),
+        Path::new("/usr/lib64"),
+        Path::new("/usr/lib"),
+        Path::new("/lib"),
+    ])
+}
+
 /// Reads the current desktop resolution on Linux.
 ///
 /// The platform monitor enumeration comes first: on Wayland `xrandr` has
@@ -237,6 +290,7 @@ fn parse_xrandr_current(output: &str) -> Option<(u32, u32)> {
 mod tests {
     use crate::host_facts::linux::parse_cpu_counts;
     use crate::host_facts::linux::parse_cpu_flags;
+    use crate::host_facts::linux::parse_ignore_msrs;
     use crate::host_facts::linux::parse_mounts;
     use crate::host_facts::linux::parse_xdpyinfo_depth;
     use crate::host_facts::linux::parse_xrandr_current;
@@ -423,5 +477,49 @@ screen #0:
         assert_eq!(parse_cpu_flags("Features\t: fp asimd\n"), None);
         assert_eq!(parse_cpu_flags(""), None);
         assert_eq!(parse_cpu_flags("processor\t: 0\n"), None);
+    }
+
+    #[test]
+    fn ignore_msrs_parses_kernel_bool_spellings_and_rejects_the_rest() {
+        for text in ["Y", "y", "1", "Y\n", " 1 \n"] {
+            assert_eq!(parse_ignore_msrs(text), Some(true), "{text:?}");
+        }
+        for text in ["N", "n", "0", "N\n", " 0\n"] {
+            assert_eq!(parse_ignore_msrs(text), Some(false), "{text:?}");
+        }
+        // Only the exact kernel spellings count: empty input, words and
+        // other digits stay unknown instead of becoming a guess.
+        for text in ["", " \n", "garbage", "yes", "no", "2", "Y N"] {
+            assert_eq!(parse_ignore_msrs(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn xkbcommon_x11_probe_searches_candidate_dirs_for_the_exact_soname() {
+        use crate::host_facts::linux::XKBCOMMON_X11_SONAME;
+        use crate::host_facts::linux::xkbcommon_x11_present_in;
+
+        // No candidate dirs at all: absent, not a guess.
+        assert!(!xkbcommon_x11_present_in(&[]));
+
+        let present = tempfile::tempdir().expect("present dir");
+        let absent = tempfile::tempdir().expect("absent dir");
+        // A later candidate still counts, an earlier empty one does not veto.
+        assert!(!xkbcommon_x11_present_in(&[absent.path()]));
+        assert!(!xkbcommon_x11_present_in(&[absent.path(), present.path()]));
+
+        // The base library without the `-x11` suffix is not the soname
+        // xkbcommon-dl loads.
+        std::fs::write(present.path().join("libxkbcommon.so.0"), b"").expect("base lib");
+        assert!(!xkbcommon_x11_present_in(&[present.path()]));
+
+        std::fs::write(present.path().join(XKBCOMMON_X11_SONAME), b"").expect("x11 lib");
+        assert!(xkbcommon_x11_present_in(&[present.path()]));
+        assert!(xkbcommon_x11_present_in(&[absent.path(), present.path()]));
+
+        // A directory carrying the soname is not a loadable library file.
+        let dir_only = tempfile::tempdir().expect("dir-only dir");
+        std::fs::create_dir(dir_only.path().join(XKBCOMMON_X11_SONAME)).expect("soname dir");
+        assert!(!xkbcommon_x11_present_in(&[dir_only.path()]));
     }
 }

@@ -308,6 +308,8 @@ finding-kernel-too-old = Linux { $version } قديم جدًا: في الإصدا
 finding-kernel-unparseable = لا يمكن تفسير إصدار النواة.
 finding-kernel-unknown = إصدار النواة مجهول.
 finding-kvm-blocker = أضف المستخدم إلى مجموعة kvm وتحقق من /dev/kvm.
+finding-xkbcommon-x11-ok = libxkbcommon-x11 موجود: يمكن بدء الواجهة الرسومية.
+finding-xkbcommon-x11-blocker = libxkbcommon-x11.so.0 مفقود: تنهار الواجهة الرسومية عند بدء التشغيل قبل أي نافذة. ثبّت libxkbcommon-x11-0 (على Debian/Ubuntu: sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = امنح حق القراءة والكتابة في /dev/udmabuf لضيوف AMD.
 finding-udmabuf-group = امنح حق القراءة والكتابة في /dev/udmabuf لضيوف AMD. وينتمي المستخدم إلى مجموعة { $group }.
 finding-vulkan-no-loader = لم يتم العثور على برنامج تحميل Vulkan؛ ثبّت بيئة تشغيل Vulkan لبرنامج تشغيل وحدة GPU الخاصة بك.
@@ -784,7 +786,7 @@ act-clipboard-files-applied-log =
         [many] { $count } ملفًا في { $path }
         *[other] { $count } ملف في { $path }
     })
-act-clipboard-files-staged = تم حفظ ملفات الضيف في { $path } (نسخ الملفات إلى حافظة المضيف ممكن فقط في Windows)
+act-clipboard-files-staged = تم حفظ ملفات الضيف في { $path }
 act-clipboard-image-applied-log = نُسخت صورة حافظة الضيف إلى حافظة المضيف
 act-clipboard-image-not-applied = تعذّر نسخ صورة الضيف إلى حافظة المضيف
 act-clipboard-image-staged = تم حفظ صورة الضيف في { $path } (نسخ الصور إلى حافظة المضيف غير متاح هنا)
@@ -973,6 +975,7 @@ act-cancelling-update = جارٍ إلغاء تنزيل التحديث…
 act-window-minimized-log = طُلب إغلاق النافذة؛ صُغّرت إلى منطقة الإعلامات بدل الخروج
 act-tray-minimize-on = سيؤدي إغلاق النافذة إلى تصغيرها إلى منطقة الإعلامات.
 act-tray-minimize-off = سيؤدي إغلاق النافذة إلى إغلاق البرنامج.
+act-settings-tray-unavailable-hint = لم يُكتشف مضيف درج على سطح المكتب هذا؛ يحتاج التصغير إلى الدرج إلى مضيف StatusNotifier (مثل إضافة درج اللوحة أو إضافة GNOME AppIndicator).
 act-tray-not-saved = لم يُحفظ إعداد منطقة الإعلامات: { $error }
 act-creating-vm = جارٍ إنشاء الجهاز الظاهري
 act-writing-vm = جارٍ كتابة { $name } وصورة OpenCore المرتبطة
@@ -1253,6 +1256,9 @@ act-boot-catalog-loaded = حُمّل كتالوج المحركات المحلي.
 act-boot-no-catalog = لا يوجد كتالوج محلي بعد. اختر محركًا للتنزيل.
 act-boot-language-log = اللغة: { $tag } (النظام: { $system })
 act-boot-pipe-unavailable-log = أنبوب النسخة المفردة غير متاح: قناة التسليم غير مرتبطة (تستمر الأوامر في العمل مباشرة)
+act-boot-tray-watcher-absent-log = لم يُعثر على مضيف منطقة إعلامات النظام (StatusNotifierWatcher غائب): ستبقى أيقونة الدرج مخفية حتى يظهر مضيف (مثل إضافة GNOME AppIndicator). إغلاق النافذة لن يصغّرها إلى منطقة الإعلامات.
+act-boot-tray-unverified-log = تعذّر التحقق من مضيف منطقة إعلامات النظام عند بدء التشغيل؛ جارٍ المحاولة مجددًا في الخلفية.
+act-boot-tray-ready-log = ظهر مضيف منطقة إعلامات النظام؛ أصبحت أيقونة الدرج متاحة الآن.
 
 # --- Progress detail ---
 

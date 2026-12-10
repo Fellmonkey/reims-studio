@@ -123,7 +123,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked --target ${{ matrix.target }} \
-            -p reims-studio -p vk-gpu-select
+            -p reims-studio -p vk-gpu-select \
+            ${{ matrix.suffix == 'linux-x64' && '-p reims-clip-tool' || '' }}
           mkdir -p dist
           binary="target/${{ matrix.target }}/release/reims-studio"
           suffix="${{ matrix.suffix }}"
@@ -141,6 +142,10 @@ jobs:
           else
             cp "target/${{ matrix.target }}/release/libvk_gpu_select.so" dist/VkLayer_reims_gpu_select.so
             cp crates/vk-gpu-select/VkLayer_reims_gpu_select_linux.json dist/VkLayer_reims_gpu_select.json
+            # Bundled clipboard helper: the platform resolver looks it up as
+            # exe_dir/reims-clip-tool, so the name and tarball-root placement
+            # (via `cp dist/*` at packaging) are part of the contract.
+            cp "target/${{ matrix.target }}/release/reims-clip-tool" dist/reims-clip-tool
           fi
 
       # The Linux launcher ships as a tar.gz so the executable bit survives the
@@ -153,7 +158,7 @@ jobs:
           set -euo pipefail
           staging="$(mktemp -d)"
           cp dist/* "$staging/"
-          chmod +x "$staging/reims-studio-linux-x64"
+          chmod +x "$staging/reims-studio-linux-x64" "$staging/reims-clip-tool"
           cp crates/app/assets/reims-studio.desktop "$staging/"
           # Apache-2.0 section 4: the license and notice travel inside the
           # archive, not as loose assets on the release page.

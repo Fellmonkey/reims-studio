@@ -359,6 +359,13 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         if !studio.tray.available {
             studio.tray.available = crate::tray::init_tray(&tray_model);
             studio.tray.init_retry_ticks = 20;
+            // Retries stay silent (boot already explained an absent or
+            // unverified host once); only the unavailable-to-available
+            // transition is announced, exactly once.
+            if studio.tray.available && studio.tray.tray_watcher_absent_logged {
+                studio.tray.tray_watcher_absent_logged = false;
+                studio.push_log(studio.locale.tr("act-boot-tray-ready-log"));
+            }
         }
         if studio.tray.available {
             let signature = crate::tray::tray_menu_signature(&tray_model);

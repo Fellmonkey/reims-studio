@@ -167,11 +167,58 @@ pub(crate) fn message_for_tray_event(studio: &Studio, event: TrayEvent) -> Optio
     }
 }
 
+/// How one tray-init attempt ended. The Linux backend probes for a
+/// `StatusNotifierWatcher` before spawning, so its outcomes distinguish
+/// "no tray host on this desktop" from "could not tell"; the other
+/// platforms have no probe and only report ready/not-ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayInit {
+    /// A tray host was confirmed (Linux) or the icon was created: the
+    /// tray icon is running.
+    Ready,
+    /// Linux only: the probe answered that no `StatusNotifierWatcher`
+    /// has an owner, so no tray service was spawned at all — the icon
+    /// can never appear until a watcher/host shows up.
+    #[cfg(any(target_os = "linux", test))]
+    NoWatcher,
+    /// The host could not be confirmed: the probe was indeterminate, or
+    /// the spawn failed after a positive probe. A spawn that succeeded
+    /// on the indeterminate-probe fallback keeps the service alive
+    /// (`running: true`) without proving the icon is registered.
+    Indeterminate {
+        /// Whether a tray service/icon is running after the attempt.
+        running: bool,
+    },
+}
+
+impl TrayInit {
+    /// Whether a tray icon is running after the attempt: the boolean
+    /// the pre-diagnostics callers used.
+    pub(crate) fn available(self) -> bool {
+        match self {
+            Self::Ready => true,
+            #[cfg(any(target_os = "linux", test))]
+            Self::NoWatcher => false,
+            Self::Indeterminate { running } => running,
+        }
+    }
+}
+
 /// Creates the platform tray icon with `items` as its menu. Returns
-/// `false` (silently) when the platform, the icon render or the desktop
+/// `false` when the platform, the icon render or the desktop
 /// integration is unavailable; the launcher then simply has no tray.
+/// Boot diagnostics that must distinguish *why* use
+/// [`init_tray_status`] instead.
 pub(crate) fn init_tray(items: &[TrayItem]) -> bool {
     platform::init(items)
+}
+
+/// Creates the platform tray icon like [`init_tray`], reporting how the
+/// attempt ended so the caller can explain a missing tray (Linux:
+/// watcher absent versus probe indeterminate) instead of failing
+/// silently.
+pub(crate) fn init_tray_status(items: &[TrayItem]) -> TrayInit {
+    platform::init_status(items)
 }
 
 /// Replaces the tray menu with `items` (a no-op without a tray).
@@ -198,6 +245,20 @@ fn parse_name_has_owner(text: &str) -> Option<bool> {
         "(true,)" => Some(true),
         "(false,)" => Some(false),
         _ => None,
+    }
+}
+
+/// Maps the Linux watcher probe plus the spawn result to a [`TrayInit`]:
+/// a confirmed watcher with a successful spawn is ready, a confirmed
+/// absence wins over everything (nothing was spawned), and every other
+/// combination is indeterminate — carrying whether the service is
+/// nevertheless running.
+#[cfg(any(target_os = "linux", test))]
+fn tray_init_outcome(probe: Option<bool>, spawn_ok: bool) -> TrayInit {
+    match probe {
+        Some(false) => TrayInit::NoWatcher,
+        Some(true) if spawn_ok => TrayInit::Ready,
+        _ => TrayInit::Indeterminate { running: spawn_ok },
     }
 }
 
@@ -239,7 +300,7 @@ mod platform {
 
     use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-    use super::{TRAY_ICON_SIZE, TrayEvent, TrayItem, tray_icon_rgba};
+    use super::{TRAY_ICON_SIZE, TrayEvent, TrayInit, TrayItem, tray_icon_rgba};
 
     /// Menu id of the Open item.
     const ID_OPEN: &str = "reims-tray-open";
@@ -278,7 +339,7 @@ mod platform {
 
     /// Creates the tray icon; `false` when the icon render or the shell
     /// tray is unavailable.
-    pub(super) fn init(items: &[TrayItem]) -> bool {
+    fn init_inner(items: &[TrayItem]) -> bool {
         TRAY.with(|slot| {
             let mut slot = slot.borrow_mut();
             if slot.is_some() {
@@ -312,6 +373,22 @@ mod platform {
                 Err(_) => false,
             }
         })
+    }
+
+    /// Creates the tray icon, reporting only the boolean outcome: there
+    /// is no host probe on Windows.
+    pub(super) fn init(items: &[TrayItem]) -> bool {
+        init_status(items).available()
+    }
+
+    /// [`init_inner`] as a [`TrayInit`]: ready when the icon was created,
+    /// indeterminate (and not running) otherwise.
+    pub(super) fn init_status(items: &[TrayItem]) -> TrayInit {
+        if init_inner(items) {
+            TrayInit::Ready
+        } else {
+            TrayInit::Indeterminate { running: false }
+        }
     }
 
     /// Replaces the tray menu with a fresh muda menu for `items`.
@@ -375,7 +452,10 @@ mod platform {
 
     use ksni::blocking::TrayMethods as _;
 
-    use super::{TRAY_ICON_SIZE, TrayEvent, TrayItem, parse_name_has_owner, tray_icon_rgba};
+    use super::{
+        TRAY_ICON_SIZE, TrayEvent, TrayInit, TrayItem, parse_name_has_owner, tray_icon_rgba,
+        tray_init_outcome,
+    };
 
     /// Live ksni state: the service handle plus the event receiver the
     /// menu callbacks send into.
@@ -473,13 +553,15 @@ mod platform {
         }
     }
 
-    /// Creates the tray item; `false` when no session bus or
-    /// StatusNotifier host answers.
-    pub(super) fn init(items: &[TrayItem]) -> bool {
+    /// Creates the tray item, reporting the probe outcome: ready when a
+    /// watcher was confirmed and the spawn landed, [`TrayInit::NoWatcher`]
+    /// when the probe proved none exists (nothing spawned), and
+    /// indeterminate for the soft-wait fallback or a failed spawn.
+    fn init_inner(items: &[TrayItem]) -> TrayInit {
         STATE.with(|slot| {
             let mut slot = slot.borrow_mut();
             if slot.is_some() {
-                return true;
+                return TrayInit::Ready;
             }
             // Probe for a StatusNotifierWatcher (absent on a stock GNOME
             // session): with one present, `assume_sni_available(false)`
@@ -488,27 +570,16 @@ mod platform {
             // handler's retry re-probes when a watcher/extension appears.
             // An indeterminate probe (gdbus missing/timed out/unparsable)
             // keeps the old soft-wait fallback.
-            let has_watcher = crate::output::run_bounded(
-                "gdbus",
-                &[
-                    "call",
-                    "--timeout",
-                    "2",
-                    "--session",
-                    "--dest",
-                    "org.freedesktop.DBus",
-                    "--object-path",
-                    "/org/freedesktop/DBus",
-                    "--method",
-                    "org.freedesktop.DBus.NameHasOwner",
-                    "org.kde.StatusNotifierWatcher",
-                ],
-                std::time::Duration::from_secs(3),
+            let has_watcher = crate::output::run_gdbus(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.NameHasOwner",
+                &["org.kde.StatusNotifierWatcher"],
             )
-            .and_then(|output| parse_name_has_owner(&String::from_utf8_lossy(&output.stdout)));
+            .and_then(|text| parse_name_has_owner(&text));
             let assume_sni_available = match has_watcher {
                 Some(true) => false,
-                Some(false) => return false,
+                Some(false) => return TrayInit::NoWatcher,
                 None => true,
             };
             let (sender, events) = channel();
@@ -523,11 +594,22 @@ mod platform {
             match tray.assume_sni_available(assume_sni_available).spawn() {
                 Ok(handle) => {
                     *slot = Some(State { handle, events });
-                    true
+                    tray_init_outcome(has_watcher, true)
                 }
-                Err(_) => false,
+                Err(_) => tray_init_outcome(has_watcher, false),
             }
         })
+    }
+
+    /// Creates the tray item; `false` when no session bus or
+    /// StatusNotifier host answers (see [`init_inner`] for the split).
+    pub(super) fn init(items: &[TrayItem]) -> bool {
+        init_status(items).available()
+    }
+
+    /// Creates the tray item, reporting the probe outcome.
+    pub(super) fn init_status(items: &[TrayItem]) -> TrayInit {
+        init_inner(items)
     }
 
     /// Pushes the new menu model into the running ksni service.
@@ -564,11 +646,17 @@ mod platform {
 /// Stub backend for platforms without a tray implementation.
 #[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
-    use super::{TrayEvent, TrayItem};
+    use super::{TrayEvent, TrayInit, TrayItem};
 
     /// No tray on this platform.
     pub(super) fn init(_items: &[TrayItem]) -> bool {
-        false
+        init_status(_items).available()
+    }
+
+    /// No tray on this platform: never ready, never confirmed absent —
+    /// indeterminate and not running, like a failed Windows init.
+    pub(super) fn init_status(_items: &[TrayItem]) -> TrayInit {
+        TrayInit::Indeterminate { running: false }
     }
 
     /// No tray to rebuild.
@@ -600,10 +688,12 @@ mod tests {
     use crate::test_support::{suspended_info, test_studio};
     use crate::tray::TRAY_ICON_SIZE;
     use crate::tray::TrayEvent;
+    use crate::tray::TrayInit;
     use crate::tray::TrayItem;
     use crate::tray::message_for_tray_event;
     use crate::tray::parse_name_has_owner;
     use crate::tray::tray_icon_rgba;
+    use crate::tray::tray_init_outcome;
     use crate::tray::tray_menu_model;
     use crate::tray::tray_menu_signature;
 
@@ -783,6 +873,34 @@ mod tests {
         assert_eq!(parse_name_has_owner("(true,)\n"), Some(true));
         assert_eq!(parse_name_has_owner("garbage"), None);
         assert_eq!(parse_name_has_owner(""), None);
+    }
+
+    /// The Linux outcome table: confirmed watcher + spawn is ready, a
+    /// confirmed absence spawns nothing and wins over the spawn flag,
+    /// and every indeterminate probe keeps the spawn result as its
+    /// running state.
+    #[test]
+    fn tray_init_outcome_maps_probe_and_spawn_results() {
+        assert_eq!(tray_init_outcome(Some(true), true), TrayInit::Ready);
+        assert_eq!(
+            tray_init_outcome(Some(true), false),
+            TrayInit::Indeterminate { running: false }
+        );
+        assert_eq!(tray_init_outcome(Some(false), false), TrayInit::NoWatcher);
+        assert_eq!(tray_init_outcome(Some(false), true), TrayInit::NoWatcher);
+        assert_eq!(
+            tray_init_outcome(None, true),
+            TrayInit::Indeterminate { running: true }
+        );
+        assert_eq!(
+            tray_init_outcome(None, false),
+            TrayInit::Indeterminate { running: false }
+        );
+
+        assert!(TrayInit::Ready.available());
+        assert!(TrayInit::Indeterminate { running: true }.available());
+        assert!(!TrayInit::NoWatcher.available());
+        assert!(!TrayInit::Indeterminate { running: false }.available());
     }
 
     #[cfg(any(windows, target_os = "linux"))]

@@ -180,7 +180,10 @@ fn copy_dir_recursive(source: &Path, dest: &Path) -> Result<(), String> {
 /// Best-effort staging of the release tarball's non-binary payload next to
 /// the executable (the portable root): the `.desktop` entry, the layer
 /// `.so`/`.json` pair (`VkLayer_reims_gpu_select.so`/`.json` in
-/// `release-app.yml`) sitting at the archive root, and the `icons/`
+/// `release-app.yml`), the bundled `reims-clip-tool` helper (extensionless
+/// executable at the archive root — the platform clipboard resolver looks
+/// it up as `exe_dir/reims-clip-tool`, so an update that skipped it would
+/// leave clipboard on the system-tool fallback forever), and the `icons/`
 /// directory copied recursively.
 ///
 /// All items are optional: an archive carrying only the binary must still
@@ -203,8 +206,22 @@ fn stage_linux_extras(source_root: &Path, portable_root: &Path) {
             };
             let is_desktop_entry = name.ends_with(".desktop");
             let is_layer_artifact = name.ends_with(".so") || name.ends_with(".json");
-            if is_desktop_entry || is_layer_artifact {
-                let _ = std::fs::copy(&path, portable_root.join(name));
+            let is_clip_tool = name == "reims-clip-tool";
+            if is_desktop_entry || is_layer_artifact || is_clip_tool {
+                let staged = portable_root.join(name);
+                if std::fs::copy(&path, &staged).is_ok() && is_clip_tool {
+                    // The helper must be executable where it lands; a plain
+                    // copy preserves mode on Unix already, this is belt for
+                    // sources extracted onto filesystems that dropped it.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &staged,
+                            std::fs::Permissions::from_mode(0o755),
+                        );
+                    }
+                }
             }
         }
     }
@@ -321,6 +338,7 @@ mod tests {
         .expect("layer library");
         std::fs::write(archive_dir.join("VkLayer_reims_gpu_select.json"), b"{}")
             .expect("layer manifest");
+        std::fs::write(archive_dir.join("reims-clip-tool"), b"fake clip tool").expect("clip tool");
         let icons_dir = archive_dir.join("icons");
         std::fs::create_dir_all(icons_dir.join("hicolor")).expect("icons dir");
         std::fs::write(icons_dir.join("reims-studio.png"), b"fake png").expect("png icon");
@@ -388,6 +406,15 @@ mod tests {
             .expect("staged nested icon file"),
             b"fake theme"
         );
+        assert_eq!(
+            std::fs::read(install_dir.join("reims-clip-tool")).expect("staged clip tool"),
+            b"fake clip tool"
+        );
+        let clip_mode = std::fs::metadata(install_dir.join("reims-clip-tool"))
+            .expect("staged clip tool meta")
+            .permissions()
+            .mode();
+        assert_ne!(clip_mode & 0o111, 0, "staged clip tool is executable");
         assert!(
             !install_dir.join("SHA256SUMS").exists(),
             "checksum files are not staged"

@@ -296,6 +296,8 @@ finding-kernel-too-old = Linux { $version } est trop ancien : dans les versions 
 finding-kernel-unparseable = Impossible d'interpréter la version du noyau.
 finding-kernel-unknown = Version du noyau inconnue.
 finding-kvm-blocker = Ajoutez l'utilisateur au groupe kvm et vérifiez /dev/kvm.
+finding-xkbcommon-x11-ok = libxkbcommon-x11 est présent : l'interface graphique peut démarrer.
+finding-xkbcommon-x11-blocker = libxkbcommon-x11.so.0 est manquant : l'interface graphique plante au démarrage avant toute fenêtre. Installez libxkbcommon-x11-0 (sur Debian/Ubuntu : sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = Donnez un accès en lecture et écriture à /dev/udmabuf pour les invités AMD.
 finding-udmabuf-group = Donnez un accès en lecture et écriture à /dev/udmabuf pour les invités AMD. Il appartient au groupe { $group }.
 finding-vulkan-no-loader = Aucun chargeur Vulkan trouvé ; installez l'environnement d'exécution Vulkan pour le pilote de votre GPU.
@@ -712,7 +714,7 @@ act-clipboard-files-applied-log =
         [one] { $count } fichier dans { $path }
         *[other] { $count } fichiers dans { $path }
     })
-act-clipboard-files-staged = Fichiers de l'invité enregistrés dans { $path } (la copie de fichiers dans le presse-papiers de l'hôte n'est possible que sous Windows)
+act-clipboard-files-staged = Fichiers de l'invité enregistrés dans { $path }
 act-clipboard-image-applied-log = Image du presse-papiers de l'invité copiée dans le presse-papiers de l'hôte
 act-clipboard-image-not-applied = Impossible de copier l'image de l'invité dans le presse-papiers de l'hôte
 act-clipboard-image-staged = Image de l'invité enregistrée dans { $path } (la copie d'images dans le presse-papiers de l'hôte n'est pas disponible ici)
@@ -901,6 +903,7 @@ act-cancelling-update = Annulation du téléchargement de la mise à jour…
 act-window-minimized-log = fermeture de fenêtre demandée ; réduit dans la zone de notification au lieu de quitter
 act-tray-minimize-on = La fenêtre se réduira dans la zone de notification à la fermeture.
 act-tray-minimize-off = La fermeture de la fenêtre quittera le lanceur.
+act-settings-tray-unavailable-hint = Aucun hôte de tray détecté sur ce bureau ; la réduction dans la zone de notification nécessite un hôte StatusNotifier (par ex. un plugin de tray du panneau ou l'extension GNOME AppIndicator).
 act-tray-not-saved = Le réglage de la zone de notification n'a pas été enregistré : { $error }
 act-creating-vm = Création de la VM
 act-writing-vm = Écriture de { $name } et de son image OpenCore
@@ -1163,6 +1166,9 @@ act-boot-catalog-loaded = Catalogue local de moteurs chargé.
 act-boot-no-catalog = Aucun catalogue local pour l'instant. Choisissez un moteur à télécharger.
 act-boot-language-log = langue : { $tag } (système : { $system })
 act-boot-pipe-unavailable-log = pipe mono-instance indisponible : canal de transfert non lié (les commandes s'exécutent toujours directement)
+act-boot-tray-watcher-absent-log = Aucun hôte de zone de notification système trouvé (StatusNotifierWatcher absent) : l'icône restera masquée jusqu'à l'apparition d'un hôte (par ex. l'extension GNOME AppIndicator). La fermeture de la fenêtre ne réduira pas dans la zone de notification.
+act-boot-tray-unverified-log = Impossible de vérifier l'hôte de zone de notification système au démarrage ; nouvel essai en arrière-plan.
+act-boot-tray-ready-log = L'hôte de zone de notification système est apparu ; l'icône est maintenant disponible.
 
 # --- Progress detail ---
 

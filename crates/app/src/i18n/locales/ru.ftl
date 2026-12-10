@@ -297,6 +297,8 @@ finding-kernel-too-old = Linux { $version } слишком стар: до 7.2 ud
 finding-kernel-unparseable = Не удаётся разобрать версию ядра.
 finding-kernel-unknown = Версия ядра неизвестна.
 finding-kvm-blocker = Добавьте пользователя в группу kvm и проверьте /dev/kvm.
+finding-xkbcommon-x11-ok = libxkbcommon-x11 присутствует: графический интерфейс может запуститься.
+finding-xkbcommon-x11-blocker = Отсутствует libxkbcommon-x11.so.0: графический интерфейс падает при запуске до открытия окон. Установите libxkbcommon-x11-0 (в Debian/Ubuntu: sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = Дайте доступ на чтение и запись к /dev/udmabuf для гостей с AMD.
 finding-udmabuf-group = Дайте доступ на чтение и запись к /dev/udmabuf для гостей с AMD. Он принадлежит группе { $group }.
 finding-vulkan-no-loader = Загрузчик Vulkan не найден; установите среду выполнения Vulkan для драйвера вашей видеокарты.
@@ -721,7 +723,7 @@ act-clipboard-files-applied-log =
         [many] { $count } файлов в { $path }
         *[other] { $count } файла в { $path }
     })
-act-clipboard-files-staged = Файлы гостя сохранены в { $path } (помещение файлов в буфер обмена хоста возможно только в Windows)
+act-clipboard-files-staged = Файлы гостя сохранены в { $path }
 act-clipboard-image-applied-log = Изображение из буфера обмена гостя помещено в буфер обмена хоста
 act-clipboard-image-not-applied = Не удалось поместить изображение гостя в буфер обмена хоста
 act-clipboard-image-staged = Изображение гостя сохранено в { $path } (помещение изображений в буфер обмена хоста здесь недоступно)
@@ -910,6 +912,7 @@ act-cancelling-update = Отмена загрузки обновления…
 act-window-minimized-log = запрошено закрытие окна; окно свёрнуто в область уведомлений вместо выхода
 act-tray-minimize-on = Закрытие окна будет сворачивать в область уведомлений.
 act-tray-minimize-off = Закрытие окна будет завершать программу.
+act-settings-tray-unavailable-hint = На этом рабочем столе хост трея не обнаружен; для сворачивания в трей нужен хост StatusNotifier (например, плагин трея панели или расширение GNOME AppIndicator).
 act-tray-not-saved = Настройка области уведомлений не сохранена: { $error }
 act-creating-vm = Создание ВМ
 act-writing-vm = Запись { $name } и её OpenCore-образа
@@ -1170,6 +1173,9 @@ act-boot-catalog-loaded = Локальный каталог движков за�
 act-boot-no-catalog = Локального каталога пока нет. Выберите движок для загрузки.
 act-boot-language-log = язык: { $tag } (система: { $system })
 act-boot-pipe-unavailable-log = pipe единственного экземпляра недоступен: канал передачи не привязан (команды продолжают работать напрямую)
+act-boot-tray-watcher-absent-log = Системный трей не найден (StatusNotifierWatcher отсутствует): значок в трее будет скрыт, пока хост не появится (например, расширение GNOME AppIndicator). Закрытие окна не свернёт в трей.
+act-boot-tray-unverified-log = Системный трей не удалось проверить при запуске; повторная попытка в фоне.
+act-boot-tray-ready-log = Системный трей появился; значок в трее теперь доступен.
 
 # --- Progress detail ---
 

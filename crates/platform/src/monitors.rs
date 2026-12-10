@@ -13,9 +13,10 @@
 //! tree (`/sys/class/drm`) when it is not. On X11 sessions `xrdb -query`
 //! supplies the `Xft.dpi` scale and `xprop -root _NET_WORKAREA` the
 //! usable work area when those tools are on `PATH`; when `xrdb` yields
-//! no usable `Xft.dpi`, GNOME `gsettings` scaling supplies the scale
-//! instead; without any of them scaling stays 100 and the work area
-//! equals the full mode. This file is
+//! no usable `Xft.dpi`, Xfce `xfconf-query` (`/Xft/DPI`, then
+//! `/Gdk/WindowScalingFactor`) supplies the scale next, and only then
+//! GNOME `gsettings` scaling; without any of them scaling stays 100 and
+//! the work area equals the full mode. This file is
 //! deliberately allowlisted in the architecture spawn ratchet for those
 //! X11 tool invocations; the sysfs path spawns nothing. Sysfs gives
 //! connector name/status/preferred mode but not position, primary, or
@@ -70,8 +71,9 @@ pub struct ResolutionAdvice {
 /// On Linux it first tries `xrandr --query` when `xrandr` is on `PATH`
 /// (real name/primary/position/mode from `parse_xrandr_output`), with
 /// `scale_percent` from `Xft.dpi` in `xrdb -query`, falling back to
-/// GNOME `gsettings` scaling when `xrdb` is absent or reports no usable
-/// value, and to 100 when neither source yields one. When `xrandr` is absent,
+/// Xfce `xfconf-query` scaling, then GNOME `gsettings` scaling, when
+/// earlier sources are absent or report no usable value, and to 100
+/// when no source yields one. When `xrandr` is absent,
 /// fails, or parses to nothing, it reads `/sys/class/drm` (see
 /// `enumerate_from_sysfs_root`): connectors with `status ==
 /// "connected"` and a parseable `modes` file, first valid mode line =
@@ -439,6 +441,24 @@ const XFT_DPI_MIN: f64 = 96.0;
 #[cfg(any(target_os = "linux", test))]
 const XFT_DPI_MAX: f64 = 384.0;
 
+/// Converts a DPI value to a scale percentage: clamped to `96..=384`
+/// (100%..400%), then `round(dpi * 100 / 96)`. Shared by the `xrdb`
+/// `Xft.dpi` parser and the `xfconf-query` `/Xft/DPI` parser so both
+/// clamp identically. `None` for a non-finite value.
+#[cfg(any(target_os = "linux", test))]
+fn dpi_to_scale_percent(dpi: f64) -> Option<u32> {
+    if !dpi.is_finite() {
+        return None;
+    }
+    let dpi = dpi.clamp(XFT_DPI_MIN, XFT_DPI_MAX);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 96..=384, so the rounded percentage is a small positive integer"
+    )]
+    Some((dpi * 100.0 / 96.0).round() as u32)
+}
+
 /// Parses `xrdb -query` output for `Xft.dpi` and converts it to a scale
 /// percentage: `round(dpi * 100 / 96)`, so 96 -> 100, 144 -> 150 and
 /// 192 -> 200. The DPI is clamped to `96..=384` (100%..400%) and a
@@ -457,8 +477,8 @@ fn parse_xft_dpi_scale(text: &str) -> u32 {
 
 /// [`parse_xft_dpi_scale`] without the fallback: `Some` only when a
 /// usable `Xft.dpi` was present, so the Linux scale resolution can tell
-/// "xrdb said 100%" apart from "xrdb said nothing" and try the GNOME
-/// `gsettings` fallback in the latter case.
+/// "xrdb said 100%" apart from "xrdb said nothing" and try the next
+/// fallback (`xfconf`, then `gsettings`) in the latter case.
 #[cfg(any(target_os = "linux", test))]
 fn parse_xft_dpi_scale_opt(text: &str) -> Option<u32> {
     for line in text.lines() {
@@ -471,19 +491,50 @@ fn parse_xft_dpi_scale_opt(text: &str) -> Option<u32> {
         let Ok(dpi) = value.trim().parse::<f64>() else {
             continue;
         };
-        if !dpi.is_finite() {
-            continue;
+        if let Some(percent) = dpi_to_scale_percent(dpi) {
+            return Some(percent);
         }
-        let dpi = dpi.clamp(XFT_DPI_MIN, XFT_DPI_MAX);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped to 96..=384, so the rounded percentage is a small positive integer"
-        )]
-        let percent = (dpi * 100.0 / 96.0).round() as u32;
-        return Some(percent);
     }
     None
+}
+
+/// Parses `xfconf-query -c xsettings -p /Xft/DPI` output: plain numeric
+/// text (`96` on the live-verified Xubuntu VM) through the same
+/// `96..=384` clamp and `round(dpi * 100 / 96)` mapping as `Xft.dpi`
+/// (see `dpi_to_scale_percent`). `None` for empty, garbage, or
+/// non-finite text — never an invented scale.
+#[cfg(any(target_os = "linux", test))]
+fn parse_xfconf_dpi_scale(text: &str) -> Option<u32> {
+    dpi_to_scale_percent(text.trim().parse::<f64>().ok()?)
+}
+
+/// Parses `xfconf-query -c xsettings -p /Gdk/WindowScalingFactor`
+/// output: an integer factor above 1 as `factor * 100`, capped at 400%
+/// like the `gsettings` path (`2` -> 200). `1` (unscaled), `0`, and
+/// garbage are `None`: only a real >1 factor overrides a 96-DPI
+/// baseline, so an unscaled/absent factor invents nothing.
+#[cfg(any(target_os = "linux", test))]
+fn parse_xfconf_window_scaling_factor(text: &str) -> Option<u32> {
+    let factor = text.trim().parse::<u32>().ok()?;
+    (factor > 1).then(|| factor.saturating_mul(100).min(400))
+}
+
+/// Combines the two `xfconf-query` answers into one scale percentage:
+/// a DPI-derived percentage above 100 wins outright; otherwise a
+/// `/Gdk/WindowScalingFactor` above 1 supplies the scale (this covers
+/// the DPI being absent/unusable or sitting at the 96 baseline — the
+/// live Xfce sample `DPI "96"` with factor `"2"` therefore yields 200);
+/// otherwise the DPI percentage itself stands (`96` -> 100), and `None`
+/// when neither text is usable, keeping the caller's next fallback.
+#[cfg(any(target_os = "linux", test))]
+fn parse_xfconf_scaling(dpi_text: Option<&str>, factor_text: Option<&str>) -> Option<u32> {
+    let dpi_percent = dpi_text.and_then(parse_xfconf_dpi_scale);
+    if let Some(percent) = dpi_percent.filter(|percent| *percent > 100) {
+        return Some(percent);
+    }
+    factor_text
+        .and_then(parse_xfconf_window_scaling_factor)
+        .or(dpi_percent)
 }
 
 /// Highest combined GNOME scale accepted, mirroring the `Xft.dpi`
@@ -640,11 +691,11 @@ mod linux_impl {
     /// XWayland; the caller then keeps its sysfs fallback.
     const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-    /// Per-probe budget for the `gsettings` fallback: a healthy call is
-    /// a local D-Bus round-trip and answers in milliseconds, so 2 s
-    /// only fires on a wedged session; the caller then keeps its 100%
-    /// fallback.
-    const GSETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
+    /// Per-probe budget for the `gsettings` and `xfconf-query` scaling
+    /// fallbacks: a healthy call is a local settings/D-Bus lookup and
+    /// answers in milliseconds, so 2 s only fires on a wedged session;
+    /// the caller then keeps its next fallback (ultimately 100%).
+    const SETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
 
     /// Linux enumeration: `xrandr` first (real geometry/primary), DRM
     /// sysfs as the fallback. Result of the preferred source wins when
@@ -652,8 +703,9 @@ mod linux_impl {
     /// (containers, WSL) and `xrandr` absent/failing both degrade
     /// gracefully to whatever the other source has (possibly empty).
     /// `_NET_WORKAREA` is read once and applied to whichever source
-    /// wins; `Xft.dpi`/`gsettings` scaling is applied inside the xrandr
-    /// path only, so the sysfs rows keep their 100% last fallback.
+    /// wins; `Xft.dpi`/`xfconf`/`gsettings` scaling is applied inside
+    /// the xrandr path only, so the sysfs rows keep their 100% last
+    /// fallback.
     pub(super) fn enumerate_monitors() -> Vec<MonitorInfo> {
         let work_area = work_area_via_xprop();
         if let Some(mut monitors) = monitors_via_xrandr()
@@ -679,22 +731,60 @@ mod linux_impl {
     }
 
     /// Scale resolution for the xrandr path: `Xft.dpi` from `xrdb`
-    /// first, the GNOME `gsettings` fallback only when `xrdb` is absent
-    /// or yields no usable DPI, and 100 when neither source yields a
-    /// scale (the documented last fallback, matching the sysfs rows).
+    /// first, then Xfce `xfconf-query`, then the GNOME `gsettings`
+    /// fallback only when earlier sources are absent or yield no usable
+    /// value, and 100 when no source yields a scale (the documented
+    /// last fallback, matching the sysfs rows). `xfconf` sits BEFORE
+    /// `gsettings` because on Xfce `xfconf` is authoritative — the
+    /// GNOME schema may exist there but is GNOME-mirrored/stale — while
+    /// on GNOME `xfconf-query` may exist yet its `xsettings` properties
+    /// are absent, which parses to `None` harmlessly and keeps the
+    /// chain moving.
     fn scale_percent() -> u32 {
         xrdb_scale_percent()
+            .or_else(xfconf_scale_percent)
             .or_else(gsettings_scale_percent)
             .unwrap_or(100)
     }
 
     /// Runs `xrdb -query` once and converts `Xft.dpi` to a scale
     /// percentage. `None` when `xrdb` is absent, fails, or reports no
-    /// usable value — the caller then tries the `gsettings` fallback.
+    /// usable value — the caller then tries `xfconf`, then `gsettings`.
     fn xrdb_scale_percent() -> Option<u32> {
         let tool = find_executable(&["xrdb"])?;
         let stdout = run_read_bounded(&tool, &["-query"], PROBE_TIMEOUT)?;
         super::parse_xft_dpi_scale_opt(&String::from_utf8_lossy(&stdout))
+    }
+
+    /// Xfce scaling from `xfconf-query` (`xsettings` channel):
+    /// `/Xft/DPI` combined with `/Gdk/WindowScalingFactor` by
+    /// `parse_xfconf_scaling` (a >1 factor overrides an absent/96 DPI;
+    /// a DPI above 100 wins outright). `None` when `xfconf-query` is
+    /// absent, both property reads fail (absent properties on non-Xfce
+    /// desktops), or neither text is usable — the caller then tries
+    /// the `gsettings` fallback, so existing behavior is kept whenever
+    /// `xfconf` yields nothing.
+    fn xfconf_scale_percent() -> Option<u32> {
+        let tool = find_executable(&["xfconf-query"])?;
+        let dpi = xfconf_get(&tool, "/Xft/DPI");
+        let factor = xfconf_get(&tool, "/Gdk/WindowScalingFactor");
+        super::parse_xfconf_scaling(dpi.as_deref(), factor.as_deref())
+    }
+
+    /// Runs `tool args...` bounded by `timeout` and returns its stdout
+    /// as owned lossy text. `None` when the run fails, times out, or
+    /// exits unsuccessfully.
+    fn get_text(tool: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+        let bytes = run_read_bounded(tool, args, timeout)?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Runs `xfconf-query -c xsettings -p <property>` bounded by
+    /// [`SETTINGS_TIMEOUT`] and returns its stdout as text. `None` when
+    /// the run fails, times out, or exits unsuccessfully (the property
+    /// does not exist off Xfce).
+    fn xfconf_get(tool: &Path, property: &str) -> Option<String> {
+        get_text(tool, &["-c", "xsettings", "-p", property], SETTINGS_TIMEOUT)
     }
 
     /// GNOME scaling from `gsettings`: `scaling-factor` combined with
@@ -709,19 +799,14 @@ mod linux_impl {
     }
 
     /// Runs `gsettings get org.gnome.desktop.interface <key>` bounded by
-    /// [`GSETTINGS_TIMEOUT`] and returns its stdout as text. `None` when
+    /// [`SETTINGS_TIMEOUT`] and returns its stdout as text. `None` when
     /// the run fails, times out, or exits unsuccessfully.
     fn gsettings_get(tool: &Path, key: &str) -> Option<String> {
-        let run = crate::proc::run_bounded(
+        get_text(
             tool,
             &["get", "org.gnome.desktop.interface", key],
-            None,
-            true,
-            GSETTINGS_TIMEOUT,
-        )?;
-        run.status
-            .success()
-            .then(|| String::from_utf8_lossy(&run.stdout).into_owned())
+            SETTINGS_TIMEOUT,
+        )
     }
 
     /// Desktop 0's work area from `xprop -root _NET_WORKAREA`, when
@@ -882,8 +967,9 @@ mod tests {
         MonitorInfo, apply_work_area, clipped_work_area, connector_name, enumerate_from_sysfs_root,
         enumerate_monitors, monitor_info_from_fields, monitors_from_connected,
         parse_gsettings_scaling, parse_gsettings_scaling_pair, parse_net_workarea,
-        parse_sysfs_modes, parse_xft_dpi_scale, parse_xft_dpi_scale_opt, parse_xrandr_output,
-        pick_target_monitor, recommend_resolution,
+        parse_sysfs_modes, parse_xfconf_dpi_scale, parse_xfconf_scaling,
+        parse_xfconf_window_scaling_factor, parse_xft_dpi_scale, parse_xft_dpi_scale_opt,
+        parse_xrandr_output, pick_target_monitor, recommend_resolution,
     };
 
     use proptest::prelude::*;
@@ -1254,6 +1340,75 @@ USB-C-1 connected (normal)
         assert_eq!(parse_gsettings_scaling_pair("2", Some("0")), Some(200));
         assert_eq!(parse_gsettings_scaling_pair("bogus", Some("1.25")), None);
         assert_eq!(parse_gsettings_scaling_pair("", None), None);
+    }
+
+    #[test]
+    fn xfconf_dpi_scale_reuses_xft_clamping() {
+        // `96` is the live-verified Xubuntu `/Xft/DPI` value.
+        assert_eq!(parse_xfconf_dpi_scale("96\n"), Some(100));
+        assert_eq!(parse_xfconf_dpi_scale("144"), Some(150));
+        assert_eq!(parse_xfconf_dpi_scale("192\n"), Some(200));
+        // Same 96..=384 clamp as the Xft.dpi path (100%..400%).
+        assert_eq!(parse_xfconf_dpi_scale("48"), Some(100));
+        assert_eq!(parse_xfconf_dpi_scale("768"), Some(400));
+        // Empty/garbage/non-finite invent nothing.
+        assert_eq!(parse_xfconf_dpi_scale(""), None);
+        assert_eq!(parse_xfconf_dpi_scale("bogus"), None);
+        assert_eq!(parse_xfconf_dpi_scale("NaN"), None);
+        assert_eq!(parse_xfconf_dpi_scale("inf"), None);
+    }
+
+    #[test]
+    fn xfconf_window_scaling_factor_only_above_one() {
+        assert_eq!(parse_xfconf_window_scaling_factor("2"), Some(200));
+        assert_eq!(parse_xfconf_window_scaling_factor("2\n"), Some(200));
+        assert_eq!(parse_xfconf_window_scaling_factor(" 3 "), Some(300));
+        // Capped at 400% like the gsettings path.
+        assert_eq!(parse_xfconf_window_scaling_factor("8"), Some(400));
+        // Unscaled, zero, negative, and garbage invent nothing; the
+        // property is an integer, so a fractional text is not read.
+        assert_eq!(parse_xfconf_window_scaling_factor("1"), None);
+        assert_eq!(parse_xfconf_window_scaling_factor("0"), None);
+        assert_eq!(parse_xfconf_window_scaling_factor("-1"), None);
+        assert_eq!(parse_xfconf_window_scaling_factor("1.5"), None);
+        assert_eq!(parse_xfconf_window_scaling_factor(""), None);
+        assert_eq!(parse_xfconf_window_scaling_factor("bogus"), None);
+    }
+
+    #[test]
+    fn xfconf_scaling_combines_dpi_and_window_factor() {
+        // (dpi text, window-scaling-factor text, expected percent)
+        let cases: [(Option<&str>, Option<&str>, Option<u32>); 14] = [
+            // Live Xfce sample: baseline DPI 96, factor 2 -> 200.
+            (Some("96"), Some("2"), Some(200)),
+            // Baseline DPI with no usable >1 factor stands at 100.
+            (Some("96"), Some("1"), Some(100)),
+            (Some("96"), None, Some(100)),
+            (Some("96"), Some("0"), Some(100)),
+            // A DPI above 100 wins outright over the factor.
+            (Some("144"), Some("2"), Some(150)),
+            (Some("192"), Some("1"), Some(200)),
+            // Clamped-max DPI wins too.
+            (Some("768"), Some("2"), Some(400)),
+            // Absent DPI: a >1 factor supplies the scale (capped 400).
+            (None, Some("2"), Some(200)),
+            (None, Some("8"), Some(400)),
+            // Clamped-to-baseline DPI lets the factor override.
+            (Some("48"), Some("3"), Some(300)),
+            // Garbage DPI reads as absent; the factor still applies.
+            (Some("bogus"), Some("2"), Some(200)),
+            // Nothing usable invents nothing: keep the next fallback.
+            (None, Some("1"), None),
+            (None, None, None),
+            (Some(""), Some("bogus"), None),
+        ];
+        for (dpi, factor, expected) in cases {
+            assert_eq!(
+                parse_xfconf_scaling(dpi, factor),
+                expected,
+                "case: dpi={dpi:?} factor={factor:?}"
+            );
+        }
     }
 
     #[test]
