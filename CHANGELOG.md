@@ -18,6 +18,39 @@ All notable changes to Reims Studio are recorded here. The format follows
 - Versions are compared by tag, so the tag must be `v<major>.<minor>.<patch>`
   without a second `v`.
 
+## [Unreleased]
+
+### Highlights
+
+**This version ports the GUI to iced 0.15 with the vello-cpu software renderer — no GPU required, and far lighter on memory.**
+
+### Breaking
+
+- The GUI moves from iced 0.14 (wgpu + tiny-skia) to iced HEAD
+  (`0.15.0-dev`, pin `82c1e9e`) with vello-cpu as the only renderer:
+  wgpu and tiny-skia are no longer built, and no GPU adapter is
+  required — the software path is now the built-in default instead of
+  an opt-in backend. Page-level scrolling is no longer smooth (smooth
+  scroll is off for full-page scroll areas only; bounded areas stay
+  smooth as before) — on the software renderer it felt like swimming.
+  Builds currently depend on git pins (iced HEAD and the shadcn-iced
+  port fork) until iced 0.15 ships.
+
+Measured before/after (release binaries; idle on the first screen):
+
+| Metric | Before: 0.14 / wgpu | After: 0.15-dev / vello-cpu |
+| --- | --- | --- |
+| RAM, Private Bytes (Windows) | 243–250 MB | ~16 MB |
+| RAM, Working Set (Windows) | 165–175 MB | ~38 MB (≈×5) |
+| Windows `.exe` size | 15.99 MB | 13.11 MB (−18%) |
+| Linux binary size | 20.18 MB | 17.65 MB (−13%) |
+| Linux `tar.gz` size | 9.13 MB | 8.08 MB (−11%) |
+
+The previous software fallback (tiny-skia) measured 22–30 MB Private
+Bytes on the same screens; the figures above compare against the
+previous default GPU path. On a minimal skeleton app the same switch
+measured 195 → 7 MB Private Bytes and 51 → 24 threads.
+
 ## [0.4.2] - 2026-12-10
 
 ### Added
