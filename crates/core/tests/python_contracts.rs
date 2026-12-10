@@ -130,4 +130,15 @@ fn python_release_scripts_match_rust_contracts() {
     assert_eq!(index.engines.len(), 1);
     assert_eq!(index.engines[0].engine_id, ENGINE_ID);
     assert_eq!(index.engines[0].abi_version, manifest.abi_version);
+    // Both scripts take the value from engine-meta.toml, so the generated
+    // manifest and the generated index entry must agree on it (and carry
+    // it, now that the meta file sets it).
+    assert_eq!(
+        index.engines[0].min_launcher_version, manifest.min_launcher_version,
+        "manifest and index min_launcher_version parity"
+    );
+    assert!(
+        manifest.min_launcher_version.is_some(),
+        "engine-meta.toml sets min_launcher_version, so generated files carry it"
+    );
 }

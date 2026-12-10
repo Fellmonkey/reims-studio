@@ -10,9 +10,9 @@ use super::io::{
     is_safe_relative_path,
 };
 use super::{
-    DEFAULT_RAM_MIB, DEFAULT_VCPUS, HOST_PROFILE_SCHEMA_VERSION, RAM_MIB_RANGE,
-    RESOLUTION_HEIGHT_RANGE, RESOLUTION_WIDTH_RANGE, SCAN_POLICY_INSTALL, SCAN_POLICY_RUNTIME,
-    SMBIOS_SCHEMA_VERSION, VCPU_RANGE, VM_SCHEMA_VERSION,
+    DEFAULT_DISPLAYS, DEFAULT_RAM_MIB, DEFAULT_VCPUS, DISPLAYS_RANGE, HOST_PROFILE_SCHEMA_VERSION,
+    RAM_MIB_RANGE, RESOLUTION_HEIGHT_RANGE, RESOLUTION_WIDTH_RANGE, SCAN_POLICY_INSTALL,
+    SCAN_POLICY_RUNTIME, SMBIOS_SCHEMA_VERSION, VCPU_RANGE, VM_SCHEMA_VERSION,
 };
 
 /// Screen resolution stored in `vm.toml`.
@@ -475,6 +475,16 @@ fn default_true() -> bool {
     true
 }
 
+/// Default display count when `vm.toml` predates the field (one display).
+const fn default_displays() -> u32 {
+    DEFAULT_DISPLAYS
+}
+
+/// Whether a display count is the default one, so `vm.toml` omits it.
+const fn is_one_display(displays: &u32) -> bool {
+    *displays == DEFAULT_DISPLAYS
+}
+
 impl Validate for SharedFolder {
     fn validate(&self) -> Result<(), ContractError> {
         ContractError::require(
@@ -517,6 +527,14 @@ pub struct VmConfig {
     pub resolution: Resolution,
     /// Guest pixel density.
     pub hidpi: HiDpi,
+    /// How many displays the guest has, 1 to 4, each in a window of its
+    /// own. The single stored [`Resolution`](Self::resolution) is
+    /// replicated to every display (per-display distinct resolutions are
+    /// not supported); `auto_resolution` continues to apply to that one
+    /// replicated resolution. Absent from files written before the field
+    /// existed, which read as one display, and not serialized at one.
+    #[serde(default = "default_displays", skip_serializing_if = "is_one_display")]
+    pub displays: u32,
     /// Guest MAC address.
     pub mac: String,
     /// USB devices for hotplug-capable passthrough.
@@ -540,9 +558,11 @@ pub struct VmConfig {
     pub keymap: KeymapConfig,
     /// Keep the guest window at the guest resolution's aspect ratio while it
     /// is resized. Only meaningful with the accelerated graphics mode
-    /// ([`GraphicsMode::supports_aspect_lock`]); the launcher passes the
-    /// engine's aspect-lock switch when set and additionally snaps the
-    /// window back on hosts whose engine build lacks it.
+    /// ([`GraphicsMode::supports_aspect_lock`]): a start registers the
+    /// resolution as a shape ([`resolution_setting`]) the engine window
+    /// keeps natively, falling back to the plain size — with the legacy
+    /// engine switch on pre-shape builds, and a launcher-side snap where
+    /// no shape was emitted — where the shape does not fit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock_aspect_ratio: bool,
     /// Resolve the guest resolution from the target display at every start
@@ -590,6 +610,7 @@ impl VmConfig {
             verbose: false,
             resolution: Resolution::default(),
             hidpi: HiDpi::OneX,
+            displays: DEFAULT_DISPLAYS,
             mac: String::from("52:54:00:11:22:33"),
             usb_devices: Vec::new(),
             forwards: Vec::new(),
@@ -640,6 +661,23 @@ impl Validate for VmConfig {
                 || (self.resolution.width <= 1920 && self.resolution.height <= 1080),
             "resolution",
             "Safe Mode is capped at 1920x1080",
+        )?;
+        ContractError::require(
+            DISPLAYS_RANGE.contains(&self.displays),
+            "displays",
+            format!(
+                "expected {}..={}",
+                DISPLAYS_RANGE.start(),
+                DISPLAYS_RANGE.end()
+            ),
+        )?;
+        // VMware SVGA has one display; more displays take reims-vgpu's own
+        // device (mirrors upstream reims-ctl's `Display::check_on`).
+        ContractError::require(
+            !matches!(self.graphics, GraphicsMode::SvgaSafe) || self.displays == 1,
+            "displays",
+            "Safe Mode (VMware SVGA) has one display; more displays take the \
+             reims-vgpu device",
         )?;
         ContractError::require(
             matches!(self.scan_policy, SCAN_POLICY_INSTALL | SCAN_POLICY_RUNTIME),
@@ -709,6 +747,104 @@ pub fn effective_resolution(config: &VmConfig, auto: Option<(u32, u32)>) -> Reso
         };
     }
     resolved
+}
+
+/// The most pixels a shape's step may be either way (upstream
+/// reims-vgpu-window's `SHAPE_STEP_MAX`): a window keeps its shape by
+/// resizing in whole steps, so a shape with a larger step would resize in
+/// jumps of more than this and is refused at the engine.
+pub const SHAPE_STEP_MAX: u32 = 256;
+
+/// The greatest common divisor of `a` and `b`; `a` where `b` is 0.
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// `width:height` reduced by their greatest common divisor, as the
+/// resolution setting's shape grammar spells it (`1920x1080` is `16:9`).
+/// A side of 0 is left as written: no ratio exists for it, and the
+/// callers in this file fall back to the plain size.
+#[must_use]
+pub fn reduced_ratio(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    let divisor = gcd(width, height);
+    (width / divisor, height / divisor)
+}
+
+/// The step of the shape `width:height`: the least size of its ratio whose
+/// width is a multiple of 16 pixels and whose height is even (the steps of
+/// every mode the engine offers the guest), `k` times the reduced ratio
+/// where `k` is the least common multiple of `16 / gcd(a, 16)` and
+/// `2 / gcd(b, 2)`. 16:9 steps by 32x18, 16:10 by 16x10, 43:18 by 688x288.
+/// The ratio is reduced first, so an unreduced spelling steps the same.
+#[must_use]
+pub fn shape_step(width: u32, height: u32) -> (u32, u32) {
+    let (a, b) = reduced_ratio(width, height);
+    if a == 0 || b == 0 {
+        return (0, 0);
+    }
+    let for_width = 16 / gcd(a, 16);
+    let for_height = 2 / gcd(b, 2);
+    let k = for_width / gcd(for_width, for_height) * for_height;
+    (k.saturating_mul(a), k.saturating_mul(b))
+}
+
+/// The shape nearest `width:height` whose step is at most
+/// [`SHAPE_STEP_MAX`] pixels either way, of coprime sides up to 64: the
+/// nearest ratio by their logarithms' distance, ties broken toward the
+/// smaller step. 43:18 (3440x1440's) has 12:5, and 683:384 (1366x768's)
+/// has 16:9.
+#[must_use]
+pub fn nearest_shape(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (1, 1);
+    }
+    let target = (f64::from(width) / f64::from(height)).ln();
+    let mut best = ((1, 1), f64::INFINITY, u32::MAX);
+    for p in 1..=64 {
+        for q in 1..=64 {
+            let (step_w, step_h) = shape_step(p, q);
+            if gcd(p, q) != 1 || step_w > SHAPE_STEP_MAX || step_h > SHAPE_STEP_MAX {
+                continue;
+            }
+            let off = ((f64::from(p) / f64::from(q)).ln() - target).abs();
+            if off < best.1 || (off == best.1 && step_w.max(step_h) < best.2) {
+                best = ((p, q), off, step_w.max(step_h));
+            }
+        }
+    }
+    best.0
+}
+
+/// The resolution string a start carries: the reduced shape `a:b` when
+/// aspect lock is on, the graphics mode supports it, the engine build
+/// understands shapes, and the shape's step fits [`SHAPE_STEP_MAX`];
+/// otherwise the plain `WxH` size. The same spelling serves
+/// `reims-ctl create --resolution` and the check-render device's
+/// `resolution=` property. A resolution whose shape does not fit falls
+/// back to its size here rather than failing validation: the lock is on
+/// by default for fresh installs, and a preset such as 1366x768 must stay
+/// loadable (the launcher snaps such a window itself instead).
+#[must_use]
+pub fn resolution_setting(
+    resolution: Resolution,
+    lock_aspect: bool,
+    supports_aspect_lock: bool,
+    shape_supported: bool,
+) -> String {
+    if lock_aspect && supports_aspect_lock && shape_supported {
+        let (a, b) = reduced_ratio(resolution.width, resolution.height);
+        let (step_w, step_h) = shape_step(a, b);
+        if a > 0 && b > 0 && step_w <= SHAPE_STEP_MAX && step_h <= SHAPE_STEP_MAX {
+            return format!("{a}:{b}");
+        }
+    }
+    format!("{}x{}", resolution.width, resolution.height)
 }
 
 /// SMBIOS identity stored in `smbios.toml`.
@@ -1138,6 +1274,62 @@ mod tests {
         config.validate().expect("tcp and udp may share a port");
     }
 
+    /// Displays: absent reads as 1 and 1 is not serialized; 2..=4
+    /// round-trip; 0 and 5 are refused; Safe Mode with more than one is
+    /// refused while the accelerated and diagnostic modes accept them.
+    #[test]
+    fn vm_config_displays_default_round_trip_and_validate() {
+        use crate::contracts::DISPLAYS_RANGE;
+
+        let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+             disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+             audio = true\nverbose = false\nhidpi = \"1x\"\n\
+             mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+             [resolution]\nwidth = 1920\nheight = 1080\n";
+        let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed.displays, 1, "absent displays reads as one");
+
+        let plain = VmConfig::new("macos-tahoe");
+        let raw = toml::to_string(&plain).expect("serialize vm config");
+        assert!(!raw.contains("displays"), "{raw}");
+
+        for n in 2..=4 {
+            let mut config = VmConfig::new("macos-tahoe");
+            config.displays = n;
+            config.validate().expect("2..=4 displays are valid");
+            let raw = toml::to_string(&config).expect("serialize vm config");
+            assert!(raw.contains(&format!("displays = {n}")), "{raw}");
+            let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+            assert_eq!(parsed, config);
+        }
+
+        for bad in [DISPLAYS_RANGE.start() - 1, DISPLAYS_RANGE.end() + 1] {
+            let mut config = VmConfig::new("macos-tahoe");
+            config.displays = bad;
+            assert_invalid(config.validate(), "displays", "expected 1..=4");
+        }
+
+        let mut safe = VmConfig::new("macos-tahoe");
+        safe.graphics = GraphicsMode::SvgaSafe;
+        safe.displays = 2;
+        assert_invalid(
+            safe.validate(),
+            "displays",
+            "Safe Mode (VMware SVGA) has one display; more displays take the \
+             reims-vgpu device",
+        );
+        safe.displays = 1;
+        safe.validate()
+            .expect("Safe Mode with one display is valid");
+
+        let mut lavapipe = VmConfig::new("macos-tahoe");
+        lavapipe.graphics = GraphicsMode::Lavapipe;
+        lavapipe.displays = 4;
+        lavapipe
+            .validate()
+            .expect("Lavapipe accepts several displays");
+    }
+
     #[test]
     fn safe_mode_rejects_large_resolution() {
         let mut config = VmConfig::new("macos-tahoe");
@@ -1174,5 +1366,74 @@ mod tests {
             height: Resolution::default().height,
         };
         assert_invalid(config.validate(), "resolution", "resolution out of range");
+    }
+
+    /// The shape arithmetic mirrors upstream reims-vgpu (geometry.rs /
+    /// reims-ctl's vm.rs): steps of the reduced ratio, the 256px bound,
+    /// and the nearest shape inside it.
+    #[test]
+    fn shape_steps_and_nearest_shapes_match_upstream() {
+        use crate::contracts::{SHAPE_STEP_MAX, nearest_shape, reduced_ratio, shape_step};
+
+        assert_eq!(reduced_ratio(1920, 1080), (16, 9));
+        assert_eq!(reduced_ratio(1366, 768), (683, 384));
+        assert_eq!(reduced_ratio(3440, 1440), (43, 18));
+        assert_eq!(reduced_ratio(0, 1080), (0, 1080));
+
+        for (width, height, step) in [
+            (16, 9, (32, 18)),
+            (32, 18, (32, 18)),
+            (16, 10, (16, 10)),
+            (4, 3, (16, 12)),
+            (43, 18, (688, 288)),
+            (3440, 1440, (688, 288)),
+            (9, 16, (144, 256)),
+        ] {
+            assert_eq!(shape_step(width, height), step, "{width}:{height}");
+        }
+        assert!(shape_step(43, 18).0 > SHAPE_STEP_MAX);
+        assert!(shape_step(683, 384).0 > SHAPE_STEP_MAX);
+        assert_eq!(shape_step(9, 16).1, SHAPE_STEP_MAX);
+
+        assert_eq!(nearest_shape(43, 18), (12, 5));
+        assert_eq!(nearest_shape(683, 384), (16, 9));
+        assert_eq!(nearest_shape(16, 9), (16, 9));
+    }
+
+    /// The resolution setting is the reduced shape only when lock, mode
+    /// support, engine support and the step bound all hold; every other
+    /// combination spells the plain size.
+    #[test]
+    fn resolution_setting_shapes_only_locked_supported_fitting_sizes() {
+        use crate::contracts::resolution_setting;
+
+        let at = |width, height| Resolution { width, height };
+        for (resolution, expected) in [
+            (at(1920, 1080), "16:9"),
+            (at(2560, 1440), "16:9"),
+            (at(3840, 2160), "16:9"),
+            (at(1080, 1920), "9:16"),
+            (at(3440, 1440), "3440x1440"),
+            (at(1366, 768), "1366x768"),
+        ] {
+            assert_eq!(
+                resolution_setting(resolution, true, true, true),
+                expected,
+                "{resolution:?}"
+            );
+        }
+        // Unlocked, an unsupported mode, or a pre-shape engine: plain size.
+        assert_eq!(
+            resolution_setting(at(1920, 1080), false, true, true),
+            "1920x1080"
+        );
+        assert_eq!(
+            resolution_setting(at(1920, 1080), true, false, true),
+            "1920x1080"
+        );
+        assert_eq!(
+            resolution_setting(at(1920, 1080), true, true, false),
+            "1920x1080"
+        );
     }
 }

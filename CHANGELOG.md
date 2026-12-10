@@ -18,6 +18,68 @@ All notable changes to Reims Studio are recorded here. The format follows
 - Versions are compared by tag, so the tag must be `v<major>.<minor>.<patch>`
   without a second `v`.
 
+## Unreleased
+
+### Added
+
+- Engine/launcher version compatibility gating: engine manifests and index
+  entries gain an optional `min_launcher_version` (sourced from
+  `engine-meta.toml`, currently `0.6.0`). A launcher older than the stated
+  version no longer offers, installs, applies or headlessly accepts such a
+  bundle — the newest compatible subscribed build is offered instead, with
+  one log line when the newest build was skipped, and a bundle whose
+  unpacked manifest disagrees with its catalog entry is refused and cleaned
+  up. Bundles without the field (everything published before it existed)
+  remain compatible with every launcher, and ABI versions outside the
+  supported range are skipped the same way. Note: engines carrying the
+  field must only be published once the 0.6.0 launcher is released, because
+  older launchers reject the whole index/manifest over the unknown field.
+- Engine bundles now ship third-party licence texts under `licenses/`:
+  the flat `reims-util.LICENSE` kept from before, plus a `third-party/` tree
+  for QEMU, reims-vgpu and reims-util, and on Windows the licence of every
+  shipped MSYS2 runtime DLL under `third-party/msys2/<package>/` (in-tree
+  texts where a package installs none). Every copy is guarded, so a pin
+  that lacks a text warns instead of failing the build; the manifest hashes
+  the licence files like every other bundle file.
+- Static multi-display VMs: a VM can now have 1 to 4 displays (Configure and
+  Settings, Display section), each in its own window. The count is registered
+  with `reims-ctl create --displays` (an engine whose `reims-ctl` lacks the
+  flag refuses the registration rather than silently booting one display) and
+  a changed count re-registers the VM at the next start. Every display uses
+  the same resolution for now — per-display resolutions are not yet offered —
+  and Safe Mode (VMware SVGA) stays single-display. Plugging displays in or
+  out while the VM runs is not part of this change.
+
+### Changed
+
+- Aspect lock registers the resolution as a shape (`--resolution 16:9`)
+  instead of passing `REIMS_VGPU_WINDOW_LOCK_ASPECT=1` at start: the
+  engine window now keeps the shape natively, resizing in whole steps
+  and opening at most 1080px high, so a locked 3840x2160 or 2560x1440
+  preset opens at 1920x1080. A resolution whose shape needs steps
+  larger than the engine allows (1366x768, 3440x1440) falls back to the
+  plain size — with the launcher snapping the window back as before,
+  and the Configure/Settings note naming the nearest shape that fits —
+  and against a pre-shape engine bundle the legacy env switch is still
+  passed at start, so older bundles keep working. Toggling the lock or
+  changing the (auto-resolved) resolution now re-registers the VM at
+  the next start, since the shape is baked into the registration; a lock
+  changed while the VM is suspended is applied on resume instead (through
+  `reims-ctl set --resolution`, when the display count is unchanged).
+
+### Fixed
+
+- On native Wayland the "guest-window options cannot work" warning no
+  longer fires for a shaped VM: the shape is kept by the engine window
+  itself, so only borderless mode and the aspect-lock fallback snap
+  still need X11 or XWayland.
+- Diagnostics exports now recognise the new engine's host-memory limit
+  refusal as `HOST_MEMORY_LIMIT` (an allocation refused past the limit
+  derived from guest RAM; raising the VM's RAM is the lever) and the
+  low-memory hint also matches its OS out-of-memory forms
+  (`out-of-host-memory`, `outofmemory`, and related wordings) — counts
+  telemetry codes alone still produce no finding.
+
 ## [0.5.0] - 2026-12-10
 
 ### Highlights

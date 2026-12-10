@@ -29,8 +29,9 @@ pub use settings::Settings;
 pub use signatures::{CrashSignature, Severity, SignatureCatalog};
 pub use vm::{
     CpuVendor, DiskBus, ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, HiDpi,
-    HostProfile, KeyBinding, KeymapConfig, KeymapPreset, ModTarget, Resolution, SharedFolder,
-    SmbiosConfig, UsbDevice, VmBackend, VmConfig, effective_resolution,
+    HostProfile, KeyBinding, KeymapConfig, KeymapPreset, ModTarget, Resolution, SHAPE_STEP_MAX,
+    SharedFolder, SmbiosConfig, UsbDevice, VmBackend, VmConfig, effective_resolution,
+    nearest_shape, reduced_ratio, resolution_setting, shape_step,
 };
 
 /// Schema version of `manifest.json`.
@@ -56,6 +57,10 @@ pub const VCPU_RANGE: RangeInclusive<u32> = 1..=64;
 pub const RESOLUTION_WIDTH_RANGE: RangeInclusive<u32> = 640..=7680;
 /// Display height range accepted in `vm.toml`, in pixels.
 pub const RESOLUTION_HEIGHT_RANGE: RangeInclusive<u32> = 480..=4320;
+/// Display count range accepted in `vm.toml` (the device's top is 4).
+pub const DISPLAYS_RANGE: RangeInclusive<u32> = 1..=4;
+/// Default display count for a new VM.
+pub const DEFAULT_DISPLAYS: u32 = 1;
 /// `OpenCore` `ScanPolicy` used while macOS installs.
 pub const SCAN_POLICY_INSTALL: u32 = 983_811;
 /// `OpenCore` `ScanPolicy` used after installation.

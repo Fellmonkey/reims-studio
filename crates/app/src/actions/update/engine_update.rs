@@ -93,9 +93,36 @@ pub(crate) fn evaluate_engine_update(studio: &mut Studio) {
         return;
     };
     let merged = merged_engines(studio);
-    let Some(candidate) =
-        catalog::latest_engine_update(&merged, &recorded_id, &studio.engine_update.subscribed)
-    else {
+    // One log line when the newest build had to be skipped because this
+    // launcher cannot use it (minimum launcher version or ABI range); the
+    // next compatible build is still offered below. Deduplicated per build
+    // so repeated evaluations stay quiet.
+    let skipped = catalog::skipped_incompatible_engine_update(
+        &merged,
+        &recorded_id,
+        &studio.engine_update.subscribed,
+        env!("CARGO_PKG_VERSION"),
+    );
+    match &skipped {
+        Some(skipped)
+            if studio.engine_update.skipped_incompatible_id.as_deref()
+                != Some(skipped.engine_id.as_str()) =>
+        {
+            studio.engine_update.skipped_incompatible_id = Some(skipped.engine_id.clone());
+            studio.push_log(studio.locale.tr_args(
+                "act-engine-update-skipped-incompatible-log",
+                &crate::i18n::make_args([("id", crate::i18n::str_arg(&skipped.engine_id))]),
+            ));
+        }
+        Some(_) => {}
+        None => studio.engine_update.skipped_incompatible_id = None,
+    }
+    let Some(candidate) = catalog::latest_engine_update(
+        &merged,
+        &recorded_id,
+        &studio.engine_update.subscribed,
+        env!("CARGO_PKG_VERSION"),
+    ) else {
         clear_offer(studio);
         return;
     };

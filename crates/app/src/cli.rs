@@ -107,7 +107,23 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
             HostOs::current()
         ));
     }
+    if manifest.launcher_too_old(env!("CARGO_PKG_VERSION")) {
+        return Err(format!(
+            "engine {} requires launcher >= {} but this launcher is {}",
+            manifest.engine_id,
+            manifest.min_launcher_version.as_deref().unwrap_or_default(),
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
     if let Some(release) = release {
+        if release.launcher_too_old(env!("CARGO_PKG_VERSION")) {
+            return Err(format!(
+                "engine {} requires launcher >= {} but this launcher is {}",
+                release.engine_id,
+                release.min_launcher_version.as_deref().unwrap_or_default(),
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
         if manifest.abi_version != release.abi_version {
             return Err(String::from("manifest and index disagree on abi_version"));
         }
@@ -270,6 +286,90 @@ mod tests {
         let report = check(root, Mode::Check).expect("check uses the recorded engine");
         assert_eq!(report.engine_id, engine_id);
         assert_eq!(report.channel, Channel::Development);
+    }
+
+    fn write_check_root(
+        root: &std::path::Path,
+        manifest_min_launcher_version: Option<&str>,
+        release_min_launcher_version: Option<&str>,
+    ) -> String {
+        use std::collections::BTreeMap;
+
+        let host = HostOs::current();
+        let prefix = if host == HostOs::Windows {
+            "win64"
+        } else {
+            "linux64"
+        };
+        let engine_id = format!("{prefix}-development-test");
+        let mut settings = StudioSettings::for_host(host);
+        settings.channel = Channel::Master;
+        crate::fsutil::write_toml(&root.join("settings.toml"), &settings).expect("settings");
+
+        let mut release = reims_testkit::release();
+        release.engine_id = engine_id.clone();
+        release.os = host;
+        release.min_launcher_version = release_min_launcher_version.map(ToOwned::to_owned);
+        release.archive_sha256 = "0".repeat(64);
+        release.archive_size = 1;
+        release.url = String::from("https://example.invalid/engine.tar.zst");
+        let index = EngineIndex {
+            schema_version: 1,
+            engines: vec![release],
+        };
+        std::fs::write(
+            root.join("index.json"),
+            serde_json::to_string(&index).expect("index json"),
+        )
+        .expect("index");
+
+        let bundle = root.join("engines").join(&engine_id);
+        std::fs::create_dir_all(&bundle).expect("bundle dir");
+        let mut manifest = reims_testkit::manifest();
+        manifest.engine_id = engine_id.clone();
+        manifest.os = host;
+        manifest.min_launcher_version = manifest_min_launcher_version.map(ToOwned::to_owned);
+        manifest.source_revision = String::from("abc");
+        manifest.qemu_revision = String::from("def");
+        manifest.video_prop_name = None;
+        manifest.ovmf_code_size = 4_194_304;
+        manifest.va_driver_name = None;
+        manifest.va_drivers_relpath = None;
+        manifest.files = BTreeMap::new();
+        manifest.guest_kexts = Vec::new();
+        std::fs::write(
+            bundle.join("manifest.json"),
+            serde_json::to_string(&manifest).expect("manifest json"),
+        )
+        .expect("manifest");
+
+        let vm_dir = root.join("vms").join("macos-tahoe");
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        std::fs::write(vm_dir.join("engine.id"), &engine_id).expect("engine.id");
+        crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &VmConfig::new("macos-tahoe"))
+            .expect("vm.toml");
+        engine_id
+    }
+
+    #[test]
+    fn check_refuses_engine_requiring_a_newer_launcher() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        write_check_root(directory.path(), Some("99.0.0"), None);
+        let error = check(directory.path(), Mode::Check)
+            .expect_err("a manifest requiring launcher 99 must be refused");
+        assert!(error.contains("requires launcher >= 99.0.0"), "{error}");
+
+        // The catalog entry alone refusing is enough too.
+        let directory = tempfile::tempdir().expect("tempdir");
+        write_check_root(directory.path(), None, Some("99.0.0"));
+        let error = check(directory.path(), Mode::Check)
+            .expect_err("an index entry requiring launcher 99 must be refused");
+        assert!(error.contains("requires launcher >= 99.0.0"), "{error}");
+
+        // A minimum this launcher meets still passes.
+        let directory = tempfile::tempdir().expect("tempdir");
+        write_check_root(directory.path(), Some("0.1.0"), Some("0.1.0"));
+        check(directory.path(), Mode::Check).expect("a met minimum passes the check");
     }
 
     #[test]

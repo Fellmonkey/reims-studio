@@ -299,6 +299,59 @@ class RunHelperTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, rt.EXIT_USAGE)
 
 
+class EngineMetaTests(TempDirTestCase):
+    def _meta(self, extra: str = "") -> Path:
+        path = self.tmp / "engine-meta.toml"
+        path.write_text(
+            'abi_version = 1\nsupported_macos_range = "26.4+"\n' + extra,
+            encoding="utf-8",
+        )
+        return path
+
+    def test_min_launcher_version_absent_is_none(self) -> None:
+        meta = rt.load_engine_meta(self._meta())
+        self.assertIsNone(meta["min_launcher_version"])
+        self.assertEqual(meta["abi_version"], 1)
+
+    def test_min_launcher_version_present_is_loaded(self) -> None:
+        meta = rt.load_engine_meta(self._meta('min_launcher_version = "0.6.0"\n'))
+        self.assertEqual(meta["min_launcher_version"], "0.6.0")
+
+    def test_min_launcher_version_malformed_is_rejected(self) -> None:
+        for value in ("v0.6.0", "", "0..6", "0.6.0.0.0", "latest", "0.6.x"):
+            with self.subTest(value=value):
+                path = self._meta(f'min_launcher_version = "{value}"\n')
+                with self.assertRaises(rt.ReleaseError):
+                    rt.load_engine_meta(path)
+        with self.subTest(value=4294967296):
+            path = self._meta("min_launcher_version = 4294967296\n")
+            with self.assertRaises(rt.ReleaseError):
+                rt.load_engine_meta(path)
+
+    def test_validate_min_launcher_version(self) -> None:
+        for value in ("0", "0.6", "0.6.0", "0.6.0.1", "10.20.30"):
+            self.assertTrue(rt.is_valid_min_launcher_version(value), value)
+        for value in ("", "v1.0", "1..0", "1.2.3.4.5", " 1.0", "1.0 ", 6, None):
+            self.assertFalse(rt.is_valid_min_launcher_version(value), repr(value))
+        with self.assertRaises(rt.ReleaseError):
+            rt.validate_min_launcher_version("v0.6.0")
+
+    def test_meta_key_cli_prints_value_or_empty(self) -> None:
+        present = self._meta('min_launcher_version = "0.6.0"\n')
+        result = run_script(
+            "release_tools.py", "meta", "--key", "min_launcher_version", "--file", str(present)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "0.6.0")
+
+        absent = self._meta()
+        result = run_script(
+            "release_tools.py", "meta", "--key", "min_launcher_version", "--file", str(absent)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "")
+
+
 class MakeIndexCliTests(TempDirTestCase):
     def _assets(self, *names: str) -> Path:
         assets = self.tmp / "assets"
@@ -340,6 +393,32 @@ class MakeIndexCliTests(TempDirTestCase):
         )
         self.assertEqual(engines[f"linux64-patched-{BUILD_ID}"]["os"], "linux")
         self.assertEqual(engines[f"linux64-patched-{BUILD_ID}"]["channel"], "patched")
+
+    def test_min_launcher_version_comes_from_flag(self) -> None:
+        assets = self._assets(f"win64-development-{BUILD_ID}.tar.zst")
+        output = self.tmp / "index.json"
+        result = run_script(
+            "make_index.py",
+            "--assets", str(assets),
+            "--base-url", "https://example.test/rel",
+            "--min-launcher-version", "0.6.0",
+            "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        index = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(index["engines"][0]["min_launcher_version"], "0.6.0")
+
+    def test_malformed_min_launcher_version_fails(self) -> None:
+        assets = self._assets(f"win64-development-{BUILD_ID}.tar.zst")
+        result = run_script(
+            "make_index.py",
+            "--assets", str(assets),
+            "--base-url", "https://example.test/rel",
+            "--min-launcher-version", "v0.6.0",
+            "--output", str(self.tmp / "index.json"),
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("min_launcher_version", result.stderr)
 
     def test_skips_unknown_archives(self) -> None:
         assets = self._assets(
@@ -396,12 +475,35 @@ class BuildIndexTests(TempDirTestCase):
             base_url="https://example.test/rel",
             abi_version=1,
             supported_macos_range="26.4+",
+            min_launcher_version=None,
             built_at="",
             source_revision="",
             qemu_revision="",
         )
         with self.assertRaises(rt.ReleaseError):
             make_index.build_index(args, None)
+
+    def _args(self, min_launcher_version: str | None) -> SimpleNamespace:
+        assets = self.tmp / "assets"
+        assets.mkdir(exist_ok=True)
+        (assets / f"win64-development-{BUILD_ID}.tar.zst").write_bytes(b"engine archive")
+        return SimpleNamespace(
+            assets=assets,
+            base_url="https://example.test/rel",
+            abi_version=1,
+            supported_macos_range="26.4+",
+            min_launcher_version=min_launcher_version,
+            built_at="",
+            source_revision="",
+            qemu_revision="",
+        )
+
+    def test_emits_min_launcher_version_only_when_set(self) -> None:
+        with_min = make_index.build_index(self._args("0.6.0"), None)
+        self.assertEqual(with_min["engines"][0]["min_launcher_version"], "0.6.0")
+
+        without = make_index.build_index(self._args(None), None)
+        self.assertNotIn("min_launcher_version", without["engines"][0])
 
 
 class MergePreviousTests(TempDirTestCase):
@@ -452,6 +554,31 @@ class MergePreviousTests(TempDirTestCase):
         self.assertEqual(
             ids,
             ["win64-master-20261202T180000Z", "win64-master-20261201T120000Z"],
+        )
+
+    def test_merged_entries_pass_through_verbatim(self) -> None:
+        # Old entries carry no min_launcher_version and must not gain one;
+        # new entries keep the value they were built with.
+        older = self._index("20261201T120000Z")
+        old_entry = json.loads(older.read_text(encoding="utf-8"))["engines"][0]
+        new_entry = {
+            "engine_id": "win64-master-20261202T180000Z",
+            "os": "windows",
+            "channel": "master",
+            "abi_version": 1,
+            "archive_sha256": "b" * 64,
+            "archive_size": 1,
+            "url": "https://example.test/new.tar.zst",
+            "supported_macos_range": "26.4+",
+            "min_launcher_version": "0.6.0",
+        }
+        index = {"schema_version": 1, "engines": [dict(new_entry)]}
+        merged = make_index.merge_previous(index, older)
+        by_id = {entry["engine_id"]: entry for entry in merged["engines"]}
+        self.assertEqual(by_id[old_entry["engine_id"]], old_entry)
+        self.assertNotIn("min_launcher_version", by_id[old_entry["engine_id"]])
+        self.assertEqual(
+            by_id[new_entry["engine_id"]]["min_launcher_version"], "0.6.0"
         )
 
     def test_missing_previous_index_is_a_noop(self) -> None:
@@ -544,6 +671,24 @@ class MakeManifestCliTests(TempDirTestCase):
 
     def test_builds_expected_manifest(self) -> None:
         bundle = self._bundle()
+        # Licence texts ship inside the bundle (collect-bundle.sh) and are
+        # hashed into the manifest like every other bundle file.
+        (bundle / "licenses" / "third-party" / "qemu").mkdir(parents=True)
+        (bundle / "licenses" / "third-party" / "msys2" / "mingw-w64-clang-x86_64-lz4").mkdir(
+            parents=True
+        )
+        (bundle / "licenses" / "reims-util.LICENSE").write_bytes(b"util licence\n")
+        (bundle / "licenses" / "third-party" / "qemu" / "COPYING").write_bytes(
+            b"qemu copying\n"
+        )
+        (
+            bundle
+            / "licenses"
+            / "third-party"
+            / "msys2"
+            / "mingw-w64-clang-x86_64-lz4"
+            / "BSD-2-Clause.txt"
+        ).write_bytes(b"lz4 licence\n")
         set_toml = self.tmp / "set.toml"
         set_toml.write_text(
             '[kexts]\npath = "Lilu.kext/Contents/Info.plist"\n'
@@ -576,6 +721,15 @@ class MakeManifestCliTests(TempDirTestCase):
             {
                 "bin/qemu-system-x86_64": hashlib.sha256(b"qemu").hexdigest(),
                 "firmware/ReimsGraphics.rom": hashlib.sha256(b"rom").hexdigest(),
+                "licenses/reims-util.LICENSE": hashlib.sha256(
+                    b"util licence\n"
+                ).hexdigest(),
+                "licenses/third-party/qemu/COPYING": hashlib.sha256(
+                    b"qemu copying\n"
+                ).hexdigest(),
+                "licenses/third-party/msys2/mingw-w64-clang-x86_64-lz4/BSD-2-Clause.txt": hashlib.sha256(
+                    b"lz4 licence\n"
+                ).hexdigest(),
             },
         )
         self.assertEqual(
@@ -583,6 +737,60 @@ class MakeManifestCliTests(TempDirTestCase):
             ["Lilu.kext/Contents/Info.plist", "VirtualSMC.kext/Contents/Info.plist"],
         )
         self.assertNotIn("manifest.json", manifest["files"])
+
+    def _manifest_args(self, bundle: Path, output: Path, *extra: str) -> list[str]:
+        return [
+            "--bundle", str(bundle),
+            "--output", str(output),
+            "--engine-id", f"win64-development-{SHA}",
+            "--os", "windows",
+            "--channel", "development",
+            "--abi-version", "1",
+            "--source-revision", SHA,
+            "--qemu-revision", "qemu-ref",
+            "--rom-filename", "ReimsGraphics.rom",
+            "--ovmf-size", "4",
+            "--supported-macos-range", "26.4+",
+            *extra,
+        ]
+
+    def test_min_launcher_version_emitted_only_when_set(self) -> None:
+        bundle = self._bundle()
+        output = self.tmp / "manifest.json"
+        result = run_script(
+            "make_manifest.py",
+            *self._manifest_args(bundle, output, "--min-launcher-version", "0.6.0"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["min_launcher_version"], "0.6.0")
+
+        # A meta file without the optional key produces a manifest without
+        # it, byte-for-byte the pre-field shape.
+        meta = self.tmp / "engine-meta.toml"
+        meta.write_text(
+            'abi_version = 1\nsupported_macos_range = "26.4+"\n', encoding="utf-8"
+        )
+        result = run_script(
+            "make_manifest.py",
+            *self._manifest_args(bundle, output, "--engine-meta", str(meta)),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(output.read_text(encoding="utf-8"))
+        self.assertNotIn("min_launcher_version", manifest)
+
+    def test_malformed_min_launcher_version_fails(self) -> None:
+        bundle = self._bundle()
+        result = run_script(
+            "make_manifest.py",
+            *self._manifest_args(
+                bundle,
+                self.tmp / "manifest.json",
+                "--min-launcher-version", "v0.6.0",
+            ),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("min_launcher_version", result.stderr)
 
     def test_manifest_allows_missing_video_prop(self) -> None:
         # Newer engines have no video-disable property; the manifest must

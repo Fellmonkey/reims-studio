@@ -75,6 +75,36 @@ channel's update. Because `patched` is unpublished (and fails while
 produces an offer; it will start working unchanged once that channel
 publishes.
 
+### Engine/launcher version compatibility
+
+Two independent version gates keep a bundle and the launcher that runs it
+compatible, in opposite directions:
+
+- `min_launcher_version` (optional, in both `manifest.json` and the index
+  entry, sourced from `engine-meta.toml`) gates **engine → launcher**: a
+  launcher older than the stated dotted version will not offer, install,
+  apply or (headlessly) accept the bundle; the newest *compatible* build is
+  offered instead, and a skipped newest build is logged once.
+  **Absent means compatible with every launcher**, which is how all
+  already-published engines keep working.
+- `abi_version` gates **launcher → engine**: the launcher only uses bundles
+  whose ABI is inside its supported range (`1..=LATEST_ABI` in
+  `reims_platform::adapter`); out-of-range builds are skipped the same way.
+
+Publish-timing warning: `engine-meta.toml` currently sets
+`min_launcher_version = "0.6.0"`. Engines carrying the field must only be
+published once the 0.6.0 launcher is released. Older launchers parse both
+files with `deny_unknown_fields`, so they reject the *whole* index or
+manifest over the unknown field — fail-safe, but it takes that launcher's
+entire catalog down with the new build rather than merely skipping it.
+Merged previous index entries are passed through verbatim by
+`make_index.py`, so older builds in the catalog keep their original shape.
+
+Enforcement lives at offer evaluation, install (pre-download, then again
+against the unpacked manifest, cleaning up on mismatch), apply-to-VM, and
+the headless `--check`. Starting a VM through the GUI does not re-check the
+recorded bundle's minimum — install/apply are the enforcement points.
+
 ## Targets
 
 | Leg | Runner | Bundle prefix | Notes |
@@ -109,13 +139,16 @@ manual run to get the same compare-only behaviour.
    (needed by QEMU's meson).
 4. `make qemu` builds the system emulator; `ninja` adds `qemu-img`.
 5. `collect-bundle.sh` assembles `upstream/reims-vgpu/bundle/` (`bin/`,
-   `firmware/`, `vaapi/`, `share/qemu/`), asserts that the built QEMU advertises
-   the engine devices, and reports the optional video-disable property and the
-   VA-API driver. Newer upstream engines have no video-disable property; the
-   manifest then stores `video_prop_name: null`.
-   Prebuilt OVMF is optional: newer upstream builds generate it on first VM
-   creation via `reims-util` (edk2-ovmf), and the manifest then records the
-   standard 4 MiB size.
+   `firmware/`, `vaapi/`, `share/qemu/`, `licenses/`), asserts that the built
+   QEMU advertises the engine devices, and reports the optional
+   video-disable property and the VA-API driver. Newer upstream engines have
+   no video-disable property; the manifest then stores `video_prop_name:
+   null`. Prebuilt OVMF is optional: newer upstream builds generate it on
+   first VM creation via `reims-util` (edk2-ovmf), and the manifest then
+   records the standard 4 MiB size. Licence texts for bundled components —
+   and, on Windows, for each shipped MSYS2 runtime DLL — are collected under
+   `licenses/`; a text a pin does not carry warns instead of failing the
+   build.
 6. `build-layer.sh` compiles `VkLayer_reims_gpu_select`, `generate-manifest.sh`
    writes `bundle/manifest.json`, `pack.sh` writes the archive.
 7. `publish-index` downloads both archives, builds `index.json` with
@@ -219,9 +252,10 @@ planned (D-12); until then the block above is the source.
 
 ## Known gaps
 
-- `engine-meta.toml` (single source for `abi_version` and
-  `supported_macos_range`) is read by `make_manifest.py` and `make_index.py`,
-  and `publish-index` compares the produced `index.json` against it. The
+- `engine-meta.toml` (single source for `abi_version`,
+  `supported_macos_range` and `min_launcher_version`) is read by
+  `make_manifest.py` and `make_index.py`, and `publish-index` compares the
+  produced `index.json` against it. The
   workflow still passes those values explicitly through
   `generate-manifest.sh`; if the file changes, that script must follow, and the
   comparison step fails loudly until it does.

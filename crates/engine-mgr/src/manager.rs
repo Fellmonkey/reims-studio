@@ -135,6 +135,7 @@ mod tests {
                     built_at: None,
                     source_revision: None,
                     qemu_revision: None,
+                    min_launcher_version: None,
                 },
                 EngineRelease {
                     engine_id: String::from("linux64-master-b"),
@@ -149,6 +150,7 @@ mod tests {
                     built_at: None,
                     source_revision: None,
                     qemu_revision: None,
+                    min_launcher_version: None,
                 },
             ],
         };

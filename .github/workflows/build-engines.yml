@@ -619,6 +619,16 @@ jobs:
                       f'{engine["supported_macos_range"]} != engine-meta.toml '
                       f'{meta["supported_macos_range"]}'
                   )
+              # Merged entries from before the field existed carry no
+              # min_launcher_version and pass through untouched; an entry
+              # that does carry it must agree with engine-meta.toml.
+              if "min_launcher_version" in engine:
+                  if engine["min_launcher_version"] != meta.get("min_launcher_version"):
+                      raise SystemExit(
+                          f'{engine["engine_id"]}: min_launcher_version '
+                          f'{engine["min_launcher_version"]} != engine-meta.toml '
+                          f'{meta.get("min_launcher_version")}'
+                      )
           PY
 
           python3 scripts/make_release_notes.py \

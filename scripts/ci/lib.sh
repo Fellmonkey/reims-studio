@@ -67,7 +67,8 @@ engine_id() {
 }
 
 # engine_meta KEY [FILE] - prints a value from engine-meta.toml (D-9).
-# KEY is `abi_version` or `supported_macos_range`; FILE defaults to the
+# KEY is `abi_version`, `supported_macos_range` or `min_launcher_version`
+# (prints nothing when the optional key is absent); FILE defaults to the
 # repository copy. Keeps shell steps on the same constants as Python.
 engine_meta() {
   if [[ $# -lt 1 || $# -gt 2 ]]; then

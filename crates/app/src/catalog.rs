@@ -185,6 +185,19 @@ fn build_order_cmp(left: &EngineRelease, right: &EngineRelease) -> Option<std::c
     None
 }
 
+/// Whether a catalog entry's ABI version is one this launcher implements:
+/// the inclusive range `1..=LATEST_ABI` the platform adapter accepts.
+pub(crate) fn abi_supported(abi_version: u32) -> bool {
+    (1..=reims_platform::adapter::LATEST_ABI).contains(&abi_version)
+}
+
+/// Whether a catalog entry can be offered, installed or applied by a
+/// launcher at `app_version`: its `min_launcher_version` (when present) is
+/// met and its ABI version is in the supported range.
+pub(crate) fn release_compatible(engine: &EngineRelease, app_version: &str) -> bool {
+    !engine.launcher_too_old(app_version) && abi_supported(engine.abi_version)
+}
+
 /// Newest subscribed engine build strictly newer than the recorded one.
 ///
 /// `engines` is a merged host catalog (current channel plus any fetched
@@ -194,19 +207,50 @@ fn build_order_cmp(left: &EngineRelease, right: &EngineRelease) -> Option<std::c
 /// rank against the recorded catalog entry when present, else by the
 /// timestamp suffixes of the ids; when the recorded build cannot be
 /// ordered (legacy ids), nothing is offered — never a downgrade.
+///
+/// Candidates this launcher cannot use (`min_launcher_version` above
+/// `app_version`, or an ABI outside [`abi_supported`]) are skipped, so the
+/// newest *compatible* build is offered; when every newer build is
+/// incompatible there is no offer at all.
 pub(crate) fn latest_engine_update(
     engines: &[EngineRelease],
     recorded_id: &str,
     subscribed: &[Channel],
+    app_version: &str,
+) -> Option<EngineRelease> {
+    newest_engine_update(engines, recorded_id, subscribed, app_version, true)
+}
+
+/// The newest subscribed build that would be offered if compatibility were
+/// ignored, when that build is in fact incompatible with `app_version`:
+/// the candidate compatibility filtering in [`latest_engine_update`] had to
+/// skip. `None` when the newest newer build is compatible (or none exists).
+pub(crate) fn skipped_incompatible_engine_update(
+    engines: &[EngineRelease],
+    recorded_id: &str,
+    subscribed: &[Channel],
+    app_version: &str,
+) -> Option<EngineRelease> {
+    let newest = newest_engine_update(engines, recorded_id, subscribed, app_version, false)?;
+    (!release_compatible(&newest, app_version)).then_some(newest)
+}
+
+fn newest_engine_update(
+    engines: &[EngineRelease],
+    recorded_id: &str,
+    subscribed: &[Channel],
+    app_version: &str,
+    compatible_only: bool,
 ) -> Option<EngineRelease> {
     if subscribed.is_empty() {
         return None;
     }
     let mut best: Option<&EngineRelease> = None;
-    for candidate in engines
-        .iter()
-        .filter(|e| subscribed.contains(&e.channel) && e.engine_id != recorded_id)
-    {
+    for candidate in engines.iter().filter(|e| {
+        subscribed.contains(&e.channel)
+            && e.engine_id != recorded_id
+            && (!compatible_only || release_compatible(e, app_version))
+    }) {
         best = Some(match best {
             None => candidate,
             Some(current) => match build_order_cmp(candidate, current) {
@@ -356,6 +400,10 @@ pub fn install_with_cancel(
     downloaded: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
 ) -> AppResult<()> {
+    // Pre-download refusal: never fetch an archive this launcher cannot use.
+    if let Some(reason) = release_incompatibility(engine, env!("CARGO_PKG_VERSION")) {
+        return Err(AppError::Task(reason));
+    }
     let cache = root.join("cache");
     std::fs::create_dir_all(&cache).map_err(|error| AppError::Task(error.to_string()))?;
     let partial = cache.join(format!("{}.tar.zst.part", engine.engine_id));
@@ -378,6 +426,103 @@ pub fn install_with_cancel(
     })?;
     let destination = engine_dir(root, &engine.engine_id);
     unpack_tar_zst(&archive, &destination).map_err(|error| AppError::Task(error.to_string()))?;
+    // The index is only a claim about the archive; the manifest unpacked
+    // from it is what will actually run. Refuse (and remove the partial
+    // install, so `engine_is_installed` cannot claim this bundle) when the
+    // two disagree or the manifest itself is unusable here.
+    verify_unpacked_install(&destination, engine, env!("CARGO_PKG_VERSION"))
+}
+
+/// Post-unpack gate for [`install_with_cancel`]: verify the unpacked bundle,
+/// and on refusal remove the partial install so no later check mistakes it
+/// for a usable engine.
+pub(crate) fn verify_unpacked_install(
+    destination: &Path,
+    engine: &EngineRelease,
+    app_version: &str,
+) -> AppResult<()> {
+    if let Err(error) = verify_unpacked_manifest(destination, engine, app_version) {
+        let _ = std::fs::remove_dir_all(destination);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Why a catalog entry cannot be used by launcher `app_version`, spelled out
+/// for the user; `None` when the entry is compatible.
+pub(crate) fn release_incompatibility(engine: &EngineRelease, app_version: &str) -> Option<String> {
+    if engine.launcher_too_old(app_version) {
+        return Some(format!(
+            "engine {} requires launcher >= {} (this launcher is {app_version})",
+            engine.engine_id,
+            engine.min_launcher_version.as_deref().unwrap_or_default(),
+        ));
+    }
+    if !abi_supported(engine.abi_version) {
+        return Some(format!(
+            "engine {} uses abi_version {}, outside the supported range 1..={}",
+            engine.engine_id,
+            engine.abi_version,
+            reims_platform::adapter::LATEST_ABI,
+        ));
+    }
+    None
+}
+
+/// Why an unpacked manifest cannot be used by launcher `app_version`;
+/// `None` when it is compatible.
+pub(crate) fn manifest_incompatibility(
+    manifest: &EngineManifest,
+    app_version: &str,
+) -> Option<String> {
+    if manifest.launcher_too_old(app_version) {
+        return Some(format!(
+            "engine {} requires launcher >= {} (this launcher is {app_version})",
+            manifest.engine_id,
+            manifest.min_launcher_version.as_deref().unwrap_or_default(),
+        ));
+    }
+    if !abi_supported(manifest.abi_version) {
+        return Some(format!(
+            "engine {} uses abi_version {}, outside the supported range 1..={}",
+            manifest.engine_id,
+            manifest.abi_version,
+            reims_platform::adapter::LATEST_ABI,
+        ));
+    }
+    None
+}
+
+/// Verifies the bundle unpacked at `destination` against its catalog entry:
+/// the manifest must name the same engine, agree on ABI version, and pass
+/// the same compatibility checks [`install_with_cancel`] applies before
+/// downloading. Unit-testable without a network round trip.
+///
+/// # Errors
+///
+/// Returns a task error describing the mismatch or the unreadable manifest.
+pub(crate) fn verify_unpacked_manifest(
+    destination: &Path,
+    engine: &EngineRelease,
+    app_version: &str,
+) -> AppResult<()> {
+    let manifest: EngineManifest = load_json(&destination.join("manifest.json"))
+        .map_err(|error| AppError::Task(format!("installed engine manifest: {error}")))?;
+    if manifest.engine_id != engine.engine_id {
+        return Err(AppError::Task(format!(
+            "installed manifest engine_id {} != catalog {}",
+            manifest.engine_id, engine.engine_id
+        )));
+    }
+    if manifest.abi_version != engine.abi_version {
+        return Err(AppError::Task(format!(
+            "installed manifest abi_version {} != catalog {} for {}",
+            manifest.abi_version, engine.abi_version, engine.engine_id
+        )));
+    }
+    if let Some(reason) = manifest_incompatibility(&manifest, app_version) {
+        return Err(AppError::Task(reason));
+    }
     Ok(())
 }
 
@@ -917,6 +1062,7 @@ mod tests {
                 &engines,
                 &recorded.engine_id,
                 &[Channel::Master],
+                "0.6.0",
             )
             .map(|e| e.engine_id),
             Some("win64-master-20261203T000000Z".to_owned())
@@ -928,6 +1074,7 @@ mod tests {
                 &engines,
                 &recorded.engine_id,
                 &[Channel::Development],
+                "0.6.0",
             )
             .map(|e| e.engine_id),
             Some(dev_newer.engine_id.clone())
@@ -938,18 +1085,23 @@ mod tests {
                 &engines,
                 &recorded.engine_id,
                 &[Channel::Master, Channel::Development],
+                "0.6.0",
             )
             .map(|e| e.engine_id),
             Some("win64-master-20261203T000000Z".to_owned())
         );
         // Unsubscribed from everything: no offers.
-        assert!(crate::catalog::latest_engine_update(&engines, &recorded.engine_id, &[]).is_none());
+        assert!(
+            crate::catalog::latest_engine_update(&engines, &recorded.engine_id, &[], "0.6.0")
+                .is_none()
+        );
         // Patched-only subscription with no patched builds: no offers.
         assert!(
             crate::catalog::latest_engine_update(
                 &engines,
                 &recorded.engine_id,
-                &[Channel::Patched]
+                &[Channel::Patched],
+                "0.6.0",
             )
             .is_none()
         );
@@ -969,8 +1121,13 @@ mod tests {
         );
         let engines = vec![recorded.clone(), older];
         assert!(
-            crate::catalog::latest_engine_update(&engines, &recorded.engine_id, &[Channel::Master])
-                .is_none(),
+            crate::catalog::latest_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master],
+                "0.6.0"
+            )
+            .is_none(),
             "an older build is never an update"
         );
         assert!(
@@ -978,6 +1135,7 @@ mod tests {
                 std::slice::from_ref(&recorded),
                 &recorded.engine_id,
                 &[Channel::Master],
+                "0.6.0",
             )
             .is_none(),
             "the recorded build itself is not an update"
@@ -997,6 +1155,7 @@ mod tests {
                 &engines,
                 "win64-master-20261201T000000Z",
                 &[Channel::Master],
+                "0.6.0",
             )
             .map(|e| e.engine_id),
             Some("win64-master-20261203T000000Z".to_owned())
@@ -1006,13 +1165,19 @@ mod tests {
                 &engines,
                 "win64-master-20261209T000000Z",
                 &[Channel::Master],
+                "0.6.0",
             )
             .is_none(),
             "a recorded build newer than every candidate is not downgraded"
         );
         assert!(
-            crate::catalog::latest_engine_update(&engines, "win64-master-test", &[Channel::Master])
-                .is_none(),
+            crate::catalog::latest_engine_update(
+                &engines,
+                "win64-master-test",
+                &[Channel::Master],
+                "0.6.0"
+            )
+            .is_none(),
             "an unorderable recorded id never produces a guessed update"
         );
     }
@@ -1023,9 +1188,179 @@ mod tests {
         let newer = engine_at("win64-master-20261204T000000Z", Channel::Master, None);
         let engines = vec![recorded.clone(), newer];
         assert_eq!(
-            crate::catalog::latest_engine_update(&engines, &recorded.engine_id, &[Channel::Master])
-                .map(|e| e.engine_id),
+            crate::catalog::latest_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master],
+                "0.6.0"
+            )
+            .map(|e| e.engine_id),
             Some("win64-master-20261204T000000Z".to_owned())
+        );
+    }
+
+    #[test]
+    fn engine_update_skips_incompatible_newest_and_offers_next_compatible() {
+        let recorded = engine_at(
+            "win64-master-20261201T000000Z",
+            Channel::Master,
+            Some("2026-12-01T00:00:00Z"),
+        );
+        // Boundary: a minimum exactly equal to the launcher version is
+        // compatible and must be offered.
+        let mut compatible_next = engine_at(
+            "win64-master-20261202T000000Z",
+            Channel::Master,
+            Some("2026-12-02T00:00:00Z"),
+        );
+        compatible_next.min_launcher_version = Some(String::from("0.6.0"));
+        let mut incompatible_newest = engine_at(
+            "win64-master-20261203T000000Z",
+            Channel::Master,
+            Some("2026-12-03T00:00:00Z"),
+        );
+        incompatible_newest.min_launcher_version = Some(String::from("0.7.0"));
+        let engines = vec![
+            recorded.clone(),
+            compatible_next.clone(),
+            incompatible_newest.clone(),
+        ];
+        assert_eq!(
+            crate::catalog::latest_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master],
+                "0.6.0",
+            )
+            .map(|e| e.engine_id),
+            Some(compatible_next.engine_id.clone()),
+            "the newest compatible build is offered, not the incompatible newest"
+        );
+        assert_eq!(
+            crate::catalog::skipped_incompatible_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master],
+                "0.6.0",
+            )
+            .map(|e| e.engine_id),
+            Some(incompatible_newest.engine_id.clone()),
+            "the skipped newest build is reported for the log line"
+        );
+        // A launcher new enough for the newest build offers it and skips
+        // nothing.
+        assert_eq!(
+            crate::catalog::latest_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master],
+                "0.7.0",
+            )
+            .map(|e| e.engine_id),
+            Some(incompatible_newest.engine_id.clone())
+        );
+        assert!(
+            crate::catalog::skipped_incompatible_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master],
+                "0.7.0",
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn engine_update_all_incompatible_offers_nothing() {
+        let recorded = engine_at(
+            "win64-master-20261201T000000Z",
+            Channel::Master,
+            Some("2026-12-01T00:00:00Z"),
+        );
+        let mut newer = engine_at(
+            "win64-master-20261202T000000Z",
+            Channel::Master,
+            Some("2026-12-02T00:00:00Z"),
+        );
+        newer.min_launcher_version = Some(String::from("99.0.0"));
+        let engines = vec![recorded.clone(), newer.clone()];
+        assert!(
+            crate::catalog::latest_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master],
+                "0.6.0",
+            )
+            .is_none(),
+            "no compatible newer build means no offer"
+        );
+        assert_eq!(
+            crate::catalog::skipped_incompatible_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master],
+                "0.6.0",
+            )
+            .map(|e| e.engine_id),
+            Some(newer.engine_id)
+        );
+    }
+
+    #[test]
+    fn engine_update_skips_abi_out_of_range() {
+        let recorded = engine_at(
+            "win64-master-20261201T000000Z",
+            Channel::Master,
+            Some("2026-12-01T00:00:00Z"),
+        );
+        let compatible_next = engine_at(
+            "win64-master-20261202T000000Z",
+            Channel::Master,
+            Some("2026-12-02T00:00:00Z"),
+        );
+        let mut future_abi = engine_at(
+            "win64-master-20261203T000000Z",
+            Channel::Master,
+            Some("2026-12-03T00:00:00Z"),
+        );
+        future_abi.abi_version = reims_platform::adapter::LATEST_ABI + 1;
+        let engines = vec![
+            recorded.clone(),
+            compatible_next.clone(),
+            future_abi.clone(),
+        ];
+        assert_eq!(
+            crate::catalog::latest_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master],
+                "0.6.0",
+            )
+            .map(|e| e.engine_id),
+            Some(compatible_next.engine_id.clone())
+        );
+        assert_eq!(
+            crate::catalog::skipped_incompatible_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master],
+                "0.6.0",
+            )
+            .map(|e| e.engine_id),
+            Some(future_abi.engine_id.clone())
+        );
+        // ABI 0 is below the supported range too.
+        let mut legacy_abi = compatible_next.clone();
+        legacy_abi.abi_version = 0;
+        let engines = vec![recorded.clone(), legacy_abi];
+        assert!(
+            crate::catalog::latest_engine_update(
+                &engines,
+                &recorded.engine_id,
+                &[Channel::Master],
+                "0.6.0",
+            )
+            .is_none()
         );
     }
 
@@ -1076,6 +1411,132 @@ mod tests {
             serde_json::to_string(&manifest).expect("manifest json"),
         )
         .expect("write manifest");
+    }
+
+    fn write_bundle_manifest(root: &Path, manifest: &reims_core::prelude::EngineManifest) {
+        let dir = root.join("engines").join(&manifest.engine_id);
+        std::fs::create_dir_all(&dir).expect("bundle dir");
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string(manifest).expect("manifest json"),
+        )
+        .expect("write manifest");
+    }
+
+    fn bundle_manifest(engine_id: &str) -> reims_core::prelude::EngineManifest {
+        let mut manifest = reims_testkit::manifest();
+        manifest.engine_id = String::from(engine_id);
+        manifest.channel = Channel::Master;
+        manifest.video_prop_name = None;
+        manifest.ovmf_code_size = 1;
+        manifest.va_driver_name = None;
+        manifest.va_drivers_relpath = None;
+        manifest.files =
+            std::collections::BTreeMap::from([(String::from("bin/qemu"), "a".repeat(64))]);
+        manifest.guest_kexts = Vec::new();
+        manifest
+    }
+
+    #[test]
+    fn verify_unpacked_manifest_accepts_a_matching_compatible_bundle() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let release = engine("win64-master-20261202T000000Z", HostOs::current());
+        let mut manifest = bundle_manifest(&release.engine_id);
+        manifest.min_launcher_version = Some(String::from("0.6.0"));
+        write_bundle_manifest(root, &manifest);
+        let destination = root.join("engines").join(&release.engine_id);
+        crate::catalog::verify_unpacked_manifest(&destination, &release, "0.6.0")
+            .expect("matching bundle at the boundary version verifies");
+    }
+
+    #[test]
+    fn verify_unpacked_manifest_refuses_mismatched_or_incompatible_bundles() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let release = engine("win64-master-20261202T000000Z", HostOs::current());
+        let destination = root.join("engines").join(&release.engine_id);
+
+        // The catalog entry is compatible, the manifest inside the archive
+        // is not: this is the post-unpack mismatch install must refuse.
+        let mut manifest = bundle_manifest(&release.engine_id);
+        manifest.min_launcher_version = Some(String::from("99.0.0"));
+        write_bundle_manifest(root, &manifest);
+        let error = crate::catalog::verify_unpacked_manifest(&destination, &release, "0.6.0")
+            .expect_err("manifest requiring launcher 99 must be refused");
+        assert!(
+            error.to_string().contains("requires launcher >= 99.0.0"),
+            "{error}"
+        );
+
+        // A manifest naming a different engine is refused.
+        let other = bundle_manifest("win64-master-different");
+        write_bundle_manifest(root, &other);
+        // Write it where the release's bundle would be unpacked.
+        std::fs::create_dir_all(&destination).expect("bundle dir");
+        std::fs::write(
+            destination.join("manifest.json"),
+            serde_json::to_string(&other).expect("manifest json"),
+        )
+        .expect("write manifest");
+        let error = crate::catalog::verify_unpacked_manifest(&destination, &release, "0.6.0")
+            .expect_err("a foreign manifest must be refused");
+        assert!(error.to_string().contains("engine_id"), "{error}");
+
+        // A manifest disagreeing with the catalog on ABI is refused.
+        let mut manifest = bundle_manifest(&release.engine_id);
+        manifest.abi_version = reims_platform::adapter::LATEST_ABI + 1;
+        write_bundle_manifest(root, &manifest);
+        let error = crate::catalog::verify_unpacked_manifest(&destination, &release, "0.6.0")
+            .expect_err("an ABI mismatch must be refused");
+        assert!(error.to_string().contains("abi_version"), "{error}");
+
+        // A missing manifest is refused, not treated as compatible.
+        let empty = root.join("engines").join("win64-master-empty");
+        std::fs::create_dir_all(&empty).expect("bundle dir");
+        let mut missing = release.clone();
+        missing.engine_id = String::from("win64-master-empty");
+        let error = crate::catalog::verify_unpacked_manifest(&empty, &missing, "0.6.0")
+            .expect_err("a missing manifest must be refused");
+        assert!(error.to_string().contains("manifest"), "{error}");
+    }
+
+    #[test]
+    fn install_refuses_incompatible_release_before_downloading() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+
+        let mut future = engine("win64-master-future", HostOs::current());
+        future.min_launcher_version = Some(String::from("99.0.0"));
+        let error = install_with_cancel(
+            root,
+            &future,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect_err("a too-new minimum must refuse before any download");
+        assert!(
+            error.to_string().contains("requires launcher >= 99.0.0"),
+            "{error}"
+        );
+        assert!(
+            !root
+                .join("cache")
+                .join("win64-master-future.tar.zst.part")
+                .exists(),
+            "nothing was downloaded"
+        );
+
+        let mut future_abi = engine("win64-master-future-abi", HostOs::current());
+        future_abi.abi_version = reims_platform::adapter::LATEST_ABI + 1;
+        let error = install_with_cancel(
+            root,
+            &future_abi,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect_err("an out-of-range ABI must refuse before any download");
+        assert!(error.to_string().contains("abi_version"), "{error}");
     }
 
     #[test]

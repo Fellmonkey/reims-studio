@@ -107,6 +107,52 @@ if [[ -f "$util_dir/LICENSE" ]]; then
   cp "$util_dir/LICENSE" "$root/bundle/licenses/reims-util.LICENSE"
 fi
 
+# Third-party licence texts, mirroring upstream reims-vgpu's release layout
+# (see its .github/release.sh `package`). Every copy is guarded: Studio CI
+# pins vary -- some lack .github/third-party/ or parts of LICENSES/ -- and a
+# missing text must never fail an engine build, so absent files are skipped.
+copy_licence_if_present() {
+  local src="$1" dest_dir="$2"
+  if [[ -f "$src" ]]; then
+    mkdir -p "$dest_dir"
+    cp "$src" "$dest_dir/"
+  fi
+}
+copy_licence_dir_if_present() {
+  local src="$1" dest_dir="$2"
+  if [[ -d "$src" ]]; then
+    mkdir -p "$dest_dir"
+    cp -r "$src/." "$dest_dir/"
+  fi
+}
+mkdir -p "$root/bundle/licenses/third-party/qemu" \
+  "$root/bundle/licenses/third-party/reims-vgpu"
+copy_licence_if_present vendor/qemu/COPYING "$root/bundle/licenses/third-party/qemu"
+copy_licence_if_present vendor/qemu/LICENSE "$root/bundle/licenses/third-party/qemu"
+copy_licence_if_present LICENSE "$root/bundle/licenses/third-party/reims-vgpu"
+copy_licence_dir_if_present LICENSES "$root/bundle/licenses/third-party/reims-vgpu/LICENSES"
+# In-tree texts for MSYS2 packages that install none of their own (the
+# "ours" overrides the Windows leg below reuses); each beside its SOURCE
+# where the pin carries one.
+copy_licence_if_present .github/third-party/libidn2/COPYING.unicode \
+  "$root/bundle/licenses/third-party/libidn2"
+copy_licence_if_present .github/third-party/libidn2/SOURCE \
+  "$root/bundle/licenses/third-party/libidn2"
+copy_licence_if_present .github/third-party/lz4/BSD-2-Clause.txt \
+  "$root/bundle/licenses/third-party/lz4"
+copy_licence_if_present .github/third-party/lz4/SOURCE \
+  "$root/bundle/licenses/third-party/lz4"
+copy_licence_if_present .github/third-party/p11-kit/COPYING \
+  "$root/bundle/licenses/third-party/p11-kit"
+copy_licence_if_present .github/third-party/p11-kit/SOURCE \
+  "$root/bundle/licenses/third-party/p11-kit"
+# reims-util's texts under third-party/ as upstream ships them, beside the
+# flat licenses/reims-util.LICENSE copied above.
+copy_licence_if_present "$util_dir/LICENSE" \
+  "$root/bundle/licenses/third-party/reims-util"
+copy_licence_dir_if_present "$util_dir/LICENSES" \
+  "$root/bundle/licenses/third-party/reims-util/LICENSES"
+
 # arm64 VMs are created by reims-ctl itself (IPSW restore + Ambrosia), the same
 # way upstream install-ctl.sh does it. Windows hosts do not run arm64 VMs, so
 # only the Linux bundle needs the extra binary.
@@ -185,6 +231,97 @@ if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
   cp /clang64/bin/*_drv_video.dll "$root/bundle/vaapi/"
   driver="$(basename "$(ls "$root/bundle/vaapi/"*_drv_video.dll | head -n1)")"
   printf 'va_driver=%s\n' "$driver" >> "$outputs"
+
+  # Licence texts for the MSYS2 runtime DLLs actually shipped (bundle/bin/*.dll
+  # and bundle/vaapi/*.dll, after vulkan-1.dll was dropped above): a trimmed
+  # port of upstream reims-vgpu release.sh's msys2_ours/msys2_licences.
+  # DEVIATION from upstream, deliberately: upstream dies when a package
+  # installs no licence text, but here a missing pacman or licence is a loud
+  # WARNING and the build continues -- licence gathering must never break an
+  # engine build (Studio CI pins vary and MSYS2 package contents drift).
+  msys2_ours() {
+    case ${1#mingw-w64-clang-x86_64-} in
+      gmp | nettle)
+        printf '%s\n' LICENSES/LGPL-3.0-or-later.txt LICENSES/GPL-3.0-or-later.txt \
+          LICENSES/GPL-2.0-or-later.txt
+        ;;
+      libidn2)
+        printf '%s\n' LICENSES/LGPL-3.0-or-later.txt LICENSES/GPL-3.0-or-later.txt \
+          LICENSES/GPL-2.0-or-later.txt .github/third-party/libidn2/COPYING.unicode
+        ;;
+      gnutls) printf '%s\n' LICENSES/LGPL-2.1-or-later.txt LICENSES/GPL-3.0-or-later.txt ;;
+      gst-plugins-base | gstreamer) printf '%s\n' LICENSES/LGPL-2.1-or-later.txt ;;
+      lz4)
+        printf '%s\n' .github/third-party/lz4/BSD-2-Clause.txt LICENSES/GPL-2.0-or-later.txt
+        ;;
+      p11-kit) printf '%s\n' .github/third-party/p11-kit/COPYING ;;
+    esac
+  }
+  msys2_licences() {
+    local pkg="$1" dir="$2" ours="" files="" f="" to="" copied=0
+    ours="$(msys2_ours "$pkg")"
+    if [[ -n "$ours" ]]; then
+      while read -r f; do
+        [[ -n "$f" ]] || continue
+        if [[ -f "$root/$f" ]]; then
+          mkdir -p "$dir"
+          cp "$root/$f" "$dir/"
+          copied=1
+        else
+          echo "WARNING: licence text $f for MSYS2 package $pkg is missing from this engine pin; skipping it" >&2
+        fi
+      done <<<"$ours"
+      # SOURCE beside the in-tree texts, where the pin carries one.
+      while read -r f; do
+        [[ -n "$f" ]] || continue
+        if [[ -f "$root/${f%/*}/SOURCE" ]]; then
+          mkdir -p "$dir"
+          cp "$root/${f%/*}/SOURCE" "$dir/"
+        fi
+      done <<<"$ours"
+      if [[ "$copied" == 1 ]]; then
+        return 0
+      fi
+      echo "WARNING: no in-tree licence text for MSYS2 package $pkg could be gathered from this engine pin; falling back to the package's installed files" >&2
+    fi
+    if command -v pacman >/dev/null 2>&1; then
+      files="$(pacman -Qlq "$pkg" 2>/dev/null | grep '^/clang64/share/licenses/.*[^/]$' || true)"
+      if [[ -z "$files" ]]; then
+        files="$(pacman -Qlq "$pkg" 2>/dev/null | grep -iE '^/clang64/.*/(copying|licen[cs]e|notice)[^/]*$' || true)"
+      fi
+    fi
+    if [[ -z "$files" ]]; then
+      echo "WARNING: MSYS2 package $pkg installs no licence text that could be gathered; continuing without it" >&2
+      return 0
+    fi
+    while read -r f; do
+      [[ -n "$f" ]] || continue
+      [[ -f "$f" ]] || continue
+      to=${f#/clang64/share/licenses/}
+      to=${to#/clang64/}
+      mkdir -p "$(dirname "$dir/$to")"
+      cp "$f" "$dir/$to"
+    done <<<"$files"
+  }
+  if ! command -v pacman >/dev/null 2>&1; then
+    echo "WARNING: pacman is unavailable; licence texts for the shipped MSYS2 DLLs cannot be gathered" >&2
+  else
+    seen_pkgs=""
+    for dll in "$root/bundle/bin"/*.dll "$root/bundle/vaapi"/*.dll; do
+      [[ -e "$dll" ]] || continue
+      dll_name="$(basename "$dll")"
+      pkg="$(pacman -Qqo "/clang64/bin/$dll_name" 2>/dev/null | head -n 1 || true)"
+      if [[ -z "$pkg" ]]; then
+        echo "WARNING: shipped DLL $dll_name belongs to no MSYS2 package (pacman -Qqo found none); no licence gathered for it" >&2
+        continue
+      fi
+      case " $seen_pkgs " in
+        *" $pkg "*) continue ;;
+      esac
+      seen_pkgs="$seen_pkgs $pkg"
+      msys2_licences "$pkg" "$root/bundle/licenses/third-party/msys2/$pkg"
+    done
+  fi
 else
   # glibc, libvulkan and Mesa/NVIDIA drivers stay on the host.
   find "$root/bundle/bin" \( -name 'libc.so*' -o -name 'libvulkan.so*' \) -delete

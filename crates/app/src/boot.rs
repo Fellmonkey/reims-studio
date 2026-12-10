@@ -480,11 +480,18 @@ pub(crate) fn boot_from(
     // Fresh installs (no saved VM yet) start with the helpful trio on —
     // aspect lock, auto-resolution and file/image clipboard sync — and
     // borderless off; an existing VM seeds exactly what vm.toml holds.
-    let (seed_lock_aspect, seed_auto_resolution, seed_borderless, seed_clipboard_files) = vm_config
+    let (
+        seed_lock_aspect,
+        seed_displays,
+        seed_auto_resolution,
+        seed_borderless,
+        seed_clipboard_files,
+    ) = vm_config
         .as_ref()
-        .map_or((true, true, false, true), |config| {
+        .map_or((true, 1, true, false, true), |config| {
             (
                 config.lock_aspect_ratio,
+                config.displays,
                 config.auto_resolution,
                 config.borderless,
                 config.clipboard_files,
@@ -528,6 +535,7 @@ pub(crate) fn boot_from(
             forward_screen_sharing: false,
             auto_guest_setup: true,
             lock_aspect_ratio: seed_lock_aspect,
+            displays: seed_displays,
             auto_resolution: seed_auto_resolution,
             borderless: seed_borderless,
             clipboard_files: seed_clipboard_files,
@@ -673,6 +681,7 @@ pub(crate) fn boot_from(
             state: EngineUpdateState::Idle,
             banner_open: true,
             dismissed_engine_id: None,
+            skipped_incompatible_id: None,
             last_check: None,
             check_pending: false,
             subscribed: prefs.engine_update_channels.clone(),

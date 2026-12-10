@@ -34,6 +34,8 @@ pub(crate) struct VmCreateJob {
     /// system's first start.
     pub(crate) auto_guest_setup: bool,
     pub(crate) lock_aspect_ratio: bool,
+    /// How many displays the guest has (1 to 4).
+    pub(crate) displays: u32,
     pub(crate) auto_resolution: bool,
     pub(crate) borderless: bool,
     pub(crate) clipboard_files: bool,

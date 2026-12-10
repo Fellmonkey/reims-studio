@@ -12,6 +12,7 @@ require_env CHANNEL ENGINE_BUILD_ID OS_NAME QEMU_REF ENGINE_PREFIX
 py="$(python_bin)"
 abi_version="$(engine_meta abi_version)"
 macos_range="$(engine_meta supported_macos_range)"
+min_launcher_version="$(engine_meta min_launcher_version)"
 # The manifest names the engine source, not this repository, so resolve the
 # upstream checkout instead of copying the workflow's own commit (PY-01).
 source_revision="${SOURCE_REVISION:-$(git -C upstream/reims-vgpu rev-parse HEAD)}"
@@ -41,6 +42,9 @@ args=(
   --supported-macos-range "$macos_range"
   --set-toml upstream/reims-vgpu/guest/prebuilt/set.toml
 )
+if [ -n "$min_launcher_version" ]; then
+  args+=(--min-launcher-version "$min_launcher_version")
+fi
 if [ -n "${VIDEO_PROP:-}" ]; then
   args+=(--video-prop-name "$VIDEO_PROP")
 fi

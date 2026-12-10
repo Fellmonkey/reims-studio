@@ -82,6 +82,7 @@ struct Case {
     audio: bool,
     installer: bool,
     forwards: bool,
+    lock_aspect: bool,
 }
 
 const CASES: &[Case] = &[
@@ -93,6 +94,7 @@ const CASES: &[Case] = &[
         audio: true,
         installer: true,
         forwards: false,
+        lock_aspect: false,
     },
     Case {
         name: "linux-svga-sata-noaudio",
@@ -102,6 +104,7 @@ const CASES: &[Case] = &[
         audio: false,
         installer: false,
         forwards: false,
+        lock_aspect: false,
     },
     Case {
         name: "linux-lavapipe-nvme-audio",
@@ -111,6 +114,7 @@ const CASES: &[Case] = &[
         audio: true,
         installer: false,
         forwards: false,
+        lock_aspect: false,
     },
     Case {
         name: "windows-reims-nvme-audio-installer",
@@ -120,6 +124,7 @@ const CASES: &[Case] = &[
         audio: true,
         installer: true,
         forwards: false,
+        lock_aspect: false,
     },
     Case {
         name: "windows-svga-nvme-noaudio",
@@ -129,6 +134,7 @@ const CASES: &[Case] = &[
         audio: false,
         installer: false,
         forwards: false,
+        lock_aspect: false,
     },
     Case {
         name: "windows-lavapipe-sata-audio",
@@ -138,6 +144,7 @@ const CASES: &[Case] = &[
         audio: true,
         installer: false,
         forwards: false,
+        lock_aspect: false,
     },
     Case {
         name: "linux-reims-nvme-audio-forwards",
@@ -147,6 +154,7 @@ const CASES: &[Case] = &[
         audio: true,
         installer: false,
         forwards: true,
+        lock_aspect: false,
     },
     Case {
         name: "windows-reims-nvme-audio-forwards",
@@ -156,6 +164,20 @@ const CASES: &[Case] = &[
         audio: true,
         installer: false,
         forwards: true,
+        lock_aspect: false,
+    },
+    // Locked: the device carries the reduced shape (`resolution=16:9`)
+    // and no legacy aspect-lock env var, unlike the unlocked installer
+    // case above it mirrors.
+    Case {
+        name: "windows-reims-nvme-audio-installer-locked",
+        os: HostOs::Windows,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: true,
+        forwards: false,
+        lock_aspect: true,
     },
 ];
 
@@ -172,6 +194,7 @@ fn built(case: &Case) -> CommandSpec {
     if case.forwards {
         spec.vm.forwards = vec![GuestForward::ssh_loopback(), GuestForward::smb_lan()];
     }
+    spec.vm.lock_aspect_ratio = case.lock_aspect;
     adapter.build(&spec).expect("command")
 }
 

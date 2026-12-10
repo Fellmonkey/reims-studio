@@ -144,6 +144,31 @@ pub struct EngineManifest {
     /// for live migration. Absent in older manifests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// Lowest launcher version able to use this bundle, as a dotted-numeric
+    /// version without a `v` prefix, for example `0.6.0`. Absent (the form
+    /// every bundle published before this field existed carries) means the
+    /// bundle is compatible with every launcher version. Note the fail-safe
+    /// asymmetry: launchers older than this field reject the whole manifest
+    /// for its unknown field instead of merely refusing the bundle, which
+    /// is why engines carrying it must only be published once a launcher
+    /// that understands it has been released.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_launcher_version: Option<String>,
+}
+
+impl EngineManifest {
+    /// Returns true when this bundle requires a newer launcher than
+    /// `app_version`.
+    ///
+    /// An absent `min_launcher_version` is compatible with every launcher;
+    /// an unparseable `app_version` (or a malformed stored field) refuses,
+    /// fail-safe. The launcher version itself is owned by the app crate,
+    /// which passes its own `CARGO_PKG_VERSION` here — core never bakes a
+    /// version in.
+    #[must_use]
+    pub fn launcher_too_old(&self, app_version: &str) -> bool {
+        launcher_too_old(self.min_launcher_version.as_deref(), app_version)
+    }
 }
 
 impl Validate for EngineManifest {
@@ -204,6 +229,13 @@ impl Validate for EngineManifest {
                 format!("unsafe capability name: {capability}"),
             )?;
         }
+        if let Some(minimum) = &self.min_launcher_version {
+            ContractError::require(
+                is_valid_min_launcher_version(minimum),
+                "min_launcher_version",
+                "must be a dotted-numeric version without a 'v' prefix",
+            )?;
+        }
         Ok(())
     }
 }
@@ -240,6 +272,80 @@ pub struct EngineRelease {
     /// Pinned QEMU fork revision recorded in the index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qemu_revision: Option<String>,
+    /// Lowest launcher version able to use this bundle, as a dotted-numeric
+    /// version without a `v` prefix, for example `0.6.0`. Absent means the
+    /// bundle is compatible with every launcher version (see
+    /// [`EngineManifest::min_launcher_version`] for the publish-timing
+    /// caveat: older launchers reject the whole index over this field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_launcher_version: Option<String>,
+}
+
+impl EngineRelease {
+    /// Returns true when this bundle requires a newer launcher than
+    /// `app_version`. Same contract as
+    /// [`EngineManifest::launcher_too_old`].
+    #[must_use]
+    pub fn launcher_too_old(&self, app_version: &str) -> bool {
+        launcher_too_old(self.min_launcher_version.as_deref(), app_version)
+    }
+}
+
+/// Parses a dotted-numeric version into four components, padding missing
+/// components with 0 (`0.6` parses as `0.6.0.0`).
+///
+/// Accepts 1..=4 components, each a non-empty run of ASCII digits that fits
+/// in a `u32` (overflow is rejected). With `allow_v_prefix` a single leading
+/// `v`/`V` and surrounding whitespace are tolerated — that form is reserved
+/// for the running launcher's own version, never for the stored
+/// `min_launcher_version`, whose canonical form carries no prefix.
+fn parse_dotted_version(value: &str, allow_v_prefix: bool) -> Option<[u32; 4]> {
+    let value = if allow_v_prefix {
+        let trimmed = value.trim();
+        trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed)
+    } else {
+        value
+    };
+    let mut parts = [0_u32; 4];
+    let mut components = value.split('.');
+    for part in &mut parts {
+        let Some(component) = components.next() else {
+            break;
+        };
+        if component.is_empty() || !component.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *part = component.parse().ok()?;
+    }
+    // A fifth component makes the version malformed, not merely longer.
+    if components.next().is_some() {
+        return None;
+    }
+    Some(parts)
+}
+
+/// Whether `value` is a well-formed stored `min_launcher_version`: a
+/// dotted-numeric version in canonical (prefix-free) form.
+fn is_valid_min_launcher_version(value: &str) -> bool {
+    parse_dotted_version(value, false).is_some()
+}
+
+/// Shared comparison behind both `launcher_too_old` methods: absent minimum
+/// never refuses; any other unparseable side refuses (fail-safe).
+fn launcher_too_old(minimum: Option<&str>, app_version: &str) -> bool {
+    let Some(minimum) = minimum else {
+        return false;
+    };
+    let (Some(minimum), Some(app)) = (
+        parse_dotted_version(minimum, false),
+        parse_dotted_version(app_version, true),
+    ) else {
+        return true;
+    };
+    app < minimum
 }
 
 impl Validate for EngineRelease {
@@ -257,6 +363,14 @@ impl Validate for EngineRelease {
             "supported_macos_range",
             "must not be empty",
         )?;
+        ContractError::require(self.abi_version != 0, "abi_version", "must be at least 1")?;
+        if let Some(minimum) = &self.min_launcher_version {
+            ContractError::require(
+                is_valid_min_launcher_version(minimum),
+                "min_launcher_version",
+                "must be a dotted-numeric version without a 'v' prefix",
+            )?;
+        }
         Ok(())
     }
 }
@@ -319,6 +433,7 @@ mod tests {
             files: BTreeMap::new(),
             guest_kexts: Vec::new(),
             capabilities: Vec::new(),
+            min_launcher_version: None,
         }
     }
 
@@ -351,6 +466,7 @@ mod tests {
             built_at: None,
             source_revision: None,
             qemu_revision: None,
+            min_launcher_version: None,
         };
         let index = EngineIndex {
             schema_version: INDEX_SCHEMA_VERSION,
@@ -402,5 +518,148 @@ mod tests {
 
         manifest.capabilities = vec![String::from("Not A Capability!")];
         assert!(manifest.validate().is_err());
+    }
+
+    fn fixture_release() -> EngineRelease {
+        EngineRelease {
+            engine_id: String::from("linux64-master-abc"),
+            os: HostOs::Linux,
+            channel: Channel::Master,
+            abi_version: 1,
+            archive_sha256: sha('a'),
+            archive_size: 1,
+            url: String::from("https://example.invalid/engine.tar.zst"),
+            supported_macos_range: String::from("26.4+"),
+            changelog: None,
+            built_at: None,
+            source_revision: None,
+            qemu_revision: None,
+            min_launcher_version: None,
+        }
+    }
+
+    #[test]
+    fn manifest_min_launcher_version_is_optional_and_validated() {
+        // Absent is valid and serializes away, so older fixtures and
+        // already-published bundles keep parsing unchanged.
+        let mut manifest = fixture_manifest();
+        manifest.validate().expect("absent minimum is valid");
+        let raw = serde_json::to_string(&manifest).expect("serialize");
+        assert!(!raw.contains("min_launcher_version"), "{raw}");
+        let parsed: EngineManifest = serde_json::from_str(&raw).expect("parse");
+        assert_eq!(parsed.min_launcher_version, None);
+
+        // Present and well-formed round-trips.
+        manifest.min_launcher_version = Some(String::from("0.6.0"));
+        manifest.validate().expect("0.6.0 is valid");
+        let raw = serde_json::to_string(&manifest).expect("serialize");
+        assert!(raw.contains("\"min_launcher_version\":\"0.6.0\""), "{raw}");
+        let parsed: EngineManifest = serde_json::from_str(&raw).expect("parse");
+        assert_eq!(parsed.min_launcher_version.as_deref(), Some("0.6.0"));
+
+        for malformed in [
+            "",
+            "v0.6.0",
+            "0.6.0.0.0",
+            "0..6",
+            "0.6.",
+            ".6",
+            "0.6.x",
+            "0.6.0 ",
+            " 0.6.0",
+            "4294967296.0",
+        ] {
+            manifest.min_launcher_version = Some(String::from(malformed));
+            assert!(
+                manifest.validate().is_err(),
+                "{malformed:?} must be rejected"
+            );
+        }
+        for valid in ["0", "0.6", "0.6.0", "0.6.0.1", "10.20.30"] {
+            manifest.min_launcher_version = Some(String::from(valid));
+            manifest
+                .validate()
+                .unwrap_or_else(|error| panic!("{valid:?} must be valid: {error}"));
+        }
+    }
+
+    #[test]
+    fn release_min_launcher_version_is_optional_and_validated() {
+        let mut release = fixture_release();
+        release.validate().expect("absent minimum is valid");
+        let raw = serde_json::to_string(&release).expect("serialize");
+        assert!(!raw.contains("min_launcher_version"), "{raw}");
+        let parsed: EngineRelease = serde_json::from_str(&raw).expect("parse");
+        assert_eq!(parsed.min_launcher_version, None);
+
+        release.min_launcher_version = Some(String::from("0.6.0"));
+        release.validate().expect("0.6.0 is valid");
+        let raw = serde_json::to_string(&release).expect("serialize");
+        assert!(raw.contains("\"min_launcher_version\":\"0.6.0\""), "{raw}");
+        let parsed: EngineRelease = serde_json::from_str(&raw).expect("parse");
+        assert_eq!(parsed.min_launcher_version.as_deref(), Some("0.6.0"));
+
+        for malformed in ["", "v1.0", "1..0", "1.2.3.4.5", "latest", "4294967296"] {
+            release.min_launcher_version = Some(String::from(malformed));
+            assert!(
+                release.validate().is_err(),
+                "{malformed:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn release_requires_abi_version_at_least_one() {
+        let mut release = fixture_release();
+        release.abi_version = 0;
+        assert!(release.validate().is_err(), "abi 0 must be rejected");
+        release.abi_version = 1;
+        release.validate().expect("abi 1 is valid");
+    }
+
+    #[test]
+    fn launcher_too_old_compares_dotted_versions_with_zero_padding() {
+        // (stored minimum, app version, too old?)
+        let cases: &[(&str, &str, bool)] = &[
+            ("0.6.0", "0.6.0", false),  // equal is compatible
+            ("0.6.0", "0.6.1", false),  // newer launcher
+            ("0.6.0", "0.7", false),    // missing parts pad with 0
+            ("0.6.0", "0.5.9", true),   // older launcher
+            ("0.6", "0.6.0", false),    // stored side pads too
+            ("0.6.0.1", "0.6.0", true), // fourth component counts
+            ("1", "0.9.9", true),
+            ("1", "1", false),
+            ("0.10.0", "0.9.0", true),  // numeric, not lexicographic
+            ("0.6.0", "v0.6.0", false), // a v-prefixed running version parses
+            ("0.6.0", "V0.5.0", true),
+            ("0.6.0", "garbage", true), // unparseable app version refuses
+            ("0.6.0", "", true),
+            ("0.6.0", "0.6.x", true),
+            ("0.6.0", "0.6.0.0.0", true),
+            ("v0.6.0", "9.9.9", true), // malformed stored field refuses
+        ];
+        for (minimum, app_version, expected) in cases {
+            let mut manifest = fixture_manifest();
+            manifest.min_launcher_version = Some(String::from(*minimum));
+            assert_eq!(
+                manifest.launcher_too_old(app_version),
+                *expected,
+                "manifest minimum {minimum:?} vs app {app_version:?}"
+            );
+            let mut release = fixture_release();
+            release.min_launcher_version = Some(String::from(*minimum));
+            assert_eq!(
+                release.launcher_too_old(app_version),
+                *expected,
+                "release minimum {minimum:?} vs app {app_version:?}"
+            );
+        }
+        // Absent minimum never refuses, whatever the running version is.
+        let manifest = fixture_manifest();
+        assert!(!manifest.launcher_too_old("0.0.1"));
+        assert!(!manifest.launcher_too_old("garbage"));
+        let release = fixture_release();
+        assert!(!release.launcher_too_old("0.0.1"));
+        assert!(!release.launcher_too_old("garbage"));
     }
 }

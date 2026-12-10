@@ -15,6 +15,7 @@ use crate::{
     ActionKind, InstallerState, Message, Stage, Studio, TICKS_TO_CLEAR_SENTINEL, progress_detail,
     stop_bridge, vm_is_running, vm_qmp_socket,
 };
+use reims_core::prelude::{VmConfig, resolution_setting};
 
 /// Periodic tick: sentinel lifetime and live progress in the busy toast.
 pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
@@ -167,10 +168,14 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         // blocking worker, never on the UI thread: at most one probe in
         // flight, retried every 10 ticks while the pid or window is
         // unknown and a window preference is actually active.
+        // Probing (and the Wayland warning) is only worth it for a
+        // preference the launcher itself must apply to the window: a
+        // shaped VM's aspect is kept by the engine natively, on Wayland
+        // included, so only the fallback snap counts as active here.
         let prefs_active = studio
             .vm_config
             .as_ref()
-            .is_some_and(|config| config.borderless || config.lock_aspect_ratio);
+            .is_some_and(|config| config.borderless || aspect_lock_fallback(config));
         let probe_reachable = !cfg!(target_os = "linux")
             || guest_window_probe_reachable(
                 std::env::var_os("WAYLAND_DISPLAY").is_some(),
@@ -482,6 +487,21 @@ fn warn_guest_window_unreachable(studio: &mut Studio) {
     }
 }
 
+/// Whether the aspect lock falls back to the launcher's own window snap
+/// for `config`: lock on, on a mode that supports it, no auto-resolution
+/// (whose stored size may not be the guest's actual one), and no shape
+/// was emitted for the stored resolution — a shape past the step bound
+/// registers as a plain size the window resizes freely. Judged with
+/// shape support taken as given: on a pre-shape bundle the legacy env
+/// locks a fitting shape natively, so the snap is owed exactly the same
+/// cases (the ones whose step does not fit).
+fn aspect_lock_fallback(config: &VmConfig) -> bool {
+    config.lock_aspect_ratio
+        && config.graphics.supports_aspect_lock()
+        && !config.auto_resolution
+        && !resolution_setting(config.resolution, true, true, true).contains(':')
+}
+
 /// Applies borderless and aspect-lock preferences to the running guest
 /// window. Window discovery is cached per boot; failures are silent by
 /// design (an engine build owns its window — the launcher only adjusts it
@@ -490,7 +510,7 @@ fn apply_guest_window_preferences(studio: &mut Studio) {
     let Some(config) = studio.vm_config.clone() else {
         return;
     };
-    if !config.borderless && !config.lock_aspect_ratio && !studio.vm.borderless_applied {
+    if !config.borderless && !aspect_lock_fallback(&config) && !studio.vm.borderless_applied {
         return;
     }
     // Discovery is asynchronous (see the tick probe above): with no pid
@@ -518,13 +538,11 @@ fn apply_guest_window_preferences(studio: &mut Studio) {
     } else if studio.vm.borderless_applied && reims_platform::set_borderless(&window, false) {
         studio.vm.borderless_applied = false;
     }
-    // The poll-based snap is the fallback for engines without the native
-    // aspect-lock switch (set at start). With auto-resolution the stored
-    // resolution may not be the guest's actual one, so the native switch
-    // alone applies there.
-    if config.lock_aspect_ratio
-        && config.graphics.supports_aspect_lock()
-        && !config.auto_resolution
+    // The poll-based snap is only the fallback case ([`aspect_lock_fallback`]):
+    // a registered shape is kept by the engine window natively, and with
+    // auto-resolution the stored resolution may not be the guest's actual
+    // one, so no snap of the launcher's applies there either.
+    if aspect_lock_fallback(&config)
         && let Some((width, height)) = reims_platform::client_size(&window)
     {
         if studio.vm.aspect_size == Some((width, height)) {
@@ -554,8 +572,52 @@ fn apply_guest_window_preferences(studio: &mut Studio) {
 
 #[cfg(test)]
 mod tests {
+    use super::aspect_lock_fallback;
     use super::aspect_mismatched;
     use super::guest_window_probe_reachable;
+    use reims_core::prelude::{GraphicsMode, Resolution, VmConfig};
+
+    fn locked(width: u32, height: u32, graphics: GraphicsMode) -> VmConfig {
+        let mut config = VmConfig::new("macos-tahoe");
+        config.lock_aspect_ratio = true;
+        config.graphics = graphics;
+        config.resolution = Resolution { width, height };
+        config
+    }
+
+    /// The launcher snap is owed only where no shape was emitted: a
+    /// fitting locked Reims size is kept natively, a shape past the
+    /// step bound (43:18, 1366x768) is not, and neither are an unlocked
+    /// or auto-resolution VM or a lock the mode does not support.
+    #[test]
+    fn aspect_snap_is_only_the_fallback_case() {
+        assert!(!aspect_lock_fallback(&locked(
+            1920,
+            1080,
+            GraphicsMode::Reims
+        )));
+        assert!(aspect_lock_fallback(&locked(
+            3440,
+            1440,
+            GraphicsMode::Reims
+        )));
+        assert!(aspect_lock_fallback(&locked(
+            1366,
+            768,
+            GraphicsMode::Reims
+        )));
+        assert!(!aspect_lock_fallback(&locked(
+            3440,
+            1440,
+            GraphicsMode::SvgaSafe
+        )));
+        let mut unlocked = locked(3440, 1440, GraphicsMode::Reims);
+        unlocked.lock_aspect_ratio = false;
+        assert!(!aspect_lock_fallback(&unlocked));
+        let mut auto = locked(3440, 1440, GraphicsMode::Reims);
+        auto.auto_resolution = true;
+        assert!(!aspect_lock_fallback(&auto));
+    }
 
     /// Native Wayland exposes no X11 window; XWayland (DISPLAY set) does.
     #[test]

@@ -32,6 +32,42 @@ pub(super) fn apply_engine_to_vm(
     if studio.suspend.info.is_some() {
         return Err(studio.locale.tr("engine-update-suspended-note"));
     }
+    // Compatibility gates, checked against both the catalog entry and the
+    // manifest unpacked on disk (the index is only a claim about the
+    // archive). A bundle whose manifest is missing is left for the
+    // provisioning error below to name; a present one must pass here.
+    if let Some(reason) = catalog::release_incompatibility(engine, env!("CARGO_PKG_VERSION")) {
+        return Err(studio.locale.tr_error("act-engine-incompatible", reason));
+    }
+    let manifest_path = reims_engine_mgr::engine_dir(&studio.portable_root, &engine.engine_id)
+        .join("manifest.json");
+    if let Ok(manifest) =
+        reims_core::prelude::load_json::<reims_core::prelude::EngineManifest>(&manifest_path)
+    {
+        if manifest.engine_id != engine.engine_id {
+            return Err(studio.locale.tr_error(
+                "act-engine-incompatible",
+                format!(
+                    "installed manifest engine_id {} != catalog {}",
+                    manifest.engine_id, engine.engine_id
+                ),
+            ));
+        }
+        if let Some(reason) =
+            catalog::manifest_incompatibility(&manifest, env!("CARGO_PKG_VERSION"))
+        {
+            return Err(studio.locale.tr_error("act-engine-incompatible", reason));
+        }
+        if manifest.abi_version != engine.abi_version {
+            return Err(studio.locale.tr_error(
+                "act-engine-incompatible",
+                format!(
+                    "installed manifest abi_version {} != catalog {}",
+                    manifest.abi_version, engine.abi_version
+                ),
+            ));
+        }
+    }
     let config = read_vm_config(&studio.portable_root, &studio.vm_name).map_err(|error| {
         studio
             .locale

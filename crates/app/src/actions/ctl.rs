@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use reims_core::prelude::{ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, VmConfig};
+use reims_core::prelude::{
+    ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, VmConfig, resolution_setting,
+};
 use reims_engine_mgr::{Tool, bundle_ovmf_code, engine_dir, tool};
 
 use crate::error::{AppError, AppResult};
@@ -65,10 +67,23 @@ impl CtlReplyKind {
     }
 }
 
-/// Environment switch the engine's display reads to lock the guest window
-/// to the guest resolution's aspect ratio. Set only for the accelerated
-/// graphics mode; the safe-mode device has no such switch.
+/// Legacy environment switch a pre-shape engine's display reads to lock
+/// the guest window to the guest resolution's aspect ratio. Current
+/// engines take the lock from the resolution shape registered at create
+/// time and ignore this switch, so it is set at start only when the
+/// installed bundle's `reims-ctl` does not understand shapes (and then
+/// only for the accelerated graphics mode; the safe-mode device has no
+/// such switch in either shape).
 pub(crate) const ASPECT_LOCK_ENV: &str = "REIMS_VGPU_WINDOW_LOCK_ASPECT";
+
+/// Whether a start should carry the legacy [`ASPECT_LOCK_ENV`] switch:
+/// aspect lock on, on a mode that supports it, against a bundle whose
+/// `reims-ctl` cannot register a shape. A shape-capable bundle either
+/// registers the shape (step within the bound) or ignores the switch
+/// entirely, so it is never set there.
+pub(crate) fn legacy_aspect_lock_env(config: &VmConfig, shape_supported: bool) -> bool {
+    config.lock_aspect_ratio && config.graphics.supports_aspect_lock() && !shape_supported
+}
 
 /// The `--graphics` value to pass at registration, if any.
 ///
@@ -88,27 +103,38 @@ pub(crate) fn graphics_flag_value(
     }
 }
 
-/// Which `create` flags a `reims-ctl create --help` text advertises.
+/// Which `create` features a `reims-ctl create --help` text advertises.
 /// A named-field struct (not a tuple or adjacent positional booleans)
-/// so the two support bits can never be swapped silently at a call
-/// site: every consumer reads `graphics_supported` /
-/// `forwards_supported` by name.
+/// so the support bits can never be swapped silently at a call
+/// site: every consumer reads the support bits by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CreateFlagSupport {
     /// Whether `create --help` advertises `--graphics`.
     graphics_supported: bool,
     /// Whether `create --help` advertises `--forward`.
     forwards_supported: bool,
+    /// Whether `create --help` advertises the resolution shape grammar
+    /// (`WIDTH:HEIGHT`): only then does `--resolution a:b` register a
+    /// shape the window keeps; an older tool would refuse or misread it,
+    /// so its starts keep the plain size plus the legacy lock env.
+    shape_supported: bool,
+    /// Whether `create --help` advertises `--displays`: only then can a
+    /// registration ask for more than one display; an older tool would
+    /// refuse the flag, so a multi-display VM is refused here instead
+    /// of silently registering with one display.
+    displays_supported: bool,
 }
 
 /// Derives [`CreateFlagSupport`] from a `create --help` text — the exact
 /// substring logic the old per-flag probes used (`--graphics` /
-/// `--forward` anywhere in the help text), pinned field-by-field by the
-/// unit tests below.
+/// `--forward` anywhere in the help text, and `WIDTH:HEIGHT` for the
+/// shape grammar), pinned field-by-field by the unit tests below.
 fn flag_support(help_text: &str) -> CreateFlagSupport {
     CreateFlagSupport {
         graphics_supported: help_text.contains("--graphics"),
         forwards_supported: help_text.contains("--forward"),
+        shape_supported: help_text.contains("WIDTH:HEIGHT"),
+        displays_supported: help_text.contains("--displays"),
     }
 }
 
@@ -122,13 +148,13 @@ fn flag_support(help_text: &str) -> CreateFlagSupport {
 /// the `--dir`/`--disk`/`--opencore`/`--installer` paths in the argv are
 /// derived from.
 ///
-/// Refusal precedence is graphics first, then forwards: Safe Mode on a
-/// tool without `--graphics` is refused even when configured forwards
-/// would also be refused on the same tool. Both refusals are returned
-/// before any argv is built, and callers must obtain (and propagate)
-/// the plan before mutating anything — unregistering the VM or
-/// recreating its directory — so a refused registration keeps the VM's
-/// existing registration intact.
+/// Refusal precedence is graphics first, then displays, then forwards:
+/// Safe Mode on a tool without `--graphics` is refused even when
+/// configured forwards would also be refused on the same tool. All
+/// refusals are returned before any argv is built, and callers must
+/// obtain (and propagate) the plan before mutating anything —
+/// unregistering the VM or recreating its directory — so a refused
+/// registration keeps the VM's existing registration intact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RegistrationPlan {
     /// Full `reims-ctl create` argv (`OsString` so non-UTF-8 paths in
@@ -149,8 +175,10 @@ struct RegistrationPlan {
 ///
 /// Returns [`AppError::Ctl`] with the graphics refusal when Safe Mode
 /// graphics were configured on a tool that does not accept `--graphics`
-/// (checked first), or with the forwards refusal when forwards were
-/// configured on a tool that does not accept `--forward`.
+/// (checked first), with the displays refusal when more than one
+/// display was configured on a tool that does not accept `--displays`,
+/// or with the forwards refusal when forwards were configured on a tool
+/// that does not accept `--forward`.
 fn plan_registration(
     root: &Path,
     config: &VmConfig,
@@ -164,6 +192,12 @@ fn plan_registration(
         return Err(AppError::Ctl(String::from(
             "this engine's reims-ctl has no --graphics; update the engine \
              to use Safe Mode graphics",
+        )));
+    }
+    if config.displays > 1 && !flags.displays_supported {
+        return Err(AppError::Ctl(String::from(
+            "this engine's reims-ctl has no --displays; update the engine \
+             or reduce the display count to 1",
         )));
     }
     if !config.forwards.is_empty() && !flags.forwards_supported {
@@ -193,9 +227,14 @@ fn plan_registration(
         OsString::from("--memory"),
         OsString::from(format!("{}M", config.ram_mib)),
         OsString::from("--resolution"),
-        OsString::from(format!(
-            "{}x{}",
-            config.resolution.width, config.resolution.height
+        // The reduced shape when locked, supported and the probe says
+        // this tool understands shapes; the plain size otherwise (the
+        // legacy env at start covers a pre-shape tool).
+        OsString::from(resolution_setting(
+            config.resolution,
+            config.lock_aspect_ratio,
+            config.graphics.supports_aspect_lock(),
+            flags.shape_supported,
         )),
         OsString::from("--audio"),
         OsString::from("true"),
@@ -209,6 +248,13 @@ fn plan_registration(
     if let Some(graphics) = graphics_flag {
         argv.push(OsString::from("--graphics"));
         argv.push(OsString::from(graphics));
+    }
+    // Static display count: passed only above one (the tool's default),
+    // as a single count — it replicates the one `--resolution` entry
+    // above to every display.
+    if config.displays > 1 {
+        argv.push(OsString::from("--displays"));
+        argv.push(OsString::from(config.displays.to_string()));
     }
     if flags.forwards_supported {
         for forward in &config.forwards {
@@ -231,8 +277,9 @@ fn plan_registration(
 
 /// Sequences the two registration preflight refusals in their pinned
 /// precedence: the planner refusal carried by `first` (Safe Mode
-/// without `--graphics` before forwards without `--forward`, as
-/// [`plan_registration`] orders them) is reported before the
+/// without `--graphics` before several displays without `--displays`
+/// before forwards without `--forward`, as [`plan_registration`]
+/// orders them) is reported before the
 /// forwarded-port check is even run; the port-busy refusal from
 /// `check_forward_ports` only surfaces once the plan (or the command
 /// built from it) is acceptable.
@@ -331,11 +378,18 @@ impl CtlClient {
 
     /// Starts a registered VM.
     ///
+    /// `set_legacy_aspect_lock_env` is [`legacy_aspect_lock_env`] for the
+    /// config being started: the pre-shape engines' aspect-lock switch,
+    /// set only against a bundle whose tool cannot register a shape. A
+    /// shape registered at create time needs no env at start (current
+    /// engines ignore the switch), so callers pass the probe outcome
+    /// rather than the raw lock setting.
+    ///
     /// # Errors
     ///
     /// Returns the tool's failure text and writes the same text to
     /// `vms/<name>/vm-launch.log`.
-    pub(crate) fn start(&self, name: &str, lock_aspect: bool) -> AppResult<()> {
+    pub(crate) fn start(&self, name: &str, set_legacy_aspect_lock_env: bool) -> AppResult<()> {
         self.ensure_bin()?;
         if !ctl_vm_dir(&self.root, name).join("vm.toml").is_file() {
             return Err(AppError::Ctl(String::from(
@@ -344,7 +398,7 @@ impl CtlClient {
         }
         let mut command = self.command();
         command.arg("start").arg(name);
-        if lock_aspect {
+        if set_legacy_aspect_lock_env {
             command.env(ASPECT_LOCK_ENV, "1");
         }
         let output = command
@@ -498,6 +552,55 @@ impl CtlClient {
         }
     }
 
+    /// Replaces the registered display resolution (`reims-ctl set
+    /// --resolution`). Used at resume to apply a lock or resolution
+    /// change made since the suspend, before the incoming start reads
+    /// the registration. The tool only edits its registry here, so this
+    /// is safe while the VM is suspended (no QEMU process runs).
+    ///
+    /// # Errors
+    ///
+    /// Returns the tool's stderr when the resolution cannot be set.
+    pub(crate) fn set_resolution(&self, name: &str, resolution: &str) -> AppResult<()> {
+        self.ensure_bin()?;
+        let output = self
+            .output(&["set", name, "--resolution", resolution])
+            .map_err(|error| AppError::Ctl(format!("cannot set resolution: {error}")))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(AppError::Ctl(format!(
+                "reims-ctl set failed: {}",
+                stderr(&output)
+            )))
+        }
+    }
+
+    /// Applies the resolution a fresh start would register to a suspended
+    /// VM's registration, when it differs from the registered one and the
+    /// display count is unchanged. A changed display count is a topology
+    /// change a suspended machine cannot take, so it is left for the next
+    /// fresh start's re-registration. An unreadable settings file changes
+    /// nothing: the start that follows surfaces the real error.
+    pub(crate) fn apply_resume_resolution(
+        &self,
+        name: &str,
+        expected: &str,
+        expected_displays: u32,
+    ) -> AppResult<()> {
+        let Ok(text) = std::fs::read_to_string(ctl_vm_dir(&self.root, name).join("vm.toml")) else {
+            return Ok(());
+        };
+        let registered = ctl_registered_resolution(&text);
+        let displays_match = ctl_registered_displays(&text) == expected_displays;
+        if let Some(resolution) =
+            resume_resolution_update(registered.as_deref(), expected, displays_match)
+        {
+            self.set_resolution(name, &resolution)?;
+        }
+        Ok(())
+    }
+
     /// The tool's `create --help` text, fetched once: empty when the
     /// binary is missing or the probe cannot run, so every flag reads as
     /// unsupported — exactly the old per-flag probe's answer.
@@ -507,6 +610,13 @@ impl CtlClient {
         }
         self.output(&["create", "--help"])
             .map_or_else(|_| String::new(), |output| combined(&output))
+    }
+
+    /// Whether the installed bundle's `reims-ctl` advertises the
+    /// resolution shape grammar in `create --help`: one probe of the
+    /// same text [`Self::register`] reads for its flag support.
+    pub(crate) fn shape_supported(&self) -> bool {
+        flag_support(&self.create_help_text()).shape_supported
     }
 
     /// Builds the `reims-ctl create` command that registers a VM.
@@ -531,7 +641,8 @@ impl CtlClient {
     /// # Errors
     ///
     /// Returns [`AppError::Ctl`] when the plan refuses registration: Safe
-    /// Mode graphics on a tool that does not accept `--graphics`, or
+    /// Mode graphics on a tool that does not accept `--graphics`, more
+    /// than one display on a tool that does not accept `--displays`, or
     /// configured forwards on a tool that does not accept `--forward`.
     fn create_command(
         &self,
@@ -581,9 +692,10 @@ impl CtlClient {
         // the forwarded-port check by `registration_preflight`. This
         // ordering is load-bearing — preflight before mutation: building
         // the command plans the registration (`plan_registration`, via
-        // `create_command`), which is where both tool-flag refusals
-        // live (Safe Mode without `--graphics` first, then configured
-        // forwards without `--forward`), and the port-busy refusal
+        // `create_command`), which is where the tool-flag refusals
+        // live (Safe Mode without `--graphics` first, then several
+        // displays without `--displays`, then configured forwards
+        // without `--forward`), and the port-busy refusal
         // (`check_forward_port_free`) is only consulted once the plan
         // passed, still before anything is unregistered: either refusal
         // returns before the `delete` / `remove_dir_all` recreation
@@ -817,7 +929,21 @@ fn ctl_forwards_match(text: &str, forwards: &[GuestForward]) -> bool {
 /// only rewrites its own `vm.toml`; `reims-ctl` attaches whatever its copy
 /// says, so a mismatch must re-register or the installer stays attached and
 /// the VM keeps booting into its Recovery instead of the installed system),
-/// or disagrees about the forwarded host ports it holds.
+/// or disagrees about the forwarded host ports it holds, or about the
+/// resolution string it holds: toggling the aspect lock or resolving a
+/// new auto size changes the shape/size the next start must register
+/// (`expected_resolution`, the [`resolution_setting`] output for the
+/// resolved config including the installed tool's shape support), and a
+/// registration still holding the old spelling would boot the wrong
+/// window shape — a shape is baked in at registration, unlike the
+/// start-time env it replaced. The static display count is baked in the
+/// same way: a registration whose `[display] count` (`expected_displays`)
+/// disagrees — a missing line reads as one, as pre-multi-display
+/// registrations saved — is stale.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each expected registration fact (paths, installer, forwards, graphics, resolution, displays) is judged independently"
+)]
 pub(crate) fn ctl_registration_stale(
     root: &Path,
     name: &str,
@@ -825,6 +951,8 @@ pub(crate) fn ctl_registration_stale(
     installer_attached: bool,
     forwards: &[GuestForward],
     graphics: GraphicsMode,
+    expected_resolution: &str,
+    expected_displays: u32,
 ) -> bool {
     let toml = ctl_vm_dir(root, name).join("vm.toml");
     let Ok(text) = std::fs::read_to_string(&toml) else {
@@ -864,6 +992,8 @@ pub(crate) fn ctl_registration_stale(
         || missing_share
         || !ctl_forwards_match(&text, forwards)
         || ctl_graphics_stale(&text, graphics)
+        || ctl_resolution_stale(&text, expected_resolution)
+        || ctl_displays_stale(&text, expected_displays)
 }
 
 /// Whether a registration text mentions `path`: separators are normalized
@@ -891,6 +1021,83 @@ fn ctl_graphics_stale(text: &str, graphics: GraphicsMode) -> bool {
         Some(registered) => Some(registered.as_str()) != expected,
         None => graphics == GraphicsMode::SvgaSafe,
     }
+}
+
+/// The resolution a resume must set before its incoming start, when the
+/// registered one differs from the expected one and the display count is
+/// unchanged. A missing registered line changes nothing here (unlike
+/// staleness, which treats it as stale for a fresh registration): what the
+/// registration holds is unknown, so the resume leaves it alone.
+fn resume_resolution_update(
+    registered: Option<&str>,
+    expected: &str,
+    displays_match: bool,
+) -> Option<String> {
+    if !displays_match {
+        return None;
+    }
+    match registered {
+        Some(registered) if !registered.eq_ignore_ascii_case(expected) => {
+            Some(expected.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Whether the registered resolution disagrees with the one the next
+/// start would register. A registration with no `resolution` line
+/// cannot prove it holds the expected spelling, so it counts as stale
+/// (unlike graphics, whose absent key reads as the accelerated default
+/// a registration was necessarily created with).
+fn ctl_resolution_stale(text: &str, expected: &str) -> bool {
+    match ctl_registered_resolution(text) {
+        Some(registered) => !registered.eq_ignore_ascii_case(expected),
+        None => true,
+    }
+}
+
+/// Whether the registered display count disagrees with the configured
+/// one. A registration with no `[display] count` line predates static
+/// multi-display (or holds the one default display, which upstream
+/// does not save), so it reads as one.
+fn ctl_displays_stale(text: &str, expected: u32) -> bool {
+    ctl_registered_displays(text) != expected
+}
+
+/// The `[display] count = N` value of a `reims-ctl` settings file:
+/// upstream saves the count under that key only above one, so a missing
+/// line (or an unparseable one) reads as one display. Section-aware like
+/// [`ctl_network_mac`], so a `count` elsewhere in the file never counts.
+fn ctl_registered_displays(text: &str) -> u32 {
+    let mut in_display = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_display = line == "[display]";
+            continue;
+        }
+        if in_display
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("count")
+        {
+            return value.trim().parse::<u32>().unwrap_or(1);
+        }
+    }
+    1
+}
+
+/// The `resolution = "…"` value of a `reims-ctl` settings file, if
+/// present, read the way [`ctl_registered_graphics`] reads its line.
+fn ctl_registered_resolution(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("resolution") {
+            return Some(value.trim().trim_matches('"').trim_matches('\'').to_owned());
+        }
+    }
+    None
 }
 
 /// The `graphics = "…"` value of a `reims-ctl` settings file, if present.
@@ -964,6 +1171,8 @@ mod tests {
                 super::CreateFlagSupport {
                     graphics_supported,
                     forwards_supported: true,
+                    shape_supported: true,
+                    displays_supported: true,
                 },
             )
             .map(|command| args_of(&command))
@@ -991,34 +1200,26 @@ mod tests {
             mac,
             offline,
             gpu_select,
-            graphics_supported,
-            forwards_supported,
+            super::CreateFlagSupport {
+                graphics_supported,
+                forwards_supported,
+                shape_supported: false,
+                displays_supported: true,
+            },
         )
     }
 
-    /// [`plan_argv`] at an explicit root; renders the plan's `OsString`
-    /// argv lossily for exact comparisons.
+    /// [`plan_argv`] at an explicit root and flag support; renders the
+    /// plan's `OsString` argv lossily for exact comparisons.
     fn plan_argv_at(
         root: &Path,
         config: &VmConfig,
         mac: &str,
         offline: bool,
         gpu_select: &str,
-        graphics_supported: bool,
-        forwards_supported: bool,
+        flags: super::CreateFlagSupport,
     ) -> Result<Vec<String>, AppError> {
-        super::plan_registration(
-            root,
-            config,
-            mac,
-            offline,
-            gpu_select,
-            super::CreateFlagSupport {
-                graphics_supported,
-                forwards_supported,
-            },
-        )
-        .map(|plan| {
+        super::plan_registration(root, config, mac, offline, gpu_select, flags).map(|plan| {
             plan.argv
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
@@ -1043,12 +1244,24 @@ mod tests {
     /// The exact `create` argv expected for [`planner_config`] (online,
     /// installer attached, the pinned MAC), in the order `create_command`
     /// has always produced it: head flags and paths first, then
-    /// `--graphics`, then each `--forward`, then `--gpu`, then
-    /// `--installer` last. Tests pass the literal flag values they pin.
+    /// `--graphics`, then `--displays` (above one display only), then
+    /// each `--forward`, then `--gpu`, then `--installer` last. Tests
+    /// pass the literal flag values they pin.
     fn expected_create_argv(
         graphics: Option<&str>,
         forward_values: &[&str],
         gpu: Option<&str>,
+    ) -> Vec<String> {
+        expected_create_argv_with_displays(graphics, forward_values, gpu, None)
+    }
+
+    /// [`expected_create_argv`] with an explicit `--displays` expectation
+    /// (Some above one display, mirroring the planner's emission).
+    fn expected_create_argv_with_displays(
+        graphics: Option<&str>,
+        forward_values: &[&str],
+        gpu: Option<&str>,
+        displays: Option<u32>,
     ) -> Vec<String> {
         let root = Path::new("C:/ReimsStudio");
         let vm_dir = root.join("vms").join("vm1");
@@ -1079,6 +1292,10 @@ mod tests {
         if let Some(graphics) = graphics {
             expected.push(String::from("--graphics"));
             expected.push(graphics.to_owned());
+        }
+        if let Some(displays) = displays {
+            expected.push(String::from("--displays"));
+            expected.push(displays.to_string());
         }
         for value in forward_values {
             expected.push(String::from("--forward"));
@@ -1132,7 +1349,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let engine = "win64-master-test";
         assert!(
-            ctl_registration_stale(&root, "vm1", engine, false, &[], GraphicsMode::Reims),
+            ctl_registration_stale(
+                &root,
+                "vm1",
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
             "missing registration is stale"
         );
 
@@ -1142,7 +1368,7 @@ mod tests {
         std::fs::write(
             dir.join("vm.toml"),
             format!(
-                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\n",
+                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\nresolution = \"1920x1080\"\n",
                 disk.display().to_string().replace('\\', "/"),
                 root.join("engines")
                     .join(engine)
@@ -1154,11 +1380,29 @@ mod tests {
         )
         .expect("vm.toml");
         assert!(
-            !ctl_registration_stale(&root, "vm1", engine, false, &[], GraphicsMode::Reims),
+            !ctl_registration_stale(
+                &root,
+                "vm1",
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
             "matching registration is fresh"
         );
         assert!(
-            ctl_registration_stale(&root, "vm1", engine, true, &[], GraphicsMode::Reims),
+            ctl_registration_stale(
+                &root,
+                "vm1",
+                engine,
+                true,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
             "an attached installer missing from the registration is stale"
         );
         assert!(
@@ -1168,7 +1412,9 @@ mod tests {
                 "win64-other-engine",
                 false,
                 &[],
-                GraphicsMode::Reims
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
             ),
             "an engine switch makes the registration stale"
         );
@@ -1178,13 +1424,22 @@ mod tests {
         std::fs::write(
             dir.join("vm.toml"),
             format!(
-                "disk = '{}'\n",
+                "disk = '{}'\nresolution = \"1920x1080\"\n",
                 disk.display().to_string().replace('\\', "/")
             ),
         )
         .expect("vm.toml without share");
         assert!(
-            ctl_registration_stale(&root, "vm1", engine, false, &[], GraphicsMode::Reims),
+            ctl_registration_stale(
+                &root,
+                "vm1",
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
             "a registration that lost its -L share path is stale"
         );
 
@@ -1193,7 +1448,7 @@ mod tests {
         std::fs::write(
             dir.join("vm.toml"),
             format!(
-                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\n[network]\n\
+                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\nresolution = \"1920x1080\"\n[network]\n\
                  mac = \"52:54:00:aa:bb:cc\"\n[[network.forwards]]\n\
                  protocol = \"tcp\"\nbind = \"all\"\nhost_port = 1445\nguest_port = 445\n",
                 disk.display().to_string().replace('\\', "/"),
@@ -1214,12 +1469,23 @@ mod tests {
                 engine,
                 false,
                 &[GuestForward::smb_lan()],
-                GraphicsMode::Reims
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
             ),
             "a registration holding the configured forward is fresh"
         );
         assert!(
-            ctl_registration_stale(&root, "vm1", engine, false, &[], GraphicsMode::Reims),
+            ctl_registration_stale(
+                &root,
+                "vm1",
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
             "a registration holding a forward the VM no longer asks for is stale"
         );
         assert!(
@@ -1229,9 +1495,102 @@ mod tests {
                 engine,
                 false,
                 &[GuestForward::ssh_loopback()],
-                GraphicsMode::Reims
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
             ),
             "a registration holding a different forward is stale"
+        );
+
+        // The same registration judged against a new expected resolution
+        // (aspect lock toggled on): the registered plain size no longer
+        // matches the shape the next start must register.
+        assert!(
+            ctl_registration_stale(
+                &root,
+                "vm1",
+                engine,
+                false,
+                &[GuestForward::smb_lan()],
+                GraphicsMode::Reims,
+                "16:9",
+                1
+            ),
+            "a shape expected against a registered size is stale"
+        );
+
+        // The display count baked into the registration: judged against
+        // the configured count, a `[display] count = 1` registration is
+        // stale for three displays and fresh for one, and a registration
+        // with no count line at all (pre-multi-display) reads as one.
+        std::fs::write(
+            dir.join("vm.toml"),
+            format!(
+                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\nresolution = \"1920x1080\"\n\
+                 [display]\ncount = 1\n",
+                disk.display().to_string().replace('\\', "/"),
+                root.join("engines")
+                    .join(engine)
+                    .join("share/qemu")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            ),
+        )
+        .expect("vm.toml with one display");
+        assert!(
+            !ctl_registration_stale(
+                &root,
+                "vm1",
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
+            "a one-display registration is fresh for one display"
+        );
+        assert!(
+            ctl_registration_stale(
+                &root,
+                "vm1",
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                3
+            ),
+            "a one-display registration is stale for three displays"
+        );
+        std::fs::write(
+            dir.join("vm.toml"),
+            format!(
+                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\nresolution = \"1920x1080\"\n\
+                 [display]\n",
+                disk.display().to_string().replace('\\', "/"),
+                root.join("engines")
+                    .join(engine)
+                    .join("share/qemu")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            ),
+        )
+        .expect("vm.toml without a count line");
+        assert!(
+            ctl_registration_stale(
+                &root,
+                "vm1",
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                2
+            ),
+            "a registration with no count line reads as one display"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1474,35 +1833,66 @@ mod tests {
             flag_support("usage: create [--graphics <mode>] [--forward <rule>]"),
             CreateFlagSupport {
                 graphics_supported: true,
-                forwards_supported: true
+                forwards_supported: true,
+                shape_supported: false,
+                displays_supported: false
             }
         );
         assert_eq!(
             flag_support("usage: create [--graphics <mode>]"),
             CreateFlagSupport {
                 graphics_supported: true,
-                forwards_supported: false
+                forwards_supported: false,
+                shape_supported: false,
+                displays_supported: false
             }
         );
         assert_eq!(
             flag_support("usage: create [--forward <rule>]"),
             CreateFlagSupport {
                 graphics_supported: false,
-                forwards_supported: true
+                forwards_supported: true,
+                shape_supported: false,
+                displays_supported: false
             }
         );
         assert_eq!(
             flag_support("usage: create"),
             CreateFlagSupport {
                 graphics_supported: false,
-                forwards_supported: false
+                forwards_supported: false,
+                shape_supported: false,
+                displays_supported: false
             }
         );
         assert_eq!(
             flag_support(""),
             CreateFlagSupport {
                 graphics_supported: false,
-                forwards_supported: false
+                forwards_supported: false,
+                shape_supported: false,
+                displays_supported: false
+            }
+        );
+        // The shape grammar is probed by its `WIDTH:HEIGHT` spelling in
+        // the resolution help, like the flags by their names.
+        assert_eq!(
+            flag_support("usage: create [--resolution WIDTH:HEIGHT]"),
+            CreateFlagSupport {
+                graphics_supported: false,
+                forwards_supported: false,
+                shape_supported: true,
+                displays_supported: false
+            }
+        );
+        // The display count is probed by its `--displays` flag name.
+        assert_eq!(
+            flag_support("usage: create [--displays <N>]"),
+            CreateFlagSupport {
+                graphics_supported: false,
+                forwards_supported: false,
+                shape_supported: false,
+                displays_supported: true
             }
         );
     }
@@ -1635,6 +2025,61 @@ mod tests {
         );
     }
 
+    /// Static multi-display at registration: `--displays N` is passed
+    /// only above one display (a single `--resolution` entry, which the
+    /// tool replicates), and several displays on a tool without the flag
+    /// are refused — never silently registered as one display.
+    #[test]
+    fn plan_registration_passes_displays_only_above_one_and_refuses_without_support() {
+        let root = Path::new("C:/ReimsStudio");
+        let plan = |config: &VmConfig, displays_supported: bool| {
+            plan_argv_at(
+                root,
+                config,
+                "52:54:00:11:22:33",
+                false,
+                "",
+                super::CreateFlagSupport {
+                    graphics_supported: true,
+                    forwards_supported: true,
+                    shape_supported: false,
+                    displays_supported,
+                },
+            )
+        };
+
+        // One display: no flag, whether or not the tool supports it.
+        let single = planner_config(GraphicsMode::Reims);
+        for supported in [true, false] {
+            let argv = plan(&single, supported).expect("one display always plans");
+            assert_eq!(
+                argv,
+                expected_create_argv(Some("reims-vgpu"), &[], None),
+                "displays_supported={supported}"
+            );
+            assert!(!argv.iter().any(|arg| arg == "--displays"), "{argv:?}");
+        }
+
+        // Several displays on a supporting tool: one `--displays N`,
+        // resolution still a single entry.
+        let mut multi = planner_config(GraphicsMode::Reims);
+        multi.displays = 3;
+        let argv = plan(&multi, true).expect("supported multi-display plans");
+        assert_eq!(
+            argv,
+            expected_create_argv_with_displays(Some("reims-vgpu"), &[], None, Some(3))
+        );
+        assert_eq!(resolution_value(&argv), "1920x1080");
+
+        // Several displays on a tool without the flag: refused.
+        let error =
+            plan(&multi, false).expect_err("multi-display without --displays must be refused");
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --displays; update the engine or reduce the display count to 1"),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn plan_registration_refuses_forwards_when_the_tool_lacks_the_forward_flag() {
         let mut config = planner_config(GraphicsMode::Reims);
@@ -1683,6 +2128,8 @@ mod tests {
             super::CreateFlagSupport {
                 graphics_supported: false,
                 forwards_supported: false,
+                shape_supported: false,
+                displays_supported: false,
             },
         );
         let port_check_ran = Cell::new(false);
@@ -1718,6 +2165,8 @@ mod tests {
             super::CreateFlagSupport {
                 graphics_supported: true,
                 forwards_supported: false,
+                shape_supported: false,
+                displays_supported: true,
             },
         );
         let port_check_ran = Cell::new(false);
@@ -1751,6 +2200,8 @@ mod tests {
             super::CreateFlagSupport {
                 graphics_supported: true,
                 forwards_supported: true,
+                shape_supported: false,
+                displays_supported: true,
             },
         );
         let error = super::registration_preflight(plan_result, || {
@@ -1773,6 +2224,8 @@ mod tests {
         let flags = super::CreateFlagSupport {
             graphics_supported: true,
             forwards_supported: true,
+            shape_supported: false,
+            displays_supported: true,
         };
         let expected = super::plan_registration(
             Path::new("C:/ReimsStudio"),
@@ -1803,8 +2256,20 @@ mod tests {
         // element, never shell-split or joined.
         let root = Path::new("C:/Reims Studio");
         let config = planner_config(GraphicsMode::Reims);
-        let argv = plan_argv_at(root, &config, "52:54:00:11:22:33", false, "", true, true)
-            .expect("supported plan");
+        let argv = plan_argv_at(
+            root,
+            &config,
+            "52:54:00:11:22:33",
+            false,
+            "",
+            super::CreateFlagSupport {
+                graphics_supported: true,
+                forwards_supported: true,
+                shape_supported: true,
+                displays_supported: true,
+            },
+        )
+        .expect("supported plan");
         let value_after = |flag: &str| {
             argv.windows(2)
                 .find(|pair| pair[0] == flag)
@@ -1880,5 +2345,163 @@ mod tests {
             "graphics = \"vmware-svga\"\n",
             GraphicsMode::Reims
         ));
+    }
+
+    /// A registered size against an expected shape (and vice versa) is
+    /// stale both ways; only an exact spelling match is fresh, and a
+    /// registration with no resolution line proves nothing.
+    #[test]
+    fn a_resolution_change_makes_the_registration_stale() {
+        use super::ctl_resolution_stale;
+        assert!(!ctl_resolution_stale(
+            "resolution = \"1920x1080\"\n",
+            "1920x1080"
+        ));
+        assert!(!ctl_resolution_stale("resolution = \"16:9\"\n", "16:9"));
+        assert!(ctl_resolution_stale("resolution = \"1920x1080\"\n", "16:9"));
+        assert!(ctl_resolution_stale("resolution = \"16:9\"\n", "1920x1080"));
+        assert!(ctl_resolution_stale("disk = 'x'\n", "1920x1080"));
+        assert!(ctl_resolution_stale("disk = 'x'\n", "16:9"));
+    }
+
+    /// The registered `[display] count` drives staleness: a missing line
+    /// reads as one (pre-multi-display registrations, which upstream
+    /// never save the default), an explicit count matches only itself,
+    /// and a `count` outside the `[display]` section never counts.
+    #[test]
+    fn a_display_count_change_makes_the_registration_stale() {
+        use super::{ctl_displays_stale, ctl_registered_displays};
+
+        let one = "[display]\ncount = 1\nresolution = \"1920x1080\"\n";
+        assert_eq!(ctl_registered_displays(one), 1);
+        assert!(!ctl_displays_stale(one, 1));
+        assert!(ctl_displays_stale(one, 3));
+
+        let missing = "[display]\nresolution = \"1920x1080\"\n";
+        assert_eq!(ctl_registered_displays(missing), 1);
+        assert!(!ctl_displays_stale(missing, 1));
+        assert!(ctl_displays_stale(missing, 2));
+
+        let three = "[display]\ncount = 3\nresolution = \"1920x1080\"\n";
+        assert_eq!(ctl_registered_displays(three), 3);
+        assert!(!ctl_displays_stale(three, 3));
+        assert!(ctl_displays_stale(three, 2));
+
+        assert_eq!(ctl_registered_displays("count = 4\ndisk = 'x'\n"), 1);
+        assert_eq!(
+            ctl_registered_displays("[other]\ncount = 4\n[display]\nresolution = \"16:9\"\n"),
+            1
+        );
+    }
+
+    /// A resume sets the expected resolution only when the registered one
+    /// differs and the display count is unchanged; a count change (a
+    /// topology change a suspended machine cannot take) and an unreadable
+    /// registration leave the resume untouched.
+    #[test]
+    fn a_resume_resolution_update_needs_a_difference_and_the_same_count() {
+        use super::resume_resolution_update;
+
+        assert_eq!(
+            resume_resolution_update(Some("1920x1080"), "16:9", true).as_deref(),
+            Some("16:9")
+        );
+        assert_eq!(
+            resume_resolution_update(Some("16:9"), "1920x1080", true).as_deref(),
+            Some("1920x1080")
+        );
+        assert_eq!(resume_resolution_update(Some("16:9"), "16:9", true), None);
+        assert_eq!(
+            resume_resolution_update(Some("16:9"), "1920x1080", false),
+            None
+        );
+        assert_eq!(resume_resolution_update(None, "16:9", true), None);
+    }
+
+    /// The `--resolution` value in one planned argv.
+    fn resolution_value(argv: &[String]) -> &str {
+        argv.windows(2)
+            .find(|pair| pair[0].as_str() == "--resolution")
+            .map(|pair| pair[1].as_str())
+            .expect("--resolution present")
+    }
+
+    /// Locked planner variants: a shape only for a locked, supported
+    /// mode against a shape-capable tool; the plain size for a
+    /// pre-shape tool, Lavapipe, Safe Mode, and a shape past the step
+    /// bound.
+    #[test]
+    fn plan_registration_shapes_the_resolution_only_when_locked_and_supported() {
+        let root = Path::new("C:/ReimsStudio");
+        let plan = |config: &VmConfig, shape_supported: bool| {
+            plan_argv_at(
+                root,
+                config,
+                "52:54:00:11:22:33",
+                false,
+                "",
+                super::CreateFlagSupport {
+                    graphics_supported: true,
+                    forwards_supported: true,
+                    shape_supported,
+                    displays_supported: true,
+                },
+            )
+            .expect("plan")
+        };
+        let locked = |graphics: GraphicsMode, width: u32, height: u32| {
+            let mut config = planner_config(graphics);
+            config.lock_aspect_ratio = true;
+            config.resolution.width = width;
+            config.resolution.height = height;
+            config
+        };
+
+        assert_eq!(
+            resolution_value(&plan(&locked(GraphicsMode::Reims, 1920, 1080), true)),
+            "16:9"
+        );
+        assert_eq!(
+            resolution_value(&plan(&locked(GraphicsMode::Reims, 1920, 1080), false)),
+            "1920x1080"
+        );
+        assert_eq!(
+            resolution_value(&plan(&locked(GraphicsMode::Lavapipe, 1920, 1080), true)),
+            "1920x1080"
+        );
+        assert_eq!(
+            resolution_value(&plan(&locked(GraphicsMode::SvgaSafe, 1920, 1080), true)),
+            "1920x1080"
+        );
+        assert_eq!(
+            resolution_value(&plan(&locked(GraphicsMode::Reims, 3440, 1440), true)),
+            "3440x1440"
+        );
+        // Unlocked stays plain even on a shape-capable tool.
+        assert_eq!(
+            resolution_value(&plan(&planner_config(GraphicsMode::Reims), true)),
+            "1920x1080"
+        );
+    }
+
+    /// The legacy env is owed only to a pre-shape tool: locked and
+    /// supported, but not when the tool registers shapes itself, not
+    /// unlocked, and not on a mode without a lock.
+    #[test]
+    fn legacy_aspect_lock_env_is_only_for_pre_shape_tools() {
+        use super::legacy_aspect_lock_env;
+
+        let mut config = planner_config(GraphicsMode::Reims);
+        config.lock_aspect_ratio = true;
+        assert!(legacy_aspect_lock_env(&config, false));
+        assert!(!legacy_aspect_lock_env(&config, true));
+
+        let mut unlocked = config.clone();
+        unlocked.lock_aspect_ratio = false;
+        assert!(!legacy_aspect_lock_env(&unlocked, false));
+
+        let mut safe = config.clone();
+        safe.graphics = GraphicsMode::SvgaSafe;
+        assert!(!legacy_aspect_lock_env(&safe, false));
     }
 }

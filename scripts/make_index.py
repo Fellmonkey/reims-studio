@@ -33,6 +33,7 @@ from release_tools import (
     parse_engine_id,
     run,
     sha256_file,
+    validate_min_launcher_version,
 )
 
 LOGGER = logging.getLogger("make_index")
@@ -54,6 +55,13 @@ def parse_args() -> argparse.Namespace:
         "--supported-macos-range",
         default=meta["supported_macos_range"],
         help="macOS range (default from engine-meta.toml)",
+    )
+    parser.add_argument(
+        "--min-launcher-version",
+        default=meta.get("min_launcher_version"),
+        help="lowest launcher version that can use the new entries "
+        "(default from engine-meta.toml when set; merged previous entries "
+        "keep whatever they already carry)",
     )
     parser.add_argument(
         "--engine-meta",
@@ -91,6 +99,7 @@ def resolve_meta(args: argparse.Namespace) -> None:
     meta = load_engine_meta(args.engine_meta)
     args.abi_version = meta["abi_version"]
     args.supported_macos_range = meta["supported_macos_range"]
+    args.min_launcher_version = meta.get("min_launcher_version")
 
 
 def validate(args: argparse.Namespace) -> None:
@@ -101,6 +110,11 @@ def validate(args: argparse.Namespace) -> None:
         raise ReleaseError("--abi-version must be at least 1", EXIT_USAGE)
     if not args.supported_macos_range.strip():
         raise ReleaseError("--supported-macos-range must not be empty", EXIT_USAGE)
+    if getattr(args, "min_launcher_version", None) is not None:
+        try:
+            args.min_launcher_version = validate_min_launcher_version(args.min_launcher_version)
+        except ReleaseError as error:
+            raise ReleaseError(str(error), EXIT_USAGE) from error
     if not args.assets.is_dir():
         raise ReleaseError(f"asset directory not found: {args.assets}")
     if args.previous_index is not None and not args.previous_index.is_file():
@@ -152,6 +166,7 @@ def build_index(args: argparse.Namespace, changelog: str | None) -> dict[str, An
     """
     engines: list[dict[str, Any]] = []
     seen: set[str] = set()
+    min_launcher_version = getattr(args, "min_launcher_version", None)
     for archive in sorted(args.assets.glob("*.tar.zst")):
         try:
             engine = parse_engine_id(archive.name.removesuffix(".tar.zst"))
@@ -172,6 +187,11 @@ def build_index(args: argparse.Namespace, changelog: str | None) -> dict[str, An
                 "archive_size": archive.stat().st_size,
                 "url": f"{args.base_url.rstrip('/')}/{quote(archive.name)}",
                 "supported_macos_range": args.supported_macos_range,
+                **(
+                    {"min_launcher_version": min_launcher_version}
+                    if min_launcher_version
+                    else {}
+                ),
                 **({"changelog": changelog} if changelog else {}),
                 **({"built_at": args.built_at} if args.built_at else {}),
                 **({"source_revision": args.source_revision} if args.source_revision else {}),

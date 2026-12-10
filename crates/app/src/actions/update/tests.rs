@@ -216,6 +216,44 @@ fn dashboard_keymap_edits_save_vm_toml() {
 }
 
 #[test]
+fn wizard_display_count_reaches_the_vm_config() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let _ = update(&mut studio, Message::SetDisplays(3));
+
+    let config = crate::vm::vm_config(&studio).expect("config");
+    assert_eq!(config.displays, 3);
+}
+
+#[test]
+fn dashboard_display_count_saves_vm_toml_and_clamps() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let mut studio = boot_with_root(root);
+    let vm_dir = root.join("vms").join(&studio.vm_name);
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    let path = vm_dir.join("vm.toml");
+    let config = VmConfig::new(studio.vm_name.clone());
+    fsutil::write_toml(&path, &config).expect("vm.toml");
+    studio.vm_config = Some(config);
+
+    let _ = update(&mut studio, Message::SetDisplays(2));
+    assert_eq!(studio.status.tone, Tone::Success);
+    let saved: VmConfig = load_toml(&path).expect("rewritten vm.toml");
+    assert_eq!(saved.displays, 2);
+    assert_eq!(
+        studio.vm_config.as_ref().map(|config| config.displays),
+        Some(2)
+    );
+
+    // Out-of-range picks clamp into 1..=4 before persisting.
+    let _ = update(&mut studio, Message::SetDisplays(9));
+    let saved: VmConfig = load_toml(&path).expect("rewritten vm.toml");
+    assert_eq!(saved.displays, 4);
+    assert_eq!(studio.form.displays, 4);
+}
+
+#[test]
 fn keymap_custom_tab_forces_selection_until_a_preset_is_picked() {
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();
@@ -1039,6 +1077,236 @@ fn engine_update_failed_download_keeps_the_offer_without_pending_apply() {
     ));
 }
 
+/// Rewrites a recorded bundle's manifest with a minimum launcher version,
+/// the way an archive whose index entry disagrees with its manifest would
+/// arrive after unpacking.
+fn set_bundle_min_launcher_version(root: &std::path::Path, engine_id: &str, minimum: Option<&str>) {
+    let path = root.join("engines").join(engine_id).join("manifest.json");
+    let mut manifest: reims_core::prelude::EngineManifest =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("manifest"))
+            .expect("manifest json");
+    manifest.min_launcher_version = minimum.map(ToOwned::to_owned);
+    std::fs::write(
+        &path,
+        serde_json::to_string(&manifest).expect("manifest json"),
+    )
+    .expect("write manifest");
+}
+
+#[test]
+fn engine_update_incompatible_newest_build_is_skipped_and_logged_once() {
+    use crate::state::EngineUpdateState;
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let vm_name = studio.vm_name.clone();
+    let old = engine_release_at(
+        "win64-master-20261201T000000Z",
+        Channel::Master,
+        "2026-12-01T00:00:00Z",
+    );
+    let mut incompatible_newest = engine_release_at(
+        "win64-master-20261202T000000Z",
+        Channel::Master,
+        "2026-12-02T00:00:00Z",
+    );
+    incompatible_newest.min_launcher_version = Some(String::from("99.0.0"));
+    record_engine(directory.path(), &vm_name, &old.engine_id, Channel::Master);
+
+    let _ = update(
+        &mut studio,
+        Message::CatalogBootRefreshed(Ok(vec![old.clone(), incompatible_newest.clone()])),
+    );
+    assert!(
+        matches!(studio.engine_update.state, EngineUpdateState::Idle),
+        "an incompatible newest build produces no offer"
+    );
+    assert!(studio.engine_update.state.candidate().is_none());
+    let log = studio.logs.page(0, 256);
+    assert_eq!(
+        log.matches(&incompatible_newest.engine_id).count(),
+        1,
+        "the skipped build is logged once: {log}"
+    );
+    assert!(log.contains("skipped"), "{log}");
+
+    // Evaluating the same catalog again does not repeat the log line.
+    let _ = update(
+        &mut studio,
+        Message::CatalogBootRefreshed(Ok(vec![old, incompatible_newest.clone()])),
+    );
+    assert!(matches!(
+        studio.engine_update.state,
+        EngineUpdateState::Idle
+    ));
+    assert_eq!(
+        studio
+            .logs
+            .page(0, 256)
+            .matches(&incompatible_newest.engine_id)
+            .count(),
+        1,
+        "already-logged skipped builds stay quiet"
+    );
+}
+
+#[test]
+fn engine_update_incompatible_newest_still_offers_next_compatible_build() {
+    use crate::state::EngineUpdateState;
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let vm_name = studio.vm_name.clone();
+    let old = engine_release_at(
+        "win64-master-20261201T000000Z",
+        Channel::Master,
+        "2026-12-01T00:00:00Z",
+    );
+    let compatible_next = engine_release_at(
+        "win64-master-20261202T000000Z",
+        Channel::Master,
+        "2026-12-02T00:00:00Z",
+    );
+    let mut incompatible_newest = engine_release_at(
+        "win64-master-20261203T000000Z",
+        Channel::Master,
+        "2026-12-03T00:00:00Z",
+    );
+    incompatible_newest.min_launcher_version = Some(String::from("99.0.0"));
+    record_engine(directory.path(), &vm_name, &old.engine_id, Channel::Master);
+
+    let _ = update(
+        &mut studio,
+        Message::CatalogBootRefreshed(Ok(vec![
+            old.clone(),
+            compatible_next.clone(),
+            incompatible_newest,
+        ])),
+    );
+    assert!(
+        matches!(&studio.engine_update.state, EngineUpdateState::Available { candidate, .. } if candidate.engine_id == compatible_next.engine_id),
+        "the newest build this launcher can use is offered"
+    );
+}
+
+#[test]
+fn apply_engine_refuses_incompatible_release_and_manifest() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let vm_name = studio.vm_name.clone();
+    studio.vm.liveness_override = Some(false);
+    let old = engine_release_at(
+        "win64-master-20261201T000000Z",
+        Channel::Master,
+        "2026-12-01T00:00:00Z",
+    );
+    record_engine(directory.path(), &vm_name, &old.engine_id, Channel::Master);
+    let vm_dir = directory.path().join("vms").join(&vm_name);
+
+    // The catalog entry itself is incompatible.
+    let mut incompatible = engine_release_at(
+        "win64-master-20261202T000000Z",
+        Channel::Master,
+        "2026-12-02T00:00:00Z",
+    );
+    incompatible.min_launcher_version = Some(String::from("99.0.0"));
+    record_engine(
+        directory.path(),
+        &vm_name,
+        &incompatible.engine_id,
+        Channel::Master,
+    );
+    std::fs::write(vm_dir.join("engine.id"), format!("{}\n", old.engine_id))
+        .expect("restore engine.id");
+    studio.engines = vec![old.clone(), incompatible.clone()];
+    studio.selected_engine = Some(1);
+    let _ = update(&mut studio, Message::ApplyEngine);
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(
+        studio.status.text.contains("incompatible"),
+        "{}",
+        studio.status.text
+    );
+    assert_eq!(
+        std::fs::read_to_string(vm_dir.join("engine.id"))
+            .expect("engine.id")
+            .trim(),
+        old.engine_id,
+        "a refused apply leaves the recorded engine untouched"
+    );
+
+    // The catalog entry is compatible but the unpacked manifest is not.
+    let manifest_incompatible = engine_release_at(
+        "win64-master-20261203T000000Z",
+        Channel::Master,
+        "2026-12-03T00:00:00Z",
+    );
+    record_engine(
+        directory.path(),
+        &vm_name,
+        &manifest_incompatible.engine_id,
+        Channel::Master,
+    );
+    set_bundle_min_launcher_version(
+        directory.path(),
+        &manifest_incompatible.engine_id,
+        Some("99.0.0"),
+    );
+    std::fs::write(vm_dir.join("engine.id"), format!("{}\n", old.engine_id))
+        .expect("restore engine.id");
+    studio.engines = vec![old.clone(), manifest_incompatible];
+    studio.selected_engine = Some(1);
+    let _ = update(&mut studio, Message::ApplyEngine);
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(
+        studio.status.text.contains("incompatible"),
+        "{}",
+        studio.status.text
+    );
+    assert_eq!(
+        std::fs::read_to_string(vm_dir.join("engine.id"))
+            .expect("engine.id")
+            .trim(),
+        old.engine_id
+    );
+}
+
+#[test]
+fn post_unpack_mismatch_is_refused_and_cleaned_up() {
+    // The post-unpack half of install_with_cancel, exercised directly: the
+    // index entry is compatible, the manifest inside the archive is not.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let studio = boot_with_root(directory.path());
+    let vm_name = studio.vm_name.clone();
+    let release = engine_release_at(
+        "win64-master-20261202T000000Z",
+        Channel::Master,
+        "2026-12-02T00:00:00Z",
+    );
+    record_engine(
+        directory.path(),
+        &vm_name,
+        &release.engine_id,
+        Channel::Master,
+    );
+    set_bundle_min_launcher_version(directory.path(), &release.engine_id, Some("99.0.0"));
+    let destination = reims_engine_mgr::engine_dir(directory.path(), &release.engine_id);
+    assert!(destination.exists());
+    let error =
+        crate::catalog::verify_unpacked_install(&destination, &release, env!("CARGO_PKG_VERSION"))
+            .expect_err("a manifest requiring launcher 99 must be refused after unpack");
+    assert!(
+        error.to_string().contains("requires launcher >= 99.0.0"),
+        "{error}"
+    );
+    assert!(
+        !destination.exists(),
+        "the partial install is removed so it cannot be treated as installed"
+    );
+    assert!(!crate::catalog::engine_is_installed(
+        directory.path(),
+        &release
+    ));
+}
+
 #[test]
 fn set_language_switches_translator_and_persists_the_choice() {
     let directory = tempfile::tempdir().expect("temp dir");
@@ -1410,6 +1678,7 @@ fn every_message() -> Vec<Message> {
         Message::ToggleScreenSharingForward(true),
         Message::ToggleAutoGuestSetup(false),
         Message::ToggleLockAspect(false),
+        Message::SetDisplays(2),
         Message::ToggleAutoResolution(false),
         Message::ToggleBorderless(false),
         Message::ToggleClipboardFiles(false),
@@ -1592,6 +1861,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ToggleScreenSharingForward(_)
         | Message::ToggleAutoGuestSetup(_)
         | Message::ToggleLockAspect(_)
+        | Message::SetDisplays(_)
         | Message::ToggleAutoResolution(_)
         | Message::ToggleBorderless(_)
         | Message::ToggleClipboardFiles(_)

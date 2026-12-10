@@ -9,6 +9,7 @@ use crate::{
     Message, Studio, apply_edit, save_settings, set_vm_display_settings, set_vm_forwards,
     set_vm_keymap,
 };
+use reims_core::contracts::DISPLAYS_RANGE;
 use reims_core::prelude::{
     ForwardBind, ForwardProtocol, GuestForward, KeyBinding, KeymapConfig, KeymapPreset,
 };
@@ -233,6 +234,11 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::ToggleLockAspect(on) => {
             studio.form.lock_aspect_ratio = on;
+            apply_display_settings(studio);
+            Task::none()
+        }
+        Message::SetDisplays(count) => {
+            studio.form.displays = count.clamp(*DISPLAYS_RANGE.start(), *DISPLAYS_RANGE.end());
             apply_display_settings(studio);
             Task::none()
         }

@@ -26,6 +26,7 @@ use reims_core::prelude::VmConfig;
 use reims_core::prelude::effective_resolution;
 use reims_core::prelude::load_json;
 use reims_core::prelude::load_toml;
+use reims_core::prelude::resolution_setting;
 use reims_engine_mgr::Tool;
 use reims_engine_mgr::engine_dir;
 use reims_engine_mgr::tool;
@@ -83,6 +84,18 @@ fn resolved_for_start(config: &VmConfig) -> VmConfig {
 pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
     let client = CtlClient::at(&job.root, &job.engine_id);
     let config = read_vm_config(&job.root, &job.name).map_err(|error| error.to_string())?;
+    // The config registration will be planned from: with auto-resolution
+    // on, the target display's size replaces the stored one, so the
+    // staleness check below must judge the resolved size, not the stored
+    // one. The installed tool's shape support decides the spelling.
+    let start_config = resolved_for_start(&config);
+    let shape_supported = client.shape_supported();
+    let expected_resolution = resolution_setting(
+        start_config.resolution,
+        start_config.lock_aspect_ratio,
+        start_config.graphics.supports_aspect_lock(),
+        shape_supported,
+    );
     // A portable folder that moved, or an engine that changed since the VM
     // was registered, leaves absolute paths in reims-ctl's vm.toml pointing
     // at the old location; recreate the registration instead of failing.
@@ -94,9 +107,10 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
             config.installer_attached,
             &config.forwards,
             config.graphics,
+            &expected_resolution,
+            start_config.displays,
         );
     if register {
-        let start_config = resolved_for_start(&config);
         client
             .register(
                 &start_config,
@@ -105,9 +119,12 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
             )
             .map_err(|error| error.to_string())?;
     }
-    let lock_aspect = config.lock_aspect_ratio && config.graphics.supports_aspect_lock();
+    // A shape registered above needs no env at start; only a pre-shape
+    // bundle gets the legacy switch (see `legacy_aspect_lock_env`).
+    let set_legacy_aspect_lock_env =
+        crate::actions::ctl::legacy_aspect_lock_env(&config, shape_supported);
     client
-        .start(&job.name, lock_aspect)
+        .start(&job.name, set_legacy_aspect_lock_env)
         .map_err(|error| error.to_string())?;
     Ok(config)
 }
@@ -310,13 +327,42 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
     if bios.is_dir() {
         original_args = with_share_path(&original_args, &bios);
     }
+    // A resume never re-registers, but the resolution spelling is the
+    // registration's to set: a lock (or resolution) changed since the
+    // suspend is applied through `reims-ctl set --resolution` before the
+    // incoming start reads it, so the toggle takes effect on this resume.
+    // A changed display count is a topology change a suspended machine
+    // cannot take and still waits for the next fresh start. The legacy
+    // env decision is still the live one — a pre-shape bundle reads it at
+    // start either way, a shape bundle ignores it.
+    let shape_supported = client.shape_supported();
+    let (set_legacy_aspect_lock_env, resume_resolution) = match read_vm_config(&job.root, &job.name)
+    {
+        Ok(config) => {
+            let start_config = resolved_for_start(&config);
+            let expected = resolution_setting(
+                start_config.resolution,
+                start_config.lock_aspect_ratio,
+                start_config.graphics.supports_aspect_lock(),
+                shape_supported,
+            );
+            (
+                crate::actions::ctl::legacy_aspect_lock_env(&start_config, shape_supported),
+                Some((expected, start_config.displays)),
+            )
+        }
+        Err(_) => (false, None),
+    };
+    if let Some((expected, displays)) = &resume_resolution {
+        client
+            .apply_resume_resolution(&job.name, expected, *displays)
+            .map_err(|error| error.to_string())?;
+    }
     let incoming_args = merge_incoming_defer(&original_args);
     client
         .set_extra_args(&job.name, &incoming_args)
         .map_err(|error| error.to_string())?;
-    let lock_aspect = read_vm_config(&job.root, &job.name)
-        .is_ok_and(|config| config.lock_aspect_ratio && config.graphics.supports_aspect_lock());
-    let start_result = client.start(&job.name, lock_aspect);
+    let start_result = client.start(&job.name, set_legacy_aspect_lock_env);
     let restore_result = client.set_extra_args(&job.name, &original_args);
     let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, &job.name);
     let tr = crate::i18n::Translator::new(job.locale);
@@ -433,6 +479,7 @@ pub(crate) struct VmForm<'a> {
     pub(crate) forwards: &'a [GuestForward],
     pub(crate) auto_guest_setup: bool,
     pub(crate) lock_aspect_ratio: bool,
+    pub(crate) displays: u32,
     pub(crate) auto_resolution: bool,
     pub(crate) borderless: bool,
     pub(crate) clipboard_files: bool,
@@ -478,6 +525,7 @@ impl VmForm<'_> {
         config.forwards = self.forwards.to_vec();
         config.auto_guest_setup = self.auto_guest_setup;
         config.lock_aspect_ratio = self.lock_aspect_ratio;
+        config.displays = self.displays;
         config.auto_resolution = self.auto_resolution;
         config.borderless = self.borderless;
         config.clipboard_files = self.clipboard_files;
@@ -510,6 +558,7 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         forwards: &forwards,
         auto_guest_setup: studio.form.auto_guest_setup,
         lock_aspect_ratio: studio.form.lock_aspect_ratio,
+        displays: studio.form.displays,
         auto_resolution: studio.form.auto_resolution,
         borderless: studio.form.borderless,
         clipboard_files: studio.form.clipboard_files,
@@ -556,6 +605,7 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         ),
         auto_guest_setup: studio.form.auto_guest_setup,
         lock_aspect_ratio: studio.form.lock_aspect_ratio,
+        displays: studio.form.displays,
         auto_resolution: studio.form.auto_resolution,
         borderless: studio.form.borderless,
         clipboard_files: studio.form.clipboard_files,
@@ -574,6 +624,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         forwards: &job.forwards,
         auto_guest_setup: job.auto_guest_setup,
         lock_aspect_ratio: job.lock_aspect_ratio,
+        displays: job.displays,
         auto_resolution: job.auto_resolution,
         borderless: job.borderless,
         clipboard_files: job.clipboard_files,
@@ -891,11 +942,13 @@ pub(crate) fn set_vm_keymap(studio: &mut Studio, keymap: KeymapConfig) -> AppRes
 /// start; borderless and file clipboard sync take effect on the running VM.
 pub(crate) fn set_vm_display_settings(studio: &mut Studio) -> AppResult<()> {
     let lock_aspect_ratio = studio.form.lock_aspect_ratio;
+    let displays = studio.form.displays;
     let auto_resolution = studio.form.auto_resolution;
     let borderless = studio.form.borderless;
     let clipboard_files = studio.form.clipboard_files;
     update_saved_config(studio, |config| {
         config.lock_aspect_ratio = lock_aspect_ratio;
+        config.displays = displays;
         config.auto_resolution = auto_resolution;
         config.borderless = borderless;
         config.clipboard_files = clipboard_files;

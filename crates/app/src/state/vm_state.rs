@@ -31,6 +31,9 @@ pub(crate) struct VmFormState {
     pub(crate) auto_guest_setup: bool,
     /// Keep the guest window at the guest resolution's aspect ratio.
     pub(crate) lock_aspect_ratio: bool,
+    /// How many displays the guest has (1 to 4); every display uses the
+    /// one stored resolution for now.
+    pub(crate) displays: u32,
     /// Resolve the guest resolution from the target display at every start.
     pub(crate) auto_resolution: bool,
     /// Start with the guest window borderless.

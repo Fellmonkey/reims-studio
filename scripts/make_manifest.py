@@ -15,7 +15,14 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from release_tools import ReleaseError, atomic_write_json, load_engine_meta, run, sha256_file
+from release_tools import (
+    ReleaseError,
+    atomic_write_json,
+    load_engine_meta,
+    run,
+    sha256_file,
+    validate_min_launcher_version,
+)
 
 
 def kext_names(value: Any) -> list[str]:
@@ -69,6 +76,12 @@ def parse_args() -> argparse.Namespace:
         default=meta["supported_macos_range"],
         help="macOS range (default from engine-meta.toml)",
     )
+    parser.add_argument(
+        "--min-launcher-version",
+        default=meta.get("min_launcher_version"),
+        help="lowest launcher version that can use this bundle "
+        "(default from engine-meta.toml when set; omitted from the manifest otherwise)",
+    )
     parser.add_argument("--engine-meta", type=Path, help="alternative engine-meta.toml")
     parser.add_argument("--set-toml", type=Path)
     parser.add_argument("--va-driver-name")
@@ -88,9 +101,12 @@ def main() -> int:
         meta = load_engine_meta(args.engine_meta)
         args.abi_version = meta["abi_version"]
         args.supported_macos_range = meta["supported_macos_range"]
+        args.min_launcher_version = meta.get("min_launcher_version")
     bundle = args.bundle
     if args.abi_version < 1:
         raise ReleaseError("--abi-version must be at least 1")
+    if args.min_launcher_version is not None:
+        args.min_launcher_version = validate_min_launcher_version(args.min_launcher_version)
     if not bundle.is_dir():
         raise ReleaseError(f"bundle directory not found: {bundle}")
     files = {
@@ -122,6 +138,8 @@ def main() -> int:
     }
     if args.capability:
         manifest["capabilities"] = sorted(set(args.capability))
+    if args.min_launcher_version:
+        manifest["min_launcher_version"] = args.min_launcher_version
     atomic_write_json(args.output, manifest)
     return 0
 

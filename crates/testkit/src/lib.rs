@@ -178,6 +178,7 @@ pub fn manifest_for(os: HostOs, channel: Channel, engine_id: &str) -> EngineMani
             "RgfxGate.kext/Contents/Info.plist".to_owned(),
         ],
         capabilities: Vec::new(),
+        min_launcher_version: None,
     }
 }
 
@@ -209,6 +210,7 @@ fn release_for(engine_id: &str, os: HostOs, channel: Channel) -> EngineRelease {
         built_at: None,
         source_revision: None,
         qemu_revision: None,
+        min_launcher_version: None,
     }
 }
 

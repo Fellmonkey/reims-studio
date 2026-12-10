@@ -87,6 +87,8 @@ pub(crate) enum Message {
     ToggleAutoGuestSetup(bool),
     /// Lock the guest window to the guest resolution's aspect ratio.
     ToggleLockAspect(bool),
+    /// Set how many displays the guest has (1 to 4).
+    SetDisplays(u32),
     /// Resolve the guest resolution from the target display at every start.
     ToggleAutoResolution(bool),
     /// Start with the guest window borderless.

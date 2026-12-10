@@ -17,6 +17,7 @@ use std::fmt::Write as _;
 
 use reims_core::contracts::{
     ContractError, EngineManifest, GraphicsMode, HiDpi, HostOs, SLIRP_GATEWAY, Validate, VmConfig,
+    resolution_setting,
 };
 use thiserror::Error;
 
@@ -393,9 +394,33 @@ fn graphics_device(spec: &VmSpec, engine: &str) -> String {
     if spec.vm.graphics == GraphicsMode::SvgaSafe {
         return String::from("vmware-svga,addr=0x3");
     }
+    // A locked shape-capable start registers the reduced shape (`16:9`),
+    // which the window keeps natively; a shape past the step bound (or no
+    // lock) spells the plain size. The check render assumes a current
+    // engine, so shape support is taken as given here — the real launch
+    // path probes the installed `reims-ctl` for it.
+    let resolution = resolution_setting(
+        spec.vm.resolution,
+        spec.vm.lock_aspect_ratio,
+        spec.vm.graphics.supports_aspect_lock(),
+        true,
+    );
+    // Static multi-display (wave 4): above one display the device names
+    // its count and the single stored resolution is replicated to every
+    // display, each inner comma doubled on QEMU's line (mirroring
+    // upstream reims-ctl's `opt`: `16:9,,16:9,,16:9`), and `displays=`
+    // precedes `resolution=` as upstream orders them. One display emits
+    // exactly what it always did.
+    let (displays, resolution) = if spec.vm.displays > 1 {
+        let replicated = vec![resolution.as_str(); spec.vm.displays as usize].join(",,");
+        (format!(",displays={}", spec.vm.displays), replicated)
+    } else {
+        (String::new(), resolution)
+    };
     let mut device = format!(
-        "reims-graphics-pci,addr=0x3,romfile={engine}/firmware/{},resolution={}x{}",
-        spec.manifest.rom_filename, spec.vm.resolution.width, spec.vm.resolution.height
+        "reims-graphics-pci,addr=0x3,romfile={engine}/firmware/{romfile}{displays},\
+         resolution={resolution}",
+        romfile = spec.manifest.rom_filename,
     );
     if spec.vm.hidpi == HiDpi::TwoX {
         device.push_str(",hidpi=2x");
@@ -414,9 +439,6 @@ fn environment(spec: &VmSpec, engine: &str) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env_set(&mut env, "REIMS_VGPU_LOG", ENGINE_LOG);
     env_set(&mut env, "REIMS_VGPU_STRICT", "0");
-    if spec.vm.lock_aspect_ratio && spec.vm.graphics.supports_aspect_lock() {
-        env_set(&mut env, "REIMS_VGPU_WINDOW_LOCK_ASPECT", "1");
-    }
     env_set(&mut env, "__GL_SHADER_DISK_CACHE", "1");
     env_set(
         &mut env,
@@ -678,29 +700,108 @@ mod tests {
         );
     }
 
+    /// A locked accelerated start carries the reduced shape in the
+    /// device's `resolution=` (the window keeps it natively); a shape
+    /// past the step bound falls back to the plain size. The legacy
+    /// aspect-lock env var is never set by the adapter, in any case.
     #[test]
-    fn aspect_lock_env_is_set_only_for_the_accelerated_device() {
-        let adapter = EngineAdapter::for_abi(1).expect("adapter");
-        let mut input = spec(HostOs::Windows, GraphicsMode::Reims);
-        input.vm.lock_aspect_ratio = true;
-        let command = adapter.build(&input).expect("command");
-        assert_eq!(
-            command
-                .env
-                .get("REIMS_VGPU_WINDOW_LOCK_ASPECT")
-                .map(String::as_str),
-            Some("1")
-        );
+    fn locked_reims_emits_a_shape_and_never_the_legacy_env() {
+        use reims_core::contracts::Resolution;
 
-        let mut safe = spec(HostOs::Windows, GraphicsMode::SvgaSafe);
-        safe.vm.lock_aspect_ratio = true;
-        let safe = adapter.build(&safe).expect("safe command");
-        assert!(!safe.env.contains_key("REIMS_VGPU_WINDOW_LOCK_ASPECT"));
+        const LOCK_ENV: &str = "REIMS_VGPU_WINDOW_LOCK_ASPECT";
+        let adapter = EngineAdapter::for_abi(1).expect("adapter");
+        let locked = |graphics: GraphicsMode, width: u32, height: u32| {
+            let mut input = spec(HostOs::Windows, graphics);
+            input.vm.lock_aspect_ratio = true;
+            input.vm.resolution = Resolution { width, height };
+            adapter.build(&input).expect("command")
+        };
+
+        let shaped = locked(GraphicsMode::Reims, 1920, 1080);
+        assert!(has_arg(&shaped, "resolution=16:9"), "{:?}", shaped.args);
+        assert!(!shaped.env.contains_key(LOCK_ENV));
+
+        for (width, height) in [(3440, 1440), (1366, 768)] {
+            let fallback = locked(GraphicsMode::Reims, width, height);
+            assert!(
+                has_arg(&fallback, &format!("resolution={width}x{height}")),
+                "{:?}",
+                fallback.args
+            );
+            assert!(!fallback.env.contains_key(LOCK_ENV));
+        }
+
+        let safe = locked(GraphicsMode::SvgaSafe, 1280, 720);
+        assert!(has_arg(&safe, "vmware-svga,addr=0x3"));
+        assert!(!has_arg(&safe, "reims-graphics-pci"));
+        assert!(!safe.env.contains_key(LOCK_ENV));
 
         let unlocked = adapter
             .build(&spec(HostOs::Windows, GraphicsMode::Reims))
             .expect("unlocked command");
-        assert!(!unlocked.env.contains_key("REIMS_VGPU_WINDOW_LOCK_ASPECT"));
+        assert!(has_arg(&unlocked, "resolution=1920x1080"));
+        assert!(!unlocked.env.contains_key(LOCK_ENV));
+
+        // `hidpi=2x` still follows the shape.
+        let mut hidpi = spec(HostOs::Windows, GraphicsMode::Reims);
+        hidpi.vm.lock_aspect_ratio = true;
+        hidpi.vm.hidpi = HiDpi::TwoX;
+        let hidpi = adapter.build(&hidpi).expect("hidpi command");
+        assert!(
+            has_arg(&hidpi, "resolution=16:9,hidpi=2x"),
+            "{:?}",
+            hidpi.args
+        );
+    }
+
+    /// Static multi-display (wave 4): above one display the device names
+    /// `displays={n}` before `resolution=`, and the single stored
+    /// resolution (shape when locked, plain size otherwise) is replicated
+    /// to every display with each inner comma doubled. One display emits
+    /// no `displays=` at all (the goldens pin that byte-for-byte).
+    #[test]
+    fn several_displays_replicate_the_resolution_with_doubled_commas() {
+        let adapter = EngineAdapter::for_abi(1).expect("adapter");
+
+        let mut locked = spec(HostOs::Windows, GraphicsMode::Reims);
+        locked.vm.lock_aspect_ratio = true;
+        locked.vm.displays = 3;
+        let command = adapter.build(&locked).expect("command");
+        assert!(
+            has_arg(&command, ",displays=3,resolution=16:9,,16:9,,16:9"),
+            "{:?}",
+            command.args
+        );
+        assert!(!has_arg(&command, "displays=1"), "{:?}", command.args);
+
+        let mut plain = spec(HostOs::Windows, GraphicsMode::Reims);
+        plain.vm.displays = 2;
+        let command = adapter.build(&plain).expect("command");
+        assert!(
+            has_arg(&command, ",displays=2,resolution=1920x1080,,1920x1080"),
+            "{:?}",
+            command.args
+        );
+
+        // `hidpi=2x` still follows the replicated list.
+        plain.vm.hidpi = HiDpi::TwoX;
+        let command = adapter.build(&plain).expect("hidpi command");
+        assert!(
+            has_arg(&command, "resolution=1920x1080,,1920x1080,hidpi=2x"),
+            "{:?}",
+            command.args
+        );
+
+        // One display: no `displays=` property, single resolution entry.
+        let single = adapter
+            .build(&spec(HostOs::Windows, GraphicsMode::Reims))
+            .expect("single-display command");
+        assert!(!has_arg(&single, "displays="), "{:?}", single.args);
+        assert!(
+            has_arg(&single, "resolution=1920x1080"),
+            "{:?}",
+            single.args
+        );
     }
 
     #[test]

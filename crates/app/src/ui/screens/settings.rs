@@ -171,6 +171,21 @@ fn toggle_row<'a>(
     on_toggle: fn(bool) -> Message,
     note_key: &'static str,
 ) -> Ui<'a> {
+    let note = studio.locale.tr(note_key);
+    toggle_row_with_note(studio, theme, label_key, on, on_toggle, note)
+}
+
+/// [`toggle_row`] with a note the caller composed (the aspect-lock row,
+/// whose explanation gains a fallback sentence for the saved
+/// resolution), instead of a plain message key.
+fn toggle_row_with_note<'a>(
+    studio: &'a Studio,
+    theme: &'a Theme,
+    label_key: &'static str,
+    on: bool,
+    on_toggle: fn(bool) -> Message,
+    note: String,
+) -> Ui<'a> {
     let rtl = studio.locale.rtl();
     // The label carries the remaining row width itself (Fill text inside a
     // Fill container), so long labels wrap inside the card instead of
@@ -194,7 +209,7 @@ fn toggle_row<'a>(
         row(items)
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center),
-        t::muted(theme, studio.locale.tr(note_key)),
+        t::muted(theme, note),
     ]
     .spacing(tokens::GAP_XS)
     ._boxed()
@@ -957,14 +972,30 @@ fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         tr.tr("settings-display-title"),
         "vm.toml",
         column![
-            toggle_row(
+            toggle_row_with_note(
                 studio,
                 theme,
                 "cfg-display-lock-aspect",
                 studio.form.lock_aspect_ratio,
                 Message::ToggleLockAspect,
-                "cfg-display-lock-aspect-note",
+                crate::ui::screens::setup::configure::lock_aspect_note(
+                    &studio.locale,
+                    studio.form.lock_aspect_ratio,
+                    studio.vm_config.as_ref().map(|config| config.resolution),
+                ),
             ),
+            t::divider(),
+            column![
+                row![
+                    t::body(theme, tr.tr("cfg-display-count")),
+                    crate::ui::screens::setup::configure::displays_tabs(studio.form.displays),
+                ]
+                .spacing(tokens::GAP_SM)
+                .align_y(iced::Alignment::Center),
+                t::muted(theme, tr.tr("cfg-display-count-note")),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed(),
             t::divider(),
             toggle_row(
                 studio,

@@ -366,6 +366,9 @@ pub(crate) struct EngineUpdateUiState {
     pub(crate) banner_open: bool,
     /// Engine id the user dismissed; suppressed until a newer build is seen.
     pub(crate) dismissed_engine_id: Option<String>,
+    /// Newest incompatible build already logged as skipped, so repeated
+    /// catalog evaluations do not repeat the log line for the same build.
+    pub(crate) skipped_incompatible_id: Option<String>,
     /// When the last extra-catalog fetch started, gating single-flight.
     pub(crate) last_check: Option<std::time::Instant>,
     /// Whether an extra-catalog fetch is already in flight.

@@ -220,6 +220,7 @@ fn domain(message: &Message) -> Domain {
         | Message::ToggleScreenSharingForward(_)
         | Message::ToggleAutoGuestSetup(_)
         | Message::ToggleLockAspect(_)
+        | Message::SetDisplays(_)
         | Message::ToggleAutoResolution(_)
         | Message::ToggleBorderless(_)
         | Message::ToggleClipboardFiles(_)

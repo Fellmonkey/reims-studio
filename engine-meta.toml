@@ -10,6 +10,16 @@
 # `abi_version` bumps whenever the mapping from manifest fields to QEMU command
 # line arguments changes. `supported_macos_range` is the guest macOS range the
 # published bundles are tested against.
+#
+# `min_launcher_version` is the lowest launcher version able to use bundles
+# built from this meta: it gates engine -> launcher (the reverse direction
+# of `abi_version`, whose supported range gates launcher -> engine).
+# WARNING: engines carrying this field must only be published once a
+# launcher that understands it has been released (0.5.1 for the value
+# below) — older launchers reject unknown fields in the whole index and
+# manifest, so an early publish makes them fail-safe against the entire
+# catalog instead of merely skipping the new builds.
 schema_version = 1
 abi_version = 1
 supported_macos_range = "26.4+"
+min_launcher_version = "0.5.1"

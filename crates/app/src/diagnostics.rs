@@ -203,9 +203,10 @@ pub(crate) fn format_doctor_findings(findings: &[reims_platform::Finding]) -> Ve
 ///
 /// Returns at most one `CODE: sentence` line per signature, deduplicated by
 /// code and ordered by the fixed signature list: device loss, graphics
-/// floor, hypervisor availability, control-channel closure, then memory.
-/// The graphics-floor check is line-based and ignores any line containing
-/// `precision`, which is a known false-positive context for that wording.
+/// floor, hypervisor availability, control-channel closure, host-memory
+/// limit, then memory. The graphics-floor check is line-based and ignores
+/// any line containing `precision`, which is a known false-positive context
+/// for that wording.
 pub(crate) fn analyze_logs(logs: &[(String, String)]) -> Vec<String> {
     let bodies: Vec<String> = logs.iter().map(|(_, body)| body.to_lowercase()).collect();
     let mut findings = Vec::new();
@@ -247,10 +248,25 @@ pub(crate) fn analyze_logs(logs: &[(String, String)]) -> Vec<String> {
     {
         findings.push("QMP_CLOSED: The control channel closed while in use.".to_owned());
     }
-    if bodies
-        .iter()
-        .any(|body| body.contains("out of memory") || body.contains("cannot allocate"))
-    {
+    if bodies.iter().any(|body| {
+        body.contains("limit-hostmemory")
+            || (body.contains("bytes of host memory")
+                && body.contains("would pass the consumer's limit"))
+    }) {
+        findings.push(
+            "HOST_MEMORY_LIMIT: An allocation was refused past the VM's host-memory limit, \
+             which is derived from the guest RAM; raising the VM's RAM raises the limit."
+                .to_owned(),
+        );
+    }
+    if bodies.iter().any(|body| {
+        body.contains("out of memory")
+            || body.contains("cannot allocate")
+            || body.contains("out-of-host-memory")
+            || body.contains("outofmemory")
+            || body.contains("error_out_of_host_memory")
+            || body.contains("calls answered as when memory runs out")
+    }) {
         findings.push(
             "LOW_MEMORY_HINT: The logs suggest memory ran out or allocation failed.".to_owned(),
         );
@@ -1335,7 +1351,7 @@ mod tests {
             (
                 "a.log".to_owned(),
                 "low: out of memory\nwhpx failed with invalid parameter\n\
-                 qmp channel closed\ncannot allocate again"
+                 qmp channel closed\nLimit-HostMemory refused\ncannot allocate again"
                     .to_owned(),
             ),
             (
@@ -1356,10 +1372,84 @@ mod tests {
                 "GPU_VULKAN_FLOOR",
                 "WHPX_UNAVAILABLE",
                 "QMP_CLOSED",
+                "HOST_MEMORY_LIMIT",
                 "LOW_MEMORY_HINT"
             ]
         );
         assert!(findings.iter().all(|line| line.contains(": ")));
+    }
+
+    #[test]
+    fn analyze_logs_reports_host_memory_limit_for_token_and_display_forms() {
+        // Detail-line token (`Limit-HostMemory`, `Limit(HostMemory { ... })`
+        // in Debug spelling): reported as HOST_MEMORY_LIMIT, on its own.
+        let token = vec![(
+            "qemu.log".to_owned(),
+            "warn: Limit-HostMemory { held: 4096, len: 8192, limit: 16384 }".to_owned(),
+        )];
+        let findings = analyze_logs(&token);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].starts_with("HOST_MEMORY_LIMIT:"));
+        assert!(
+            findings[0].contains("guest RAM") && findings[0].contains("raising the VM's RAM"),
+            "{}",
+            findings[0]
+        );
+
+        // The token alongside a low-memory form reports both, in fixed
+        // order (host-memory limit first) -- not only LOW_MEMORY_HINT.
+        let both = vec![(
+            "qemu.log".to_owned(),
+            "out-of-host-memory; Limit-HostMemory refused".to_owned(),
+        )];
+        let findings = analyze_logs(&both);
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings[0].starts_with("HOST_MEMORY_LIMIT:"));
+        assert!(findings[1].starts_with("LOW_MEMORY_HINT:"));
+
+        // Display sentence: both halves of the refusal wording, no token.
+        let display = vec![(
+            "qemu.log".to_owned(),
+            "the runtime holds 4096 bytes of host memory, and 8192 more \
+             would pass the consumer's limit of 16384"
+                .to_owned(),
+        )];
+        let findings = analyze_logs(&display);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].starts_with("HOST_MEMORY_LIMIT:"));
+    }
+
+    #[test]
+    fn analyze_logs_reports_low_memory_for_os_oom_forms() {
+        for trigger in [
+            "out-of-host-memory",
+            "outofmemory",
+            "error_out_of_host_memory",
+            "calls answered as when memory runs out",
+            "out of memory",
+            "cannot allocate",
+        ] {
+            let logs = vec![("qemu.log".to_owned(), format!("engine: {trigger}"))];
+            let findings = analyze_logs(&logs);
+            assert_eq!(findings.len(), 1, "{trigger}: {findings:?}");
+            assert!(
+                findings[0].starts_with("LOW_MEMORY_HINT:"),
+                "{trigger}: {}",
+                findings[0]
+            );
+        }
+    }
+
+    #[test]
+    fn analyze_logs_ignores_counts_telemetry_codes() {
+        // Counts telemetry alone is not a failure signature.
+        let logs = vec![(
+            "qemu.log".to_owned(),
+            "rt-host-bytes-most 123\nrt-submit-barriers 4\n\
+             rt-idle-frees-host 2\nrt-refused-limit 1"
+                .to_owned(),
+        )];
+        assert!(analyze_logs(&logs).is_empty());
     }
 
     #[test]

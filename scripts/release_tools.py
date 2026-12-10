@@ -62,6 +62,10 @@ REIMS_UTIL_REPO = "https://github.com/steelbrain/reims-util.git"
 ENGINE_META_ENV = "REIMS_ENGINE_META"
 
 _PREFIX_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+# Dotted-numeric launcher versions: 1..=4 numeric components, canonical form
+# without a ``v`` prefix (the Rust contract rejects anything else).
+_MIN_LAUNCHER_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){0,3}$")
+_U32_MAX = 4_294_967_295
 # UTC build ids are compact ISO timestamps: 20261202T180000Z. They sort
 # chronologically, so a later build is always newer than an earlier one.
 _BUILD_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
@@ -238,6 +242,34 @@ def engine_meta_path() -> Path:
     return path
 
 
+def is_valid_min_launcher_version(value: Any) -> bool:
+    """Whether ``value`` is a well-formed ``min_launcher_version``.
+
+    Mirrors the launcher contract: 1..=4 dotted numeric components, no
+    empties, no ``v`` prefix, no component overflowing ``u32``.
+    """
+    if not isinstance(value, str) or not _MIN_LAUNCHER_VERSION_RE.match(value):
+        return False
+    try:
+        return all(int(part) <= _U32_MAX for part in value.split("."))
+    except ValueError:
+        return False
+
+
+def validate_min_launcher_version(value: str) -> str:
+    """Returns ``value`` when it is a valid ``min_launcher_version``.
+
+    Raises:
+        ReleaseError: when the value is malformed.
+    """
+    if not is_valid_min_launcher_version(value):
+        raise ReleaseError(
+            f"invalid min_launcher_version {value!r}; expected a dotted-numeric "
+            "version without a 'v' prefix (for example '0.6.0')"
+        )
+    return value
+
+
 def load_engine_meta(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     """Loads and validates the shared engine constants (D-9).
 
@@ -245,7 +277,9 @@ def load_engine_meta(path: str | os.PathLike[str] | None = None) -> dict[str, An
         path: Explicit file; defaults to :func:`engine_meta_path`.
 
     Returns:
-        ``{"abi_version": int, "supported_macos_range": str}``.
+        ``{"abi_version": int, "supported_macos_range": str,
+        "min_launcher_version": str | None}``; the launcher minimum is
+        ``None`` when the file does not carry the optional key.
 
     Raises:
         ReleaseError: when the file is missing, unparsable or inconsistent.
@@ -267,7 +301,17 @@ def load_engine_meta(path: str | os.PathLike[str] | None = None) -> dict[str, An
     supported = meta.get("supported_macos_range")
     if not isinstance(supported, str) or not supported.strip():
         raise ReleaseError(f"{source}: supported_macos_range must be a non-empty string")
-    return {"abi_version": abi_version, "supported_macos_range": supported}
+    min_launcher_version = meta.get("min_launcher_version")
+    if min_launcher_version is not None and not is_valid_min_launcher_version(min_launcher_version):
+        raise ReleaseError(
+            f"{source}: min_launcher_version must be a dotted-numeric version "
+            "without a 'v' prefix (for example '0.6.0')"
+        )
+    return {
+        "abi_version": abi_version,
+        "supported_macos_range": supported,
+        "min_launcher_version": min_launcher_version,
+    }
 
 
 def require_env(name: str) -> str:
@@ -435,12 +479,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument(
             "--key",
             required=True,
-            choices=("abi_version", "supported_macos_range"),
+            choices=("abi_version", "supported_macos_range", "min_launcher_version"),
         )
         parser.add_argument("--file", type=Path, help="alternative engine-meta.toml")
         parsed = parser.parse_args(arguments[1:])
         meta = load_engine_meta(parsed.file)
-        print(meta[parsed.key])
+        # An absent optional key prints nothing, so shell callers testing
+        # ``-n`` get the same answer as for an empty value.
+        value = meta.get(parsed.key)
+        print("" if value is None else value)
         return EXIT_OK
     if arguments:
         raise ReleaseError(f"unknown arguments: {' '.join(arguments)}", EXIT_USAGE)
@@ -452,6 +499,8 @@ def main(argv: list[str] | None = None) -> int:
     meta = load_engine_meta()
     print(f"abi_version: {meta['abi_version']}")
     print(f"supported_macos_range: {meta['supported_macos_range']}")
+    if meta.get("min_launcher_version"):
+        print(f"min_launcher_version: {meta['min_launcher_version']}")
     return EXIT_OK
 
 
