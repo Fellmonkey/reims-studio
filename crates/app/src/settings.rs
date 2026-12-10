@@ -3,6 +3,7 @@ use crate::ActionKind;
 use crate::AppError;
 use crate::AppResult;
 use crate::Field;
+use crate::InstallerKind;
 use crate::InstallerState;
 use crate::SetupStep;
 use crate::Studio;
@@ -17,9 +18,16 @@ use reims_core::prelude::Settings as StudioSettings;
 use reims_core::prelude::Validate;
 use reims_core::prelude::size;
 
-/// The first-run wizard may only finish when the VM really boots.
+/// The first-run wizard may only finish when the VM really boots. An
+/// existing-disk VM is prepared by the disk import instead of an
+/// installer download, so its readiness reads that state.
 pub(crate) fn setup_succeeded(studio: &Studio) -> bool {
-    studio.installer.state.ready() && studio.vm.launched && studio.vm.launch_error.is_none()
+    let prepared = if studio.installer.kind == InstallerKind::ExistingDisk {
+        studio.disk_import.state.ready()
+    } else {
+        studio.installer.state.ready()
+    };
+    prepared && studio.vm.launched && studio.vm.launch_error.is_none()
 }
 
 /// Applies one form edit to the field it belongs to.
@@ -39,6 +47,7 @@ pub(crate) fn apply_edit(studio: &mut Studio, field: Field, value: String) {
         Field::GpuSelect => studio.gpu.select = value,
         Field::InstallerSource => studio.installer.source = value,
         Field::SnapshotName => studio.snapshots.name = value,
+        Field::ResizeSize => studio.snapshots.resize_draft = value,
     }
 }
 
@@ -111,11 +120,20 @@ pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
             {
                 (false, tr("continue-vm-creating"))
             } else {
+                // An existing disk needs no macOS version (nothing is
+                // downloaded and no engine range applies): a non-empty
+                // path to an existing image file is its whole version
+                // check, beside the ordinary guest-settings validation
+                // (which also refuses a blanked-out source via the path).
+                let existing_disk = studio.installer.kind == InstallerKind::ExistingDisk;
                 let version = studio.form.macos_version.trim();
-                let version_ok = !version.is_empty()
-                    && selected(studio)
-                        .is_some_and(|engine| catalog::supports_macos(engine, version));
-                if version_ok && vm_config(studio).is_ok() {
+                let version_ok = existing_disk
+                    || (!version.is_empty()
+                        && selected(studio)
+                            .is_some_and(|engine| catalog::supports_macos(engine, version)));
+                let source_ok = !existing_disk
+                    || std::path::Path::new(studio.installer.source.trim()).is_file();
+                if version_ok && source_ok && vm_config(studio).is_ok() {
                     (true, String::new())
                 } else {
                     (false, tr("continue-guest-settings"))
@@ -123,11 +141,24 @@ pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
             }
         }
         SetupStep::Install => {
-            if matches!(studio.installer.state, InstallerState::Downloading(_)) {
+            // An existing-disk VM waits on the disk import where an
+            // installer VM waits on the installer preparation; the
+            // launch half of the gate is shared.
+            let preparing = if studio.installer.kind == InstallerKind::ExistingDisk {
+                matches!(studio.disk_import.state, crate::DiskImportState::Running)
+            } else {
+                matches!(studio.installer.state, InstallerState::Downloading(_))
+            };
+            let prepared = if studio.installer.kind == InstallerKind::ExistingDisk {
+                studio.disk_import.state.ready()
+            } else {
+                studio.installer.state.ready()
+            };
+            if preparing {
                 (false, tr("continue-installer-preparing"))
             } else if studio.pending_action.is_some() {
                 (false, tr("continue-vm-starting"))
-            } else if !studio.installer.state.ready() {
+            } else if !prepared {
                 (false, tr("continue-installer-failed"))
             } else if !studio.vm.launched {
                 (false, tr("continue-qemu-waiting"))

@@ -17,8 +17,10 @@ use crate::output;
 use crate::selected;
 use crate::suspend;
 use iced::Task;
-use reims_core::contracts::HiDpi;
+use reims_core::contracts::{HiDpi, Resolution};
+use reims_core::prelude::DiskBus;
 use reims_core::prelude::EngineManifest;
+use reims_core::prelude::GraphicsMode;
 use reims_core::prelude::GuestForward;
 use reims_core::prelude::KeymapConfig;
 use reims_core::prelude::Validate;
@@ -34,7 +36,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 /// Inputs needed to register and start the VM on a worker thread.
 #[derive(Debug, Clone)]
@@ -104,11 +106,18 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
             &job.root,
             &job.name,
             &job.engine_id,
-            config.installer_attached,
-            &config.forwards,
-            config.graphics,
-            &expected_resolution,
-            start_config.displays,
+            &crate::actions::ctl::RegistrationExpectation {
+                installer_attached: config.installer_attached,
+                forwards: &config.forwards,
+                graphics: config.graphics,
+                expected_resolution: &expected_resolution,
+                expected_displays: start_config.displays,
+                vcpus: start_config.vcpus,
+                ram_mib: start_config.ram_mib,
+                audio: start_config.audio,
+                gpu_select: &job.gpu_select,
+                disk_controller: start_config.disk_bus,
+            },
         );
     if register {
         client
@@ -154,6 +163,51 @@ pub(crate) fn start_vm_task(studio: &Studio, register: bool) -> Task<Message> {
             }
         },
         Message::VmStarted,
+    )
+}
+
+/// Starts importing the wizard's existing disk image into the fresh VM
+/// on a background task, mirroring the installer preparation: the busy
+/// toast shows while `qemu-img convert` runs with progress, success
+/// hands straight to the registering start, and failure parks in the
+/// Failed state the Install step's Retry acts on. The cancel flag rides
+/// an `Arc` into the worker, so `Message::CancelDiskImport` only has to
+/// set it.
+pub(crate) fn start_disk_import_task(studio: &mut Studio) -> Task<Message> {
+    use crate::ui::theme::Notice;
+    let Some(engine_id) = studio.engine_id().map(str::to_owned) else {
+        let error = studio.locale.tr("inst-no-engine");
+        studio.disk_import.state = crate::state::DiskImportState::Failed(error.clone());
+        studio.status = Notice::error(error);
+        return Task::none();
+    };
+    studio.disk_import.progress = Arc::new(AtomicU64::new(0));
+    studio.disk_import.cancel = Arc::new(AtomicBool::new(false));
+    studio.disk_import.state = crate::state::DiskImportState::Running;
+    let progress = studio.disk_import.progress.clone();
+    let cancel = studio.disk_import.cancel.clone();
+    studio.status = Notice::info(studio.locale.tr("act-importing-disk"));
+    studio.toasts.busy(
+        studio.locale.tr("act-importing-disk"),
+        Some(studio.locale.tr("act-importing-disk-desc")),
+    );
+    let img = tool(&studio.portable_root, &engine_id, Tool::QemuImg);
+    let src = PathBuf::from(studio.installer.source.trim());
+    let dst_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    let locale = studio.locale.active;
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || {
+                crate::disk::import_disk(&img, &src, &dst_dir, &progress, &cancel, locale)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(format!("disk import task failed: {error}")),
+            }
+        },
+        Message::DiskImported,
     )
 }
 
@@ -586,6 +640,15 @@ pub(crate) struct VmForm<'a> {
     pub(crate) borderless: bool,
     pub(crate) clipboard_files: bool,
     pub(crate) keymap: KeymapConfig,
+    /// The wizard asked to import an existing disk: the config carries
+    /// no installer attachment, whatever the fresh-VM default says.
+    pub(crate) existing_disk: bool,
+    /// Whether the VM gets sound devices.
+    pub(crate) audio: bool,
+    /// The graphics adapter mode.
+    pub(crate) graphics: GraphicsMode,
+    /// The system disk controller.
+    pub(crate) disk_bus: DiskBus,
     /// Locale for the validation sentences this parse can fail with.
     pub(crate) locale: crate::i18n::Locale,
 }
@@ -636,6 +699,15 @@ impl VmForm<'_> {
         config.borderless = self.borderless;
         config.clipboard_files = self.clipboard_files;
         config.keymap = self.keymap.clone();
+        config.audio = self.audio;
+        config.graphics = self.graphics;
+        config.disk_bus = self.disk_bus;
+        // An imported existing disk is the system disk: nothing is
+        // attached as an installer, so the registration must not drag a
+        // `--installer` path that does not exist.
+        if self.existing_disk {
+            config.installer_attached = false;
+        }
         config.ram_mib = ram;
         config.vcpus = vcpus;
         config.disk_size_gib = disk_size_gib;
@@ -671,6 +743,10 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         borderless: studio.form.borderless,
         clipboard_files: studio.form.clipboard_files,
         keymap: studio.form.keymap.clone(),
+        existing_disk: studio.installer.kind == InstallerKind::ExistingDisk,
+        audio: studio.form.audio,
+        graphics: studio.form.graphics,
+        disk_bus: studio.form.disk_bus,
         locale: studio.locale.active,
     }
     .config()
@@ -719,6 +795,14 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         borderless: studio.form.borderless,
         clipboard_files: studio.form.clipboard_files,
         keymap: studio.form.keymap.clone(),
+        // The existing-disk source rides the job, not the config: the
+        // import itself runs after creation (see `create_vm`).
+        disk_import: (studio.installer.kind == InstallerKind::ExistingDisk)
+            .then(|| PathBuf::from(studio.installer.source.trim()))
+            .filter(|path| !path.as_os_str().is_empty()),
+        audio: studio.form.audio,
+        graphics: studio.form.graphics,
+        disk_bus: studio.form.disk_bus,
         engine_id,
         locale: studio.locale.active,
     })
@@ -739,6 +823,10 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         borderless: job.borderless,
         clipboard_files: job.clipboard_files,
         keymap: job.keymap.clone(),
+        existing_disk: job.disk_import.is_some(),
+        audio: job.audio,
+        graphics: job.graphics,
+        disk_bus: job.disk_bus,
         locale: job.locale,
     }
     .config()?;
@@ -749,7 +837,16 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
     // The bridge token is written here so the install step can inject it into
     // the guest LaunchAgent later.
     std::fs::write(vm_dir.join("bridge.token"), job.token.as_bytes()).map_err(AppError::io)?;
-    provision_vm(&job.root, &job.engine_id, &config, job.locale)?;
+    // With an existing-disk import the system disk arrives after
+    // provisioning (the import renames it into place), so provisioning
+    // must not create a fresh placeholder disk first.
+    provision_vm(
+        &job.root,
+        &job.engine_id,
+        &config,
+        job.locale,
+        job.disk_import.is_none(),
+    )?;
     prepare_guest_agent(&job.root, &job.token, &job.bridge_port)?;
     Ok(config)
 }
@@ -916,6 +1013,7 @@ pub(crate) fn provision_vm(
     engine_id: &str,
     config: &VmConfig,
     locale: crate::i18n::Locale,
+    create_disk: bool,
 ) -> AppResult<()> {
     let tr = crate::i18n::Translator::new(locale);
     let bundle = reims_engine_mgr::engine_dir(root, engine_id);
@@ -979,9 +1077,11 @@ pub(crate) fn provision_vm(
     }
     std::fs::write(vm_dir.join("engine.id"), engine_id).map_err(AppError::io)?;
     // The system disk is user data once created: engine switches reprovision
-    // firmware and OpenCore, never the disk. Only a fresh VM gets a new one.
+    // firmware and OpenCore, never the disk. Only a fresh VM gets a new one,
+    // and a VM importing an existing disk (`create_disk` false) gets none
+    // here at all — the import renames its converted disk into place next.
     let disk = vm_dir.join("disk.qcow2");
-    if disk.exists() {
+    if disk.exists() || !create_disk {
         return Ok(());
     }
     let img = tool(root, engine_id, Tool::QemuImg);
@@ -1058,6 +1158,15 @@ pub(crate) fn set_vm_keymap(studio: &mut Studio, keymap: KeymapConfig) -> AppRes
     })
 }
 
+/// Persists a grown system disk size into the saved VM config, so the
+/// creation-time `disk_size_gib` stays the ground truth after a host resize
+/// (the qcow2 image itself remains authoritative for the actual size).
+pub(crate) fn set_vm_disk_size(studio: &mut Studio, disk_size_gib: u64) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.disk_size_gib = disk_size_gib;
+    })
+}
+
 /// Persists the display/clipboard form toggles into the saved VM config and
 /// refreshes the in-memory copy, so ticks and the next start see them
 /// without a reload. Aspect lock and auto-resolution apply at the next
@@ -1077,6 +1186,69 @@ pub(crate) fn set_vm_display_settings(studio: &mut Studio) -> AppResult<()> {
     })
 }
 
+/// Replaces the VM's RAM/vCPU sizing and saves it (validated as a whole
+/// config, so an out-of-range pair is refused without writing anything).
+/// The change applies at the next start, where the stale-registration
+/// check re-registers the new sizing.
+pub(crate) fn set_vm_sizing(studio: &mut Studio, ram_mib: u64, vcpus: u32) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.ram_mib = ram_mib;
+        config.vcpus = vcpus;
+    })
+}
+
+/// Replaces the VM's system disk controller and saves it. Refused while
+/// the installer is attached: the running boot chain presents the
+/// installer as that disk, so the controller may only move once the
+/// installer is ejected (upstream's `set` guidance says the same). The
+/// change applies at the next start.
+pub(crate) fn set_vm_disk_bus(studio: &mut Studio, bus: DiskBus) -> AppResult<()> {
+    let config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
+    if config.installer_attached {
+        return Err(AppError::Invalid(
+            studio.locale.tr("act-vm-disk-bus-installer"),
+        ));
+    }
+    update_saved_config(studio, |config| {
+        config.disk_bus = bus;
+    })
+}
+
+/// Replaces the VM's graphics adapter mode and saves it (validated: Safe
+/// Mode over a saved resolution above 1080p, or with several displays,
+/// is refused without writing). Applies at the next start.
+pub(crate) fn set_vm_graphics(studio: &mut Studio, graphics: GraphicsMode) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.graphics = graphics;
+    })
+}
+
+/// Replaces the VM's audio choice and saves it. Applies at the next
+/// start, where registration passes `--audio` from the saved config.
+pub(crate) fn set_vm_audio(studio: &mut Studio, audio: bool) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.audio = audio;
+    })
+}
+
+/// Persists the automatic guest-setup choice into the saved VM config.
+/// It is read from `vm.toml` at the installed system's first start, so
+/// no restart is needed for it to take effect there.
+pub(crate) fn set_vm_auto_guest_setup(studio: &mut Studio, on: bool) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.auto_guest_setup = on;
+    })
+}
+
+/// Replaces the VM's stored guest resolution and saves it (validated
+/// with the whole config). Applies at the next start, where the stale
+/// check re-registers the new resolution spelling.
+pub(crate) fn set_vm_resolution(studio: &mut Studio, resolution: Resolution) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.resolution = resolution;
+    })
+}
+
 /// Builds the full QEMU invocation, including the environment, for the current VM.
 pub(crate) fn render_command(studio: &Studio) -> AppResult<String> {
     CtlClient::for_studio(studio)?.run(&["command", &studio.vm_name])
@@ -1084,7 +1256,9 @@ pub(crate) fn render_command(studio: &Studio) -> AppResult<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GuestForward, VmForm, preset_forwards, shell_quote, vm_config, xml_escape};
+    use super::{
+        GuestForward, VmConfig, VmForm, preset_forwards, shell_quote, vm_config, xml_escape,
+    };
     use reims_core::prelude::KeymapConfig;
 
     fn form_with_disk(disk_size_gib: &str) -> VmForm<'_> {
@@ -1102,6 +1276,10 @@ mod tests {
             borderless: false,
             clipboard_files: false,
             keymap: KeymapConfig::default(),
+            existing_disk: false,
+            audio: true,
+            graphics: reims_core::prelude::GraphicsMode::Reims,
+            disk_bus: reims_core::prelude::DiskBus::Nvme,
             locale: crate::i18n::Locale::ENGLISH,
         }
     }
@@ -1175,6 +1353,86 @@ mod tests {
         let (_root, mut studio) = crate::test_support::test_studio();
         studio.form.disk_size_gib = String::from("64");
         assert_eq!(vm_config(&studio).expect("vm config").disk_size_gib, 64);
+    }
+
+    /// An existing-disk VM config attaches no installer (the registration
+    /// must not drag a `--installer` path that does not exist), and the
+    /// creation job carries the import source.
+    #[test]
+    fn existing_disk_config_detaches_the_installer_and_the_job_carries_the_source() {
+        let mut form = form_with_disk("128");
+        form.existing_disk = true;
+        let config = form.config().expect("existing-disk form");
+        assert!(
+            !config.installer_attached,
+            "no installer rides an imported disk"
+        );
+
+        let (_root, mut studio) = crate::test_support::test_studio();
+        studio.installer.kind = crate::InstallerKind::ExistingDisk;
+        studio.installer.source = String::from("C:/disks/old.qcow2");
+        studio.installed_engine_id = Some(String::from("win64-test-1"));
+        assert!(
+            !vm_config(&studio)
+                .expect("studio existing-disk config")
+                .installer_attached
+        );
+        let job = crate::vm_create_job(&studio).expect("create job");
+        assert_eq!(
+            job.disk_import.as_deref(),
+            Some(std::path::Path::new("C:/disks/old.qcow2"))
+        );
+
+        // A normal kind carries no import source at all.
+        studio.installer.kind = crate::InstallerKind::Online;
+        let job = crate::vm_create_job(&studio).expect("create job");
+        assert_eq!(job.disk_import, None);
+    }
+
+    /// Savers validate the whole saved config: a disk-controller change
+    /// is refused while the installer is attached, and an out-of-range
+    /// sizing is refused — both without rewriting `vm.toml`.
+    #[test]
+    fn vm_savers_refuse_without_writing_when_the_config_would_not_validate() {
+        use super::{set_vm_disk_bus, set_vm_sizing};
+        use reims_core::prelude::DiskBus;
+        let (_root, mut studio) = crate::test_support::test_studio();
+        let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let mut saved = VmConfig::new(studio.vm_name.clone());
+        saved.installer_attached = true;
+        crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &saved).expect("saved vm");
+        studio.vm_config = Some(saved.clone());
+
+        let error = set_vm_disk_bus(&mut studio, DiskBus::SataLegacy)
+            .expect_err("the disk bus must not move under an attached installer");
+        assert!(
+            error.to_string().contains("installer"),
+            "refusal names the installer: {error}"
+        );
+        let on_disk =
+            crate::vm::read_vm_config(&studio.portable_root, &studio.vm_name).expect("read back");
+        assert_eq!(on_disk, saved, "a refused disk-bus save writes nothing");
+
+        let error = set_vm_sizing(&mut studio, 1, 4).expect_err("1 MiB of RAM must not validate");
+        assert!(!error.to_string().is_empty());
+        let on_disk =
+            crate::vm::read_vm_config(&studio.portable_root, &studio.vm_name).expect("read back");
+        assert_eq!(on_disk, saved, "a refused sizing save writes nothing");
+
+        // Once no installer is attached the same save goes through.
+        let mut detached = saved.clone();
+        detached.installer_attached = false;
+        crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &detached).expect("saved vm");
+        studio.vm_config = Some(detached);
+        set_vm_disk_bus(&mut studio, DiskBus::SataLegacy).expect("sata save");
+        let on_disk =
+            crate::vm::read_vm_config(&studio.portable_root, &studio.vm_name).expect("read back");
+        assert_eq!(on_disk.disk_bus, DiskBus::SataLegacy);
+        set_vm_sizing(&mut studio, 4096, 2).expect("sizing save");
+        let on_disk =
+            crate::vm::read_vm_config(&studio.portable_root, &studio.vm_name).expect("read back");
+        assert_eq!((on_disk.ram_mib, on_disk.vcpus), (4096, 2));
     }
 
     /// A suspended VM refuses a restart before anything is spawned: it must

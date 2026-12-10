@@ -6,8 +6,8 @@ use reims_engine_mgr::Tool;
 
 use super::shell::rerun_setup;
 use super::snapshots::{
-    list_snapshots_task, on_compact_disk, on_discard_suspend, on_resume_vm, on_snapshot_op,
-    on_snapshot_vm, on_suspend_vm,
+    list_snapshots_task, on_compact_disk, on_discard_suspend, on_mark_guest_expanded,
+    on_resize_disk, on_resume_vm, on_snapshot_op, on_snapshot_vm, on_suspend_vm,
 };
 use crate::actions::ctl::{CtlClient, CtlReplyKind};
 use crate::error::AppError;
@@ -80,7 +80,14 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     // Stay on step Configure so the Recovery checklist is visible
                     // before the installer starts downloading.
                     studio.form.vm_created = true;
-                    Task::none()
+                    // An existing-disk VM has no installer to prepare: the
+                    // import runs now and hands to the registering start
+                    // on success, like `InstallerPrepared`.
+                    if studio.installer.kind == crate::InstallerKind::ExistingDisk {
+                        crate::start_disk_import_task(studio)
+                    } else {
+                        Task::none()
+                    }
                 }
                 Err(error) => {
                     studio.status = Notice::error(
@@ -216,6 +223,13 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             match result {
                 Ok(mut list) => {
                     list.snapshots.reverse();
+                    studio.snapshots.pending_resize =
+                        list.pending_resize
+                            .as_ref()
+                            .map(|marker| crate::PendingResizeView {
+                                current_bytes: list.disk_virtual_bytes,
+                                marker: marker.clone(),
+                            });
                     studio.snapshots.list = Load::Ready(list);
                 }
                 Err(error) => {
@@ -224,6 +238,7 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                             .locale
                             .tr_error("act-snap-list-failed-log", error.clone()),
                     );
+                    studio.snapshots.pending_resize = None;
                     studio.snapshots.list = Load::Failed(error);
                 }
             }
@@ -337,6 +352,17 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                 }
             }
         }
+        Message::AskResizeDisk => {
+            studio.snapshots.resize_open = true;
+            Task::none()
+        }
+        Message::CancelResizeDisk => {
+            studio.snapshots.resize_open = false;
+            Task::none()
+        }
+        Message::ResizeDiskConfirmed => on_resize_disk(studio),
+        Message::MarkGuestExpanded => on_mark_guest_expanded(studio),
+        Message::ResizeFinished(result) => on_resize_finished(studio, result),
         Message::SnapshotFinished { op, name, result } => {
             studio.snapshots.busy = false;
             studio.snapshots.confirm = None;
@@ -583,6 +609,65 @@ fn on_vm_deleted(
             );
             studio.status = Notice::error(text.clone());
             studio.push_log(text);
+            Task::none()
+        }
+    }
+}
+
+/// Applies a finished resize: on success the saved `disk_size_gib` follows
+/// when the new size is a whole number of GiB (the parse guarantees that
+/// for GiB specs; an MiB-grown size leaves the field alone, the qcow2 image
+/// is the ground truth), the pending banner shows the APFS expansion still
+/// owed in the guest, and the snapshot list refreshes both sizes.
+fn on_resize_finished(
+    studio: &mut Studio,
+    result: Result<crate::disk::ResizeResult, String>,
+) -> Task<Message> {
+    studio.snapshots.busy = false;
+    studio.snapshots.resizing = false;
+    studio.toasts.clear_busy();
+    match result {
+        Ok(resized) => {
+            const GIB: u64 = 1024 * 1024 * 1024;
+            if resized.new_virtual_bytes % GIB == 0 {
+                let gib = resized.new_virtual_bytes / GIB;
+                match crate::set_vm_disk_size(studio, gib) {
+                    Ok(()) => studio.form.disk_size_gib = gib.to_string(),
+                    Err(error) => studio.push_log(error.to_string()),
+                }
+            }
+            let marker = crate::disk::read_pending_resize(&resized.path).unwrap_or_else(|| {
+                crate::disk::PendingResize {
+                    old_virtual_bytes: resized.old_virtual_bytes,
+                    new_virtual_bytes: resized.new_virtual_bytes,
+                    state: crate::disk::RESIZE_STATE_HOST_DONE.to_owned(),
+                    created_unix: 0,
+                }
+            });
+            studio.snapshots.pending_resize = Some(crate::PendingResizeView {
+                current_bytes: resized.new_virtual_bytes,
+                marker,
+            });
+            let text = studio.locale.tr_args(
+                "act-resized-status",
+                &crate::i18n::make_args([
+                    (
+                        "before",
+                        crate::i18n::owned_arg(crate::ui::format::bytes(resized.old_virtual_bytes)),
+                    ),
+                    (
+                        "after",
+                        crate::i18n::owned_arg(crate::ui::format::bytes(resized.new_virtual_bytes)),
+                    ),
+                ]),
+            );
+            studio.status = Notice::success(text.clone());
+            studio.push_log(text);
+            list_snapshots_task(studio)
+        }
+        Err(error) => {
+            studio.status = Notice::error(error.clone());
+            studio.push_log(error);
             Task::none()
         }
     }

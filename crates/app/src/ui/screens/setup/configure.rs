@@ -52,8 +52,9 @@ const DISK_SLIDER_MAX_GIB: u64 = 4096;
 const DISK_SLIDER_STEP_GIB: f32 = 32.0;
 const GIB_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Standard guest resolutions, newest first in display order.
-const RESOLUTIONS: [&str; 5] = [
+/// Standard guest resolutions, newest first in display order. Shared by
+/// the Configure picker and the Settings VM card's resolution picker.
+pub(crate) const RESOLUTIONS: [&str; 5] = [
     "3840x2160",
     "2560x1440",
     "1920x1080",
@@ -72,6 +73,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         tr.tr("cfg-kind-online"),
         tr.tr("cfg-kind-offline"),
         tr.tr("cfg-kind-custom"),
+        tr.tr("cfg-kind-existing"),
     ];
     let installer_tabs = widgets::enum_tabs(
         kind_labels,
@@ -79,10 +81,14 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         |index| match index {
             0 => InstallerKind::Online,
             1 => InstallerKind::Offline,
-            _ => InstallerKind::Custom,
+            2 => InstallerKind::Custom,
+            _ => InstallerKind::ExistingDisk,
         },
         Message::InstallerKind,
     );
+    // An existing disk asks for no macOS version and sizes no new disk:
+    // both rows hide (the import source and its note take their place).
+    let existing_disk = studio.installer.kind == InstallerKind::ExistingDisk;
     let ram = ram_slider(studio, theme);
     let cpus = cpu_slider(studio, theme);
     let disk = disk_slider(studio, theme);
@@ -98,8 +104,8 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             tr.tr("cfg-name-placeholder"),
             |value| { Message::Edit(Field::VmName, value) }
         ),
-        t::body(theme, tr.tr("cfg-version-question")),
-        macos_select,
+        format::maybe((!existing_disk).then(|| t::body(theme, tr.tr("cfg-version-question"))),),
+        format::maybe((!existing_disk).then_some(macos_select)),
         t::body(theme, tr.tr("cfg-installer-source")),
         installer_tabs,
         t::muted(
@@ -114,28 +120,39 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     )]),
                 ),
                 InstallerKind::Custom => tr.tr("cfg-custom-note"),
+                InstallerKind::ExistingDisk => tr.tr("cfg-existing-note"),
             }
         ),
-        format::maybe((studio.installer.kind == InstallerKind::Custom).then(|| {
-            row![
-                container(field(
-                    studio.locale.rtl(),
-                    tr.tr("cfg-image-path"),
-                    &studio.installer.source,
-                    "C:\\path\\to\\installer.dmg",
-                    |value| Message::Edit(Field::InstallerSource, value),
-                ))
-                .width(Length::Fill),
-                t::secondary(tr.tr("cfg-image-browse"), Message::PickInstallerImage),
-            ]
-            .spacing(tokens::GAP_SM)
-            .align_y(iced::Alignment::Center)
-            ._boxed()
-        })),
+        format::maybe(
+            (studio.installer.kind == InstallerKind::Custom || existing_disk).then(|| {
+                row![
+                    container(field(
+                        studio.locale.rtl(),
+                        tr.tr(if existing_disk {
+                            "cfg-existing-path"
+                        } else {
+                            "cfg-image-path"
+                        }),
+                        &studio.installer.source,
+                        if existing_disk {
+                            "C:\\path\\to\\disk.qcow2"
+                        } else {
+                            "C:\\path\\to\\installer.dmg"
+                        },
+                        |value| Message::Edit(Field::InstallerSource, value),
+                    ))
+                    .width(Length::Fill),
+                    t::secondary(tr.tr("cfg-image-browse"), Message::PickInstallerImage),
+                ]
+                .spacing(tokens::GAP_SM)
+                .align_y(iced::Alignment::Center)
+                ._boxed()
+            }),
+        ),
         t::divider(),
         ram,
         cpus,
-        disk,
+        format::maybe((!existing_disk).then_some(disk)),
         resolution,
         display,
         network,

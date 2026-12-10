@@ -23,6 +23,8 @@ use crate::ui::widgets::{
 use crate::ui::{format, tokens};
 use crate::{Field, Message, Stage, Studio, catalog, selected};
 use reims_core::prelude::Channel;
+use reims_core::prelude::DiskBus;
+use reims_core::prelude::GraphicsMode;
 use reims_core::prelude::KeymapConfig;
 use reims_core::prelude::KeymapPreset;
 use reims_core::prelude::ModTarget;
@@ -42,6 +44,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 (8.0, host_tuning(studio, theme)),
                 (9.0, ports(studio, theme)),
                 (11.0, display_card(studio, theme)),
+                (13.0, vm_card(studio, theme)),
                 (14.0, keymap_card(studio, theme)),
                 (4.0, maintenance(studio, theme)),
             ],
@@ -1026,6 +1029,107 @@ fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             t::divider(),
             t::body(theme, tr.tr("settings-shared-title")),
             t::muted(theme, shared_lines),
+        ]
+        .spacing(tokens::GAP_MD)
+        ._boxed(),
+    )
+}
+
+/// The VM's sizing and devices: RAM/vCPUs, disk controller, graphics,
+/// resolution, audio and automatic guest setup. Every control saves
+/// into `vm.toml` at once (the savers in `form.rs`) and applies at the
+/// next start, where the stale-registration check re-registers what
+/// changed; until a VM exists the same form values ride creation.
+fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    let mut resolution_select =
+        shadcn_iced::select::select(Some(studio.form.resolution.clone()), |value| {
+            Message::SetVmResolution(value)
+        })
+        .placeholder(tr.tr("cfg-resolution-placeholder"))
+        .label(tr.tr("settings-vm-resolution"));
+    for width in crate::ui::screens::setup::configure::RESOLUTIONS {
+        resolution_select = resolution_select.option(String::from(width), (*width).to_owned());
+    }
+    t::card_headed(
+        studio.locale.rtl(),
+        tr.tr("settings-vm-eyebrow"),
+        tr.tr("settings-vm-title"),
+        "vm.toml",
+        column![
+            field(
+                studio.locale.rtl(),
+                tr.tr("settings-vm-ram"),
+                &studio.form.ram,
+                "8192",
+                |value| Message::Edit(Field::Ram, value),
+            ),
+            field(
+                studio.locale.rtl(),
+                tr.tr("settings-vm-vcpus"),
+                &studio.form.vcpus,
+                "4",
+                |value| Message::Edit(Field::Vcpus, value),
+            ),
+            t::secondary(tr.tr("settings-vm-save-sizing"), Message::SaveVmSizing),
+            t::divider(),
+            column![
+                t::muted(theme, tr.tr("settings-vm-disk-controller")),
+                enum_tabs(
+                    vec![
+                        tr.tr("cfg-disk-controller-nvme"),
+                        tr.tr("cfg-disk-controller-ahci"),
+                    ],
+                    studio.form.disk_bus,
+                    |index| match index {
+                        0 => DiskBus::Nvme,
+                        _ => DiskBus::SataLegacy,
+                    },
+                    Message::SetVmDiskBus,
+                ),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed(),
+            column![
+                t::muted(theme, tr.tr("settings-vm-graphics")),
+                enum_tabs(
+                    vec![
+                        tr.tr("settings-vm-graphics-reims"),
+                        tr.tr("settings-vm-graphics-svga"),
+                    ],
+                    // Lavapipe (a diagnostic render) is never offered here;
+                    // a saved Lavapipe shows as the accelerated mode.
+                    match studio.form.graphics {
+                        GraphicsMode::SvgaSafe => GraphicsMode::SvgaSafe,
+                        _ => GraphicsMode::Reims,
+                    },
+                    |index| match index {
+                        0 => GraphicsMode::Reims,
+                        _ => GraphicsMode::SvgaSafe,
+                    },
+                    Message::SetVmGraphics,
+                ),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed(),
+            Ui::from(resolution_select),
+            toggle_row(
+                studio,
+                theme,
+                "settings-vm-audio",
+                studio.form.audio,
+                Message::ToggleVmAudio,
+                "settings-vm-audio-note",
+            ),
+            toggle_row(
+                studio,
+                theme,
+                "cfg-auto-tools",
+                studio.form.auto_guest_setup,
+                Message::ToggleAutoGuestSetup,
+                "settings-vm-auto-setup-note",
+            ),
+            t::muted(theme, tr.tr("settings-vm-next-start")),
         ]
         .spacing(tokens::GAP_MD)
         ._boxed(),

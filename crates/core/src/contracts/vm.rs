@@ -68,6 +68,19 @@ pub enum DiskBus {
     SataLegacy,
 }
 
+impl DiskBus {
+    /// The `--disk-controller` value `reims-ctl set` understands for this
+    /// controller (`ahci` is the SATA spelling upstream uses; the stored
+    /// `sata_legacy` serde name is a launcher-side word for the same bus).
+    #[must_use]
+    pub const fn ctl_value(self) -> &'static str {
+        match self {
+            Self::Nvme => "nvme",
+            Self::SataLegacy => "ahci",
+        }
+    }
+}
+
 /// A USB device passed through with `usb-host`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]

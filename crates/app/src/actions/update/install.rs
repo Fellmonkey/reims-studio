@@ -8,8 +8,8 @@ use crate::state::Job;
 use crate::ui::theme::Notice;
 use crate::ui::toast::Kind as ToastKind;
 use crate::{
-    ActionKind, ActionResult, InstallerState, Message, Studio, finish_action,
-    prepare_installer_task, start_install, start_vm_task,
+    ActionKind, ActionResult, DiskImportState, InstallerState, Message, Studio, finish_action,
+    prepare_installer_task, start_disk_import_task, start_install, start_vm_task,
 };
 
 /// Engine download and macOS installer preparation.
@@ -85,6 +85,54 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
                     );
                     Task::none()
                 }
+            }
+        }
+        Message::DiskImported(result) => {
+            studio.toasts.clear_busy();
+            match result {
+                Ok(_) => {
+                    studio.disk_import.state = DiskImportState::Ready;
+                    studio.pending_action = Some(Job::start(ActionKind::Launch));
+                    studio.status = Notice::info(studio.locale.tr("act-vm-registered-starting"));
+                    studio.toasts.busy(
+                        studio.locale.tr("act-starting-vm"),
+                        Some(studio.locale.tr("act-registering-launching")),
+                    );
+                    start_vm_task(studio, true)
+                }
+                Err(error) => {
+                    studio.disk_import.state = DiskImportState::Failed(error.clone());
+                    studio.status = Notice::error(
+                        studio
+                            .locale
+                            .tr_error("act-disk-import-failed-status", error.clone()),
+                    );
+                    studio.toasts.push(
+                        studio.locale.tr("act-disk-import-failed"),
+                        Some(error.clone()),
+                        ToastKind::Error,
+                    );
+                    studio.push_log(
+                        studio
+                            .locale
+                            .tr_error("act-disk-import-failed-log", error.clone()),
+                    );
+                    Task::none()
+                }
+            }
+        }
+        Message::CancelDiskImport => {
+            if matches!(studio.disk_import.state, DiskImportState::Running) {
+                studio.disk_import.cancel.store(true, Ordering::Relaxed);
+                studio.status = Notice::warning(studio.locale.tr("act-cancelling-import"));
+            }
+            Task::none()
+        }
+        Message::RetryDiskImport => {
+            if matches!(studio.disk_import.state, DiskImportState::Running) {
+                Task::none()
+            } else {
+                start_disk_import_task(studio)
             }
         }
         Message::InstallEngine | Message::RetryInstall => start_install(studio),

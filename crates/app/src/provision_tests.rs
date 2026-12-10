@@ -22,6 +22,7 @@ fn reprovisioning_preserves_existing_disk_and_firmware_vars() {
         "win64-test-1",
         &VmConfig::new("testvm"),
         crate::i18n::Locale::ENGLISH,
+        true,
     )
     .expect("provision");
 
@@ -48,6 +49,7 @@ fn reprovisioning_preserves_existing_disk_and_firmware_vars() {
         "win64-test-1",
         &VmConfig::new("freshvm"),
         crate::i18n::Locale::ENGLISH,
+        true,
     )
     .expect("provision");
     assert!(
@@ -85,7 +87,14 @@ fn existing_disk_is_not_recreated_at_a_smaller_configured_size() {
 
     let mut config = VmConfig::new("testvm");
     config.disk_size_gib = 64;
-    provision_vm(&root, "win64-test-1", &config, crate::i18n::Locale::ENGLISH).expect("provision");
+    provision_vm(
+        &root,
+        "win64-test-1",
+        &config,
+        crate::i18n::Locale::ENGLISH,
+        true,
+    )
+    .expect("provision");
 
     assert_eq!(
         std::fs::read(vm_dir.join("disk.qcow2")).expect("disk"),

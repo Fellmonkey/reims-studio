@@ -21,8 +21,14 @@ use crate::host_setup::set_portable_env;
 use crate::output::{combined, stderr, stdout};
 use crate::state::Studio;
 
+mod registration;
 mod socket;
 
+pub(crate) use registration::{
+    RegistrationExpectation, TOOL_DEFAULT_DISK_CONTROLLER, controller_set_args,
+    ctl_registered_displays, ctl_registered_resolution, ctl_registration_stale,
+    resume_resolution_update,
+};
 pub(crate) use socket::{qmp_socket_for_dir, qmp_socket_path};
 
 #[cfg(test)]
@@ -127,6 +133,12 @@ struct CreateFlagSupport {
     /// refuse the flag, so a multi-display VM is refused here instead
     /// of silently registering with one display.
     displays_supported: bool,
+    /// Whether `set --help` advertises `--disk-controller`: the launcher
+    /// applies a non-default disk controller with a post-register
+    /// `set` (there is no such `create` flag), so a tool without it can
+    /// only register the default controller — a VM configured with any
+    /// other is refused instead of silently booting on the wrong bus.
+    disk_controller_supported: bool,
 }
 
 /// Derives [`CreateFlagSupport`] from a `create --help` text — the exact
@@ -139,6 +151,7 @@ fn flag_support(help_text: &str) -> CreateFlagSupport {
         forwards_supported: help_text.contains("--forward"),
         shape_supported: help_text.contains("WIDTH:HEIGHT"),
         displays_supported: help_text.contains("--displays"),
+        disk_controller_supported: help_text.contains("--disk-controller"),
     }
 }
 
@@ -210,6 +223,19 @@ fn plan_registration(
              or remove the forwarded ports from this VM",
         )));
     }
+    // Last in the pinned precedence (graphics, displays, forwards, then
+    // the disk controller): a non-default controller is applied by a
+    // post-register `set`, so a tool without `--disk-controller` in
+    // `set --help` can only boot the default bus — refuse here, while the
+    // existing registration is still intact, instead of silently
+    // starting on the wrong controller. The default controller itself
+    // needs no `set` and is never refused.
+    if config.disk_bus != TOOL_DEFAULT_DISK_CONTROLLER && !flags.disk_controller_supported {
+        return Err(AppError::Ctl(String::from(
+            "this engine's reims-ctl has no --disk-controller; update the engine \
+             or switch the disk controller back to NVMe",
+        )));
+    }
     let vm_dir = root.join("vms").join(&config.name);
     let ctl_dir = ctl_vm_dir(root, &config.name);
     // Path components go in as native `OsString`s (never lossy-decoded),
@@ -241,7 +267,10 @@ fn plan_registration(
             flags.shape_supported,
         )),
         OsString::from("--audio"),
-        OsString::from("true"),
+        // The configured choice (`create --audio` exists on current
+        // tools): a VM saved without sound registers without sound
+        // devices instead of the old unconditional `true`.
+        OsString::from(if config.audio { "true" } else { "false" }),
         OsString::from("--network"),
         // Upstream: an offline installer must not fetch a second copy of
         // the release while it installs.
@@ -710,6 +739,18 @@ impl CtlClient {
             .map_or_else(|_| String::new(), |output| combined(&output))
     }
 
+    /// The tool's `set --help` text, probed like [`Self::create_help_text`]
+    /// (empty when the binary is missing or the probe cannot run): the
+    /// disk-controller support bit is read from it, because the
+    /// controller is applied with `set`, not `create`.
+    fn set_help_text(&self) -> String {
+        if self.ensure_bin().is_err() {
+            return String::new();
+        }
+        self.output(&["set", "--help"])
+            .map_or_else(|_| String::new(), |output| combined(&output))
+    }
+
     /// Whether the installed bundle's `reims-ctl` advertises the
     /// resolution shape grammar in `create --help`: one probe of the
     /// same text [`Self::register`] reads for its flag support.
@@ -774,7 +815,12 @@ impl CtlClient {
         // below: both booleans derive from this single text, with the same
         // substring logic the per-flag `supports_flag` probe used.
         let help_text = self.create_help_text();
-        let flags = flag_support(&help_text);
+        let mut flags = flag_support(&help_text);
+        // The controller flag lives on `set`, not `create` (probed live:
+        // `create --help` has no `--disk-controller`), so its support bit
+        // comes from the `set --help` text of the same probe shape; the
+        // create-derived bits above keep their single-text derivation.
+        flags.disk_controller_supported = self.set_help_text().contains("--disk-controller");
         let vm_dir = self.root.join("vms").join(&config.name);
         let ctl_dir = ctl_vm_dir(&self.root, &config.name);
         // The MAC a previous registration gave this VM is its ROM's low half
@@ -865,6 +911,22 @@ impl CtlClient {
             let result = set
                 .output()
                 .map_err(|error| AppError::Ctl(format!("cannot set QEMU data dir: {error}")))?;
+            if !result.status.success() {
+                return Err(AppError::Ctl(format!(
+                    "reims-ctl set failed: {}",
+                    stderr(&result)
+                )));
+            }
+        }
+        // A non-default disk controller has no `create` flag: apply it
+        // with `set` right after registration (the plan already refused
+        // a tool that cannot take it, before anything was deleted).
+        if let Some(args) = controller_set_args(config) {
+            let mut set = self.command();
+            set.args(&args);
+            let result = set
+                .output()
+                .map_err(|error| AppError::Ctl(format!("cannot set disk controller: {error}")))?;
             if !result.status.success() {
                 return Err(AppError::Ctl(format!(
                     "reims-ctl set failed: {}",
@@ -1018,254 +1080,6 @@ fn check_forward_port_free(forward: &GuestForward) -> AppResult<()> {
     Ok(())
 }
 
-/// Whether the forwards a `reims-ctl` settings file holds are the ones this
-/// VM is configured with, in order. An unreadable file matches only a VM that
-/// asks for no forwards; the path checks beside it judge the rest.
-fn ctl_forwards_match(text: &str, forwards: &[GuestForward]) -> bool {
-    let Ok(value) = toml::from_str::<toml::Value>(text) else {
-        return forwards.is_empty();
-    };
-    let bind_name = |bind: ForwardBind| match bind {
-        ForwardBind::Loopback => "loopback",
-        ForwardBind::All => "all",
-    };
-    let expected: Vec<(String, String, i64, Option<String>, i64)> = forwards
-        .iter()
-        .map(|forward| {
-            (
-                forward.protocol.as_str().to_owned(),
-                bind_name(forward.bind).to_owned(),
-                i64::from(forward.host_port),
-                forward.guest_addr.clone(),
-                i64::from(forward.guest_port),
-            )
-        })
-        .collect();
-    let actual: Vec<(String, String, i64, Option<String>, i64)> = value
-        .get("network")
-        .and_then(|network| network.get("forwards"))
-        .and_then(toml::Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    Some((
-                        row.get("protocol")?.as_str()?.to_owned(),
-                        row.get("bind")?.as_str()?.to_owned(),
-                        row.get("host_port")?.as_integer()?,
-                        row.get("guest_addr")
-                            .and_then(toml::Value::as_str)
-                            .map(str::to_owned),
-                        row.get("guest_port")?.as_integer()?,
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    actual == expected
-}
-
-/// Whether the `reims-ctl` registration no longer matches this portable
-/// folder or engine and must be recreated before starting.
-///
-/// `reims-ctl` records absolute paths (disk, installer, engine share) in its
-/// `vm.toml`. Moving the portable folder or switching engine builds leaves
-/// those paths pointing at the old location/engine, and the tool then fails
-/// to find its own configuration. The registration is stale when the file is
-/// missing, mentions neither the current disk path nor the current engine's
-/// paths, or disagrees about the installer attachment (the launcher's eject
-/// only rewrites its own `vm.toml`; `reims-ctl` attaches whatever its copy
-/// says, so a mismatch must re-register or the installer stays attached and
-/// the VM keeps booting into its Recovery instead of the installed system),
-/// or disagrees about the forwarded host ports it holds, or about the
-/// resolution string it holds: toggling the aspect lock or resolving a
-/// new auto size changes the shape/size the next start must register
-/// (`expected_resolution`, the [`resolution_setting`] output for the
-/// resolved config including the installed tool's shape support), and a
-/// registration still holding the old spelling would boot the wrong
-/// window shape — a shape is baked in at registration, unlike the
-/// start-time env it replaced. The static display count is baked in the
-/// same way: a registration whose `[display] count` (`expected_displays`)
-/// disagrees — a missing line reads as one, as pre-multi-display
-/// registrations saved — is stale.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each expected registration fact (paths, installer, forwards, graphics, resolution, displays) is judged independently"
-)]
-pub(crate) fn ctl_registration_stale(
-    root: &Path,
-    name: &str,
-    engine_id: &str,
-    installer_attached: bool,
-    forwards: &[GuestForward],
-    graphics: GraphicsMode,
-    expected_resolution: &str,
-    expected_displays: u32,
-) -> bool {
-    let toml = ctl_vm_dir(root, name).join("vm.toml");
-    let Ok(text) = std::fs::read_to_string(&toml) else {
-        return true;
-    };
-    // Windows paths are case-insensitive, Linux paths are not: a
-    // registration spelling a path with the wrong case matches only on
-    // Windows. Separators are normalized on both hosts because reims-ctl
-    // may write either.
-    let case_insensitive = cfg!(windows);
-    let normalized = text.replace('\\', "/").to_lowercase();
-    let disk = root
-        .join("vms")
-        .join(name)
-        .join("disk.qcow2")
-        .to_string_lossy()
-        .into_owned();
-    let engine = root
-        .join("engines")
-        .join(engine_id)
-        .to_string_lossy()
-        .into_owned();
-    let ctl_attaches_installer =
-        normalized.contains("installer =") || normalized.contains("installer.img");
-    // A resume round-trip that only set `-incoming defer` once wiped the
-    // `-L` firmware path from the registration; QEMU then exits failing to
-    // find its ROM files. A bundle with a share dir needs it registered.
-    let share = root
-        .join("engines")
-        .join(engine_id)
-        .join("share")
-        .join("qemu");
-    let missing_share = share.is_dir() && !paths_match(&text, "share/qemu", case_insensitive);
-    !paths_match(&text, &disk, case_insensitive)
-        || !paths_match(&text, &engine, case_insensitive)
-        || ctl_attaches_installer != installer_attached
-        || missing_share
-        || !ctl_forwards_match(&text, forwards)
-        || ctl_graphics_stale(&text, graphics)
-        || ctl_resolution_stale(&text, expected_resolution)
-        || ctl_displays_stale(&text, expected_displays)
-}
-
-/// Whether a registration text mentions `path`: separators are normalized
-/// (reims-ctl may write either), and case is folded only on a
-/// case-insensitive host (Windows). On Linux a case-only difference is a
-/// different path and must count as stale.
-fn paths_match(registered: &str, actual: &str, case_insensitive: bool) -> bool {
-    let registered = registered.replace('\\', "/");
-    let actual = actual.replace('\\', "/");
-    if case_insensitive {
-        registered.to_lowercase().contains(&actual.to_lowercase())
-    } else {
-        registered.contains(&actual)
-    }
-}
-
-/// Whether the registered graphics mode disagrees with the configured one.
-///
-/// A registration written before graphics were recorded has no `graphics`
-/// key: that reads as the accelerated default, so only a configured Safe
-/// Mode (which such a registration cannot honor) counts as stale there.
-fn ctl_graphics_stale(text: &str, graphics: GraphicsMode) -> bool {
-    let expected = graphics.ctl_value();
-    match ctl_registered_graphics(text) {
-        Some(registered) => Some(registered.as_str()) != expected,
-        None => graphics == GraphicsMode::SvgaSafe,
-    }
-}
-
-/// The resolution a resume must set before its incoming start, when the
-/// registered one differs from the expected one and the display count is
-/// unchanged. A missing registered line changes nothing here (unlike
-/// staleness, which treats it as stale for a fresh registration): what the
-/// registration holds is unknown, so the resume leaves it alone.
-fn resume_resolution_update(
-    registered: Option<&str>,
-    expected: &str,
-    displays_match: bool,
-) -> Option<String> {
-    if !displays_match {
-        return None;
-    }
-    match registered {
-        Some(registered) if !registered.eq_ignore_ascii_case(expected) => {
-            Some(expected.to_string())
-        }
-        _ => None,
-    }
-}
-
-/// Whether the registered resolution disagrees with the one the next
-/// start would register. A registration with no `resolution` line
-/// cannot prove it holds the expected spelling, so it counts as stale
-/// (unlike graphics, whose absent key reads as the accelerated default
-/// a registration was necessarily created with).
-fn ctl_resolution_stale(text: &str, expected: &str) -> bool {
-    match ctl_registered_resolution(text) {
-        Some(registered) => !registered.eq_ignore_ascii_case(expected),
-        None => true,
-    }
-}
-
-/// Whether the registered display count disagrees with the configured
-/// one. A registration with no `[display] count` line predates static
-/// multi-display (or holds the one default display, which upstream
-/// does not save), so it reads as one.
-fn ctl_displays_stale(text: &str, expected: u32) -> bool {
-    ctl_registered_displays(text) != expected
-}
-
-/// The `[display] count = N` value of a `reims-ctl` settings file:
-/// upstream saves the count under that key only above one, so a missing
-/// line (or an unparseable one) reads as one display. Section-aware like
-/// [`ctl_network_mac`], so a `count` elsewhere in the file never counts.
-fn ctl_registered_displays(text: &str) -> u32 {
-    let mut in_display = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_display = line == "[display]";
-            continue;
-        }
-        if in_display
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim().eq_ignore_ascii_case("count")
-        {
-            return value.trim().parse::<u32>().unwrap_or(1);
-        }
-    }
-    1
-}
-
-/// The `resolution = "…"` value of a `reims-ctl` settings file, if
-/// present, read the way [`ctl_registered_graphics`] reads its line.
-fn ctl_registered_resolution(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("resolution") {
-            return Some(value.trim().trim_matches('"').trim_matches('\'').to_owned());
-        }
-    }
-    None
-}
-
-/// The `graphics = "…"` value of a `reims-ctl` settings file, if present.
-fn ctl_registered_graphics(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("graphics") {
-            return Some(
-                value
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'')
-                    .to_ascii_lowercase(),
-            );
-        }
-    }
-    None
-}
-
 /// Exports the portable environment and the QEMU/utility paths reims-ctl needs
 /// to run without a system-wide install.
 pub(crate) fn prepare_ctl_command(command: &mut Command, root: &Path, engine_id: &str) {
@@ -1289,7 +1103,7 @@ mod tests {
     use crate::actions::ctl::ctl_registration_stale;
     use crate::actions::ctl::ctl_vm_dir;
     use crate::error::AppError;
-    use reims_core::prelude::{GraphicsMode, GuestForward, VmConfig};
+    use reims_core::prelude::{DiskBus, GraphicsMode, GuestForward, VmConfig};
     use reims_engine_mgr::Tool;
     use reims_engine_mgr::tool;
     use std::path::Path;
@@ -1320,6 +1134,7 @@ mod tests {
                     forwards_supported: true,
                     shape_supported: true,
                     displays_supported: true,
+                    disk_controller_supported: true,
                 },
             )
             .map(|command| args_of(&command))
@@ -1352,6 +1167,7 @@ mod tests {
                 forwards_supported,
                 shape_supported: false,
                 displays_supported: true,
+                disk_controller_supported: true,
             },
         )
     }
@@ -1372,6 +1188,37 @@ mod tests {
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect()
         })
+    }
+
+    /// [`super::ctl_registration_stale`] over the fixed `vm1` fixtures
+    /// with the planner defaults for the sizing/device facts (their keys
+    /// are absent from the historical fixtures, which never stale).
+    fn stale(
+        root: &Path,
+        engine: &str,
+        installer_attached: bool,
+        forwards: &[GuestForward],
+        graphics: GraphicsMode,
+        expected_resolution: &str,
+        expected_displays: u32,
+    ) -> bool {
+        ctl_registration_stale(
+            root,
+            "vm1",
+            engine,
+            &super::RegistrationExpectation {
+                installer_attached,
+                forwards,
+                graphics,
+                expected_resolution,
+                expected_displays,
+                vcpus: 4,
+                ram_mib: 8192,
+                audio: true,
+                gpu_select: "",
+                disk_controller: DiskBus::Nvme,
+            },
+        )
     }
 
     /// A config whose every argv-bound field is pinned here, so the exact
@@ -1474,7 +1321,7 @@ mod tests {
     /// separator differences are normalized on both hosts.
     #[test]
     fn registration_paths_follow_the_host_case_rules() {
-        use super::paths_match;
+        use super::registration::paths_match;
 
         let registered = r"disk = 'C:\Users\Alice\ReimsStudio\vms\vm1\disk.qcow2'";
         let actual = "C:/Users/Alice/ReimsStudio/vms/vm1/disk.qcow2";
@@ -1496,9 +1343,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let engine = "win64-master-test";
         assert!(
-            ctl_registration_stale(
+            stale(
                 &root,
-                "vm1",
                 engine,
                 false,
                 &[],
@@ -1527,9 +1373,8 @@ mod tests {
         )
         .expect("vm.toml");
         assert!(
-            !ctl_registration_stale(
+            !stale(
                 &root,
-                "vm1",
                 engine,
                 false,
                 &[],
@@ -1540,9 +1385,8 @@ mod tests {
             "matching registration is fresh"
         );
         assert!(
-            ctl_registration_stale(
+            stale(
                 &root,
-                "vm1",
                 engine,
                 true,
                 &[],
@@ -1553,9 +1397,8 @@ mod tests {
             "an attached installer missing from the registration is stale"
         );
         assert!(
-            ctl_registration_stale(
+            stale(
                 &root,
-                "vm1",
                 "win64-other-engine",
                 false,
                 &[],
@@ -1577,9 +1420,8 @@ mod tests {
         )
         .expect("vm.toml without share");
         assert!(
-            ctl_registration_stale(
+            stale(
                 &root,
-                "vm1",
                 engine,
                 false,
                 &[],
@@ -1610,9 +1452,8 @@ mod tests {
         .expect("vm.toml with a forward");
         let _ = std::fs::remove_dir_all(&share);
         assert!(
-            !ctl_registration_stale(
+            !stale(
                 &root,
-                "vm1",
                 engine,
                 false,
                 &[GuestForward::smb_lan()],
@@ -1623,9 +1464,8 @@ mod tests {
             "a registration holding the configured forward is fresh"
         );
         assert!(
-            ctl_registration_stale(
+            stale(
                 &root,
-                "vm1",
                 engine,
                 false,
                 &[],
@@ -1636,9 +1476,8 @@ mod tests {
             "a registration holding a forward the VM no longer asks for is stale"
         );
         assert!(
-            ctl_registration_stale(
+            stale(
                 &root,
-                "vm1",
                 engine,
                 false,
                 &[GuestForward::ssh_loopback()],
@@ -1653,9 +1492,8 @@ mod tests {
         // (aspect lock toggled on): the registered plain size no longer
         // matches the shape the next start must register.
         assert!(
-            ctl_registration_stale(
+            stale(
                 &root,
-                "vm1",
                 engine,
                 false,
                 &[GuestForward::smb_lan()],
@@ -1686,9 +1524,8 @@ mod tests {
         )
         .expect("vm.toml with one display");
         assert!(
-            !ctl_registration_stale(
+            !stale(
                 &root,
-                "vm1",
                 engine,
                 false,
                 &[],
@@ -1699,9 +1536,8 @@ mod tests {
             "a one-display registration is fresh for one display"
         );
         assert!(
-            ctl_registration_stale(
+            stale(
                 &root,
-                "vm1",
                 engine,
                 false,
                 &[],
@@ -1727,9 +1563,8 @@ mod tests {
         )
         .expect("vm.toml without a count line");
         assert!(
-            ctl_registration_stale(
+            stale(
                 &root,
-                "vm1",
                 engine,
                 false,
                 &[],
@@ -1982,7 +1817,8 @@ mod tests {
                 graphics_supported: true,
                 forwards_supported: true,
                 shape_supported: false,
-                displays_supported: false
+                displays_supported: false,
+                disk_controller_supported: false,
             }
         );
         assert_eq!(
@@ -1991,7 +1827,8 @@ mod tests {
                 graphics_supported: true,
                 forwards_supported: false,
                 shape_supported: false,
-                displays_supported: false
+                displays_supported: false,
+                disk_controller_supported: false,
             }
         );
         assert_eq!(
@@ -2000,7 +1837,8 @@ mod tests {
                 graphics_supported: false,
                 forwards_supported: true,
                 shape_supported: false,
-                displays_supported: false
+                displays_supported: false,
+                disk_controller_supported: false,
             }
         );
         assert_eq!(
@@ -2009,7 +1847,8 @@ mod tests {
                 graphics_supported: false,
                 forwards_supported: false,
                 shape_supported: false,
-                displays_supported: false
+                displays_supported: false,
+                disk_controller_supported: false,
             }
         );
         assert_eq!(
@@ -2018,7 +1857,8 @@ mod tests {
                 graphics_supported: false,
                 forwards_supported: false,
                 shape_supported: false,
-                displays_supported: false
+                displays_supported: false,
+                disk_controller_supported: false,
             }
         );
         // The shape grammar is probed by its `WIDTH:HEIGHT` spelling in
@@ -2029,7 +1869,8 @@ mod tests {
                 graphics_supported: false,
                 forwards_supported: false,
                 shape_supported: true,
-                displays_supported: false
+                displays_supported: false,
+                disk_controller_supported: false,
             }
         );
         // The display count is probed by its `--displays` flag name.
@@ -2039,7 +1880,20 @@ mod tests {
                 graphics_supported: false,
                 forwards_supported: false,
                 shape_supported: false,
-                displays_supported: true
+                displays_supported: true,
+                disk_controller_supported: false,
+            }
+        );
+        // The disk controller is probed by its `--disk-controller` flag
+        // name (in practice read from `set --help`, where the flag lives).
+        assert_eq!(
+            flag_support("usage: set [--disk-controller <CONTROLLER>]"),
+            CreateFlagSupport {
+                graphics_supported: false,
+                forwards_supported: false,
+                shape_supported: false,
+                displays_supported: false,
+                disk_controller_supported: true,
             }
         );
     }
@@ -2191,6 +2045,7 @@ mod tests {
                     forwards_supported: true,
                     shape_supported: false,
                     displays_supported,
+                    disk_controller_supported: true,
                 },
             )
         };
@@ -2277,6 +2132,7 @@ mod tests {
                 forwards_supported: false,
                 shape_supported: false,
                 displays_supported: false,
+                disk_controller_supported: false,
             },
         );
         let port_check_ran = Cell::new(false);
@@ -2314,6 +2170,7 @@ mod tests {
                 forwards_supported: false,
                 shape_supported: false,
                 displays_supported: true,
+                disk_controller_supported: true,
             },
         );
         let port_check_ran = Cell::new(false);
@@ -2349,6 +2206,7 @@ mod tests {
                 forwards_supported: true,
                 shape_supported: false,
                 displays_supported: true,
+                disk_controller_supported: true,
             },
         );
         let error = super::registration_preflight(plan_result, || {
@@ -2373,6 +2231,7 @@ mod tests {
             forwards_supported: true,
             shape_supported: false,
             displays_supported: true,
+            disk_controller_supported: true,
         };
         let expected = super::plan_registration(
             Path::new("C:/ReimsStudio"),
@@ -2414,6 +2273,7 @@ mod tests {
                 forwards_supported: true,
                 shape_supported: true,
                 displays_supported: true,
+                disk_controller_supported: true,
             },
         )
         .expect("supported plan");
@@ -2469,9 +2329,153 @@ mod tests {
         assert_eq!(argv, expected);
     }
 
+    /// A VM saved without sound registers `--audio false`, not the old
+    /// unconditional `true` (the flag exists on current tools).
+    #[test]
+    fn plan_registration_passes_the_configured_audio_choice() {
+        let mut config = planner_config(GraphicsMode::Reims);
+        config.audio = false;
+        let argv =
+            plan_argv(&config, "52:54:00:11:22:33", false, "", true, true).expect("no-audio plan");
+        let mut expected = expected_create_argv(Some("reims-vgpu"), &[], None);
+        let at = expected
+            .windows(2)
+            .position(|pair| pair[0] == "--audio")
+            .expect("audio in expected")
+            + 1;
+        expected[at] = String::from("false");
+        assert_eq!(argv, expected);
+    }
+
+    /// The disk controller is applied by a post-register `set`, so the
+    /// create plan carries no controller flag either way; a non-default
+    /// controller on a tool without `set --disk-controller` is refused
+    /// (last, after graphics/displays/forwards), while the NVMe default
+    /// is never refused.
+    #[test]
+    fn plan_registration_refuses_a_non_default_controller_without_set_support() {
+        let root = Path::new("C:/ReimsStudio");
+        let plan = |config: &VmConfig, forwards_supported: bool, controller_supported: bool| {
+            plan_argv_at(
+                root,
+                config,
+                "52:54:00:11:22:33",
+                false,
+                "",
+                super::CreateFlagSupport {
+                    graphics_supported: true,
+                    forwards_supported,
+                    shape_supported: false,
+                    displays_supported: true,
+                    disk_controller_supported: controller_supported,
+                },
+            )
+        };
+
+        // SATA on a supporting tool: plans like the NVMe default (the
+        // controller itself rides the post-register `set`).
+        let mut sata = planner_config(GraphicsMode::Reims);
+        sata.disk_bus = DiskBus::SataLegacy;
+        let argv = plan(&sata, true, true).expect("supported SATA plans");
+        assert_eq!(argv, expected_create_argv(Some("reims-vgpu"), &[], None));
+        assert!(
+            !argv.iter().any(|arg| arg == "--disk-controller"),
+            "{argv:?}"
+        );
+
+        // SATA on a tool whose `set` cannot take it: refused.
+        let error =
+            plan(&sata, true, false).expect_err("SATA without --disk-controller must refuse");
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --disk-controller; update the engine or switch the disk controller back to NVMe"),
+            "{error:?}"
+        );
+
+        // The NVMe default needs no `set` and is never refused.
+        let nvme = planner_config(GraphicsMode::Reims);
+        assert!(
+            plan(&nvme, true, false).is_ok(),
+            "the default controller always plans"
+        );
+
+        // Precedence is pinned after forwards: configured forwards on a
+        // tool without `--forward` are refused before the controller.
+        let mut sata_forwards = sata.clone();
+        sata_forwards.forwards = vec![GuestForward::ssh_loopback()];
+        let error = plan(&sata_forwards, false, false)
+            .expect_err("forwards refusal must win over the controller refusal");
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --forward; update the engine or remove the forwarded ports from this VM"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn controller_set_args_only_moves_non_default_controllers() {
+        let mut config = VmConfig::new("vm1");
+        assert_eq!(
+            super::controller_set_args(&config),
+            None,
+            "NVMe is the tool default"
+        );
+        config.disk_bus = DiskBus::SataLegacy;
+        assert_eq!(
+            super::controller_set_args(&config),
+            Some(vec![
+                String::from("set"),
+                String::from("vm1"),
+                String::from("--disk-controller"),
+                String::from("ahci"),
+            ])
+        );
+    }
+
+    /// Sizing/audio/gpu/controller staleness: a present value that
+    /// disagrees is stale, a matching one is fresh, and an absent key
+    /// (whose older-tool spelling no fixture pins) is never stale.
+    #[test]
+    fn sizing_audio_gpu_and_controller_changes_make_the_registration_stale() {
+        use super::registration::{
+            ctl_audio_stale, ctl_disk_controller_stale, ctl_gpu_stale, ctl_sizing_stale,
+        };
+
+        let bare = "disk = 'x'\nresolution = \"1920x1080\"\n";
+        assert!(
+            !ctl_sizing_stale(bare, 4, 8192),
+            "absent cpus/memory never stale"
+        );
+        assert!(!ctl_audio_stale(bare, true), "absent audio never stale");
+        assert!(!ctl_gpu_stale(bare, "gpu0"), "absent gpu never stale");
+        assert!(
+            !ctl_disk_controller_stale(bare, DiskBus::SataLegacy),
+            "absent disk_controller never stale"
+        );
+
+        let full = "cpus = 4\nmemory = \"8192M\"\naudio = true\ngpu = \"gpu0\"\ndisk_controller = \"nvme\"\n";
+        assert!(!ctl_sizing_stale(full, 4, 8192));
+        assert!(!ctl_audio_stale(full, true));
+        assert!(!ctl_gpu_stale(full, "gpu0"));
+        assert!(!ctl_disk_controller_stale(full, DiskBus::Nvme));
+
+        assert!(ctl_sizing_stale(full, 8, 8192), "a vCPU change is stale");
+        assert!(ctl_sizing_stale(full, 4, 4096), "a RAM change is stale");
+        assert!(ctl_audio_stale(full, false), "an audio change is stale");
+        assert!(ctl_gpu_stale(full, "gpu1"), "a GPU change is stale");
+        assert!(
+            ctl_disk_controller_stale(full, DiskBus::SataLegacy),
+            "a controller change is stale"
+        );
+
+        // Memory spellings `create --memory` accepts all read as MiB.
+        assert!(!ctl_sizing_stale("memory = \"8G\"\n", 4, 8192));
+        assert!(!ctl_sizing_stale("memory = 8192\n", 4, 8192));
+        // An automatic (empty) GPU expectation never stales.
+        assert!(!ctl_gpu_stale(full, ""));
+    }
+
     #[test]
     fn a_graphics_change_makes_the_registration_stale() {
-        use super::ctl_graphics_stale;
+        use super::registration::ctl_graphics_stale;
         // Legacy registrations carry no graphics key: the accelerated
         // default matches them, Safe Mode does not.
         assert!(!ctl_graphics_stale("disk = 'x'\n", GraphicsMode::Reims));
@@ -2499,7 +2503,7 @@ mod tests {
     /// registration with no resolution line proves nothing.
     #[test]
     fn a_resolution_change_makes_the_registration_stale() {
-        use super::ctl_resolution_stale;
+        use super::registration::ctl_resolution_stale;
         assert!(!ctl_resolution_stale(
             "resolution = \"1920x1080\"\n",
             "1920x1080"
@@ -2517,7 +2521,7 @@ mod tests {
     /// and a `count` outside the `[display]` section never counts.
     #[test]
     fn a_display_count_change_makes_the_registration_stale() {
-        use super::{ctl_displays_stale, ctl_registered_displays};
+        use super::registration::{ctl_displays_stale, ctl_registered_displays};
 
         let one = "[display]\ncount = 1\nresolution = \"1920x1080\"\n";
         assert_eq!(ctl_registered_displays(one), 1);
@@ -2592,6 +2596,7 @@ mod tests {
                     forwards_supported: true,
                     shape_supported,
                     displays_supported: true,
+                    disk_controller_supported: true,
                 },
             )
             .expect("plan")

@@ -28,9 +28,10 @@ use crate::run_doctor;
 use crate::start_bridge;
 use crate::state::Load;
 use crate::state::{
-    BridgeUiState, DoctorUiState, EngineInstallState, EngineUpdateState, EngineUpdateUiState,
-    GpuUiState, InstallerUiState, LocaleState, MetricsState, PreviewState, SnapshotUiState,
-    SuspendUiState, ThemeState, TrayState, UpdateUiState, VmFormState, VmRuntimeState,
+    BridgeUiState, DiskImportUiState, DoctorUiState, EngineInstallState, EngineUpdateState,
+    EngineUpdateUiState, GpuUiState, InstallerUiState, LocaleState, MetricsState, PreviewState,
+    SnapshotUiState, SuspendUiState, ThemeState, TrayState, UpdateUiState, VmFormState,
+    VmRuntimeState,
 };
 use crate::suspend;
 use crate::tray;
@@ -492,17 +493,45 @@ pub(crate) fn boot_from(
         seed_auto_resolution,
         seed_borderless,
         seed_clipboard_files,
-    ) = vm_config
-        .as_ref()
-        .map_or((true, 1, true, false, true), |config| {
+        seed_ram,
+        seed_vcpus,
+        seed_resolution,
+        seed_auto_guest_setup,
+        seed_audio,
+        seed_graphics,
+        seed_disk_bus,
+    ) = vm_config.as_ref().map_or(
+        (
+            true,
+            1,
+            true,
+            false,
+            true,
+            DEFAULT_RAM_MIB.to_string(),
+            String::from("4"),
+            String::from("1920x1080"),
+            true,
+            true,
+            reims_core::prelude::GraphicsMode::Reims,
+            reims_core::prelude::DiskBus::Nvme,
+        ),
+        |config| {
             (
                 config.lock_aspect_ratio,
                 config.displays,
                 config.auto_resolution,
                 config.borderless,
                 config.clipboard_files,
+                config.ram_mib.to_string(),
+                config.vcpus.to_string(),
+                format!("{}x{}", config.resolution.width, config.resolution.height),
+                config.auto_guest_setup,
+                config.audio,
+                config.graphics,
+                config.disk_bus,
             )
-        });
+        },
+    );
     let mut studio = Studio {
         portable_root,
         sentinel,
@@ -531,21 +560,24 @@ pub(crate) fn boot_from(
         vm_config,
         form: VmFormState {
             macos_version: String::from("26.4"),
-            ram: DEFAULT_RAM_MIB.to_string(),
-            vcpus: String::from("4"),
+            ram: seed_ram,
+            vcpus: seed_vcpus,
             disk_size_gib: String::from("128"),
-            resolution: String::from("1920x1080"),
+            resolution: seed_resolution,
             bridge_port: settings.bridge_port.to_string(),
             qmp_port: settings.qmp_port.to_string(),
             forward_ssh: true,
             forward_smb: false,
             forward_screen_sharing: false,
-            auto_guest_setup: true,
+            auto_guest_setup: seed_auto_guest_setup,
             lock_aspect_ratio: seed_lock_aspect,
             displays: seed_displays,
             auto_resolution: seed_auto_resolution,
             borderless: seed_borderless,
             clipboard_files: seed_clipboard_files,
+            audio: seed_audio,
+            graphics: seed_graphics,
+            disk_bus: seed_disk_bus,
             keymap: reims_core::prelude::KeymapConfig::default(),
             keymap_custom_forced: false,
             keymap_binding_drafts,
@@ -581,6 +613,10 @@ pub(crate) fn boot_from(
             busy: false,
             compacting: false,
             compact_progress: Arc::new(AtomicU64::new(0)),
+            resize_open: false,
+            resize_draft: String::new(),
+            resizing: false,
+            pending_resize: None,
         },
         suspend: SuspendUiState {
             info: suspended,
@@ -601,6 +637,11 @@ pub(crate) fn boot_from(
             total: Arc::new(AtomicU64::new(0)),
             progress: 0,
             progress_total: 0,
+        },
+        disk_import: DiskImportUiState {
+            state: crate::state::DiskImportState::Idle,
+            progress: Arc::new(AtomicU64::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
         },
         engine_install: EngineInstallState {
             installing: false,
@@ -735,6 +776,10 @@ pub(crate) fn needs_fast_tick(studio: &Studio) -> bool {
     studio.vm.launched
         || studio.engine_install.installing
         || matches!(studio.installer.state, InstallerState::Downloading(_))
+        || matches!(
+            studio.disk_import.state,
+            crate::state::DiskImportState::Running
+        )
         || studio.suspend.busy
         || studio.snapshots.compacting
         || studio.update.state.is_downloading()

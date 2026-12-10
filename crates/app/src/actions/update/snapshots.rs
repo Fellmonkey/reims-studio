@@ -233,6 +233,73 @@ pub(super) fn on_discard_suspend(studio: &mut Studio) -> Task<Message> {
     Task::none()
 }
 
+/// Grows the stopped VM's disk to the dialog's drafted size on a worker
+/// thread. The draft is validated against the loaded size first, so a bad
+/// size (or a dialog confirmed over a stale list) never spawns the tool.
+pub(super) fn on_resize_disk(studio: &mut Studio) -> Task<Message> {
+    if studio.suspend.info.is_some() {
+        studio.status = Notice::error(studio.locale.tr("act-resume-first-resize"));
+        return Task::none();
+    }
+    if vm_is_running(studio) {
+        studio.status = Notice::error(studio.locale.tr("act-stop-vm-resize"));
+        return Task::none();
+    }
+    if studio.snapshots.busy || studio.snapshots.resizing {
+        return Task::none();
+    }
+    let Some((img, disk)) = snapshot_paths(studio) else {
+        studio.status = Notice::error(studio.locale.tr("act-no-engine-resize"));
+        return Task::none();
+    };
+    let Load::Ready(list) = &studio.snapshots.list else {
+        return Task::none();
+    };
+    let spec = studio.snapshots.resize_draft.clone();
+    if let Err(error) =
+        crate::disk::parse_resize_target(list.disk_virtual_bytes, &spec, &studio.locale.translator)
+    {
+        studio.status = Notice::error(error);
+        return Task::none();
+    }
+    studio.snapshots.busy = true;
+    studio.snapshots.resizing = true;
+    studio.snapshots.resize_open = false;
+    studio
+        .toasts
+        .busy(studio.locale.tr("act-resizing-disk"), None);
+    let locale = studio.locale.active;
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || {
+                crate::disk::resize_disk(&img, &disk, &spec, locale)
+            })
+            .await
+            {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => Err(format!("resize task failed: {error}")),
+            }
+        },
+        Message::ResizeFinished,
+    )
+}
+
+/// Records that the guest APFS volume was expanded by hand: the marker
+/// beside the disk goes away and the dashboard banner clears with it.
+pub(super) fn on_mark_guest_expanded(studio: &mut Studio) -> Task<Message> {
+    let disk = studio
+        .portable_root
+        .join("vms")
+        .join(&studio.vm_name)
+        .join("disk.qcow2");
+    crate::disk::clear_pending_resize(&disk);
+    studio.snapshots.pending_resize = None;
+    let text = studio.locale.tr("act-resize-expanded-marked");
+    studio.status = Notice::success(text.clone());
+    studio.push_log(text);
+    Task::none()
+}
+
 /// Compacts the stopped VM's disk on a worker thread.
 pub(super) fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
     if studio.suspend.info.is_some() {

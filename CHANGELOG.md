@@ -77,6 +77,33 @@ All notable changes to Reims Studio are recorded here. The format follows
   the thin qcow2 created for a fresh VM; picking more than the free space
   shown only warns, since the thin disk grows on demand. Resizing an
   existing disk is not part of this change.
+- Disk resize for an existing VM (`vm resize SIZE` / `disk resize SIZE` on
+  the CLI, Resize disk in the dashboard Snapshots card): grows the stopped
+  VM's qcow2 with `qemu-img resize` to an absolute size (`256G`) or by a
+  delta (`+64G`, units `M`/`G`, capped at 16 TiB), refusing overlays and
+  shrinking; internal snapshots are allowed. A `disk-resize.json` marker
+  beside the disk tracks the pending guest expansion, and the dashboard
+  banner (or the CLI output) prints the Terminal command that expands the
+  guest APFS container into the new space — the command is never typed
+  into the guest automatically. The saved `disk_size_gib` follows when the
+  new size is a whole GiB count.
+- Import an existing disk at VM creation: the Configure step's new
+  Existing disk source takes a qcow2, raw or VMDK image you already have
+  (detected by `qemu-img`, never by extension), converts it to
+  `disk.qcow2` in the new VM's folder with progress and cancel, and only
+  then registers and starts the VM. Linked overlays, internal snapshots,
+  raw devices, this VM's own folder and a running donor VM's disk are
+  refused before anything is written, and the source file is never
+  modified.
+- VM sizing and device settings in Settings: a Machine card edits RAM
+  and vCPUs, the disk controller (NVMe/SATA — refused while the installer
+  is attached), graphics (reims-vgpu/Safe Mode), resolution, audio and
+  automatic guest setup, saving each to `vm.toml` at once for the next
+  start. Registration now passes the configured `--audio` choice instead
+  of always enabling sound, and applies a non-default disk controller
+  with `reims-ctl set --disk-controller` after `create` (a tool without
+  the flag refuses a non-default controller instead of booting the wrong
+  bus).
 
 ### Changed
 

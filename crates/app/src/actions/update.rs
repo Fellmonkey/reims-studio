@@ -159,6 +159,9 @@ fn domain(message: &Message) -> Domain {
         | Message::RetryInstaller
         | Message::InstallerKind(_)
         | Message::InstallerPrepared(_)
+        | Message::DiskImported(_)
+        | Message::CancelDiskImport
+        | Message::RetryDiskImport
         | Message::InstallEngine
         | Message::InstallEngineUpdate
         | Message::RetryInstall
@@ -199,6 +202,11 @@ fn domain(message: &Message) -> Domain {
         | Message::DiscardSuspend
         | Message::CompactDisk
         | Message::CompactFinished(_)
+        | Message::AskResizeDisk
+        | Message::CancelResizeDisk
+        | Message::ResizeDiskConfirmed
+        | Message::ResizeFinished(_)
+        | Message::MarkGuestExpanded
         | Message::VmCommandDone { .. }
         | Message::CreateArmVm => Domain::Vm,
         Message::BridgeExited(_)
@@ -229,6 +237,11 @@ fn domain(message: &Message) -> Domain {
         | Message::ToggleSmbForward(_)
         | Message::ToggleScreenSharingForward(_)
         | Message::ToggleAutoGuestSetup(_)
+        | Message::ToggleVmAudio(_)
+        | Message::SetVmGraphics(_)
+        | Message::SetVmDiskBus(_)
+        | Message::SetVmResolution(_)
+        | Message::SaveVmSizing
         | Message::ToggleLockAspect(_)
         | Message::SetDisplays(_)
         | Message::ToggleAutoResolution(_)

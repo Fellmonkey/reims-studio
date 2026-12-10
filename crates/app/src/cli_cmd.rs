@@ -297,6 +297,7 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
             snapshot::snapshot_op_outcome(root, args, flags, crate::snapshot::SnapshotOp::Delete)
         }
         ["compact"] | ["disk", "compact"] => snapshot::compact_outcome(root),
+        ["vm", "resize", ..] | ["disk", "resize", ..] => snapshot::resize_outcome(root, args),
         ["shot", ..] => capture::shot_outcome(root, args),
         ["qmp", ..] => input::qmp_outcome(root, args),
         ["key", ..] => input::key_outcome(root, args, flags),
@@ -334,6 +335,8 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--keymap <r
   snapshot restore NAME   roll the disk back (needs --yes)
   snapshot delete NAME    remove a snapshot (needs --yes)
   compact | disk compact  rewrite the disk without freed clusters
+  vm resize SIZE          grow the system disk by SIZE (e.g. 256G or +64G; VM must be stopped)
+  disk resize SIZE        same as vm resize
   shot <path.png>         QMP screendump of the running VM saved as PNG
   qmp <json>              send one raw QMP command line and print the reply (exit 1 on an error reply)
   key <chord>             send a key chord (esc, cmd+c, ctrl+alt+delete), repeatable
@@ -359,7 +362,8 @@ fn help_outcome() -> CmdOutcome {
                 "vm delete", "vm suspend", "vm resume",
                 "vm discard-suspend", "installer eject", "installer attach",
                 "snapshot list", "snapshot create", "snapshot restore",
-                "snapshot delete", "compact", "disk compact", "shot", "qmp", "key", "type",
+                "snapshot delete", "compact", "disk compact", "vm resize", "disk resize",
+                "shot", "qmp", "key", "type",
                 "click", "mouse", "drag", "focus", "update check"
             ]
         }),
@@ -581,6 +585,192 @@ mod tests {
             let outcome = execute(root, &path, &[], &flags);
             assert_eq!(outcome.code, 1, "{}: {}", path.join(" "), outcome.human);
             assert_eq!(outcome.data["stopped"], false, "{}", outcome.human);
+        }
+    }
+
+    #[test]
+    fn splits_resize_command_words_from_the_size() {
+        let (_, path, args, _) = parse_cli(&[
+            String::from("vm"),
+            String::from("resize"),
+            String::from("256G"),
+        ]);
+        assert_eq!(path, ["vm", "resize"]);
+        assert_eq!(args, ["256G"]);
+
+        let (_, path, args, _) = parse_cli(&[
+            String::from("disk"),
+            String::from("resize"),
+            String::from("+64G"),
+        ]);
+        assert_eq!(path, ["disk", "resize"]);
+        assert_eq!(args, ["+64G"]);
+    }
+
+    #[test]
+    fn resize_without_a_size_is_a_usage_error() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        for path in [
+            vec!["vm".to_owned(), "resize".to_owned()],
+            vec!["disk".to_owned(), "resize".to_owned()],
+        ] {
+            let outcome = execute(directory.path(), &path, &[], &Flags::default());
+            assert_eq!(outcome.code, 2, "{}: {}", path.join(" "), outcome.human);
+            assert!(
+                outcome.human.contains("requires a size"),
+                "{}",
+                outcome.human
+            );
+        }
+    }
+
+    #[test]
+    fn resize_on_a_suspended_vm_is_an_operational_failure() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM);
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        std::fs::write(ctl_dir.join("suspend.vmstate"), b"state").expect("vmstate");
+        std::fs::write(ctl_dir.join("suspend.json"), b"{}").expect("meta");
+
+        let outcome = execute(
+            root,
+            &["vm".to_owned(), "resize".to_owned()],
+            &[String::from("256G")],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 1, "{}", outcome.human);
+        assert!(outcome.human.contains("suspended"), "{}", outcome.human);
+    }
+
+    // The running-VM refusal itself is covered by the GUI guard tests
+    // (`liveness_override`): `qemu_process_is_alive` also matches the
+    // process name, so no test process can stand in for QEMU here.
+
+    /// A recorded engine, a dummy disk and a saved config, so `vm resize`
+    /// resolves the bundled `qemu-img` path under the temp root.
+    #[cfg(unix)]
+    fn write_resize_fixture(root: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        let vm_dir = root.join("vms").join(reims_engine_mgr::DEFAULT_VM);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        std::fs::write(vm_dir.join("engine.id"), "test-engine").expect("engine id");
+        std::fs::write(
+            vm_dir.join("vm.toml"),
+            "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+             disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+             audio = true\nverbose = false\nhidpi = \"1x\"\n\
+             mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+             [resolution]\nwidth = 1920\nheight = 1080\n\n\
+             [keymap]\nctrl = \"meta\"\nalt = \"alt\"\nsuper = \"meta\"\n",
+        )
+        .expect("vm.toml");
+        let engine = root.join("engines").join("test-engine");
+        std::fs::create_dir_all(engine.join("bin")).expect("engine bin");
+        std::fs::write(engine.join("manifest.json"), "{}").expect("manifest");
+        let shim = engine.join("bin").join("qemu-img");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/argv.log\"\n\
+             if [ \"$1\" = \"resize\" ]; then printf '%s' \"274877906944\" > \"$2.resize-size\"; echo resized; exit 0; fi\n\
+             V=137438953472\n\
+             if [ -f \"$4.resize-size\" ]; then V=$(cat \"$4.resize-size\"); fi\n\
+             printf '{\"format\":\"qcow2\",\"actual-size\":1024,\"virtual-size\":%s,\"snapshots\":[]}\\n' \"$V\"\n",
+        )
+        .expect("shim");
+        let mut permissions = std::fs::metadata(&shim).expect("shim meta").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&shim, permissions).expect("shim mode");
+        let disk = vm_dir.join("disk.qcow2");
+        std::fs::write(&disk, b"qcow2").expect("disk");
+        disk
+    }
+
+    /// The full CLI resize over a fake `qemu-img`: canned 128 GiB info, the
+    /// resize writes its sidecar, the re-info reads 256 GiB back. (Unix
+    /// only: the tool path resolves to `qemu-img.exe` on Windows, and a
+    /// script cannot stand in for a PE binary — the Windows coverage of the
+    /// same shim drives `resize_disk` directly in `disk.rs`.)
+    #[cfg(unix)]
+    #[test]
+    fn fake_qemu_img_resize_grows_128_to_256_gib() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let disk = write_resize_fixture(root);
+
+        let outcome = execute(
+            root,
+            &["vm".to_owned(), "resize".to_owned()],
+            &[String::from("256G")],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert_eq!(outcome.data["path"], disk.to_string_lossy().into_owned());
+        assert_eq!(outcome.data["old_virtual_bytes"], 137_438_953_472_u64);
+        assert_eq!(outcome.data["new_virtual_bytes"], 274_877_906_944_u64);
+        assert_eq!(outcome.data["guest_expand_pending"], true);
+        assert!(
+            outcome.data["guest_expand_cmd"]
+                .as_str()
+                .expect("cmd")
+                .contains("resizeContainer \"$S\" 0"),
+            "{}",
+            outcome.data["guest_expand_cmd"]
+        );
+        assert!(outcome.human.contains("Disk resized:"), "{}", outcome.human);
+        assert!(outcome.human.contains("expand APFS"), "{}", outcome.human);
+
+        let argv = std::fs::read_to_string(
+            root.join("engines")
+                .join("test-engine")
+                .join("bin")
+                .join("argv.log"),
+        )
+        .expect("argv log");
+        assert!(
+            argv.contains(&format!("resize {}", disk.to_string_lossy())),
+            "resize must run on disk.qcow2: {argv}"
+        );
+        let vm_toml = std::fs::read_to_string(
+            root.join("vms")
+                .join(reims_engine_mgr::DEFAULT_VM)
+                .join("vm.toml"),
+        )
+        .expect("vm.toml after resize");
+        assert!(
+            vm_toml.contains("disk_size_gib = 256"),
+            "saved size follows the resize:\n{vm_toml}"
+        );
+        assert!(
+            root.join("vms")
+                .join(reims_engine_mgr::DEFAULT_VM)
+                .join("disk-resize.json")
+                .is_file(),
+            "the pending marker is written beside the disk"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resize_with_an_invalid_size_is_a_usage_error() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let _disk = write_resize_fixture(root);
+
+        for size in ["abc", "64G", "128G"] {
+            let outcome = execute(
+                root,
+                &["disk".to_owned(), "resize".to_owned()],
+                &[String::from(size)],
+                &Flags::default(),
+            );
+            assert_eq!(outcome.code, 2, "{size}: {}", outcome.human);
         }
     }
 

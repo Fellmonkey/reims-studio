@@ -3,7 +3,7 @@
 
 use crate::gpu_probe;
 use crate::host_setup;
-use reims_core::prelude::KeymapConfig;
+use reims_core::prelude::{DiskBus, GraphicsMode, KeymapConfig};
 use reims_platform::PreflightReport;
 use std::path::PathBuf;
 
@@ -42,6 +42,17 @@ pub(crate) struct VmCreateJob {
     pub(crate) clipboard_files: bool,
     /// Per-modifier mapping for host key chords sent to the guest.
     pub(crate) keymap: KeymapConfig,
+    /// Import this existing disk image (the wizard's ExistingDisk
+    /// source) instead of creating a fresh system disk: the import runs
+    /// after creation, before the first start, and the provision step
+    /// skips fresh-disk creation so no placeholder disk exists yet.
+    pub(crate) disk_import: Option<PathBuf>,
+    /// Whether the VM gets sound devices at registration.
+    pub(crate) audio: bool,
+    /// The graphics adapter mode chosen for the VM.
+    pub(crate) graphics: GraphicsMode,
+    /// The system disk controller chosen for the VM.
+    pub(crate) disk_bus: DiskBus,
     pub(crate) engine_id: String,
     /// Locale captured at job creation, for worker-thread error wording.
     pub(crate) locale: crate::i18n::Locale,
@@ -71,6 +82,10 @@ pub(crate) enum InstallerKind {
     Offline,
     /// An image the user already has.
     Custom,
+    /// An already-installed system disk image the user already has
+    /// (qcow2, raw or VMDK): imported (converted) into the VM folder,
+    /// never downloaded, and no macOS version is asked for.
+    ExistingDisk,
 }
 
 /// Progress of the automatic macOS installer preparation.
@@ -120,6 +135,8 @@ pub(crate) enum Field {
     InstallerSource,
     /// Optional name for the next disk snapshot.
     SnapshotName,
+    /// Target size in the disk-resize dialog (`256G` or `+64G`).
+    ResizeSize,
 }
 
 /// One host modifier row of the keymap settings: which physical key group

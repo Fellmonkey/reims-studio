@@ -395,6 +395,7 @@ fn snapshot_reply_updates_the_list_newest_first() {
             disk_actual_bytes: 40_000_000_000,
             disk_virtual_bytes: 137_438_953_472,
             format: String::from("qcow2"),
+            pending_resize: None,
         })),
     );
     let loaded = studio.snapshots.list.ready().expect("loaded list");
@@ -832,6 +833,58 @@ fn install_step_waits_for_the_installer_and_the_launch() {
     assert!(!can_continue(&studio, SetupStep::Install).0);
     studio.vm.launched = true;
     assert!(can_continue(&studio, SetupStep::Install).0);
+}
+
+/// An existing-disk VM skips the macOS-version/engine-range check: the
+/// Configure gate turns on a non-empty path to an existing image file,
+/// and the Install gate waits on the disk import, not the installer.
+#[test]
+fn existing_disk_continue_gates_on_the_source_path_and_the_import() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.installer.kind = crate::InstallerKind::ExistingDisk;
+
+    assert!(
+        !can_continue(&studio, SetupStep::Configure).0,
+        "no source path yet"
+    );
+    let missing = directory.path().join("nope.qcow2");
+    studio.installer.source = missing.display().to_string();
+    assert!(
+        !can_continue(&studio, SetupStep::Configure).0,
+        "a nonexistent source still refuses"
+    );
+    let source = directory.path().join("old-disk.vmdk");
+    std::fs::write(&source, b"vmdk").expect("source image");
+    studio.installer.source = source.display().to_string();
+    assert!(
+        can_continue(&studio, SetupStep::Configure).0,
+        "an existing source file opens Configure with no version check"
+    );
+
+    assert!(
+        !can_continue(&studio, SetupStep::Install).0,
+        "import not started"
+    );
+    studio.disk_import.state = crate::DiskImportState::Running;
+    assert!(
+        !can_continue(&studio, SetupStep::Install).0,
+        "import running"
+    );
+    studio.disk_import.state = crate::DiskImportState::Failed(String::from("bad source"));
+    assert!(
+        !can_continue(&studio, SetupStep::Install).0,
+        "import failed"
+    );
+    assert!(!crate::setup_succeeded(&studio));
+    studio.disk_import.state = crate::DiskImportState::Ready;
+    assert!(
+        !can_continue(&studio, SetupStep::Install).0,
+        "imported but not launched yet"
+    );
+    studio.vm.launched = true;
+    assert!(can_continue(&studio, SetupStep::Install).0);
+    assert!(crate::setup_succeeded(&studio));
 }
 
 #[test]

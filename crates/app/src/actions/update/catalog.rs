@@ -79,6 +79,9 @@ pub(super) fn apply_engine_to_vm(
         &engine.engine_id,
         &config,
         studio.locale.active,
+        // An engine switch reprovisions firmware/OpenCore; the disk guard
+        // inside keeps the existing system disk untouched either way.
+        true,
     )
     .map_err(|error| error.to_string())?;
     studio.status = Notice::success(studio.locale.tr_args(

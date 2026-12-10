@@ -7,7 +7,7 @@ use super::setup::{InstallerKind, InstallerState};
 use crate::screen;
 use crate::snapshot;
 use crate::suspend;
-use reims_core::prelude::KeymapConfig;
+use reims_core::prelude::{DiskBus, GraphicsMode, KeymapConfig};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -41,6 +41,15 @@ pub(crate) struct VmFormState {
     pub(crate) borderless: bool,
     /// Sync clipboard files and images, not only text.
     pub(crate) clipboard_files: bool,
+    /// Whether the VM gets sound devices (seeded from the saved config;
+    /// the Settings card toggles it, the wizard keeps the default).
+    pub(crate) audio: bool,
+    /// The graphics adapter mode (seeded from the saved config; the
+    /// Settings card chooses Reims/Safe Mode, never Lavapipe).
+    pub(crate) graphics: GraphicsMode,
+    /// The system disk controller (seeded from the saved config; the
+    /// Settings card chooses NVMe/SATA).
+    pub(crate) disk_bus: DiskBus,
     /// Per-modifier mapping for host key chords sent to the guest, as
     /// chosen in the wizard (preset) or Settings (per-modifier rows).
     pub(crate) keymap: KeymapConfig,
@@ -176,6 +185,24 @@ pub(crate) struct SnapshotUiState {
     pub(crate) compacting: bool,
     /// Compaction progress in permille, polled into the busy toast by ticks.
     pub(crate) compact_progress: Arc<AtomicU64>,
+    /// The resize dialog is waiting in the dashboard, if any.
+    pub(crate) resize_open: bool,
+    /// The resize dialog's size draft as typed (`256G`, `+64G`, ...).
+    pub(crate) resize_draft: String,
+    /// A disk resize is running.
+    pub(crate) resizing: bool,
+    /// The host-grown disk whose guest APFS expansion is still pending.
+    pub(crate) pending_resize: Option<PendingResizeView>,
+}
+
+/// A pending guest APFS expansion as the dashboard shows it: the marker
+/// beside the disk plus the size the disk currently reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingResizeView {
+    /// Guest-visible disk size when the marker was loaded.
+    pub current_bytes: u64,
+    /// The marker itself (`old_virtual_bytes` -> `new_virtual_bytes`).
+    pub marker: crate::disk::PendingResize,
 }
 
 /// A snapshot operation waiting for confirmation in the dashboard dialog.
@@ -217,6 +244,37 @@ pub(crate) struct InstallerUiState {
     pub(crate) total: Arc<AtomicU64>,
     pub(crate) progress: u64,
     pub(crate) progress_total: u64,
+}
+
+/// Progress of importing an existing disk into a fresh VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DiskImportState {
+    /// No import has been requested.
+    Idle,
+    /// `qemu-img convert` is copying the source into the VM folder.
+    Running,
+    /// `disk.qcow2` is in place and verified.
+    Ready,
+    /// The preflight or the conversion failed.
+    Failed(String),
+}
+
+impl DiskImportState {
+    pub(crate) const fn ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
+/// Existing-disk import of the wizard (distinct from installer prep):
+/// progress and cancellation ride `Arc` atomics into the worker like the
+/// engine install's cancel, so the buttons and the progress line never
+/// need a second channel.
+pub(crate) struct DiskImportUiState {
+    pub(crate) state: DiskImportState,
+    /// Convert progress in permille, written by the import worker.
+    pub(crate) progress: Arc<AtomicU64>,
+    /// Cancellation flag checked by the import worker between reads.
+    pub(crate) cancel: Arc<AtomicBool>,
 }
 
 /// Download/unpack of the selected engine bundle.

@@ -80,6 +80,45 @@ const fn on_off(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
 }
 
+impl Qcow2CreateOptions {
+    /// The creation options an imported non-qcow2 image (vmdk/raw) is
+    /// converted with: the same explicit set a fresh launcher disk uses
+    /// (`compat=1.1,cluster_size=65536,lazy_refcounts=off,extended_l2=off,refcount_bits=16`),
+    /// with no compression type named (the `qemu-img` default applies).
+    #[must_use]
+    pub(crate) fn import_defaults() -> Self {
+        Self {
+            compat: String::from("1.1"),
+            cluster_size: 65_536,
+            lazy_refcounts: Some(false),
+            extended_l2: Some(false),
+            refcount_bits: 16,
+            compression_type: String::new(),
+        }
+    }
+}
+
+/// Extracts the last percentage from `qemu-img convert -p` output as permille.
+///
+/// qemu-img writes updates like `(1024/2048) 50.00%` separated by carriage
+/// returns; the last percentage in the accumulated output is the freshest.
+/// Shared by compaction (`disk`) and disk import, which both drive a
+/// `convert -p` child the same way.
+pub(crate) fn progress_permille(text: &str) -> Option<u64> {
+    let end = text.rfind('%')?;
+    let before = &text[..end];
+    let start =
+        before.rfind(|character: char| !(character.is_ascii_digit() || character == '.'))? + 1;
+    let number = &before[start..];
+    let (whole, fraction) = match number.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction),
+        None => (number, ""),
+    };
+    let whole: u64 = whole.parse().ok()?;
+    let tenths: u64 = u64::from(fraction.chars().next()?.to_digit(10)?);
+    Some((whole.saturating_mul(10) + tenths).min(1000))
+}
+
 /// What `qemu-img info --output=json` reported about one disk image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Qcow2Info {
@@ -386,5 +425,54 @@ mod tests {
                 .is_empty()
         );
         assert!(parse_snapshots_json(b"not json").is_err());
+    }
+
+    /// Import sources may be vmdk or raw images: `info` must report their
+    /// format and sizes (never snapshots or a backing file), and a qcow2
+    /// source keeps its format-specific creation options for the convert.
+    #[test]
+    fn parses_vmdk_raw_and_qcow2_info_for_import() {
+        let vmdk = parse_qcow2_info(
+            br#"{"format":"vmdk","actual-size":2147483648,"virtual-size":137438953472}"#,
+        )
+        .expect("parse vmdk");
+        assert_eq!(vmdk.format, "vmdk");
+        assert_eq!(vmdk.actual_bytes, 2_147_483_648);
+        assert_eq!(vmdk.virtual_bytes, 137_438_953_472);
+        assert_eq!(vmdk.backing_file, None);
+        assert!(vmdk.snapshots.is_empty());
+
+        let raw = parse_qcow2_info(
+            br#"{"format":"raw","actual-size":137438953472,"virtual-size":137438953472}"#,
+        )
+        .expect("parse raw");
+        assert_eq!(raw.format, "raw");
+        assert_eq!(raw.actual_bytes, raw.virtual_bytes);
+        assert!(raw.snapshots.is_empty());
+
+        let qcow2 = parse_qcow2_info(
+            br#"{
+            "format": "qcow2", "actual-size": 10737418240, "virtual-size": 137438953472,
+            "cluster-size": 65536,
+            "format-specific": {"type": "qcow2", "data": {
+                "compat": "1.1", "lazy-refcounts": false, "extended-l2": false,
+                "refcount-bits": 16, "compression-type": "zlib"
+            }}
+        }"#,
+        )
+        .expect("parse qcow2");
+        assert_eq!(qcow2.format, "qcow2");
+        assert_eq!(
+            qcow2.options.option_string(),
+            "compat=1.1,cluster_size=65536,lazy_refcounts=off,extended_l2=off,refcount_bits=16,compression_type=zlib"
+        );
+    }
+
+    #[test]
+    fn import_default_options_spell_the_fresh_disk_set() {
+        assert_eq!(
+            crate::qimg::Qcow2CreateOptions::import_defaults().option_string(),
+            "compat=1.1,cluster_size=65536,lazy_refcounts=off,extended_l2=off,refcount_bits=16"
+        );
     }
 }

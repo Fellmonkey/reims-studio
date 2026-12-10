@@ -12,7 +12,9 @@ use crate::snapshot;
 use crate::suspend;
 use crate::update_check;
 use reims_core::prelude::Channel;
+use reims_core::prelude::DiskBus;
 use reims_core::prelude::EngineRelease;
+use reims_core::prelude::GraphicsMode;
 use reims_core::prelude::KeymapPreset;
 use reims_core::prelude::ModTarget;
 use reims_core::prelude::VmConfig;
@@ -87,6 +89,21 @@ pub(crate) enum Message {
     ToggleAutoGuestSetup(bool),
     /// Lock the guest window to the guest resolution's aspect ratio.
     ToggleLockAspect(bool),
+    /// Set whether the VM gets sound devices; persisted at once when a
+    /// VM already exists (Settings), form-only in the wizard.
+    ToggleVmAudio(bool),
+    /// Choose the graphics adapter mode (Reims or Safe Mode); persisted
+    /// at once when a VM already exists.
+    SetVmGraphics(GraphicsMode),
+    /// Choose the system disk controller; persisted at once when a VM
+    /// already exists and refused while the installer is attached.
+    SetVmDiskBus(DiskBus),
+    /// Choose the guest resolution (`WIDTHxHEIGHT`); persisted at once
+    /// when a VM already exists.
+    SetVmResolution(String),
+    /// Save the RAM/vCPU fields of the Settings VM card into the saved
+    /// config (validation refuses without writing).
+    SaveVmSizing,
     /// Set how many displays the guest has (1 to 4).
     SetDisplays(u32),
     /// Resolve the guest resolution from the target display at every start.
@@ -154,6 +171,13 @@ pub(crate) enum Message {
     PickInstallerImage,
     /// Result of the automatic installer preparation.
     InstallerPrepared(Result<(), String>),
+    /// Result of importing an existing disk into the fresh VM: the
+    /// imported `disk.qcow2` path, or why the import could not finish.
+    DiskImported(Result<PathBuf, String>),
+    /// Cancel the running disk import at the next convert read.
+    CancelDiskImport,
+    /// Try the existing-disk import again after a failure or cancel.
+    RetryDiskImport,
     /// Result of creating the VM on a background task: the config and the
     /// host-side OpenCore settings error, when that follow-up write failed.
     VmCreated(Result<(VmConfig, Option<String>), String>),
@@ -291,6 +315,16 @@ pub(crate) enum Message {
     CompactDisk,
     /// Result of a disk compaction.
     CompactFinished(Result<disk::CompactResult, String>),
+    /// Open the disk-resize dialog for the stopped VM.
+    AskResizeDisk,
+    /// Dismiss the disk-resize dialog.
+    CancelResizeDisk,
+    /// Grow the stopped VM's disk to the dialog's drafted size.
+    ResizeDiskConfirmed,
+    /// Result of a disk resize.
+    ResizeFinished(Result<disk::ResizeResult, String>),
+    /// Record that the guest APFS volume was expanded by hand.
+    MarkGuestExpanded,
     /// Result of a QMP or snapshot command.
     VmCommandDone {
         /// Which command produced the reply.

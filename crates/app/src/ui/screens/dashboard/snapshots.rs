@@ -118,6 +118,52 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
                     ]),
                 ),
             ));
+            if let Some(pending) = studio
+                .snapshots
+                .pending_resize
+                .as_ref()
+                .filter(|view| view.marker.state == crate::disk::RESIZE_STATE_HOST_DONE)
+            {
+                let pending_text = tr.tr_args(
+                    "dash-resize-pending",
+                    &crate::i18n::make_args([
+                        (
+                            "before",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(
+                                pending.marker.old_virtual_bytes,
+                            )),
+                        ),
+                        (
+                            "after",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(
+                                pending.marker.new_virtual_bytes,
+                            )),
+                        ),
+                    ]),
+                );
+                items.push(
+                    column![
+                        t::callout(pending_text, "", "hard-drive"),
+                        row![
+                            t::secondary_enabled(
+                                tr.tr("dash-resize-copy-cmd"),
+                                Some(Message::CopyText(
+                                    crate::disk::GUEST_APFS_EXPAND_COMMAND.to_owned(),
+                                )),
+                            ),
+                            t::secondary_enabled(
+                                tr.tr("dash-resize-mark-done"),
+                                Some(Message::MarkGuestExpanded),
+                            ),
+                        ]
+                        .spacing(tokens::GAP_SM)
+                        .wrap()
+                        ._boxed(),
+                    ]
+                    .spacing(tokens::GAP_XS)
+                    ._boxed(),
+                );
+            }
             if list.snapshots.is_empty() {
                 items.push(t::muted(theme, tr.tr("dash-snap-none")));
             } else {
@@ -203,6 +249,10 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
     let compactable = enabled.snapshot
         && !busy
         && matches!(&studio.snapshots.list, Load::Ready(list) if list.snapshots.is_empty());
+    let resizable = enabled.snapshot
+        && !busy
+        && !studio.snapshots.resizing
+        && matches!(&studio.snapshots.list, Load::Ready(_));
     items.push(
         container(widgets::field(
             studio.locale.rtl(),
@@ -223,6 +273,10 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
             t::secondary_enabled(
                 tr.tr("dash-snap-compact"),
                 compactable.then_some(Message::CompactDisk),
+            ),
+            t::secondary_enabled(
+                tr.tr("dash-resize-disk"),
+                resizable.then_some(Message::AskResizeDisk),
             ),
             t::secondary_enabled(
                 tr.tr("dash-refresh-list"),

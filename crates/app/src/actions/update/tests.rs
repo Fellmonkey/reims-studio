@@ -36,6 +36,160 @@ fn bridge_credentials_use_the_portable_vm_token() {
     assert_eq!(token, "portable-token");
 }
 
+fn resize_ready_studio(root: &std::path::Path) -> crate::Studio {
+    let mut studio = boot_with_root(root);
+    studio.installed_engine_id = Some(String::from("test-engine"));
+    studio.vm.liveness_override = Some(false);
+    studio.snapshots.list = crate::state::Load::Ready(crate::snapshot::SnapshotList {
+        snapshots: Vec::new(),
+        disk_actual_bytes: 1 << 30,
+        disk_virtual_bytes: 128 << 30,
+        format: String::from("qcow2"),
+        pending_resize: None,
+    });
+    studio.snapshots.resize_open = true;
+    studio.snapshots.resize_draft = String::from("256G");
+    studio
+}
+
+#[test]
+fn resize_dialog_opens_and_cancels_without_spawning() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = resize_ready_studio(directory.path());
+    studio.snapshots.resize_open = false;
+    let _ = update(&mut studio, Message::AskResizeDisk);
+    assert!(studio.snapshots.resize_open);
+    let _ = update(&mut studio, Message::CancelResizeDisk);
+    assert!(!studio.snapshots.resize_open);
+    assert!(!studio.snapshots.resizing && !studio.snapshots.busy);
+}
+
+#[test]
+fn resize_refuses_a_running_vm_before_spawning() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = resize_ready_studio(directory.path());
+    studio.vm.liveness_override = Some(true);
+
+    let _ = update(&mut studio, Message::ResizeDiskConfirmed);
+
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(
+        studio.status.text.contains("Stop the VM"),
+        "{}",
+        studio.status.text
+    );
+    assert!(!studio.snapshots.resizing && !studio.snapshots.busy);
+    assert!(studio.snapshots.resize_open, "dialog stays for the user");
+}
+
+#[test]
+fn resize_refuses_a_suspended_vm_before_spawning() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = resize_ready_studio(directory.path());
+    studio.suspend.info = Some(crate::test_support::suspended_info(&studio));
+
+    let _ = update(&mut studio, Message::ResizeDiskConfirmed);
+
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(
+        studio.status.text.contains("Resume or discard"),
+        "{}",
+        studio.status.text
+    );
+    assert!(!studio.snapshots.resizing && !studio.snapshots.busy);
+}
+
+#[test]
+fn resize_with_an_invalid_draft_never_spawns() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = resize_ready_studio(directory.path());
+    studio.snapshots.resize_draft = String::from("abc");
+
+    let _ = update(&mut studio, Message::ResizeDiskConfirmed);
+
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(
+        studio.status.text.contains("invalid disk size"),
+        "{}",
+        studio.status.text
+    );
+    assert!(!studio.snapshots.resizing && !studio.snapshots.busy);
+    assert!(studio.snapshots.resize_open, "dialog stays for a fix");
+}
+
+#[test]
+fn resize_finished_updates_the_saved_disk_size_and_shows_pending() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = resize_ready_studio(directory.path());
+    let vm_dir = directory.path().join("vms").join(&studio.vm_name);
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    let config = VmConfig::new(studio.vm_name.clone());
+    std::fs::write(
+        vm_dir.join("vm.toml"),
+        toml::to_string(&config).expect("config toml"),
+    )
+    .expect("vm.toml");
+    studio.snapshots.busy = true;
+    studio.snapshots.resizing = true;
+
+    let _ = update(
+        &mut studio,
+        Message::ResizeFinished(Ok(crate::disk::ResizeResult {
+            path: vm_dir.join("disk.qcow2"),
+            old_virtual_bytes: 128 << 30,
+            new_virtual_bytes: 256 << 30,
+            guest_expand_cmd: crate::disk::GUEST_APFS_EXPAND_COMMAND.to_owned(),
+        })),
+    );
+
+    assert!(!studio.snapshots.busy && !studio.snapshots.resizing);
+    assert_eq!(
+        studio.vm_config.as_ref().expect("config").disk_size_gib,
+        256,
+        "a whole-GiB resize updates the saved disk size"
+    );
+    assert_eq!(studio.form.disk_size_gib, "256");
+    let pending = studio
+        .snapshots
+        .pending_resize
+        .as_ref()
+        .expect("pending banner state");
+    assert_eq!(pending.current_bytes, 256 << 30);
+    assert_eq!(pending.marker.old_virtual_bytes, 128 << 30);
+    assert_eq!(pending.marker.new_virtual_bytes, 256 << 30);
+    assert_eq!(pending.marker.state, crate::disk::RESIZE_STATE_HOST_DONE);
+}
+
+#[test]
+fn mark_guest_expanded_clears_the_marker_and_banner() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = resize_ready_studio(directory.path());
+    let vm_dir = directory.path().join("vms").join(&studio.vm_name);
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    let disk = vm_dir.join("disk.qcow2");
+    std::fs::write(&disk, b"qcow2").expect("disk");
+    crate::disk::write_pending_resize(
+        &disk,
+        &crate::disk::PendingResize {
+            old_virtual_bytes: 128 << 30,
+            new_virtual_bytes: 256 << 30,
+            state: crate::disk::RESIZE_STATE_HOST_DONE.to_owned(),
+            created_unix: 1_700_000_000,
+        },
+    )
+    .expect("marker");
+    studio.snapshots.pending_resize = Some(crate::PendingResizeView {
+        current_bytes: 256 << 30,
+        marker: crate::disk::read_pending_resize(&disk).expect("marker reread"),
+    });
+
+    let _ = update(&mut studio, Message::MarkGuestExpanded);
+
+    assert!(studio.snapshots.pending_resize.is_none());
+    assert_eq!(crate::disk::read_pending_resize(&disk), None);
+    assert_eq!(studio.status.tone, Tone::Success);
+}
+
 #[test]
 fn cancel_install_sets_flag() {
     let directory = tempfile::tempdir().expect("temp dir");
@@ -1592,6 +1746,9 @@ fn every_message() -> Vec<Message> {
         Message::RetryInstaller,
         Message::InstallerKind(InstallerKind::Offline),
         Message::InstallerPrepared(Err(String::from("x"))),
+        Message::DiskImported(Err(String::from("x"))),
+        Message::CancelDiskImport,
+        Message::RetryDiskImport,
         Message::VmCreated(Err(String::from("x"))),
         Message::VmStarted(Err(String::from("x"))),
         Message::EjectInstaller,
@@ -1651,6 +1808,7 @@ fn every_message() -> Vec<Message> {
             disk_actual_bytes: 0,
             disk_virtual_bytes: 0,
             format: String::from("qcow2"),
+            pending_resize: None,
         })),
         Message::RestoreSnapshot(String::from("studio-1")),
         Message::DeleteSnapshot(String::from("studio-1")),
@@ -1668,6 +1826,16 @@ fn every_message() -> Vec<Message> {
             after_bytes: 8,
             reclaimed_bytes: 2,
         })),
+        Message::AskResizeDisk,
+        Message::CancelResizeDisk,
+        Message::ResizeDiskConfirmed,
+        Message::ResizeFinished(Ok(crate::disk::ResizeResult {
+            path: std::path::PathBuf::from("disk.qcow2"),
+            old_virtual_bytes: 10,
+            new_virtual_bytes: 20,
+            guest_expand_cmd: String::from("cmd"),
+        })),
+        Message::MarkGuestExpanded,
         Message::SuspendVm,
         Message::SuspendFinished(Err(String::from("x"))),
         Message::ResumeVm,
@@ -1692,6 +1860,11 @@ fn every_message() -> Vec<Message> {
         Message::ToggleSmbForward(false),
         Message::ToggleScreenSharingForward(true),
         Message::ToggleAutoGuestSetup(false),
+        Message::ToggleVmAudio(true),
+        Message::SetVmGraphics(reims_core::prelude::GraphicsMode::Reims),
+        Message::SetVmDiskBus(reims_core::prelude::DiskBus::Nvme),
+        Message::SetVmResolution(String::from("1920x1080")),
+        Message::SaveVmSizing,
         Message::ToggleLockAspect(false),
         Message::SetDisplays(2),
         Message::ToggleAutoResolution(false),
@@ -1815,6 +1988,9 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::RetryInstaller
         | Message::InstallerKind(_)
         | Message::InstallerPrepared(_)
+        | Message::DiskImported(_)
+        | Message::CancelDiskImport
+        | Message::RetryDiskImport
         | Message::InstallEngine
         | Message::InstallEngineUpdate
         | Message::RetryInstall
@@ -1850,6 +2026,11 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::SnapshotFinished { .. }
         | Message::CompactDisk
         | Message::CompactFinished(_)
+        | Message::AskResizeDisk
+        | Message::CancelResizeDisk
+        | Message::ResizeDiskConfirmed
+        | Message::ResizeFinished(_)
+        | Message::MarkGuestExpanded
         | Message::SuspendVm
         | Message::SuspendFinished(_)
         | Message::ResumeVm
@@ -1885,6 +2066,11 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ToggleSmbForward(_)
         | Message::ToggleScreenSharingForward(_)
         | Message::ToggleAutoGuestSetup(_)
+        | Message::ToggleVmAudio(_)
+        | Message::SetVmGraphics(_)
+        | Message::SetVmDiskBus(_)
+        | Message::SetVmResolution(_)
+        | Message::SaveVmSizing
         | Message::ToggleLockAspect(_)
         | Message::SetDisplays(_)
         | Message::ToggleAutoResolution(_)

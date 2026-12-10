@@ -594,6 +594,103 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .into(),
         };
     }
+    if studio.snapshots.resize_open {
+        use crate::state::Load;
+
+        let current_bytes = match &studio.snapshots.list {
+            Load::Ready(list) => list.disk_virtual_bytes,
+            _ => 0,
+        };
+        let draft = studio.snapshots.resize_draft.trim();
+        let parsed = if draft.is_empty() || current_bytes == 0 {
+            None
+        } else {
+            Some(crate::disk::parse_resize_target(
+                current_bytes,
+                draft,
+                &tr.translator,
+            ))
+        };
+        let preview: Ui<'a> = match &parsed {
+            Some(Ok((new_bytes, _))) => t::muted(
+                theme,
+                tr.tr_args(
+                    "dash-resize-preview",
+                    &crate::i18n::make_args([
+                        (
+                            "current",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(current_bytes)),
+                        ),
+                        (
+                            "new",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(*new_bytes)),
+                        ),
+                        (
+                            "delta",
+                            crate::i18n::owned_arg(crate::ui::format::bytes(
+                                new_bytes.saturating_sub(current_bytes),
+                            )),
+                        ),
+                    ]),
+                ),
+            ),
+            Some(Err(error)) => t::muted(theme, error.clone()),
+            None => widgets::placeholder(),
+        };
+        let valid = matches!(parsed, Some(Ok(_)));
+        let chip = |label: &'static str, spec: &'static str| {
+            t::secondary(
+                label,
+                Message::Edit(crate::Field::ResizeSize, spec.to_owned()),
+            )
+        };
+        let body: Ui<'a> = column![
+            row![
+                chip("+32 GiB", "+32G"),
+                chip("+64 GiB", "+64G"),
+                chip("+128 GiB", "+128G"),
+                chip("256 GiB", "256G"),
+                chip("512 GiB", "512G"),
+            ]
+            .spacing(tokens::GAP_XS)
+            .wrap()
+            ._boxed(),
+            iced::widget::container(widgets::field(
+                studio.locale.rtl(),
+                tr.tr("dash-resize-new-size"),
+                &studio.snapshots.resize_draft,
+                "256G",
+                |value| Message::Edit(crate::Field::ResizeSize, value),
+            ))
+            .width(Length::Fill)
+            ._boxed(),
+            preview,
+            t::muted(theme, tr.tr("dash-resize-warning")),
+        ]
+        .spacing(tokens::GAP_SM)
+        ._boxed();
+        return widgets::modal(
+            studio.locale.rtl(),
+            base,
+            tr.tr("dash-resize-title"),
+            tr.tr_args(
+                "dash-resize-current",
+                &crate::i18n::make_args([(
+                    "size",
+                    crate::i18n::owned_arg(crate::ui::format::bytes(current_bytes)),
+                )]),
+            ),
+            body,
+            vec![
+                t::secondary_enabled(tr.tr("update-cancel"), Some(Message::CancelResizeDisk)),
+                t::primary_enabled(
+                    tr.tr("dash-resize-confirm"),
+                    valid.then_some(Message::ResizeDiskConfirmed),
+                ),
+            ],
+            Message::CancelResizeDisk,
+        );
+    }
     match &studio.snapshots.confirm {
         Some(crate::SnapshotConfirm::Restore(name)) => {
             shadcn_iced::alert_dialog::alert_dialog(base, true)
@@ -656,6 +753,7 @@ mod tests {
             disk_actual_bytes: 1 << 30,
             disk_virtual_bytes: 128 << 30,
             format: String::from("qcow2"),
+            pending_resize: None,
         });
         studio
     }

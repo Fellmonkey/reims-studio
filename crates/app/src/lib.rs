@@ -90,16 +90,19 @@ pub(crate) use installer::{
 #[cfg(test)]
 pub(crate) use settings::Ports;
 pub(crate) use state::{
-    ActionFeedback, ActionKind, ActionResult, CatalogState, DEFAULT_RAM_MIB, Diagnosis, Field,
-    InstallerKind, InstallerState, LOG_LINES, Message, Modal, Page, SetupStep, SnapshotConfirm,
-    Stage, Studio, TICKS_TO_CLEAR_SENTINEL, VmConfirm, VmCreateJob, finish_action, selected,
+    ActionFeedback, ActionKind, ActionResult, CatalogState, DEFAULT_RAM_MIB, Diagnosis,
+    DiskImportState, Field, InstallerKind, InstallerState, LOG_LINES, Message, Modal, Page,
+    PendingResizeView, SetupStep, SnapshotConfirm, Stage, Studio, TICKS_TO_CLEAR_SENTINEL,
+    VmConfirm, VmCreateJob, finish_action, selected,
 };
 pub(crate) use vm::{
     VmRestartError, VmRestartJob, VmRestartOutcome, VmResumeJob, VmStartJob, adopted_vm_started_at,
     apply_host_settings_sync, count_windowed_vms, create_vm, engine_ready, engine_supports_suspend,
     load_vm_config, provision_vm, read_vm_config, render_command, restart_vm_sync, resume_vm_sync,
-    set_vm_display_settings, set_vm_forwards, set_vm_keymap, set_vm_settings, start_vm_sync,
-    start_vm_task, suspend_expectation, tool_version, vm_create_job, vm_is_running, vm_qmp_socket,
+    set_vm_audio, set_vm_auto_guest_setup, set_vm_disk_bus, set_vm_disk_size,
+    set_vm_display_settings, set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_resolution,
+    set_vm_settings, set_vm_sizing, start_disk_import_task, start_vm_sync, start_vm_task,
+    suspend_expectation, tool_version, vm_create_job, vm_is_running, vm_qmp_socket,
 };
 #[cfg(test)]
 pub(crate) use vm::{kexts_in_order, prepare_guest_agent};

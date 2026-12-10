@@ -17,7 +17,7 @@ use crate::ui::toast::Kind as ToastKind;
 use crate::{
     ActionKind, Message, SetupStep, Stage, Studio, apply_host_settings_sync, can_continue,
     create_vm, load_vm_config, open_url, prepare_installer_task, run_doctor, setup_succeeded,
-    stop_bridge, vm_create_job,
+    start_disk_import_task, stop_bridge, vm_create_job,
 };
 
 /// Window, navigation, logs and the setup wizard.
@@ -378,7 +378,19 @@ fn on_setup_next(studio: &mut Studio) -> Task<Message> {
     match step {
         SetupStep::Welcome => task = run_doctor(studio),
         SetupStep::Configure if studio.form.vm_created => {
-            task = prepare_installer_task(studio);
+            // An existing-disk VM (re)starts its import here when the
+            // auto-start after creation did not run or failed; an
+            // installer VM prepares its installer as before.
+            task = if studio.installer.kind == crate::InstallerKind::ExistingDisk {
+                match studio.disk_import.state {
+                    crate::DiskImportState::Idle | crate::DiskImportState::Failed(_) => {
+                        start_disk_import_task(studio)
+                    }
+                    crate::DiskImportState::Running | crate::DiskImportState::Ready => Task::none(),
+                }
+            } else {
+                prepare_installer_task(studio)
+            };
         }
         SetupStep::Configure => {
             // OpenCore generation and thin disk creation can take seconds;

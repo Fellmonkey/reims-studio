@@ -27,6 +27,9 @@ pub(crate) struct SnapshotList {
     pub disk_virtual_bytes: u64,
     /// Image format as reported (snapshots exist only on qcow2).
     pub format: String,
+    /// Pending host resize whose guest APFS expansion is still outstanding,
+    /// when the marker beside the disk still applies to its current size.
+    pub pending_resize: Option<crate::disk::PendingResize>,
 }
 
 /// A snapshot operation and the `qemu-img snapshot` flag that selects it.
@@ -119,11 +122,13 @@ pub(crate) fn list_snapshots(
     let tr = crate::i18n::Translator::new(locale);
     ensure_tools(img, disk, &tr)?;
     let info = crate::qimg::info(img, disk, &tr)?;
+    let pending_resize = crate::disk::pending_resize_for_virtual(disk, info.virtual_bytes);
     Ok(SnapshotList {
         snapshots: info.snapshots,
         disk_actual_bytes: info.actual_bytes,
         disk_virtual_bytes: info.virtual_bytes,
         format: info.format,
+        pending_resize,
     })
 }
 

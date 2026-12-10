@@ -16,8 +16,9 @@ pub(crate) use ui_state::{
     LocaleState, MetricsState, ThemeState, TrayState, UpdateUiState,
 };
 pub(crate) use vm_state::{
-    EngineInstallState, InstallerUiState, PreviewState, SnapshotConfirm, SnapshotUiState,
-    SuspendUiState, VmConfirm, VmFormState, VmRuntimeState,
+    DiskImportState, DiskImportUiState, EngineInstallState, InstallerUiState, PendingResizeView,
+    PreviewState, SnapshotConfirm, SnapshotUiState, SuspendUiState, VmConfirm, VmFormState,
+    VmRuntimeState,
 };
 
 use crate::HelpEntry;
@@ -70,6 +71,7 @@ pub(crate) struct Studio {
     pub(crate) suspend: SuspendUiState,
     pub(crate) preview: PreviewState,
     pub(crate) installer: InstallerUiState,
+    pub(crate) disk_import: DiskImportUiState,
     pub(crate) engine_install: EngineInstallState,
     pub(crate) bridge: BridgeUiState,
     pub(crate) gpu: GpuUiState,

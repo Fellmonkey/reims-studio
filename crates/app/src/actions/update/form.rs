@@ -6,8 +6,9 @@ use crate::state::KeyMod;
 use crate::ui::theme::Notice;
 use crate::ui::toast::Kind as ToastKind;
 use crate::{
-    Message, Studio, apply_edit, save_settings, set_vm_display_settings, set_vm_forwards,
-    set_vm_keymap,
+    InstallerKind, Message, Studio, apply_edit, save_settings, set_vm_audio,
+    set_vm_auto_guest_setup, set_vm_disk_bus, set_vm_display_settings, set_vm_forwards,
+    set_vm_graphics, set_vm_keymap, set_vm_resolution, set_vm_sizing,
 };
 use reims_core::contracts::DISPLAYS_RANGE;
 use reims_core::prelude::{
@@ -111,17 +112,68 @@ fn apply_display_settings(studio: &mut Studio) {
     }
 }
 
+/// Parses a `WIDTHxHEIGHT` picker value into a stored resolution, with
+/// the wizard's own refusal sentences.
+fn parse_resolution(
+    studio: &Studio,
+    value: &str,
+) -> crate::AppResult<reims_core::contracts::Resolution> {
+    let tr = &studio.locale.translator;
+    let (width, height) = value
+        .trim()
+        .split_once('x')
+        .ok_or_else(|| crate::AppError::Invalid(tr.format("vm-resolution-format")))?;
+    Ok(reims_core::contracts::Resolution {
+        width: width
+            .trim()
+            .parse()
+            .map_err(|_| crate::AppError::Invalid(tr.format("vm-invalid-width")))?,
+        height: height
+            .trim()
+            .parse()
+            .map_err(|_| crate::AppError::Invalid(tr.format("vm-invalid-height")))?,
+    })
+}
+
+/// Announces one `vm.toml` saver outcome in the status line and log, the
+/// shared tail of the one-line Settings savers: success names what was
+/// saved, failure names the refusal (the saver wrote nothing).
+fn announce_vm_save(
+    studio: &mut Studio,
+    result: crate::AppResult<()>,
+    saved_key: &str,
+    saved_log_key: &str,
+    not_saved_key: &str,
+) {
+    match result {
+        Ok(()) => {
+            studio.status = Notice::success(studio.locale.tr(saved_key));
+            studio.push_log(studio.locale.tr(saved_log_key));
+        }
+        Err(error) => {
+            let text = studio.locale.tr_error(not_saved_key, error.to_string());
+            studio.status = Notice::error(text.clone());
+            studio.push_log(text);
+        }
+    }
+}
+
 /// Opens the native file picker for a custom installer image and stores
 /// the picked path; cancelling leaves the current source untouched. The
 /// native modal blocks the UI thread until the user answers (intentional,
 /// standard for pickers); `rfd` works on Windows and Linux.
 fn pick_installer_image(studio: &mut Studio) {
+    // An existing disk is picked among importable image formats (by
+    // detected format at import time, never by this filter alone); a
+    // custom installer keeps the wider installer list.
+    let filters: &[&str] = if studio.installer.kind == InstallerKind::ExistingDisk {
+        &["vmdk", "raw", "qcow2", "img"]
+    } else {
+        &["dmg", "img", "raw", "qcow2", "iso", "vhd", "vhdx"]
+    };
     let picked = rfd::FileDialog::new()
         .set_title(studio.locale.tr("cfg-image-browse"))
-        .add_filter(
-            "Disk image",
-            &["dmg", "img", "raw", "qcow2", "iso", "vhd", "vhdx"],
-        )
+        .add_filter("Disk image", filters)
         .pick_file();
     match picked {
         Some(path) => studio.installer.source = path.display().to_string(),
@@ -230,6 +282,100 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::ToggleAutoGuestSetup(on) => {
             studio.form.auto_guest_setup = on;
+            // In the wizard the form value alone rides the creation job;
+            // in Settings it persists into the saved VM at once.
+            if studio.vm_config.is_some() {
+                let result = set_vm_auto_guest_setup(studio, on);
+                announce_vm_save(
+                    studio,
+                    result,
+                    "act-vm-autosetup-saved",
+                    "act-vm-autosetup-saved-log",
+                    "act-vm-autosetup-not-saved",
+                );
+            }
+            Task::none()
+        }
+        Message::ToggleVmAudio(on) => {
+            studio.form.audio = on;
+            if studio.vm_config.is_some() {
+                let result = set_vm_audio(studio, on);
+                announce_vm_save(
+                    studio,
+                    result,
+                    "act-vm-audio-saved",
+                    "act-vm-audio-saved-log",
+                    "act-vm-audio-not-saved",
+                );
+            }
+            Task::none()
+        }
+        Message::SetVmGraphics(mode) => {
+            studio.form.graphics = mode;
+            if studio.vm_config.is_some() {
+                let result = set_vm_graphics(studio, mode);
+                announce_vm_save(
+                    studio,
+                    result,
+                    "act-vm-graphics-saved",
+                    "act-vm-graphics-saved-log",
+                    "act-vm-graphics-not-saved",
+                );
+            }
+            Task::none()
+        }
+        Message::SetVmDiskBus(bus) => {
+            studio.form.disk_bus = bus;
+            if studio.vm_config.is_some() {
+                let result = set_vm_disk_bus(studio, bus);
+                announce_vm_save(
+                    studio,
+                    result,
+                    "act-vm-disk-bus-saved",
+                    "act-vm-disk-bus-saved-log",
+                    "act-vm-disk-bus-not-saved",
+                );
+            }
+            Task::none()
+        }
+        Message::SetVmResolution(value) => {
+            studio.form.resolution = value.clone();
+            if studio.vm_config.is_some() {
+                let result = parse_resolution(studio, &value)
+                    .and_then(|resolution| set_vm_resolution(studio, resolution));
+                announce_vm_save(
+                    studio,
+                    result,
+                    "act-vm-resolution-saved",
+                    "act-vm-resolution-saved-log",
+                    "act-vm-resolution-not-saved",
+                );
+            }
+            Task::none()
+        }
+        Message::SaveVmSizing => {
+            let result = (|| -> crate::AppResult<()> {
+                let ram_mib = studio.form.ram.trim().parse::<u64>().map_err(|error| {
+                    crate::AppError::Invalid(
+                        studio.locale.tr_error("vm-invalid-ram", error.to_string()),
+                    )
+                })?;
+                let vcpus = studio.form.vcpus.trim().parse::<u32>().map_err(|error| {
+                    crate::AppError::Invalid(
+                        studio
+                            .locale
+                            .tr_error("vm-invalid-vcpus", error.to_string()),
+                    )
+                })?;
+                set_vm_sizing(studio, ram_mib, vcpus)
+            })();
+            announce_vm_save(
+                studio,
+                result,
+                "act-vm-sizing-saved",
+                "act-vm-sizing-saved-log",
+                "act-vm-sizing-not-saved",
+            );
             Task::none()
         }
         Message::ToggleLockAspect(on) => {
