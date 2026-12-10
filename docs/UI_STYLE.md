@@ -8,11 +8,13 @@ it in the same pull request.
 
 ## Stack
 
-- GUI: `iced` 0.14 with the `wgpu` renderer selected before window creation
-  (`ICED_BACKEND=wgpu` unless the environment already sets a backend); the
-  software `tiny-skia` backend stays compiled in as the automatic fallback.
-  The idle UI does no GPU work.
-- Components and tokens: `shadcn-iced` 0.3.1 (shadcn/ui philosophy: semantic
+- GUI: `iced` HEAD (`0.15.0-dev`, git pin `82c1e9e`) with `vello-cpu` as
+  the only renderer: `wgpu`/`tiny-skia` are not built, no GPU adapter is
+  required, and `ICED_BACKEND` defaults to `vello-cpu` at boot (an
+  explicitly set value is respected). The idle UI does no GPU work.
+  Builds depend on git pins until iced 0.15 ships. Page-level (full-page)
+  smooth scrolling is off; bounded scroll areas stay smooth.
+- Components and tokens: `shadcn-iced` (0.15-dev fork port; shadcn/ui philosophy: semantic
   tokens, variants, focus rings, Lucide icons, Geist fonts), registered via
   `.shadcn_iced()`.
 - Window: default 1120×760; layouts must stay usable at narrow widths without
@@ -73,7 +75,7 @@ it in the same pull request.
   ms` in the footer line. Async work runs off the UI thread, progress is real
   (bytes or fractions), never a fake percentage.
 - The only local widget wrapper is `ui/toast.rs`, needed because the stock toast
-  fades text forever under tiny-skia damage tracking. All other composition
+  fades text forever under the software renderer's damage tracking. All other composition
   uses the plain helpers in `ui/theme.rs`, `ui/widgets.rs` and
   `ui/telemetry.rs`.
 
@@ -100,6 +102,6 @@ it in the same pull request.
   no layout shift when switching themes.
 - Reviewer-facing evidence for user-visible UI changes: screenshots in both
   themes attached to the pull request.
-- Automated offscreen screenshot tests (rendering screens to `tiny-skia`
+- Automated offscreen screenshot tests (rendering screens to software-renderer
   pixmaps in tests, with PNG artifacts and golden comparison) are planned;
   until they land, manual screenshot review is required.

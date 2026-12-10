@@ -83,8 +83,10 @@ pub(crate) fn crc32(bytes: &[u8]) -> u32 {
 /// prefixes become `<user-home>`. Header credentials, sensitive
 /// `key=value` and `key: value` tokens, and serial-like key values become
 /// `<redacted>`; colon-separated hardware addresses become `<mac>` and
-/// hyphenated identifiers become `<uuid>`. The known gateway address
-/// `10.0.2.2` is not treated as secret by any rule in this function.
+/// hyphenated identifiers become `<uuid>`. Finally, an uppercase serial
+/// quoted in prose (`serial [number] [is] <value>`) becomes `<redacted>`.
+/// The known gateway address `10.0.2.2` is not treated as secret by any
+/// rule in this function.
 pub(crate) fn redact_text(input: &str, roots: &[String]) -> String {
     let mut text = input.to_owned();
     for candidate in root_candidates(roots) {
@@ -102,6 +104,7 @@ pub(crate) fn redact_text(input: &str, roots: &[String]) -> String {
     text = scan_replace_patterns(&text, MAC_MARKER, mac_len_at);
     text = scan_replace_patterns(&text, UUID_MARKER, uuid_len_at);
     text = redact_key_values(&text, is_serial_key, 1);
+    text = redact_serial_phrase_values(&text);
     text
 }
 
@@ -627,6 +630,64 @@ fn redact_bearer_tokens(input: &str) -> String {
             output.push_str(&input[index..token_start]);
             output.push_str(REDACTED);
             index = token_end;
+            continue;
+        }
+        index += push_next_char(input, &mut output, index);
+    }
+    output
+}
+
+fn has_word_boundary_after(bytes: &[u8], index: usize) -> bool {
+    bytes
+        .get(index)
+        .is_none_or(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-'))
+}
+
+fn serial_phrase_range(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    if !has_word_boundary_before(bytes, start) || !starts_with_ignore_case(bytes, start, "serial") {
+        return None;
+    }
+    let after_serial = start + "serial".len();
+    if !has_word_boundary_after(bytes, after_serial) {
+        return None;
+    }
+    let mut index = skip_spaces_tabs(bytes, after_serial);
+    if starts_with_ignore_case(bytes, index, "number")
+        && has_word_boundary_after(bytes, index + "number".len())
+    {
+        index = skip_spaces_tabs(bytes, index + "number".len());
+    }
+    if starts_with_ignore_case(bytes, index, "is")
+        && has_word_boundary_after(bytes, index + "is".len())
+    {
+        index = skip_spaces_tabs(bytes, index + "is".len());
+    }
+    if matches!(bytes.get(index), Some(b'"') | Some(b'\'')) {
+        index += 1;
+    }
+    let value_start = index;
+    let mut value_end = value_start;
+    while value_end < bytes.len() && bytes[value_end].is_ascii_alphanumeric() {
+        value_end += 1;
+    }
+    let value = &bytes[value_start..value_end];
+    (value.len() >= 8
+        && value
+            .iter()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        && value.iter().any(|byte| byte.is_ascii_digit()))
+    .then_some((value_start, value_end))
+}
+
+fn redact_serial_phrase_values(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some((value_start, value_end)) = serial_phrase_range(bytes, index) {
+            output.push_str(&input[index..value_start]);
+            output.push_str(REDACTED);
+            index = value_end;
             continue;
         }
         index += push_next_char(input, &mut output, index);
@@ -1261,6 +1322,74 @@ mod tests {
             output,
             "serial=<redacted> MLB: <redacted> ROM=<redacted> \
              osk=<redacted> board-id=<redacted> from=somewhere123 host=10.0.2.2"
+        );
+    }
+
+    #[test]
+    fn redact_text_replaces_serial_phrase_values() {
+        for (input, expected) in [
+            ("its serial is C02FDGY9PN5T", "its serial is <redacted>"),
+            (
+                "serial number is C02FDGY9PN5T",
+                "serial number is <redacted>",
+            ),
+            ("serial number C02FDGY9PN5T", "serial number <redacted>"),
+            ("serial is \"C02FDGY9PN5T\"", "serial is \"<redacted>\""),
+            ("serial is 'C02FDGY9PN5T'", "serial is '<redacted>'"),
+            ("SERIAL IS C02FDGY9PN5T", "SERIAL IS <redacted>"),
+            ("serial is ABC12345", "serial is <redacted>"),
+        ] {
+            assert_eq!(redact_text(input, &[]), expected, "{input}");
+        }
+        for input in [
+            "serial is unavailable",
+            "serial is unknown",
+            "serial is not set",
+            "serial is ABC123",
+            "serial is c02fdgy9pn5t",
+            "serial is ABCDEFGH",
+        ] {
+            assert_eq!(redact_text(input, &[]), input, "{input}");
+        }
+    }
+
+    /// Regression `local/112`: a diagnostics bundle leaked a serial number
+    /// written as prose (`its serial is …`) because only `key=value` forms
+    /// were redacted.
+    #[test]
+    fn regression_local_112() {
+        let input = DiagnosticsInput {
+            generated_at_unix: 1_700_000_000,
+            app_version: "9.9.9-test".to_owned(),
+            config_json: None,
+            doctor_findings: Vec::new(),
+            logs: vec![(
+                "serial".to_owned(),
+                "guest log: its serial is C02FDGY9PN5T\n".to_owned(),
+            )],
+            roots: Vec::new(),
+        };
+
+        let bundle = build_bundle(&input);
+        assert!(
+            !contains_bytes(&bundle, "C02FDGY9PN5T"),
+            "bundle must not contain the serial value"
+        );
+        let parsed = parse_zip(&bundle);
+        let mut found_redacted_phrase = false;
+        for entry in &parsed {
+            assert!(
+                !contains_bytes(&entry.body, "C02FDGY9PN5T"),
+                "entry {} must not contain the serial value",
+                entry.name
+            );
+            if String::from_utf8_lossy(&entry.body).contains("its serial is <redacted>") {
+                found_redacted_phrase = true;
+            }
+        }
+        assert!(
+            found_redacted_phrase,
+            "an entry must keep the redacted phrase"
         );
     }
 

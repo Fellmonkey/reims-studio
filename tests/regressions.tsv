@@ -109,3 +109,4 @@ local/108	Xfce DPI and window-scaling answers were not combined, so a factor-onl
 local/109	Non-kernel spellings in kvm.ignore_msrs were guessed instead of reported unknown, misreporting USB passthrough support	ignore_msrs_parses_kernel_bool_spellings_and_rejects_the_rest
 local/110	Doctor warned about unreadable kvm.ignore_msrs even without KVM access, adding a spurious warning on non-KVM hosts	kvm_ignore_msrs_states
 local/111	A dead REIMS_CLIP_TOOL override shadowed the bundled clipboard helper, dropping Linux clipboard delivery to staging	bundled_clip_tool_resolution_prefers_override_then_exe_dir
+local/112	Diagnostics exports leaked a serial number written as prose (its serial is …) because only key=value forms were redacted	regression_local_112

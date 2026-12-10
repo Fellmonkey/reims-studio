@@ -303,15 +303,16 @@ Usage: reims-studio --cli [--json] [--yes] [--keymap <raw|mac>] [--portable <dir
   snapshot create NAME    take a snapshot (NAME optional, auto-generated)
   snapshot restore NAME   roll the disk back (needs --yes)
   snapshot delete NAME    remove a snapshot (needs --yes)
-  compact                 rewrite the disk without freed clusters
+  compact | disk compact  rewrite the disk without freed clusters
   shot <path.png>         QMP screendump of the running VM saved as PNG
-  qmp <json>              send one raw QMP command line and print the reply
+  qmp <json>              send one raw QMP command line and print the reply (exit 1 on an error reply)
   key <chord>             send a key chord (esc, cmd+c, ctrl+alt+delete), repeatable
                           --keymap mac sends host Ctrl as Cmd; vm.toml bindings apply
   type <text>             type text into the guest, key by key
   click <x> <y>           absolute pointer press/release at (x, y)
   mouse <x> <y>           absolute pointer move to (x, y)
   drag <x1> <y1> <x2> <y2> press at (x1, y1), move to (x2, y2), release
+  focus                   focus the running GUI instance (running instance only)
   update check            report whether a newer GitHub release exists
 
 Without --cli the GUI opens; a second launch focuses the running instance
@@ -327,8 +328,8 @@ fn help_outcome() -> CmdOutcome {
                 "vm status", "vm start", "vm stop", "vm suspend", "vm resume",
                 "vm discard-suspend", "installer eject", "installer attach",
                 "snapshot list", "snapshot create", "snapshot restore",
-                "snapshot delete", "compact", "shot", "qmp", "key", "type", "click",
-                "mouse", "drag", "update check"
+                "snapshot delete", "compact", "disk compact", "shot", "qmp", "key", "type",
+                "click", "mouse", "drag", "focus", "update check"
             ]
         }),
         HELP.to_owned(),
@@ -415,6 +416,35 @@ mod tests {
         assert!(message.contains("did not answer"), "{message}");
         assert!(message.contains("timed out"), "{message}");
         assert!(message.contains("not executed twice"), "{message}");
+    }
+
+    #[test]
+    fn help_lists_focus_and_disk_compact() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let outcome = execute(
+            directory.path(),
+            &["help".to_owned()],
+            &[],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert!(outcome.human.contains("focus"), "{}", outcome.human);
+        assert!(outcome.human.contains("disk compact"), "{}", outcome.human);
+        let commands = outcome.data["commands"]
+            .as_array()
+            .expect("help data carries a commands list");
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.as_str() == Some("focus")),
+            "{commands:?}"
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.as_str() == Some("disk compact")),
+            "{commands:?}"
+        );
     }
 
     #[test]
@@ -755,6 +785,86 @@ mod tests {
             assert_eq!(keys, ["meta_l", "c"], "{request}");
             assert_eq!(request["arguments"]["hold-time"], 100, "{request}");
         }
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    /// A raw `qmp` error reply exits 1 with the reply kept as `data`,
+    /// while a `return` reply (even one carrying a nested `error`) exits 0.
+    #[test]
+    fn fake_qmp_raw_qmp_error_reply_exits_1_with_raw_data() {
+        let _session_lock = crate::qmp::lock_for_test();
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        let socket = crate::actions::ctl::qmp_socket_path(root, reims_engine_mgr::DEFAULT_VM);
+        if let Some(parent) = socket.parent() {
+            std::fs::create_dir_all(parent).expect("socket dir");
+        }
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("fake qmp listener");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept qmp");
+            crate::qmp::serve_fake_qmp(stream, |request, _captured| {
+                match request["execute"].as_str() {
+                    Some("qmp_capabilities" | "query-status") => crate::qmp::FakeAction::AutoReply,
+                    _ => match request["arguments"]["case"].as_str() {
+                        Some("error") => crate::qmp::FakeAction::Reply(
+                            serde_json::json!({"error": {"class": "GenericError", "desc": "boom"}}),
+                        ),
+                        Some("nested") => crate::qmp::FakeAction::Reply(
+                            serde_json::json!({"return": {"error": {"desc": "inner"}}}),
+                        ),
+                        _ => crate::qmp::FakeAction::Reply(
+                            serde_json::json!({"return": {"status": "running"}}),
+                        ),
+                    },
+                }
+            })
+        });
+
+        let error_reply = serde_json::json!({"error": {"class": "GenericError", "desc": "boom"}});
+        let outcome = execute(
+            root,
+            &["qmp".to_owned()],
+            &[String::from(
+                "{\"execute\":\"query-version\",\"arguments\":{\"case\":\"error\"}}",
+            )],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 1, "{}", outcome.human);
+        assert_eq!(outcome.data, error_reply);
+        assert!(outcome.human.contains("QMP error:"), "{}", outcome.human);
+
+        let return_reply = serde_json::json!({"return": {"status": "running"}});
+        let outcome = execute(
+            root,
+            &["qmp".to_owned()],
+            &[String::from(
+                "{\"execute\":\"query-version\",\"arguments\":{\"case\":\"return\"}}",
+            )],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert_eq!(outcome.data, return_reply);
+
+        let nested_reply = serde_json::json!({"return": {"error": {"desc": "inner"}}});
+        let outcome = execute(
+            root,
+            &["qmp".to_owned()],
+            &[String::from(
+                "{\"execute\":\"query-version\",\"arguments\":{\"case\":\"nested\"}}",
+            )],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert_eq!(outcome.data, nested_reply);
+
+        crate::qmp::invalidate_qmp_session();
+        let _ = server.join().expect("fake qmp server");
         let _ = std::fs::remove_file(&socket);
     }
 

@@ -63,10 +63,20 @@ pub(super) fn qmp_outcome(root: &Path, args: &[String]) -> CmdOutcome {
         Err(error) => return CmdOutcome::usage(format!("invalid JSON command: {error}")),
     };
     match qmp_roundtrip(root, &command) {
-        Ok(reply) => CmdOutcome::ok(
-            reply.clone(),
-            serde_json::to_string_pretty(&reply).unwrap_or_default(),
-        ),
+        Ok(reply) => {
+            if let Some(error) = reply.get("error") {
+                CmdOutcome {
+                    code: 1,
+                    data: reply.clone(),
+                    human: format!("QMP error: {error}"),
+                }
+            } else {
+                CmdOutcome::ok(
+                    reply.clone(),
+                    serde_json::to_string_pretty(&reply).unwrap_or_default(),
+                )
+            }
+        }
         Err(error) => CmdOutcome::fail(error),
     }
 }

@@ -23,7 +23,7 @@ Planned behaviour is marked as planned in the text; a claim in these documents i
 | GPU selection (`gpu_select`) | ARCHITECTURE.md, "GPU selection"; TROUBLESHOOTING.md |
 | Doctor, toasts, mandatory Recovery checklist | ARCHITECTURE.md, "Diagnostics and safety"; TROUBLESHOOTING.md |
 | Headless `--check` / `--e2e` | ARCHITECTURE.md, "Diagnostics and safety"; CONTRIBUTING.md |
-| iced 0.14 UI rules | ARCHITECTURE.md, "UI layer"; UI_STYLE.md |
+| iced 0.15 UI rules | ARCHITECTURE.md, "UI layer"; UI_STYLE.md |
 | Languages, `ui_settings.toml` `language` | I18N.md |
 | Quality gates and CI (Linux and Windows) | `.github/actions/rust-gates`, `.github/workflows/ci.yml`, CONTRIBUTING.md |
 | Nightly ignored tests | `.github/workflows/nightly.yml` |

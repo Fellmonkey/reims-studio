@@ -83,8 +83,9 @@ pub fn run() -> iced::Result {
         Some("--help") | Some("-h") => {
             console::attach_for_cli();
             println!("Usage: reims-studio [--cli <command> | --check | --e2e | --help]");
-            println!("  --cli    headless commands: doctor, runtime, vm, installer,");
-            println!("           snapshot, compact, shot, qmp, update (--cli help)");
+            println!("  --cli    headless commands: version, doctor, diagnostics, runtime, vm,");
+            println!("           installer, snapshot, compact, shot, qmp, key, type, click,");
+            println!("           mouse, drag, focus, update (--cli help)");
             println!("  --check  verify that a built engine is visible to the launcher");
             println!("  --e2e    also verify the engine archive SHA256");
             return Ok(());

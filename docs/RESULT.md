@@ -1,6 +1,6 @@
 # Delivered Result
 
-Reims Studio v1.0 publishes a launcher, engine bundles and a JSON engine index. The user receives a portable folder that runs without compilation.
+A Reims Studio release publishes a launcher, engine bundles and a JSON engine index. The user receives a portable folder that runs without compilation.
 
 ## Release artifacts
 
@@ -29,7 +29,7 @@ Every launcher asset carries build provenance attested by
 
 ## First-run flow
 
-1. Start the launcher. The UI runs on `tiny-skia`; `ui_booting.flag` is removed after three seconds.
+1. Start the launcher. The UI runs on the `vello-cpu` software renderer (no GPU required); `ui_booting.flag` is removed after three seconds.
 2. Select the engine channel in `settings.toml`. Both hosts default to `master`, the only published release; other channels fall back to it when their release is absent.
 3. Doctor runs automatically in the background on every start; the setup wizard still shows it as a step with inline fixes. Settings keeps a visible result card and a **Run host checks** button.
 4. Create a VM. A thin 128 GiB disk goes directly on NVMe. RAM, vCPU count, resolution, HiDPI, MAC and USB IDs live in `vm.toml`.
@@ -48,13 +48,13 @@ The dashboard shows a live VM preview from QMP screendump and three multi-state 
 
 Guest tools on the dashboard open the shared folder, copy its path and copy a bootstrap command that installs the clipboard agent in the guest. The guest bridge runs inside the launcher and synchronises clipboard text in both directions; its badge reports a loopback health probe. The log reader shows 72 lines with deduplication, pause, a page slider and copy buttons, collapsed by default. No scrolling widget is used inside the log itself; the page scrolls as a whole. Logs stay in memory.
 
-Crash decoding and a one-click report export are planned; the debug panel currently offers copy buttons only. `SignatureCatalog` in `reims-core` describes the artifact format, but the launcher ships no release catalog and no decoder. Snapshots are internal `qemu-img` snapshots of `disk.qcow2`, not copies of OpenCore, OVMF variables or configuration.
+Diagnostics export (redacted zip, from About or `--cli diagnostics export`) is delivered; crash decoding is planned — the debug panel offers copy buttons. `SignatureCatalog` in `reims-core` describes the artifact format, but the launcher ships no release catalog and no decoder. Snapshots are internal `qemu-img` snapshots of `disk.qcow2`, not copies of OpenCore, OVMF variables or configuration.
 
 ## Known limitations
 
 - `FAT32` is rejected. `exFAT` needs periodic compaction.
 - Windows needs the VA-API module for video acceleration. Video encoding is unavailable on Windows; NVDEC is Linux-only.
-- `wgpu` is disabled below 24-bit color depth. 16-bit RDP keeps `tiny-skia`.
+- The launcher UI is software-rendered (`vello-cpu`); full-page scrolling is not smoothed.
 - Kernel releases before 7.2 are rejected (udmabuf over large pages is malformed); AMD GPUs need `/dev/udmabuf` writable by the `kvm` group.
 - The GPU selection layer is ignored when the launcher runs elevated.
 - GPU driver bugs are tracked upstream, not fixed in the launcher.
@@ -64,6 +64,6 @@ Crash decoding and a one-click report export are planned; the debug panel curren
 
 - A VM created on Windows boots on Linux from the same folder, with paths over 260 characters and Cyrillic names.
 - macOS survives snapshot rollback with correct RTC and HTTPS.
-- QCOW2 compaction is not part of the launcher; `exFAT` users must run `qemu-img convert` from the engine bundle. (Planned: a guarded `Compact QCOW2` action with free-space and snapshot checks.)
+- QCOW2 compaction is a guarded launcher action (stopped VM only; refuses linked overlays, snapshots and low free space, preserving qcow2 options and verifying the result).
 - No orphaned `reims-vgpu-compile` processes remain after shutdown.
 - The log buffer keeps the UI responsive after a GPU crash, and deduplicates repeating lines.

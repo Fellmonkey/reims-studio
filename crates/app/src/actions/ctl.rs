@@ -406,9 +406,7 @@ impl CtlClient {
             .map_err(|error| AppError::Ctl(format!("cannot start VM with reims-ctl: {error}")))?;
         let text = combined(&output);
         let log = self.root.join("vms").join(name).join("vm-launch.log");
-        // Diagnostic log only: a failed write must not replace the truthful
-        // start result the caller is about to receive.
-        let _ = std::fs::write(&log, &text);
+        write_vm_launch_log(&log, &text);
         if output.status.success() {
             Ok(())
         } else {
@@ -818,6 +816,21 @@ impl CtlClient {
             )))
         }
     }
+}
+
+/// Writes one start attempt's output to `vm-launch.log`, rotating the
+/// previous log first when it reached the size bound.
+///
+/// Best effort throughout: this is a diagnostic log only, so a failed
+/// rotation or write must not replace the truthful start result the
+/// caller is about to receive.
+fn write_vm_launch_log(log: &Path, text: &str) {
+    let _ = reims_core::log::rotate_if_needed(
+        log,
+        reims_core::log::MAX_LOG_BYTES,
+        reims_core::log::KEEP_ROTATED,
+    );
+    let _ = std::fs::write(log, text);
 }
 
 /// Folder where `reims-ctl` keeps its own copy of a VM's configuration.
@@ -2503,5 +2516,57 @@ mod tests {
         let mut safe = config.clone();
         safe.graphics = GraphicsMode::SvgaSafe;
         assert!(!legacy_aspect_lock_env(&safe, false));
+    }
+
+    #[test]
+    fn vm_launch_log_rotates_before_overwrite() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let log = directory.path().join("vm-launch.log");
+        let marker = "ROTATED-VM-LAUNCH-MARKER\n";
+        let max_bytes = usize::try_from(reims_core::log::MAX_LOG_BYTES)
+            .expect("MAX_LOG_BYTES fits usize on the test host");
+        let repeats = max_bytes / marker.len() + 1;
+        let seeded = marker.repeat(repeats);
+        assert!(
+            seeded.len() >= max_bytes,
+            "seeded log must reach the rotation bound"
+        );
+        std::fs::write(&log, &seeded).expect("seed vm-launch.log");
+
+        super::write_vm_launch_log(&log, "fresh launch one\n");
+        super::write_vm_launch_log(&log, "fresh launch two\n");
+
+        let rotated = std::path::PathBuf::from(format!("{}.1", log.display()));
+        let rotated_text = std::fs::read_to_string(&rotated).expect("rotated vm-launch.log.1");
+        assert!(
+            rotated_text.contains("ROTATED-VM-LAUNCH-MARKER"),
+            "the .1 file must hold the seeded marker"
+        );
+        assert!(
+            !rotated_text.contains("fresh launch"),
+            "the .1 file must not hold the fresh text"
+        );
+
+        let current = std::fs::read_to_string(&log).expect("current vm-launch.log");
+        assert_eq!(current, "fresh launch two\n");
+        assert!(!current.contains("ROTATED-VM-LAUNCH-MARKER"));
+
+        for entry in std::fs::read_dir(directory.path()).expect("log dir") {
+            let entry = entry.expect("log dir entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "vm-launch.log" {
+                continue;
+            }
+            let suffix = name
+                .strip_prefix("vm-launch.log.")
+                .unwrap_or_else(|| panic!("unexpected file in log dir: {name}"));
+            let index: usize = suffix
+                .parse()
+                .unwrap_or_else(|_| panic!("unexpected rotated file: {name}"));
+            assert!(
+                (1..=reims_core::log::KEEP_ROTATED).contains(&index),
+                "rotated file outside the retention window: {name}"
+            );
+        }
     }
 }

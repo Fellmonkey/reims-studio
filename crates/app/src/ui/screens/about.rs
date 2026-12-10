@@ -105,7 +105,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 column![
                     row![
                         t::badge("Apache-2.0", Tone::Info),
-                        t::badge("wgpu renderer", Tone::Info),
+                        t::badge("vello-cpu renderer", Tone::Info),
                         t::badge(std::env::consts::OS.to_string(), Tone::Info),
                     ]
                     .spacing(tokens::GAP_XS)
