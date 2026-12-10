@@ -249,7 +249,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     studio.bridge.clipboard_remote = text.clone();
                     studio.bridge.clipboard_local = text.clone();
                     studio.bridge.agent_active = true;
-                    clipboard::write::<()>(text).map(|_| Message::ClipboardWritten)
+                    clipboard::write(text).map(|_| Message::ClipboardWritten)
                 }
                 crate::GuestTypedClipboard::Files { id, dir, applied } => {
                     // Only a successful OS-clipboard write may mark the
@@ -355,7 +355,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             // Text that differs from everything the host pushed can only
             // have come from the guest agent — clipboard sync really works.
             studio.bridge.agent_active = true;
-            clipboard::write::<()>(text).map(|_| Message::ClipboardWritten)
+            clipboard::write(text).map(|_| Message::ClipboardWritten)
         }
         Message::GuestNetworkRead(result) => {
             studio.bridge.network_pending = false;

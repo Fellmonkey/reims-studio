@@ -8,6 +8,7 @@ use crate::ui::{format, tokens, widgets};
 use crate::{Message, Studio, catalog, selected};
 use iced::Length;
 use iced::Theme;
+use iced::advanced::Widget as _;
 use iced::widget::{column, container, row, text};
 use reims_core::prelude::EngineRelease;
 
@@ -62,7 +63,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         .height(tokens::LOG_VIEW_H),
                     ]
                     .spacing(tokens::GAP_XS)
-                    .into()
+                    ._boxed()
                 });
             let changelog_view: Ui<'a> = if entries.is_empty() {
                 match engine.changelog.as_deref() {
@@ -72,7 +73,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     ))
                     .height(tokens::LOG_VIEW_H)
                     .width(Length::Fill)
-                    .into(),
+                    ._boxed(),
                     None => t::muted(theme, tr.tr("engine-no-changelog")),
                 }
             } else {
@@ -91,10 +92,10 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         .spacing(tokens::GAP_XS),
                     );
                 }
-                container(t::scroll_box_dir(studio.locale.rtl(), accordion))
+                container(t::scroll_box_dir(studio.locale.rtl(), Ui::from(accordion)))
                     .height(tokens::LOG_VIEW_H)
                     .width(Length::Fill)
-                    .into()
+                    ._boxed()
             };
             // Right column: the chosen build's AI summary and commit
             // history. Everything else about the build (channel, host,
@@ -114,7 +115,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 changelog_view,
             ]
             .spacing(tokens::GAP_SM)
-            .into()
+            ._boxed()
         }
         None => t::muted(theme, tr.tr("engine-select-hint")),
     };
@@ -130,20 +131,22 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ]
         .spacing(tokens::GAP_SM)
         .wrap()
-        .into(),
+        ._boxed(),
         None => widgets::placeholder(),
     };
     // Two columns: the build list and the selected build's
     // summary/history (mirrored in RTL).
-    let list_col: Ui<'a> = container(engine_items).width(Length::FillPortion(2)).into();
-    let detail_col: Ui<'a> = container(detail).width(Length::FillPortion(3)).into();
+    let list_col: Ui<'a> = container(engine_items)
+        .width(Length::FillPortion(2))
+        ._boxed();
+    let detail_col: Ui<'a> = container(detail).width(Length::FillPortion(3))._boxed();
     let two_cols: Ui<'a> = {
         let items: Vec<Ui<'a>> = if studio.locale.rtl() {
             vec![detail_col, list_col]
         } else {
             vec![list_col, detail_col]
         };
-        row(items).spacing(tokens::GAP_LG).into()
+        row(items).spacing(tokens::GAP_LG)._boxed()
     };
     let channel_help = tr.tr(match studio.channel {
         reims_core::prelude::Channel::Master => "channel-help-master",
@@ -202,14 +205,14 @@ fn install_control<'a>(studio: &'a Studio, _theme: &'a Theme, engine: &EngineRel
             t::secondary(tr.tr("engine-cancel-download"), Message::CancelInstall),
         ]
         .spacing(tokens::GAP_SM)
-        .into()
+        ._boxed()
     } else if studio.engine_install.failed {
         column![
             t::badge(tr.tr("engine-download-failed"), Tone::Error),
             t::primary(tr.tr("engine-retry-install"), Message::RetryInstall),
         ]
         .spacing(tokens::GAP_SM)
-        .into()
+        ._boxed()
     } else if installed {
         t::badge(tr.tr("engine-installed"), Tone::Success)
     } else {

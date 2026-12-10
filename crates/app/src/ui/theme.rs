@@ -17,9 +17,11 @@
 //! without reducing the total code. Spacing and size numbers live in
 //! [`crate::ui::tokens`].
 
+use crate::Message;
+use iced::advanced::Widget as _;
 use iced::widget::canvas::{self, Canvas};
 use iced::widget::{Stack, button, container, text};
-use iced::{Background, Border, Length, Point, Rectangle, Theme, mouse};
+use iced::{Background, Border, Length, Point, Rectangle, Renderer, Theme, mouse};
 use shadcn_iced::button::{self as si_button, Size as ButtonSize};
 use shadcn_iced::prelude::Icon;
 use shadcn_iced::primitive::Side;
@@ -166,7 +168,7 @@ fn raised<'a>(card: Ui<'a>) -> Ui<'a> {
             shadow: raised_shadow(theme),
             ..container::Style::default()
         })
-        .into()
+        ._boxed()
 }
 
 /// Surface style that paints the whole window with the background token,
@@ -228,7 +230,7 @@ pub fn card<'a>(rtl: bool, title: impl Into<String>, body: Ui<'a>) -> Ui<'a> {
     let heading: Ui<'a> = container(text(title).size(15.0).width(Length::Fill))
         .width(Length::Fill)
         .align_x(iced::alignment::Horizontal::Right)
-        .into();
+        ._boxed();
     // Right inset: Arabic lines measure slightly narrower than they draw
     // in this renderer, so right-edge text overshoots the card border by
     // a few percent of the line length. The inset absorbs that overshoot.
@@ -240,7 +242,7 @@ pub fn card<'a>(rtl: bool, title: impl Into<String>, body: Ui<'a>) -> Ui<'a> {
             bottom: 0.0,
             left: 0.0,
         })
-        .into();
+        ._boxed();
     raised(
         si_card::card()
             .header_border(false)
@@ -292,19 +294,19 @@ pub fn card_headed<'a>(
         )
         .width(Length::Fill)
         .align_x(iced::alignment::Horizontal::Right)
-        .into(),
+        ._boxed(),
     ];
     if !meta.is_empty() {
         heading_items.push(
             container(text(meta).size(13.0).width(Length::Fill))
                 .width(Length::Fill)
                 .align_x(iced::alignment::Horizontal::Right)
-                .into(),
+                ._boxed(),
         );
     }
     let heading: Ui<'a> = iced::widget::column(heading_items)
         .spacing(tokens::GAP_2XS)
-        .into();
+        ._boxed();
     // Right inset absorbs the Arabic draw-vs-measure overshoot (see `card`).
     let content: Ui<'a> = container(iced::widget::column![heading, body].spacing(tokens::GAP_MD))
         .width(Length::Fill)
@@ -314,7 +316,7 @@ pub fn card_headed<'a>(
             bottom: 0.0,
             left: 0.0,
         })
-        .into();
+        ._boxed();
     raised(
         si_card::card()
             .header_border(false)
@@ -348,7 +350,7 @@ pub fn muted<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
         .size(13.0)
         .color(tokens(theme).palette.muted_foreground)
         .width(Length::Fill)
-        .into()
+        ._boxed()
 }
 
 /// Returns body text in the foreground token (see [`muted`] for why it
@@ -358,7 +360,7 @@ pub fn body<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
         .size(14.0)
         .color(tokens(theme).palette.foreground)
         .width(Length::Fill)
-        .into()
+        ._boxed()
 }
 
 /// Returns a primary action button.
@@ -436,15 +438,15 @@ pub fn icon_action<'a>(
 ) -> Ui<'a> {
     let label = label.into();
     let glyph: Ui<'a> = match Icon::from_name(name) {
-        Some(icon) => icon.sized(16).into(),
-        None => text(label.clone()).size(11.0).into(),
+        Some(icon) => icon.sized(16)._boxed(),
+        None => text(label.clone()).size(11.0)._boxed(),
     };
     let button = si_button::Button::new(glyph)
         .size(ButtonSize::Icon)
         .variant(si_button::Variant::Secondary)
         .on_press_maybe(message.clone())
         .disabled(message.is_none());
-    hint(button, label)
+    hint(Ui::from(button), label)
 }
 
 /// Returns a callout with an icon, a title and a description line.
@@ -494,7 +496,7 @@ pub fn swatch<'a>(theme: &Theme, color: iced::Color, size: f32) -> Ui<'a> {
             },
             ..container::Style::default()
         })
-        .into()
+        ._boxed()
 }
 
 /// Returns a badge for a semantic tone.
@@ -549,7 +551,7 @@ pub fn feedback_line<'a>(
         .size(13.0)
         .color(tone_color)
         .align_x(align_for(rtl))
-        .into();
+        ._boxed();
     let mut items: Vec<Ui<'a>> = Vec::new();
     if rtl {
         if let Some(badge_el) = badge_el {
@@ -562,12 +564,12 @@ pub fn feedback_line<'a>(
             items.push(badge_el);
         }
     }
-    iced::widget::row(items).spacing(tokens::GAP_MD).into()
+    iced::widget::row(items).spacing(tokens::GAP_MD)._boxed()
 }
 
 /// Returns a 1px separator.
 pub fn divider<'a>() -> Ui<'a> {
-    separator::separator().into()
+    separator::separator()._boxed()
 }
 
 /// Returns a ScrollArea that fills the space left by sibling widgets.
@@ -576,10 +578,13 @@ pub fn divider<'a>() -> Ui<'a> {
 /// never draws over cards or text at the viewport edge. Direction-aware:
 /// the gutter follows the scrollbar side
 /// (right in LTR, left in RTL).
-pub fn scroll_box_dir<'a>(rtl: bool, content: impl Into<Ui<'a>>) -> Ui<'a> {
+pub fn scroll_box_dir<'a>(
+    rtl: bool,
+    content: impl iced::advanced::widget::Widget<Message, Theme, Renderer> + 'a,
+) -> Ui<'a> {
     let (left, right) = if rtl { (14.0, 0.0) } else { (0.0, 14.0) };
     scroll_area::scroll_area(
-        container(content)
+        container(content._boxed())
             .padding(iced::Padding {
                 top: 0.0,
                 right,
@@ -590,6 +595,10 @@ pub fn scroll_box_dir<'a>(rtl: bool, content: impl Into<Ui<'a>>) -> Ui<'a> {
     )
     .width(Length::Fill)
     .height(Length::Fill)
+    // Page-level smooth scrolling on the software renderer drops frames
+    // mid-ease (full-page damage + blur shadows), which reads as swimming;
+    // discrete wheel steps are instant instead. Bounded areas keep theirs.
+    .smooth_scroll(false)
     .into()
 }
 
@@ -609,7 +618,7 @@ pub fn empty_state<'a>(
 
 /// Returns a shadcn progress bar from a fraction (0..=1).
 pub fn progress<'a>(fraction: f32) -> Ui<'a> {
-    si_progress::progress(fraction.clamp(0.0, 1.0) * 100.0).into()
+    si_progress::progress(fraction.clamp(0.0, 1.0) * 100.0)._boxed()
 }
 
 /// Returns a byte progress bar.
@@ -628,14 +637,14 @@ pub fn progress_ring<'a>(fraction: f32, size: f32) -> Ui<'a> {
     let ring: Ui<'a> = Canvas::new(ProgressRing { fraction: clamped })
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
-        .into();
+        ._boxed();
     let label: Ui<'a> = container(text(format!("{percent}%")).size(12.0))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .align_x(iced::alignment::Horizontal::Center)
         .align_y(iced::alignment::Vertical::Center)
-        .into();
-    Stack::new().push(ring).push(label).into()
+        ._boxed();
+    Stack::new().push(ring).push(label)._boxed()
 }
 
 /// Canvas program drawing the progress ring's track and trimmed arc.
@@ -710,13 +719,23 @@ fn ratio(done: u64, total: u64) -> f32 {
 /// The bubble comes from shadcn-iced (`bg-foreground text-background`), so the
 /// caption cannot drift away from the theme the way a hand-coloured iced
 /// tooltip did.
-pub fn hint<'a>(content: impl Into<Ui<'a>>, label: impl Into<String>) -> Ui<'a> {
+pub fn hint<'a>(
+    content: impl iced::advanced::widget::Widget<Message, Theme, Renderer> + 'a,
+    label: impl Into<String>,
+) -> Ui<'a> {
     hint_side(content, label, Side::Top)
 }
 
 /// Returns a tooltip-wrapped element shown on a chosen side.
-pub fn hint_side<'a>(content: impl Into<Ui<'a>>, label: impl Into<String>, side: Side) -> Ui<'a> {
-    tooltip(content, label.into()).side(side).offset(6.0).into()
+pub fn hint_side<'a>(
+    content: impl iced::advanced::widget::Widget<Message, Theme, Renderer> + 'a,
+    label: impl Into<String>,
+    side: Side,
+) -> Ui<'a> {
+    tooltip(content._boxed(), label.into())
+        .side(side)
+        .offset(6.0)
+        .into()
 }
 
 /// Returns a square icon button that stays highlighted while `selected`.
@@ -728,8 +747,8 @@ pub fn icon_choice<'a>(
 ) -> Ui<'a> {
     let label = label.into();
     let glyph: Ui<'a> = match Icon::from_name(name) {
-        Some(icon) => icon.sized(16).into(),
-        None => text(label.clone()).size(11.0).into(),
+        Some(icon) => icon.sized(16)._boxed(),
+        None => text(label.clone()).size(11.0)._boxed(),
     };
     let button = si_button::Button::new(glyph)
         .size(ButtonSize::Icon)
@@ -739,7 +758,7 @@ pub fn icon_choice<'a>(
             si_button::Variant::Ghost
         })
         .on_press(message);
-    hint(button, label)
+    hint(Ui::from(button), label)
 }
 
 /// Returns a destructive button that can be visibly disabled.
@@ -774,14 +793,17 @@ pub fn code<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
         },
         ..container::Style::default()
     })
-    .into()
+    ._boxed()
 }
 
 /// Wraps list content in a recessed tray: a surface a step deeper than
 /// the card, so lists read as a groove cut into the card instead of
 /// floating on its background at nearly the same tone. Same surface
 /// family as [`code`], [`inset_panel`] and the tab tray.
-pub fn list_tray<'a>(theme: &Theme, content: impl Into<Ui<'a>>) -> Ui<'a> {
+pub fn list_tray<'a>(
+    theme: &Theme,
+    content: impl iced::advanced::widget::Widget<Message, Theme, Renderer> + 'a,
+) -> Ui<'a> {
     let palette = tokens(theme).palette;
     container(content)
         .padding(8)
@@ -795,14 +817,17 @@ pub fn list_tray<'a>(theme: &Theme, content: impl Into<Ui<'a>>) -> Ui<'a> {
             },
             ..container::Style::default()
         })
-        .into()
+        ._boxed()
 }
 
 /// Wraps a sub-section in a recessed panel: the deeper surface with the
 /// card's border around it, for a group of controls that belongs to one
 /// another (a small editor inside a card) so the group reads as one
 /// sunken area instead of more lines at the card's own tone.
-pub fn inset_panel<'a>(theme: &Theme, content: impl Into<Ui<'a>>) -> Ui<'a> {
+pub fn inset_panel<'a>(
+    theme: &Theme,
+    content: impl iced::advanced::widget::Widget<Message, Theme, Renderer> + 'a,
+) -> Ui<'a> {
     let palette = tokens(theme).palette;
     container(content)
         .padding(10)
@@ -816,7 +841,7 @@ pub fn inset_panel<'a>(theme: &Theme, content: impl Into<Ui<'a>>) -> Ui<'a> {
             },
             ..container::Style::default()
         })
-        .into()
+        ._boxed()
 }
 
 /// Blends two colors; 0.0 is `a`, 1.0 is `b`.
@@ -869,7 +894,7 @@ pub fn selectable_row<'a>(
                 ..button::Style::default()
             }
         })
-        .into()
+        ._boxed()
 }
 
 /// Returns a full-width choice row whose selected state wears the primary
@@ -911,7 +936,7 @@ pub fn primary_choice_row<'a>(
                 ..button::Style::default()
             }
         })
-        .into()
+        ._boxed()
 }
 
 /// Step progress bar for the setup flow.

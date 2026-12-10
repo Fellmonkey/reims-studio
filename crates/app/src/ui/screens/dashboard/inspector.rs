@@ -1,5 +1,6 @@
 //! Inspector and launcher-log cards.
 
+use iced::advanced::Widget as _;
 use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
 
@@ -91,7 +92,7 @@ pub(super) fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
             ),
         ]
         .spacing(tokens::GAP_XS)
-        .into()
+        ._boxed()
     } else {
         column![
             widgets::kv(
@@ -111,7 +112,7 @@ pub(super) fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
             ),
         ]
         .spacing(tokens::GAP_XS)
-        .into()
+        ._boxed()
     };
     t::card_headed(
         studio.locale.rtl(),
@@ -150,7 +151,7 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     ]
     .spacing(tokens::GAP_SM)
     .align_y(iced::Alignment::Center)
-    .into();
+    ._boxed();
     let mut items: Vec<Ui<'a>> = vec![header];
     if studio.show_logs {
         // The log always shows its last page: earlier pages stay one
@@ -200,12 +201,12 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 ),
             ]
             .spacing(tokens::GAP_SM)
-            .into(),
+            ._boxed(),
         );
     }
     t::card(
         studio.locale.rtl(),
         tr.tr("dash-log-title"),
-        column(items).spacing(tokens::GAP_SM).into(),
+        column(items).spacing(tokens::GAP_SM)._boxed(),
     )
 }

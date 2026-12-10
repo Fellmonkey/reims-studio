@@ -4,6 +4,7 @@ use crate::SetupStep;
 use crate::ui::element::Ui;
 use crate::ui::theme::{self as t, Tone};
 use crate::ui::tokens;
+use iced::advanced::Widget as _;
 use iced::widget::column;
 use shadcn_iced::item::{self, item};
 
@@ -38,5 +39,5 @@ pub(super) fn view<'a>(index: usize, tr: &crate::i18n::Translator) -> Ui<'a> {
                 .into(),
         );
     }
-    column(rail).spacing(tokens::GAP_2XS).into()
+    column(rail).spacing(tokens::GAP_2XS)._boxed()
 }

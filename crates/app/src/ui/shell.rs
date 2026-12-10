@@ -3,6 +3,7 @@
 //! A page is plain data ([`Page`]) and the chrome is one function
 //! ([`frame`]), so adding a screen does not need a second navigation path.
 
+use iced::advanced::Widget as _;
 use iced::alignment::Horizontal;
 use iced::widget::{Space, column, container, row, text};
 use iced::{Length, Theme};
@@ -64,7 +65,7 @@ const NAV: [NavItem; 4] = [
 pub(crate) fn frame<'a>(studio: &'a Studio, theme: &Theme, content: Ui<'a>) -> Ui<'a> {
     let rtl = studio.locale.rtl();
     let mut header_items: Vec<Ui<'a>> = vec![
-        text("Reims Studio").size(20.0).into(),
+        text("Reims Studio").size(20.0)._boxed(),
         theme::muted(theme, studio.stage.title(&studio.locale.translator)),
     ];
     if rtl {
@@ -74,12 +75,12 @@ pub(crate) fn frame<'a>(studio: &'a Studio, theme: &Theme, content: Ui<'a>) -> U
         row![content, rail(studio, theme)]
             .spacing(tokens::GAP_XL)
             .height(Length::Fill)
-            .into()
+            ._boxed()
     } else {
         row![rail(studio, theme), content]
             .spacing(tokens::GAP_XL)
             .height(Length::Fill)
-            .into()
+            ._boxed()
     };
     column![
         container(
@@ -111,7 +112,7 @@ pub(crate) fn frame<'a>(studio: &'a Studio, theme: &Theme, content: Ui<'a>) -> U
     ]
     .spacing(tokens::GAP_LG)
     .height(Length::Fill)
-    .into()
+    ._boxed()
 }
 
 /// Renders the navigation rail, highlighting the entry of the current page.
@@ -138,22 +139,22 @@ fn rail<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
         tokens::RAIL_W + if studio.locale.rtl() { 28.0 } else { 0.0 },
     ))
     .height(Length::Fill)
-    .into()
+    ._boxed()
 }
 
 fn rail_button<'a>(studio: &Studio, theme: &Theme, item: &NavItem, active: bool) -> Ui<'a> {
     let label_text = studio.locale.tr(item.label_key);
     let glyph: Ui<'a> = match Icon::from_name(item.icon) {
-        Some(icon) => icon.sized(16).into(),
-        None => text(label_text.clone()).size(12.0).into(),
+        Some(icon) => icon.sized(16)._boxed(),
+        None => text(label_text.clone()).size(12.0)._boxed(),
     };
     // No explicit alignment: right-aligning Arabic Fill text here drew
     // the label past the tray's right edge, over the icon.
     let label = text(label_text).size(13.0).width(Length::Fill);
     let items = if studio.locale.rtl() {
-        vec![label.into(), glyph]
+        vec![label._boxed(), glyph]
     } else {
-        vec![glyph, label.into()]
+        vec![glyph, label._boxed()]
     };
     // Extra gap in RTL: the icon's ink advance overlaps the label's first
     // letter at the shared edge otherwise.
@@ -165,7 +166,7 @@ fn rail_button<'a>(studio: &Studio, theme: &Theme, item: &NavItem, active: bool)
     theme::selectable_row(
         theme,
         active,
-        row(items).spacing(gap).width(Length::Fill).into(),
+        row(items).spacing(gap).width(Length::Fill)._boxed(),
         item.action.clone(),
     )
 }
@@ -173,10 +174,10 @@ fn rail_button<'a>(studio: &Studio, theme: &Theme, item: &NavItem, active: bool)
 fn exit_button<'a>(studio: &Studio) -> Ui<'a> {
     let label = studio.locale.tr("nav-exit");
     let glyph: Ui<'a> = match Icon::from_name("log-out") {
-        Some(icon) => icon.sized(16).into(),
-        None => text(label.clone()).size(12.0).into(),
+        Some(icon) => icon.sized(16)._boxed(),
+        None => text(label.clone()).size(12.0)._boxed(),
     };
-    let label_el: Ui<'_> = text(label).size(13.0).into();
+    let label_el: Ui<'_> = text(label).size(13.0)._boxed();
     let items = if studio.locale.rtl() {
         vec![label_el, glyph]
     } else {
@@ -187,7 +188,7 @@ fn exit_button<'a>(studio: &Studio) -> Ui<'a> {
         .width(Length::Fill)
         .on_press(Message::Exit);
     theme::hint_side(
-        button,
+        Ui::from(button),
         studio.locale.tr("nav-exit-tooltip"),
         shadcn_iced::primitive::Side::Right,
     )

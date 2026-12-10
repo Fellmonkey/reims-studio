@@ -1,5 +1,6 @@
 //! The floating app-update card and its overlay placement.
 
+use iced::advanced::Widget as _;
 use std::sync::atomic::Ordering;
 
 use iced::alignment::Horizontal;
@@ -57,7 +58,7 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
         return pill.into();
     }
     let body: Ui<'a> = match &studio.update.state {
-        UpdateState::Idle => text("").into(),
+        UpdateState::Idle => text("")._boxed(),
         UpdateState::Available { candidate } => column![
             update_header(studio, &studio.locale.tr("update-available"), true),
             t::body(
@@ -80,7 +81,7 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
             .spacing(tokens::GAP_SM),
         ]
         .spacing(tokens::GAP_MD)
-        .into(),
+        ._boxed(),
         UpdateState::Downloading { candidate } => {
             let done = studio.update.downloaded.load(Ordering::Relaxed);
             let total = studio.update.total.load(Ordering::Relaxed);
@@ -137,7 +138,7 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_SM)
             .align_x(studio.locale.start_align())
-            .into();
+            ._boxed();
             let items = if studio.locale.rtl() {
                 vec![labels, ring]
             } else {
@@ -146,7 +147,7 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
             row(items)
                 .spacing(tokens::GAP_MD)
                 .align_y(iced::Alignment::Center)
-                .into()
+                ._boxed()
         }
         UpdateState::Ready { candidate, .. } => column![
             update_header(studio, &studio.locale.tr("update-ready"), false),
@@ -167,7 +168,7 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
             .spacing(tokens::GAP_SM),
         ]
         .spacing(tokens::GAP_MD)
-        .into(),
+        ._boxed(),
         UpdateState::Failed { message, candidate } => column![
             update_header(studio, &studio.locale.tr("update-failed"), true),
             t::body(theme, message.clone()),
@@ -178,23 +179,23 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
             .spacing(tokens::GAP_SM),
         ]
         .spacing(tokens::GAP_MD)
-        .into(),
+        ._boxed(),
     };
     container(body)
         .padding(16)
         .width(Length::Fixed(320.0))
         .style(toast::surface)
-        .into()
+        ._boxed()
 }
 
 /// Card header: title, collapse chevron and (optionally) the dismiss cross.
 fn update_header<'a>(studio: &Studio, title: &str, dismissible: bool) -> Ui<'a> {
     let mut items: Vec<Ui<'a>> = vec![
-        text(title.to_owned()).size(15.0).into(),
+        text(title.to_owned()).size(15.0)._boxed(),
         iced::widget::Space::new()
             .width(Length::Fill)
             .height(Length::Shrink)
-            .into(),
+            ._boxed(),
         t::icon_action(
             "chevron-down",
             studio.locale.tr("update-collapse"),
@@ -214,5 +215,5 @@ fn update_header<'a>(studio: &Studio, title: &str, dismissible: bool) -> Ui<'a> 
     row(items)
         .spacing(tokens::GAP_SM)
         .align_y(iced::Alignment::Center)
-        .into()
+        ._boxed()
 }

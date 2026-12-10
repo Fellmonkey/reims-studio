@@ -6,6 +6,7 @@ use crate::ui::theme::Tone;
 use crate::ui::tokens;
 use crate::{Message, Studio, warning_signature};
 use iced::Theme;
+use iced::advanced::Widget as _;
 use iced::widget::{checkbox, column, container};
 use reims_platform::PreflightReport;
 
@@ -34,7 +35,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     t::muted(theme, tr.tr("doctor-probes-hint")),
                 ]
                 .spacing(tokens::GAP_SM)
-                .into()
+                ._boxed()
             } else {
                 t::empty_state(
                     tr.tr("doctor-not-run-title"),
@@ -117,7 +118,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         ..iced::widget::container::Style::default()
                     }
                 });
-                items.push(confirm.into());
+                items.push(confirm._boxed());
             }
             items.push(t::muted(theme, tr.tr("doctor-best-effort")));
             t::scroll_box_dir(studio.locale.rtl(), column(items).spacing(tokens::GAP_SM))
@@ -138,6 +139,6 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             t::secondary(tr.tr("doctor-rerun"), Message::RunDoctor)
         ]
         .spacing(tokens::GAP_LG)
-        .into(),
+        ._boxed(),
     )
 }

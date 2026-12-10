@@ -3,6 +3,7 @@
 //! Everything here is a pure `Element` builder: state stays in [`crate::Studio`]
 //! and the screens compose these helpers instead of repeating the same layout.
 
+use iced::advanced::Widget as _;
 use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
 use reims_core::prelude::EngineRelease;
@@ -31,24 +32,24 @@ pub fn field<'a>(
     on_input: fn(String) -> Message,
 ) -> Ui<'a> {
     let placeholder = placeholder.into();
-    let input: Ui<'a> = input(&placeholder, value)
+    let input: Ui<'a> = input(placeholder, value)
         .on_input(on_input)
         .width(Length::Fill)
         .into();
     if rtl {
-        let label: Ui<'a> = text(label.into()).size(13.0).width(Length::Fill).into();
-        return column![label, input].spacing(tokens::GAP_XS).into();
+        let label: Ui<'a> = text(label.into()).size(13.0).width(Length::Fill)._boxed();
+        return column![label, input].spacing(tokens::GAP_XS)._boxed();
     }
     let label: Ui<'a> = text(label.into())
         .size(13.0)
         .width(Length::Fixed(tokens::LABEL_W))
-        .into();
-    row![label, input].spacing(tokens::GAP_SM).into()
+        ._boxed();
+    row![label, input].spacing(tokens::GAP_SM)._boxed()
 }
 
 /// Empty element that keeps an optional slot in a column.
 pub fn placeholder<'a>() -> Ui<'a> {
-    iced::widget::Space::new().into()
+    iced::widget::Space::new()._boxed()
 }
 
 /// One `label → value` pair, with the label in the muted style. The label
@@ -68,12 +69,12 @@ pub fn kv<'a>(
     let label: Ui<'a> = text(label.into())
         .size(13.0)
         .color(shadcn_iced::tokens(theme).palette.muted_foreground)
-        .into();
+        ._boxed();
     let value: Ui<'a> = t::body(theme, value);
     column![label, value]
         .spacing(tokens::GAP_2XS)
         .align_x(t::align_for(rtl))
-        .into()
+        ._boxed()
 }
 
 /// One metadata cell of a two-column grid: a [`kv`] row in an equal share
@@ -81,7 +82,7 @@ pub fn kv<'a>(
 pub fn kv_cell<'a>(theme: &Theme, rtl: bool, label: impl Into<String>, value: String) -> Ui<'a> {
     container(kv(theme, rtl, label, value))
         .width(Length::FillPortion(1))
-        .into()
+        ._boxed()
 }
 
 /// Primary actions followed by secondary ones, wrapping instead of
@@ -92,7 +93,7 @@ pub fn action_bar<'a>(rtl: bool, primary: Vec<Ui<'a>>, secondary: Vec<Ui<'a>>) -
     if rtl {
         items.reverse();
     }
-    row(items).spacing(tokens::GAP_SM).wrap().into()
+    row(items).spacing(tokens::GAP_SM).wrap()._boxed()
 }
 
 /// Trigger of an inline dropdown: an outline button showing the current
@@ -107,10 +108,10 @@ pub fn dropdown_trigger<'a>(
     trailing: Option<Ui<'a>>,
     on_press: Message,
 ) -> Ui<'a> {
-    let label_el: Ui<'a> = text(label.into()).size(13.0).into();
+    let label_el: Ui<'a> = text(label.into()).size(13.0)._boxed();
     let chevron: Ui<'a> = match Icon::from_name(if open { "chevron-up" } else { "chevron-down" }) {
-        Some(icon) => icon.sized(16).into(),
-        None => text(if open { "▴" } else { "▾" }).size(13.0).into(),
+        Some(icon) => icon.sized(16)._boxed(),
+        None => text(if open { "▴" } else { "▾" }).size(13.0)._boxed(),
     };
     let mut items: Vec<Ui<'a>> = Vec::new();
     if let Some(leading) = leading {
@@ -120,7 +121,7 @@ pub fn dropdown_trigger<'a>(
     if let Some(trailing) = trailing {
         items.push(trailing);
     }
-    items.push(iced::widget::Space::new().width(Length::Fill).into());
+    items.push(iced::widget::Space::new().width(Length::Fill)._boxed());
     items.push(chevron);
     if rtl {
         items.reverse();
@@ -164,13 +165,15 @@ pub fn icon_choice_row<'a>(
         iced::widget::Space::new()
             .width(Length::Fixed(16.0))
             .height(Length::Fixed(16.0))
-            .into()
+            ._boxed()
     });
-    let name_el: Ui<'a> = text(label).size(13.0).width(Length::Fill).into();
+    let name_el: Ui<'a> = text(label).size(13.0).width(Length::Fill)._boxed();
     let check_el: Ui<'a> = if selected {
-        text("✓").size(13.0).into()
+        text("✓").size(13.0)._boxed()
     } else {
-        iced::widget::Space::new().width(Length::Fixed(16.0)).into()
+        iced::widget::Space::new()
+            .width(Length::Fixed(16.0))
+            ._boxed()
     };
     let items = if rtl {
         vec![check_el, name_el, leading_el]
@@ -183,7 +186,7 @@ pub fn icon_choice_row<'a>(
         row(items)
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
-            .into(),
+            ._boxed(),
         on_pick,
     )
 }
@@ -224,7 +227,7 @@ pub fn overlay_list<'a>(
             bottom: 0.0,
             left,
         })
-        .into();
+        ._boxed();
     let content: Ui<'a> = shadcn_iced::scroll_area::scroll_area(list)
         .width(Length::Fill)
         .height(Length::Fixed(fitted.min(max_height)))
@@ -256,7 +259,7 @@ pub fn masonry<'a>(is_wide: bool, rtl: bool, items: Vec<(f32, Ui<'a>)>) -> Ui<'a
         return column(items.into_iter().map(|(_, item)| item).collect::<Vec<_>>())
             .spacing(tokens::GAP_LG)
             .width(Length::Fill)
-            .into();
+            ._boxed();
     }
     let mut columns: [Vec<Ui<'a>>; 2] = [Vec::new(), Vec::new()];
     let mut heights = [0.0_f32; 2];
@@ -286,7 +289,7 @@ pub fn masonry<'a>(is_wide: bool, rtl: bool, items: Vec<(f32, Ui<'a>)>) -> Ui<'a
     ]
     .spacing(tokens::GAP_LG)
     .width(Length::Fill)
-    .into()
+    ._boxed()
 }
 
 /// Owned copies of a static label table, for [`enum_tabs`] call sites
@@ -364,19 +367,19 @@ pub fn finding_row<'a>(
                 bottom: 0.0,
                 left: 0.0,
             })
-            .into();
+            ._boxed();
         column![badge, message]
             .spacing(tokens::GAP_XS)
             .width(Length::Fill)
-            .into()
+            ._boxed()
     } else {
-        row![badge, message].spacing(tokens::GAP_MD).into()
+        row![badge, message].spacing(tokens::GAP_MD)._boxed()
     };
     let mut items: Vec<Ui<'a>> = vec![header];
     if let Some(action) = action {
         items.push(action);
     }
-    column(items).spacing(tokens::GAP_XS).into()
+    column(items).spacing(tokens::GAP_XS)._boxed()
 }
 
 /// One selectable engine build row, shared by the Engine page and the
@@ -433,7 +436,7 @@ pub fn engine_build_row<'a>(
         ),
     ]
     .spacing(2)
-    .into();
+    ._boxed();
     t::selectable_row(
         theme,
         studio.selected_engine == Some(index),

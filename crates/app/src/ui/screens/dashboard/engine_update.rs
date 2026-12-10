@@ -1,6 +1,7 @@
 //! Engine update banner for a newer subscribed engine build.
 
 use iced::Theme;
+use iced::advanced::Widget as _;
 use iced::widget::{column, row, text};
 
 use crate::state::EngineUpdateState;
@@ -35,7 +36,7 @@ pub(super) fn engine_update_banner<'a>(studio: &'a Studio, theme: &'a Theme) -> 
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
-            .into(),
+            ._boxed(),
         );
     }
     let channel = candidate.channel.to_string();
@@ -135,6 +136,6 @@ pub(super) fn engine_update_banner<'a>(studio: &'a Studio, theme: &'a Theme) -> 
             row(buttons).spacing(tokens::GAP_SM).wrap(),
         ]
         .spacing(tokens::GAP_XS)
-        .into(),
+        ._boxed(),
     )
 }

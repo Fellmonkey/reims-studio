@@ -19,6 +19,7 @@ pub mod widgets;
 mod liveness_tests;
 
 pub use appearance::detect_system_mode;
+use iced::advanced::Widget as _;
 pub(crate) use prefs::ENGINE_UPDATE_CHANNEL_ORDER;
 pub use prefs::{UiPrefs, load_ui_prefs, save_ui_prefs, theme_for};
 
@@ -46,7 +47,7 @@ pub fn view(studio: &Studio) -> Ui<'_> {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::page_style)
-        .into();
+        ._boxed();
     // One modal slot means precedence is a plain `match`, not a pair of flags
     // whose combination decides what is visible.
     let modal: Ui<'_> = match studio.form.modal {
@@ -77,17 +78,17 @@ fn fix_help<'a>(
         .map(|(index, step)| {
             let number: Ui<'a> = text(studio.locale.digits(&format!("{}.", index + 1)))
                 .size(13.0)
-                .into();
+                ._boxed();
             let body: Ui<'a> = text(studio.locale.tr(step))
                 .size(14.0)
                 .align_x(studio.locale.start_align())
-                .into();
+                ._boxed();
             let items = if studio.locale.rtl() {
                 vec![body, number]
             } else {
                 vec![number, body]
             };
-            row(items).spacing(tokens::GAP_SM).into()
+            row(items).spacing(tokens::GAP_SM)._boxed()
         })
         .collect();
     let mut buttons: Vec<Ui<'a>> = vec![
@@ -113,7 +114,7 @@ fn fix_help<'a>(
         text(studio.locale.tr("help-docs")).size(13.0),
     ]
     .spacing(tokens::GAP_MD)
-    .into();
+    ._boxed();
     widgets::modal(
         studio.locale.rtl(),
         page,

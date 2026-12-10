@@ -17,6 +17,7 @@ mod network;
 mod preview;
 mod snapshots;
 
+use iced::advanced::Widget as _;
 use std::time::Instant;
 
 use iced::widget::{column, row, text};
@@ -230,7 +231,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             widgets::kv(theme, studio.locale.rtl(), tr.tr("kv-engine"), engine_line),
         ]
         .spacing(tokens::GAP_SM)
-        .into()
+        ._boxed()
     } else {
         column![
             widgets::kv(
@@ -264,7 +265,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ),
         ]
         .spacing(tokens::GAP_SM)
-        .into()
+        ._boxed()
     };
     let (verdict, verdict_tone) =
         format::verdict(studio.doctor.report.as_ref(), &studio.locale.translator);
@@ -300,7 +301,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         )],
                     ]
                     .spacing(tokens::GAP_XS)
-                    .into(),
+                    ._boxed(),
                 )
             } else {
                 studio.suspend.info.as_ref().map(|info| {
@@ -331,7 +332,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 })
             }),
             {
-                let name_el: Ui<'a> = text(&studio.vm_name).size(20.0).into();
+                let name_el: Ui<'a> = text(&studio.vm_name).size(20.0)._boxed();
                 let badge_el: Ui<'a> = t::badge(state_text, state_tone);
                 let items = if studio.locale.rtl() {
                     vec![badge_el, name_el]
@@ -446,7 +447,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .wrap(),
         ]
         .spacing(tokens::GAP_SM)
-        .into(),
+        ._boxed(),
     );
     // On extra-wide windows the right column packs cards masonry-style
     // (each column stacks at natural heights); otherwise they stack.
@@ -468,7 +469,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     23.0 + if studio.show_logs { 14.0 } else { 3.0 },
                     column![inspector_card(studio, theme), log_card(studio, theme),]
                         .spacing(tokens::GAP_MD)
-                        .into(),
+                        ._boxed(),
                 ),
             ],
         )]
@@ -497,7 +498,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     ]
     .spacing(tokens::GAP_LG)
     .height(Length::Fill)
-    .into();
+    ._boxed();
     if studio.snapshots.start_confirm_installer {
         use crate::state::Load;
 

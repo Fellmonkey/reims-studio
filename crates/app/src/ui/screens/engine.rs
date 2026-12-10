@@ -4,6 +4,7 @@
 //! fixed flow. This page is the permanent home for the same data, with room for
 //! provenance, changelog and the actions a returning user needs.
 
+use iced::advanced::Widget as _;
 use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
 
@@ -58,12 +59,12 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             column![detail].width(Length::Fill),
         ]
         .spacing(tokens::GAP_LG)
-        .into()
+        ._boxed()
     } else {
         column![builds, detail]
             .spacing(tokens::GAP_LG)
             .width(Length::Fill)
-            .into()
+            ._boxed()
     };
     t::scroll_box_dir(
         studio.locale.rtl(),
@@ -139,7 +140,7 @@ fn summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .wrap(),
         ]
         .spacing(tokens::GAP_SM)
-        .into(),
+        ._boxed(),
     )
 }
 
@@ -198,7 +199,7 @@ fn build_list<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .wrap(),
         ]
         .spacing(tokens::GAP_MD)
-        .into(),
+        ._boxed(),
     )
 }
 
@@ -247,14 +248,14 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             t::secondary(tr.tr("engine-cancel-download"), Message::CancelInstall),
         ]
         .spacing(tokens::GAP_SM)
-        .into()
+        ._boxed()
     } else if studio.engine_install.failed {
         column![
             t::badge(tr.tr("engine-download-failed"), Tone::Error),
             t::primary(tr.tr("engine-retry-install"), Message::RetryInstall),
         ]
         .spacing(tokens::GAP_SM)
-        .into()
+        ._boxed()
     } else if installed {
         t::badge(tr.tr("ep-ready"), Tone::Success)
     } else {
@@ -285,7 +286,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .height(tokens::LOG_VIEW_H),
             ]
             .spacing(tokens::GAP_XS)
-            .into()
+            ._boxed()
         });
     // Fixed height, like the summary above: a Fill-height scroll area inside
     // this column collapses the card's measured height and clips the rows
@@ -294,7 +295,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         match engine.changelog.as_deref() {
             Some(raw) => container(text(raw).size(12.0).width(Length::Fill))
                 .height(tokens::LOG_VIEW_H)
-                .into(),
+                ._boxed(),
             None => t::muted(theme, tr.tr("engine-no-changelog")),
         }
     } else {
@@ -313,9 +314,9 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .spacing(tokens::GAP_XS),
             );
         }
-        container(t::scroll_box_dir(studio.locale.rtl(), accordion))
+        container(t::scroll_box_dir(studio.locale.rtl(), Ui::from(accordion)))
             .height(tokens::LOG_VIEW_H)
-            .into()
+            ._boxed()
     };
 
     // Offer callout: on the active build it points at the newer candidate;
@@ -365,7 +366,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .wrap(),
             ]
             .spacing(tokens::GAP_XS)
-            .into(),
+            ._boxed(),
         ),
         crate::state::EngineUpdateState::ReadyToApply { candidate }
             if candidate.engine_id == engine.engine_id =>
@@ -400,7 +401,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     .wrap(),
                 ]
                 .spacing(tokens::GAP_XS)
-                .into(),
+                ._boxed(),
             )
         }
         _ => None,
@@ -529,7 +530,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             changelog_view,
         ]
         .spacing(tokens::GAP_SM)
-        .into(),
+        ._boxed(),
     )
 }
 

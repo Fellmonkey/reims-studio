@@ -5,6 +5,7 @@
 //! button to run it again. Maintenance actions live at the bottom instead of
 //! competing with the primary controls.
 
+use iced::advanced::Widget as _;
 use std::time::Instant;
 
 use iced::widget::{column, container, row, text};
@@ -155,7 +156,7 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             t::muted(theme, studio.locale.tr("engine-updates-note")),
         ]
         .spacing(tokens::GAP_MD)
-        .into(),
+        ._boxed(),
     )
 }
 
@@ -182,7 +183,7 @@ fn toggle_row<'a>(
             .width(Length::Fill),
     )
     .width(Length::Fill)
-    .into();
+    ._boxed();
     let switch: Ui<'a> = shadcn_iced::switch::switch(on).on_toggle(on_toggle).into();
     let items = if rtl {
         vec![switch, label]
@@ -196,7 +197,7 @@ fn toggle_row<'a>(
         t::muted(theme, studio.locale.tr(note_key)),
     ]
     .spacing(tokens::GAP_XS)
-    .into()
+    ._boxed()
 }
 
 /// One engine-update channel subscription row: channel name at the
@@ -217,7 +218,7 @@ fn engine_channel_row<'a>(
             .width(Length::Fill),
     )
     .width(Length::Fill)
-    .into();
+    ._boxed();
     let switch: Ui<'a> = shadcn_iced::switch::switch(on)
         .on_toggle(move |value| Message::SetEngineUpdateChannel(channel, value))
         .into();
@@ -229,7 +230,7 @@ fn engine_channel_row<'a>(
     row(items)
         .spacing(tokens::GAP_SM)
         .align_y(iced::Alignment::Center)
-        .into()
+        ._boxed()
 }
 
 /// Base color and accent overlay selects side by side (the option list
@@ -237,16 +238,16 @@ fn engine_channel_row<'a>(
 fn color_columns<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let base_col: Ui<'a> = container(base_dropdown(studio, theme))
         .width(Length::FillPortion(1))
-        .into();
+        ._boxed();
     let accent_col: Ui<'a> = container(accent_dropdown(studio, theme))
         .width(Length::FillPortion(1))
-        .into();
+        ._boxed();
     let items = if studio.locale.rtl() {
         vec![accent_col, base_col]
     } else {
         vec![base_col, accent_col]
     };
-    row(items).spacing(tokens::GAP_LG).into()
+    row(items).spacing(tokens::GAP_LG)._boxed()
 }
 
 /// Representative color of a base preset: its muted tint. The palette
@@ -316,7 +317,7 @@ fn base_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     ]
     .spacing(tokens::GAP_XS)
     .width(Length::Fill)
-    .into()
+    ._boxed()
 }
 
 /// Accent picker: like [`base_dropdown`], plus the `None` entry that
@@ -377,7 +378,7 @@ fn accent_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     ]
     .spacing(tokens::GAP_XS)
     .width(Length::Fill)
-    .into()
+    ._boxed()
 }
 
 /// Corner radius tab labels, in [`Radius::ALL`] order.
@@ -419,7 +420,7 @@ fn engine_summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .wrap(),
         ]
         .spacing(tokens::GAP_SM)
-        .into(),
+        ._boxed(),
     )
 }
 
@@ -511,7 +512,7 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             findings,
         ]
         .spacing(tokens::GAP_MD)
-        .into(),
+        ._boxed(),
     )
 }
 
@@ -543,7 +544,7 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
             .wrap()
-            .into(),
+            ._boxed(),
         );
     }
     for (index, fix) in studio.doctor.fixes.iter().enumerate() {
@@ -577,7 +578,7 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 })),
             ]
             .spacing(tokens::GAP_XS)
-            .into(),
+            ._boxed(),
         );
     }
     t::card_headed(
@@ -644,7 +645,7 @@ fn keymap_row<'a>(
     let tabs: Ui<'_> = tabs.into();
     column![t::muted(theme, studio.locale.tr(label_key)), tabs]
         .spacing(tokens::GAP_XS)
-        .into()
+        ._boxed()
 }
 
 /// The guest-side name of one qcode in the live preview.
@@ -695,7 +696,7 @@ fn binding_input<'a>(
     value: &str,
     on_input: impl Fn(String) -> Message + Clone + 'a,
 ) -> Ui<'a> {
-    shadcn_iced::prelude::input(&placeholder, value)
+    shadcn_iced::prelude::input(placeholder, value.to_owned())
         .on_input(on_input)
         .width(Length::FillPortion(2))
         .into()
@@ -730,12 +731,12 @@ fn binding_row<'a>(
         ]
         .spacing(tokens::GAP_XS)
         .align_y(iced::Alignment::Center)
-        .into(),
+        ._boxed(),
     ];
     if let Some(line) = binding_row_line(studio, host, guest) {
         column_items.push(t::muted(theme, line));
     }
-    column(column_items).spacing(tokens::GAP_XS).into()
+    column(column_items).spacing(tokens::GAP_XS)._boxed()
 }
 
 /// The per-VM bindings editor: exact chord reassignments stored in
@@ -764,8 +765,8 @@ fn keymap_bindings_section<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             Message::AddKeymapBinding,
         ),
     ];
-    items.push(row(chips.drain(..)).spacing(tokens::GAP_XS).wrap().into());
-    column(items).spacing(tokens::GAP_SM).into()
+    items.push(row(chips.drain(..)).spacing(tokens::GAP_XS).wrap()._boxed());
+    column(items).spacing(tokens::GAP_SM)._boxed()
 }
 
 /// One preview line: the typed chord and what the current keymap sends
@@ -872,7 +873,7 @@ fn keymap_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             t::muted(theme, tr.tr("settings-keymap-note")),
         ]
         .spacing(tokens::GAP_MD)
-        .into(),
+        ._boxed(),
     )
 }
 
@@ -915,7 +916,7 @@ fn ports<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .wrap(),
         ]
         .spacing(tokens::GAP_MD)
-        .into(),
+        ._boxed(),
     )
 }
 
@@ -996,7 +997,7 @@ fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             t::muted(theme, shared_lines),
         ]
         .spacing(tokens::GAP_MD)
-        .into(),
+        ._boxed(),
     )
 }
 
@@ -1023,7 +1024,7 @@ fn maintenance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             row(actions).spacing(tokens::GAP_SM).wrap(),
         ]
         .spacing(tokens::GAP_MD)
-        .into(),
+        ._boxed(),
     )
 }
 

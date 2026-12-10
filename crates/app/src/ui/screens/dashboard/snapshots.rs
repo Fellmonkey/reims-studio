@@ -1,5 +1,6 @@
 //! Snapshots card: disk restore points of the stopped VM.
 
+use iced::advanced::Widget as _;
 use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
 
@@ -152,20 +153,20 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
                     let id_el: Ui<'a> = text(format!("#{}", snapshot.id))
                         .size(13.0)
                         .color(shadcn_iced::tokens(theme).palette.muted_foreground)
-                        .into();
+                        ._boxed();
                     let mut line_items: Vec<Ui<'a>> =
                         vec![id_el, t::body(theme, snapshot.name.clone())];
                     if index == 0 {
                         line_items.push(t::badge(tr.tr("dash-snap-latest"), t::Tone::Success));
                     }
-                    line_items.push(row(action_items).spacing(tokens::GAP_XS).into());
+                    line_items.push(row(action_items).spacing(tokens::GAP_XS)._boxed());
                     if rtl {
                         line_items.reverse();
                     }
                     let line1: Ui<'a> = row(line_items)
                         .spacing(tokens::GAP_XS)
                         .align_y(iced::Alignment::Center)
-                        .into();
+                        ._boxed();
                     let vm_state = if snapshot.vm_state_bytes > 0 {
                         tr.tr_args(
                             "dash-snap-with-state",
@@ -188,7 +189,7 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
                     items.push(
                         column![line1, t::muted(theme, meta)]
                             .spacing(tokens::GAP_2XS)
-                            .into(),
+                            ._boxed(),
                     );
                 }
             }
@@ -211,7 +212,7 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
             |value| Message::Edit(crate::Field::SnapshotName, value),
         ))
         .width(Length::Fill)
-        .into(),
+        ._boxed(),
     );
     items.push(
         row![
@@ -230,13 +231,13 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
         ]
         .spacing(tokens::GAP_SM)
         .wrap()
-        .into(),
+        ._boxed(),
     );
     t::card_headed(
         studio.locale.rtl(),
         tr.tr("dash-snap-eyebrow"),
         tr.tr("dash-snap-title"),
         "",
-        column(items).spacing(tokens::GAP_SM).into(),
+        column(items).spacing(tokens::GAP_SM)._boxed(),
     )
 }

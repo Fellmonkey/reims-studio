@@ -9,6 +9,7 @@
 //! in that row's own language, taken from its bundle. Selecting a row
 //! re-renders the whole window in that language on the next frame.
 
+use iced::advanced::Widget as _;
 use iced::widget::{column, container, row, text};
 use iced::{Background, Border, Length, Theme};
 use shadcn_iced::prelude::{Icon, input};
@@ -97,7 +98,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, opts: PickerOpts) -> Ui<'a
     if shows_search() {
         let placeholder = locale.tr("language-search-placeholder");
         sections.push(
-            input(&placeholder, &locale.query)
+            input(placeholder, &locale.query)
                 .on_input(Message::LanguageQuery)
                 .into(),
         );
@@ -156,7 +157,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, opts: PickerOpts) -> Ui<'a
     column(sections)
         .spacing(tokens::GAP_MD)
         .width(Length::Fill)
-        .into()
+        ._boxed()
 }
 
 /// Settings mode: a dropdown trigger showing the active language; the
@@ -171,8 +172,8 @@ fn dropdown_view<'a>(
     let info = state.active.info();
     let open = studio.theme.open_dropdown == Some(crate::state::Dropdown::Language);
     let globe: Ui<'a> = match Icon::from_name("globe") {
-        Some(icon) => icon.sized(18).into(),
-        None => text("🌐").size(15.0).into(),
+        Some(icon) => icon.sized(18)._boxed(),
+        None => text("🌐").size(15.0)._boxed(),
     };
     let trigger = crate::ui::widgets::dropdown_trigger(
         state.rtl(),
@@ -189,7 +190,7 @@ fn dropdown_view<'a>(
     if shows_search() {
         let placeholder = state.tr("language-search-placeholder");
         items.push(
-            input(&placeholder, &state.query)
+            input(placeholder, &state.query)
                 .on_input(Message::LanguageQuery)
                 .into(),
         );
@@ -222,7 +223,7 @@ fn dropdown_view<'a>(
     column![trigger, column(items).spacing(tokens::GAP_SM)]
         .spacing(tokens::GAP_XS)
         .width(Length::Fill)
-        .into()
+        ._boxed()
 }
 
 /// Section heading, subtitle and — when the user previously overrode the
@@ -230,8 +231,8 @@ fn dropdown_view<'a>(
 fn header<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let locale = &studio.locale;
     let globe: Ui<'a> = match Icon::from_name("globe") {
-        Some(icon) => icon.sized(18).into(),
-        None => text("🌐").size(15.0).into(),
+        Some(icon) => icon.sized(18)._boxed(),
+        None => text("🌐").size(15.0)._boxed(),
     };
     let mut items: Vec<Ui<'a>> = vec![
         globe,
@@ -240,8 +241,8 @@ fn header<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             t::muted(theme, locale.tr("language-subtitle")),
         ]
         .spacing(tokens::GAP_2XS)
-        .into(),
-        iced::widget::Space::new().width(Length::Fill).into(),
+        ._boxed(),
+        iced::widget::Space::new().width(Length::Fill)._boxed(),
     ];
     if !locale.follow_system && locale.system_locale.is_some() {
         items.push(t::secondary(
@@ -255,10 +256,10 @@ fn header<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     row(items)
         .spacing(tokens::GAP_MD)
         .align_y(iced::Alignment::Center)
-        .into()
+        ._boxed()
 }
 
-/// One selectable locale row in the primary-tinted selected treatment.
+/// O._boxed()ne selectable locale row in the primary-tinted selected treatment.
 fn row_for<'a>(studio: &'a Studio, theme: &'a Theme, locale: Locale) -> Ui<'a> {
     let info = locale.info();
     let state = &studio.locale;
@@ -284,7 +285,7 @@ fn row_for<'a>(studio: &'a Studio, theme: &'a Theme, locale: Locale) -> Ui<'a> {
         )
         .width(Length::Fill)
         .align_x(state.start_align())
-        .into(),
+        ._boxed(),
     ];
     if is_system {
         items.push(t::badge(state.tr("language-system"), Tone::Info));
@@ -299,7 +300,7 @@ fn row_for<'a>(studio: &'a Studio, theme: &'a Theme, locale: Locale) -> Ui<'a> {
             } else {
                 palette.muted_foreground
             })
-            .into(),
+            ._boxed(),
     );
     // RTL reads the row from the right: radio disc at the right edge,
     // greeting at the left.
@@ -313,7 +314,7 @@ fn row_for<'a>(studio: &'a Studio, theme: &'a Theme, locale: Locale) -> Ui<'a> {
         row(items)
             .spacing(tokens::GAP_MD)
             .align_y(iced::Alignment::Center)
-            .into(),
+            ._boxed(),
         Message::SetLanguage(locale),
     )
 }
@@ -326,9 +327,9 @@ fn radio<'a>(theme: &'a Theme, selected: bool) -> Ui<'a> {
         text("✓")
             .size(11.0)
             .color(palette.primary_foreground)
-            .into()
+            ._boxed()
     } else {
-        text("").size(11.0).into()
+        text("").size(11.0)._boxed()
     };
     container(glyph)
         .width(Length::Fixed(18.0))
@@ -352,7 +353,7 @@ fn radio<'a>(theme: &'a Theme, selected: bool) -> Ui<'a> {
             },
             ..container::Style::default()
         })
-        .into()
+        ._boxed()
 }
 
 /// Compact monospace locale-code chip (`EN`, `RU`).
@@ -375,7 +376,7 @@ fn code_chip<'a>(theme: &'a Theme, tag: &str) -> Ui<'a> {
         },
         ..container::Style::default()
     })
-    .into()
+    ._boxed()
 }
 
 #[cfg(test)]

@@ -173,10 +173,11 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::CopyLogs => clipboard::write(studio.logs.page(0, studio.logs.len())),
+        Message::CopyLogs => clipboard::write(studio.logs.page(0, studio.logs.len()))
+            .map(|_| Message::ClipboardWritten),
         Message::CopyText(value) => {
             studio.status = Notice::success(studio.locale.tr("act-copied"));
-            clipboard::write(value)
+            clipboard::write(value).map(|_| Message::ClipboardWritten)
         }
         Message::ExportDiagnostics => {
             let root = studio.portable_root.clone();

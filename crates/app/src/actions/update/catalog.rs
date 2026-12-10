@@ -177,7 +177,7 @@ pub(super) fn on_catalog(studio: &mut Studio, message: Message) -> Task<Message>
             }
         }
         Message::CopyEngineUrl => match selected(studio) {
-            Some(engine) => clipboard::write(engine.url.clone()),
+            Some(engine) => clipboard::write(engine.url.clone()).map(|_| Message::ClipboardWritten),
             None => {
                 studio.status = Notice::error(studio.locale.tr("act-select-engine-url"));
                 Task::none()

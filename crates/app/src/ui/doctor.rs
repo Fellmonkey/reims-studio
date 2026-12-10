@@ -7,6 +7,7 @@
 //! passing checks are summarized per area instead of listed, so a healthy host
 //! stays one glance long.
 
+use iced::advanced::Widget as _;
 use iced::widget::{column, container, row, text};
 use iced::{Color, Length, Theme};
 use reims_platform::{Finding, Level, PreflightReport};
@@ -237,7 +238,7 @@ pub(crate) fn panel<'a>(
     for group in &groups {
         items.push(area_section(theme, tr, group, action));
     }
-    column(items).spacing(layout::GAP_SM).into()
+    column(items).spacing(layout::GAP_SM)._boxed()
 }
 
 /// Badges for the overall verdict plus a hint for the collapsible sections.
@@ -269,7 +270,7 @@ fn summary<'a>(
             Tone::Success,
         ),
     ];
-    let badges_row: Ui<'a> = row(badges).spacing(layout::GAP_SM).into();
+    let badges_row: Ui<'a> = row(badges).spacing(layout::GAP_SM)._boxed();
     column![
         badges_row,
         t::muted(
@@ -284,7 +285,7 @@ fn summary<'a>(
         ),
     ]
     .spacing(layout::GAP_2XS)
-    .into()
+    ._boxed()
 }
 
 /// A thin segmented bar showing the share of blockers, warnings and passes.
@@ -298,7 +299,7 @@ fn status_bar<'a>(
     let palette = tokens(theme).palette;
     let segment = |value: usize, color: Color| -> Ui<'a> {
         if value == 0 {
-            return container(text("")).into();
+            return container(text(""))._boxed();
         }
         #[expect(
             clippy::cast_precision_loss,
@@ -318,7 +319,7 @@ fn status_bar<'a>(
                 },
                 ..container::Style::default()
             })
-            .into()
+            ._boxed()
     };
     let parts: Vec<Ui<'a>> = vec![
         segment(blockers, palette.destructive),
@@ -336,7 +337,7 @@ fn status_bar<'a>(
             },
             ..container::Style::default()
         })
-        .into()
+        ._boxed()
 }
 
 /// One collapsible area: problems when opened, a "passed" summary otherwise.
@@ -370,7 +371,7 @@ fn area_section<'a>(
                 )
             })
             .collect();
-        let mut items: Vec<Ui<'a>> = vec![column(rows).spacing(layout::GAP_XS).into()];
+        let mut items: Vec<Ui<'a>> = vec![column(rows).spacing(layout::GAP_XS)._boxed()];
         if group.passed > 0 {
             items.push(t::muted(
                 theme,
@@ -380,10 +381,10 @@ fn area_section<'a>(
                 ),
             ));
         }
-        column(items).spacing(layout::GAP_XS).into()
+        column(items).spacing(layout::GAP_XS)._boxed()
     };
     let content = t::list_tray(theme, content);
-    shadcn_iced::collapsible::custom(header(false), header(true), content).into()
+    shadcn_iced::collapsible::custom(header(false), header(true), content)._boxed()
 }
 
 /// Section header: icon, title, worst-severity badge and a chevron.
@@ -394,9 +395,9 @@ fn area_header<'a, 'g>(
     expanded: bool,
 ) -> Ui<'a> {
     let glyph: Ui<'a> = match Icon::from_name(group.area.icon()) {
-        Some(icon) => icon.sized(15).into(),
+        Some(icon) => icon.sized(15)._boxed(),
         // Never the title: the title is rendered right next to the glyph.
-        None => text("•").size(15.0).into(),
+        None => text("•").size(15.0)._boxed(),
     };
     let status: Ui<'a> = if group.blockers() > 0 {
         t::badge(
@@ -428,19 +429,19 @@ fn area_header<'a, 'g>(
     } else {
         "chevron-right"
     }) {
-        Some(icon) => icon.sized(14).into(),
-        None => text(if expanded { "▾" } else { "▸" }).size(12.0).into(),
+        Some(icon) => icon.sized(14)._boxed(),
+        None => text(if expanded { "▾" } else { "▸" }).size(12.0)._boxed(),
     };
     row![glyph, text(group.area.title(tr)).size(14.0), status]
         .spacing(layout::GAP_SM)
         .align_y(iced::Alignment::Center)
         // The chevron sits at the row's right edge on every section, whatever
         // the status beside the title happens to be.
-        .push(iced::widget::Space::new().width(Length::Fill))
+        .push(iced::widget::Space::new().width(Length::Fill)._boxed())
         .push(chevron)
         .width(Length::Fill)
         .padding(2)
-        .into()
+        ._boxed()
 }
 
 #[cfg(test)]

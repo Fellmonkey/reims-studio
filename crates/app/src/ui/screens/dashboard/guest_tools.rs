@@ -1,6 +1,7 @@
 //! Guest tools card: shared folder, clipboard bootstrap and bridge address.
 
 use iced::Theme;
+use iced::advanced::Widget as _;
 use iced::widget::{column, row};
 
 use super::network::network_editor;
@@ -41,14 +42,14 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ]
         .spacing(tokens::GAP_XS)
         .wrap()
-        .into()
+        ._boxed()
     } else if studio.vm.launched && studio.bridge.healthy {
         column![
             t::badge(tr.tr("dash-clip-needs-setup"), t::Tone::Warning),
             t::muted(theme, tr.tr("dash-clip-setup-hint")),
         ]
         .spacing(tokens::GAP_XS)
-        .into()
+        ._boxed()
     } else {
         t::muted(theme, tr.tr("dash-clip-stopped-hint"))
     };
@@ -76,7 +77,7 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_SM)
             .wrap()
-            .into()
+            ._boxed()
         })),
         network,
         format::maybe(studio.bridge.network_report.as_ref().map(|report| {
@@ -86,7 +87,7 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 t::muted(theme, lines),
             ]
             .spacing(tokens::GAP_XS)
-            .into()
+            ._boxed()
         })),
         format::maybe(studio.bridge.guest_activity.as_ref().map(|activity| {
             column![
@@ -108,7 +109,7 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 })),
             ]
             .spacing(tokens::GAP_XS)
-            .into()
+            ._boxed()
         })),
         t::divider(),
         t::muted(theme, tr.tr("dash-tools-share-title")),
@@ -143,7 +144,7 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         t::muted(theme, tr.tr("dash-dav-note")),
     ]
     .spacing(tokens::GAP_SM)
-    .into();
+    ._boxed();
     t::card_headed(
         studio.locale.rtl(),
         tr.tr("dash-tools-eyebrow"),

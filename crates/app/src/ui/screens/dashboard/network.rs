@@ -1,5 +1,6 @@
 //! Network editor: forwarded host ports and their reachable addresses.
 
+use iced::advanced::Widget as _;
 use iced::widget::{checkbox, column, container, row};
 use iced::{Background, Length, Theme};
 use shadcn_iced::tokens;
@@ -90,7 +91,7 @@ pub(super) fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
             ]
             .spacing(tokens::GAP_XS)
             .wrap()
-            .into(),
+            ._boxed(),
         ));
     }
     let presets = [
@@ -109,7 +110,7 @@ pub(super) fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
         }
     }
     if !preset_buttons.is_empty() {
-        rows.push(row(preset_buttons).spacing(tokens::GAP_SM).wrap().into());
+        rows.push(row(preset_buttons).spacing(tokens::GAP_SM).wrap()._boxed());
     }
     rows.push(widgets::field(
         studio.locale.rtl(),
@@ -137,7 +138,7 @@ pub(super) fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
         ]
         .spacing(tokens::GAP_SM)
         .wrap()
-        .into(),
+        ._boxed(),
     );
     rows.push(t::muted(theme, tr.tr("dash-net-note")));
     if forwards
@@ -171,5 +172,5 @@ fn raised_row<'a>(theme: &'a Theme, content: Ui<'a>) -> Ui<'a> {
             },
             ..container::Style::default()
         })
-        .into()
+        ._boxed()
 }

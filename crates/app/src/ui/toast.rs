@@ -10,7 +10,7 @@ use crate::state::Load;
 use crate::ui::tokens;
 use iced::advanced::layout::Layout;
 use iced::advanced::widget::{Tree, Widget, tree};
-use iced::advanced::{Clipboard, Shell, layout, renderer};
+use iced::advanced::{Shell, layout, renderer};
 use iced::alignment::{Horizontal, Vertical};
 use iced::time::Duration;
 use iced::widget::canvas::{self, Canvas, Frame};
@@ -29,34 +29,27 @@ use shadcn_iced::{Element, button, font, spinner, style, tokens};
 /// the toast; the app's message-driven redraws repaint the whole window.
 struct Ticked<'a>(Element<'a, Action<Message>>);
 
+impl<'a> iced::advanced::widget::Meta for Ticked<'a> {}
+
 impl<'a> Widget<Action<Message>, Theme, iced::Renderer> for Ticked<'a> {
     fn tag(&self) -> tree::Tag {
-        self.0.as_widget().tag()
+        self.0.tag()
     }
 
     fn state(&self) -> tree::State {
-        self.0.as_widget().state()
+        self.0.state()
     }
 
-    fn children(&self) -> Vec<Tree> {
-        self.0.as_widget().children()
-    }
-
-    fn diff(&self, tree: &mut Tree) {
-        self.0.as_widget().diff(tree);
+    fn diff(&mut self, tree: &mut Tree) {
+        self.0.diff(tree);
     }
 
     fn size(&self) -> Size<Length> {
-        self.0.as_widget().size()
+        self.0.size()
     }
 
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &iced::Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        self.0.as_widget_mut().layout(tree, renderer, limits)
+    fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &layout::Limits) {
+        self.0.layout(tree, renderer, limits);
     }
 
     fn draw(
@@ -65,12 +58,11 @@ impl<'a> Widget<Action<Message>, Theme, iced::Renderer> for Ticked<'a> {
         renderer: &mut iced::Renderer,
         theme: &Theme,
         style: &renderer::Style,
-        layout: Layout<'_>,
+        layout: Layout,
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
         self.0
-            .as_widget()
             .draw(tree, renderer, theme, style, layout, cursor, viewport);
     }
 
@@ -78,44 +70,53 @@ impl<'a> Widget<Action<Message>, Theme, iced::Renderer> for Ticked<'a> {
         &mut self,
         tree: &mut Tree,
         event: &Event,
-        layout: Layout<'_>,
+        layout: Layout,
         cursor: mouse::Cursor,
         renderer: &iced::Renderer,
-        clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Action<Message>>,
         viewport: &Rectangle,
     ) {
         if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
             return;
         }
-        self.0.as_widget_mut().update(
-            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
-        );
+        self.0
+            .update(tree, event, layout, cursor, renderer, shell, viewport);
     }
 
     fn mouse_interaction(
         &self,
         tree: &Tree,
-        layout: Layout<'_>,
+        layout: Layout,
         cursor: mouse::Cursor,
         viewport: &Rectangle,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
         self.0
-            .as_widget()
             .mouse_interaction(tree, layout, cursor, viewport, renderer)
     }
 
     fn operate(
         &mut self,
         tree: &mut Tree,
-        layout: Layout<'_>,
+        layout: Layout,
+        viewport: &Rectangle,
         renderer: &iced::Renderer,
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
+        self.0.operate(tree, layout, viewport, renderer, operation);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: iced::Vector,
+        window: Size,
+    ) -> Vec<iced::advanced::overlay::Element<'b, Action<Message>, Theme, iced::Renderer>> {
         self.0
-            .as_widget_mut()
-            .operate(tree, layout, renderer, operation);
+            .overlay(tree, layout, renderer, viewport, translation, window)
     }
 }
 
@@ -314,7 +315,10 @@ impl Store {
 }
 
 fn foreground(color: iced::Color) -> impl Fn(&Theme) -> text::Style {
-    move |_theme| text::Style { color: Some(color) }
+    move |_theme| text::Style {
+        color: Some(color),
+        selection: None,
+    }
 }
 
 /// Fills the whole toast with a fully transparent quad whose RGB changes on
@@ -359,13 +363,11 @@ fn view<'a>(
 ) -> Element<'a, Action<Message>> {
     let kind = toast.kind;
     let icon: Element<'a, Action<Message>> = if kind == Kind::Loading {
-        Element::new(Ticked(
-            spinner::spinner().size(16.0).color(title_color).into(),
-        ))
+        Ticked(spinner::spinner().size(16.0).color(title_color).into())._boxed()
     } else {
         kind.icon()
-            .map(|icon| icon.sized(16).style(foreground(title_color)).into())
-            .unwrap_or_else(|| iced::widget::Space::new().into())
+            .map(|icon| icon.sized(16).style(foreground(title_color))._boxed())
+            .unwrap_or_else(|| iced::widget::Space::new()._boxed())
     };
 
     let start = if rtl {
@@ -373,29 +375,34 @@ fn view<'a>(
     } else {
         Horizontal::Left
     };
-    let mut body = Column::new();
+    let mut body_children: Vec<Element<'_, Action<Message>>> = Vec::new();
     if !toast.title.is_empty() {
-        body = body.push(
+        body_children.push(
             text(toast.title.clone())
                 .size(style::text::SM)
                 .line_height(style::text::leading(style::text::SM))
                 .font(font::medium())
                 .align_x(start)
-                .style(foreground(title_color)),
+                .style(foreground(title_color))
+                ._boxed(),
         );
     }
     if let Some(description) = &toast.description {
-        body = body.push(
+        body_children.push(
             text(description.clone())
                 .size(style::text::SM)
                 .line_height(style::text::leading(style::text::SM))
                 .align_x(start)
                 .style(move |_theme| text::Style {
                     color: Some(muted_color),
-                }),
+                    selection: None,
+                })
+                ._boxed(),
         );
     }
-    let body = body.spacing(tokens::GAP_2XS).width(Length::Fill);
+    let mut body = Column::with_children(body_children);
+    body = body.spacing(tokens::GAP_2XS).width(Length::Fill);
+    let body: Element<'_, Action<Message>> = body._boxed();
 
     let close = button::icon_button(lucide::X)
         .variant(button::Variant::Ghost)
@@ -403,28 +410,27 @@ fn view<'a>(
         .text_color(|theme: &Theme| tokens(theme).palette.muted_foreground)
         .on_press(Action::Dismiss);
 
-    let row = if rtl {
-        Row::new()
-            .push(close)
-            .push(body)
-            .push(icon)
+    let close: Element<'_, Action<Message>> = close.into();
+    let row: Element<'_, Action<Message>> = if rtl {
+        Row::with_children(vec![close, body, icon])
             .spacing(tokens::GAP_LG)
             .align_y(Alignment::Center)
+            ._boxed()
     } else {
-        Row::new()
-            .push(icon)
-            .push(body)
-            .push(close)
+        Row::with_children(vec![icon, body, close])
             .spacing(tokens::GAP_LG)
             .align_y(Alignment::Center)
+            ._boxed()
     };
     let content = container(row)
         .padding(tokens::TOAST_PADDING)
-        .width(Length::Fill);
+        .width(Length::Fill)
+        ._boxed();
     let repaint = Canvas::new(RepaintAll)
         .width(Length::Fill)
-        .height(Length::Fill);
-    Stack::new().push(content).push_under(repaint).into()
+        .height(Length::Fill)
+        ._boxed();
+    Stack::with_children(vec![content, repaint])._boxed()
 }
 
 /// The style of a toast (`rounded-2xl border bg-popover text-popover-foreground`).
@@ -471,7 +477,7 @@ fn motion() -> Motion {
 /// Renders the store's toasts over `base` in the top corner at the
 /// reading-start side (top-right in LTR, top-left in RTL).
 pub fn toaster<'a>(
-    base: impl Into<Element<'a, Message>>,
+    base: impl iced::advanced::widget::Widget<Message, Theme, iced::Renderer> + 'a,
     store: &Store,
     on_close: impl Fn(u64) -> Message + 'a,
     theme: &Theme,
@@ -502,18 +508,24 @@ pub fn toaster<'a>(
         .motion(motion())
         .hotkey(None::<Hotkey>)
         .surface(surface);
-    Layer::new(base, container(stack).max_width(tokens::TOAST_MAX_W), open)
-        .backdrop(None)
-        .modal(false)
-        .animation(layer::Animation::None)
-        .align_x(if rtl {
-            Horizontal::Left
-        } else {
-            Horizontal::Right
-        })
-        .align_y(Vertical::Top)
-        .padding(tokens::TOAST_EDGE_PADDING)
-        .into()
+    Layer::new(
+        base,
+        container(stack)
+            .width(Length::Fit.max(tokens::TOAST_MAX_W))
+            ._boxed(),
+        open,
+    )
+    .backdrop(None)
+    .modal(false)
+    .animation(layer::Animation::None)
+    .align_x(if rtl {
+        Horizontal::Left
+    } else {
+        Horizontal::Right
+    })
+    .align_y(Vertical::Top)
+    .padding(tokens::TOAST_EDGE_PADDING)
+    ._boxed()
 }
 
 #[cfg(test)]

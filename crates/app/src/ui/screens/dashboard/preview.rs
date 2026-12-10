@@ -1,5 +1,6 @@
 //! Preview card: monitor art with the live screen layered inside it.
 
+use iced::advanced::Widget as _;
 use iced::widget::{Image, Stack, Svg, column, container, text};
 use iced::{Background, Length, Padding, Theme};
 
@@ -46,19 +47,19 @@ pub(super) fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Ac
             .color(shadcn_iced::tokens(theme).palette.muted_foreground)
             .width(Length::Fill)
             .align_x(iced::alignment::Horizontal::Center)
-            .into()
+            ._boxed()
     };
     let screen: Ui<'_> = match &studio.preview.frame {
         Some(frame) => Image::new(frame.handle.clone())
             .width(Length::Fill)
             .height(Length::Fill)
-            .into(),
+            ._boxed(),
         None => {
             let content: Ui<'_> = if studio.vm.launched {
                 column![centered_muted(tr.tr("dash-preview-waiting"))]
                     .spacing(tokens::GAP_XS)
                     .align_x(iced::Alignment::Center)
-                    .into()
+                    ._boxed()
             } else {
                 column![
                     t::icon_action(
@@ -70,7 +71,7 @@ pub(super) fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Ac
                 ]
                 .spacing(tokens::GAP_XS)
                 .align_x(iced::Alignment::Center)
-                .into()
+                ._boxed()
             };
             container(content)
                 .width(Length::Fill)
@@ -81,26 +82,29 @@ pub(super) fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Ac
                     background: Some(Background::Color(t::recessed(theme))),
                     ..container::Style::default()
                 })
-                .into()
+                ._boxed()
         }
     };
     let screen_width = MONITOR_SIZE * SCREEN_W;
     let screen_height = MONITOR_SIZE * SCREEN_H;
-    let bezel = container(
+    let bezel: Ui<'a> = container(
         Svg::new(monitor_handle())
             .width(MONITOR_SIZE)
-            .height(MONITOR_SIZE),
+            .height(MONITOR_SIZE)
+            ._boxed(),
     )
     .width(MONITOR_SIZE)
-    .height(MONITOR_SIZE);
-    let overlay = container(container(screen).width(screen_width).height(screen_height))
+    .height(MONITOR_SIZE)
+    ._boxed();
+    let overlay: Ui<'a> = container(container(screen).width(screen_width).height(screen_height))
         .width(MONITOR_SIZE)
         .height(MONITOR_SIZE)
         .padding(Padding {
             left: MONITOR_SIZE * SCREEN_X,
             top: MONITOR_SIZE * SCREEN_Y,
             ..Padding::ZERO
-        });
+        })
+        ._boxed();
     let caption = if studio.vm.launched
         && let Some(error) = &studio.preview.error
     {
@@ -119,7 +123,7 @@ pub(super) fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Ac
         tr.tr("dash-preview-title"),
         column![
             container(
-                Stack::with_children([bezel.into(), overlay.into()])
+                Stack::with_children([bezel, overlay])
                     .width(MONITOR_SIZE)
                     .height(MONITOR_SIZE),
             )
@@ -130,9 +134,9 @@ pub(super) fn preview_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: Ac
                 .align_x(iced::Alignment::Center),
         ]
         .spacing(tokens::GAP_XS)
-        .into(),
+        ._boxed(),
     ))
     .width(Length::Fill)
     .height(Length::Shrink)
-    .into()
+    ._boxed()
 }

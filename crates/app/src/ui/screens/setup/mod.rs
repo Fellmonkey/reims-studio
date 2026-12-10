@@ -15,6 +15,7 @@ use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::{format, tokens};
 use crate::{Message, Page, SetupStep, Studio, can_continue};
+use iced::advanced::Widget as _;
 use iced::alignment::Vertical;
 use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
@@ -51,7 +52,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
     let start_row = |content: Ui<'a>| container(content).width(Length::Fill).align_x(start_align);
     let sidebar = container(
         column![
-            start_row(text(studio.locale.tr("setup-title")).size(19.0).into()),
+            start_row(text(studio.locale.tr("setup-title")).size(19.0)._boxed()),
             start_row(t::muted(theme, studio.locale.tr("setup-subtitle"))),
             t::divider(),
             rail::view(index, &studio.locale.translator),
@@ -134,7 +135,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
         ]
         .spacing(tokens::GAP_XL)
         .align_y(Vertical::Center)
-        .into()
+        ._boxed()
     } else {
         row![
             row(controls).spacing(tokens::GAP_MD),
@@ -142,7 +143,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
         ]
         .spacing(tokens::GAP_XL)
         .align_y(Vertical::Center)
-        .into()
+        ._boxed()
     };
 
     let main = column![
@@ -156,12 +157,12 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
         row![main, sidebar]
             .spacing(tokens::GAP_XL)
             .height(Length::Fill)
-            .into()
+            ._boxed()
     } else {
         row![sidebar, main]
             .spacing(tokens::GAP_XL)
             .height(Length::Fill)
-            .into()
+            ._boxed()
     }
 }
 

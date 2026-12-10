@@ -9,6 +9,7 @@
 //! values to the QEMU process's real RSS and CPU usage; the caption keeps the
 //! reservation next to the live number so the two never get confused.
 
+use iced::advanced::Widget as _;
 use iced::widget::{Column, container, row, text};
 use iced::{Background, Border, Color, Length, Theme};
 use shadcn_iced::prelude::Icon;
@@ -368,14 +369,14 @@ pub(crate) fn card<'a>(studio: &'a Studio, theme: &Theme) -> Ui<'a> {
 
 fn meter_row<'a>(meter: &Meter, theme: &Theme, rtl: bool) -> Ui<'a> {
     let glyph: Ui<'a> = match Icon::from_name(meter.icon) {
-        Some(icon) => icon.sized(15).into(),
-        None => text(meter.title.clone()).size(12.0).into(),
+        Some(icon) => icon.sized(15)._boxed(),
+        None => text(meter.title.clone()).size(12.0)._boxed(),
     };
     let caption_text: Ui<'a> = text(meter.caption.clone())
         .size(12.0)
         .color(tokens(theme).palette.muted_foreground)
         .width(Length::Fill)
-        .into();
+        ._boxed();
     // Right inset in RTL absorbs the Arabic draw-vs-measure overshoot
     // that pushed caption lines past the panel's right border.
     let caption: Ui<'a> = if rtl {
@@ -387,7 +388,7 @@ fn meter_row<'a>(meter: &Meter, theme: &Theme, rtl: bool) -> Ui<'a> {
                 bottom: 0.0,
                 left: 0.0,
             })
-            .into()
+            ._boxed()
     } else {
         caption_text
     };
@@ -399,11 +400,11 @@ fn meter_row<'a>(meter: &Meter, theme: &Theme, rtl: bool) -> Ui<'a> {
         row![glyph, text(meter.title.clone()).size(13.0)]
             .spacing(layout::GAP_SM)
             .align_y(iced::Alignment::Center)
-            .into(),
+            ._boxed(),
         caption,
     ])
     .spacing(layout::GAP_2XS)
-    .into();
+    ._boxed();
     let legend: Vec<Ui<'a>> = meter
         .segments
         .iter()
@@ -432,16 +433,16 @@ fn meter_row<'a>(meter: &Meter, theme: &Theme, rtl: bool) -> Ui<'a> {
             ]
             .spacing(layout::GAP_2XS)
             .align_y(iced::Alignment::Center)
-            .into()
+            ._boxed()
         })
         .collect();
     Column::with_children([
         header,
         bar(meter, theme),
-        row(legend).spacing(layout::GAP_MD).wrap().into(),
+        row(legend).spacing(layout::GAP_MD).wrap()._boxed(),
     ])
     .spacing(layout::GAP_XS)
-    .into()
+    ._boxed()
 }
 
 fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
@@ -459,7 +460,7 @@ fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
                 },
                 ..container::Style::default()
             })
-            .into();
+            ._boxed();
     }
     let mut portions: Vec<u16> = Vec::new();
     let mut colors: Vec<Color> = Vec::new();
@@ -494,7 +495,7 @@ fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
                     },
                     ..container::Style::default()
                 })
-                .into()
+                ._boxed()
         })
         .collect();
     // The track is the groove the segments sit in: recessed a step below
@@ -511,7 +512,7 @@ fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
             },
             ..container::Style::default()
         })
-        .into()
+        ._boxed()
 }
 
 #[cfg(test)]

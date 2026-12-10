@@ -121,16 +121,15 @@ pub(crate) fn headless(mode: &str, check: cli::Mode) -> iced::Result {
 }
 
 pub(crate) fn launch_gui() -> iced::Result {
-    // GPU rendering (wgpu) keeps scrolling at the display refresh rate; the
-    // software tiny-skia backend stays compiled in as the automatic
-    // fallback when no GPU adapter initializes. An explicitly set
-    // ICED_BACKEND is respected (e.g. forcing tiny-skia for a low-memory
-    // host); only the unset case defaults to wgpu.
+    // HEAD experiment (vellohead worktree): the workspace is built without
+    // the wgpu feature, so the only renderer is the vello_cpu software
+    // compositor. The guard below would reject every other value; an
+    // explicitly set ICED_BACKEND is still respected (vello-cpu / vello_cpu).
     if std::env::var_os("ICED_BACKEND").is_none() {
         // SAFETY: this runs once on the main thread before iced creates any
         // window or executor thread, so no concurrent reader can observe
         // the change.
-        unsafe { std::env::set_var("ICED_BACKEND", "wgpu") };
+        unsafe { std::env::set_var("ICED_BACKEND", "vello-cpu") };
     }
     iced::application(boot, update, ui::view)
         .title(|_: &Studio| String::from("Reims Studio"))

@@ -1,17 +1,10 @@
 [advisories]
 yanked = "deny"
 # Single advisory source (CI-04/D-8): `cargo deny check` owns the ignores and
-# their expiry dates. Do not add .cargo/audit.toml back.
-ignore = [
-  # Transitive font/wgpu dependencies of shadcn-iced have no fixed upgrade.
-  { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained but still builds; transitive via iced text shaping", expiry = "2027-12-31" },
-  { id = "RUSTSEC-2026-0206", reason = "rustybuzz is unmaintained but still builds; transitive via iced font shaping", expiry = "2027-12-31" },
-  { id = "RUSTSEC-2026-0192", reason = "ttf-parser is pulled by cosmic-text via iced_tiny_skia; the launcher does not parse untrusted fonts", expiry = "2027-12-31" },
-  { id = "RUSTSEC-2026-0370", reason = "zbus stack is pulled by iced_winit on Linux for desktop portals; affected APIs are not used", expiry = "2027-12-31" },
-  { id = "RUSTSEC-2026-0371", reason = "zbus stack is pulled by iced_winit on Linux for desktop portals; affected APIs are not used", expiry = "2027-12-31" },
-  { id = "RUSTSEC-2026-0372", reason = "zbus stack is pulled by iced_winit on Linux for desktop portals; affected APIs are not used", expiry = "2027-12-31" },
-  { id = "RUSTSEC-2026-0253", reason = "lru 0.16 is required by iced 0.14; the unsound LruCache::pop path is not used", expiry = "2027-12-31" },
-]
+# their expiry dates. Do not add .cargo/audit.toml back. (The ignores for
+# the iced 0.14 graph — paste, rustybuzz, ttf-parser, the zbus stack and
+# lru — are gone with the 0.15 port: none of those crates are in the graph
+# anymore.)
 
 [bans]
 multiple-versions = "warn"
@@ -30,6 +23,14 @@ allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "ISC", 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# shadcn-iced is pinned to an unreleased upstream fix (see crates/app/Cargo.toml).
+# iced HEAD and the shadcn-iced port fork are git deps until iced 0.15
+# ships (see crates/app/Cargo.toml); the rest are iced's own git forks in
+# the graph (cosmic-text, cryoglyph, winit).
 required-git-spec = "rev"
-allow-git = ["https://github.com/r4ai/shadcn-iced"]
+allow-git = [
+  "https://github.com/iced-rs/iced",
+  "https://github.com/Fellmonkey/shadcn-iced",
+  "https://github.com/hecrj/cosmic-text.git",
+  "https://github.com/iced-rs/cryoglyph.git",
+  "https://github.com/iced-rs/winit.git",
+]

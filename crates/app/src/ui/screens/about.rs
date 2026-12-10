@@ -4,6 +4,7 @@
 //! where that folder is, which engine is active and which build of the app is
 //! running. Links to the repository and releases sit next to it.
 
+use iced::advanced::Widget as _;
 use iced::widget::{column, row};
 use iced::{Length, Theme};
 
@@ -112,7 +113,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     t::body(theme, tr.tr("about-body")),
                 ]
                 .spacing(tokens::GAP_SM)
-                .into(),
+                ._boxed(),
             ),
             widgets::masonry(
                 widgets::wide(studio),
@@ -178,7 +179,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     .wrap(),
                 ]
                 .spacing(tokens::GAP_XS)
-                .into(),
+                ._boxed(),
             )),
             (11.0, t::card_headed(studio.locale.rtl(),
                 // "What you can do" eyebrow stays a literal in both bundles' key:
@@ -206,7 +207,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                                     )
                                     .width(Length::Fill)
                                     .align_x(iced::alignment::Horizontal::Right)
-                                    .into();
+                                    ._boxed();
                                 let body_el: Ui<'a> = iced::widget::container(body_text)
                                     .width(Length::Fill)
                                     .padding(iced::Padding {
@@ -215,17 +216,17 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                                         bottom: 0.0,
                                         left: 0.0,
                                     })
-                                    .into();
+                                    ._boxed();
                                 row![body_el, badge_el]
                                     .spacing(tokens::GAP_SM)
                                     .align_y(iced::Alignment::Center)
-                                    .into()
+                                    ._boxed()
                             } else {
                                 let body_el: Ui<'a> = t::body(theme, tr.tr(description));
                                 row![badge_el, body_el]
                                     .spacing(tokens::GAP_SM)
                                     .align_y(iced::Alignment::Center)
-                                    .into()
+                                    ._boxed()
                             }
                         })
                         .collect::<Vec<Ui<'a>>>())
@@ -252,7 +253,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     .wrap(),
                 ]
                 .spacing(tokens::GAP_SM)
-                .into(),
+                ._boxed(),
             )),
             (5.0, t::card_headed(studio.locale.rtl(),
                 tr.tr("about-project-eyebrow"),
@@ -278,7 +279,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     .wrap(),
                 ]
                 .spacing(tokens::GAP_SM)
-                .into(),
+                ._boxed(),
             )),
             (7.0, t::card_headed(studio.locale.rtl(),
                 tr.tr("about-credits-eyebrow"),
@@ -313,7 +314,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     t::muted(theme, tr.tr("about-trademark")),
                 ]
                 .spacing(tokens::GAP_SM)
-                .into(),
+                ._boxed(),
             ))]),
         ]
         .spacing(tokens::GAP_LG)

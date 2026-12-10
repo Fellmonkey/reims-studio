@@ -10,6 +10,7 @@ use crate::ui::theme as t;
 use crate::ui::widgets::field;
 use crate::ui::{format, tokens, widgets};
 use crate::{Field, InstallerKind, Message, Studio, catalog, selected};
+use iced::advanced::Widget as _;
 use iced::widget::{checkbox, column, container, row, slider, text};
 use iced::{Length, Theme};
 use reims_core::prelude::EngineRelease;
@@ -110,7 +111,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
-            .into()
+            ._boxed()
         })),
         t::divider(),
         ram,
@@ -214,7 +215,7 @@ fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         t::muted(theme, tr.tr("cfg-network-note")),
     ]
     .spacing(tokens::GAP_XS)
-    .into()
+    ._boxed()
 }
 
 /// Display and clipboard preferences, saved into `vm.toml` with the VM.
@@ -229,33 +230,33 @@ fn display_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             checkbox(studio.form.lock_aspect_ratio)
                 .label(tr.tr("cfg-display-lock-aspect"))
                 .on_toggle(Message::ToggleLockAspect)
-                .into(),
+                ._boxed(),
             tr.tr("cfg-display-lock-aspect-note"),
         ),
         display_row(
             checkbox(studio.form.auto_resolution)
                 .label(tr.tr("cfg-display-auto-res"))
                 .on_toggle(Message::ToggleAutoResolution)
-                .into(),
+                ._boxed(),
             tr.tr("cfg-display-auto-res-note"),
         ),
         display_row(
             checkbox(studio.form.borderless)
                 .label(tr.tr("cfg-display-borderless"))
                 .on_toggle(Message::ToggleBorderless)
-                .into(),
+                ._boxed(),
             tr.tr("cfg-display-borderless-note"),
         ),
         display_row(
             checkbox(studio.form.clipboard_files)
                 .label(tr.tr("cfg-display-clipboard-files"))
                 .on_toggle(Message::ToggleClipboardFiles)
-                .into(),
+                ._boxed(),
             tr.tr("cfg-display-clipboard-files-note"),
         ),
     ]
     .spacing(tokens::GAP_XS)
-    .into()
+    ._boxed()
 }
 
 /// One display-preset row: the checkbox plus an info icon whose tooltip
@@ -263,14 +264,14 @@ fn display_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 /// what the option does and when it helps.
 fn display_row<'a>(control: Ui<'a>, tip: String) -> Ui<'a> {
     let glyph: Ui<'a> = match shadcn_iced::prelude::Icon::from_name("info") {
-        Some(icon) => icon.sized(14).into(),
-        None => text("i").size(12.0).into(),
+        Some(icon) => icon.sized(14)._boxed(),
+        None => text("i").size(12.0)._boxed(),
     };
     row![control, t::hint(glyph, tip)]
         .spacing(tokens::GAP_XS)
         .align_y(iced::Alignment::Center)
         .wrap()
-        .into()
+        ._boxed()
 }
 
 /// macOS version select whose options come from the selected engine.
@@ -303,9 +304,9 @@ fn macos_select<'a>(
             select = select.option(String::from(base), format!("macOS {base}"));
         }
     }
-    column![select, t::muted(theme, tr.tr("cfg-version-hint"))]
+    column![Ui::from(select), t::muted(theme, tr.tr("cfg-version-hint"))]
         .spacing(tokens::GAP_XS)
-        .into()
+        ._boxed()
 }
 
 /// RAM slider from 2 GiB up to the host's free memory minus headroom.
@@ -350,7 +351,7 @@ fn ram_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     })
     .step(512.0_f32)
     .width(Length::Fill)
-    .into();
+    ._boxed();
 
     let tr = &studio.locale;
     slider_block(
@@ -414,7 +415,7 @@ fn cpu_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     })
     .step(1.0_f32)
     .width(Length::Fill)
-    .into();
+    ._boxed();
 
     let tr = &studio.locale;
     slider_block(
@@ -480,7 +481,7 @@ fn resolution_picker<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             None => tr.tr("cfg-default-hint"),
         },
     ));
-    column(items).spacing(tokens::GAP_XS).into()
+    column(items).spacing(tokens::GAP_XS)._boxed()
 }
 
 /// A labelled slider with its current value and a hint line.
@@ -508,7 +509,7 @@ fn slider_block<'a>(
     .align_y(iced::Alignment::Center);
     column![value_row, control, t::muted(theme, hint)]
         .spacing(tokens::GAP_XS)
-        .into()
+        ._boxed()
 }
 
 /// MiB rounded to a readable GiB number.

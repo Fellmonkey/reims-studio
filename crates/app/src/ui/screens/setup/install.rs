@@ -6,6 +6,7 @@ use crate::ui::theme::Tone;
 use crate::ui::{format, tokens};
 use crate::{Message, Studio};
 use iced::Theme;
+use iced::advanced::Widget as _;
 use iced::widget::column;
 
 /// Renders the install checklist card.
@@ -99,6 +100,6 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ),
         ]
         .spacing(tokens::GAP_MD)
-        .into(),
+        ._boxed(),
     )
 }

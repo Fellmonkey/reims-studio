@@ -10,6 +10,7 @@ use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::tokens;
 use crate::ui::widgets::language_picker::{self, PickerOpts};
+use iced::advanced::Widget as _;
 use iced::widget::{Image, column, container};
 use iced::{Length, Theme};
 
@@ -58,5 +59,5 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     container(column![body].spacing(tokens::GAP_LG).height(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
-        .into()
+        ._boxed()
 }

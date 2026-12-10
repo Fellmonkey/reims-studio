@@ -57,7 +57,7 @@ impl CmdOutcome {
     }
 
     pub(super) fn fail(message: impl Into<String>) -> Self {
-        let message = message.into();
+        let message: String = message.into();
         Self {
             code: 1,
             data: json!({ "error": message }),
@@ -66,7 +66,7 @@ impl CmdOutcome {
     }
 
     pub(super) fn usage(message: impl Into<String>) -> Self {
-        let message = message.into();
+        let message: String = message.into();
         Self {
             code: 2,
             data: json!({ "error": message }),

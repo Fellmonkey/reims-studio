@@ -154,7 +154,10 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         && studio.ticks.is_multiple_of(4)
     {
         studio.bridge.clipboard_pending = true;
-        tasks.push(clipboard::read().map(Message::HostClipboardRead));
+        tasks.push(
+            clipboard::read_text()
+                .map(|result| Message::HostClipboardRead(result.ok().map(|text| (*text).clone()))),
+        );
     }
     // Guest-window preferences (borderless, aspect lock) are applied to the
     // engine's window here: the launcher finds it by the QEMU pid and never
