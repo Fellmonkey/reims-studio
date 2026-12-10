@@ -1609,6 +1609,21 @@ fn every_message() -> Vec<Message> {
         Message::OpenDoc(String::from("https://example.invalid")),
         Message::RestartHost,
         Message::StopVm,
+        Message::RestartVm,
+        Message::AskForceStopVm,
+        Message::ConfirmForceStopVm,
+        Message::AskDeleteVm,
+        Message::ConfirmDeleteVm,
+        Message::CancelVmConfirm,
+        Message::ToggleDeleteKeepFiles(true),
+        Message::VmRestarted(Err(crate::VmRestartError {
+            message: String::from("x"),
+            was_running: true,
+            stopped: false,
+            suspended: false,
+        })),
+        Message::VmDeleted(Err(String::from("x"))),
+        Message::PipeVmEvent(1),
         Message::VmStatus,
         Message::ScreenCaptured(Err(String::from("no QMP"))),
         Message::BridgeExited(Ok(())),
@@ -1813,6 +1828,16 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ConfirmInstallerBoot
         | Message::CancelStartConfirm
         | Message::StopVm
+        | Message::RestartVm
+        | Message::AskForceStopVm
+        | Message::ConfirmForceStopVm
+        | Message::AskDeleteVm
+        | Message::ConfirmDeleteVm
+        | Message::CancelVmConfirm
+        | Message::ToggleDeleteKeepFiles(_)
+        | Message::VmRestarted(_)
+        | Message::VmDeleted(_)
+        | Message::PipeVmEvent(_)
         | Message::VmStatus
         | Message::SnapshotVm
         | Message::ListSnapshots

@@ -4,6 +4,7 @@ use iced::Task;
 use reims_core::prelude::VmConfig;
 use reims_engine_mgr::Tool;
 
+use super::shell::rerun_setup;
 use super::snapshots::{
     list_snapshots_task, on_compact_disk, on_discard_suspend, on_resume_vm, on_snapshot_op,
     on_snapshot_vm, on_suspend_vm,
@@ -15,8 +16,8 @@ use crate::state::{Job, Load};
 use crate::ui::screens::dashboard;
 use crate::ui::theme::{Notice, Tone};
 use crate::{
-    ActionKind, ActionResult, Message, Studio, apply_post_install, finish_action, load_vm_config,
-    render_command, start_bridge, start_vm_task, stop_bridge,
+    ActionKind, ActionResult, Message, Studio, VmConfirm, apply_post_install, finish_action,
+    load_vm_config, render_command, start_bridge, start_vm_task, stop_bridge, vm_is_running,
 };
 
 /// Begins a VM start: resumes a suspended VM instead, ignores a launch that
@@ -29,7 +30,7 @@ fn begin_start_vm(studio: &mut Studio) -> Task<Message> {
     if studio
         .pending_action
         .as_ref()
-        .is_some_and(|job| job.kind == ActionKind::Launch)
+        .is_some_and(|job| matches!(job.kind, ActionKind::Launch | ActionKind::Restart))
     {
         return Task::none();
     }
@@ -182,7 +183,32 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                 }
             }
         }
-        Message::StopVm => on_stop_vm(studio),
+        Message::StopVm => on_stop_vm(studio, CtlReplyKind::Stop),
+        Message::RestartVm => on_restart_vm(studio),
+        Message::AskForceStopVm => {
+            studio.vm.vm_confirm = Some(VmConfirm::ForceStop);
+            Task::none()
+        }
+        Message::ConfirmForceStopVm => {
+            studio.vm.vm_confirm = None;
+            on_stop_vm(studio, CtlReplyKind::ForceStop)
+        }
+        Message::AskDeleteVm => {
+            studio.vm.vm_confirm = Some(VmConfirm::Delete);
+            Task::none()
+        }
+        Message::ConfirmDeleteVm => on_delete_vm(studio),
+        Message::CancelVmConfirm => {
+            studio.vm.vm_confirm = None;
+            Task::none()
+        }
+        Message::ToggleDeleteKeepFiles(keep) => {
+            studio.vm.delete_keep_files = keep;
+            Task::none()
+        }
+        Message::VmRestarted(result) => on_vm_restarted(studio, result),
+        Message::VmDeleted(result) => on_vm_deleted(studio, result),
+        Message::PipeVmEvent(event) => on_pipe_vm_event(studio, event),
         Message::VmStatus => on_vm_status(studio),
         Message::SnapshotVm => on_snapshot_vm(studio),
         Message::ListSnapshots => list_snapshots_task(studio),
@@ -371,8 +397,10 @@ fn vm_tuning_task(studio: &Studio) -> Task<Message> {
     )
 }
 
-/// `reims-ctl stop` on a worker thread.
-fn on_stop_vm(studio: &mut Studio) -> Task<Message> {
+/// `reims-ctl stop` (or `--force` for a force-stop) on a worker thread:
+/// one spawn path for both stop kinds, the reply kind riding along so the
+/// completion handler resets the run state either way.
+fn on_stop_vm(studio: &mut Studio, kind: CtlReplyKind) -> Task<Message> {
     let client = CtlClient::at(
         studio.portable_root.clone(),
         studio.installed_engine_id.clone().unwrap_or_default(),
@@ -380,16 +408,230 @@ fn on_stop_vm(studio: &mut Studio) -> Task<Message> {
     let name = studio.vm_name.clone();
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || client.stop(&name)).await {
+            match tokio::task::spawn_blocking(move || match kind {
+                CtlReplyKind::ForceStop => client.stop_force(&name),
+                _ => client.stop(&name),
+            })
+            .await
+            {
                 Ok(result) => result,
                 Err(error) => Err(AppError::Task(error.to_string())),
             }
         },
-        |result| Message::VmCommandDone {
-            kind: CtlReplyKind::Stop,
+        move |result| Message::VmCommandDone {
+            kind,
             result: result.map_err(|error| error.to_string()),
         },
     )
+}
+
+/// Restarts the running VM: stops it gracefully, then starts it again, on
+/// a worker thread. A suspended VM is refused (resume it first) and a
+/// launch/restart already in flight ignores the click.
+fn on_restart_vm(studio: &mut Studio) -> Task<Message> {
+    if studio.suspend.info.is_some() {
+        studio.status = Notice::error(studio.locale.tr("act-resume-first-restart"));
+        return Task::none();
+    }
+    if studio
+        .pending_action
+        .as_ref()
+        .is_some_and(|job| matches!(job.kind, ActionKind::Launch | ActionKind::Restart))
+    {
+        return Task::none();
+    }
+    let job = crate::VmRestartJob {
+        start: crate::VmStartJob {
+            root: studio.portable_root.clone(),
+            name: studio.vm_name.clone(),
+            engine_id: studio.engine_id().unwrap_or_default().to_owned(),
+            installer_kind: studio.installer.kind,
+            gpu_select: studio.gpu.select.clone(),
+            register: false,
+        },
+    };
+    let was_running = studio.vm.launched;
+    studio.pending_action = Some(Job::start(ActionKind::Restart));
+    studio.toasts.busy(
+        studio.locale.tr("act-restarting-vm"),
+        Some(studio.locale.tr("act-registering-launching")),
+    );
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || crate::restart_vm_sync(&job)).await {
+                Ok(result) => result,
+                Err(error) => Err(crate::VmRestartError {
+                    message: format!("restart task failed: {error}"),
+                    was_running,
+                    stopped: false,
+                    suspended: false,
+                }),
+            }
+        },
+        Message::VmRestarted,
+    )
+}
+
+/// Applies a finished restart: success marks the VM running like a plain
+/// start; a failure that already stopped the VM (or a VM that never ran)
+/// lands in the stopped state with the launch error, while a failed stop
+/// leaves the still-running VM untouched.
+fn on_vm_restarted(
+    studio: &mut Studio,
+    result: Result<crate::VmRestartOutcome, crate::VmRestartError>,
+) -> Task<Message> {
+    studio.toasts.clear_busy();
+    let toast = finish_action(studio, ActionKind::Restart, ActionResult::of(&result));
+    match result {
+        Ok(outcome) => {
+            studio
+                .toasts
+                .retitle(toast, studio.locale.tr("act-vm-started-title"), None);
+            let message = studio.locale.tr("act-vm-started-title");
+            vm_started_effects(studio, &outcome.config, &message)
+        }
+        Err(error) => {
+            if error.stopped || !error.was_running {
+                stop_bridge(studio);
+                studio.vm.mark_stopped();
+                studio.reset_vm_run_state();
+                studio.vm.launch_error = Some(error.message.clone());
+            }
+            studio.status = Notice::error(
+                studio
+                    .locale
+                    .tr_error("act-vm-did-not-start-status", error.message.clone()),
+            );
+            studio.toasts.retitle(
+                toast,
+                studio.locale.tr("act-vm-did-not-start"),
+                Some(error.message),
+            );
+            Task::none()
+        }
+    }
+}
+
+/// Deletes the stopped VM on a worker thread (registration and saved state
+/// always, the `vms/<name>` folder unless files are kept). The running and
+/// busy guards refuse before anything spawns; the bridge stops first so
+/// the guest cannot keep syncing into a folder that is about to vanish.
+fn on_delete_vm(studio: &mut Studio) -> Task<Message> {
+    if vm_is_running(studio) {
+        studio.vm.vm_confirm = None;
+        studio.status = Notice::error(studio.locale.tr("act-stop-vm-delete"));
+        return Task::none();
+    }
+    if studio.vm.deleting
+        || studio.snapshots.busy
+        || studio.suspend.busy
+        || studio
+            .pending_action
+            .as_ref()
+            .is_some_and(|job| matches!(job.kind, ActionKind::Launch | ActionKind::Restart))
+    {
+        studio.vm.vm_confirm = None;
+        return Task::none();
+    }
+    stop_bridge(studio);
+    studio.vm.vm_confirm = None;
+    studio.vm.deleting = true;
+    studio
+        .toasts
+        .busy(studio.locale.tr("act-deleting-vm"), None);
+    let root = studio.portable_root.clone();
+    let name = studio.vm_name.clone();
+    let engine = crate::catalog::recorded_engine_id(&studio.portable_root, &studio.vm_name);
+    let keep_files = studio.vm.delete_keep_files;
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || {
+                crate::delete_vm_sync(&root, &name, engine.as_deref(), keep_files)
+            })
+            .await
+            {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => Err(format!("delete task failed: {error}")),
+            }
+        },
+        Message::VmDeleted,
+    )
+}
+
+/// Applies a finished deletion: on success the run state resets either
+/// way; a full deletion also sends the launcher back through setup (there
+/// is no VM left to show), while a keep-files deletion stays on the
+/// dashboard and reloads the snapshot list.
+fn on_vm_deleted(
+    studio: &mut Studio,
+    result: Result<crate::VmDeleteOutcome, String>,
+) -> Task<Message> {
+    studio.vm.vm_confirm = None;
+    studio.vm.deleting = false;
+    studio.toasts.clear_busy();
+    match result {
+        Ok(outcome) => {
+            let text = studio.locale.tr("act-vm-deleted-log");
+            studio.status = Notice::success(text.clone());
+            studio.push_log(text);
+            apply_vm_deleted(studio, outcome.keep_files)
+        }
+        Err(error) => {
+            let text = studio.locale.tr_args(
+                "act-delete-vm-failed",
+                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error))]),
+            );
+            studio.status = Notice::error(text.clone());
+            studio.push_log(text);
+            Task::none()
+        }
+    }
+}
+
+/// Resets every piece of state that described the deleted VM. Shared by
+/// the dashboard's own deletion and a CLI deletion reconciled over the
+/// pipe (`PipeVmEvent` 1/2).
+fn apply_vm_deleted(studio: &mut Studio, keep_files: bool) -> Task<Message> {
+    stop_bridge(studio);
+    studio.vm.mark_stopped();
+    studio.reset_vm_run_state();
+    studio.vm.launch_error = None;
+    studio.suspend.info = None;
+    studio.snapshots.list = Load::Idle;
+    studio.preview.frame = None;
+    if keep_files {
+        list_snapshots_task(studio)
+    } else {
+        studio.vm_config = None;
+        studio.installer.state = crate::InstallerState::Idle;
+        studio.form.vm_created = false;
+        rerun_setup(studio)
+    }
+}
+
+/// Reconciles a VM lifecycle operation that finished over the pipe: a
+/// deletion applies the same reset as the dashboard's own, a restart
+/// adopts the new boot the way the tick adoption does (real start time
+/// from the pidfile, guest-window cache dropped for the new process).
+fn on_pipe_vm_event(studio: &mut Studio, event: u8) -> Task<Message> {
+    match event {
+        1 => apply_vm_deleted(studio, false),
+        2 => apply_vm_deleted(studio, true),
+        3 => {
+            let ctl_dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
+            studio.vm.launched = true;
+            studio.vm.started_at = Some(
+                crate::adopted_vm_started_at(&ctl_dir).unwrap_or_else(std::time::Instant::now),
+            );
+            studio.vm.liveness_misses = 0;
+            studio.vm.launch_error = None;
+            studio.suspend.info = None;
+            studio.vm.clear_guest_window_state();
+            studio.push_log(studio.locale.tr("act-vm-adopted-log"));
+            start_bridge(studio)
+        }
+        _ => Task::none(),
+    }
 }
 
 /// `reims-ctl show` on a worker thread.
@@ -450,7 +692,7 @@ fn on_vm_command_done(
             if kind == CtlReplyKind::Status {
                 studio.vm.status = Some(reply.clone());
             }
-            if kind == CtlReplyKind::Stop {
+            if matches!(kind, CtlReplyKind::Stop | CtlReplyKind::ForceStop) {
                 stop_bridge(studio);
                 studio.vm.mark_stopped();
                 // The last frame stays visible; a QMP error from the shutdown

@@ -17,7 +17,7 @@ pub(crate) use ui_state::{
 };
 pub(crate) use vm_state::{
     EngineInstallState, InstallerUiState, PreviewState, SnapshotConfirm, SnapshotUiState,
-    SuspendUiState, VmFormState, VmRuntimeState,
+    SuspendUiState, VmConfirm, VmFormState, VmRuntimeState,
 };
 
 use crate::HelpEntry;

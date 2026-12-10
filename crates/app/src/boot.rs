@@ -283,7 +283,12 @@ pub(crate) fn boot() -> (Studio, Task<Message>) {
     // functional everywhere, so it is logged (like the catalog failure
     // in `boot_from`) instead of shown as a status notice.
     let pipe_root = studio.portable_root.clone();
-    if !pipe_server::serve(pipe_root, studio.tray.pipe_focus.clone()) {
+    if !pipe_server::serve(
+        pipe_root,
+        studio.tray.pipe_focus.clone(),
+        studio.tray.pipe_op_inflight.clone(),
+        studio.tray.pipe_vm_event.clone(),
+    ) {
         studio.push_log(studio.locale.tr("act-boot-pipe-unavailable-log"));
     }
     // Host checks run on every launch, off the UI thread. The window opens
@@ -528,6 +533,7 @@ pub(crate) fn boot_from(
             macos_version: String::from("26.4"),
             ram: DEFAULT_RAM_MIB.to_string(),
             vcpus: String::from("4"),
+            disk_size_gib: String::from("128"),
             resolution: String::from("1920x1080"),
             bridge_port: settings.bridge_port.to_string(),
             qmp_port: settings.qmp_port.to_string(),
@@ -563,6 +569,9 @@ pub(crate) fn boot_from(
             window_next_probe_tick: 0,
             #[cfg(test)]
             liveness_override: None,
+            vm_confirm: None,
+            delete_keep_files: false,
+            deleting: false,
         },
         snapshots: SnapshotUiState {
             list: Load::Idle,
@@ -696,6 +705,8 @@ pub(crate) fn boot_from(
             init_retry_ticks: 0,
             tray_watcher_absent_logged: false,
             pipe_focus: Arc::new(AtomicBool::new(false)),
+            pipe_op_inflight: Arc::new(AtomicBool::new(false)),
+            pipe_vm_event: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         },
     };
     // A newer subscribed build already in the boot cache is offered on

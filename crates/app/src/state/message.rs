@@ -187,6 +187,29 @@ pub(crate) enum Message {
     RestartHost,
     /// Gracefully stop the VM through QMP (reims-ctl stop).
     StopVm,
+    /// Stop the running VM and start it again.
+    RestartVm,
+    /// Ask to confirm force-stopping the running VM.
+    AskForceStopVm,
+    /// Force-stop the VM (reims-ctl stop --force) after confirmation.
+    ConfirmForceStopVm,
+    /// Ask to confirm deleting the VM.
+    AskDeleteVm,
+    /// Delete the VM after confirmation.
+    ConfirmDeleteVm,
+    /// Dismiss the VM restart/force-stop/delete confirmation dialog.
+    CancelVmConfirm,
+    /// Keep the VM's files when deleting it.
+    ToggleDeleteKeepFiles(bool),
+    /// Result of a VM restart on a background task. The error stays typed:
+    /// `stopped` tells a stop failure (VM still running) from a start
+    /// failure after a successful stop (VM now off).
+    VmRestarted(Result<crate::VmRestartOutcome, crate::VmRestartError>),
+    /// Result of a VM deletion on a background task.
+    VmDeleted(Result<crate::VmDeleteOutcome, String>),
+    /// A VM lifecycle operation finished over the pipe (CLI): 1 = deleted
+    /// (full), 2 = deleted keeping files, 3 = restarted.
+    PipeVmEvent(u8),
     /// Ask QMP for the VM's current state (reims-ctl status).
     VmStatus,
     /// Result of a QMP screen dump for the live preview.

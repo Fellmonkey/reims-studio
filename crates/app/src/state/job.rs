@@ -119,6 +119,8 @@ pub(crate) enum ActionKind {
     Vm,
     /// Emulator launch.
     Launch,
+    /// VM restart (stop then start).
+    Restart,
 }
 
 impl ActionKind {
@@ -130,6 +132,7 @@ impl ActionKind {
             Self::Install => "action-kind-install",
             Self::Vm => "action-kind-vm",
             Self::Launch => "action-kind-launch",
+            Self::Restart => "action-kind-restart",
         };
         tr.format(key)
     }

@@ -38,6 +38,8 @@ use socket::{parse_user_id, qmp_runtime_dir_in, qmp_socket_made_at};
 pub(crate) enum CtlReplyKind {
     /// `reims-ctl stop`.
     Stop,
+    /// `reims-ctl stop --force`.
+    ForceStop,
     /// `reims-ctl show`.
     Status,
     /// `reims-ctl create --ipsw` for an arm64 guest.
@@ -49,6 +51,7 @@ impl CtlReplyKind {
     pub(crate) fn label(self, tr: &crate::i18n::Translator) -> String {
         let key = match self {
             Self::Stop => "ctl-label-stop",
+            Self::ForceStop => "ctl-label-force-stop",
             Self::Status => "ctl-label-status",
             Self::ArmCreate => "ctl-label-arm",
         };
@@ -60,6 +63,7 @@ impl CtlReplyKind {
     pub(crate) fn success_label(self, tr: &crate::i18n::Translator) -> String {
         let key = match self {
             Self::Stop => "ctl-success-stop",
+            Self::ForceStop => "ctl-success-force-stop",
             Self::Status => "ctl-success-status",
             Self::ArmCreate => "ctl-success-arm",
         };
@@ -470,7 +474,7 @@ impl CtlClient {
         }
         let _ = child.kill();
         let output = child.wait_with_output().ok();
-        if reims_platform::qemu_process_is_alive(pid) {
+        if !wait_qemu_dead(pid, Duration::from_secs(5)) {
             return Err(AppError::Ctl(String::from(
                 "VM did not stop after graceful shutdown and QMP quit",
             )));
@@ -490,8 +494,66 @@ impl CtlClient {
         }
     }
 
+    /// Powers a VM off at once: `reims-ctl stop --force`, QMP `quit` as
+    /// fallback.
+    ///
+    /// Unlike [`Self::stop`] this never waits for the guest's ACPI shutdown:
+    /// the tool powers QEMU off immediately. A VM whose pidfile is missing
+    /// or names a dead process is already off, so this succeeds without
+    /// spawning anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when QEMU is still alive after the forced stop
+    /// and the QMP `quit` fallback.
+    pub(crate) fn stop_force(&self, name: &str) -> AppResult<String> {
+        /// How long the forced power-off gets to take QEMU down.
+        const FORCE_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+        let Some(pid) = self.qemu_pid(name) else {
+            return Ok(String::from("VM stopped"));
+        };
+        if !reims_platform::qemu_process_is_alive(pid) {
+            return Ok(String::from("VM stopped"));
+        }
+        self.ensure_bin()?;
+        let mut child = self
+            .command()
+            .args(["stop", name, "--force"])
+            .spawn()
+            .map_err(|error| AppError::Ctl(format!("cannot force-stop VM: {error}")))?;
+        if !wait_qemu_dead(pid, FORCE_STOP_TIMEOUT) {
+            self.qmp_quit(name);
+            let _ = wait_qemu_dead(pid, Duration::from_secs(5));
+        }
+        // Reap the stop child with a bound, as in `stop`.
+        let reap_deadline = Instant::now() + Duration::from_secs(15);
+        while child.try_wait().ok().flatten().is_none() && Instant::now() < reap_deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let output = child.wait_with_output().ok();
+        if reims_platform::qemu_process_is_alive(pid) {
+            return Err(AppError::Ctl(String::from(
+                "VM did not stop after force stop and QMP quit",
+            )));
+        }
+        match output {
+            Some(output) if output.status.success() => Ok(stdout(&output)),
+            Some(output) => {
+                let text = combined(&output);
+                let text = text.trim();
+                if text.is_empty() {
+                    Ok(String::from("VM stopped"))
+                } else {
+                    Ok(text.to_owned())
+                }
+            }
+            None => Ok(String::from("VM stopped")),
+        }
+    }
+
     /// Pid of the VM's QEMU process from reims-ctl's pidfile, when present.
-    fn qemu_pid(&self, name: &str) -> Option<u32> {
+    pub(crate) fn qemu_pid(&self, name: &str) -> Option<u32> {
         std::fs::read_to_string(ctl_vm_dir(&self.root, name).join("qemu.pid"))
             .ok()?
             .trim()
@@ -523,6 +585,44 @@ impl CtlClient {
         } else {
             Err(AppError::Ctl(stderr(&output)))
         }
+    }
+
+    /// Deletes a VM through `reims-ctl delete`, keeping its directory when
+    /// `keep_files` is set (`--keep-files`).
+    ///
+    /// With `keep_files` the tool must advertise `--keep-files` in its
+    /// `delete --help` text; when it does not, this refuses before spawning
+    /// anything, so a caller can rely on the refusal happening before any
+    /// mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Ctl`] when the bundle has no `reims-ctl`, when
+    /// `keep_files` was asked for on a tool without `--keep-files`, or when
+    /// the tool fails.
+    pub(crate) fn delete(&self, name: &str, keep_files: bool) -> AppResult<String> {
+        self.ensure_bin()?;
+        if keep_files && !self.delete_keep_files_supported() {
+            return Err(AppError::Ctl(String::from(
+                "this engine's reims-ctl has no --keep-files for delete; \
+                 update the engine or delete without --keep-files",
+            )));
+        }
+        let args = delete_args(name, keep_files);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.run(&refs)
+    }
+
+    /// Whether the installed bundle's `reims-ctl` advertises `--keep-files`
+    /// in `delete --help`: one probe of the same shape
+    /// [`Self::create_help_text`] uses for `create` flags.
+    pub(crate) fn delete_keep_files_supported(&self) -> bool {
+        if self.ensure_bin().is_err() {
+            return false;
+        }
+        let output = self.output(&["delete", "--help"]);
+        let text = output.map_or_else(|_| String::new(), |output| combined(&output));
+        delete_help_supports_keep_files(&text)
     }
 
     /// Replaces the VM's extra QEMU arguments (`reims-ctl set --extra-args`).
@@ -815,6 +915,40 @@ impl CtlClient {
                 stderr(&output)
             )))
         }
+    }
+}
+
+/// The pure `reims-ctl delete` argv for one VM: always non-interactive
+/// (`-y`), with `--keep-files` inserted only when the kept directory was
+/// asked for. Pinned field-by-field by the unit tests below, as
+/// [`plan_registration`] pins `create`.
+pub(crate) fn delete_args(name: &str, keep_files: bool) -> Vec<String> {
+    let mut args = vec![String::from("delete"), name.to_owned()];
+    if keep_files {
+        args.push(String::from("--keep-files"));
+    }
+    args.push(String::from("-y"));
+    args
+}
+
+/// Whether a `delete --help` text advertises `--keep-files` — the same
+/// substring logic [`flag_support`] uses for the `create` flags.
+fn delete_help_supports_keep_files(help_text: &str) -> bool {
+    help_text.contains("--keep-files")
+}
+
+/// Waits until QEMU process `pid` is gone, bounded by `timeout`; returns
+/// whether it died within the bound. An already-dead pid answers at once.
+pub(crate) fn wait_qemu_dead(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !reims_platform::qemu_process_is_alive(pid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -2568,5 +2702,40 @@ mod tests {
                 "rotated file outside the retention window: {name}"
             );
         }
+    }
+
+    #[test]
+    fn delete_args_adds_keep_files_only_when_asked() {
+        use super::delete_args;
+        assert_eq!(delete_args("vm1", false), ["delete", "vm1", "-y"]);
+        assert_eq!(
+            delete_args("vm1", true),
+            ["delete", "vm1", "--keep-files", "-y"]
+        );
+    }
+
+    #[test]
+    fn delete_help_probe_reads_the_keep_files_flag() {
+        use super::delete_help_supports_keep_files;
+        assert!(delete_help_supports_keep_files(
+            "Usage: delete [OPTIONS] <NAME>\n      --keep-files  Leave the VM's directory where it is\n"
+        ));
+        assert!(!delete_help_supports_keep_files(
+            "Usage: delete [OPTIONS] <NAME>\n  -y, --yes  Do not ask\n"
+        ));
+        assert!(!delete_help_supports_keep_files(""));
+    }
+
+    /// A VM with no pidfile is already stopped: force-stop succeeds without
+    /// spawning the tool (no real QEMU in unit tests).
+    #[test]
+    fn force_stop_on_a_stopped_vm_is_already_done() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let client = CtlClient::at(directory.path(), "win64-master-test");
+        assert!(client.stop_force("vm1").is_ok());
+        assert!(super::wait_qemu_dead(
+            u32::MAX - 1,
+            std::time::Duration::ZERO
+        ));
     }
 }

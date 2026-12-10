@@ -30,14 +30,12 @@ mod migrate;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-use format::{
-    clear_pending, meta_path, pending_path, read_pending, seal_suspend, state_path, write_pending,
-};
 pub(crate) use format::{
-    format_unix_label, has_suspend_state, read_suspend_info, remove_suspend_state, suspend_files,
-    validate_suspend,
+    clear_pending, format_unix_label, has_suspend_state, read_suspend_info, remove_suspend_state,
+    suspend_files, validate_suspend,
 };
+#[cfg(test)]
+use format::{meta_path, pending_path, read_pending, seal_suspend, state_path, write_pending};
 pub(crate) use media::attached_files;
 #[cfg(test)]
 use media::{media_path_is_absolute, parse_attached_files};

@@ -1,5 +1,7 @@
 use crate::catalog::recorded_engine_id;
-use crate::vm::{adopted_vm_started_at, provision_vm, read_extra_args, with_share_path};
+use crate::vm::{
+    adopted_vm_started_at, disk_create_args, provision_vm, read_extra_args, with_share_path,
+};
 use reims_core::prelude::VmConfig;
 
 #[test]
@@ -51,6 +53,44 @@ fn reprovisioning_preserves_existing_disk_and_firmware_vars() {
     assert!(
         root.join("vms").join("freshvm").join("disk.qcow2").exists(),
         "a fresh VM still gets a system disk"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn disk_create_args_spell_the_configured_size() {
+    assert_eq!(
+        disk_create_args(std::path::Path::new("disk.qcow2"), 64),
+        vec![
+            String::from("create"),
+            String::from("-f"),
+            String::from("qcow2"),
+            String::from("disk.qcow2"),
+            String::from("64G"),
+        ]
+    );
+}
+
+#[test]
+fn existing_disk_is_not_recreated_at_a_smaller_configured_size() {
+    let root = std::env::temp_dir().join(format!("reims-provision-keep64-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let firmware = root.join("engines").join("win64-test-1").join("firmware");
+    std::fs::create_dir_all(&firmware).expect("firmware dir");
+    std::fs::write(firmware.join("OpenCore.qcow2"), b"new-opencore").expect("opencore");
+    std::fs::write(firmware.join("OVMF_VARS.fd"), b"bundle-vars").expect("vars");
+    let vm_dir = root.join("vms").join("testvm");
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    std::fs::write(vm_dir.join("disk.qcow2"), b"installed-system").expect("disk");
+
+    let mut config = VmConfig::new("testvm");
+    config.disk_size_gib = 64;
+    provision_vm(&root, "win64-test-1", &config, crate::i18n::Locale::ENGLISH).expect("provision");
+
+    assert_eq!(
+        std::fs::read(vm_dir.join("disk.qcow2")).expect("disk"),
+        b"installed-system",
+        "an existing disk is never recreated, whatever size is configured"
     );
     let _ = std::fs::remove_dir_all(&root);
 }

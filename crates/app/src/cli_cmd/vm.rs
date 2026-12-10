@@ -6,7 +6,7 @@ use reims_core::prelude::{EngineManifest, load_toml};
 use reims_engine_mgr::{engine_dir, vm_dir};
 use serde_json::{Value, json};
 
-use super::{CmdOutcome, resolve_engine, settings, vm_config};
+use super::{CmdOutcome, Flags, resolve_engine, settings, vm_config};
 
 /// Pid from the pidfile plus process-creation uptime, when QEMU lives.
 fn live_pid(root: &Path) -> Option<(u32, Option<u64>)> {
@@ -105,7 +105,10 @@ pub(super) fn vm_start_outcome(root: &Path) -> CmdOutcome {
     }
 }
 
-pub(super) fn vm_stop_outcome(root: &Path) -> CmdOutcome {
+pub(super) fn vm_stop_outcome(root: &Path, force: bool) -> CmdOutcome {
+    if force {
+        return vm_force_stop_outcome(root);
+    }
     let client = match ctl_client(root) {
         Ok(client) => client,
         Err(error) => return CmdOutcome::fail(error),
@@ -113,6 +116,145 @@ pub(super) fn vm_stop_outcome(root: &Path) -> CmdOutcome {
     match client.stop(reims_engine_mgr::DEFAULT_VM) {
         Ok(_) => CmdOutcome::ok(json!({ "stopped": true }), String::from("VM stopped.")),
         Err(error) => CmdOutcome::fail(format!("{error}")),
+    }
+}
+
+/// `vm force-stop` (and `vm stop --force`): power off at once, no graceful
+/// ACPI wait. A suspended VM has no process to force off, and a stopped VM
+/// nothing to stop — both refuse with their reason in the fail data.
+pub(super) fn vm_force_stop_outcome(root: &Path) -> CmdOutcome {
+    let name = reims_engine_mgr::DEFAULT_VM;
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, name);
+    let suspended = live_pid(root).is_none() && crate::suspend::has_suspend_state(&ctl_dir);
+    if suspended {
+        let message = String::from(
+            "VM is suspended; force-stop needs a running VM (resume it first, or discard the snapshot)",
+        );
+        return CmdOutcome::fail_with(
+            json!({ "error": message, "suspended": true, "stopped": false }),
+            message,
+        );
+    }
+    if live_pid(root).is_none() {
+        let message = String::from("VM is not running");
+        return CmdOutcome::fail_with(json!({ "error": message, "stopped": false }), message);
+    }
+    let client = match ctl_client(root) {
+        Ok(client) => client,
+        Err(error) => return CmdOutcome::fail(error),
+    };
+    match client.stop_force(name) {
+        Ok(_) => CmdOutcome::ok(
+            json!({ "stopped": true, "forced": true }),
+            String::from("VM force-stopped."),
+        ),
+        Err(error) => CmdOutcome::fail(format!("{error}")),
+    }
+}
+
+/// `vm restart`: stop the running VM (when running), then start it again.
+/// A start failure after a successful stop reports `stopped: true` so a
+/// caller can tell "still running, untouched" from "now off".
+pub(super) fn vm_restart_outcome(root: &Path) -> CmdOutcome {
+    let settings = match settings(root) {
+        Ok(settings) => settings,
+        Err(error) => return CmdOutcome::fail(error),
+    };
+    let Some(engine_id) = resolve_engine(root, settings.channel) else {
+        return CmdOutcome::fail("no engine selected: open the GUI once or install an engine");
+    };
+    let job = crate::VmRestartJob {
+        start: crate::VmStartJob {
+            root: root.to_path_buf(),
+            name: String::from(reims_engine_mgr::DEFAULT_VM),
+            engine_id,
+            installer_kind: crate::InstallerKind::Online,
+            gpu_select: settings.gpu_select.clone(),
+            register: false,
+        },
+    };
+    match crate::restart_vm_sync(&job) {
+        Ok(outcome) => CmdOutcome::ok(
+            json!({
+                "restarted": true,
+                "was_running": outcome.was_running,
+                "stopped": outcome.stopped,
+                "started": true,
+            }),
+            if outcome.was_running {
+                String::from("VM restarted.")
+            } else {
+                String::from("VM started.")
+            },
+        ),
+        Err(error) => CmdOutcome::fail_with(
+            json!({
+                "error": error.message,
+                "restarted": false,
+                "was_running": error.was_running,
+                "stopped": error.stopped,
+                "started": false,
+                "suspended": error.suspended,
+            }),
+            error.message,
+        ),
+    }
+}
+
+/// `vm delete`: drop the VM's registration and (unless `--keep-files`) its
+/// `vms/<name>` folder. Destructive, so it needs `--yes` before anything
+/// is touched; the engine is optional — without one the manual cleanup
+/// alone runs.
+pub(super) fn vm_delete_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
+    if !flags.yes {
+        return CmdOutcome::usage("vm delete is destructive; pass --yes to confirm");
+    }
+    let settings = match settings(root) {
+        Ok(settings) => settings,
+        Err(error) => return CmdOutcome::fail(error),
+    };
+    let engine_id = resolve_engine(root, settings.channel);
+    let name = reims_engine_mgr::DEFAULT_VM;
+    match crate::delete_vm_sync(root, name, engine_id.as_deref(), flags.keep_files) {
+        Ok(outcome) => {
+            let human = if outcome.existed {
+                if outcome.keep_files {
+                    format!("VM {name} deleted; its files were kept.")
+                } else {
+                    format!("VM {name} deleted.")
+                }
+            } else {
+                format!("No VM named {name} to delete.")
+            };
+            CmdOutcome::ok(
+                json!({
+                    "deleted": true,
+                    "existed": outcome.existed,
+                    "keep_files": outcome.keep_files,
+                    "name": outcome.name,
+                    "registration_removed": outcome.registration_removed,
+                    "vm_dir_removed": outcome.vm_dir_removed,
+                    "suspend_discarded": outcome.suspend_discarded,
+                }),
+                human,
+            )
+        }
+        Err(crate::VmDeleteError::Running) => {
+            let message = String::from("VM is running; stop it before deleting");
+            CmdOutcome::fail_with(
+                json!({
+                    "error": message,
+                    "deleted": false,
+                    "running": true,
+                    "name": name,
+                }),
+                message,
+            )
+        }
+        Err(crate::VmDeleteError::Failed(message)) => CmdOutcome::fail_with(
+            json!({ "error": message, "deleted": false, "name": name }),
+            message,
+        ),
     }
 }
 

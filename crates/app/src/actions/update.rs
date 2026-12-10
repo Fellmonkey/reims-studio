@@ -172,6 +172,16 @@ fn domain(message: &Message) -> Domain {
         | Message::ConfirmInstallerBoot
         | Message::CancelStartConfirm
         | Message::StopVm
+        | Message::RestartVm
+        | Message::AskForceStopVm
+        | Message::ConfirmForceStopVm
+        | Message::AskDeleteVm
+        | Message::ConfirmDeleteVm
+        | Message::CancelVmConfirm
+        | Message::ToggleDeleteKeepFiles(_)
+        | Message::VmRestarted(_)
+        | Message::VmDeleted(_)
+        | Message::PipeVmEvent(_)
         | Message::VmStatus
         | Message::SnapshotVm
         | Message::ListSnapshots

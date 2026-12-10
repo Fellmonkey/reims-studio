@@ -7,6 +7,7 @@
 
 use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use reims_core::prelude::VmConfig;
@@ -102,6 +103,33 @@ fn a_single_missed_probe_does_not_flip_the_badge() {
     let actions = dashboard::actions(&studio);
     assert!(actions.start && actions.snapshot);
     assert!(!actions.stop && !actions.status);
+}
+
+#[test]
+fn lifecycle_work_explains_a_missing_pid_and_suppresses_the_miss() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = dashboard_studio(directory.path());
+    start_vm(&mut studio);
+    studio.vm.liveness_override = Some(false);
+
+    // Our own restart in flight: QEMU is briefly gone between stop and
+    // start, which must not count as liveness misses.
+    studio.pending_action = Some(crate::state::Job::start(crate::ActionKind::Restart));
+    tick(&mut studio, 16);
+    assert!(studio.vm.launched, "pending restart must suppress misses");
+    assert_eq!(studio.vm.liveness_misses, 0);
+
+    // A pipe (CLI) lifecycle operation in flight explains it the same way.
+    studio.pending_action = None;
+    studio.tray.pipe_op_inflight.store(true, Ordering::Relaxed);
+    tick(&mut studio, 16);
+    assert!(studio.vm.launched, "pipe_op_inflight must suppress misses");
+    assert_eq!(studio.vm.liveness_misses, 0);
+
+    // Once nothing is in flight, the dead pid is a real stop again.
+    studio.tray.pipe_op_inflight.store(false, Ordering::Relaxed);
+    tick(&mut studio, 16);
+    assert!(!studio.vm.launched);
 }
 
 #[test]

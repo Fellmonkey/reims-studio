@@ -29,11 +29,21 @@ use std::sync::OnceLock;
 
 use crate::{Message, Studio};
 
+/// Which VM lifecycle command a tray item drives: the one action that
+/// matters for the current VM state, or the always-present Restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayVmKind {
+    /// The state-dependent primary action (Start/Stop/Suspend/Resume).
+    Primary,
+    /// Restart the running VM.
+    Restart,
+}
+
 /// One entry of the tray context menu, in display order.
 #[derive(Debug, Clone)]
 #[allow(
     clippy::large_enum_variant,
-    reason = "the menu holds four items; the VM message payload is the point"
+    reason = "the menu holds five items; the VM message payload is the point"
 )]
 pub(crate) enum TrayItem {
     /// Show/focus the launcher window.
@@ -41,8 +51,11 @@ pub(crate) enum TrayItem {
         /// Menu label, in the locale active when the model was built.
         label: String,
     },
-    /// The single VM lifecycle action for the current VM state.
+    /// A VM lifecycle action: the primary one for the current VM state,
+    /// plus Restart while the VM runs.
     VmAction {
+        /// Which VM command this item drives.
+        kind: TrayVmKind,
         /// Menu label, e.g. `Start VM`, in the active locale.
         label: String,
         /// Whether the action may run now (a suspend/resume migration in
@@ -66,10 +79,10 @@ pub(crate) enum TrayItem {
 pub(crate) enum TrayEvent {
     /// Open/focus the window (menu item, icon click or double-click).
     Open,
-    /// The VM action item was activated; its concrete message is derived
+    /// A VM action item was activated; its concrete message is derived
     /// from the current model at poll time, so a click can never replay a
     /// stale action after the VM state changed.
-    VmAction,
+    VmAction(TrayVmKind),
     /// Quit the launcher for real.
     Quit,
 }
@@ -82,8 +95,10 @@ pub(crate) enum TrayEvent {
 /// disables the action.
 pub(crate) fn tray_menu_model(studio: &Studio) -> Vec<TrayItem> {
     let tr = &studio.locale;
+    let primary = TrayVmKind::Primary;
     let vm_action = if studio.suspend.info.is_some() {
         TrayItem::VmAction {
+            kind: primary,
             label: tr.tr("act-resume-vm"),
             enabled: !studio.suspend.busy,
             message: Message::ResumeVm,
@@ -91,12 +106,14 @@ pub(crate) fn tray_menu_model(studio: &Studio) -> Vec<TrayItem> {
     } else if studio.vm.launched {
         if studio.suspend.supported {
             TrayItem::VmAction {
+                kind: primary,
                 label: tr.tr("act-suspend-vm"),
                 enabled: !studio.suspend.busy,
                 message: Message::SuspendVm,
             }
         } else {
             TrayItem::VmAction {
+                kind: primary,
                 label: tr.tr("act-stop-vm"),
                 enabled: !studio.suspend.busy,
                 message: Message::StopVm,
@@ -104,16 +121,34 @@ pub(crate) fn tray_menu_model(studio: &Studio) -> Vec<TrayItem> {
         }
     } else {
         TrayItem::VmAction {
+            kind: primary,
             label: tr.tr("act-start-vm"),
             enabled: !studio.suspend.busy,
             message: Message::StartVm,
         }
+    };
+    // Restart sits between the primary action and the separator; it needs
+    // a running VM and no lifecycle work already in flight.
+    let lifecycle_busy = studio.suspend.busy
+        || studio.vm.deleting
+        || studio.pending_action.as_ref().is_some_and(|job| {
+            matches!(
+                job.kind,
+                crate::ActionKind::Launch | crate::ActionKind::Restart
+            )
+        });
+    let restart_action = TrayItem::VmAction {
+        kind: TrayVmKind::Restart,
+        label: tr.tr("act-restart-vm"),
+        enabled: studio.vm.launched && !lifecycle_busy,
+        message: Message::RestartVm,
     };
     vec![
         TrayItem::Open {
             label: tr.tr("tray-open"),
         },
         vm_action,
+        restart_action,
         TrayItem::Separator,
         TrayItem::Quit {
             label: tr.tr("tray-quit"),
@@ -132,8 +167,16 @@ pub(crate) fn tray_menu_signature(items: &[TrayItem]) -> String {
                 signature.push_str(label);
                 signature.push('\n');
             }
-            TrayItem::VmAction { label, enabled, .. } => {
-                signature.push_str("vm:");
+            TrayItem::VmAction {
+                kind,
+                label,
+                enabled,
+                ..
+            } => {
+                signature.push_str(match kind {
+                    TrayVmKind::Primary => "vm:",
+                    TrayVmKind::Restart => "restart:",
+                });
                 signature.push_str(label);
                 signature.push_str(if *enabled { ":on\n" } else { ":off\n" });
             }
@@ -154,16 +197,19 @@ pub(crate) fn message_for_tray_event(studio: &Studio, event: TrayEvent) -> Optio
     match event {
         TrayEvent::Open => Some(Message::TrayOpen),
         TrayEvent::Quit => Some(Message::Exit),
-        TrayEvent::VmAction => tray_menu_model(studio)
-            .into_iter()
-            .find_map(|item| match item {
-                TrayItem::VmAction {
-                    enabled: true,
-                    message,
-                    ..
-                } => Some(message),
-                _ => None,
-            }),
+        TrayEvent::VmAction(kind) => {
+            tray_menu_model(studio)
+                .into_iter()
+                .find_map(|item| match item {
+                    TrayItem::VmAction {
+                        kind: item_kind,
+                        enabled: true,
+                        message,
+                        ..
+                    } if item_kind == kind => Some(message),
+                    _ => None,
+                })
+        }
     }
 }
 
@@ -300,12 +346,14 @@ mod platform {
 
     use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-    use super::{TRAY_ICON_SIZE, TrayEvent, TrayInit, TrayItem, tray_icon_rgba};
+    use super::{TRAY_ICON_SIZE, TrayEvent, TrayInit, TrayItem, TrayVmKind, tray_icon_rgba};
 
     /// Menu id of the Open item.
     const ID_OPEN: &str = "reims-tray-open";
     /// Menu id of the VM action item.
     const ID_VM: &str = "reims-tray-vm";
+    /// Menu id of the Restart item.
+    const ID_VM_RESTART: &str = "reims-tray-vm-restart";
     /// Menu id of the Quit item.
     const ID_QUIT: &str = "reims-tray-quit";
 
@@ -324,8 +372,17 @@ mod platform {
                 TrayItem::Open { label } => {
                     menu.append(&muda::MenuItem::with_id(ID_OPEN, label, true, None))
                 }
-                TrayItem::VmAction { label, enabled, .. } => {
-                    menu.append(&muda::MenuItem::with_id(ID_VM, label, *enabled, None))
+                TrayItem::VmAction {
+                    kind,
+                    label,
+                    enabled,
+                    ..
+                } => {
+                    let id = match kind {
+                        TrayVmKind::Primary => ID_VM,
+                        TrayVmKind::Restart => ID_VM_RESTART,
+                    };
+                    menu.append(&muda::MenuItem::with_id(id, label, *enabled, None))
                 }
                 TrayItem::Separator => menu.append(&muda::PredefinedMenuItem::separator()),
                 TrayItem::Quit { label } => {
@@ -420,7 +477,9 @@ mod platform {
             if id == ID_OPEN {
                 events.push(TrayEvent::Open);
             } else if id == ID_VM {
-                events.push(TrayEvent::VmAction);
+                events.push(TrayEvent::VmAction(TrayVmKind::Primary));
+            } else if id == ID_VM_RESTART {
+                events.push(TrayEvent::VmAction(TrayVmKind::Restart));
             } else if id == ID_QUIT {
                 events.push(TrayEvent::Quit);
             }
@@ -453,8 +512,8 @@ mod platform {
     use ksni::blocking::TrayMethods as _;
 
     use super::{
-        TRAY_ICON_SIZE, TrayEvent, TrayInit, TrayItem, parse_name_has_owner, tray_icon_rgba,
-        tray_init_outcome,
+        TRAY_ICON_SIZE, TrayEvent, TrayInit, TrayItem, TrayVmKind, parse_name_has_owner,
+        tray_icon_rgba, tray_init_outcome,
     };
 
     /// Live ksni state: the service handle plus the event receiver the
@@ -543,9 +602,12 @@ mod platform {
                 .iter()
                 .map(|item| match item {
                     TrayItem::Open { label } => self.standard(label, true, TrayEvent::Open),
-                    TrayItem::VmAction { label, enabled, .. } => {
-                        self.standard(label, *enabled, TrayEvent::VmAction)
-                    }
+                    TrayItem::VmAction {
+                        kind,
+                        label,
+                        enabled,
+                        ..
+                    } => self.standard(label, *enabled, TrayEvent::VmAction(*kind)),
                     TrayItem::Separator => ksni::MenuItem::Separator,
                     TrayItem::Quit { label } => self.standard(label, true, TrayEvent::Quit),
                 })
@@ -690,6 +752,7 @@ mod tests {
     use crate::tray::TrayEvent;
     use crate::tray::TrayInit;
     use crate::tray::TrayItem;
+    use crate::tray::TrayVmKind;
     use crate::tray::message_for_tray_event;
     use crate::tray::parse_name_has_owner;
     use crate::tray::tray_icon_rgba;
@@ -704,17 +767,39 @@ mod tests {
                 label,
                 enabled,
                 message,
+                ..
             }) => (label.clone(), *enabled, message),
             other => panic!("expected a VM action at index 1, got {other:?}"),
         }
     }
 
-    /// The fixed frame around the VM action: Open, action, separator, Quit.
+    /// The fixed frame around the VM actions: Open, primary action,
+    /// Restart, separator, Quit.
     fn assert_frame(items: &[TrayItem]) {
-        assert_eq!(items.len(), 4, "{items:?}");
+        assert_eq!(items.len(), 5, "{items:?}");
         assert!(matches!(items.first(), Some(TrayItem::Open { .. })));
-        assert!(matches!(items.get(2), Some(TrayItem::Separator)));
-        assert!(matches!(items.get(3), Some(TrayItem::Quit { .. })));
+        assert!(matches!(
+            items.get(2),
+            Some(TrayItem::VmAction {
+                kind: TrayVmKind::Restart,
+                ..
+            })
+        ));
+        assert!(matches!(items.get(3), Some(TrayItem::Separator)));
+        assert!(matches!(items.get(4), Some(TrayItem::Quit { .. })));
+    }
+
+    /// The Restart item of a model, with its label and enabled state.
+    fn restart_action(items: &[TrayItem]) -> (String, bool) {
+        match items.get(2) {
+            Some(TrayItem::VmAction {
+                kind: TrayVmKind::Restart,
+                label,
+                enabled,
+                ..
+            }) => (label.clone(), *enabled),
+            other => panic!("expected a Restart action at index 2, got {other:?}"),
+        }
     }
 
     #[test]
@@ -727,6 +812,29 @@ mod tests {
         assert_eq!(label, "Start VM");
         assert!(enabled);
         assert!(matches!(message, Message::StartVm));
+        // Restart needs a running VM.
+        assert_eq!(restart_action(&items), (String::from("Restart VM"), false));
+    }
+
+    #[test]
+    fn tray_menu_model_running_vm_offers_restart_next_to_the_primary_action() {
+        let (_directory, mut studio) = test_studio();
+        studio.locale.set_explicit(crate::i18n::Locale::ENGLISH);
+        studio.vm.launched = true;
+        let items = tray_menu_model(&studio);
+        assert_frame(&items);
+        assert_eq!(restart_action(&items), (String::from("Restart VM"), true));
+
+        // A lifecycle job in flight disables Restart (no double restart).
+        studio.pending_action = Some(crate::state::Job::start(crate::ActionKind::Restart));
+        let items = tray_menu_model(&studio);
+        assert_eq!(restart_action(&items), (String::from("Restart VM"), false));
+
+        // A deletion in flight disables it too.
+        studio.pending_action = None;
+        studio.vm.deleting = true;
+        let items = tray_menu_model(&studio);
+        assert_eq!(restart_action(&items), (String::from("Restart VM"), false));
     }
 
     #[test]
@@ -838,32 +946,38 @@ mod tests {
             Some(Message::Exit)
         ));
         assert!(matches!(
-            message_for_tray_event(&studio, TrayEvent::VmAction),
+            message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Primary)),
             Some(Message::StartVm)
         ));
 
         studio.vm.launched = true;
         assert!(matches!(
-            message_for_tray_event(&studio, TrayEvent::VmAction),
+            message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Primary)),
             Some(Message::StopVm)
+        ));
+        assert!(matches!(
+            message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Restart)),
+            Some(Message::RestartVm)
         ));
 
         studio.suspend.supported = true;
         assert!(matches!(
-            message_for_tray_event(&studio, TrayEvent::VmAction),
+            message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Primary)),
             Some(Message::SuspendVm)
         ));
 
         studio.suspend.info = Some(suspended_info(&studio));
         studio.vm.launched = false;
         assert!(matches!(
-            message_for_tray_event(&studio, TrayEvent::VmAction),
+            message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Primary)),
             Some(Message::ResumeVm)
         ));
 
         // A stale click while a migration runs maps to nothing.
         studio.suspend.busy = true;
-        assert!(message_for_tray_event(&studio, TrayEvent::VmAction).is_none());
+        assert!(
+            message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Primary)).is_none()
+        );
     }
 
     #[test]

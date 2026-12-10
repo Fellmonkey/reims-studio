@@ -61,11 +61,30 @@ pub(crate) struct Actions {
     pub resume: bool,
     /// A suspended VM's saved state can be discarded.
     pub discard: bool,
+    /// The running VM can be stopped and started again.
+    pub restart: bool,
+    /// The running VM can be powered off at once.
+    pub force_stop: bool,
+    /// The stopped VM can be deleted (a suspend snapshot does not block).
+    pub delete: bool,
 }
 
 /// Computes the enabled dashboard actions from the cached state.
 pub(crate) fn actions(studio: &Studio) -> Actions {
     let suspended = studio.suspend.info.is_some();
+    // Work already in flight: a launch/restart job, a deletion, or a
+    // snapshot/suspend migration. Restart and delete refuse to pile onto
+    // it; force-stop stays offered while launched (it is the escape hatch
+    // for a wedged guest).
+    let busy = studio.snapshots.busy
+        || studio.suspend.busy
+        || studio.vm.deleting
+        || studio.pending_action.as_ref().is_some_and(|job| {
+            matches!(
+                job.kind,
+                crate::ActionKind::Launch | crate::ActionKind::Restart
+            )
+        });
     Actions {
         start: !studio.vm.launched && !suspended,
         stop: studio.vm.launched,
@@ -82,6 +101,9 @@ pub(crate) fn actions(studio: &Studio) -> Actions {
             && !suspended,
         resume: suspended && !studio.vm.launched && !studio.suspend.busy,
         discard: suspended && !studio.vm.launched && !studio.suspend.busy,
+        restart: studio.vm.launched && !busy,
+        force_stop: studio.vm.launched,
+        delete: !studio.vm.launched && !busy,
     }
 }
 
@@ -273,6 +295,25 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         format::badge_for(&studio.installer.state, &studio.locale.translator);
     let enabled = actions(studio);
     let (state_text, state_tone) = state(studio, &tr.translator);
+    // Danger row under the action bar: deleting the VM is the one
+    // destructive machine operation, kept apart from the lifecycle buttons
+    // with its keep-files switch beside it.
+    let keep_switch: Ui<'a> = shadcn_iced::switch::switch(studio.vm.delete_keep_files)
+        .on_toggle(Message::ToggleDeleteKeepFiles)
+        .into();
+    let danger_row: Ui<'a> = row![
+        row![t::muted(theme, tr.tr("dash-keep-files")), keep_switch,]
+            .spacing(tokens::GAP_XS)
+            .align_y(iced::Alignment::Center),
+        t::destructive_enabled(
+            tr.tr("dash-delete-vm"),
+            enabled.delete.then_some(Message::AskDeleteVm),
+        ),
+    ]
+    .spacing(tokens::GAP_MD)
+    .align_y(iced::Alignment::Center)
+    .wrap()
+    ._boxed();
     let machine_card: Ui<'a> = t::card_headed(
         studio.locale.rtl(),
         tr.tr("dash-machine-eyebrow"),
@@ -421,6 +462,16 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     "pause",
                     enabled.suspend.then_some(Message::SuspendVm),
                 ),
+                t::secondary_icon(
+                    tr.tr("act-restart-vm"),
+                    "rotate-ccw",
+                    enabled.restart.then_some(Message::RestartVm),
+                ),
+                t::secondary_icon(
+                    tr.tr("act-force-stop-vm"),
+                    "octagon-alert",
+                    enabled.force_stop.then_some(Message::AskForceStopVm),
+                ),
                 t::icon_action(
                     "trash-2",
                     tr.tr("dash-tip-discard"),
@@ -445,6 +496,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_XS)
             .wrap(),
+            danger_row,
         ]
         .spacing(tokens::GAP_SM)
         ._boxed(),
@@ -521,6 +573,26 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 Message::ConfirmInstallerBoot,
             )
             .into();
+    }
+    if let Some(confirm) = &studio.vm.vm_confirm {
+        return match confirm {
+            crate::VmConfirm::Delete => shadcn_iced::alert_dialog::alert_dialog(base, true)
+                .title(tr.tr("dash-delete-vm-title"))
+                .description(tr.tr(if studio.vm.delete_keep_files {
+                    "dash-delete-vm-desc-keep"
+                } else {
+                    "dash-delete-vm-desc"
+                }))
+                .cancel(tr.tr("update-cancel"), Message::CancelVmConfirm)
+                .destructive_action(tr.tr("dash-delete-vm-action"), Message::ConfirmDeleteVm)
+                .into(),
+            crate::VmConfirm::ForceStop => shadcn_iced::alert_dialog::alert_dialog(base, true)
+                .title(tr.tr("dash-force-stop-title"))
+                .description(tr.tr("dash-force-stop-desc"))
+                .cancel(tr.tr("update-cancel"), Message::CancelVmConfirm)
+                .action(tr.tr("dash-force-stop-action"), Message::ConfirmForceStopVm)
+                .into(),
+        };
     }
     match &studio.snapshots.confirm {
         Some(crate::SnapshotConfirm::Restore(name)) => {

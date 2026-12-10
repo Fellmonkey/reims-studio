@@ -49,6 +49,34 @@ All notable changes to Reims Studio are recorded here. The format follows
   the same resolution for now — per-display resolutions are not yet offered —
   and Safe Mode (VMware SVGA) stays single-display. Plugging displays in or
   out while the VM runs is not part of this change.
+- `vm delete`, `vm restart` and force-stop on the headless CLI: `vm restart`
+  stops the running VM gracefully (ACPI grace, then QMP quit) and starts it
+  again, refusing a suspended VM instead of booting over its saved state;
+  `vm force-stop` (or `vm stop --force`) powers the VM off at once through
+  `reims-ctl stop --force`, with the same QMP quit fallback; `vm delete`
+  (needs `--yes`, `--keep-files` leaves `vms/<name>` in place) drops the
+  `reims-ctl` registration and removes the VM folders, refusing while the
+  VM runs. A restart that stops the VM but fails to start it again reports
+  `stopped: true`, and a CLI-driven delete/restart over the single-instance
+  pipe records an event flag for the GUI (consumption follows in a later
+  step).
+- The same three operations in the GUI: the dashboard gains Restart and
+  Force stop next to Suspend (force-stop behind a confirmation dialog) and
+  a danger row with a Keep disk files switch and a Delete VM button, also
+  confirmed — a full delete returns the launcher to setup, while keeping
+  the files stays on the dashboard. The tray menu gains Restart while the
+  VM runs, and a delete/restart done from the CLI while the launcher is
+  open is reconciled on the next tick (the run state resets, or the new
+  boot is adopted with its real start time) instead of leaving stale
+  badges behind.
+- Configurable system disk size at VM creation: the Configure step now offers
+  a disk slider (32 GiB to the portable volume's free space, capped at
+  4096 GiB) alongside RAM and vCPUs, defaulting to 128 GiB and accepted in
+  `vm.toml` over 32..=16384 GiB. The choice is stored in `disk_size_gib`
+  (absent at the default, so older `vm.toml` files read as 128 GiB) and sizes
+  the thin qcow2 created for a fresh VM; picking more than the free space
+  shown only warns, since the thin disk grows on demand. Resizing an
+  existing disk is not part of this change.
 
 ### Changed
 

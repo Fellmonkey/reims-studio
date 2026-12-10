@@ -25,6 +25,7 @@ pub(crate) struct VmCreateJob {
     pub(crate) name: String,
     pub(crate) ram: String,
     pub(crate) vcpus: String,
+    pub(crate) disk_size_gib: String,
     pub(crate) resolution: String,
     pub(crate) token: String,
     pub(crate) bridge_port: String,
@@ -105,6 +106,8 @@ pub(crate) enum Field {
     Ram,
     /// vCPU count.
     Vcpus,
+    /// System disk size in GiB.
+    DiskSize,
     /// Guest resolution as `WIDTHxHEIGHT`.
     Resolution,
     /// Guest bridge port.

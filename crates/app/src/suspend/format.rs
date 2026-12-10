@@ -45,7 +45,7 @@ pub(super) fn read_pending(dir: &Path) -> Result<Option<PendingSuspend>, String>
     }
 }
 
-pub(super) fn clear_pending(dir: &Path) {
+pub(crate) fn clear_pending(dir: &Path) {
     let _ = std::fs::remove_file(pending_path(dir));
     let _ = std::fs::remove_file(sibling_path(&pending_path(dir), "tmp"));
 }

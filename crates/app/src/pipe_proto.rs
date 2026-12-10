@@ -43,6 +43,12 @@ pub(crate) struct Request {
     /// Destructive-operation confirmation (`--yes`).
     #[serde(default)]
     pub yes: bool,
+    /// Power off at once (`--force` on `vm stop`, or `vm force-stop`).
+    #[serde(default)]
+    pub force: bool,
+    /// Keep the VM's own folder on delete (`--keep-files`).
+    #[serde(default)]
+    pub keep_files: bool,
     /// Explicit `--keymap` preset for the `key` command, when given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keymap: Option<reims_core::prelude::KeymapConfig>,
@@ -79,6 +85,8 @@ impl Request {
             args,
             json,
             yes,
+            force: false,
+            keep_files: false,
             keymap: None,
             keymap_invalid: false,
         }
@@ -627,6 +635,18 @@ mod tests {
         let mut future = request.clone();
         future.v = PROTOCOL_VERSION + 1;
         assert!(Request::decode(&future.encode()).is_err());
+    }
+
+    /// A request written by an older client (no `force`/`keep_files`
+    /// fields) still decodes, with both flags off.
+    #[test]
+    fn a_request_without_the_new_flags_decodes_with_them_off() {
+        let decoded = Request::decode(
+            r#"{"v":1,"id":7,"cmd":["vm","status"],"args":[],"json":true,"yes":false}"#,
+        )
+        .expect("old request decodes");
+        assert!(!decoded.force);
+        assert!(!decoded.keep_files);
     }
 
     /// The fallback rule: in-process execution only when no instance was

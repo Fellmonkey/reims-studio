@@ -32,6 +32,7 @@ pub(crate) fn apply_edit(studio: &mut Studio, field: Field, value: String) {
         Field::VmName => studio.vm_name = value,
         Field::Ram => studio.form.ram = value,
         Field::Vcpus => studio.form.vcpus = value,
+        Field::DiskSize => studio.form.disk_size_gib = value,
         Field::Resolution => studio.form.resolution = value,
         Field::BridgePort => studio.form.bridge_port = value,
         Field::QmpPort => studio.form.qmp_port = value,

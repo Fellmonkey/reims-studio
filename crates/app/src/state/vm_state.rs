@@ -17,6 +17,7 @@ pub(crate) struct VmFormState {
     pub(crate) macos_version: String,
     pub(crate) ram: String,
     pub(crate) vcpus: String,
+    pub(crate) disk_size_gib: String,
     pub(crate) resolution: String,
     pub(crate) bridge_port: String,
     pub(crate) qmp_port: String,
@@ -97,6 +98,23 @@ pub(crate) struct VmRuntimeState {
     /// Test seam: forces the liveness probe without spawning a real guest.
     #[cfg(test)]
     pub(crate) liveness_override: Option<bool>,
+    /// A VM restart / force-stop / delete confirmation is waiting in the
+    /// dashboard dialog, if any.
+    pub(crate) vm_confirm: Option<VmConfirm>,
+    /// Keep the VM's files (`vms/<name>`) when deleting it; the registration
+    /// and saved state go away either way. Bound to the dashboard switch.
+    pub(crate) delete_keep_files: bool,
+    /// A VM deletion is running on a worker thread.
+    pub(crate) deleting: bool,
+}
+
+/// A VM lifecycle operation waiting for confirmation in the dashboard dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VmConfirm {
+    /// Delete the VM (with or without its files, per `delete_keep_files`).
+    Delete,
+    /// Power the running VM off at once, without a graceful shutdown.
+    ForceStop,
 }
 
 impl VmRuntimeState {

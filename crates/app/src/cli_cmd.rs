@@ -29,6 +29,10 @@ pub(crate) struct Flags {
     pub json: bool,
     /// Confirm a destructive operation (snapshot restore/delete).
     pub yes: bool,
+    /// Power off at once (`vm stop --force` / `vm force-stop`).
+    pub force: bool,
+    /// Keep the VM's own folder when deleting it (`vm delete --keep-files`).
+    pub keep_files: bool,
     /// Explicit `--keymap` preset for the `key` command; overrides the
     /// VM's saved keymap when given.
     pub keymap: Option<KeymapConfig>,
@@ -65,6 +69,16 @@ impl CmdOutcome {
         }
     }
 
+    /// Operational failure carrying structured fields beyond `error`
+    /// (e.g. `running: true` for a refused delete).
+    pub(super) fn fail_with(data: Value, human: String) -> Self {
+        Self {
+            code: 1,
+            data,
+            human,
+        }
+    }
+
     pub(super) fn usage(message: impl Into<String>) -> Self {
         let message: String = message.into();
         Self {
@@ -91,6 +105,8 @@ pub(crate) fn run_cli(arguments: &[String]) -> i32 {
         crate::pipe_proto::Request::new(&path_strs(&path), args.clone(), flags.json, flags.yes);
     request.keymap = flags.keymap.clone();
     request.keymap_invalid = flags.keymap_invalid;
+    request.force = flags.force;
+    request.keep_files = flags.keep_files;
     match crate::pipe_proto::try_request(&root, &request) {
         crate::pipe_proto::PipeAttempt::Answered(response) => {
             if response.ok {
@@ -99,8 +115,14 @@ pub(crate) fn run_cli(arguments: &[String]) -> i32 {
             }
             let message = response
                 .error
+                .clone()
                 .unwrap_or_else(|| String::from("command failed"));
-            print_outcome(&flags, json!({ "error": message }), Some(&message));
+            // Keep the structured fail data (e.g. `running: true`) when the
+            // instance sent it; the bare error is the fallback.
+            let data = response
+                .data
+                .unwrap_or_else(|| json!({ "error": message.clone() }));
+            print_outcome(&flags, data, Some(&message));
             return 1;
         }
         crate::pipe_proto::PipeAttempt::Failed(reason) => {
@@ -144,8 +166,8 @@ fn path_strs(path: &[String]) -> Vec<&str> {
 
 /// Splits `--cli` arguments into `(portable root, command path, args, flags)`.
 ///
-/// `--portable <dir>`, `--json`, `--yes` and `--keymap <raw|mac>` are
-/// accepted anywhere; everything else is positional: command words first,
+/// `--portable <dir>`, `--json`, `--yes`, `--force`, `--keep-files` and
+/// `--keymap <raw|mac>` are accepted anywhere; everything else is positional: command words first,
 /// then the trailing arguments for the command (see [`split_command`]). A
 /// `--keymap` value that is neither preset sets `keymap_invalid` instead
 /// of failing here, so the caller can answer with a usage error.
@@ -158,6 +180,8 @@ pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<Stri
         match arg.as_str() {
             "--json" => flags.json = true,
             "--yes" | "-y" => flags.yes = true,
+            "--force" => flags.force = true,
+            "--keep-files" => flags.keep_files = true,
             "--keymap" => match iter.next() {
                 Some(value) => apply_keymap(&mut flags, value),
                 None => flags.keymap_invalid = true,
@@ -253,7 +277,10 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["runtime", "check"] => runtime::runtime_check_outcome(root),
         ["vm", "status"] => vm::vm_status_outcome(root),
         ["vm", "start"] => vm::vm_start_outcome(root),
-        ["vm", "stop"] => vm::vm_stop_outcome(root),
+        ["vm", "stop"] => vm::vm_stop_outcome(root, flags.force),
+        ["vm", "force-stop"] => vm::vm_force_stop_outcome(root),
+        ["vm", "restart"] => vm::vm_restart_outcome(root),
+        ["vm", "delete"] => vm::vm_delete_outcome(root, flags),
         ["vm", "suspend"] => vm::vm_suspend_outcome(root, args.is_empty()),
         ["vm", "resume"] => vm::vm_resume_outcome(root),
         ["vm", "discard-suspend"] => vm::vm_discard_suspend_outcome(root),
@@ -287,7 +314,7 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
 
 /// Usage text shared by `help` and unknown-command errors.
 pub(crate) const HELP: &str = "\
-Usage: reims-studio --cli [--json] [--yes] [--keymap <raw|mac>] [--portable <dir>] <command>
+Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--keymap <raw|mac>] [--portable <dir>] <command>
 
   version                 name, version, recorded engine and channel
   doctor                  host checks (exit 1 when a blocker is found)
@@ -296,6 +323,9 @@ Usage: reims-studio --cli [--json] [--yes] [--keymap <raw|mac>] [--portable <dir
   runtime check           verify the recorded/installed engine bundle (--check)
   vm status               launched?, pid, uptime, suspended state, QMP status
   vm start | stop         start or stop the VM (stop is graceful, then QMP quit)
+  vm restart              stop the VM (when running) and start it again
+  vm force-stop           power the VM off at once (same as vm stop --force)
+  vm delete               delete the VM (needs --yes; --keep-files leaves vms/<name> in place)
   vm suspend | resume     suspend to disk / resume a sealed snapshot
   vm discard-suspend      delete a sealed suspend snapshot
   installer eject|attach  detach or re-attach the macOS installer image
@@ -325,7 +355,8 @@ fn help_outcome() -> CmdOutcome {
         json!({
             "commands": [
                 "version", "doctor", "diagnostics export", "runtime list", "runtime check",
-                "vm status", "vm start", "vm stop", "vm suspend", "vm resume",
+                "vm status", "vm start", "vm stop", "vm force-stop", "vm restart",
+                "vm delete", "vm suspend", "vm resume",
                 "vm discard-suspend", "installer eject", "installer attach",
                 "snapshot list", "snapshot create", "snapshot restore",
                 "snapshot delete", "compact", "disk compact", "shot", "qmp", "key", "type",
@@ -471,6 +502,108 @@ mod tests {
         );
         assert_eq!(outcome.code, 2);
         assert!(outcome.human.contains("--yes"));
+    }
+
+    #[test]
+    fn parses_force_and_keep_files_anywhere() {
+        let (_, path, _, flags) = parse_cli(&[
+            String::from("vm"),
+            String::from("--force"),
+            String::from("stop"),
+        ]);
+        assert_eq!(path, ["vm", "stop"]);
+        assert!(flags.force && !flags.keep_files);
+
+        let (_, path, _, flags) = parse_cli(&[
+            String::from("--keep-files"),
+            String::from("vm"),
+            String::from("delete"),
+            String::from("--yes"),
+        ]);
+        assert_eq!(path, ["vm", "delete"]);
+        assert!(flags.keep_files && flags.yes && !flags.force);
+    }
+
+    #[test]
+    fn vm_delete_requires_confirmation() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let outcome = execute(
+            directory.path(),
+            &["vm".to_owned(), "delete".to_owned()],
+            &[],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 2);
+        assert!(outcome.human.contains("--yes"));
+    }
+
+    #[test]
+    fn vm_delete_on_an_empty_root_reports_not_existed() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        let flags = Flags {
+            yes: true,
+            ..Flags::default()
+        };
+        let outcome = execute(root, &["vm".to_owned(), "delete".to_owned()], &[], &flags);
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert_eq!(outcome.data["deleted"], true);
+        assert_eq!(outcome.data["existed"], false);
+        assert_eq!(outcome.data["name"], reims_engine_mgr::DEFAULT_VM);
+    }
+
+    #[test]
+    fn vm_force_stop_on_a_stopped_vm_fails() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        for path in [
+            vec!["vm".to_owned(), "force-stop".to_owned()],
+            vec!["vm".to_owned(), "stop".to_owned()],
+        ] {
+            let flags = if path[1] == "stop" {
+                Flags {
+                    force: true,
+                    ..Flags::default()
+                }
+            } else {
+                Flags::default()
+            };
+            let outcome = execute(root, &path, &[], &flags);
+            assert_eq!(outcome.code, 1, "{}: {}", path.join(" "), outcome.human);
+            assert_eq!(outcome.data["stopped"], false, "{}", outcome.human);
+        }
+    }
+
+    #[test]
+    fn help_lists_the_vm_lifecycle_commands() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let outcome = execute(
+            directory.path(),
+            &["help".to_owned()],
+            &[],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        for command in ["vm restart", "vm delete", "vm force-stop"] {
+            assert!(outcome.human.contains(command), "{}", outcome.human);
+            let commands = outcome.data["commands"]
+                .as_array()
+                .expect("help data carries a commands list");
+            assert!(
+                commands.iter().any(|entry| entry.as_str() == Some(command)),
+                "{command} missing from {commands:?}"
+            );
+        }
     }
 
     #[test]

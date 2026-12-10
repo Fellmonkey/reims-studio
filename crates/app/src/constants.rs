@@ -31,9 +31,6 @@ pub(crate) const DEFAULT_BRIDGE_PORT: &str = "8080";
 /// Default local QMP port.
 pub(crate) const DEFAULT_QMP_PORT: &str = "4444";
 
-/// Thin system disk size passed to `qemu-img create` (upstream default).
-pub(crate) const SYSTEM_DISK_SIZE: &str = "128G";
-
 /// `scan_policy` value owned by the launcher's OpenCore settings.
 pub(crate) use reims_core::contracts::SCAN_POLICY_RUNTIME as SCAN_POLICY;
 

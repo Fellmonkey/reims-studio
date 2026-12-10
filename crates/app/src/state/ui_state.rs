@@ -14,8 +14,8 @@ use shadcn_iced::theme::Accent;
 use shadcn_iced::theme::BaseColor;
 use shadcn_iced::theme::Radius;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 
 /// In-process guest bridge and clipboard sync.
 pub(crate) struct BridgeUiState {
@@ -420,4 +420,13 @@ pub(crate) struct TrayState {
     /// Set by the pipe server thread when a `--cli focus` (or a second GUI
     /// launch) asks this instance to come forward; consumed on tick.
     pub(crate) pipe_focus: Arc<AtomicBool>,
+    /// Set by the pipe server thread while a `vm delete|restart|force-stop`
+    /// request executes here, so the tick can tell a CLI-driven lifecycle
+    /// change from one it started itself. Plumbing only for now: the GUI
+    /// consumption of these two flags is a later step.
+    pub(crate) pipe_op_inflight: Arc<AtomicBool>,
+    /// Last successful pipe lifecycle operation, for the GUI tick:
+    /// 1 = VM deleted (full), 2 = VM deleted (`--keep-files`),
+    /// 3 = VM restarted. Cleared by the consumer.
+    pub(crate) pipe_vm_event: Arc<AtomicU8>,
 }

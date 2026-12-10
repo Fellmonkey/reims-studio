@@ -391,6 +391,107 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
     Ok(())
 }
 
+/// Inputs needed to restart the VM on a worker thread: the start job to
+/// run once the running instance (if any) has stopped.
+#[derive(Debug, Clone)]
+pub(crate) struct VmRestartJob {
+    pub(crate) start: VmStartJob,
+}
+
+/// What one successful restart did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VmRestartOutcome {
+    /// The config the VM was started with.
+    pub(crate) config: VmConfig,
+    /// Whether a QEMU process was alive and had to be stopped first.
+    pub(crate) was_running: bool,
+    /// Whether the stop half ran (the VM was running and is now stopped
+    /// before the start half). The start half of a successful restart
+    /// always runs, so this mirrors `was_running` on success; it is the
+    /// error half that distinguishes a stop failure from a start failure.
+    pub(crate) stopped: bool,
+}
+
+/// Why a restart failed, split by half: a stop failure leaves the running
+/// VM untouched, a start failure after a successful stop leaves it off —
+/// callers must be able to tell the two apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VmRestartError {
+    /// Human-readable failure text.
+    pub(crate) message: String,
+    /// Whether a QEMU process was alive when the restart began.
+    pub(crate) was_running: bool,
+    /// Whether the running instance was stopped before the failure.
+    pub(crate) stopped: bool,
+    /// Whether the VM holds a suspend snapshot instead of a live process: a
+    /// suspended guest cannot be restarted, only resumed (or discarded).
+    pub(crate) suspended: bool,
+}
+
+impl std::fmt::Display for VmRestartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for VmRestartError {}
+
+/// Restarts the VM: stops the running instance gracefully (the same
+/// ACPI-grace-then-QMP-quit path as a plain stop), then starts it fresh,
+/// off the UI thread.
+///
+/// A suspended VM (sealed snapshot, no live process) is refused: restarting
+/// it would boot a new guest over the saved state instead of resuming it.
+///
+/// # Errors
+///
+/// Returns [`VmRestartError`] with `stopped: false` when the snapshot check
+/// or the stop half fails, and with `stopped: true` when the start half
+/// fails after the running instance was stopped.
+pub(crate) fn restart_vm_sync(job: &VmRestartJob) -> Result<VmRestartOutcome, VmRestartError> {
+    let start = &job.start;
+    let client = CtlClient::at(&start.root, &start.engine_id);
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(&start.root, &start.name);
+    let was_running = client
+        .qemu_pid(&start.name)
+        .is_some_and(reims_platform::qemu_process_is_alive);
+    if !was_running && suspend::has_suspend_state(&ctl_dir) {
+        return Err(VmRestartError {
+            message: String::from(
+                "VM is suspended; resume it (vm resume) or discard the snapshot instead of restarting",
+            ),
+            was_running,
+            stopped: false,
+            suspended: true,
+        });
+    }
+    let mut stopped = false;
+    if was_running {
+        client.stop(&start.name).map_err(|error| VmRestartError {
+            message: format!("failed to stop the VM before restarting: {error}"),
+            was_running,
+            stopped: false,
+            suspended: false,
+        })?;
+        stopped = true;
+    }
+    let config = start_vm_sync(start).map_err(|error| VmRestartError {
+        message: if stopped {
+            format!("VM was stopped but failed to start again: {error}")
+        } else {
+            format!("VM failed to start: {error}")
+        },
+        was_running,
+        stopped,
+        suspended: false,
+    })?;
+    Ok(VmRestartOutcome {
+        config,
+        was_running,
+        stopped,
+    })
+}
+
 /// Number of configured VMs whose graphics would open a reims-vgpu window.
 pub(crate) fn count_windowed_vms(root: &Path) -> usize {
     let Ok(directories) = std::fs::read_dir(root.join("vms")) else {
@@ -475,6 +576,7 @@ pub(crate) struct VmForm<'a> {
     pub(crate) name: &'a str,
     pub(crate) ram: &'a str,
     pub(crate) vcpus: &'a str,
+    pub(crate) disk_size_gib: &'a str,
     pub(crate) resolution: &'a str,
     pub(crate) forwards: &'a [GuestForward],
     pub(crate) auto_guest_setup: bool,
@@ -517,6 +619,10 @@ impl VmForm<'_> {
             .vcpus
             .parse::<u32>()
             .map_err(|error| AppError::Invalid(tr.format_error("vm-invalid-vcpus", error)))?;
+        let disk_size_gib = self
+            .disk_size_gib
+            .parse::<u64>()
+            .map_err(|error| AppError::Invalid(tr.format_error("vm-invalid-disk-size", error)))?;
         let (width, height) = self
             .resolution
             .split_once('x')
@@ -532,6 +638,7 @@ impl VmForm<'_> {
         config.keymap = self.keymap.clone();
         config.ram_mib = ram;
         config.vcpus = vcpus;
+        config.disk_size_gib = disk_size_gib;
         config.resolution.width = width
             .parse()
             .map_err(|_| AppError::Invalid(tr.format("vm-invalid-width")))?;
@@ -554,6 +661,7 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         name: &studio.vm_name,
         ram: &studio.form.ram,
         vcpus: &studio.form.vcpus,
+        disk_size_gib: &studio.form.disk_size_gib,
         resolution: &studio.form.resolution,
         forwards: &forwards,
         auto_guest_setup: studio.form.auto_guest_setup,
@@ -595,6 +703,7 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         name: studio.vm_name.clone(),
         ram: studio.form.ram.clone(),
         vcpus: studio.form.vcpus.clone(),
+        disk_size_gib: studio.form.disk_size_gib.clone(),
         resolution: studio.form.resolution.clone(),
         token: studio.bridge_token.clone(),
         bridge_port: studio.form.bridge_port.clone(),
@@ -620,6 +729,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         name: &job.name,
         ram: &job.ram,
         vcpus: &job.vcpus,
+        disk_size_gib: &job.disk_size_gib,
         resolution: &job.resolution,
         forwards: &job.forwards,
         auto_guest_setup: job.auto_guest_setup,
@@ -784,6 +894,20 @@ pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -
     Ok(())
 }
 
+/// The `qemu-img create` argv for a fresh thin system disk of `gib` GiB:
+/// the pure spelling of the creation step in [`provision_vm`], pinned by a
+/// unit test (as `plan_registration` pins the `reims-ctl create` argv).
+#[must_use]
+pub(crate) fn disk_create_args(disk: &Path, gib: u64) -> Vec<String> {
+    vec![
+        String::from("create"),
+        String::from("-f"),
+        String::from("qcow2"),
+        disk.to_string_lossy().into_owned(),
+        format!("{gib}G"),
+    ]
+}
+
 /// Uses the bundled reims-util to create OpenCore/OVMF for the VM, then the
 /// bundled qemu-img to make its thin system disk. Mirrors upstream
 /// install-ctl.sh: CI only compiles tools, the launcher does setup work.
@@ -865,9 +989,7 @@ pub(crate) fn provision_vm(
         let mut command = Command::new(&img);
         host_setup::no_console_window(&mut command);
         let output = command
-            .args(["create", "-f", "qcow2"])
-            .arg(&disk)
-            .arg(constants::SYSTEM_DISK_SIZE)
+            .args(disk_create_args(&disk, config.disk_size_gib))
             .output()
             .map_err(|error| {
                 AppError::Task(tr.format_args(
@@ -962,7 +1084,27 @@ pub(crate) fn render_command(studio: &Studio) -> AppResult<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GuestForward, preset_forwards, shell_quote, xml_escape};
+    use super::{GuestForward, VmForm, preset_forwards, shell_quote, vm_config, xml_escape};
+    use reims_core::prelude::KeymapConfig;
+
+    fn form_with_disk(disk_size_gib: &str) -> VmForm<'_> {
+        VmForm {
+            name: "macos-tahoe",
+            ram: "8192",
+            vcpus: "4",
+            disk_size_gib,
+            resolution: "1920x1080",
+            forwards: &[],
+            auto_guest_setup: false,
+            lock_aspect_ratio: false,
+            displays: 1,
+            auto_resolution: false,
+            borderless: false,
+            clipboard_files: false,
+            keymap: KeymapConfig::default(),
+            locale: crate::i18n::Locale::ENGLISH,
+        }
+    }
 
     #[test]
     fn shell_quote_neutralizes_hostile_tokens() {
@@ -1006,6 +1148,59 @@ mod tests {
                 GuestForward::screen_sharing_lan(),
             ]
         );
+    }
+
+    #[test]
+    fn vm_form_rejects_a_non_numeric_disk_size() {
+        let error = form_with_disk("bogus")
+            .config()
+            .expect_err("a non-numeric disk size must be refused");
+        assert!(
+            error.to_string().contains("invalid disk size"),
+            "unexpected error wording: {error}"
+        );
+    }
+
+    #[test]
+    fn vm_config_carries_the_chosen_disk_size() {
+        // The form parser path...
+        assert_eq!(
+            form_with_disk("64")
+                .config()
+                .expect("64 GiB form")
+                .disk_size_gib,
+            64
+        );
+        // ...and the Studio-level `vm_config()` the wizard gates on.
+        let (_root, mut studio) = crate::test_support::test_studio();
+        studio.form.disk_size_gib = String::from("64");
+        assert_eq!(vm_config(&studio).expect("vm config").disk_size_gib, 64);
+    }
+
+    /// A suspended VM refuses a restart before anything is spawned: it must
+    /// be resumed (or its snapshot discarded), never booted over.
+    #[test]
+    fn restart_refuses_a_suspended_vm() {
+        use crate::vm::restart_vm_sync;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, "testvm");
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        std::fs::write(ctl_dir.join(crate::suspend::STATE_FILE), b"vmstate").expect("state");
+        std::fs::write(ctl_dir.join(crate::suspend::META_FILE), b"{}").expect("meta");
+        let job = crate::VmRestartJob {
+            start: crate::VmStartJob {
+                root: root.to_path_buf(),
+                name: String::from("testvm"),
+                engine_id: String::from("win64-master-test"),
+                installer_kind: crate::InstallerKind::Online,
+                gpu_select: String::new(),
+                register: false,
+            },
+        };
+        let error = restart_vm_sync(&job).expect_err("suspended restart must refuse");
+        assert!(error.suspended, "{error}");
+        assert!(!error.was_running && !error.stopped, "{error:?}");
     }
 
     #[test]

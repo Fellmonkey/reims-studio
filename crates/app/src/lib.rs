@@ -47,6 +47,7 @@ mod tray;
 mod ui;
 mod update_check;
 mod vm;
+mod vm_delete;
 
 pub use crate::ui::toast::{Kind, Toast};
 
@@ -91,17 +92,18 @@ pub(crate) use settings::Ports;
 pub(crate) use state::{
     ActionFeedback, ActionKind, ActionResult, CatalogState, DEFAULT_RAM_MIB, Diagnosis, Field,
     InstallerKind, InstallerState, LOG_LINES, Message, Modal, Page, SetupStep, SnapshotConfirm,
-    Stage, Studio, TICKS_TO_CLEAR_SENTINEL, VmCreateJob, finish_action, selected,
+    Stage, Studio, TICKS_TO_CLEAR_SENTINEL, VmConfirm, VmCreateJob, finish_action, selected,
 };
 pub(crate) use vm::{
-    VmResumeJob, VmStartJob, adopted_vm_started_at, apply_host_settings_sync, count_windowed_vms,
-    create_vm, engine_ready, engine_supports_suspend, load_vm_config, provision_vm, read_vm_config,
-    render_command, resume_vm_sync, set_vm_display_settings, set_vm_forwards, set_vm_keymap,
-    set_vm_settings, start_vm_sync, start_vm_task, suspend_expectation, tool_version,
-    vm_create_job, vm_is_running, vm_qmp_socket,
+    VmRestartError, VmRestartJob, VmRestartOutcome, VmResumeJob, VmStartJob, adopted_vm_started_at,
+    apply_host_settings_sync, count_windowed_vms, create_vm, engine_ready, engine_supports_suspend,
+    load_vm_config, provision_vm, read_vm_config, render_command, restart_vm_sync, resume_vm_sync,
+    set_vm_display_settings, set_vm_forwards, set_vm_keymap, set_vm_settings, start_vm_sync,
+    start_vm_task, suspend_expectation, tool_version, vm_create_job, vm_is_running, vm_qmp_socket,
 };
 #[cfg(test)]
 pub(crate) use vm::{kexts_in_order, prepare_guest_agent};
+pub(crate) use vm_delete::{VmDeleteError, VmDeleteOutcome, delete_vm_sync};
 
 #[cfg(test)]
 mod flow_tests;

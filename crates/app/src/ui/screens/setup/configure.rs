@@ -36,6 +36,21 @@ const FALLBACK_LOGICAL_CPUS: usize = 4;
 const FALLBACK_PHYSICAL_CPUS: usize = 2;
 /// Fallback free host memory when no Doctor probe ran yet.
 const FALLBACK_AVAILABLE_MIB: u64 = 16 * 1024;
+/// Minimum system disk size, in GiB (the contract's `DISK_SIZE_GIB_RANGE` start).
+const MIN_DISK_SIZE_GIB: u64 = 32;
+/// Recommended system disk size for a new VM, in GiB (the contract default).
+const RECOMMENDED_DISK_SIZE_GIB: u64 = 128;
+/// Free-space floor/assumption for the disk slider, in GiB: the slider top is
+/// at least this even when the portable volume reports less (a thin qcow2
+/// needs little host space up front), and it stands in when no volume free
+/// space has been sampled yet.
+const FALLBACK_FREE_DISK_GIB: u64 = 512;
+/// Top of the disk slider, in GiB; larger sizes stay available in the
+/// contract but are not offered as slider stops.
+const DISK_SLIDER_MAX_GIB: u64 = 4096;
+/// Disk slider step, in GiB.
+const DISK_SLIDER_STEP_GIB: f32 = 32.0;
+const GIB_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Standard guest resolutions, newest first in display order.
 const RESOLUTIONS: [&str; 5] = [
@@ -70,6 +85,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     );
     let ram = ram_slider(studio, theme);
     let cpus = cpu_slider(studio, theme);
+    let disk = disk_slider(studio, theme);
     let resolution = resolution_picker(studio, theme);
     let display = display_presets(studio, theme);
     let network = network_presets(studio, theme);
@@ -119,6 +135,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         t::divider(),
         ram,
         cpus,
+        disk,
         resolution,
         display,
         network,
@@ -520,6 +537,123 @@ fn cpu_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     )
 }
 
+/// The disk slider's derived bounds for one sampled free-space value
+/// (in GiB): the slider top, the recommended pick, and the effective free
+/// space the hint and the low-space warning judge against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskSliderBounds {
+    max_gib: u64,
+    recommended_gib: u64,
+    free_gib: u64,
+}
+
+/// Pure disk-slider math: `max = clamp(max(512, free), 32, 4096)`, with the
+/// effective free space falling back to 512 GiB when no sample exists yet
+/// (`None`) or the sample read zero (an unmeasured volume). The recommended
+/// pick is the 128 GiB contract default, clamped into the slider range.
+fn disk_slider_bounds(free_gib: Option<u64>) -> DiskSliderBounds {
+    let free_gib = match free_gib {
+        Some(free) if free > 0 => free,
+        _ => FALLBACK_FREE_DISK_GIB,
+    };
+    let max_gib = free_gib
+        .max(FALLBACK_FREE_DISK_GIB)
+        .clamp(MIN_DISK_SIZE_GIB, DISK_SLIDER_MAX_GIB);
+    DiskSliderBounds {
+        max_gib,
+        recommended_gib: RECOMMENDED_DISK_SIZE_GIB.clamp(MIN_DISK_SIZE_GIB, max_gib),
+        free_gib,
+    }
+}
+
+/// Whether the chosen size exceeds the effective free space. A thin qcow2
+/// grows on demand, so this is a soft warning only — it never blocks the
+/// choice.
+fn disk_exceeds_free(current_gib: u64, bounds: &DiskSliderBounds) -> bool {
+    current_gib > bounds.free_gib
+}
+
+/// System disk slider from 32 GiB up to the portable volume's free space
+/// (floored and capped as [`disk_slider_bounds`] derives). Once the VM is
+/// created the form stays visible, but the disk already exists at its
+/// chosen size, so the slider collapses to its read-only value instead of
+/// an active control.
+fn disk_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let free_gib = studio.metrics.host.as_ref().and_then(|host| {
+        // A zero sample means the volume could not be measured (see
+        // `HostMetrics::volume_free_bytes`): no free figure to offer.
+        (host.volume_free_bytes > 0).then(|| host.volume_free_bytes.div_ceil(GIB_BYTES))
+    });
+    let bounds = disk_slider_bounds(free_gib);
+    let parsed = studio
+        .form
+        .disk_size_gib
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(RECOMMENDED_DISK_SIZE_GIB);
+    let current = if studio.form.vm_created {
+        // The created disk keeps its exact size; the slider top must not
+        // rewrite the value the form is only displaying.
+        parsed.max(MIN_DISK_SIZE_GIB)
+    } else {
+        parsed.clamp(MIN_DISK_SIZE_GIB, bounds.max_gib)
+    };
+
+    let tr = &studio.locale;
+    let control: Ui<'a> = if studio.form.vm_created {
+        widgets::placeholder()
+    } else {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "disk sizes stay within 32..=4096 GiB, exact in f32"
+        )]
+        let range = MIN_DISK_SIZE_GIB as f32..=bounds.max_gib as f32;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "current is clamped into the same GiB range, exact in f32"
+        )]
+        let value = current as f32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the slider emits only values inside 32..=max GiB, non-negative counts"
+        )]
+        let control: Ui<'a> = slider(range, value, |value| {
+            Message::Edit(Field::DiskSize, format!("{}", value.round() as u64))
+        })
+        .step(DISK_SLIDER_STEP_GIB)
+        .width(Length::Fill)
+        ._boxed();
+        control
+    };
+
+    let block = slider_block(
+        studio,
+        theme,
+        tr.tr("cfg-disk"),
+        tr.tr_args(
+            "cfg-gib",
+            &crate::i18n::make_args([("n", crate::i18n::num_arg(current))]),
+        ),
+        control,
+        tr.tr_args(
+            "cfg-disk-hint",
+            &crate::i18n::make_args([
+                ("free", crate::i18n::num_arg(bounds.free_gib)),
+                ("rec", crate::i18n::num_arg(bounds.recommended_gib)),
+            ]),
+        ),
+        current == bounds.recommended_gib,
+    );
+    if disk_exceeds_free(current, &bounds) {
+        column![block, t::muted(theme, tr.tr("cfg-disk-low-space"))]
+            .spacing(tokens::GAP_XS)
+            ._boxed()
+    } else {
+        block
+    }
+}
+
 /// Resolution dropdown; a non-standard value reveals the custom text field.
 fn resolution_picker<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let native = studio
@@ -638,6 +772,51 @@ mod tests {
             let recommended = base.clamp(MIN_RAM_MIB, max);
             assert_eq!(max, expected_max, "available={available}");
             assert_eq!(recommended, expected_rec, "available={available}");
+        }
+    }
+
+    #[test]
+    fn disk_slider_math_floors_caps_and_warns() {
+        use crate::ui::screens::setup::configure::{
+            DiskSliderBounds, disk_exceeds_free, disk_slider_bounds,
+        };
+
+        // (sampled free GiB, effective free, slider max, recommended)
+        for (sampled, free, max, recommended) in [
+            (None, 512, 512, 128),
+            (Some(0), 512, 512, 128),
+            (Some(20), 20, 512, 128),
+            (Some(64), 64, 512, 128),
+            (Some(128), 128, 512, 128),
+            (Some(2048), 2048, 2048, 128),
+            (Some(8192), 8192, 4096, 128),
+        ] {
+            assert_eq!(
+                disk_slider_bounds(sampled),
+                DiskSliderBounds {
+                    max_gib: max,
+                    recommended_gib: recommended,
+                    free_gib: free,
+                },
+                "free={sampled:?}"
+            );
+        }
+
+        // At the recommended 128 GiB pick, the soft warning fires only
+        // when the effective free space is smaller than the choice; the
+        // 512 GiB floor keeps the slider usable on near-full volumes.
+        for (sampled, warns) in [
+            (None, false),
+            (Some(0), false),
+            (Some(20), true),
+            (Some(64), true),
+            (Some(128), false),
+            (Some(2048), false),
+        ] {
+            let bounds = disk_slider_bounds(sampled);
+            assert_eq!(disk_exceeds_free(128, &bounds), warns, "free={sampled:?}");
+            assert!(!disk_exceeds_free(bounds.free_gib, &bounds));
+            assert!(disk_exceeds_free(bounds.free_gib + 1, &bounds));
         }
     }
 

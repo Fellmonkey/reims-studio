@@ -144,20 +144,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.push_log(studio.locale.tr("act-setup-complete-log"));
             Task::none()
         }
-        Message::RerunSetup => {
-            let flag = studio.portable_root.join("setup_done.flag");
-            if let Err(error) = std::fs::remove_file(&flag)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                studio.push_log(
-                    studio
-                        .locale
-                        .tr_error("act-setup-flag-removed", error.to_string()),
-                );
-            }
-            studio.stage = Stage::Setup(SetupStep::Welcome);
-            Task::none()
-        }
+        Message::RerunSetup => rerun_setup(studio),
         Message::OpenDoc(url) => {
             match open_url(&url) {
                 Ok(()) => {
@@ -310,6 +297,24 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::SetTrayMinimize(enabled) => on_set_tray_minimize(studio, enabled),
         _ => Task::none(),
     }
+}
+
+/// Drops the setup-done flag and reopens the setup wizard at Welcome: the
+/// shared reset behind RerunSetup and a full VM deletion (a deleted VM has
+/// no setup left to skip).
+pub(super) fn rerun_setup(studio: &mut Studio) -> Task<Message> {
+    let flag = studio.portable_root.join("setup_done.flag");
+    if let Err(error) = std::fs::remove_file(&flag)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        studio.push_log(
+            studio
+                .locale
+                .tr_error("act-setup-flag-removed", error.to_string()),
+        );
+    }
+    studio.stage = Stage::Setup(SetupStep::Welcome);
+    Task::none()
 }
 
 /// A close request intercepted from the window (see `window_settings`):

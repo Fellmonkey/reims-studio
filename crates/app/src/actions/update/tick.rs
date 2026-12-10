@@ -289,10 +289,20 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         // `qemu.pid` and Unix socket are the authoritative liveness signals.
         // Count consecutive misses so one short-lived probe failure cannot
         // turn a running VM into a "stopped" badge while QEMU is still alive.
+        // A lifecycle operation in flight explains a missing QEMU pid: our
+        // own restart briefly has no process between stop and start, and a
+        // pipe (CLI) delete/restart/force-stop is mid-flight on its worker.
+        // Counting those ticks as liveness misses would stop the badge
+        // from work that is supposed to be happening.
+        let lifecycle_pending = studio
+            .pending_action
+            .as_ref()
+            .is_some_and(|job| matches!(job.kind, ActionKind::Launch | ActionKind::Restart))
+            || studio.tray.pipe_op_inflight.load(Ordering::Relaxed);
         if studio.ticks.is_multiple_of(periodic) {
             if vm_is_running(studio) {
                 studio.vm.liveness_misses = 0;
-            } else {
+            } else if !lifecycle_pending {
                 let past_grace = studio
                     .vm
                     .started_at
@@ -397,6 +407,12 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     // A `--cli focus` (or a second GUI launch) asked this instance forward.
     if studio.tray.pipe_focus.swap(false, Ordering::Relaxed) {
         tasks.push(crate::tray::tray_open_task());
+    }
+    // A CLI-driven VM delete/restart over the pipe finished: reconcile the
+    // cached run state with what the pipe thread just did to the VM.
+    let pipe_event = studio.tray.pipe_vm_event.swap(0, Ordering::Relaxed);
+    if pipe_event != 0 {
+        tasks.push(Task::done(Message::PipeVmEvent(pipe_event)));
     }
     // Adopt a VM that started while this launcher was closed or through a
     // `--cli vm start`: the pidfile is authoritative over the cached state.

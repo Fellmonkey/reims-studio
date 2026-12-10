@@ -148,6 +148,225 @@ fn snapshot_confirmation_gates_restore_and_delete() {
 }
 
 #[test]
+fn vm_delete_confirmation_gates_then_full_delete_resets_to_setup() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.stage = Stage::Dashboard;
+    studio.vm_config = Some(VmConfig::new(studio.vm_name.clone()));
+    let flag = directory.path().join("setup_done.flag");
+    std::fs::write(&flag, b"done").expect("setup flag");
+    studio.vm.liveness_override = Some(false);
+    studio.suspend.info = Some(suspended_info(&studio));
+    studio.preview.frame = Some(crate::screen::Frame {
+        handle: iced::widget::image::Handle::from_rgba(1, 1, vec![255, 0, 0, 255]),
+        width: 1,
+        height: 1,
+        blank: false,
+    });
+    studio.installer.state = InstallerState::Ready;
+    studio.form.vm_created = true;
+
+    // Asking only arms the confirmation; cancelling disarms it.
+    let _ = update(&mut studio, Message::AskDeleteVm);
+    assert_eq!(studio.vm.vm_confirm, Some(crate::VmConfirm::Delete));
+    let _ = update(&mut studio, Message::CancelVmConfirm);
+    assert_eq!(studio.vm.vm_confirm, None);
+
+    // Confirming a stopped VM starts the deletion (task discarded here)
+    // and clears the dialog: no confirm may linger over the reset.
+    let _ = update(&mut studio, Message::AskDeleteVm);
+    let _ = update(&mut studio, Message::ToggleDeleteKeepFiles(false));
+    let _ = update(&mut studio, Message::ConfirmDeleteVm);
+    assert!(studio.vm.deleting);
+    assert_eq!(studio.vm.vm_confirm, None);
+
+    let vm_name = studio.vm_name.clone();
+    let _ = update(
+        &mut studio,
+        Message::VmDeleted(Ok(crate::VmDeleteOutcome {
+            name: vm_name,
+            existed: true,
+            keep_files: false,
+            registration_removed: true,
+            vm_dir_removed: true,
+            suspend_discarded: true,
+        })),
+    );
+    assert!(!studio.vm.deleting);
+    assert!(!studio.vm.launched);
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Welcome));
+    assert!(studio.vm_config.is_none());
+    assert!(!studio.form.vm_created);
+    assert!(studio.suspend.info.is_none());
+    assert!(matches!(studio.snapshots.list, Load::Idle));
+    assert!(studio.preview.frame.is_none());
+    assert!(matches!(studio.installer.state, InstallerState::Idle));
+    assert!(!flag.exists(), "full delete removes the setup-done flag");
+}
+
+#[test]
+fn vm_delete_keep_files_completion_stays_on_the_dashboard() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.stage = Stage::Dashboard;
+    studio.vm_config = Some(VmConfig::new(studio.vm_name.clone()));
+    studio.vm.liveness_override = Some(false);
+    studio.form.vm_created = true;
+
+    let _ = update(&mut studio, Message::ToggleDeleteKeepFiles(true));
+    assert!(studio.vm.delete_keep_files);
+    let _ = update(&mut studio, Message::AskDeleteVm);
+    let _ = update(&mut studio, Message::ConfirmDeleteVm);
+    assert!(studio.vm.deleting);
+
+    let vm_name = studio.vm_name.clone();
+    let _ = update(
+        &mut studio,
+        Message::VmDeleted(Ok(crate::VmDeleteOutcome {
+            name: vm_name,
+            existed: true,
+            keep_files: true,
+            registration_removed: true,
+            vm_dir_removed: false,
+            suspend_discarded: false,
+        })),
+    );
+    assert!(!studio.vm.deleting);
+    assert_eq!(studio.stage, Stage::Dashboard);
+    assert!(studio.vm_config.is_some(), "kept files keep the VM record");
+    assert!(studio.form.vm_created);
+}
+
+#[test]
+fn vm_delete_on_a_running_vm_refuses_before_spawning() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.vm.launched = true;
+    studio.vm.liveness_override = Some(true);
+
+    let _ = update(&mut studio, Message::AskDeleteVm);
+    assert_eq!(studio.vm.vm_confirm, Some(crate::VmConfirm::Delete));
+    let _ = update(&mut studio, Message::ConfirmDeleteVm);
+
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(
+        studio.status.text.contains("Stop the VM"),
+        "{}",
+        studio.status.text
+    );
+    assert_eq!(studio.vm.vm_confirm, None);
+    assert!(
+        !studio.vm.deleting,
+        "the guard must refuse before any spawn"
+    );
+    assert!(studio.pending_action.is_none());
+    assert!(studio.vm.launched);
+}
+
+#[test]
+fn vm_delete_failure_reports_the_error_and_clears_the_dialog() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.vm.deleting = true;
+    studio.vm.vm_confirm = Some(crate::VmConfirm::Delete);
+
+    let _ = update(
+        &mut studio,
+        Message::VmDeleted(Err(String::from("folder locked"))),
+    );
+    assert!(!studio.vm.deleting);
+    assert_eq!(studio.vm.vm_confirm, None);
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(
+        studio.status.text.contains("Could not delete VM"),
+        "{}",
+        studio.status.text
+    );
+}
+
+#[test]
+fn vm_restart_refuses_a_suspended_vm() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.suspend.info = Some(suspended_info(&studio));
+
+    let _ = update(&mut studio, Message::RestartVm);
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(
+        studio.status.text.contains("Resume or discard"),
+        "{}",
+        studio.status.text
+    );
+    assert!(studio.pending_action.is_none());
+}
+
+#[test]
+fn vm_restarted_success_marks_the_vm_running() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.pending_action = Some(Job::start(ActionKind::Restart));
+
+    let config = VmConfig::new(studio.vm_name.clone());
+    let _ = update(
+        &mut studio,
+        Message::VmRestarted(Ok(crate::VmRestartOutcome {
+            config,
+            was_running: true,
+            stopped: true,
+        })),
+    );
+    assert!(studio.vm.launched);
+    assert!(studio.vm.started_at.is_some());
+    assert!(studio.vm.launch_error.is_none());
+    assert!(studio.vm_config.is_some());
+    assert!(studio.pending_action.is_none());
+    stop_bridge(&mut studio);
+}
+
+#[test]
+fn vm_restarted_error_distinguishes_stopped_from_still_running() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+
+    // Start half failed after the stop: the VM is off, with the launch error.
+    studio.vm.launched = true;
+    studio.pending_action = Some(Job::start(ActionKind::Restart));
+    let _ = update(
+        &mut studio,
+        Message::VmRestarted(Err(crate::VmRestartError {
+            message: String::from("start boom"),
+            was_running: true,
+            stopped: true,
+            suspended: false,
+        })),
+    );
+    assert!(!studio.vm.launched);
+    assert_eq!(
+        studio.vm.launch_error.as_deref(),
+        Some("start boom"),
+        "partial stop must surface as a launch failure"
+    );
+    assert!(studio.pending_action.is_none());
+
+    // Stop half failed: the running VM is untouched and stays launched.
+    studio.vm.launched = true;
+    studio.vm.launch_error = None;
+    studio.pending_action = Some(Job::start(ActionKind::Restart));
+    let _ = update(
+        &mut studio,
+        Message::VmRestarted(Err(crate::VmRestartError {
+            message: String::from("stop boom"),
+            was_running: true,
+            stopped: false,
+            suspended: false,
+        })),
+    );
+    assert!(studio.vm.launched, "a failed stop must not fake a stop");
+    assert!(studio.vm.launch_error.is_none());
+    assert_eq!(studio.status.tone, Tone::Error);
+}
+
+#[test]
 fn snapshot_reply_updates_the_list_newest_first() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
@@ -1165,11 +1384,34 @@ fn dashboard_enables_only_the_actions_its_state_allows() {
     let stopped = dashboard::actions(&studio);
     assert!(stopped.start && stopped.snapshot);
     assert!(!stopped.stop && !stopped.status && !stopped.eject);
+    // Restart/force-stop need a running VM; delete is offered while stopped.
+    assert!(!stopped.restart && !stopped.force_stop && stopped.delete);
+
+    // A suspend snapshot does not block deletion (it is discarded with it).
+    studio.suspend.info = Some(suspended_info(&studio));
+    let suspended = dashboard::actions(&studio);
+    assert!(suspended.delete && !suspended.start && !suspended.restart);
+    studio.suspend.info = None;
 
     studio.vm.launched = true;
     let running = dashboard::actions(&studio);
     assert!(!running.start && !running.snapshot);
     assert!(running.stop && running.status);
+    assert!(running.restart && running.force_stop && !running.delete);
+
+    // Busy work disables restart and delete; force-stop stays the escape
+    // hatch while launched.
+    studio.pending_action = Some(Job::start(ActionKind::Restart));
+    let restarting = dashboard::actions(&studio);
+    assert!(!restarting.restart && restarting.force_stop);
+    studio.pending_action = None;
+    studio.vm.launched = false;
+    studio.vm.deleting = true;
+    assert!(!dashboard::actions(&studio).delete);
+    studio.vm.deleting = false;
+    studio.snapshots.busy = true;
+    assert!(!dashboard::actions(&studio).delete);
+    studio.snapshots.busy = false;
 
     studio.vm_config = Some(VmConfig::new(reims_engine_mgr::DEFAULT_VM));
     assert!(dashboard::actions(&studio).eject);

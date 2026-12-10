@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use crate::pipe_proto::{PROTOCOL_VERSION, Request, Response};
 
@@ -75,16 +75,47 @@ impl Drop for HandlerGuard {
 /// Starts the pipe server thread for `root`. Returns whether the endpoint
 /// was bound by this process; a bind failure means another instance is
 /// already serving (the caller then just focuses it and exits).
-pub(crate) fn serve(root: PathBuf, focus_requested: Arc<AtomicBool>) -> bool {
+pub(crate) fn serve(
+    root: PathBuf,
+    focus_requested: Arc<AtomicBool>,
+    op_inflight: Arc<AtomicBool>,
+    vm_event: Arc<AtomicU8>,
+) -> bool {
     let endpoint = endpoint_for_root(&root);
     platform::serve(&endpoint, move |line| {
-        handle_line(&root, &focus_requested, line)
+        handle_line(&root, &focus_requested, &op_inflight, &vm_event, line)
     })
+}
+
+/// A VM lifecycle operation arriving over the pipe, by command words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmPipeOp {
+    Delete,
+    Restart,
+    ForceStop,
+}
+
+/// The lifecycle operation a request asks for, if any: `vm delete`,
+/// `vm restart`, `vm force-stop`, or `vm stop` carrying `--force`.
+fn vm_pipe_op(cmd: &[String], force: bool) -> Option<VmPipeOp> {
+    match cmd {
+        [verb, sub] if verb == "vm" && sub == "delete" => Some(VmPipeOp::Delete),
+        [verb, sub] if verb == "vm" && sub == "restart" => Some(VmPipeOp::Restart),
+        [verb, sub] if verb == "vm" && sub == "force-stop" => Some(VmPipeOp::ForceStop),
+        [verb, sub] if verb == "vm" && sub == "stop" && force => Some(VmPipeOp::ForceStop),
+        _ => None,
+    }
 }
 
 /// Handles one request line: focus flips the flag the GUI tick consumes;
 /// everything else dispatches through the shared CLI executor.
-fn handle_line(root: &Path, focus_requested: &AtomicBool, line: &str) -> String {
+fn handle_line(
+    root: &Path,
+    focus_requested: &AtomicBool,
+    op_inflight: &AtomicBool,
+    vm_event: &AtomicU8,
+    line: &str,
+) -> String {
     let request = match Request::decode(line) {
         Ok(request) => request,
         Err(error) => {
@@ -112,10 +143,39 @@ fn handle_line(root: &Path, focus_requested: &AtomicBool, line: &str) -> String 
     let flags = crate::cli_cmd::Flags {
         json: request.json,
         yes: request.yes,
+        force: request.force,
+        keep_files: request.keep_files,
         keymap: request.keymap,
         keymap_invalid: request.keymap_invalid,
     };
+    let op = vm_pipe_op(&request.cmd, request.force);
+    if op.is_some() {
+        op_inflight.store(true, Ordering::Relaxed);
+    }
     let outcome = crate::cli_cmd::execute(root, &request.cmd, &request.args, &flags);
+    if op.is_some() {
+        op_inflight.store(false, Ordering::Relaxed);
+    }
+    // Record the just-finished lifecycle operation for the GUI tick to
+    // consume (the next step; here it is only plumbing): 1 = deleted full,
+    // 2 = deleted keep-files, 3 = restarted. Force-stop raises no event,
+    // and a failed operation raises none either.
+    if outcome.code == 0 {
+        let event = match op {
+            Some(VmPipeOp::Delete) => {
+                if request.keep_files {
+                    2
+                } else {
+                    1
+                }
+            }
+            Some(VmPipeOp::Restart) => 3,
+            _ => 0,
+        };
+        if event != 0 {
+            vm_event.store(event, Ordering::Relaxed);
+        }
+    }
     Response {
         v: request.v,
         id: request.id,
@@ -518,7 +578,15 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let root = directory.path().to_path_buf();
         let focus = Arc::new(AtomicBool::new(false));
-        assert!(serve(root.clone(), focus.clone()), "bind pipe");
+        assert!(
+            serve(
+                root.clone(),
+                focus.clone(),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            ),
+            "bind pipe"
+        );
 
         let request = Request::new(&["vm", "status"], Vec::new(), true, false);
         let response = request_with_retry(&root, &request);
@@ -530,6 +598,73 @@ mod tests {
         let focus_response = request_with_retry(&root, &focus_request);
         assert!(focus_response.ok);
         assert!(focus.load(Ordering::Relaxed));
+    }
+
+    /// A `vm delete` arriving over the pipe runs through the shared
+    /// executor and records the lifecycle event for the GUI tick
+    /// (1 = deleted full, 2 = deleted keep-files); the in-flight flag is
+    /// cleared again by the time the reply lands.
+    #[test]
+    fn pipe_delete_records_the_vm_event() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().to_path_buf();
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        let op_inflight = Arc::new(AtomicBool::new(false));
+        let vm_event = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        assert!(
+            serve(
+                root.clone(),
+                Arc::new(AtomicBool::new(false)),
+                Arc::clone(&op_inflight),
+                Arc::clone(&vm_event),
+            ),
+            "bind pipe"
+        );
+
+        let mut request = Request::new(&["vm", "delete"], Vec::new(), true, true);
+        let response = request_with_retry(&root, &request);
+        assert!(response.ok, "error: {:?}", response.error);
+        let data = response.data.expect("data");
+        assert_eq!(data["deleted"], true);
+        assert_eq!(data["existed"], false);
+        assert_eq!(vm_event.load(Ordering::Relaxed), 1);
+        assert!(!op_inflight.load(Ordering::Relaxed));
+
+        vm_event.store(0, Ordering::Relaxed);
+        request.keep_files = true;
+        let response = request_with_retry(&root, &request);
+        assert!(response.ok, "error: {:?}", response.error);
+        assert_eq!(vm_event.load(Ordering::Relaxed), 2);
+        assert!(!op_inflight.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn vm_pipe_op_classifies_only_lifecycle_commands() {
+        use super::{VmPipeOp, vm_pipe_op};
+        let cmd = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            vm_pipe_op(&cmd(&["vm", "delete"]), false),
+            Some(VmPipeOp::Delete)
+        );
+        assert_eq!(
+            vm_pipe_op(&cmd(&["vm", "restart"]), false),
+            Some(VmPipeOp::Restart)
+        );
+        assert_eq!(
+            vm_pipe_op(&cmd(&["vm", "force-stop"]), false),
+            Some(VmPipeOp::ForceStop)
+        );
+        assert_eq!(
+            vm_pipe_op(&cmd(&["vm", "stop"]), true),
+            Some(VmPipeOp::ForceStop)
+        );
+        assert_eq!(vm_pipe_op(&cmd(&["vm", "stop"]), false), None);
+        assert_eq!(vm_pipe_op(&cmd(&["vm", "status"]), true), None);
+        assert_eq!(vm_pipe_op(&cmd(&["focus"]), true), None);
     }
 
     /// Proves handlers are not serialized: a request whose line contains

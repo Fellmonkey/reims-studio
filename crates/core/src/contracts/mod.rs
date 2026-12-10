@@ -51,6 +51,8 @@ pub const SIGNATURES_SCHEMA_VERSION: u32 = 1;
 
 /// Guest RAM range accepted in `vm.toml`, in MiB.
 pub const RAM_MIB_RANGE: RangeInclusive<u64> = 2048..=262_144;
+/// System disk size range accepted in `vm.toml`, in GiB.
+pub const DISK_SIZE_GIB_RANGE: RangeInclusive<u64> = 32..=16384;
 /// vCPU range accepted in `vm.toml`.
 pub const VCPU_RANGE: RangeInclusive<u32> = 1..=64;
 /// Display width range accepted in `vm.toml`, in pixels.
@@ -67,6 +69,8 @@ pub const SCAN_POLICY_INSTALL: u32 = 983_811;
 pub const SCAN_POLICY_RUNTIME: u32 = 983_299;
 /// Default guest RAM for a new VM, in MiB.
 pub const DEFAULT_RAM_MIB: u32 = 8192;
+/// Default system disk size for a new VM, in GiB.
+pub const DEFAULT_DISK_SIZE_GIB: u64 = 128;
 /// Default vCPU count for a new VM.
 pub const DEFAULT_VCPUS: u32 = 4;
 /// Address QEMU user networking (SLIRP) gives the host, as seen from the guest.

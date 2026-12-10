@@ -10,9 +10,10 @@ use super::io::{
     is_safe_relative_path,
 };
 use super::{
-    DEFAULT_DISPLAYS, DEFAULT_RAM_MIB, DEFAULT_VCPUS, DISPLAYS_RANGE, HOST_PROFILE_SCHEMA_VERSION,
-    RAM_MIB_RANGE, RESOLUTION_HEIGHT_RANGE, RESOLUTION_WIDTH_RANGE, SCAN_POLICY_INSTALL,
-    SCAN_POLICY_RUNTIME, SMBIOS_SCHEMA_VERSION, VCPU_RANGE, VM_SCHEMA_VERSION,
+    DEFAULT_DISK_SIZE_GIB, DEFAULT_DISPLAYS, DEFAULT_RAM_MIB, DEFAULT_VCPUS, DISK_SIZE_GIB_RANGE,
+    DISPLAYS_RANGE, HOST_PROFILE_SCHEMA_VERSION, RAM_MIB_RANGE, RESOLUTION_HEIGHT_RANGE,
+    RESOLUTION_WIDTH_RANGE, SCAN_POLICY_INSTALL, SCAN_POLICY_RUNTIME, SMBIOS_SCHEMA_VERSION,
+    VCPU_RANGE, VM_SCHEMA_VERSION,
 };
 
 /// Screen resolution stored in `vm.toml`.
@@ -485,6 +486,16 @@ const fn is_one_display(displays: &u32) -> bool {
     *displays == DEFAULT_DISPLAYS
 }
 
+/// Default system disk size when `vm.toml` predates the field (128 GiB).
+const fn default_disk_size_gib() -> u64 {
+    DEFAULT_DISK_SIZE_GIB
+}
+
+/// Whether a disk size is the default one, so `vm.toml` omits it.
+const fn is_default_disk_size_gib(disk_size_gib: &u64) -> bool {
+    *disk_size_gib == DEFAULT_DISK_SIZE_GIB
+}
+
 impl Validate for SharedFolder {
     fn validate(&self) -> Result<(), ContractError> {
         ContractError::require(
@@ -511,6 +522,14 @@ pub struct VmConfig {
     pub name: String,
     /// Guest RAM in MiB.
     pub ram_mib: u64,
+    /// System disk size in GiB, chosen at creation. Absent from files
+    /// written before the field existed, which read as the default, and
+    /// not serialized at the default.
+    #[serde(
+        default = "default_disk_size_gib",
+        skip_serializing_if = "is_default_disk_size_gib"
+    )]
+    pub disk_size_gib: u64,
     /// Guest vCPU count; QEMU always receives `threads=1`.
     pub vcpus: u32,
     /// System disk controller.
@@ -602,6 +621,7 @@ impl VmConfig {
             schema_version: VM_SCHEMA_VERSION,
             name: name.into(),
             ram_mib: u64::from(DEFAULT_RAM_MIB),
+            disk_size_gib: DEFAULT_DISK_SIZE_GIB,
             vcpus: DEFAULT_VCPUS,
             disk_bus: DiskBus::Nvme,
             installer_attached: true,
@@ -638,6 +658,15 @@ impl Validate for VmConfig {
                 "expected {}..={} MiB",
                 RAM_MIB_RANGE.start(),
                 RAM_MIB_RANGE.end()
+            ),
+        )?;
+        ContractError::require(
+            DISK_SIZE_GIB_RANGE.contains(&self.disk_size_gib),
+            "disk_size_gib",
+            format!(
+                "expected {}..={} GiB",
+                DISK_SIZE_GIB_RANGE.start(),
+                DISK_SIZE_GIB_RANGE.end()
             ),
         )?;
         ContractError::require(
@@ -965,9 +994,9 @@ mod tests {
     use std::path::Path;
 
     use crate::contracts::{
-        ContractError, ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, RAM_MIB_RANGE,
-        RESOLUTION_HEIGHT_RANGE, RESOLUTION_WIDTH_RANGE, Resolution, SCAN_POLICY_RUNTIME,
-        VCPU_RANGE, Validate, VmConfig, parse_toml,
+        ContractError, DEFAULT_DISK_SIZE_GIB, DISK_SIZE_GIB_RANGE, ForwardBind, ForwardProtocol,
+        GraphicsMode, GuestForward, RAM_MIB_RANGE, RESOLUTION_HEIGHT_RANGE, RESOLUTION_WIDTH_RANGE,
+        Resolution, SCAN_POLICY_RUNTIME, VCPU_RANGE, Validate, VmConfig, parse_toml,
     };
 
     fn assert_invalid(
@@ -1000,6 +1029,14 @@ mod tests {
                 with(|config| config.ram_mib = RAM_MIB_RANGE.start() - 1),
             ),
             (
+                "disk_size_gib",
+                with(|config| config.disk_size_gib = DISK_SIZE_GIB_RANGE.start() - 1),
+            ),
+            (
+                "disk_size_gib",
+                with(|config| config.disk_size_gib = DISK_SIZE_GIB_RANGE.end() + 1),
+            ),
+            (
                 "vcpus",
                 with(|config| config.vcpus = VCPU_RANGE.start() - 1),
             ),
@@ -1021,6 +1058,43 @@ mod tests {
                 Err(ContractError::Invalid { field, .. }) => assert_eq!(field, expected),
                 other => panic!("expected Invalid {{ field: {expected:?} }}, got {other:?}"),
             }
+        }
+    }
+
+    /// Disk size: absent reads as the default (128 GiB) and the default is
+    /// not serialized; a non-default size round-trips under its key.
+    #[test]
+    fn vm_config_disk_size_defaults_and_round_trips() {
+        let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+             disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+             audio = true\nverbose = false\nhidpi = \"1x\"\n\
+             mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+             [resolution]\nwidth = 1920\nheight = 1080\n";
+        let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed.disk_size_gib, DEFAULT_DISK_SIZE_GIB);
+        assert_eq!(parsed.disk_size_gib, 128);
+
+        let plain = VmConfig::new("macos-tahoe");
+        assert_eq!(plain.disk_size_gib, 128);
+        let raw = toml::to_string(&plain).expect("serialize vm config");
+        assert!(!raw.contains("disk_size_gib"), "{raw}");
+
+        let mut config = VmConfig::new("macos-tahoe");
+        config.disk_size_gib = 64;
+        config.validate().expect("64 GiB disk is valid");
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        assert!(raw.contains("disk_size_gib = 64"), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, config);
+
+        for bad in [31, 16385] {
+            let mut config = VmConfig::new("macos-tahoe");
+            config.disk_size_gib = bad;
+            assert_invalid(
+                config.validate(),
+                "disk_size_gib",
+                "expected 32..=16384 GiB",
+            );
         }
     }
 
