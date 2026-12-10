@@ -18,7 +18,7 @@ All notable changes to Reims Studio are recorded here. The format follows
 - Versions are compared by tag, so the tag must be `v<major>.<minor>.<patch>`
   without a second `v`.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-10
 
 ### Highlights
 

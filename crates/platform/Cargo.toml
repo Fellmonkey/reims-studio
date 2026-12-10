@@ -1,6 +1,6 @@
 [package]
 name = "reims-platform"
-version = "0.4.2"
+version = "0.5.0"
 description = "Versioned QEMU command adapter and host checks for Reims Studio"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,12 +8,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-reims-core = { version = "0.4.2", path = "../core" }
+reims-core = { version = "0.5.0", path = "../core" }
 thiserror.workspace = true
 sysinfo.workspace = true
 
 [dev-dependencies]
-reims-testkit = { version = "0.4.2", path = "../testkit" }
+reims-testkit = { version = "0.5.0", path = "../testkit" }
 proptest.workspace = true
 # PNG codecs for clipboard images (guest-supplied bytes are untrusted, so
 # decoding goes through explicit `image::Limits`): the Windows backend uses
