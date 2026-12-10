@@ -35,23 +35,84 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     // Clipboard block: what sync needs from the guest, stated plainly.
     // The agent proves itself by pushing guest-originated text
     // (`agent_active`); until then the one-time Terminal setup is shown.
-    let clipboard_status: Ui<'a> = if studio.bridge.agent_active {
-        row![
-            t::badge(tr.tr("dash-clip-active"), t::Tone::Success),
-            t::muted(theme, tr.tr("dash-clip-active-hint")),
+    // A disabled policy replaces the setup badge entirely, and the
+    // summary line (direction, kinds, bridge counters when read)
+    // always shows what the policy currently allows.
+    let policy = crate::current_clipboard_policy(studio);
+    let mut summary_detail = tr.tr(match policy.direction {
+        reims_core::prelude::ClipboardDirection::Bidirectional => {
+            "cfg-clipboard-direction-bidirectional"
+        }
+        reims_core::prelude::ClipboardDirection::HostToGuest => {
+            "cfg-clipboard-direction-host-to-guest"
+        }
+        reims_core::prelude::ClipboardDirection::GuestToHost => {
+            "cfg-clipboard-direction-guest-to-host"
+        }
+    });
+    let mut kinds: Vec<String> = Vec::new();
+    if policy.sync_text {
+        kinds.push(tr.tr("cfg-clipboard-text"));
+    }
+    if policy.sync_files {
+        kinds.push(tr.tr("cfg-clipboard-files"));
+    }
+    if policy.sync_images {
+        kinds.push(tr.tr("cfg-clipboard-images"));
+    }
+    if !kinds.is_empty() {
+        summary_detail.push_str(" · ");
+        summary_detail.push_str(&kinds.join(", "));
+    }
+    if let Some(stats) = studio.bridge.clipboard_stats {
+        summary_detail.push_str(&format!(
+            " · H→G {} · G→H {}",
+            stats.host_to_guest_total(),
+            stats.guest_to_host_total()
+        ));
+    }
+    let clipboard_summary: Ui<'a> = t::muted(
+        theme,
+        tr.tr_args(
+            "dash-clip-summary",
+            &crate::i18n::make_args([("detail", crate::i18n::owned_arg(summary_detail))]),
+        ),
+    );
+    let clipboard_status: Ui<'a> = if !policy.enabled {
+        column![
+            t::badge(tr.tr("dash-clip-off"), t::Tone::Warning),
+            clipboard_summary,
         ]
         .spacing(tokens::GAP_XS)
-        .wrap()
+        ._boxed()
+    } else if studio.bridge.agent_active {
+        column![
+            row![
+                t::badge(tr.tr("dash-clip-active"), t::Tone::Success),
+                t::muted(theme, tr.tr("dash-clip-active-hint")),
+            ]
+            .spacing(tokens::GAP_XS)
+            .wrap()
+            ._boxed(),
+            clipboard_summary,
+        ]
+        .spacing(tokens::GAP_XS)
         ._boxed()
     } else if studio.vm.launched && studio.bridge.healthy {
         column![
             t::badge(tr.tr("dash-clip-needs-setup"), t::Tone::Warning),
             t::muted(theme, tr.tr("dash-clip-setup-hint")),
+            clipboard_summary,
         ]
         .spacing(tokens::GAP_XS)
         ._boxed()
     } else {
-        t::muted(theme, tr.tr("dash-clip-stopped-hint"))
+        column![
+            t::muted(theme, tr.tr("dash-clip-stopped-hint")),
+            clipboard_summary,
+        ]
+        .spacing(tokens::GAP_XS)
+        ._boxed()
     };
     let network = network_editor(studio, theme);
     let body: Ui<'a> = column![
@@ -63,8 +124,11 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .wrap(),
         t::muted(theme, tr.tr("dash-tools-clipboard")),
         clipboard_status,
-        format::maybe((!studio.bridge.agent_active).then(|| t::code(theme, bootstrap.clone()))),
-        format::maybe((!studio.bridge.agent_active).then(|| {
+        format::maybe(
+            (!studio.bridge.agent_active && policy.enabled)
+                .then(|| t::code(theme, bootstrap.clone())),
+        ),
+        format::maybe((!studio.bridge.agent_active && policy.enabled).then(|| {
             row![
                 t::secondary(
                     tr.tr("dash-copy-command"),
@@ -130,6 +194,28 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         row![
             t::secondary(tr.tr("dash-open-share"), Message::OpenPath(share)),
             t::secondary(tr.tr("dash-open-incoming"), Message::OpenPath(incoming)),
+        ]
+        .spacing(tokens::GAP_SM)
+        .wrap(),
+        row![
+            t::secondary_enabled(
+                tr.tr("dash-send-to-guest"),
+                (studio.vm.launched
+                    && studio.bridge.agent_active
+                    && policy.allows_host_to_guest(reims_core::prelude::ClipKind::Files)
+                    && studio.bridge.frontmost_paste.is_none()
+                    && !studio.bridge.frontmost_write_pending)
+                    .then_some(Message::SendIncomingToGuest),
+            ),
+            t::secondary_enabled(
+                tr.tr("dash-send-to-guest-picker"),
+                (studio.vm.launched
+                    && studio.bridge.agent_active
+                    && policy.allows_host_to_guest(reims_core::prelude::ClipKind::Files)
+                    && studio.bridge.frontmost_paste.is_none()
+                    && !studio.bridge.frontmost_write_pending)
+                    .then_some(Message::PickFilesForGuest),
+            ),
         ]
         .spacing(tokens::GAP_SM)
         .wrap(),

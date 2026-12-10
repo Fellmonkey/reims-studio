@@ -6,9 +6,10 @@ use crate::state::KeyMod;
 use crate::ui::theme::Notice;
 use crate::ui::toast::Kind as ToastKind;
 use crate::{
-    InstallerKind, Message, Studio, apply_edit, save_settings, set_vm_audio,
-    set_vm_auto_guest_setup, set_vm_disk_bus, set_vm_display_settings, set_vm_forwards,
-    set_vm_graphics, set_vm_keymap, set_vm_resolution, set_vm_sizing,
+    InstallerKind, Message, Studio, apply_edit, current_clipboard_policy, save_settings,
+    set_vm_audio, set_vm_auto_guest_setup, set_vm_clipboard_policy, set_vm_disk_bus,
+    set_vm_display_settings, set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_resolution,
+    set_vm_sizing,
 };
 use reims_core::contracts::DISPLAYS_RANGE;
 use reims_core::prelude::{
@@ -89,7 +90,26 @@ fn apply_keymap(studio: &mut Studio, keymap: KeymapConfig, announce: bool) {
     }
 }
 
-/// Persists the display/clipboard toggles into an existing VM contract, as
+/// Applies a clipboard policy choice to the form and, when a VM contract
+/// already exists (the Settings page), writes it into `vm.toml` at once
+/// and retunes the running bridge's policy handle. In the wizard there
+/// is no contract yet, so the form value alone rides the creation job.
+fn apply_clipboard_policy(studio: &mut Studio, policy: reims_core::prelude::ClipboardPolicy) {
+    studio.form.clipboard = policy;
+    if studio.vm_config.is_none() {
+        return;
+    }
+    let result = set_vm_clipboard_policy(studio, policy);
+    announce_vm_save(
+        studio,
+        result,
+        "act-clipboard-policy-saved",
+        "act-clipboard-policy-saved-log",
+        "act-clipboard-policy-not-saved",
+    );
+}
+
+/// Persists the display toggles into an existing VM contract, as
 /// [`apply_keymap`] persists the keymap. In the wizard there is no contract
 /// yet, so the form values alone ride the creation job.
 fn apply_display_settings(studio: &mut Studio) {
@@ -108,6 +128,28 @@ fn apply_display_settings(studio: &mut Studio) {
                     .tr_error("act-display-not-saved", error.to_string()),
             );
             studio.push_log(studio.locale.tr("act-display-save-failed-log"));
+        }
+    }
+}
+
+/// Persists the fullscreen-hotkey preference through the single prefs
+/// builder every toggle uses. `announce` is false for per-keystroke
+/// chord edits (a success line per character would bury the log);
+/// write failures always surface in the status line.
+fn save_hotkey_prefs(studio: &mut Studio, announce: bool) {
+    let prefs = super::current_ui_prefs(studio);
+    match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
+        Ok(()) if announce => {
+            studio.status = Notice::success(studio.locale.tr("act-settings-saved-status"));
+            studio.push_log(studio.locale.tr("act-settings-saved-log"));
+        }
+        Ok(()) => {}
+        Err(error) => {
+            let text = studio
+                .locale
+                .tr_error("appearance-not-saved", error.to_string());
+            studio.status = Notice::error(text.clone());
+            studio.push_log(text);
         }
     }
 }
@@ -398,9 +440,84 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
             apply_display_settings(studio);
             Task::none()
         }
-        Message::ToggleClipboardFiles(on) => {
-            studio.form.clipboard_files = on;
-            apply_display_settings(studio);
+        Message::SetFullscreenHotkeyEnabled(on) => {
+            if on {
+                // Arming validates the draft as typed: an invalid chord
+                // refuses with the inline invalid note (and this notice)
+                // and nothing is written — the saved chord stays.
+                match reims_platform::parse_hotkey_chord(
+                    &studio.fullscreen_hotkey.chord_draft.clone(),
+                ) {
+                    Ok(chord) => {
+                        studio.fullscreen_hotkey.saved_chord = chord.canonical();
+                        studio.fullscreen_hotkey.invalid = false;
+                        studio.fullscreen_hotkey.enabled = true;
+                        save_hotkey_prefs(studio, true);
+                    }
+                    Err(_) => {
+                        studio.fullscreen_hotkey.invalid = true;
+                        let text = studio.locale.tr("cfg-fullscreen-hotkey-invalid");
+                        studio.status = Notice::error(text.clone());
+                        studio.push_log(text);
+                    }
+                }
+            } else {
+                studio.fullscreen_hotkey.enabled = false;
+                if let Some(service) = &studio.fullscreen_hotkey.service {
+                    service.set_inactive();
+                }
+                save_hotkey_prefs(studio, true);
+            }
+            Task::none()
+        }
+        Message::EditFullscreenHotkeyChord(value) => {
+            studio.fullscreen_hotkey.chord_draft = value.clone();
+            match reims_platform::parse_hotkey_chord(&value) {
+                Ok(chord) => {
+                    // One-line saver: every valid edit persists at once
+                    // (the binding-editor rows do the same); errors
+                    // surface in the status line, never as a panic.
+                    studio.fullscreen_hotkey.saved_chord = chord.canonical();
+                    studio.fullscreen_hotkey.invalid = false;
+                    save_hotkey_prefs(studio, false);
+                }
+                Err(_) => {
+                    // Started-but-invalid draft: show the inline note,
+                    // persist nothing. An emptied field shows no note
+                    // (the binding rows' pristine-row rule).
+                    studio.fullscreen_hotkey.invalid = !value.trim().is_empty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetClipboardEnabled(on) => {
+            let mut policy = current_clipboard_policy(studio);
+            policy.enabled = on;
+            apply_clipboard_policy(studio, policy);
+            Task::none()
+        }
+        Message::SetClipboardDirection(direction) => {
+            let mut policy = current_clipboard_policy(studio);
+            policy.direction = direction;
+            apply_clipboard_policy(studio, policy);
+            Task::none()
+        }
+        Message::ToggleClipboardSyncText(on) => {
+            let mut policy = current_clipboard_policy(studio);
+            policy.sync_text = on;
+            apply_clipboard_policy(studio, policy);
+            Task::none()
+        }
+        Message::ToggleClipboardSyncFiles(on) => {
+            let mut policy = current_clipboard_policy(studio);
+            policy.sync_files = on;
+            apply_clipboard_policy(studio, policy);
+            Task::none()
+        }
+        Message::ToggleClipboardSyncImages(on) => {
+            let mut policy = current_clipboard_policy(studio);
+            policy.sync_images = on;
+            apply_clipboard_policy(studio, policy);
             Task::none()
         }
         Message::SetKeymapPreset(preset) => {

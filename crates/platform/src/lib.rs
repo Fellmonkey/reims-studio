@@ -39,7 +39,9 @@ pub mod adapter;
 // crate reaches through these module paths, so they stay `pub(crate)`.
 pub(crate) mod clipboard;
 pub mod cpu;
+pub(crate) mod fullscreen;
 pub(crate) mod guest_window;
+pub(crate) mod hotkey;
 pub mod metrics;
 pub(crate) mod monitors;
 pub mod preflight;
@@ -54,9 +56,14 @@ pub use clipboard::{
     write_clipboard_png,
 };
 pub use cpu::{AffinityMode, AffinityPlan, CpuTopology, tune_qemu_process};
+pub use fullscreen::{FullscreenError, WindowRect};
 pub use guest_window::{
-    GuestWindowHandle, client_size, find_guest_window, forget_saved_window_style,
-    resize_preserving_aspect, set_borderless,
+    GuestWindowHandle, client_size, find_guest_window, forget_saved_window_style, is_fullscreen,
+    resize_preserving_aspect, set_borderless, toggle_fullscreen, window_is_foreground, window_rect,
+};
+pub use hotkey::{
+    DEFAULT_FULLSCREEN_HOTKEY, FullscreenHotkeyService, HotkeyChord, HotkeyEvent,
+    parse_hotkey_chord,
 };
 pub use metrics::{
     HostMetrics, VmMetrics, find_qemu_pid, free_bytes_at, process_created_at,

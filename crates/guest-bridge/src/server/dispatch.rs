@@ -50,16 +50,28 @@ pub(super) async fn dispatch(
         return dispatch_dav(stream, state, method, target, header, body).await;
     }
 
-    match (method, target) {
+    // Only the clipboard routes read a query string (the longpoll
+    // `?since=&wait=` form); DAV and the manifest above keep the raw
+    // target untouched.
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    };
+    match (method, path) {
         ("GET", "/clipboard") => clipboard_http::handle_clipboard_get(stream, state).await,
-        ("POST", "/clipboard") => clipboard_http::handle_clipboard_post(stream, state, body).await,
+        ("POST", "/clipboard") => {
+            clipboard_http::handle_clipboard_post(stream, state, body, header).await
+        }
         ("GET", "/clipboard.json") => {
-            clipboard_http::handle_clipboard_json_get(stream, state).await
+            clipboard_http::handle_clipboard_json_get(stream, state, query).await
         }
         ("POST", "/clipboard.json") => {
-            clipboard_http::handle_clipboard_json_post(stream, state, body).await
+            clipboard_http::handle_clipboard_json_post(stream, state, body, header).await
         }
-        ("GET", "/clipboard/meta") => clipboard_http::handle_clipboard_meta(stream, state).await,
+        ("GET", "/clipboard/meta") => {
+            clipboard_http::handle_clipboard_meta(stream, state, query).await
+        }
+        ("GET", "/clipboard/stats") => clipboard_http::handle_clipboard_stats(stream, state).await,
         ("GET", "/clipboard/ack") => clipboard_http::handle_clipboard_ack_get(stream, state).await,
         ("POST", "/clipboard/ack") => {
             clipboard_http::handle_clipboard_ack_post(stream, state, body).await
@@ -143,10 +155,10 @@ pub(super) async fn dispatch(
             clipboard_http::handle_clipboard_image_get(stream, state).await
         }
         ("POST", "/clipboard/image") => {
-            clipboard_http::handle_clipboard_image_post(stream, state, body).await
+            clipboard_http::handle_clipboard_image_post(stream, state, body, header).await
         }
         ("POST", "/clipboard/from-files") => {
-            clipboard_http::handle_clipboard_from_files(stream, state, body).await
+            clipboard_http::handle_clipboard_from_files(stream, state, body, header).await
         }
         ("GET", path) if path.starts_with("/clipboard/bytes/") => {
             clipboard_http::handle_clipboard_bytes(stream, state, path).await

@@ -303,6 +303,81 @@ class GuestAgentScriptTests(unittest.TestCase):
             loop.index('if [ -n "${remote}" ]'),
         )
 
+    def test_longpoll_policy_cache_and_loop_order(self) -> None:
+        # The foreground longpoll helper: no -f (the status code is the
+        # result), headers+body to files, policy header parsed into the
+        # clip_* globals, snapshot only refreshed on a 200.
+        helper = function_body(self.text, "bridge_longpoll_meta")
+        self.assertIn("--connect-timeout 2", helper)
+        self.assertIn("--max-time", helper)
+        self.assertIn("-D \"$lp_headers_file\"", helper)
+        self.assertIn("-w '%{http_code}'", helper)
+        self.assertNotIn("curl -f", helper)
+        self.assertIn("grep -i '^X-Clip-Policy:'", helper)
+        self.assertIn('clip_enabled="${lp_kv#enabled=}"', helper)
+        self.assertIn('clip_direction="${lp_kv#dir=}"', helper)
+        self.assertIn('if [ "$lp_status" = "200" ]', helper)
+        # Defaults allow everything until the first bridge answer, and
+        # the first longpoll starts at since=0 (immediate 200).
+        self.assertIn('clip_enabled=1', self.text)
+        self.assertIn('clip_sync_files=1', self.text)
+        self.assertIn("lp_since=0", self.text)
+        # The meta fetch moved out of apply_typed_from_host into the
+        # longpoll snapshot; bytes/image stay fast downloads.
+        apply = function_body(self.text, "apply_typed_from_host")
+        self.assertIn('meta_kind="$lp_meta_kind"', apply)
+        self.assertNotIn('/clipboard/meta" "$meta_tmp_file"', self.text)
+        self.assertIn("bridge_download_fast", apply)
+        # Loop order: longpoll first, then the mount/frontmost cadences,
+        # clipboard blocks, apply, and /input/drain AFTER all clipboard
+        # work (the documented IME coordination point). The fixed
+        # sleep 1 pacing is gone; errors pace with sleep 2.
+        loop = self.text[self.text.index("\nwhile true; do") :]
+        self.assertIn(
+            'bridge_longpoll_meta "${url}/clipboard/meta?since=${lp_since}&wait=1" 1',
+            loop,
+        )
+        self.assertLess(
+            loop.index("bridge_longpoll_meta"), loop.index("maybe_start_mount_tick")
+        )
+        self.assertLess(
+            loop.index("maybe_start_mount_tick"),
+            loop.index("sync_guest_typed || true"),
+        )
+        self.assertLess(
+            loop.index("sync_guest_typed || true"),
+            loop.index("apply_typed_from_host || true"),
+        )
+        self.assertLess(
+            loop.index("apply_typed_from_host || true"),
+            loop.index("type_queued_input || true"),
+        )
+        self.assertIn("/input/drain stays AFTER all clipboard work", loop)
+        self.assertNotIn("\n  sleep 1\n", loop)
+        self.assertIn("sleep 2", loop)
+        self.assertIn('clip_enabled=0', loop)
+        # Policy gates: image upload before its osascript capture, files
+        # upload after detection but before the upload, legacy text
+        # upload in the loop, and every apply kind in apply_typed.
+        image = function_body(self.text, "sync_guest_image")
+        self.assertLess(
+            image.index("guest_upload_allowed image"),
+            image.index("run_osascript_bounded"),
+        )
+        files = function_body(self.text, "sync_guest_files")
+        self.assertLess(
+            files.index("guest_upload_allowed files"),
+            files.index("bridge_post_file"),
+        )
+        self.assertIn("guest_upload_allowed text", loop)
+        for kind in ("text", "files", "image"):
+            self.assertIn(f"host_apply_allowed {kind}", apply)
+        # The combined checks themselves: master switch + direction.
+        for name in ("guest_upload_allowed", "host_apply_allowed"):
+            body = function_body(self.text, name)
+            self.assertIn('"$clip_enabled" = "1"', body)
+            self.assertIn("clip_direction", body)
+
     def test_paste_retention_fast_routing_and_bounded_commands(self) -> None:
         inject = function_body(self.text, "inject_text_paste")
         # Staged changeCount is persisted at stage time (temp+mv inside
@@ -614,9 +689,12 @@ class GuestAgentScriptTests(unittest.TestCase):
         )
 
     def test_files_apply_counter_order(self) -> None:
-        start = self.text.index("\n    files)")
-        end = self.text.index("\n    image)", start)
-        seg = self.text[start:end]
+        # Scoped to apply_typed_from_host: the policy helpers carry
+        # their own `files)`/`image)` case branches at the same indent.
+        apply = function_body(self.text, "apply_typed_from_host")
+        start = apply.index("\n    files)")
+        end = apply.index("\n    image)", start)
+        seg = apply[start:end]
         # host_last_id is recorded before the ack, and the ack precedes
         # the applied-counter bump.
         self.assertLess(

@@ -44,6 +44,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 (8.0, host_tuning(studio, theme)),
                 (9.0, ports(studio, theme)),
                 (11.0, display_card(studio, theme)),
+                (10.0, clipboard_card(studio, theme)),
                 (13.0, vm_card(studio, theme)),
                 (14.0, keymap_card(studio, theme)),
                 (4.0, maintenance(studio, theme)),
@@ -938,9 +939,10 @@ fn ports<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     )
 }
 
-/// Guest display and clipboard: aspect lock, auto-resolution, borderless
-/// window and typed clipboard sync, plus the read-only list of additional
-/// shared folders from `vm.toml` (edited there, like other VM settings).
+/// Guest display: aspect lock, auto-resolution, borderless window, plus
+/// the read-only list of additional shared folders from `vm.toml`
+/// (edited there, like other VM settings). The clipboard policy has its
+/// own card beside this one ([`clipboard_card`]).
 fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     let shared_lines = studio.vm_config.as_ref().map_or_else(
@@ -1018,17 +1020,109 @@ fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 "cfg-display-borderless-note",
             ),
             t::divider(),
-            toggle_row(
-                studio,
-                theme,
-                "cfg-display-clipboard-files",
-                studio.form.clipboard_files,
-                Message::ToggleClipboardFiles,
-                "cfg-display-clipboard-files-note",
-            ),
+            column![
+                toggle_row(
+                    studio,
+                    theme,
+                    "cfg-fullscreen-hotkey",
+                    studio.fullscreen_hotkey.enabled,
+                    Message::SetFullscreenHotkeyEnabled,
+                    "cfg-fullscreen-hotkey-note",
+                ),
+                field(
+                    studio.locale.rtl(),
+                    tr.tr("cfg-fullscreen-hotkey"),
+                    &studio.fullscreen_hotkey.chord_draft,
+                    "Ctrl+Shift+F",
+                    Message::EditFullscreenHotkeyChord,
+                ),
+                format::maybe(
+                    studio
+                        .fullscreen_hotkey
+                        .invalid
+                        .then(|| t::muted(theme, tr.tr("cfg-fullscreen-hotkey-invalid")))
+                ),
+            ]
+            .spacing(tokens::GAP_SM)
+            ._boxed(),
             t::divider(),
             t::body(theme, tr.tr("settings-shared-title")),
             t::muted(theme, shared_lines),
+        ]
+        .spacing(tokens::GAP_MD)
+        ._boxed(),
+    )
+}
+
+/// Clipboard sync policy: master switch, direction and per-kind toggles.
+/// Every control saves the whole policy into `vm.toml` at once (and
+/// retunes the running bridge) through the savers in `form.rs`; the
+/// wizard mirrors the master switch and kind toggles (see
+/// `setup::configure`), the direction tabs live here.
+fn clipboard_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    let policy = studio.form.clipboard;
+    t::card_headed(
+        studio.locale.rtl(),
+        tr.tr("settings-clipboard-eyebrow"),
+        tr.tr("settings-clipboard-title"),
+        "vm.toml",
+        column![
+            toggle_row(
+                studio,
+                theme,
+                "cfg-clipboard-enabled",
+                policy.enabled,
+                Message::SetClipboardEnabled,
+                "cfg-clipboard-enabled-note",
+            ),
+            t::divider(),
+            column![
+                t::muted(theme, tr.tr("cfg-clipboard-direction")),
+                enum_tabs(
+                    vec![
+                        tr.tr("cfg-clipboard-direction-bidirectional"),
+                        tr.tr("cfg-clipboard-direction-host-to-guest"),
+                        tr.tr("cfg-clipboard-direction-guest-to-host"),
+                    ],
+                    policy.direction,
+                    |index| match index {
+                        0 => reims_core::prelude::ClipboardDirection::Bidirectional,
+                        1 => reims_core::prelude::ClipboardDirection::HostToGuest,
+                        _ => reims_core::prelude::ClipboardDirection::GuestToHost,
+                    },
+                    Message::SetClipboardDirection,
+                ),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed(),
+            t::divider(),
+            toggle_row(
+                studio,
+                theme,
+                "cfg-clipboard-text",
+                policy.sync_text,
+                Message::ToggleClipboardSyncText,
+                "cfg-clipboard-text-note",
+            ),
+            t::divider(),
+            toggle_row(
+                studio,
+                theme,
+                "cfg-clipboard-files",
+                policy.sync_files,
+                Message::ToggleClipboardSyncFiles,
+                "cfg-clipboard-files-note",
+            ),
+            t::divider(),
+            toggle_row(
+                studio,
+                theme,
+                "cfg-clipboard-images",
+                policy.sync_images,
+                Message::ToggleClipboardSyncImages,
+                "cfg-clipboard-images-note",
+            ),
         ]
         .spacing(tokens::GAP_MD)
         ._boxed(),

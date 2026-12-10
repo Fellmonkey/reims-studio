@@ -28,10 +28,13 @@ pub use io::{
 pub use settings::Settings;
 pub use signatures::{CrashSignature, Severity, SignatureCatalog};
 pub use vm::{
-    CpuVendor, DiskBus, ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, HiDpi,
-    HostProfile, KeyBinding, KeymapConfig, KeymapPreset, ModTarget, Resolution, SHAPE_STEP_MAX,
-    SharedFolder, SmbiosConfig, UsbDevice, VmBackend, VmConfig, effective_resolution,
-    nearest_shape, reduced_ratio, resolution_setting, shape_step,
+    CLIPBOARD_FILES_BYTES_RANGE, CLIPBOARD_IMAGE_BYTES_RANGE, CLIPBOARD_TEXT_BYTES_RANGE, ClipKind,
+    ClipboardDirection, ClipboardLimits, ClipboardPolicy, CpuVendor, DEFAULT_CLIPBOARD_FILES_BYTES,
+    DEFAULT_CLIPBOARD_IMAGE_BYTES, DEFAULT_CLIPBOARD_TEXT_BYTES, DiskBus, ForwardBind,
+    ForwardProtocol, GraphicsMode, GuestForward, HiDpi, HostProfile, KeyBinding, KeymapConfig,
+    KeymapPreset, ModTarget, Resolution, SHAPE_STEP_MAX, SharedFolder, SmbiosConfig, UsbDevice,
+    VmBackend, VmConfig, effective_clipboard_policy, effective_resolution, nearest_shape,
+    reduced_ratio, resolution_setting, shape_step,
 };
 
 /// Schema version of `manifest.json`.

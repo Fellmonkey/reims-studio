@@ -5,7 +5,10 @@ use std::sync::atomic::Ordering;
 use iced::{Task, clipboard};
 
 use super::autoupdate::update_check_task;
-use super::bridge::{bridge_credentials, bridge_health_task, type_guest_setup_task};
+use super::bridge::{
+    FrontmostPasteAction, bridge_credentials, bridge_health_task, frontmost_paste_action,
+    paste_chord_keys, type_guest_setup_task,
+};
 use crate::guest_network_task;
 use crate::guest_paste_pending_task;
 use crate::state::Job;
@@ -149,16 +152,63 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
             studio.bridge.health_pending = false;
         }
     }
+    // Host-to-guest capture contour: one round (iced text read → typed
+    // capture → post) at a time, and only while the policy lets some
+    // kind travel host-to-guest. On Windows the clipboard sequence is a
+    // cheap OS call, so the tick probes it every tick and skips the
+    // round entirely while it is unchanged; elsewhere (the probe spawns
+    // the clip-tool helper) the round keeps its every-4-ticks cadence.
+    let clipboard_policy = crate::current_clipboard_policy(studio);
     if studio.vm.launched
         && studio.bridge.healthy
-        && !studio.bridge.clipboard_pending
-        && studio.ticks.is_multiple_of(4)
+        && !studio.bridge.clipboard_capture_pending
+        && clipboard_policy.allows_any_host_to_guest()
     {
-        studio.bridge.clipboard_pending = true;
-        tasks.push(
-            clipboard::read_text()
-                .map(|result| Message::HostClipboardRead(result.ok().map(|text| (*text).clone()))),
-        );
+        #[cfg(windows)]
+        let sequence_unchanged = {
+            let sequence = reims_platform::clipboard_sequence();
+            let unchanged = sequence != 0 && sequence == studio.bridge.clipboard_probe_sequence;
+            if !unchanged {
+                studio.bridge.clipboard_probe_sequence = sequence;
+            }
+            unchanged
+        };
+        #[cfg(not(windows))]
+        let sequence_unchanged = false;
+        // Windows rounds start on the tick a changed sequence is first
+        // probed; elsewhere the round keeps the every-4-ticks cadence.
+        #[cfg(windows)]
+        let due = !sequence_unchanged;
+        #[cfg(not(windows))]
+        let due = studio.ticks.is_multiple_of(4);
+        if due {
+            studio.bridge.clipboard_capture_pending = true;
+            tasks.push(
+                clipboard::read_text().map(|result| {
+                    Message::HostClipboardRead(result.ok().map(|text| (*text).clone()))
+                }),
+            );
+        }
+    }
+    // Guest-to-host contour: one longpoll in flight while the policy
+    // lets some kind travel guest-to-host. The tick (re)starts it only
+    // when none is in flight; a `304` answer restarts it immediately
+    // from the GuestTypedClipboard handler instead.
+    if studio.vm.launched
+        && studio.bridge.healthy
+        && !studio.bridge.clipboard_guest_pending
+        && clipboard_policy.allows_any_guest_to_host()
+        && let Some((port, token)) = bridge_credentials(studio)
+    {
+        studio.bridge.clipboard_guest_pending = true;
+        tasks.push(crate::guest_typed_clipboard_task(
+            port,
+            token,
+            studio.portable_root.clone(),
+            studio.bridge.clipboard_posted_fingerprint.clone(),
+            studio.bridge.clipboard_guest_since,
+            clipboard_policy,
+        ));
     }
     // Guest-window preferences (borderless, aspect lock) are applied to the
     // engine's window here: the launcher finds it by the QEMU pid and never
@@ -172,10 +222,14 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         // preference the launcher itself must apply to the window: a
         // shaped VM's aspect is kept by the engine natively, on Wayland
         // included, so only the fallback snap counts as active here.
+        // Fullscreen desire counts too: the window must be discovered
+        // even when borderless/aspect preferences are off.
         let prefs_active = studio
             .vm_config
             .as_ref()
-            .is_some_and(|config| config.borderless || aspect_lock_fallback(config));
+            .is_some_and(|config| config.borderless || aspect_lock_fallback(config))
+            || studio.vm.fullscreen_on
+            || studio.vm.fullscreen_applied;
         let probe_reachable = !cfg!(target_os = "linux")
             || guest_window_probe_reachable(
                 std::env::var_os("WAYLAND_DISPLAY").is_some(),
@@ -223,6 +277,10 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         studio.vm.clear_guest_window_state();
         studio.vm.window_discovery_pending = false;
     }
+    // Fullscreen hotkey: register while the guest window holds the
+    // foreground (piggybacking the discovery state above), drain its
+    // events into the same ToggleFullscreen the buttons send.
+    sync_fullscreen_hotkey(studio, &mut tasks);
     // The guest reports its addresses about once a minute; reading them back
     // less often than the clipboard loop keeps this to one loopback GET.
     if studio.vm.launched
@@ -232,7 +290,18 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         && let Some((port, token)) = bridge_credentials(studio)
     {
         studio.bridge.network_pending = true;
-        tasks.push(guest_network_task(port, token, studio.locale.active));
+        tasks.push(guest_network_task(
+            port,
+            token.clone(),
+            studio.locale.active,
+        ));
+        // The bridge clipboard counters ride the same cadence as the
+        // network report (one extra loopback GET per cycle), feeding
+        // the dashboard Guest Tools summary.
+        if !studio.bridge.clipboard_stats_pending {
+            studio.bridge.clipboard_stats_pending = true;
+            tasks.push(crate::guest_clipboard_stats_task(port, token));
+        }
     }
     // The guest agent reports its frontmost app continuously; frontmost
     // changes matter sooner than the minute-cadence network address
@@ -263,6 +332,53 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     {
         studio.bridge.paste_fetch_pending = true;
         tasks.push(guest_paste_pending_task(port, token, studio.locale.active));
+    }
+    // Frontmost-app send: the files are on the host clipboard and the
+    // capture contour owes their bridge publication. The tick presses
+    // Cmd+V exactly once the posted fingerprint proves publication (and
+    // the soft deadline gave the agent its apply moment), or fails
+    // honestly at the hard deadline. A staged guest paste in flight owns
+    // the chord meanwhile, so the press waits for it.
+    if studio.vm.launched {
+        // Stamp the first sighting of this send's publication: the
+        // agent's apply grace runs from here, not from the bridge post.
+        if let Some(pending) = studio.bridge.frontmost_paste.as_mut()
+            && pending.published_at.is_none()
+            && !pending.expected_fingerprint.is_empty()
+            && studio.bridge.clipboard_posted_fingerprint == pending.expected_fingerprint
+        {
+            pending.published_at = Some(std::time::Instant::now());
+        }
+        let action = studio.bridge.frontmost_paste.as_ref().map(|pending| {
+            frontmost_paste_action(
+                pending.started_at.elapsed(),
+                pending.published_at.map(|seen| seen.elapsed()),
+                pending.sending,
+                studio.bridge.paste_sending,
+            )
+        });
+        match action {
+            Some(FrontmostPasteAction::Press) => {
+                if let Some(pending) = studio.bridge.frontmost_paste.as_mut() {
+                    pending.sending = true;
+                }
+                let keys = paste_chord_keys(studio);
+                let socket = vm_qmp_socket(studio);
+                tasks.push(crate::frontmost_paste_press_task(keys, socket));
+            }
+            Some(FrontmostPasteAction::Timeout) => {
+                studio.bridge.frontmost_paste = None;
+                let text = studio.locale.tr("act-frontmost-paste-timeout");
+                studio.status = crate::ui::theme::Notice::error(text.clone());
+                studio.push_log(text);
+            }
+            Some(FrontmostPasteAction::Wait) | None => {}
+        }
+    } else if studio.bridge.frontmost_paste.is_some() || studio.bridge.frontmost_write_pending {
+        // The VM stopped under a pending send: drop it silently (the
+        // stop transition's notice already covers the session ending).
+        studio.bridge.frontmost_paste = None;
+        studio.bridge.frontmost_write_pending = false;
     }
     // Opt-in automatic guest setup: once per boot, a short grace after the
     // start so the desktop is up, and only while the agent has not answered
@@ -497,8 +613,16 @@ pub(super) fn on_guest_window_discovered(
             if let Some(old) = studio.vm.guest_window
                 && Some(old) != window
             {
+                // Same restore-before-forget rule as
+                // `clear_guest_window_state`: an applied fullscreen on
+                // the replaced handle is exited while its saved
+                // placement still exists.
+                if studio.vm.fullscreen_applied && reims_platform::is_fullscreen(&old) {
+                    let _ = reims_platform::toggle_fullscreen(&old);
+                }
                 reims_platform::forget_saved_window_style(&old);
                 studio.vm.borderless_applied = false;
+                studio.vm.fullscreen_applied = false;
                 studio.vm.aspect_size = None;
                 studio.vm.aspect_stable = 0;
             }
@@ -551,15 +675,41 @@ fn aspect_lock_fallback(config: &VmConfig) -> bool {
         && !resolution_setting(config.resolution, true, true, true).contains(':')
 }
 
-/// Applies borderless and aspect-lock preferences to the running guest
-/// window. Window discovery is cached per boot; failures are silent by
-/// design (an engine build owns its window — the launcher only adjusts it
-/// when the user asked for a preference it can honor).
+/// Whether the borderless apply may run this tick: fullscreen (desired)
+/// outranks it, so a desired fullscreen silences borderless entirely.
+fn borderless_allowed(fullscreen_on: bool) -> bool {
+    !fullscreen_on
+}
+
+/// Whether the aspect snap may run this tick: it stays silent while
+/// fullscreen is desired *or* verified applied — a fullscreen window
+/// must never be aspect-resized out from under the user.
+fn aspect_snap_allowed(fullscreen_on: bool, fullscreen_applied: bool) -> bool {
+    !fullscreen_on && !fullscreen_applied
+}
+
+/// Applies fullscreen, borderless and aspect-lock preferences to the
+/// running guest window, in that priority order. Window discovery is
+/// cached per boot; failures are silent by design (an engine build owns
+/// its window — the launcher only adjusts it when the user asked for a
+/// preference it can honor).
+///
+/// Fullscreen applied is *derived from the platform fact check* each
+/// tick while fullscreen is desired, so a fullscreen set by another
+/// actor (the engine itself, a headless `vm fullscreen` CLI) is adopted
+/// rather than toggled against; while fullscreen is undesired, an
+/// applied fullscreen is exited (fact-guarded, so an external exit is
+/// adopted too) and borderless re-applies cleanly afterwards.
 fn apply_guest_window_preferences(studio: &mut Studio) {
-    let Some(config) = studio.vm_config.clone() else {
-        return;
-    };
-    if !config.borderless && !aspect_lock_fallback(&config) && !studio.vm.borderless_applied {
+    let config = studio.vm_config.clone();
+    let borderless_on = config.as_ref().is_some_and(|config| config.borderless);
+    let aspect_on = config.as_ref().is_some_and(aspect_lock_fallback);
+    if !borderless_on
+        && !aspect_on
+        && !studio.vm.borderless_applied
+        && !studio.vm.fullscreen_on
+        && !studio.vm.fullscreen_applied
+    {
         return;
     }
     // Discovery is asynchronous (see the tick probe above): with no pid
@@ -572,26 +722,72 @@ fn apply_guest_window_preferences(studio: &mut Studio) {
         // this is a runtime reset within the current boot, and a
         // legitimately in-flight discovery probe for this boot must
         // still land. Only the stop transition bumps
-        // (`VmRuntimeState::mark_stopped`). Clearing also forgets the
-        // platform-saved style for the dead pid's window.
+        // (`VmRuntimeState::mark_stopped`). Clearing restores an
+        // applied fullscreen and forgets the platform-saved style for
+        // the dead pid's window.
         studio.vm.clear_guest_window_state();
         return;
     }
     let Some(window) = studio.vm.guest_window else {
         return;
     };
-    if config.borderless {
-        if !studio.vm.borderless_applied && reims_platform::set_borderless(&window, true) {
-            studio.vm.borderless_applied = true;
+    if studio.vm.fullscreen_on {
+        if reims_platform::is_fullscreen(&window) {
+            studio.vm.fullscreen_applied = true;
+        } else {
+            // Enter, then trust only the re-read fact: an engine window
+            // may resist the move, and applied must not claim otherwise.
+            studio.vm.fullscreen_applied = match reims_platform::toggle_fullscreen(&window) {
+                Ok(now_fullscreen) => now_fullscreen,
+                Err(_) => reims_platform::is_fullscreen(&window),
+            };
         }
-    } else if studio.vm.borderless_applied && reims_platform::set_borderless(&window, false) {
-        studio.vm.borderless_applied = false;
+        return;
+    }
+    if studio.vm.fullscreen_applied {
+        if reims_platform::is_fullscreen(&window) {
+            match reims_platform::toggle_fullscreen(&window) {
+                Ok(now_fullscreen) => {
+                    studio.vm.fullscreen_applied = now_fullscreen;
+                    if !now_fullscreen {
+                        // Our exit restored the original windowed
+                        // state; a borderless applied from before
+                        // fullscreen is stale because the restore
+                        // consumed its saved entry. Resetting lets the
+                        // borderless branch below re-apply cleanly.
+                        studio.vm.borderless_applied = false;
+                    }
+                }
+                Err(_) => {
+                    studio.vm.fullscreen_applied = reims_platform::is_fullscreen(&window);
+                }
+            }
+        } else {
+            // Exited externally (engine/CLI): adopt the fact.
+            studio.vm.fullscreen_applied = false;
+        }
+        if studio.vm.fullscreen_applied {
+            // The engine resisted the exit; stay out of its way this tick.
+            return;
+        }
+    }
+    if borderless_allowed(studio.vm.fullscreen_on) {
+        if borderless_on {
+            if !studio.vm.borderless_applied && reims_platform::set_borderless(&window, true) {
+                studio.vm.borderless_applied = true;
+            }
+        } else if studio.vm.borderless_applied && reims_platform::set_borderless(&window, false) {
+            studio.vm.borderless_applied = false;
+        }
     }
     // The poll-based snap is only the fallback case ([`aspect_lock_fallback`]):
     // a registered shape is kept by the engine window natively, and with
     // auto-resolution the stored resolution may not be the guest's actual
-    // one, so no snap of the launcher's applies there either.
-    if aspect_lock_fallback(&config)
+    // one, so no snap of the launcher's applies there either. Fullscreen
+    // (desired or applied) silences it outright.
+    if aspect_snap_allowed(studio.vm.fullscreen_on, studio.vm.fullscreen_applied)
+        && aspect_on
+        && let Some(config) = &config
         && let Some((width, height)) = reims_platform::client_size(&window)
     {
         if studio.vm.aspect_size == Some((width, height)) {
@@ -619,10 +815,86 @@ fn apply_guest_window_preferences(studio: &mut Studio) {
     }
 }
 
+/// Reconciles the fullscreen hotkey service with the current tick state
+/// and drains its events into `ToggleFullscreen` tasks.
+///
+/// The chord is registered only while the guest window holds the
+/// foreground (the service thread itself applies registration
+/// transitions, so calling `set_active` every tick is cheap). A
+/// registration failure (chord taken by another app) is logged once per
+/// activation via `failure_reported_for`, never per tick.
+fn sync_fullscreen_hotkey(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
+    let want = studio.fullscreen_hotkey.enabled
+        && studio.vm.launched
+        && studio
+            .vm
+            .guest_window
+            .is_some_and(|window| reims_platform::window_is_foreground(&window));
+    if !want {
+        if let Some(service) = &studio.fullscreen_hotkey.service {
+            service.set_inactive();
+        }
+        studio.fullscreen_hotkey.failure_reported_for = None;
+        return;
+    }
+    if studio.fullscreen_hotkey.service.is_none() {
+        match reims_platform::FullscreenHotkeyService::new() {
+            Ok(service) => studio.fullscreen_hotkey.service = Some(service),
+            Err(error) => {
+                if !studio.fullscreen_hotkey.service_failed_reported {
+                    studio.fullscreen_hotkey.service_failed_reported = true;
+                    studio.notify(
+                        Tone::Error,
+                        studio
+                            .locale
+                            .tr_error("act-fullscreen-hotkey-unavailable", error),
+                    );
+                }
+                return;
+            }
+        }
+    }
+    let saved_chord = studio.fullscreen_hotkey.saved_chord.clone();
+    let events = studio
+        .fullscreen_hotkey
+        .service
+        .as_ref()
+        .map(|service| {
+            match reims_platform::parse_hotkey_chord(&saved_chord) {
+                Ok(chord) => service.set_active(&chord),
+                // The saved chord is validated before persisting, so
+                // this is unreachable in practice; never register junk.
+                Err(_) => service.set_inactive(),
+            }
+            service.poll_events()
+        })
+        .unwrap_or_default();
+    for event in events {
+        match event {
+            reims_platform::HotkeyEvent::Pressed => {
+                tasks.push(Task::done(Message::ToggleFullscreen));
+            }
+            reims_platform::HotkeyEvent::RegisterFailed => {
+                if studio.fullscreen_hotkey.failure_reported_for.as_deref()
+                    != Some(saved_chord.as_str())
+                {
+                    studio.fullscreen_hotkey.failure_reported_for = Some(saved_chord.clone());
+                    studio.notify(
+                        Tone::Error,
+                        studio.locale.tr("act-fullscreen-hotkey-unavailable"),
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::aspect_lock_fallback;
     use super::aspect_mismatched;
+    use super::aspect_snap_allowed;
+    use super::borderless_allowed;
     use super::guest_window_probe_reachable;
     use reims_core::prelude::{GraphicsMode, Resolution, VmConfig};
 
@@ -675,6 +947,19 @@ mod tests {
         assert!(guest_window_probe_reachable(false, true));
         assert!(guest_window_probe_reachable(true, true));
         assert!(!guest_window_probe_reachable(true, false));
+    }
+
+    /// Priority chain Fullscreen > Borderless > AspectSnap: a desired
+    /// fullscreen silences borderless; desired *or* applied fullscreen
+    /// silences the aspect snap.
+    #[test]
+    fn fullscreen_outranks_borderless_and_aspect() {
+        assert!(!borderless_allowed(true));
+        assert!(borderless_allowed(false));
+        assert!(!aspect_snap_allowed(true, false));
+        assert!(!aspect_snap_allowed(false, true));
+        assert!(!aspect_snap_allowed(true, true));
+        assert!(aspect_snap_allowed(false, false));
     }
 
     #[test]

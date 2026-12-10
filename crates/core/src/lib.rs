@@ -31,12 +31,13 @@ pub use error::IoError;
 pub mod prelude {
     pub use crate::contracts::IoError;
     pub use crate::contracts::{
-        Channel, ContractError, CpuVendor, DiskBus, EngineIndex, EngineManifest, EngineRelease,
-        ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, HostOs, HostProfile, KeyBinding,
-        KeymapConfig, KeymapPreset, ModTarget, Resolution, SHAPE_STEP_MAX, Settings, SharedFolder,
-        SignatureCatalog, SmbiosConfig, Validate, VmConfig, effective_resolution, is_sha256,
-        load_json, load_toml, nearest_shape, parse_json, parse_toml, reduced_ratio,
-        resolution_setting, shape_step,
+        Channel, ClipKind, ClipboardDirection, ClipboardLimits, ClipboardPolicy, ContractError,
+        CpuVendor, DiskBus, EngineIndex, EngineManifest, EngineRelease, ForwardBind,
+        ForwardProtocol, GraphicsMode, GuestForward, HostOs, HostProfile, KeyBinding, KeymapConfig,
+        KeymapPreset, ModTarget, Resolution, SHAPE_STEP_MAX, Settings, SharedFolder,
+        SignatureCatalog, SmbiosConfig, Validate, VmConfig, effective_clipboard_policy,
+        effective_resolution, is_sha256, load_json, load_toml, nearest_shape, parse_json,
+        parse_toml, reduced_ratio, resolution_setting, shape_step,
     };
     pub use crate::log::LogBuffer;
     pub use crate::units::{

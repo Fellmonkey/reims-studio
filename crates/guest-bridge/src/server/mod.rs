@@ -195,6 +195,8 @@ pub async fn serve_on(listener: TcpListener, config: BridgeConfig) -> Result<(),
         network_report: Mutex::new(String::new()),
         paste: Mutex::new(crate::PasteState::default()),
         active_window: Mutex::new(None),
+        clipboard_policy: config.clipboard_policy.clone(),
+        clipboard_stats: Mutex::new(crate::ClipboardStats::default()),
     });
     loop {
         let (stream, _) = listener.accept().await?;

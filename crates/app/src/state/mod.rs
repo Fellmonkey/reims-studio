@@ -13,8 +13,8 @@ pub(crate) use setup::{
 };
 pub(crate) use ui_state::{
     BridgeUiState, DiagnosticsDialogData, DoctorUiState, Dropdown, EngineUpdateState,
-    EngineUpdateUiState, GpuUiState, LocaleState, LogUiState, MetricsState, ThemeState, TrayState,
-    UpdateUiState,
+    EngineUpdateUiState, FullscreenHotkeyState, GpuUiState, LocaleState, LogUiState, MetricsState,
+    PendingFrontmostPaste, ThemeState, TrayState, UpdateUiState,
 };
 pub(crate) use vm_state::{
     DiskImportState, DiskImportUiState, EngineInstallState, InstallerUiState, PendingResizeView,
@@ -83,6 +83,7 @@ pub(crate) struct Studio {
     pub(crate) update: UpdateUiState,
     pub(crate) engine_update: EngineUpdateUiState,
     pub(crate) tray: TrayState,
+    pub(crate) fullscreen_hotkey: FullscreenHotkeyState,
 }
 
 /// The single blocking overlay the launcher can show.

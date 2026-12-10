@@ -63,6 +63,8 @@ pub(crate) struct Actions {
     pub discard: bool,
     /// The running VM can be stopped and started again.
     pub restart: bool,
+    /// The running VM's guest window can go fullscreen.
+    pub fullscreen: bool,
     /// The running VM can be powered off at once.
     pub force_stop: bool,
     /// The stopped VM can be deleted (a suspend snapshot does not block).
@@ -102,6 +104,7 @@ pub(crate) fn actions(studio: &Studio) -> Actions {
         resume: suspended && !studio.vm.launched && !studio.suspend.busy,
         discard: suspended && !studio.vm.launched && !studio.suspend.busy,
         restart: studio.vm.launched && !busy,
+        fullscreen: studio.vm.launched,
         force_stop: studio.vm.launched,
         delete: !studio.vm.launched && !busy,
     }
@@ -466,6 +469,11 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     tr.tr("act-restart-vm"),
                     "rotate-ccw",
                     enabled.restart.then_some(Message::RestartVm),
+                ),
+                t::secondary_icon(
+                    tr.tr("act-fullscreen-vm"),
+                    "maximize",
+                    enabled.fullscreen.then_some(Message::ToggleFullscreen),
                 ),
                 t::secondary_icon(
                     tr.tr("act-force-stop-vm"),

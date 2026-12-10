@@ -44,6 +44,9 @@
 //! (`None` / `false`); `corrected_outer_size` is pure and runs
 //! everywhere.
 
+use crate::fullscreen::FullscreenError;
+pub use crate::fullscreen::WindowRect;
+
 /// An opaque guest window handle: a Win32 `HWND` on Windows, an X11
 /// window id (XID) on Linux/X11, stored as `usize` either way.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -174,6 +177,97 @@ pub fn client_size(handle: &GuestWindowHandle) -> Option<(u32, u32)> {
     {
         let _ = handle;
         None
+    }
+}
+
+/// Returns the screen rectangle of a guest window (Win32 `GetWindowRect`
+/// on Windows; `GetGeometry` on Linux/X11). `None` for a null handle, on
+/// failure, and on platforms without an implementation.
+pub fn window_rect(handle: &GuestWindowHandle) -> Option<WindowRect> {
+    #[cfg(windows)]
+    {
+        windows_impl::window_rect(handle)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::window_rect(handle)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = handle;
+        None
+    }
+}
+
+/// Whether a guest window currently reads as borderless fullscreen:
+/// caption/thickframe stripped and covering its monitor (Windows), or the
+/// `_NET_WM_STATE_FULLSCREEN` flag set (Linux/X11). This is the *fact*
+/// check callers derive their applied state from — it also picks up a
+/// fullscreen another actor (the engine, a headless CLI) set. `false` for
+/// a null handle and on failure.
+pub fn is_fullscreen(handle: &GuestWindowHandle) -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::is_fullscreen(handle)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::is_fullscreen(handle)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = handle;
+        false
+    }
+}
+
+/// Whether `handle` is the foreground window. The hotkey service registers
+/// its chord only while the guest window holds focus (see
+/// `crate::hotkey`). `false` for a null handle and off Windows/Linux.
+pub fn window_is_foreground(handle: &GuestWindowHandle) -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::window_is_foreground(handle)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::window_is_foreground(handle)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = handle;
+        false
+    }
+}
+
+/// Toggles a guest window between borderless fullscreen and windowed.
+///
+/// Entering saves the current style/ex-style/placement (a second enter
+/// never overwrites the original windowed state), strips the frame style
+/// bits, and moves the window onto its monitor's full rectangle; a
+/// minimised window is restored first. Exiting restores the saved state
+/// when one was gathered windowed, and otherwise returns the frame style
+/// at 85% of the work area (the `fullscreen` module's fallback rule). On
+/// Linux/X11 the decorations hint goes off, the window moves onto its
+/// monitor (from `enumerate_monitors`), and the EWMH fullscreen client
+/// message is sent best-effort; Wayland-native sessions answer
+/// [`FullscreenError::Unsupported`]. The returned bool is the fullscreen
+/// state *re-read after applying*: an engine that resists the move
+/// reports its fact, not the requested state, so callers must set their
+/// applied flag from it.
+pub fn toggle_fullscreen(handle: &GuestWindowHandle) -> Result<bool, FullscreenError> {
+    #[cfg(windows)]
+    {
+        windows_impl::toggle_fullscreen(handle)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::toggle_fullscreen(handle)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = handle;
+        Err(FullscreenError::Unsupported)
     }
 }
 
@@ -384,20 +478,31 @@ mod windows_impl {
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowPlacement,
-        GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement,
-        SetWindowPos, WINDOWPLACEMENT, WS_CAPTION, WS_THICKFRAME,
+        EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW,
+        GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement,
+        SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_CAPTION, WS_THICKFRAME,
     };
     use windows_sys::core::BOOL;
 
+    use crate::fullscreen::{
+        SavedFullscreenState, WINDOW_FRAME_EX_STYLES, WINDOW_FRAME_STYLES, WindowRect,
+        fullscreen_exit_restores_saved, fullscreen_fallback_rect, fullscreen_state_on_enter,
+        is_borderless_fullscreen_rect, minimized_rect_for_detection,
+    };
     use crate::guest_window::{GuestWindowHandle, select_largest_visible_for_pid};
 
     /// Style and placement saved when borderless mode is turned on.
     #[derive(Clone, Copy)]
     struct SavedState {
+        /// Owning process at save time; a recycled handle value under a
+        /// new pid must not restore this entry.
+        pid: u32,
         /// Original `GWL_STYLE` value.
         style: u32,
+        /// Original `GWL_EXSTYLE` value.
+        ex_style: u32,
         /// `WINDOWPLACEMENT.flags`.
         flags: u32,
         /// `WINDOWPLACEMENT.showCmd`.
@@ -408,6 +513,11 @@ mod windows_impl {
         max_position: POINT,
         /// Normal (windowed) outer rectangle.
         normal_position: RECT,
+        /// Monitor rectangle the window was placed on when fullscreen
+        /// (or borderless) mode was entered.
+        fullscreen_rect: RECT,
+        /// Whether the window already read as fullscreen at save time.
+        was_fullscreen: bool,
     }
 
     /// Saved states keyed by raw window handle value.
@@ -578,13 +688,35 @@ mod windows_impl {
             reason = "GWL_STYLE is a 32-bit DWORD mask returned in LONG_PTR; its low 32 bits are the window style"
         )]
         let style = style_raw as u32;
+        // SAFETY: `hwnd` is the validated non-null handle; `GWL_EXSTYLE`
+        // reads the extended style mask the same way `GWL_STYLE` did.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "GWL_EXSTYLE is a 32-bit DWORD mask returned in LONG_PTR; its low 32 bits are the extended style"
+        )]
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        let pid = window_pid(hwnd);
+        let mut current_rect = RECT::default();
+        // SAFETY: `hwnd` is validated; `current_rect` is a valid RECT.
+        let current = if unsafe { GetWindowRect(hwnd, &mut current_rect) } != 0 {
+            Some(to_window_rect(current_rect))
+        } else {
+            None
+        };
+        let was_fullscreen =
+            current.is_some_and(|r| is_borderless_fullscreen_rect(style, r, to_window_rect(rect)));
         let saved = SavedState {
+            pid,
             style,
+            ex_style,
             flags: placement.flags,
             show_cmd: placement.showCmd,
             min_position: placement.ptMinPosition,
             max_position: placement.ptMaxPosition,
             normal_position: placement.rcNormalPosition,
+            fullscreen_rect: rect,
+            was_fullscreen,
         };
         {
             let mut states = saved_lock();
@@ -774,6 +906,407 @@ mod windows_impl {
             )
         };
         moved != 0
+    }
+
+    /// Converts a Win32 `RECT` to the platform-neutral [`WindowRect`].
+    fn to_window_rect(rect: RECT) -> WindowRect {
+        WindowRect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        }
+    }
+
+    /// The owning pid of `hwnd` (0 when the OS reports none).
+    fn window_pid(hwnd: HWND) -> u32 {
+        let mut pid: u32 = 0;
+        // SAFETY: `hwnd` is a validated non-null handle at every call
+        // site; `&mut pid` is a valid out-pointer for the call.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        pid
+    }
+
+    /// A `GWL_*` style mask of `hwnd` (low 32 bits of the `LONG_PTR`).
+    fn style_mask(hwnd: HWND, index: i32) -> u32 {
+        // SAFETY: `hwnd` is validated at every call site; reading a
+        // style index needs no other pointer.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "GWL_STYLE/GWL_EXSTYLE are 32-bit DWORD masks returned in LONG_PTR; their low 32 bits are the style"
+        )]
+        let raw = unsafe { GetWindowLongPtrW(hwnd, index) } as u32;
+        raw
+    }
+
+    /// Writes a `GWL_*` style mask (best effort; the caller's
+    /// `SetWindowPos`/placement decides success, mirroring `set_borderless`).
+    fn set_style_mask(hwnd: HWND, index: i32, value: u32) {
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "value is a 32-bit DWORD style mask; SetWindowLongPtrW consumes its low 32 bits through LONG_PTR"
+        )]
+        // SAFETY: `hwnd` is validated at every call site; the value is a
+        // style mask read from this same window (or the same mask with
+        // frame bits cleared/set), as `set_borderless` does.
+        let _ = unsafe { SetWindowLongPtrW(hwnd, index, value as isize) };
+    }
+
+    /// The window's placement, or `None` when the OS refuses.
+    fn placement_of(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
+        let mut placement = WINDOWPLACEMENT {
+            length: u32::try_from(core::mem::size_of::<WINDOWPLACEMENT>()).unwrap_or(0),
+            ..Default::default()
+        };
+        // SAFETY: `hwnd` is validated; `placement` is a valid
+        // WINDOWPLACEMENT with `length` set before the call, as required.
+        if unsafe { GetWindowPlacement(hwnd, &mut placement) } == 0 {
+            return None;
+        }
+        Some(placement)
+    }
+
+    /// `(monitor rect, work rect)` of the monitor nearest `hwnd`.
+    fn monitor_rects(hwnd: HWND) -> Option<(RECT, RECT)> {
+        // SAFETY: `hwnd` is validated; MONITOR_DEFAULTTONEAREST covers
+        // every window, and the possibly-null result is checked.
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: u32::try_from(core::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+            ..Default::default()
+        };
+        // SAFETY: `monitor` was checked non-null just above; `info` is a
+        // valid MONITORINFO with `cbSize` set to its size before the call.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return None;
+        }
+        Some((info.rcMonitor, info.rcWork))
+    }
+
+    /// Screen rect of `hwnd` via `GetWindowRect`.
+    fn window_rect_of(hwnd: HWND) -> Option<WindowRect> {
+        let mut rect = RECT::default();
+        // SAFETY: `hwnd` is validated; `rect` is a valid mutable RECT.
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        Some(to_window_rect(rect))
+    }
+
+    /// The fullscreen-relevant projection of a saved entry.
+    fn saved_pure(state: &SavedState) -> SavedFullscreenState {
+        SavedFullscreenState {
+            pid: state.pid,
+            style: state.style,
+            ex_style: state.ex_style,
+            was_fullscreen: state.was_fullscreen,
+            fullscreen_rect: to_window_rect(state.fullscreen_rect),
+        }
+    }
+
+    /// The saved entry for `raw`, when present.
+    fn saved_entry(raw: usize) -> Option<SavedState> {
+        saved_lock()
+            .iter()
+            .find(|(key, _)| *key == raw)
+            .map(|(_, state)| *state)
+    }
+
+    /// Screen rectangle of the window; see the public wrapper.
+    pub(super) fn window_rect(handle: &GuestWindowHandle) -> Option<WindowRect> {
+        if handle.0 == 0 {
+            return None;
+        }
+        window_rect_of(hwnd_of(handle))
+    }
+
+    /// Whether the window is the foreground window; see the public wrapper.
+    pub(super) fn window_is_foreground(handle: &GuestWindowHandle) -> bool {
+        if handle.0 == 0 {
+            return false;
+        }
+        // SAFETY: `handle.0 != 0` was checked just above; comparing the
+        // foreground handle needs no other pointer.
+        unsafe { GetForegroundWindow() == hwnd_of(handle) }
+    }
+
+    /// Whether the window reads as borderless fullscreen; see the public
+    /// wrapper. A minimised window is judged by its placement rectangle
+    /// (workspace-adjusted), never by restoring it — this check has no
+    /// side effects.
+    pub(super) fn is_fullscreen(handle: &GuestWindowHandle) -> bool {
+        if handle.0 == 0 {
+            return false;
+        }
+        let hwnd = hwnd_of(handle);
+        let Some((monitor, work)) = monitor_rects(hwnd) else {
+            return false;
+        };
+        let style = style_mask(hwnd, GWL_STYLE);
+        // SAFETY: `hwnd` is validated; `IsIconic` only queries it.
+        let rect = if unsafe { IsIconic(hwnd) } != 0 {
+            placement_of(hwnd).map(|placement| {
+                minimized_rect_for_detection(
+                    to_window_rect(placement.rcNormalPosition),
+                    style_mask(hwnd, GWL_EXSTYLE),
+                    to_window_rect(monitor),
+                    to_window_rect(work),
+                )
+            })
+        } else {
+            window_rect_of(hwnd)
+        };
+        rect.is_some_and(|rect| is_borderless_fullscreen_rect(style, rect, to_window_rect(monitor)))
+    }
+
+    /// Toggles borderless fullscreen; see the public wrapper.
+    pub(super) fn toggle_fullscreen(
+        handle: &GuestWindowHandle,
+    ) -> Result<bool, crate::fullscreen::FullscreenError> {
+        use crate::fullscreen::FullscreenError;
+
+        if handle.is_null() {
+            return Err(FullscreenError::NoWindow);
+        }
+        // Prune-on-use, like `set_borderless`: a saved entry for a window
+        // that has since been destroyed is stale (its HWND may be
+        // recycled).
+        // SAFETY: the handle was checked non-null above; `IsWindow`
+        // only queries the value (0 for an invalid handle).
+        if has_saved(handle.0) && unsafe { IsWindow(handle.0 as HWND) } == 0 {
+            forget_saved(handle.0);
+        }
+        let hwnd = hwnd_of(handle);
+        let pid = window_pid(hwnd);
+        if pid == 0 {
+            return Err(FullscreenError::Failed(String::from(
+                "guest window has no owning process",
+            )));
+        }
+        // A minimised window is restored first so every rect/style read
+        // below is the live one (the Go toggle does the same).
+        // SAFETY: `hwnd` is validated; `ShowWindow` on a live window
+        // with a constant command needs no other pointer, and its
+        // result (previous visibility) is not needed — the iconic
+        // re-check below decides.
+        if unsafe { IsIconic(hwnd) } != 0 {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            // SAFETY: same validated handle; querying iconic state only.
+            if unsafe { IsIconic(hwnd) } != 0 {
+                return Err(FullscreenError::Failed(String::from(
+                    "could not restore the minimised guest window",
+                )));
+            }
+        }
+        let Some((monitor, work)) = monitor_rects(hwnd) else {
+            return Err(FullscreenError::Failed(String::from(
+                "no monitor for the guest window",
+            )));
+        };
+        let style = style_mask(hwnd, GWL_STYLE);
+        let ex_style = style_mask(hwnd, GWL_EXSTYLE);
+        let Some(rect) = window_rect_of(hwnd) else {
+            return Err(FullscreenError::Failed(String::from(
+                "could not read the guest window rectangle",
+            )));
+        };
+        let fact = is_borderless_fullscreen_rect(style, rect, to_window_rect(monitor));
+        if fact {
+            exit_fullscreen(handle, hwnd, pid, style, ex_style, work)?;
+        } else {
+            enter_fullscreen(handle, hwnd, pid, style, ex_style, monitor)?;
+        }
+        // Report the fact, re-read: an engine window may resist the move
+        // (or re-enter fullscreen itself), and callers set their applied
+        // flag from this, never from the request.
+        Ok(is_fullscreen(handle))
+    }
+
+    /// Moves the window onto its monitor with the frame bits stripped,
+    /// saving the windowed state first (see [`fullscreen_state_on_enter`]).
+    fn enter_fullscreen(
+        handle: &GuestWindowHandle,
+        hwnd: HWND,
+        pid: u32,
+        style: u32,
+        ex_style: u32,
+        monitor: RECT,
+    ) -> Result<(), crate::fullscreen::FullscreenError> {
+        use crate::fullscreen::FullscreenError;
+
+        let fail = |reason: &str| FullscreenError::Failed(String::from(reason));
+        let Some(placement) = placement_of(hwnd) else {
+            return Err(fail("could not read the guest window placement"));
+        };
+        let (Some(width), Some(height)) = (
+            positive_span(monitor.left, monitor.right),
+            positive_span(monitor.top, monitor.bottom),
+        ) else {
+            return Err(fail("the guest window's monitor has no area"));
+        };
+        let current = SavedFullscreenState {
+            pid,
+            style,
+            ex_style,
+            // The caller enters only when the fact check is false.
+            was_fullscreen: false,
+            fullscreen_rect: to_window_rect(monitor),
+        };
+        let gathered = SavedState {
+            pid,
+            style,
+            ex_style,
+            flags: placement.flags,
+            show_cmd: placement.showCmd,
+            min_position: placement.ptMinPosition,
+            max_position: placement.ptMaxPosition,
+            normal_position: placement.rcNormalPosition,
+            fullscreen_rect: monitor,
+            was_fullscreen: false,
+        };
+        {
+            let mut states = saved_lock();
+            let existing_raw = states
+                .iter()
+                .find(|(key, _)| *key == handle.0)
+                .map(|(_, state)| *state);
+            let decision = fullscreen_state_on_enter(existing_raw.map(|s| saved_pure(&s)), current);
+            // The decision above keeps the existing entry exactly when
+            // it is the same pid gathered windowed (then only its
+            // fullscreen rect refreshes below, mirroring the pure rule);
+            // the gathered state is stored in every other case.
+            let keep_existing = existing_raw
+                .is_some_and(|existing| existing.pid == pid && !existing.was_fullscreen)
+                && decision.pid == pid;
+            let to_store = match existing_raw {
+                Some(existing) if keep_existing => SavedState {
+                    fullscreen_rect: monitor,
+                    ..existing
+                },
+                _ => gathered,
+            };
+            match states.iter_mut().find(|(key, _)| *key == handle.0) {
+                Some((_, entry)) => *entry = to_store,
+                None => states.push((handle.0, to_store)),
+            }
+        }
+        set_style_mask(hwnd, GWL_STYLE, style & !WINDOW_FRAME_STYLES);
+        set_style_mask(hwnd, GWL_EXSTYLE, ex_style & !WINDOW_FRAME_EX_STYLES);
+        // SAFETY: `hwnd` is validated; the rectangle is the checked
+        // monitor rect (positive spans above), and a null insert-after
+        // handle is valid with `SWP_FRAMECHANGED`.
+        let moved = unsafe {
+            SetWindowPos(
+                hwnd,
+                core::ptr::null_mut(),
+                monitor.left,
+                monitor.top,
+                i32::try_from(width).unwrap_or(i32::MAX),
+                i32::try_from(height).unwrap_or(i32::MAX),
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+            )
+        };
+        if moved == 0 {
+            // Roll back to the pre-enter state, best effort (the Go
+            // toggle's rollback): styles plus placement.
+            set_style_mask(hwnd, GWL_STYLE, style);
+            set_style_mask(hwnd, GWL_EXSTYLE, ex_style);
+            // SAFETY: `placement` was read from this window above and
+            // is fully initialised with `length` set, as required.
+            let _ = unsafe { SetWindowPlacement(hwnd, &placement) };
+            forget_saved(handle.0);
+            return Err(fail("could not move the guest window onto its monitor"));
+        }
+        Ok(())
+    }
+
+    /// Leaves fullscreen: restores the saved windowed state when one was
+    /// gathered windowed for this pid, otherwise returns the frame style
+    /// at the fallback rect (the window was fullscreened by another
+    /// actor; there is no placement of ours to restore).
+    fn exit_fullscreen(
+        handle: &GuestWindowHandle,
+        hwnd: HWND,
+        pid: u32,
+        style: u32,
+        ex_style: u32,
+        work: RECT,
+    ) -> Result<(), crate::fullscreen::FullscreenError> {
+        use crate::fullscreen::FullscreenError;
+
+        let fail = |reason: &str| FullscreenError::Failed(String::from(reason));
+        let saved = saved_entry(handle.0).filter(|state| state.pid == pid);
+        let restore_saved = saved
+            .as_ref()
+            .is_some_and(|state| fullscreen_exit_restores_saved(Some(saved_pure(state))));
+        if restore_saved {
+            let Some(saved) = saved else {
+                return Err(fail("saved window state vanished"));
+            };
+            set_style_mask(hwnd, GWL_STYLE, saved.style);
+            set_style_mask(hwnd, GWL_EXSTYLE, saved.ex_style);
+            let placement = WINDOWPLACEMENT {
+                length: u32::try_from(core::mem::size_of::<WINDOWPLACEMENT>()).unwrap_or(0),
+                flags: saved.flags,
+                showCmd: saved.show_cmd,
+                ptMinPosition: saved.min_position,
+                ptMaxPosition: saved.max_position,
+                rcNormalPosition: saved.normal_position,
+            };
+            // SAFETY: `hwnd` is validated; `placement` is fully
+            // initialised from the saved state with `length` set.
+            if unsafe { SetWindowPlacement(hwnd, &placement) } == 0 {
+                set_style_mask(hwnd, GWL_STYLE, style);
+                set_style_mask(hwnd, GWL_EXSTYLE, ex_style);
+                return Err(fail("could not restore the saved window placement"));
+            }
+            // SAFETY: `hwnd` is validated; a no-move/no-size pos with a
+            // null insert-after handle only refreshes the frame.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    core::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                )
+            };
+            forget_saved(handle.0);
+            return Ok(());
+        }
+        // No (usable) saved state: frame style back on, fallback rect.
+        const WS_VISIBLE: u32 = 0x1000_0000;
+        let fallback = fullscreen_fallback_rect(to_window_rect(work));
+        set_style_mask(hwnd, GWL_STYLE, style | WINDOW_FRAME_STYLES | WS_VISIBLE);
+        // SAFETY: `hwnd` is validated; the fallback spans come from
+        // `fullscreen_fallback_rect` (clamped inside the work area).
+        let moved = unsafe {
+            SetWindowPos(
+                hwnd,
+                core::ptr::null_mut(),
+                fallback.left,
+                fallback.top,
+                fallback.width(),
+                fallback.height(),
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+            )
+        };
+        if moved == 0 {
+            set_style_mask(hwnd, GWL_STYLE, style);
+            return Err(fail("could not move the guest window off fullscreen"));
+        }
+        forget_saved(handle.0);
+        Ok(())
     }
 }
 
@@ -1064,10 +1597,13 @@ mod linux_impl {
     }
 
     /// Forgets any saved borderless state for `handle`; see the public
-    /// wrapper.
+    /// wrapper. The saved fullscreen entry goes with it (the app
+    /// restores an applied fullscreen before forgetting, so a dropped
+    /// entry here is one whose window is gone or already restored).
     pub(super) fn forget_saved_window_style(handle: &GuestWindowHandle) {
         if let Some(window) = window_id(handle) {
             forget_saved(window);
+            fs_forget_saved(window);
         }
     }
 
@@ -1256,6 +1792,248 @@ mod linux_impl {
             return false;
         }
         cookie.check().is_ok()
+    }
+
+    /// Clamps an i32 coordinate into the i16 range `ConfigureWindow`
+    /// carries (real monitor origins are far inside it).
+    fn clamp_i16(value: i32) -> i16 {
+        i16::try_from(value).unwrap_or(if value < 0 { i16::MIN } else { i16::MAX })
+    }
+
+    /// Clamps a u32 span into the u16 range `ConfigureWindow` carries.
+    fn clamp_u16(value: u32) -> u16 {
+        u16::try_from(value).unwrap_or(u16::MAX)
+    }
+
+    /// Saved fullscreen state (original hints + geometry) keyed by XID,
+    /// separate from the borderless table so either mode can restore
+    /// without the other's entry.
+    static SAVED_FULLSCREEN: Mutex<Vec<(u32, SavedBorderless)>> = Mutex::new(Vec::new());
+
+    /// Locks the fullscreen saved-state table, recovering from a
+    /// poisoned lock like the borderless one.
+    fn fullscreen_saved_lock() -> MutexGuard<'static, Vec<(u32, SavedBorderless)>> {
+        SAVED_FULLSCREEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Drops the saved fullscreen entry for `window`, when present.
+    fn fs_forget_saved(window: u32) {
+        fullscreen_saved_lock().retain(|(key, _)| *key != window);
+    }
+
+    /// Whether an enter already saved state for `window`.
+    fn fs_has_saved(window: u32) -> bool {
+        fullscreen_saved_lock()
+            .iter()
+            .any(|(key, _)| *key == window)
+    }
+
+    /// A clone of the saved fullscreen entry for `window`, when present.
+    fn fs_saved_for(window: u32) -> Option<SavedBorderless> {
+        fullscreen_saved_lock()
+            .iter()
+            .find(|(key, _)| *key == window)
+            .map(|(_, saved)| saved.clone())
+    }
+
+    /// Screen rectangle via `GetGeometry`; see the public wrapper.
+    pub(super) fn window_rect(handle: &GuestWindowHandle) -> Option<crate::fullscreen::WindowRect> {
+        let window = window_id(handle)?;
+        let (conn, _root) = connect()?;
+        let (x, y, width, height) = window_geometry(&conn, window)?;
+        Some(crate::fullscreen::WindowRect {
+            left: i32::from(x),
+            top: i32::from(y),
+            right: i32::from(x) + i32::from(width),
+            bottom: i32::from(y) + i32::from(height),
+        })
+    }
+
+    /// Whether `_NET_WM_STATE` on `window` carries the fullscreen atom.
+    fn wm_state_is_fullscreen(
+        conn: &RustConnection,
+        window: u32,
+        state_atom: u32,
+        fullscreen_atom: u32,
+    ) -> bool {
+        property32(conn, window, state_atom, u32::from(AtomEnum::ATOM), 32)
+            .is_some_and(|values| values.contains(&fullscreen_atom))
+    }
+
+    /// Whether the window reads as fullscreen; see the public wrapper.
+    pub(super) fn is_fullscreen(handle: &GuestWindowHandle) -> bool {
+        let Some(window) = window_id(handle) else {
+            return false;
+        };
+        let Some((conn, _root)) = connect() else {
+            return false;
+        };
+        let (Some(state_atom), Some(fullscreen_atom)) = (
+            intern(&conn, b"_NET_WM_STATE"),
+            intern(&conn, b"_NET_WM_STATE_FULLSCREEN"),
+        ) else {
+            return false;
+        };
+        wm_state_is_fullscreen(&conn, window, state_atom, fullscreen_atom)
+    }
+
+    /// Whether `handle` holds the X input focus; see the public wrapper.
+    /// `PointerRoot`/`None` focus never equals a window id here.
+    pub(super) fn window_is_foreground(handle: &GuestWindowHandle) -> bool {
+        let Some(window) = window_id(handle) else {
+            return false;
+        };
+        let Some((conn, _root)) = connect() else {
+            return false;
+        };
+        conn.get_input_focus()
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.focus == window)
+    }
+
+    /// Sends the EWMH `_NET_WM_STATE` client message (`action` 1 = add,
+    /// 0 = remove) for the fullscreen atom to the root window. Best
+    /// effort: the window manager decides whether to honour it.
+    fn send_wm_state_fullscreen(
+        conn: &RustConnection,
+        root: u32,
+        window: u32,
+        state_atom: u32,
+        fullscreen_atom: u32,
+        add: bool,
+    ) -> bool {
+        use x11rb::protocol::xproto::{
+            CLIENT_MESSAGE_EVENT, ClientMessageData, ClientMessageEvent, EventMask,
+        };
+        let event = ClientMessageEvent {
+            response_type: CLIENT_MESSAGE_EVENT,
+            format: 32,
+            window,
+            type_: state_atom,
+            data: ClientMessageData::from([u32::from(add), fullscreen_atom, 0, 0, 0]),
+        };
+        let cookie = match conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        ) {
+            Ok(cookie) => cookie,
+            Err(_) => return false,
+        };
+        if conn.flush().is_err() {
+            return false;
+        }
+        cookie.check().is_ok()
+    }
+
+    /// Toggles fullscreen on X11; see the public wrapper.
+    pub(super) fn toggle_fullscreen(
+        handle: &GuestWindowHandle,
+    ) -> Result<bool, crate::fullscreen::FullscreenError> {
+        use crate::fullscreen::FullscreenError;
+
+        let fail = |reason: &str| FullscreenError::Failed(String::from(reason));
+        // Native Wayland (WAYLAND_DISPLAY without DISPLAY, the same rule
+        // the app's discovery probe uses): no X11 window exists to
+        // manipulate, and guessing would be dishonest.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_none() {
+            return Err(FullscreenError::Unsupported);
+        }
+        let Some(window) = window_id(handle) else {
+            return Err(FullscreenError::NoWindow);
+        };
+        let Some((conn, root)) = connect() else {
+            return Err(fail("no reachable X11 display"));
+        };
+        let (Some(state_atom), Some(fullscreen_atom), Some(hints_atom)) = (
+            intern(&conn, b"_NET_WM_STATE"),
+            intern(&conn, b"_NET_WM_STATE_FULLSCREEN"),
+            intern(&conn, b"_MOTIF_WM_HINTS"),
+        ) else {
+            return Err(fail("could not intern the fullscreen atoms"));
+        };
+        let currently = wm_state_is_fullscreen(&conn, window, state_atom, fullscreen_atom);
+        if currently {
+            // Exit: ask the WM to drop fullscreen, restore the saved
+            // hints/geometry when an enter saved them.
+            let _ =
+                send_wm_state_fullscreen(&conn, root, window, state_atom, fullscreen_atom, false);
+            match fs_saved_for(window) {
+                Some(saved) => {
+                    let hints_restored = restore_hints(&conn, window, hints_atom, &saved.hints);
+                    let geometry_restored = match saved.geometry {
+                        Some((x, y, width, height)) => {
+                            configure_geometry(&conn, window, x, y, width, height)
+                        }
+                        None => true,
+                    };
+                    if hints_restored && geometry_restored {
+                        fs_forget_saved(window);
+                        Ok(())
+                    } else {
+                        Err(fail("could not restore the windowed hints/geometry"))
+                    }
+                }
+                None => {
+                    // Fullscreened elsewhere: decorated hints back on,
+                    // geometry left to the WM removing fullscreen.
+                    let _ = write_hints(&conn, window, hints_atom, &motif_hints(false));
+                    Ok(())
+                }
+            }?;
+        } else {
+            // Enter: save originals once, decorations off, move onto
+            // the window's monitor, then ask the WM for fullscreen.
+            if !fs_has_saved(window) {
+                let hints = read_hints(&conn, window, hints_atom);
+                let geometry = window_geometry(&conn, window);
+                fullscreen_saved_lock().push((window, SavedBorderless { hints, geometry }));
+            }
+            if !write_hints(&conn, window, hints_atom, &motif_hints(true)) {
+                return Err(fail("could not clear the window decorations"));
+            }
+            let geometry = window_geometry(&conn, window);
+            let monitors = crate::monitors::enumerate_monitors();
+            let target = geometry
+                .and_then(|(x, y, width, height)| {
+                    let rect = crate::fullscreen::WindowRect {
+                        left: i32::from(x),
+                        top: i32::from(y),
+                        right: i32::from(x) + i32::from(width),
+                        bottom: i32::from(y) + i32::from(height),
+                    };
+                    crate::fullscreen::monitor_for_rect(&rect, &monitors)
+                        .and_then(|index| monitors.get(index))
+                        .map(|monitor| (monitor.x, monitor.y, monitor.width, monitor.height))
+                })
+                .or_else(|| {
+                    window_geometry(&conn, root)
+                        .map(|(_, _, width, height)| (0, 0, u32::from(width), u32::from(height)))
+                });
+            if let Some((x, y, width, height)) = target {
+                let _ = configure_geometry(
+                    &conn,
+                    window,
+                    clamp_i16(x),
+                    clamp_i16(y),
+                    clamp_u16(width),
+                    clamp_u16(height),
+                );
+            }
+            let _ =
+                send_wm_state_fullscreen(&conn, root, window, state_atom, fullscreen_atom, true);
+        }
+        // Report the fact, re-read (the WM may have refused).
+        Ok(wm_state_is_fullscreen(
+            &conn,
+            window,
+            state_atom,
+            fullscreen_atom,
+        ))
     }
 
     #[cfg(test)]
@@ -1716,6 +2494,22 @@ mod tests {
             0,
             1080
         ));
+        // Fullscreen surface: honest stub-shaped answers, never a panic.
+        assert!(super::window_rect(&null_handle).is_none());
+        assert!(!super::is_fullscreen(&null_handle));
+        assert!(!super::window_is_foreground(&null_handle));
+        #[cfg(windows)]
+        assert_eq!(
+            super::toggle_fullscreen(&null_handle),
+            Err(super::FullscreenError::NoWindow)
+        );
+        #[cfg(target_os = "linux")]
+        assert!(super::toggle_fullscreen(&null_handle).is_err());
+        #[cfg(not(any(windows, target_os = "linux")))]
+        assert_eq!(
+            super::toggle_fullscreen(&null_handle),
+            Err(super::FullscreenError::Unsupported)
+        );
     }
 
     /// Live probe for the guest-window helpers against a real window owned by

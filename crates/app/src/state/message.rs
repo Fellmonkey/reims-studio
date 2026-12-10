@@ -110,8 +110,21 @@ pub(crate) enum Message {
     ToggleAutoResolution(bool),
     /// Start with the guest window borderless.
     ToggleBorderless(bool),
-    /// Sync clipboard files and images, not only text.
-    ToggleClipboardFiles(bool),
+    /// Arm or disarm the fullscreen hotkey preference.
+    SetFullscreenHotkeyEnabled(bool),
+    /// Edit the fullscreen chord draft as typed (Settings text field;
+    /// only a parseable chord is persisted).
+    EditFullscreenHotkeyChord(String),
+    /// Enable or disable clipboard sync entirely for the VM.
+    SetClipboardEnabled(bool),
+    /// Choose which clipboard directions may move payloads.
+    SetClipboardDirection(reims_core::prelude::ClipboardDirection),
+    /// Sync plain-text clipboard payloads.
+    ToggleClipboardSyncText(bool),
+    /// Sync copied files as files.
+    ToggleClipboardSyncFiles(bool),
+    /// Sync copied PNG images.
+    ToggleClipboardSyncImages(bool),
     /// Apply a whole keymap preset (Raw or macOS shortcuts) to the form
     /// and, when a VM already exists, to its saved config — modifiers
     /// only, bindings survive. The Custom tab sends this too: it sets
@@ -225,6 +238,9 @@ pub(crate) enum Message {
     CancelVmConfirm,
     /// Keep the VM's files when deleting it.
     ToggleDeleteKeepFiles(bool),
+    /// Flip the desired fullscreen state of the guest window
+    /// (dashboard button, tray item, hotkey). The tick applies it.
+    ToggleFullscreen,
     /// Result of a VM restart on a background task. The error stays typed:
     /// `stopped` tells a stop failure (VM still running) from a start
     /// failure after a successful stop (VM now off).
@@ -246,8 +262,6 @@ pub(crate) enum Message {
     HostClipboardRead(Option<String>),
     /// Result of pushing host clipboard text to the bridge.
     ClipboardPosted(Result<(), String>),
-    /// Current bridge clipboard text, read for the guest-to-host direction.
-    GuestClipboardRead(Result<String, String>),
     /// Typed host clipboard capture (files/image), when file sync is on.
     HostTypedClipboard(crate::bridge::HostTypedCapture),
     /// Result of pushing a typed (files/image) payload to the bridge:
@@ -259,6 +273,8 @@ pub(crate) enum Message {
     GuestTypedClipboard(Result<crate::bridge::GuestTypedClipboard, String>),
     /// Result of reading the guest agent's network report from the bridge.
     GuestNetworkRead(Result<String, String>),
+    /// Result of reading the bridge clipboard counters (`/clipboard/stats`).
+    GuestClipboardStats(Result<reims_guest_bridge::ClipboardStats, String>),
     /// Result of reading the guest agent's active-window report from the bridge.
     GuestActiveWindowRead(Result<String, String>),
     /// The bridge reported a guest paste staged and waiting for the chord
@@ -276,6 +292,27 @@ pub(crate) enum Message {
     FileDropped(PathBuf),
     /// Result of copying a dropped file into the shared folder.
     FilesDropped(Result<String, String>),
+    /// Send everything in `<share>/incoming` to the guest frontmost app:
+    /// put the files on the host clipboard, let the capture contour
+    /// publish them to the guest, then press Cmd+V in the guest.
+    SendIncomingToGuest,
+    /// Pick files with a native dialog, copy them into `<share>/incoming`
+    /// like a drop, then send exactly those to the guest frontmost app.
+    PickFilesForGuest,
+    /// Result of copying picked files into `incoming` for the frontmost
+    /// send; `before` is the incoming snapshot from before the copies.
+    PickedFilesCopied {
+        /// Incoming files before the picked copies landed.
+        before: Vec<PathBuf>,
+        /// Copy outcome (the dropped-file summary, or why it failed).
+        result: Result<String, String>,
+    },
+    /// Result of writing frontmost-send files to the host clipboard:
+    /// `Ok` carries the files and the fingerprint the capture contour
+    /// will stamp when it posts them.
+    FrontmostClipboardWritten(Result<(Vec<PathBuf>, String), String>),
+    /// Result of pressing Cmd+V in the guest for a frontmost send.
+    FrontmostPastePressed(Result<(), String>),
     /// Take a disk snapshot of the stopped VM (`qemu-img snapshot -c`).
     SnapshotVm,
     /// List the disk snapshots of the stopped VM.

@@ -3,7 +3,7 @@
 
 use crate::gpu_probe;
 use crate::host_setup;
-use reims_core::prelude::{DiskBus, GraphicsMode, KeymapConfig};
+use reims_core::prelude::{ClipboardPolicy, DiskBus, GraphicsMode, KeymapConfig};
 use reims_platform::PreflightReport;
 use std::path::PathBuf;
 
@@ -39,7 +39,8 @@ pub(crate) struct VmCreateJob {
     pub(crate) displays: u32,
     pub(crate) auto_resolution: bool,
     pub(crate) borderless: bool,
-    pub(crate) clipboard_files: bool,
+    /// Clipboard sync policy chosen in the wizard.
+    pub(crate) clipboard: ClipboardPolicy,
     /// Per-modifier mapping for host key chords sent to the guest.
     pub(crate) keymap: KeymapConfig,
     /// Import this existing disk image (the wizard's ExistingDisk

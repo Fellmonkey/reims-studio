@@ -30,13 +30,16 @@ use std::sync::OnceLock;
 use crate::{Message, Studio};
 
 /// Which VM lifecycle command a tray item drives: the one action that
-/// matters for the current VM state, or the always-present Restart.
+/// matters for the current VM state, or the always-present Restart and
+/// Fullscreen items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrayVmKind {
     /// The state-dependent primary action (Start/Stop/Suspend/Resume).
     Primary,
     /// Restart the running VM.
     Restart,
+    /// Toggle fullscreen on the running VM's guest window.
+    Fullscreen,
 }
 
 /// One entry of the tray context menu, in display order.
@@ -143,12 +146,21 @@ pub(crate) fn tray_menu_model(studio: &Studio) -> Vec<TrayItem> {
         enabled: studio.vm.launched && !lifecycle_busy,
         message: Message::RestartVm,
     };
+    // Fullscreen sits beside Restart; it needs a running VM (the tick
+    // applies it to the guest window once discovered).
+    let fullscreen_action = TrayItem::VmAction {
+        kind: TrayVmKind::Fullscreen,
+        label: tr.tr("act-fullscreen-vm"),
+        enabled: studio.vm.launched,
+        message: Message::ToggleFullscreen,
+    };
     vec![
         TrayItem::Open {
             label: tr.tr("tray-open"),
         },
         vm_action,
         restart_action,
+        fullscreen_action,
         TrayItem::Separator,
         TrayItem::Quit {
             label: tr.tr("tray-quit"),
@@ -176,6 +188,7 @@ pub(crate) fn tray_menu_signature(items: &[TrayItem]) -> String {
                 signature.push_str(match kind {
                     TrayVmKind::Primary => "vm:",
                     TrayVmKind::Restart => "restart:",
+                    TrayVmKind::Fullscreen => "fullscreen:",
                 });
                 signature.push_str(label);
                 signature.push_str(if *enabled { ":on\n" } else { ":off\n" });
@@ -354,6 +367,8 @@ mod platform {
     const ID_VM: &str = "reims-tray-vm";
     /// Menu id of the Restart item.
     const ID_VM_RESTART: &str = "reims-tray-vm-restart";
+    /// Menu id of the Fullscreen item.
+    const ID_VM_FULLSCREEN: &str = "reims-tray-vm-fullscreen";
     /// Menu id of the Quit item.
     const ID_QUIT: &str = "reims-tray-quit";
 
@@ -381,6 +396,7 @@ mod platform {
                     let id = match kind {
                         TrayVmKind::Primary => ID_VM,
                         TrayVmKind::Restart => ID_VM_RESTART,
+                        TrayVmKind::Fullscreen => ID_VM_FULLSCREEN,
                     };
                     menu.append(&muda::MenuItem::with_id(id, label, *enabled, None))
                 }
@@ -480,6 +496,8 @@ mod platform {
                 events.push(TrayEvent::VmAction(TrayVmKind::Primary));
             } else if id == ID_VM_RESTART {
                 events.push(TrayEvent::VmAction(TrayVmKind::Restart));
+            } else if id == ID_VM_FULLSCREEN {
+                events.push(TrayEvent::VmAction(TrayVmKind::Fullscreen));
             } else if id == ID_QUIT {
                 events.push(TrayEvent::Quit);
             }
@@ -774,9 +792,9 @@ mod tests {
     }
 
     /// The fixed frame around the VM actions: Open, primary action,
-    /// Restart, separator, Quit.
+    /// Restart, Fullscreen, separator, Quit.
     fn assert_frame(items: &[TrayItem]) {
-        assert_eq!(items.len(), 5, "{items:?}");
+        assert_eq!(items.len(), 6, "{items:?}");
         assert!(matches!(items.first(), Some(TrayItem::Open { .. })));
         assert!(matches!(
             items.get(2),
@@ -785,8 +803,15 @@ mod tests {
                 ..
             })
         ));
-        assert!(matches!(items.get(3), Some(TrayItem::Separator)));
-        assert!(matches!(items.get(4), Some(TrayItem::Quit { .. })));
+        assert!(matches!(
+            items.get(3),
+            Some(TrayItem::VmAction {
+                kind: TrayVmKind::Fullscreen,
+                ..
+            })
+        ));
+        assert!(matches!(items.get(4), Some(TrayItem::Separator)));
+        assert!(matches!(items.get(5), Some(TrayItem::Quit { .. })));
     }
 
     /// The Restart item of a model, with its label and enabled state.
@@ -802,6 +827,20 @@ mod tests {
         }
     }
 
+    /// The Fullscreen item of a model, with its label, enabled state
+    /// and message.
+    fn fullscreen_action(items: &[TrayItem]) -> (String, bool, &Message) {
+        match items.get(3) {
+            Some(TrayItem::VmAction {
+                kind: TrayVmKind::Fullscreen,
+                label,
+                enabled,
+                message,
+            }) => (label.clone(), *enabled, message),
+            other => panic!("expected a Fullscreen action at index 3, got {other:?}"),
+        }
+    }
+
     #[test]
     fn tray_menu_model_stopped_vm_offers_start_vm() {
         let (_directory, mut studio) = test_studio();
@@ -814,6 +853,11 @@ mod tests {
         assert!(matches!(message, Message::StartVm));
         // Restart needs a running VM.
         assert_eq!(restart_action(&items), (String::from("Restart VM"), false));
+        // Fullscreen needs a running VM too.
+        let (label, enabled, message) = fullscreen_action(&items);
+        assert_eq!(label, "Fullscreen VM");
+        assert!(!enabled);
+        assert!(matches!(message, Message::ToggleFullscreen));
     }
 
     #[test]
@@ -824,6 +868,10 @@ mod tests {
         let items = tray_menu_model(&studio);
         assert_frame(&items);
         assert_eq!(restart_action(&items), (String::from("Restart VM"), true));
+        let (label, enabled, message) = fullscreen_action(&items);
+        assert_eq!(label, "Fullscreen VM");
+        assert!(enabled);
+        assert!(matches!(message, Message::ToggleFullscreen));
 
         // A lifecycle job in flight disables Restart (no double restart).
         studio.pending_action = Some(crate::state::Job::start(crate::ActionKind::Restart));
@@ -958,6 +1006,10 @@ mod tests {
         assert!(matches!(
             message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Restart)),
             Some(Message::RestartVm)
+        ));
+        assert!(matches!(
+            message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Fullscreen)),
+            Some(Message::ToggleFullscreen)
         ));
 
         studio.suspend.supported = true;

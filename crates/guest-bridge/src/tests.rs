@@ -44,6 +44,34 @@ async fn fixture_with_folders() -> Fixture {
     fixture_inner(true).await
 }
 
+/// A fixture serving one explicit clipboard policy; the returned handle
+/// is the same `Arc` the running bridge reads, for live retunes.
+async fn fixture_with_policy(
+    policy: reims_core::contracts::ClipboardPolicy,
+) -> (
+    Fixture,
+    std::sync::Arc<std::sync::RwLock<reims_core::contracts::ClipboardPolicy>>,
+) {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let share = directory.path().join("share");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let config = BridgeConfig::new(0, "secret", share.clone()).with_clipboard_policy(policy);
+    let handle = config.clipboard_policy_handle();
+    let server = tokio::spawn(serve_on(listener, config));
+    (
+        Fixture {
+            _directory: directory,
+            address,
+            server,
+            share,
+            extra: PathBuf::from("unused"),
+            readonly: PathBuf::from("unused"),
+        },
+        handle,
+    )
+}
+
 async fn fixture_inner(extra_folders: bool) -> Fixture {
     let directory = tempfile::tempdir().expect("temp dir");
     let share = directory.path().join("share");
@@ -1015,6 +1043,389 @@ async fn clipboard_ack_round_trips() {
     assert!(response.contains("400 Bad Request"), "got: {response}");
     let response = request(fixture.address, &http_request("GET", "/clipboard/ack", b"")).await;
     assert!(response.ends_with("42"), "got: {response:?}");
+}
+
+#[tokio::test]
+async fn longpoll_answers_immediately_when_id_differs_and_since_is_zero() {
+    let fixture = fixture().await;
+    assert!(
+        request(
+            fixture.address,
+            &http_request("POST", "/clipboard", b"first"),
+        )
+        .await
+        .contains("204 No Content")
+    );
+    // since=0 always answers at once, with the policy header stamped.
+    let response = request(
+        fixture.address,
+        &http_request("GET", "/clipboard/meta?since=0&wait=5", b""),
+    )
+    .await;
+    assert!(response.contains("200 OK"), "got: {response}");
+    assert!(
+        response.contains("X-Clip-Policy: enabled=1;dir=bidirectional;text=1;files=1;images=1"),
+        "got: {response}"
+    );
+    assert!(response.ends_with("kind=text\nid=1\n"), "got: {response:?}");
+    // Any id unequal to the current one (comparison is `!=` only) also
+    // answers immediately, on the JSON form as well.
+    let response = request(
+        fixture.address,
+        &http_request("GET", "/clipboard.json?since=99&wait=5", b""),
+    )
+    .await;
+    assert!(response.contains("200 OK"), "got: {response}");
+    assert!(response.contains(r#""id":1"#), "got: {response}");
+    // The no-query legacy forms stay immediate reads.
+    let response = request(
+        fixture.address,
+        &http_request("GET", "/clipboard/meta", b""),
+    )
+    .await;
+    assert!(response.ends_with("kind=text\nid=1\n"), "got: {response:?}");
+}
+
+#[tokio::test]
+async fn longpoll_timeout_answers_304_with_policy_header() {
+    let fixture = fixture().await;
+    assert!(
+        request(
+            fixture.address,
+            &http_request("POST", "/clipboard", b"first"),
+        )
+        .await
+        .contains("204 No Content")
+    );
+    let started = std::time::Instant::now();
+    let response = request_bytes(
+        fixture.address,
+        &http_request("GET", "/clipboard/meta?since=1&wait=1", b""),
+    )
+    .await;
+    assert!(
+        String::from_utf8_lossy(&response).contains("304 Not Modified"),
+        "got: {}",
+        String::from_utf8_lossy(&response)
+    );
+    assert!(response_body(&response).is_empty(), "304 carries no body");
+    assert!(
+        String::from_utf8_lossy(&response).contains("X-Clip-Policy: enabled=1;"),
+        "got: {}",
+        String::from_utf8_lossy(&response)
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "the wait actually waited: {:?}",
+        started.elapsed()
+    );
+    // wait=0 never waits.
+    let started = std::time::Instant::now();
+    let response = request(
+        fixture.address,
+        &http_request("GET", "/clipboard.json?since=1&wait=0", b""),
+    )
+    .await;
+    assert!(response.contains("304 Not Modified"), "got: {response}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(900),
+        "wait=0 answered at once: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn longpoll_wakes_when_another_task_posts() {
+    let fixture = fixture().await;
+    assert!(
+        request(fixture.address, &http_request("POST", "/clipboard", b"one"),)
+            .await
+            .contains("204 No Content")
+    );
+    let address = fixture.address;
+    let waiter = tokio::spawn(async move {
+        request(
+            address,
+            &http_request("GET", "/clipboard/meta?since=1&wait=5", b""),
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        request(fixture.address, &http_request("POST", "/clipboard", b"two"),)
+            .await
+            .contains("204 No Content")
+    );
+    let response = waiter.await.expect("longpoll task");
+    assert!(response.contains("200 OK"), "got: {response}");
+    assert!(response.ends_with("kind=text\nid=2\n"), "got: {response:?}");
+}
+
+#[tokio::test]
+async fn longpoll_rejects_bad_since_and_wait() {
+    let fixture = fixture().await;
+    for path in [
+        "/clipboard/meta?since=abc&wait=1",
+        "/clipboard/meta?since=1&wait=-1",
+        "/clipboard.json?since=1&wait=abc",
+        "/clipboard.json?since=1.5&wait=1",
+    ] {
+        let response = request(fixture.address, &http_request("GET", path, b"")).await;
+        assert!(
+            response.contains("400 Bad Request"),
+            "{path}: got: {response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn disabled_policy_answers_503_with_retry_after() {
+    use reims_core::contracts::ClipboardPolicy;
+    let (fixture, _handle) = fixture_with_policy(ClipboardPolicy {
+        enabled: false,
+        ..ClipboardPolicy::default()
+    })
+    .await;
+    // Writes and reads alike are refused while disabled.
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/clipboard", b"nope"),
+    )
+    .await;
+    assert!(
+        response.contains("503 Service Unavailable"),
+        "got: {response}"
+    );
+    assert!(response.contains("Retry-After: 5"), "got: {response}");
+    for path in [
+        "/clipboard",
+        "/clipboard/meta",
+        "/clipboard.json",
+        "/clipboard/meta?since=0&wait=0",
+        "/clipboard/image",
+        "/clipboard/bytes/1/a.txt",
+    ] {
+        let response = request(fixture.address, &http_request("GET", path, b"")).await;
+        assert!(
+            response.contains("503 Service Unavailable"),
+            "{path}: got: {response}"
+        );
+    }
+    // The refused writes counted as policy errors; stats stays readable.
+    let response = request(
+        fixture.address,
+        &http_request("GET", "/clipboard/stats", b""),
+    )
+    .await;
+    assert!(response.contains("200 OK"), "got: {response}");
+    assert!(response.contains(r#""errors":7"#), "got: {response}");
+}
+
+#[tokio::test]
+async fn longpoll_waking_into_a_disabled_policy_answers_503() {
+    use reims_core::contracts::ClipboardPolicy;
+    let (fixture, handle) = fixture_with_policy(ClipboardPolicy::default()).await;
+    assert!(
+        request(fixture.address, &http_request("POST", "/clipboard", b"one"),)
+            .await
+            .contains("204 No Content")
+    );
+    let address = fixture.address;
+    let waiter = tokio::spawn(async move {
+        request(
+            address,
+            &http_request("GET", "/clipboard/meta?since=1&wait=5", b""),
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    *handle.write().expect("policy lock") = ClipboardPolicy {
+        enabled: false,
+        ..ClipboardPolicy::default()
+    };
+    let response = waiter.await.expect("longpoll task");
+    assert!(
+        response.contains("503 Service Unavailable"),
+        "got: {response}"
+    );
+    assert!(response.contains("Retry-After: 5"), "got: {response}");
+}
+
+#[tokio::test]
+async fn forbidden_kind_post_is_403_and_slot_revokes_on_observe() {
+    use reims_core::contracts::ClipboardPolicy;
+    // Files sync off: a files post is refused and changes nothing.
+    let (fixture, _handle) = fixture_with_policy(ClipboardPolicy::default()).await;
+    let body = format!(
+        r#"{{"kind":"files","files":[{{"name":"a.txt","data_base64":"{}"}}]}}"#,
+        base64_encode(b"AAA")
+    );
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/clipboard.json", body.as_bytes()),
+    )
+    .await;
+    assert!(response.contains("403 Forbidden"), "got: {response}");
+    let response = request(
+        fixture.address,
+        &http_request("GET", "/clipboard/meta", b""),
+    )
+    .await;
+    assert!(response.ends_with("kind=text\nid=0\n"), "got: {response:?}");
+
+    // A files payload stored while allowed is revoked to empty text
+    // (fresh id) when the kind is switched off and next observed.
+    let (fixture, handle) = fixture_with_policy(ClipboardPolicy {
+        sync_files: true,
+        sync_images: true,
+        ..ClipboardPolicy::default()
+    })
+    .await;
+    assert!(
+        request(
+            fixture.address,
+            &http_request("POST", "/clipboard.json", body.as_bytes()),
+        )
+        .await
+        .contains("204 No Content")
+    );
+    *handle.write().expect("policy lock") = ClipboardPolicy::default();
+    let response = request(
+        fixture.address,
+        &http_request("GET", "/clipboard/meta", b""),
+    )
+    .await;
+    assert!(
+        response.ends_with("kind=text\nid=2\n"),
+        "revoked slot reads as fresh empty text: {response:?}"
+    );
+    let response = request(
+        fixture.address,
+        &http_request("GET", "/clipboard.json", b""),
+    )
+    .await;
+    assert!(response.contains(r#""kind":"text""#), "got: {response}");
+    assert!(response.contains(r#""id":2"#), "got: {response}");
+    assert!(response.contains(r#""text":"""#), "got: {response}");
+}
+
+#[tokio::test]
+async fn origin_header_classifies_the_write_direction() {
+    use reims_core::contracts::{ClipboardDirection, ClipboardPolicy};
+    let host_origin = "X-Reims-Clip-Origin: host\r\n";
+    // Host-to-guest only: the agent (no header) may not write, the host
+    // (header) may, and reads stay ungated by direction.
+    let (fixture, _handle) = fixture_with_policy(ClipboardPolicy {
+        direction: ClipboardDirection::HostToGuest,
+        sync_files: true,
+        sync_images: true,
+        ..ClipboardPolicy::default()
+    })
+    .await;
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/clipboard", b"from-guest"),
+    )
+    .await;
+    assert!(response.contains("403 Forbidden"), "got: {response}");
+    let response = request(
+        fixture.address,
+        &http_request_extra("POST", "/clipboard", host_origin, b"from-host"),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    let response = request(fixture.address, &http_request("GET", "/clipboard", b"")).await;
+    assert!(response.ends_with("from-host"), "got: {response}");
+
+    // Guest-to-host only: the mirror image.
+    let (fixture, _handle) = fixture_with_policy(ClipboardPolicy {
+        direction: ClipboardDirection::GuestToHost,
+        sync_files: true,
+        sync_images: true,
+        ..ClipboardPolicy::default()
+    })
+    .await;
+    let response = request(
+        fixture.address,
+        &http_request_extra("POST", "/clipboard", host_origin, b"from-host"),
+    )
+    .await;
+    assert!(response.contains("403 Forbidden"), "got: {response}");
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/clipboard", b"from-guest"),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+}
+
+#[tokio::test]
+async fn clipboard_stats_count_posts_acks_and_errors_without_content() {
+    let fixture = fixture().await;
+    let host_origin = "X-Reims-Clip-Origin: host\r\n";
+    // One host-origin text post, one guest text post, one guest image.
+    assert!(
+        request(
+            fixture.address,
+            &http_request_extra(
+                "POST",
+                "/clipboard.json",
+                host_origin,
+                br#"{"kind":"text","text":"secret-host-text"}"#,
+            ),
+        )
+        .await
+        .contains("204 No Content")
+    );
+    assert!(
+        request(
+            fixture.address,
+            &http_request("POST", "/clipboard", b"secret-guest-text"),
+        )
+        .await
+        .contains("204 No Content")
+    );
+    assert!(
+        request(
+            fixture.address,
+            &http_request("POST", "/clipboard/image", &sample_png()),
+        )
+        .await
+        .contains("204 No Content")
+    );
+    assert!(
+        request(
+            fixture.address,
+            &http_request("POST", "/clipboard/ack", b"3"),
+        )
+        .await
+        .contains("204 No Content")
+    );
+    let response = request(
+        fixture.address,
+        &http_request("GET", "/clipboard/stats", b""),
+    )
+    .await;
+    assert!(response.contains("200 OK"), "got: {response}");
+    for needle in [
+        r#""h2g_text":1"#,
+        r#""g2h_text":1"#,
+        r#""g2h_image":1"#,
+        r#""acks":1"#,
+        r#""errors":0"#,
+    ] {
+        assert!(response.contains(needle), "{needle} missing: {response}");
+    }
+    // Counters only: no payload content ever leaves through stats.
+    assert!(!response.contains("secret-host-text"), "got: {response}");
+    assert!(!response.contains("secret-guest-text"), "got: {response}");
+    // The token is required here too.
+    let response = request(
+        fixture.address,
+        b"GET /clipboard/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert!(response.contains("401 Unauthorized"), "got: {response}");
 }
 
 #[tokio::test]

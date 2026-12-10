@@ -457,6 +457,8 @@ act-stop-vm = Остановить ВМ
 act-suspend-vm = Приостановить ВМ
 act-resume-vm = Возобновить ВМ
 act-restart-vm = Перезапустить ВМ
+act-fullscreen-vm = ВМ во весь экран
+act-fullscreen-hotkey-unavailable = Не удалось зарегистрировать горячую клавишу полноэкранного режима (она может быть уже занята).
 act-force-stop-vm = Принудительно остановить ВМ
 act-delete-vm = Удалить ВМ
 dash-stop = Остановить
@@ -552,6 +554,8 @@ dash-clip-active-hint = Копируйте на любой стороне — п
 dash-clip-needs-setup = Буферу нужна однократная настройка в госте
 dash-clip-setup-hint = Выполните команду ниже один раз в Terminal гостя. После этого копирование и вставка будут синхронизироваться в обе стороны автоматически.
 dash-clip-stopped-hint = Синхронизация буфера начинается с ВМ; команда однократной настройки гостя — ниже.
+dash-clip-off = Буфер обмена выключен
+dash-clip-summary = Буфер обмена: { $detail }
 dash-tools-intro = Синхронизация буфера и передача файлов по приватной сети гостя.
 dash-tools-clipboard = Буфер обмена
 dash-copy-command = Копировать команду
@@ -566,6 +570,8 @@ dash-kv-incoming = Входящие
 dash-share-incoming-note = В macOS они появляются в ~/ReimsShare/incoming.
 dash-open-share = Открыть общую папку
 dash-open-incoming = Открыть папку входящих
+dash-send-to-guest = Отправить в приложение гостя на переднем плане
+dash-send-to-guest-picker = Выбрать файлы для отправки
 dash-kv-guest-url = URL гостя
 dash-bridge-portal-note = Портал моста внутри macOS (буфер обмена и файлы).
 dash-kv-dav = Адрес WebDAV в macOS
@@ -844,8 +850,23 @@ cfg-display-auto-res = Автоматическое разрешение экр�
 cfg-display-auto-res-note = Задаёт разрешение экрана гостя по выбранному дисплею при каждом запуске; ручной выбор разрешения остаётся запасным вариантом.
 cfg-display-borderless = Окно гостя без рамки
 cfg-display-borderless-note = Прячет рамку окна гостя во время работы ВМ; рамка восстанавливается при остановке ВМ.
-cfg-display-clipboard-files = Синхронизировать файлы и изображения буфера обмена
-cfg-display-clipboard-files-note = Копирует файлы и изображения PNG между буфером обмена хоста и буфером обмена гостя, а не только текст.
+cfg-fullscreen-hotkey = Горячая клавиша полного экрана
+cfg-fullscreen-hotkey-note = Пока окно гостя в фокусе, это сочетание переключает полноэкранный режим (только Windows; в Linux глобальная горячая клавиша пока не регистрируется). Оно никогда не отправляет клавиши в гостя.
+cfg-fullscreen-hotkey-invalid = Это сочетание недействительно или зарезервировано Windows (нужен модификатор, кроме F1-F12).
+settings-clipboard-eyebrow = Буфер обмена
+settings-clipboard-title = Политика синхронизации буфера обмена
+cfg-clipboard-enabled = Синхронизация буфера обмена включена
+cfg-clipboard-enabled-note = Когда выключено, содержимое буфера не перемещается между хостом и гостем ни в одну сторону.
+cfg-clipboard-direction = Направление
+cfg-clipboard-direction-bidirectional = Оба направления
+cfg-clipboard-direction-host-to-guest = Хост → гость
+cfg-clipboard-direction-guest-to-host = Гость → хост
+cfg-clipboard-text = Синхронизировать текст
+cfg-clipboard-text-note = Копирует обычный текст между буферами обмена хоста и гостя.
+cfg-clipboard-files = Синхронизировать файлы
+cfg-clipboard-files-note = Копирует файлы между буферами обмена хоста и гостя, а не только текст.
+cfg-clipboard-images = Синхронизировать изображения
+cfg-clipboard-images-note = Копирует изображения PNG между буферами обмена хоста и гостя, а не только текст.
 settings-shared-title = Дополнительные общие папки
 settings-vm-eyebrow = Машина
 settings-vm-title = Размер и устройства ВМ
@@ -869,6 +890,9 @@ act-display-saved = Настройки дисплея сохранены
 act-display-saved-log = Настройки дисплея сохранены в vm.toml.
 act-display-not-saved = Не удалось сохранить настройки дисплея: { $error }
 act-display-save-failed-log = Не удалось сохранить настройки дисплея.
+act-clipboard-policy-saved = Политика буфера обмена сохранена
+act-clipboard-policy-saved-log = Политика буфера обмена сохранена в vm.toml.
+act-clipboard-policy-not-saved = Не удалось сохранить политику буфера обмена: { $error }
 act-vm-sizing-saved = Размер ВМ сохранён — применяется со следующего запуска.
 act-vm-sizing-saved-log = Размер ВМ сохранён в vm.toml.
 act-vm-sizing-not-saved = Не удалось сохранить размер ВМ: { $error }
@@ -1295,6 +1319,23 @@ act-drop-create = не удаётся создать { $path }: { $error }
 act-drop-list = не удаётся перечислить { $path }: { $error }
 act-drop-list-folder = не удаётся перечислить перетащенную папку: { $error }
 act-drop-copy = не удаётся скопировать { $path }: { $error }
+act-frontmost-vm-off = Сначала запустите виртуальную машину — файлы отправляются работающему гостю.
+act-frontmost-agent-off = Гостево́й агент ещё не подключился — выполните одноразовую настройку в разделе «Гостевые инструменты».
+act-frontmost-clipboard-off = Синхронизация файлов буфера обмена отключена для этой ВМ — сначала включите файлы в политике буфера обмена.
+act-frontmost-no-files = Во входящей папке пока нет файлов — сначала бросьте файлы на окно лаунчера.
+act-frontmost-sending = Отправка файлов в буфер обмена гостя…
+act-frontmost-sent =
+    { $count ->
+        [one] 1 файл отправлен в буфер обмена гостя
+        [few] { $count } файла отправлено в буфер обмена гостя
+        [many] { $count } файлов отправлено в буфер обмена гостя
+       *[other] { $count } файла отправлено в буфер обмена гостя
+    }
+act-frontmost-clip-write-failed = Не удалось поместить файлы в буфер обмена этого ПК: { $error }
+act-frontmost-paste-failed = Не удалось нажать Cmd+V в госте: { $error }
+act-frontmost-paste-timeout = Файлы так и не попали в буфер обмена гостя — проверьте синхронизацию буфера обмена, затем вставьте Cmd+V в госте вручную.
+act-frontmost-not-syncable = Ни один из этих файлов не укладывается в лимиты буфера обмена гостя — отправьте файлы меньшего размера.
+act-frontmost-pick-unavailable = На этой системе недоступен выбор файлов — вместо этого бросьте файлы на окно лаунчера.
 
 # --- Actions: self-update ---
 

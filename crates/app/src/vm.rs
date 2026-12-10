@@ -638,7 +638,7 @@ pub(crate) struct VmForm<'a> {
     pub(crate) displays: u32,
     pub(crate) auto_resolution: bool,
     pub(crate) borderless: bool,
-    pub(crate) clipboard_files: bool,
+    pub(crate) clipboard: reims_core::prelude::ClipboardPolicy,
     pub(crate) keymap: KeymapConfig,
     /// The wizard asked to import an existing disk: the config carries
     /// no installer attachment, whatever the fresh-VM default says.
@@ -697,7 +697,7 @@ impl VmForm<'_> {
         config.displays = self.displays;
         config.auto_resolution = self.auto_resolution;
         config.borderless = self.borderless;
-        config.clipboard_files = self.clipboard_files;
+        config.set_clipboard_policy(self.clipboard);
         config.keymap = self.keymap.clone();
         config.audio = self.audio;
         config.graphics = self.graphics;
@@ -741,7 +741,7 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         displays: studio.form.displays,
         auto_resolution: studio.form.auto_resolution,
         borderless: studio.form.borderless,
-        clipboard_files: studio.form.clipboard_files,
+        clipboard: studio.form.clipboard,
         keymap: studio.form.keymap.clone(),
         existing_disk: studio.installer.kind == InstallerKind::ExistingDisk,
         audio: studio.form.audio,
@@ -793,7 +793,7 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         displays: studio.form.displays,
         auto_resolution: studio.form.auto_resolution,
         borderless: studio.form.borderless,
-        clipboard_files: studio.form.clipboard_files,
+        clipboard: studio.form.clipboard,
         keymap: studio.form.keymap.clone(),
         // The existing-disk source rides the job, not the config: the
         // import itself runs after creation (see `create_vm`).
@@ -821,7 +821,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         displays: job.displays,
         auto_resolution: job.auto_resolution,
         borderless: job.borderless,
-        clipboard_files: job.clipboard_files,
+        clipboard: job.clipboard,
         keymap: job.keymap.clone(),
         existing_disk: job.disk_import.is_some(),
         audio: job.audio,
@@ -1167,23 +1167,43 @@ pub(crate) fn set_vm_disk_size(studio: &mut Studio, disk_size_gib: u64) -> AppRe
     })
 }
 
-/// Persists the display/clipboard form toggles into the saved VM config and
+/// Persists the display form toggles into the saved VM config and
 /// refreshes the in-memory copy, so ticks and the next start see them
 /// without a reload. Aspect lock and auto-resolution apply at the next
-/// start; borderless and file clipboard sync take effect on the running VM.
+/// start; borderless takes effect on the running VM. (The clipboard
+/// policy has its own saver, [`set_vm_clipboard_policy`].)
 pub(crate) fn set_vm_display_settings(studio: &mut Studio) -> AppResult<()> {
     let lock_aspect_ratio = studio.form.lock_aspect_ratio;
     let displays = studio.form.displays;
     let auto_resolution = studio.form.auto_resolution;
     let borderless = studio.form.borderless;
-    let clipboard_files = studio.form.clipboard_files;
     update_saved_config(studio, |config| {
         config.lock_aspect_ratio = lock_aspect_ratio;
         config.displays = displays;
         config.auto_resolution = auto_resolution;
         config.borderless = borderless;
-        config.clipboard_files = clipboard_files;
     })
+}
+
+/// Replaces the VM's clipboard policy and saves it as
+/// [`set_vm_display_settings`] saves the display settings: the first
+/// write migrates the file off the legacy `clipboard_files` bool (the
+/// config setter clears it). The new policy also lands in the running
+/// bridge's shared handle at once, so a policy change mid-run gates the
+/// very next clipboard request; a failed save touches neither.
+pub(crate) fn set_vm_clipboard_policy(
+    studio: &mut Studio,
+    policy: reims_core::prelude::ClipboardPolicy,
+) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.set_clipboard_policy(policy);
+    })?;
+    if let Some(handle) = &studio.bridge.clipboard_policy_handle {
+        *handle
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+    }
+    Ok(())
 }
 
 /// Replaces the VM's RAM/vCPU sizing and saves it (validated as a whole
@@ -1274,7 +1294,7 @@ mod tests {
             displays: 1,
             auto_resolution: false,
             borderless: false,
-            clipboard_files: false,
+            clipboard: reims_core::prelude::ClipboardPolicy::default(),
             keymap: KeymapConfig::default(),
             existing_disk: false,
             audio: true,

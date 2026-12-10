@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use reims_core::prelude::{ClipKind, ClipboardPolicy};
+
 /// Pushes host clipboard text to the guest through the loopback bridge.
 pub(crate) fn post_clipboard(
     port: u16,
@@ -12,6 +14,7 @@ pub(crate) fn post_clipboard(
     agent
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
+        .header("X-Reims-Clip-Origin", "host")
         .send(text.to_owned())
         .map(|_| ())
         .map_err(|error| {
@@ -70,6 +73,14 @@ pub(crate) enum GuestTypedClipboard {
         dir: PathBuf,
         /// Whether the OS clipboard now holds the files.
         applied: bool,
+    },
+    /// The payload's kind is forbidden for the guest-to-host direction
+    /// by the current policy: nothing was downloaded or applied, and the
+    /// handler must not mark the id applied (it only advances the
+    /// longpoll `since` past it so the wait can park again).
+    Forbidden {
+        /// Bridge payload id.
+        id: u64,
     },
     /// Guest image downloaded to a staging folder; `applied` says whether
     /// it also reached the OS clipboard. The staged `image.png` is the
@@ -195,6 +206,38 @@ fn files_fingerprint<'a>(entries: impl Iterator<Item = (&'a str, u64)>) -> Strin
         .join(",")
 }
 
+/// The fingerprint the host capture will stamp for `paths` *if* it posts
+/// them: the same per-file and total caps [`capture_typed_clipboard`]
+/// applies (a file over the bridge cap, or one that would push the total
+/// over it, is skipped there — and here — in list order), with bridge-safe
+/// de-duplicated basenames. The frontmost-app send compares the posted
+/// fingerprint against this to learn that its files really reached the
+/// bridge, instead of trusting a timer. An empty result means nothing in
+/// the list is syncable at all.
+pub(crate) fn expected_files_fingerprint(paths: &[PathBuf]) -> String {
+    let cap = reims_guest_bridge::MAX_CLIPBOARD_FILES_BYTES as u64;
+    let mut taken: Vec<String> = Vec::new();
+    let mut total: u64 = 0;
+    let mut entries: Vec<(String, u64)> = Vec::new();
+    for path in paths {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > cap || total.saturating_add(metadata.len()) > cap
+        {
+            continue;
+        }
+        total += metadata.len();
+        let raw_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("file"));
+        let name = safe_clipboard_name(&raw_name, &mut taken);
+        entries.push((name, metadata.len()));
+    }
+    files_fingerprint(entries.iter().map(|(name, size)| (name.as_str(), *size)))
+}
+
 /// Fingerprint of an image payload, one spelling everywhere it is built
 /// (capture side stamps it onto the posted fingerprint, worker side
 /// compares against it).
@@ -203,13 +246,27 @@ pub(crate) fn image_fingerprint(size: u64) -> String {
 }
 
 /// Captures typed (files/image) host clipboard content when its sequence
-/// changed. Blocking; call on a worker.
-pub(crate) fn capture_typed_clipboard(last_sequence: u32) -> HostTypedCapture {
+/// changed. Blocking; call on a worker. `policy` gates each branch: when
+/// neither files nor images may travel host-to-guest the sequence is not
+/// even probed (on Linux that probe spawns the clip-tool helper).
+pub(crate) fn capture_typed_clipboard(
+    last_sequence: u32,
+    policy: &ClipboardPolicy,
+) -> HostTypedCapture {
+    if !policy.allows_host_to_guest(ClipKind::Files)
+        && !policy.allows_host_to_guest(ClipKind::Image)
+    {
+        return HostTypedCapture::Unchanged(last_sequence);
+    }
     let sequence = reims_platform::clipboard_sequence();
     if sequence == 0 || sequence == last_sequence {
         return HostTypedCapture::Unchanged(sequence);
     }
-    let clipboard_paths = reims_platform::read_clipboard_files().filter(|paths| !paths.is_empty());
+    let clipboard_paths = if policy.allows_host_to_guest(ClipKind::Files) {
+        reims_platform::read_clipboard_files().filter(|paths| !paths.is_empty())
+    } else {
+        None
+    };
     if let Some(paths) = clipboard_paths {
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
         let mut taken: Vec<String> = Vec::new();
@@ -256,7 +313,8 @@ pub(crate) fn capture_typed_clipboard(last_sequence: u32) -> HostTypedCapture {
             return HostTypedCapture::Unchanged(last_sequence);
         }
     }
-    if let Some(png) = reims_platform::read_clipboard_image_png()
+    if policy.allows_host_to_guest(ClipKind::Image)
+        && let Some(png) = reims_platform::read_clipboard_image_png()
         && !png.is_empty()
         && png.len() <= reims_guest_bridge::MAX_CLIPBOARD_IMAGE_BYTES
     {
@@ -304,6 +362,7 @@ pub(crate) fn post_typed_clipboard(
     agent
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
+        .header("X-Reims-Clip-Origin", "host")
         .header("Content-Type", "application/json")
         .send(value.to_string())
         .map(|_| fingerprint)
@@ -384,27 +443,37 @@ fn post_clipboard_ack(agent: &ureq::Agent, port: u16, token: &str, id: u64) {
     let _ = agent
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
+        .header("X-Reims-Clip-Origin", "host")
         .send(id.to_string());
 }
 
 /// Reads the typed bridge clipboard and applies files/image to the host.
 /// Blocking; call on a worker. `posted_fingerprint` and `applied_id`
 /// recognize the host's own echo payloads.
+///
+/// The meta read is a longpoll: it asks for the payload after
+/// `applied_id`, waiting up to 5 s bridge-side; a `304` (nothing new)
+/// answers [`GuestTypedClipboard::Unchanged`] and the caller restarts
+/// the wait at once instead of polling on the tick. `policy` gates the
+/// payload kind before anything is downloaded or applied: a forbidden
+/// kind answers [`GuestTypedClipboard::Forbidden`] untouched.
 pub(crate) fn guest_typed_clipboard(
     port: u16,
     token: &str,
     root: &Path,
     posted_fingerprint: &str,
     applied_id: u64,
+    policy: &ClipboardPolicy,
 ) -> Result<GuestTypedClipboard, String> {
     let agent = crate::http::loopback_agent(std::time::Duration::from_secs(10));
     let auth = format!("Bearer {token}");
-    let meta_url = format!("http://127.0.0.1:{port}/clipboard.json");
-    let mut response = agent
-        .get(&meta_url)
-        .header("Authorization", &auth)
-        .call()
-        .map_err(|error| format!("clipboard meta request failed: {error}"))?;
+    let meta_url = format!("http://127.0.0.1:{port}/clipboard.json?since={applied_id}&wait=5");
+    let mut response = match agent.get(&meta_url).header("Authorization", &auth).call() {
+        Ok(response) => response,
+        // ureq 3 surfaces the longpoll timeout as a status error.
+        Err(ureq::Error::StatusCode(304)) => return Ok(GuestTypedClipboard::Unchanged),
+        Err(error) => return Err(format!("clipboard meta request failed: {error}")),
+    };
     let body = response
         .body_mut()
         .read_to_string()
@@ -412,6 +481,14 @@ pub(crate) fn guest_typed_clipboard(
     let meta: reims_guest_bridge::ClipboardMeta =
         serde_json::from_str(&body).map_err(|error| error.to_string())?;
     let id = meta.id;
+    let kind = match meta.kind {
+        reims_guest_bridge::ClipboardKind::Text => ClipKind::Text,
+        reims_guest_bridge::ClipboardKind::Files => ClipKind::Files,
+        reims_guest_bridge::ClipboardKind::Image => ClipKind::Image,
+    };
+    if !policy.allows_guest_to_host(kind) {
+        return Ok(GuestTypedClipboard::Forbidden { id });
+    }
     // Exhaustive over the typed kind: an unknown kind string now fails
     // the `ClipboardMeta` parse above instead of reaching this match.
     match meta.kind {

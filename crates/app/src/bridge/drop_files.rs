@@ -293,6 +293,54 @@ impl DropBudget {
     }
 }
 
+/// Every regular file under `incoming`, recursively, in a stable sorted
+/// order (each directory's entries sorted by name before descending).
+///
+/// Dropped folders keep their tree under `incoming`, but the host clipboard
+/// (and the typed capture that reads it) only carries files, never folders,
+/// so the frontmost-app send flattens the tree: every file found anywhere
+/// below `incoming` is listed, and the capture's basename de-duplication
+/// keeps same-named files from different subfolders apart. Symlinks and
+/// special files are skipped, never followed, exactly like the drop walk.
+/// A missing `incoming` folder yields an empty list.
+pub(crate) fn collect_incoming_files(incoming: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
+        for path in paths {
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                walk(&path, out);
+            } else if metadata.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(incoming, &mut files);
+    files
+}
+
+/// The files in `after` that were not already in `before`, preserving
+/// `after`'s order. The file-picker send snapshots `incoming` before its
+/// copies land and sends only what the pick actually added, so picking
+/// files never re-sends everything dropped earlier.
+pub(crate) fn new_incoming_files(before: &[PathBuf], after: &[PathBuf]) -> Vec<PathBuf> {
+    after
+        .iter()
+        .filter(|path| !before.contains(path))
+        .cloned()
+        .collect()
+}
+
 fn remove_staging(staging: &Path) {
     if staging.is_dir() {
         let _ = std::fs::remove_dir_all(staging);

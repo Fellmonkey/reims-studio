@@ -284,6 +284,7 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["vm", "suspend"] => vm::vm_suspend_outcome(root, args.is_empty()),
         ["vm", "resume"] => vm::vm_resume_outcome(root),
         ["vm", "discard-suspend"] => vm::vm_discard_suspend_outcome(root),
+        ["vm", "fullscreen"] => vm::vm_fullscreen_outcome(root),
         ["installer", "eject"] => vm::installer_set_outcome(root, false),
         ["installer", "attach"] => vm::installer_set_outcome(root, true),
         ["snapshot", "list"] => snapshot::snapshot_list_outcome(root),
@@ -329,6 +330,7 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--keymap <r
   vm delete               delete the VM (needs --yes; --keep-files leaves vms/<name> in place)
   vm suspend | resume     suspend to disk / resume a sealed snapshot
   vm discard-suspend      delete a sealed suspend snapshot
+  vm fullscreen           toggle the guest window between borderless fullscreen and windowed
   installer eject|attach  detach or re-attach the macOS installer image
   snapshot list           disk snapshots and usage
   snapshot create NAME    take a snapshot (NAME optional, auto-generated)
@@ -360,7 +362,7 @@ fn help_outcome() -> CmdOutcome {
                 "version", "doctor", "diagnostics export", "runtime list", "runtime check",
                 "vm status", "vm start", "vm stop", "vm force-stop", "vm restart",
                 "vm delete", "vm suspend", "vm resume",
-                "vm discard-suspend", "installer eject", "installer attach",
+                "vm discard-suspend", "vm fullscreen", "installer eject", "installer attach",
                 "snapshot list", "snapshot create", "snapshot restore",
                 "snapshot delete", "compact", "disk compact", "vm resize", "disk resize",
                 "shot", "qmp", "key", "type",
@@ -586,6 +588,24 @@ mod tests {
             assert_eq!(outcome.code, 1, "{}: {}", path.join(" "), outcome.human);
             assert_eq!(outcome.data["stopped"], false, "{}", outcome.human);
         }
+    }
+
+    /// `vm fullscreen` on a stopped VM fails cleanly (exit 1,
+    /// `{fullscreen: false}`) instead of hunting for a window that
+    /// cannot exist.
+    #[test]
+    fn vm_fullscreen_on_a_stopped_vm_fails_without_panicking() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let outcome = execute(
+            directory.path(),
+            &["vm".to_owned(), "fullscreen".to_owned()],
+            &[],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 1, "{}", outcome.human);
+        assert_eq!(outcome.data["fullscreen"], false);
+        assert_eq!(outcome.data["changed"], false);
+        assert!(outcome.human.contains("not running"), "{}", outcome.human);
     }
 
     #[test]

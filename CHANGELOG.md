@@ -22,6 +22,49 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ### Added
 
+- "Send to guest frontmost app" (Guest Tools card): one click puts the
+  files from the shared `incoming` folder on the host clipboard — the
+  existing typed-clipboard capture then publishes them to the guest,
+  where the agent applies them to its pasteboard — and presses Cmd+V in
+  the guest so the files paste into whichever guest app is frontmost.
+  The press fires only once the bridge fingerprint proves the files were
+  published (with a hard deadline and an honest notice if they never
+  are); a companion button picks files with a native dialog, copies them
+  into `incoming` like a drop, and sends exactly those. Both buttons
+  require a running VM, a connected guest agent, and file sync allowed
+  host-to-guest by the clipboard policy.
+- Guest-window fullscreen: the dashboard action bar and the tray menu
+  gain a Fullscreen toggle for the running VM, plus a headless
+  `vm fullscreen` CLI command (JSON `{fullscreen, changed}`) that flips
+  the guest window directly. Entering strips the frame styles and fills
+  the window's monitor (saving the windowed placement first); exiting
+  restores it, or falls back to 85% of the work area when no placement
+  was saved. The applied state is derived from the window's actual
+  state each tick, so a fullscreen set by the engine or the CLI is
+  adopted, not fought. On Windows an optional global hotkey
+  (Settings → Display, default `Ctrl+Shift+F`, off until enabled)
+  toggles fullscreen while the guest window is focused; on Linux the
+  X11 window path supports the toggle but no global hotkey is
+  registered yet, and native Wayland sessions cannot manipulate the
+  guest window at all.
+
+- Clipboard sync policies with a longpoll transport: each VM gains a
+  stored `[clipboard]` policy in `vm.toml` (master switch, direction —
+  both ways, host-to-guest only, or guest-to-host only — per-kind
+  text/files/images toggles and byte limits; a VM without the table
+  keeps deriving its policy from the legacy `clipboard_files` flag).
+  The guest bridge enforces the policy on every clipboard endpoint
+  (disabled answers 503, a forbidden kind or direction 403), counts
+  accepted posts per direction/kind behind `/clipboard/stats`, and
+  stamps the policy on its meta responses; Settings gains a Clipboard
+  card, the wizard mirrors the master/kind toggles, and the dashboard
+  Guest Tools card summarizes the policy and shows "Clipboard off"
+  when disabled. Host and guest no longer poll for clipboard changes:
+  both sides longpoll the bridge (`since`/`wait` on `/clipboard/meta`
+  and `/clipboard.json`), so changes land immediately without the
+  fixed tick cadence. Breaking note: a `vm.toml` carrying a stored
+  `[clipboard]` table is rejected by older builds (unknown field) —
+  remove the table before downgrading.
 - Full dashboard log panel: the collapsed launcher log expands into a
   searchable, resizable viewer with App/QEMU/Serial tabs (the VM-launch
   output rides along on the App tab), an errors-only filter with a match

@@ -74,6 +74,8 @@ fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
         language: studio.locale.stored(),
         engine_update_channels: studio.engine_update.subscribed.clone(),
         log_height_px: Some(crate::ui::clamp_log_height(studio.logs_ui.height_px)),
+        fullscreen_hotkey_enabled: studio.fullscreen_hotkey.enabled,
+        fullscreen_hotkey: studio.fullscreen_hotkey.saved_chord.clone(),
     }
 }
 
@@ -198,6 +200,7 @@ fn domain(message: &Message) -> Domain {
         | Message::ConfirmDeleteVm
         | Message::CancelVmConfirm
         | Message::ToggleDeleteKeepFiles(_)
+        | Message::ToggleFullscreen
         | Message::VmRestarted(_)
         | Message::VmDeleted(_)
         | Message::PipeVmEvent(_)
@@ -229,10 +232,10 @@ fn domain(message: &Message) -> Domain {
         | Message::BridgeHealth(_)
         | Message::HostClipboardRead(_)
         | Message::ClipboardPosted(_)
-        | Message::GuestClipboardRead(_)
         | Message::HostTypedClipboard(_)
         | Message::TypedClipboardPosted(_)
         | Message::GuestTypedClipboard(_)
+        | Message::GuestClipboardStats(_)
         | Message::GuestNetworkRead(_)
         | Message::GuestActiveWindowRead(_)
         | Message::GuestPastePending(_)
@@ -241,7 +244,12 @@ fn domain(message: &Message) -> Domain {
         | Message::TypeGuestSetup
         | Message::GuestSetupTyped(_)
         | Message::FileDropped(_)
-        | Message::FilesDropped(_) => Domain::Bridge,
+        | Message::FilesDropped(_)
+        | Message::SendIncomingToGuest
+        | Message::PickFilesForGuest
+        | Message::PickedFilesCopied { .. }
+        | Message::FrontmostClipboardWritten(_)
+        | Message::FrontmostPastePressed(_) => Domain::Bridge,
         Message::MetricsFetched(_)
         | Message::VmMetricsFetched(_)
         | Message::ScreenCaptured(_)
@@ -262,7 +270,13 @@ fn domain(message: &Message) -> Domain {
         | Message::SetDisplays(_)
         | Message::ToggleAutoResolution(_)
         | Message::ToggleBorderless(_)
-        | Message::ToggleClipboardFiles(_)
+        | Message::SetFullscreenHotkeyEnabled(_)
+        | Message::EditFullscreenHotkeyChord(_)
+        | Message::SetClipboardEnabled(_)
+        | Message::SetClipboardDirection(_)
+        | Message::ToggleClipboardSyncText(_)
+        | Message::ToggleClipboardSyncFiles(_)
+        | Message::ToggleClipboardSyncImages(_)
         | Message::SetKeymapPreset(_)
         | Message::SetKeymapMod(..)
         | Message::EditKeymapBindingHost(..)

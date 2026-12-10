@@ -36,6 +36,13 @@ pub struct UiPrefs {
     /// Dashboard log pane height in pixels, or `None` for the default.
     /// Persisted as `log_height_px`; clamped to 120..=520 when loaded.
     pub log_height_px: Option<f32>,
+    /// Whether the fullscreen hotkey is armed. Defaults to `false` when
+    /// the persisted file predates the setting (or holds an invalid
+    /// chord — see [`load_ui_prefs`]).
+    pub fullscreen_hotkey_enabled: bool,
+    /// The fullscreen chord as typed (`Ctrl+Shift+F`), or the default
+    /// when the stored value does not parse.
+    pub fullscreen_hotkey: String,
 }
 
 /// Smallest persisted log pane height.
@@ -68,6 +75,8 @@ impl Default for UiPrefs {
             language: None,
             engine_update_channels: vec![reims_core::prelude::Channel::Master],
             log_height_px: None,
+            fullscreen_hotkey_enabled: false,
+            fullscreen_hotkey: String::from(reims_platform::DEFAULT_FULLSCREEN_HOTKEY),
         }
     }
 }
@@ -83,6 +92,8 @@ struct UiPreferences {
     language: Option<String>,
     engine_update_channels: Option<String>,
     log_height_px: Option<f32>,
+    fullscreen_hotkey_enabled: Option<bool>,
+    fullscreen_hotkey: Option<String>,
 }
 
 /// Engine channels in subscription order: the canonical order the
@@ -148,6 +159,8 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         language: None,
         engine_update_channels: None,
         log_height_px: None,
+        fullscreen_hotkey_enabled: None,
+        fullscreen_hotkey: None,
     });
     let (mode, follow_system) = match stored.theme.as_deref() {
         Some("light") => (Mode::Light, false),
@@ -183,6 +196,25 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
                 .copied()
         })
         .unwrap_or_default();
+    // An invalid stored chord falls back to the default chord with the
+    // hotkey disabled: a chord that does not parse must never arm the
+    // registration service, and the next save rewrites it clean.
+    let (fullscreen_hotkey, fullscreen_hotkey_enabled) = match stored.fullscreen_hotkey.as_deref() {
+        Some(raw) => match reims_platform::parse_hotkey_chord(raw) {
+            Ok(chord) => (
+                chord.canonical(),
+                stored.fullscreen_hotkey_enabled.unwrap_or(false),
+            ),
+            Err(_) => (
+                String::from(reims_platform::DEFAULT_FULLSCREEN_HOTKEY),
+                false,
+            ),
+        },
+        None => (
+            String::from(reims_platform::DEFAULT_FULLSCREEN_HOTKEY),
+            stored.fullscreen_hotkey_enabled.unwrap_or(false),
+        ),
+    };
     UiPrefs {
         mode,
         follow_system,
@@ -201,6 +233,8 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
             stored.engine_update_channels.as_deref(),
         ),
         log_height_px: stored.log_height_px.map(clamp_log_height),
+        fullscreen_hotkey_enabled,
+        fullscreen_hotkey,
     }
 }
 
@@ -232,15 +266,23 @@ pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), Stri
         Some(height) => format!("log_height_px = {}\n", clamp_log_height(height)),
         None => String::new(),
     };
+    // The chord is parser-validated before it reaches this struct (its
+    // alphabet is letters, digits and `+`); escape defensively anyway
+    // so a hand-built prefs value can never break the TOML.
+    let chord_escaped = prefs
+        .fullscreen_hotkey
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     crate::fsutil::write_atomic(
         &root.join("ui_settings.toml"),
         format!(
-            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_minimize = {}\nengine_update_channels = \"{}\"\n{language_line}{log_height_line}",
+            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_minimize = {}\nengine_update_channels = \"{}\"\n{language_line}{log_height_line}fullscreen_hotkey_enabled = {}\nfullscreen_hotkey = \"{chord_escaped}\"\n",
             prefs.base.name(),
             prefs.radius.to_string().to_lowercase(),
             prefs.autoupdate,
             prefs.tray_minimize,
-            format_engine_update_channels(&prefs.engine_update_channels)
+            format_engine_update_channels(&prefs.engine_update_channels),
+            prefs.fullscreen_hotkey_enabled
         )
         .as_bytes(),
     )
@@ -294,7 +336,7 @@ mod tests {
         save_ui_prefs(directory.path(), &light).expect("save prefs");
         assert_eq!(
             std::fs::read_to_string(directory.path().join("ui_settings.toml")).expect("read"),
-            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\nengine_update_channels = \"master\"\n"
+            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\nengine_update_channels = \"master\"\nfullscreen_hotkey_enabled = false\nfullscreen_hotkey = \"Ctrl+Shift+F\"\n"
         );
         assert_eq!(load_ui_prefs(directory.path()), light);
 
@@ -312,6 +354,7 @@ mod tests {
                 reims_core::prelude::Channel::Development,
             ],
             log_height_px: None,
+            ..UiPrefs::default()
         };
         save_ui_prefs(directory.path(), &custom).expect("save prefs");
         assert_eq!(load_ui_prefs(directory.path()), custom);
@@ -452,5 +495,51 @@ mod tests {
         assert_eq!(load_ui_prefs(directory.path()).log_height_px, Some(520.0));
         std::fs::write(&settings, "log_height_px = 1.0\n").expect("write fixture");
         assert_eq!(load_ui_prefs(directory.path()).log_height_px, Some(120.0));
+    }
+
+    #[test]
+    fn fullscreen_hotkey_defaults_round_trips_and_invalid_loads_safe() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let settings = directory.path().join("ui_settings.toml");
+        // Absent from a pre-existing file: off with the default chord.
+        std::fs::write(&settings, "theme = \"dark\"\n").expect("write fixture");
+        let loaded = load_ui_prefs(directory.path());
+        assert!(!loaded.fullscreen_hotkey_enabled);
+        assert_eq!(loaded.fullscreen_hotkey, "Ctrl+Shift+F");
+
+        // A valid stored chord round-trips (canonicalized).
+        let custom = UiPrefs {
+            follow_system: false,
+            fullscreen_hotkey_enabled: true,
+            fullscreen_hotkey: String::from("Ctrl+Alt+F5"),
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &custom).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(raw.contains("fullscreen_hotkey_enabled = true"), "{raw}");
+        assert!(raw.contains("fullscreen_hotkey = \"Ctrl+Alt+F5\""), "{raw}");
+        assert_eq!(load_ui_prefs(directory.path()), custom);
+
+        // An invalid stored chord loads as the default with the hotkey
+        // OFF, whatever the stored enabled flag says — a chord that
+        // does not parse must never arm the service.
+        for invalid in ["", "F", "Ctrl+Ctrl+F", "Alt+F4", "bogus+key+extra"] {
+            std::fs::write(
+                &settings,
+                format!(
+                    "theme = \"dark\"\nfullscreen_hotkey_enabled = true\nfullscreen_hotkey = \"{invalid}\"\n"
+                ),
+            )
+            .expect("write fixture");
+            let loaded = load_ui_prefs(directory.path());
+            assert!(
+                !loaded.fullscreen_hotkey_enabled,
+                "{invalid:?} must load disabled"
+            );
+            assert_eq!(
+                loaded.fullscreen_hotkey, "Ctrl+Shift+F",
+                "{invalid:?} must load as the default chord"
+            );
+        }
     }
 }

@@ -33,40 +33,18 @@ fn bridge_get_text(
         .map_err(|error| tr.format_error(body_key, error))
 }
 
-/// Reads the current guest clipboard text through the loopback bridge.
-pub(crate) fn guest_clipboard_task(
-    port: u16,
-    token: String,
-    locale: crate::i18n::Locale,
-) -> Task<Message> {
-    Task::perform(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                bridge_get_text(
-                    port,
-                    &token,
-                    "/clipboard",
-                    locale,
-                    "clip-read-failed",
-                    "clip-body-failed",
-                )
-            })
-            .await
-            .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
-        },
-        Message::GuestClipboardRead,
-    )
-}
-
 /// One typed host capture on a worker thread.
-pub(crate) fn host_typed_capture_task(last_sequence: u32) -> Task<Message> {
+pub(crate) fn host_typed_capture_task(
+    last_sequence: u32,
+    policy: reims_core::prelude::ClipboardPolicy,
+) -> Task<Message> {
     // A panicked worker must fall back to the *last* sequence, not 0:
     // reporting 0 would look like "sequence unknown" and force a full
     // re-probe (or worse, stamp 0 over a newer sequence) next tick.
     let fallback_sequence = last_sequence;
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || capture_typed_clipboard(last_sequence))
+            tokio::task::spawn_blocking(move || capture_typed_clipboard(last_sequence, &policy))
                 .await
                 .unwrap_or(HostTypedCapture::Unchanged(fallback_sequence))
         },
@@ -105,23 +83,60 @@ pub(crate) fn typed_clipboard_post_task(
     )
 }
 
-/// Reads and applies the typed bridge clipboard on a worker thread.
+/// Reads and applies the typed bridge clipboard on a worker thread: one
+/// longpoll (`since=applied_id&wait=5` bridge-side), so the task stays
+/// in flight until the guest posts or the wait expires.
 pub(crate) fn guest_typed_clipboard_task(
     port: u16,
     token: String,
     root: PathBuf,
     posted_fingerprint: String,
     applied_id: u64,
+    policy: reims_core::prelude::ClipboardPolicy,
 ) -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                guest_typed_clipboard(port, &token, &root, &posted_fingerprint, applied_id)
+                guest_typed_clipboard(
+                    port,
+                    &token,
+                    &root,
+                    &posted_fingerprint,
+                    applied_id,
+                    &policy,
+                )
             })
             .await
             .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
         },
         Message::GuestTypedClipboard,
+    )
+}
+
+/// Reads the bridge clipboard counters (`GET /clipboard/stats`) on a
+/// worker thread, for the dashboard Guest Tools summary.
+pub(crate) fn guest_clipboard_stats_task(port: u16, token: String) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
+                let url = format!("http://127.0.0.1:{port}/clipboard/stats");
+                let mut response = agent
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .call()
+                    .map_err(|error| format!("clipboard stats request failed: {error}"))?;
+                let body = response
+                    .body_mut()
+                    .read_to_string()
+                    .map_err(|error| format!("clipboard stats body failed: {error}"))?;
+                serde_json::from_str::<reims_guest_bridge::ClipboardStats>(&body)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("clipboard stats task failed: {error}")))
+        },
+        Message::GuestClipboardStats,
     )
 }
 
@@ -404,5 +419,52 @@ pub(crate) fn guest_paste_send_task(
             })
         },
         Message::GuestPasteSent,
+    )
+}
+
+/// Puts `files` on the host clipboard on a worker thread (the platform
+/// write shells out to the clip-tool helper on Linux, so it must never
+/// run on the UI thread) and, on success, reports the files together with
+/// the fingerprint the capture contour will stamp once it posts them.
+/// The caller arms its pending frontmost paste from that fingerprint.
+pub(crate) fn frontmost_clipboard_write_task(files: Vec<PathBuf>) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                if !reims_platform::write_clipboard_files(&files) {
+                    return Err(String::from("host clipboard write failed"));
+                }
+                let fingerprint = super::clipboard_sync::expected_files_fingerprint(&files);
+                Ok((files, fingerprint))
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("clipboard write task failed: {error}")))
+        },
+        Message::FrontmostClipboardWritten,
+    )
+}
+
+/// Presses the paste chord in the guest over QMP directly — no staged
+/// paste claim: the clipboard-sync agent applies host files to its
+/// pasteboard on its own when the bridge publishes them, it never stages
+/// a `/input/paste` request for files, so there is no sequence to claim.
+/// Runs on a blocking thread: the QMP socket is synchronous.
+pub(crate) fn frontmost_paste_press_task(
+    keys: Vec<String>,
+    socket: std::path::PathBuf,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let session_key = crate::qmp::SessionKey::new(Some(socket), 0);
+                crate::qmp::with_qmp_session(&session_key, |reader| {
+                    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                    press_keys(reader, &refs)
+                })
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("frontmost paste task failed: {error}")))
+        },
+        Message::FrontmostPastePressed,
     )
 }

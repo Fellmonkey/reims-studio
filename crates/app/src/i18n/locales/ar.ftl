@@ -516,6 +516,8 @@ act-stop-vm = إيقاف الجهاز الظاهري
 act-suspend-vm = إيقاف الجهاز الظاهري مؤقتًا
 act-resume-vm = استئناف الجهاز الظاهري
 act-restart-vm = إعادة تشغيل الجهاز الظاهري
+act-fullscreen-vm = الجهاز الظاهري بملء الشاشة
+act-fullscreen-hotkey-unavailable = تعذّر تسجيل اختصار ملء الشاشة (ربما يكون قيد الاستخدام بالفعل).
 act-force-stop-vm = إيقاف قسري للجهاز الظاهري
 act-delete-vm = حذف الجهاز الظاهري
 dash-stop = إيقاف
@@ -613,6 +615,8 @@ dash-clip-active-hint = انسخ على جانب: سيظهر النص على ا�
 dash-clip-needs-setup = تحتاج الحافظة إلى إعداد لمرة واحدة في نظام الضيف
 dash-clip-setup-hint = شغّل الأمر أدناه مرة واحدة في طرفية نظام الضيف. بعدها يتزامن النسخ واللصق تلقائيًا في الاتجاهين.
 dash-clip-stopped-hint = تبدأ مزامنة الحافظة مع الجهاز الظاهري؛ يوجد أمر الإعداد لمرة واحدة لنظام الضيف أدناه.
+dash-clip-off = الحافظة معطّلة
+dash-clip-summary = الحافظة: { $detail }
 dash-tools-intro = مزامنة الحافظة ونقل الملفات عبر شبكة نظام الضيف الخاصة.
 dash-tools-clipboard = الحافظة
 dash-copy-command = نسخ الأمر
@@ -627,6 +631,8 @@ dash-kv-incoming = الواردة
 dash-share-incoming-note = في macOS، تظهر في ~/ReimsShare/incoming.
 dash-open-share = فتح المجلد المشترك
 dash-open-incoming = فتح مجلد الواردة
+dash-send-to-guest = إرسال إلى تطبيق الضيف في المقدمة
+dash-send-to-guest-picker = اختيار الملفات للإرسال
 dash-kv-guest-url = URL نظام الضيف
 dash-bridge-portal-note = بوابة الجسر في macOS (الحافظة والملفات).
 dash-kv-dav = عنوان WebDAV في macOS
@@ -913,8 +919,23 @@ cfg-display-auto-res = الدقة التلقائية وفق الشاشة الم�
 cfg-display-auto-res-note = يضبط دقة شاشة الضيف وفق الشاشة المختارة عند كل تشغيل؛ ويبقى منتقي الدقة بديلًا احتياطيًا.
 cfg-display-borderless = نافذة ضيف بلا إطار
 cfg-display-borderless-note = يُخفي إطار نافذة الضيف أثناء تشغيل الجهاز الظاهري؛ ويُستعاد إطار النافذة عند إيقاف الجهاز الظاهري.
-cfg-display-clipboard-files = مزامنة ملفات الحافظة وصورها
-cfg-display-clipboard-files-note = ينسخ الملفات وصور PNG بين حافظتي المضيف والضيف، وليس النص وحده.
+cfg-fullscreen-hotkey = اختصار ملء الشاشة
+cfg-fullscreen-hotkey-note = ما دامت نافذة الضيف في التركيز، يبدّل هذا الاختصار وضع ملء الشاشة (Windows فقط؛ في Linux لا يُسجَّل اختصار عام بعد). وهو لا يرسل مفاتيح إلى الضيف أبدًا.
+cfg-fullscreen-hotkey-invalid = هذا الاختصار غير صالح أو محجوز بواسطة Windows (يلزم مفتاح معدِّل، باستثناء F1-F12).
+settings-clipboard-eyebrow = الحافظة
+settings-clipboard-title = سياسة مزامنة الحافظة
+cfg-clipboard-enabled = مزامنة الحافظة مفعّلة
+cfg-clipboard-enabled-note = عند الإيقاف، لا ينتقل أي محتوى بين المضيف والضيف في أي اتجاه.
+cfg-clipboard-direction = الاتجاه
+cfg-clipboard-direction-bidirectional = كلا الاتجاهين
+cfg-clipboard-direction-host-to-guest = المضيف → الضيف
+cfg-clipboard-direction-guest-to-host = الضيف → المضيف
+cfg-clipboard-text = مزامنة النص
+cfg-clipboard-text-note = ينسخ النص العادي بين حافظتي المضيف والضيف.
+cfg-clipboard-files = مزامنة الملفات
+cfg-clipboard-files-note = ينسخ الملفات بين حافظتي المضيف والضيف، وليس النص وحده.
+cfg-clipboard-images = مزامنة الصور
+cfg-clipboard-images-note = ينسخ صور PNG بين حافظتي المضيف والضيف، وليس النص وحده.
 settings-shared-title = مجلدات مشتركة إضافية
 settings-vm-eyebrow = الجهاز
 settings-vm-title = حجم الجهاز الظاهري وأجهزته
@@ -938,6 +959,9 @@ act-display-saved = تم حفظ إعدادات العرض
 act-display-saved-log = تم حفظ إعدادات العرض في vm.toml.
 act-display-not-saved = تعذّر حفظ إعدادات العرض: { $error }
 act-display-save-failed-log = فشل حفظ إعدادات العرض.
+act-clipboard-policy-saved = تم حفظ سياسة الحافظة
+act-clipboard-policy-saved-log = تم حفظ سياسة الحافظة في vm.toml.
+act-clipboard-policy-not-saved = تعذّر حفظ سياسة الحافظة: { $error }
 act-vm-sizing-saved = تم حفظ حجم الجهاز الظاهري — يُطبَّق عند بدء التشغيل التالي.
 act-vm-sizing-saved-log = تم حفظ حجم الجهاز الظاهري في vm.toml.
 act-vm-sizing-not-saved = تعذّر حفظ حجم الجهاز الظاهري: { $error }
@@ -1376,6 +1400,24 @@ act-drop-create = لا يمكن إنشاء { $path }: { $error }
 act-drop-list = لا يمكن سرد { $path }: { $error }
 act-drop-list-folder = لا يمكن سرد المجلد المُفلت: { $error }
 act-drop-copy = لا يمكن نسخ { $path }: { $error }
+act-frontmost-vm-off = ابدأ الجهاز الافتراضي أولاً — تذهب الملفات إلى الضيف العامل.
+act-frontmost-agent-off = لم يتصل وكيل الضيف بعد — شغّل الإعداد لمرة واحدة في أدوات الضيف.
+act-frontmost-clipboard-off = مزامنة ملفات الحافظة معطلة لهذا الجهاز الافتراضي — فعّل الملفات في سياسة الحافظة أولاً.
+act-frontmost-no-files = لا توجد ملفات في مجلد الواردة بعد — أسقط الملفات على نافذة المشغّل أولاً.
+act-frontmost-sending = جارٍ إرسال الملفات إلى حافظة الضيف…
+act-frontmost-sent =
+    { $count ->
+        [one] تم إرسال ملف واحد إلى حافظة الضيف
+        [two] تم إرسال ملفين إلى حافظة الضيف
+        [few] تم إرسال { $count } ملفات إلى حافظة الضيف
+        [many] تم إرسال { $count } ملفًا إلى حافظة الضيف
+       *[other] تم إرسال { $count } ملف إلى حافظة الضيف
+    }
+act-frontmost-clip-write-failed = تعذر وضع الملفات في حافظة هذا الجهاز: { $error }
+act-frontmost-paste-failed = تعذر الضغط على Cmd+V في الضيف: { $error }
+act-frontmost-paste-timeout = لم تصل الملفات أبداً إلى حافظة الضيف — تحقق من مزامنة الحافظة، ثم الصق بـ Cmd+V في الضيف بنفسك.
+act-frontmost-not-syncable = لا يناسب أي من هذه الملفات حدود حجم حافظة الضيف — أرسل ملفات أصغر بدلاً من ذلك.
+act-frontmost-pick-unavailable = لا يتوفر منتقي ملفات على هذا النظام — أسقط الملفات على نافذة المشغّل بدلاً من ذلك.
 
 # --- Actions: self-update ---
 

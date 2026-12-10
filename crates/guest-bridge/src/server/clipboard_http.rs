@@ -2,7 +2,9 @@ use tokio::net::TcpStream;
 
 use reims_core::contracts::PNG_SIGNATURE;
 
-use crate::http::{base64_decode_strict, respond};
+use reims_core::contracts::ClipboardPolicy;
+
+use crate::http::{base64_decode_strict, header_value, respond, respond_extra};
 use crate::{
     BridgeError, ClipboardKind, ClipboardPayload, MAX_CLIPBOARD_FILES_BYTES,
     MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, PASTE_REQUEST_TIMEOUT, State,
@@ -92,10 +94,135 @@ async fn wait_for_paste_done(state: &State, seq: u64) -> bool {
     }
 }
 
+/// A snapshot of the live clipboard policy behind the shared handle.
+fn policy_snapshot(state: &State) -> ClipboardPolicy {
+    *state
+        .clipboard_policy
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+async fn count_policy_error(state: &State) {
+    let mut stats = state.clipboard_stats.lock().await;
+    stats.errors = stats.errors.saturating_add(1);
+}
+
+/// `503` for a disabled clipboard policy, with `Retry-After: 5` so
+/// pollers back off instead of hammering, plus the policy header the
+/// agent caches (`enabled=0;…`).
+async fn respond_clipboard_disabled(
+    stream: &mut TcpStream,
+    state: &State,
+    policy: &ClipboardPolicy,
+) -> Result<(), BridgeError> {
+    count_policy_error(state).await;
+    let header = policy.header_value();
+    respond_extra(
+        stream,
+        "503 Service Unavailable",
+        "text/plain",
+        b"clipboard disabled",
+        &[("Retry-After", "5"), ("X-Clip-Policy", &header)],
+    )
+    .await
+}
+
+/// The policy gate every clipboard handler runs first: disabled answers
+/// `503`. When enabled, observing the slot revokes a payload whose kind
+/// has been switched off entirely (see `ClipboardState::revoke_if_forbidden`).
+/// Returns the policy snapshot, or `None` when the `503` already went out.
+/// The returned `Err` is a transport failure while answering.
+async fn ensure_enabled(
+    stream: &mut TcpStream,
+    state: &State,
+) -> Result<Option<ClipboardPolicy>, BridgeError> {
+    let policy = policy_snapshot(state);
+    if !policy.enabled {
+        respond_clipboard_disabled(stream, state, &policy).await?;
+        return Ok(None);
+    }
+    state.clipboard.lock().await.revoke_if_forbidden(&policy);
+    Ok(Some(policy))
+}
+
+/// The write gate for one clipboard POST of `kind`.
+///
+/// Origin is the `X-Reims-Clip-Origin: host` header the launcher stamps
+/// on its posts; its absence means the guest agent. That header is a
+/// classification, not authentication — a guest could forge it — so it
+/// is only ever used together with the bearer token every request
+/// already carries, and the authoritative gates remain the launcher's
+/// own capture/apply checks. Host-origin writes must satisfy the
+/// host-to-guest direction, agent writes the guest-to-host one; the
+/// kind's sync toggle applies either way. Forbidden writes answer
+/// `403` (disabled answers `503`, checked first).
+async fn ensure_write_allowed(
+    stream: &mut TcpStream,
+    state: &State,
+    request_header: &str,
+    kind: ClipboardKind,
+) -> Result<Option<(ClipboardPolicy, bool)>, BridgeError> {
+    let policy = policy_snapshot(state);
+    if !policy.enabled {
+        respond_clipboard_disabled(stream, state, &policy).await?;
+        return Ok(None);
+    }
+    state.clipboard.lock().await.revoke_if_forbidden(&policy);
+    let host_origin = header_value(request_header, "x-reims-clip-origin").is_some();
+    let allowed = if host_origin {
+        policy.allows_host_to_guest(kind.core_kind())
+    } else {
+        policy.allows_guest_to_host(kind.core_kind())
+    };
+    if !allowed {
+        count_policy_error(state).await;
+        respond(
+            stream,
+            "403 Forbidden",
+            "text/plain",
+            b"clipboard kind not allowed",
+        )
+        .await?;
+        return Ok(None);
+    }
+    Ok(Some((policy, host_origin)))
+}
+
+/// Parses a longpoll query (`since=<id>&wait=<secs>`) for the meta/json
+/// GETs. Unknown keys and unparseable numbers are invalid (`400`
+/// territory); `wait` clamps to the 0..=5 range instead of failing.
+/// Absent keys default to `since=0, wait=0` (answer immediately).
+fn parse_longpoll_query(query: &str) -> Option<(u64, u64)> {
+    let mut since = 0u64;
+    let mut wait = 0u64;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=')?;
+        match key {
+            "since" => since = value.parse().ok()?,
+            "wait" => wait = value.parse::<u64>().ok()?.min(5),
+            _ => return None,
+        }
+    }
+    Some((since, wait))
+}
+
+/// Counts a policy refusal answered outside [`ensure_enabled`] /
+/// [`ensure_write_allowed`] (the longpoll wake into a disabled policy).
+async fn count_accepted_post(state: &State, host_origin: bool, kind: ClipboardKind) {
+    state
+        .clipboard_stats
+        .lock()
+        .await
+        .inc_post(host_origin, kind);
+}
+
 pub(super) async fn handle_clipboard_get(
     stream: &mut TcpStream,
     state: &State,
 ) -> Result<(), BridgeError> {
+    if ensure_enabled(stream, state).await?.is_none() {
+        return Ok(());
+    }
     // Legacy plaintext mirror: text payloads read as their text,
     // files/image payloads read as an empty body.
     let text = {
@@ -118,32 +245,137 @@ pub(super) async fn handle_clipboard_post(
     stream: &mut TcpStream,
     state: &State,
     body: &[u8],
+    request_header: &str,
 ) -> Result<(), BridgeError> {
+    let Some((_, host_origin)) =
+        ensure_write_allowed(stream, state, request_header, ClipboardKind::Text).await?
+    else {
+        return Ok(());
+    };
     if body.len() > MAX_CLIPBOARD_TEXT_BYTES {
         return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
     }
     let text = String::from_utf8_lossy(body).into_owned();
     state.clipboard.lock().await.set_text(text);
+    count_accepted_post(state, host_origin, ClipboardKind::Text).await;
     respond(stream, "204 No Content", "text/plain", b"").await
+}
+
+/// Shared `GET /clipboard/meta` / `GET /clipboard.json` serving, with the
+/// longpoll form when a query is present (`?since=<id>&wait=<0..=5>`).
+/// Without a query this is the immediate read the endpoints always had.
+/// With one: a payload id different from `since` answers `200` at once
+/// (and `since=0` always does), an unchanged id waits up to `wait`
+/// seconds on the payload watch and then answers `304`; waking into a
+/// policy that was disabled mid-wait re-checks and answers `503`.
+/// Reads are never direction- or kind-gated beyond the master switch —
+/// the payload the slot holds is what the caller gets when enabled.
+async fn handle_clipboard_meta_like(
+    stream: &mut TcpStream,
+    state: &State,
+    query: Option<&str>,
+    content_type: &'static str,
+    make_body: fn(&ClipboardPayload) -> String,
+) -> Result<(), BridgeError> {
+    let Some(policy) = ensure_enabled(stream, state).await? else {
+        return Ok(());
+    };
+    async fn respond_body(
+        stream: &mut TcpStream,
+        state: &State,
+        policy: ClipboardPolicy,
+        content_type: &'static str,
+        make_body: fn(&ClipboardPayload) -> String,
+    ) -> Result<(), BridgeError> {
+        let body = {
+            let clipboard = state.clipboard.lock().await;
+            make_body(clipboard.payload())
+        };
+        let header = policy.header_value();
+        respond_extra(
+            stream,
+            "200 OK",
+            content_type,
+            body.as_bytes(),
+            &[("X-Clip-Policy", &header)],
+        )
+        .await
+    }
+    let Some(query) = query else {
+        return respond_body(stream, state, policy, content_type, make_body).await;
+    };
+    let Some((since, wait_secs)) = parse_longpoll_query(query) else {
+        return respond(stream, "400 Bad Request", "text/plain", b"bad query").await;
+    };
+    if since == 0 {
+        return respond_body(stream, state, policy, content_type, make_body).await;
+    }
+    // Subscribe BEFORE the id check below, so a change landing between
+    // the check and the wait is observed by the receiver, never missed.
+    let mut changed = state.clipboard.lock().await.subscribe_changed();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    loop {
+        let policy = policy_snapshot(state);
+        if !policy.enabled {
+            return respond_clipboard_disabled(stream, state, &policy).await;
+        }
+        let current_id = {
+            let mut clipboard = state.clipboard.lock().await;
+            clipboard.revoke_if_forbidden(&policy);
+            clipboard.payload().id()
+        };
+        if current_id != since {
+            return respond_body(stream, state, policy, content_type, make_body).await;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let header = policy.header_value();
+            return respond_extra(
+                stream,
+                "304 Not Modified",
+                "text/plain",
+                b"",
+                &[("X-Clip-Policy", &header)],
+            )
+            .await;
+        }
+        // Wait on the payload watch, in short slices so a policy
+        // disabled mid-wait is re-checked promptly instead of only at
+        // the deadline.
+        let slice = remaining.min(std::time::Duration::from_millis(200));
+        tokio::select! {
+            changed = changed.changed() => {
+                // `Err` means every sender dropped, which cannot happen
+                // while the state lives; either way, loop and re-check.
+                let _ = changed;
+            }
+            () = tokio::time::sleep(slice) => {}
+        }
+    }
 }
 
 pub(super) async fn handle_clipboard_json_get(
     stream: &mut TcpStream,
     state: &State,
+    query: Option<&str>,
 ) -> Result<(), BridgeError> {
-    let meta = {
-        let clipboard = state.clipboard.lock().await;
-        clipboard.payload().meta()
-    };
-    let body = serde_json::to_string(&meta).unwrap_or_default();
-    respond(stream, "200 OK", "application/json", body.as_bytes()).await
+    handle_clipboard_meta_like(stream, state, query, "application/json", |payload| {
+        serde_json::to_string(&payload.meta()).unwrap_or_default()
+    })
+    .await
 }
 
 pub(super) async fn handle_clipboard_json_post(
     stream: &mut TcpStream,
     state: &State,
     body: &[u8],
+    request_header: &str,
 ) -> Result<(), BridgeError> {
+    // Disabled answers 503 before any parsing; the per-kind write gate
+    // runs below once the kind is known.
+    if ensure_enabled(stream, state).await?.is_none() {
+        return Ok(());
+    }
     // The typed parse rejects unknown kind strings outright. Re-
     // parsing with a plain `String` kind separates that case from
     // malformed JSON and field type errors: the string-kind parse
@@ -160,6 +392,11 @@ pub(super) async fn handle_clipboard_json_post(
         Err(_) => {
             return respond(stream, "400 Bad Request", "text/plain", b"bad json").await;
         }
+    };
+    let Some((_, host_origin)) =
+        ensure_write_allowed(stream, state, request_header, post.kind).await?
+    else {
+        return Ok(());
     };
     match post.kind {
         ClipboardKind::Text => {
@@ -223,30 +460,44 @@ pub(super) async fn handle_clipboard_json_post(
             state.clipboard.lock().await.set_image(png);
         }
     }
+    count_accepted_post(state, host_origin, post.kind).await;
     respond(stream, "204 No Content", "text/plain", b"").await
 }
 
 pub(super) async fn handle_clipboard_meta(
     stream: &mut TcpStream,
     state: &State,
+    query: Option<&str>,
 ) -> Result<(), BridgeError> {
-    let body = {
-        let clipboard = state.clipboard.lock().await;
-        clipboard_meta_body(clipboard.payload())
-    };
-    respond(
+    handle_clipboard_meta_like(
         stream,
-        "200 OK",
+        state,
+        query,
         "text/plain; charset=utf-8",
-        body.as_bytes(),
+        clipboard_meta_body,
     )
     .await
+}
+
+/// `GET /clipboard/stats`: the traffic counters as JSON. Token-gated like
+/// every clipboard route, but never policy-gated — the dashboard reads
+/// it precisely while watching a disabled policy refuse traffic.
+pub(super) async fn handle_clipboard_stats(
+    stream: &mut TcpStream,
+    state: &State,
+) -> Result<(), BridgeError> {
+    let stats = *state.clipboard_stats.lock().await;
+    let body = serde_json::to_string(&stats).unwrap_or_default();
+    respond(stream, "200 OK", "application/json", body.as_bytes()).await
 }
 
 pub(super) async fn handle_clipboard_ack_get(
     stream: &mut TcpStream,
     state: &State,
 ) -> Result<(), BridgeError> {
+    if ensure_enabled(stream, state).await?.is_none() {
+        return Ok(());
+    }
     let id = state.clipboard.lock().await.last_acked_id();
     respond(stream, "200 OK", "text/plain", id.to_string().as_bytes()).await
 }
@@ -256,10 +507,15 @@ pub(super) async fn handle_clipboard_ack_post(
     state: &State,
     body: &[u8],
 ) -> Result<(), BridgeError> {
+    if ensure_enabled(stream, state).await?.is_none() {
+        return Ok(());
+    }
     let text = String::from_utf8_lossy(body);
     match text.trim().parse::<u64>() {
         Ok(id) => {
             state.clipboard.lock().await.set_last_acked_id(id);
+            let mut stats = state.clipboard_stats.lock().await;
+            stats.acks = stats.acks.saturating_add(1);
             respond(stream, "204 No Content", "text/plain", b"").await
         }
         Err(_) => respond(stream, "400 Bad Request", "text/plain", b"bad id").await,
@@ -421,6 +677,9 @@ pub(super) async fn handle_clipboard_image_get(
     stream: &mut TcpStream,
     state: &State,
 ) -> Result<(), BridgeError> {
+    if ensure_enabled(stream, state).await?.is_none() {
+        return Ok(());
+    }
     let png = {
         let clipboard = state.clipboard.lock().await;
         match clipboard.payload() {
@@ -438,7 +697,13 @@ pub(super) async fn handle_clipboard_image_post(
     stream: &mut TcpStream,
     state: &State,
     body: &[u8],
+    request_header: &str,
 ) -> Result<(), BridgeError> {
+    let Some((_, host_origin)) =
+        ensure_write_allowed(stream, state, request_header, ClipboardKind::Image).await?
+    else {
+        return Ok(());
+    };
     if body.len() > MAX_CLIPBOARD_IMAGE_BYTES {
         return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
     }
@@ -446,6 +711,7 @@ pub(super) async fn handle_clipboard_image_post(
         return respond(stream, "400 Bad Request", "text/plain", b"not a png").await;
     }
     state.clipboard.lock().await.set_image(body.to_vec());
+    count_accepted_post(state, host_origin, ClipboardKind::Image).await;
     respond(stream, "204 No Content", "text/plain", b"").await
 }
 
@@ -457,7 +723,13 @@ pub(super) async fn handle_clipboard_from_files(
     stream: &mut TcpStream,
     state: &State,
     body: &[u8],
+    request_header: &str,
 ) -> Result<(), BridgeError> {
+    let Some((_, host_origin)) =
+        ensure_write_allowed(stream, state, request_header, ClipboardKind::Files).await?
+    else {
+        return Ok(());
+    };
     let Ok(text) = std::str::from_utf8(body) else {
         return respond(stream, "400 Bad Request", "text/plain", b"bad body").await;
     };
@@ -542,6 +814,7 @@ pub(super) async fn handle_clipboard_from_files(
         }
     }
     state.clipboard.lock().await.set_files(entries, Some(id));
+    count_accepted_post(state, host_origin, ClipboardKind::Files).await;
     respond(stream, "204 No Content", "text/plain", b"").await
 }
 
@@ -550,6 +823,9 @@ pub(super) async fn handle_clipboard_bytes(
     state: &State,
     path: &str,
 ) -> Result<(), BridgeError> {
+    if ensure_enabled(stream, state).await?.is_none() {
+        return Ok(());
+    }
     let rest = &path["/clipboard/bytes/".len()..];
     let requested: Option<(u64, String)> = match rest.split_once('/') {
         Some((id_text, raw_name)) if !raw_name.contains('/') => id_text

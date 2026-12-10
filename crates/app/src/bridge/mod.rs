@@ -8,19 +8,21 @@ pub(crate) use clipboard_sync::{
     GuestTypedClipboard, HostTypedCapture, claim_paste, confirm_paste_done, new_paste_claim_token,
     post_clipboard,
 };
-pub(crate) use drop_files::copy_dropped_file;
+pub(crate) use drop_files::{collect_incoming_files, copy_dropped_file, new_incoming_files};
 pub(crate) use tasks::{
-    GuestActivity, PasteSendResult, guest_active_window_task, guest_clipboard_task,
-    guest_network_task, guest_paste_pending_task, guest_paste_send_task,
-    guest_typed_clipboard_task, host_typed_capture_task, parse_guest_activity,
-    typed_clipboard_post_task,
+    GuestActivity, PasteSendResult, frontmost_clipboard_write_task, frontmost_paste_press_task,
+    guest_active_window_task, guest_clipboard_stats_task, guest_network_task,
+    guest_paste_pending_task, guest_paste_send_task, guest_typed_clipboard_task,
+    host_typed_capture_task, parse_guest_activity, typed_clipboard_post_task,
 };
 pub(crate) use typing::type_bootstrap_into_guest;
 
 #[cfg(test)]
 use clipboard_sync::safe_clipboard_name;
 #[cfg(test)]
-pub(crate) use clipboard_sync::{guest_typed_clipboard, typed_fingerprint};
+pub(crate) use clipboard_sync::{
+    expected_files_fingerprint, guest_typed_clipboard, typed_fingerprint,
+};
 #[cfg(test)]
 use drop_files::{
     DropBudget, DropRejection, MAX_DROP_ENTRIES, MAX_DROP_FILE_BYTES, MAX_DROP_TOTAL_BYTES,
@@ -50,7 +52,12 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
         port,
         token.trim(),
         studio.portable_root.join("share"),
-    );
+    )
+    .with_clipboard_policy(crate::current_clipboard_policy(studio));
+    // Keep the shared handle: the policy saver retunes the running
+    // bridge through it, and a restart installs a fresh handle here
+    // (the old one simply stops mattering with the old bridge).
+    studio.bridge.clipboard_policy_handle = Some(config.clipboard_policy_handle());
     // Additional named folders from vm.toml (`shared_folders`) mount beside
     // the default share under /davf/<id>/. A folder whose configured path
     // would escape the portable root was already refused by validation;
@@ -139,7 +146,12 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
 /// the bridge stops or exits so a restarted bridge never replays stale
 /// guards (sequences, applied ids, pending pastes) into the new session.
 pub(crate) fn reset_bridge_session(studio: &mut Studio) {
-    studio.bridge.clipboard_pending = false;
+    studio.bridge.clipboard_capture_pending = false;
+    studio.bridge.clipboard_guest_pending = false;
+    studio.bridge.clipboard_guest_since = 0;
+    studio.bridge.clipboard_probe_sequence = 0;
+    studio.bridge.clipboard_stats = None;
+    studio.bridge.clipboard_stats_pending = false;
     studio.bridge.network_pending = false;
     studio.bridge.active_window_pending = false;
     studio.bridge.clipboard_sequence = 0;
@@ -150,6 +162,19 @@ pub(crate) fn reset_bridge_session(studio: &mut Studio) {
     studio.bridge.paste_sending = false;
     studio.bridge.paste_handled_seq = 0;
     studio.bridge.paste_claim = None;
+    studio.bridge.frontmost_paste = None;
+    studio.bridge.frontmost_write_pending = false;
+}
+
+/// The clipboard policy in effect right now: the saved VM's effective
+/// policy when a config is loaded, else the wizard form's policy. Every
+/// capture/apply gate and the bridge handle install read through this
+/// one helper so the layers cannot disagree.
+pub(crate) fn current_clipboard_policy(studio: &Studio) -> reims_core::prelude::ClipboardPolicy {
+    studio.vm_config.as_ref().map_or_else(
+        || studio.form.clipboard,
+        reims_core::contracts::effective_clipboard_policy,
+    )
 }
 
 pub(crate) fn stop_bridge(studio: &mut Studio) {
@@ -170,7 +195,8 @@ pub(crate) fn stop_bridge(studio: &mut Studio) {
 mod tests {
     use super::{
         DropBudget, DropRejection, GuestActivity, MAX_DROP_ENTRIES, MAX_DROP_FILE_BYTES,
-        MAX_DROP_TOTAL_BYTES, parse_guest_activity, safe_clipboard_name, typed_fingerprint,
+        MAX_DROP_TOTAL_BYTES, collect_incoming_files, expected_files_fingerprint,
+        new_incoming_files, parse_guest_activity, safe_clipboard_name, typed_fingerprint,
     };
 
     #[test]
@@ -270,6 +296,94 @@ mod tests {
         ];
         assert_eq!(typed_fingerprint(&entries), "a.txt:3,b.png:1");
         assert_eq!(typed_fingerprint(&[]), "");
+    }
+
+    #[test]
+    fn incoming_listing_collects_top_and_nested_files_sorted() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let incoming = directory.path().join("incoming");
+        std::fs::create_dir_all(incoming.join("folder/sub")).expect("incoming tree");
+        std::fs::write(incoming.join("b.txt"), b"bb").expect("file b");
+        std::fs::write(incoming.join("a.txt"), b"a").expect("file a");
+        std::fs::write(incoming.join("folder/c.txt"), b"ccc").expect("file c");
+        std::fs::write(incoming.join("folder/sub/d.txt"), b"dddd").expect("file d");
+        // A missing incoming folder lists nothing.
+        assert!(collect_incoming_files(&directory.path().join("nope")).is_empty());
+        let names: Vec<String> = collect_incoming_files(&incoming)
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&incoming)
+                    .expect("under incoming")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["a.txt", "b.txt", "folder/c.txt", "folder/sub/d.txt"],
+            "files flatten recursively in sorted order"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incoming_listing_skips_symlinks() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let incoming = directory.path().join("incoming");
+        std::fs::create_dir_all(&incoming).expect("incoming");
+        std::fs::write(incoming.join("real.txt"), b"real").expect("real file");
+        std::os::unix::fs::symlink(incoming.join("real.txt"), incoming.join("link.txt"))
+            .expect("symlink");
+        let files = collect_incoming_files(&incoming);
+        assert_eq!(files.len(), 1, "only the real file is listed: {files:?}");
+        assert!(files[0].ends_with("real.txt"));
+    }
+
+    #[test]
+    fn new_incoming_files_are_the_after_minus_before_diff() {
+        let before = vec![
+            std::path::PathBuf::from("incoming/old.txt"),
+            std::path::PathBuf::from("incoming/old-folder/x.txt"),
+        ];
+        let after = vec![
+            std::path::PathBuf::from("incoming/old.txt"),
+            std::path::PathBuf::from("incoming/new.txt"),
+            std::path::PathBuf::from("incoming/old-folder/x.txt"),
+            std::path::PathBuf::from("incoming/old-folder/y.txt"),
+        ];
+        assert_eq!(
+            new_incoming_files(&before, &after),
+            [
+                std::path::PathBuf::from("incoming/new.txt"),
+                std::path::PathBuf::from("incoming/old-folder/y.txt"),
+            ]
+        );
+        assert!(new_incoming_files(&after, &before).is_empty());
+    }
+
+    #[test]
+    fn expected_fingerprint_mirrors_the_capture_naming_and_sizes() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let one = directory.path().join("one").join("same.txt");
+        let two = directory.path().join("two").join("same.txt");
+        std::fs::create_dir_all(one.parent().expect("parent")).expect("dir one");
+        std::fs::create_dir_all(two.parent().expect("parent")).expect("dir two");
+        std::fs::write(&one, b"123").expect("file one");
+        std::fs::write(&two, b"12345").expect("file two");
+        // Same basename twice: the capture de-duplicates with `-2`, and
+        // the expected fingerprint must predict exactly that.
+        assert_eq!(
+            expected_files_fingerprint(&[one.clone(), two.clone()]),
+            "same.txt:3,same.txt-2:5"
+        );
+        // Missing files are skipped, never fingerprinted.
+        assert_eq!(expected_files_fingerprint(&[one]), "same.txt:3");
+        assert_eq!(
+            expected_files_fingerprint(&[directory.path().join("missing.txt")]),
+            ""
+        );
+        assert_eq!(expected_files_fingerprint(&[]), "");
     }
 
     #[test]
@@ -614,7 +728,9 @@ mod tests {
                                 }
                             }
                             buffered.drain(..length.min(buffered.len()));
-                            let (status, body): (&str, Vec<u8>) = if path == "/clipboard.json" {
+                            let (status, body): (&str, Vec<u8>) = if path
+                                .starts_with("/clipboard.json")
+                            {
                                 (
                                     "200 OK",
                                     br#"{"kind":"files","id":7,"files":[{"name":"my notes.txt","size":5}]}"#
@@ -656,7 +772,19 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let root = directory.path();
         let finish = FinishOnDrop(Arc::clone(&done));
-        let outcome = guest_typed_clipboard(port, "", root, "", 0).expect("guest typed clipboard");
+        let outcome = guest_typed_clipboard(
+            port,
+            "",
+            root,
+            "",
+            0,
+            &reims_core::prelude::ClipboardPolicy {
+                sync_files: true,
+                sync_images: true,
+                ..reims_core::prelude::ClipboardPolicy::default()
+            },
+        )
+        .expect("guest typed clipboard");
         drop(finish);
         server.join().expect("fake bridge thread");
         match outcome {
@@ -733,7 +861,8 @@ mod tests {
                             .nth(1)
                             .unwrap_or_default()
                             .to_owned();
-                        let (status, body): (&str, Vec<u8>) = if path == "/clipboard.json" {
+                        let (status, body): (&str, Vec<u8>) = if path.starts_with("/clipboard.json")
+                        {
                             ("200 OK", meta.as_bytes().to_vec())
                         } else if path == "/clipboard/image" {
                             ("200 OK", png.to_vec())
@@ -762,7 +891,19 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let root = directory.path();
         let finish = FinishOnDrop(Arc::clone(&done));
-        let outcome = guest_typed_clipboard(port, "", root, "", 0).expect("guest typed clipboard");
+        let outcome = guest_typed_clipboard(
+            port,
+            "",
+            root,
+            "",
+            0,
+            &reims_core::prelude::ClipboardPolicy {
+                sync_files: true,
+                sync_images: true,
+                ..reims_core::prelude::ClipboardPolicy::default()
+            },
+        )
+        .expect("guest typed clipboard");
         drop(finish);
         server.join().expect("fake bridge thread");
         match outcome {

@@ -353,6 +353,71 @@ pub(super) fn vm_discard_suspend_outcome(root: &Path) -> CmdOutcome {
     }
 }
 
+/// `vm fullscreen`: toggle the guest window between borderless
+/// fullscreen and windowed, directly against the platform window —
+/// no GUI state involved, so it works headless too. Through the pipe
+/// the same direct action runs in the GUI process; the GUI tick then
+/// derives its applied flag from the fact check. A stopped VM (or a
+/// session without a manipulable window) fails with
+/// `{fullscreen: false}` instead of guessing.
+pub(super) fn vm_fullscreen_outcome(root: &Path) -> CmdOutcome {
+    let Some((pid, _)) = live_pid(root) else {
+        let message = String::from("VM is not running");
+        return CmdOutcome::fail_with(
+            json!({ "fullscreen": false, "changed": false, "error": message }),
+            message,
+        );
+    };
+    // Native Wayland exposes no other clients' windows (the same rule
+    // the GUI's guest-window discovery uses).
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_none() {
+        let message = String::from(
+            "fullscreen is unavailable in a native Wayland session: \
+             guest-window options need X11 or XWayland",
+        );
+        return CmdOutcome::fail_with(
+            json!({ "fullscreen": false, "changed": false, "error": message }),
+            message,
+        );
+    }
+    let Some(window) = reims_platform::find_guest_window(pid) else {
+        let message = String::from("guest window not found");
+        return CmdOutcome::fail_with(
+            json!({ "fullscreen": false, "changed": false, "error": message }),
+            message,
+        );
+    };
+    let before = reims_platform::is_fullscreen(&window);
+    match reims_platform::toggle_fullscreen(&window) {
+        Ok(now) => CmdOutcome::ok(
+            json!({ "fullscreen": now, "changed": now != before }),
+            if now {
+                String::from("guest window fullscreen on")
+            } else {
+                String::from("guest window fullscreen off")
+            },
+        ),
+        Err(reims_platform::FullscreenError::Unsupported) => {
+            let message = String::from(
+                "fullscreen is unavailable on this platform/session \
+                 (native Wayland has no manipulable guest window)",
+            );
+            CmdOutcome::fail_with(
+                json!({ "fullscreen": before, "changed": false, "error": message }),
+                message,
+            )
+        }
+        Err(error) => {
+            let message = error.to_string();
+            CmdOutcome::fail_with(
+                json!({ "fullscreen": before, "changed": false, "error": message }),
+                message,
+            )
+        }
+    }
+}
+
 pub(super) fn installer_set_outcome(root: &Path, attached: bool) -> CmdOutcome {
     let vm_dir = vm_dir(root, reims_engine_mgr::DEFAULT_VM);
     if attached && !vm_dir.join("installer.img").is_file() {

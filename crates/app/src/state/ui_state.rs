@@ -18,6 +18,28 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU8};
 
+/// One in-flight "send incoming files to the guest frontmost app" action:
+/// the files were written to the host clipboard, and the paste chord is
+/// owed to the guest once the capture contour proves (by stamping
+/// `expected_fingerprint` as the posted fingerprint) that the bridge
+/// published them. `sending` marks the chord press itself in flight, so
+/// the tick presses exactly once.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingFrontmostPaste {
+    /// Files put on the host clipboard for this send.
+    pub(crate) files: Vec<std::path::PathBuf>,
+    /// Fingerprint the capture contour stamps when it posts these files.
+    pub(crate) expected_fingerprint: String,
+    /// When the host clipboard write landed and this pending was armed.
+    pub(crate) started_at: std::time::Instant,
+    /// When the tick first saw the capture contour stamp this send's
+    /// fingerprint as posted (the agent needs its own moment after
+    /// publication to apply the files before Cmd+V).
+    pub(crate) published_at: Option<std::time::Instant>,
+    /// Whether the Cmd+V press task is already in flight.
+    pub(crate) sending: bool,
+}
+
 /// In-process guest bridge and clipboard sync.
 pub(crate) struct BridgeUiState {
     /// Sender that stops the in-process guest bridge with the VM.
@@ -30,8 +52,33 @@ pub(crate) struct BridgeUiState {
     pub(crate) clipboard_local: String,
     /// Last bridge clipboard text pulled to the host.
     pub(crate) clipboard_remote: String,
-    /// One clipboard read at a time; prevents a read/write feedback loop.
-    pub(crate) clipboard_pending: bool,
+    /// One host-capture round at a time (iced text read → typed capture
+    /// → typed/text post); prevents a read/write feedback loop on the
+    /// host-to-guest contour. The guest-to-host contour runs on its own
+    /// longpoll below and never shares this slot.
+    pub(crate) clipboard_capture_pending: bool,
+    /// One guest-to-host longpoll is in flight (`GET /clipboard.json`
+    /// with `wait=5`); the tick restarts it only when this is clear, and
+    /// a `304` answer restarts it immediately from the handler.
+    pub(crate) clipboard_guest_pending: bool,
+    /// Payload id the next guest longpoll waits from: the last id this
+    /// host consumed (applied, or skipped as policy-forbidden/heard —
+    /// see `clipboard_applied_id` for the stricter applied-only mark).
+    pub(crate) clipboard_guest_since: u64,
+    /// Windows-only gate: the clipboard sequence the tick last probed.
+    /// An unchanged sequence skips the whole capture round (the iced
+    /// text read included); 0 means "not probed yet".
+    pub(crate) clipboard_probe_sequence: u32,
+    /// The running bridge's live clipboard-policy handle, kept across a
+    /// bridge stop so a restart re-installs into the same slot; `None`
+    /// until the first bridge start.
+    pub(crate) clipboard_policy_handle:
+        Option<std::sync::Arc<std::sync::RwLock<reims_core::prelude::ClipboardPolicy>>>,
+    /// Last bridge clipboard counters (`GET /clipboard/stats`), for the
+    /// dashboard Guest Tools summary.
+    pub(crate) clipboard_stats: Option<reims_guest_bridge::ClipboardStats>,
+    /// One clipboard-stats read at a time.
+    pub(crate) clipboard_stats_pending: bool,
     /// Last host clipboard sequence the typed (files/image) capture saw;
     /// unchanged sequences are not re-read, whatever the payload.
     pub(crate) clipboard_sequence: u32,
@@ -70,6 +117,13 @@ pub(crate) struct BridgeUiState {
     /// failure can reclaim idempotently; `pressed` records that the
     /// chord already went out, so a confirm-only retry never presses twice.
     pub(crate) paste_claim: Option<(u64, String, bool)>,
+    /// A frontmost-app file send waiting for its files to reach the guest
+    /// clipboard (see [`PendingFrontmostPaste`]).
+    pub(crate) frontmost_paste: Option<PendingFrontmostPaste>,
+    /// The host-clipboard write for a frontmost send is in flight (the
+    /// pending is armed only when it lands; this flag closes the
+    /// double-click window between the click and that answer).
+    pub(crate) frontmost_write_pending: bool,
     /// The automatic guest setup was already typed at this boot.
     pub(crate) auto_setup_tried: bool,
     /// The custom-forward form's host port, as typed.
@@ -535,4 +589,32 @@ pub(crate) struct TrayState {
     /// 1 = VM deleted (full), 2 = VM deleted (`--keep-files`),
     /// 3 = VM restarted. Cleared by the consumer.
     pub(crate) pipe_vm_event: Arc<AtomicU8>,
+}
+
+/// Fullscreen-hotkey preference mirror and service plumbing.
+///
+/// `saved_chord` is the last *valid* persisted chord (canonical
+/// spelling) — the only value ever written to `ui_settings.toml` or
+/// handed to the service. `chord_draft` is the Settings text field as
+/// typed; an invalid draft sets `invalid` (the inline note) and is
+/// never persisted, so a half-typed chord cannot break the saved
+/// preference. The service is created lazily by the tick and dropped
+/// (thread joined) when the state goes away.
+pub(crate) struct FullscreenHotkeyState {
+    /// Whether the hotkey preference is on (persisted).
+    pub(crate) enabled: bool,
+    /// Settings chord field contents, as typed.
+    pub(crate) chord_draft: String,
+    /// Last valid persisted chord, canonical spelling.
+    pub(crate) saved_chord: String,
+    /// Whether the current draft does not parse (Settings shows the
+    /// invalid note only while this holds).
+    pub(crate) invalid: bool,
+    /// The platform registration service, created on first use.
+    pub(crate) service: Option<reims_platform::FullscreenHotkeyService>,
+    /// Canonical chord whose registration failure was already logged,
+    /// so a taken chord reports once per activation, not per tick.
+    pub(crate) failure_reported_for: Option<String>,
+    /// Whether a service-creation failure was already logged.
+    pub(crate) service_failed_reported: bool,
 }

@@ -298,12 +298,36 @@ fn display_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 ._boxed(),
             tr.tr("cfg-display-borderless-note"),
         ),
+        // Clipboard policy, compact: master switch and per-kind toggles.
+        // The direction tabs live in Settings (the wizard has no room
+        // for a second tab row beside the display count).
         display_row(
-            checkbox(studio.form.clipboard_files)
-                .label(tr.tr("cfg-display-clipboard-files"))
-                .on_toggle(Message::ToggleClipboardFiles)
+            checkbox(studio.form.clipboard.enabled)
+                .label(tr.tr("cfg-clipboard-enabled"))
+                .on_toggle(Message::SetClipboardEnabled)
                 ._boxed(),
-            tr.tr("cfg-display-clipboard-files-note"),
+            tr.tr("cfg-clipboard-enabled-note"),
+        ),
+        display_row(
+            checkbox(studio.form.clipboard.sync_text)
+                .label(tr.tr("cfg-clipboard-text"))
+                .on_toggle(Message::ToggleClipboardSyncText)
+                ._boxed(),
+            tr.tr("cfg-clipboard-text-note"),
+        ),
+        display_row(
+            checkbox(studio.form.clipboard.sync_files)
+                .label(tr.tr("cfg-clipboard-files"))
+                .on_toggle(Message::ToggleClipboardSyncFiles)
+                ._boxed(),
+            tr.tr("cfg-clipboard-files-note"),
+        ),
+        display_row(
+            checkbox(studio.form.clipboard.sync_images)
+                .label(tr.tr("cfg-clipboard-images"))
+                .on_toggle(Message::ToggleClipboardSyncImages)
+                ._boxed(),
+            tr.tr("cfg-clipboard-images-note"),
         ),
     ]
     .spacing(tokens::GAP_XS)

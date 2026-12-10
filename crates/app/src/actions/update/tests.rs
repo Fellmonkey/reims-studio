@@ -672,7 +672,7 @@ fn set_theme_saves_file() {
         .expect("ui_settings.toml");
     assert_eq!(
         raw,
-        "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\nengine_update_channels = \"master\"\nlog_height_px = 220\n"
+        "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\nengine_update_channels = \"master\"\nlog_height_px = 220\nfullscreen_hotkey_enabled = false\nfullscreen_hotkey = \"Ctrl+Shift+F\"\n"
     );
     assert_eq!(studio.status.tone, Tone::Success);
 
@@ -1790,6 +1790,7 @@ fn every_message() -> Vec<Message> {
         Message::ConfirmDeleteVm,
         Message::CancelVmConfirm,
         Message::ToggleDeleteKeepFiles(true),
+        Message::ToggleFullscreen,
         Message::VmRestarted(Err(crate::VmRestartError {
             message: String::from("x"),
             was_running: true,
@@ -1804,10 +1805,10 @@ fn every_message() -> Vec<Message> {
         Message::BridgeHealth(true),
         Message::HostClipboardRead(Some(String::from("text"))),
         Message::ClipboardPosted(Ok(())),
-        Message::GuestClipboardRead(Ok(String::from("text"))),
         Message::HostTypedClipboard(crate::bridge::HostTypedCapture::Unchanged(0)),
         Message::TypedClipboardPosted(Ok((String::new(), 0))),
         Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Unchanged)),
+        Message::GuestClipboardStats(Ok(reims_guest_bridge::ClipboardStats::default())),
         Message::GuestNetworkRead(Ok(String::from("en0=10.0.2.15"))),
         Message::GuestActiveWindowRead(Ok(String::from("{}"))),
         Message::GuestPastePending(Ok(Some(3))),
@@ -1817,6 +1818,14 @@ fn every_message() -> Vec<Message> {
         Message::GuestSetupTyped(Ok(())),
         Message::FileDropped(std::path::PathBuf::from("C:/dropped.txt")),
         Message::FilesDropped(Ok(String::from("copied"))),
+        Message::SendIncomingToGuest,
+        Message::PickFilesForGuest,
+        Message::PickedFilesCopied {
+            before: Vec::new(),
+            result: Ok(String::from("copied")),
+        },
+        Message::FrontmostClipboardWritten(Ok((Vec::new(), String::from("a.txt:1")))),
+        Message::FrontmostPastePressed(Ok(())),
         Message::VmTuningDone(Err(String::from("x"))),
         Message::SnapshotVm,
         Message::ListSnapshots,
@@ -1886,7 +1895,13 @@ fn every_message() -> Vec<Message> {
         Message::SetDisplays(2),
         Message::ToggleAutoResolution(false),
         Message::ToggleBorderless(false),
-        Message::ToggleClipboardFiles(false),
+        Message::SetFullscreenHotkeyEnabled(true),
+        Message::EditFullscreenHotkeyChord(String::from("Ctrl+Shift+F")),
+        Message::SetClipboardEnabled(false),
+        Message::SetClipboardDirection(reims_core::prelude::ClipboardDirection::HostToGuest),
+        Message::ToggleClipboardSyncText(false),
+        Message::ToggleClipboardSyncFiles(true),
+        Message::ToggleClipboardSyncImages(false),
         Message::SetKeymapPreset(reims_core::prelude::KeymapPreset::Mac),
         Message::SetKeymapMod(
             crate::state::KeyMod::Ctrl,
@@ -2065,6 +2080,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ConfirmDeleteVm
         | Message::CancelVmConfirm
         | Message::ToggleDeleteKeepFiles(_)
+        | Message::ToggleFullscreen
         | Message::VmRestarted(_)
         | Message::VmDeleted(_)
         | Message::PipeVmEvent(_)
@@ -2096,10 +2112,10 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::BridgeHealth(_)
         | Message::HostClipboardRead(_)
         | Message::ClipboardPosted(_)
-        | Message::GuestClipboardRead(_)
         | Message::HostTypedClipboard(_)
         | Message::TypedClipboardPosted(_)
         | Message::GuestTypedClipboard(_)
+        | Message::GuestClipboardStats(_)
         | Message::GuestNetworkRead(_)
         | Message::GuestActiveWindowRead(_)
         | Message::GuestPastePending(_)
@@ -2108,7 +2124,12 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::TypeGuestSetup
         | Message::GuestSetupTyped(_)
         | Message::FileDropped(_)
-        | Message::FilesDropped(_) => Domain::Bridge,
+        | Message::FilesDropped(_)
+        | Message::SendIncomingToGuest
+        | Message::PickFilesForGuest
+        | Message::PickedFilesCopied { .. }
+        | Message::FrontmostClipboardWritten(_)
+        | Message::FrontmostPastePressed(_) => Domain::Bridge,
         Message::MetricsFetched(_)
         | Message::VmMetricsFetched(_)
         | Message::ScreenCaptured(_)
@@ -2129,7 +2150,13 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::SetDisplays(_)
         | Message::ToggleAutoResolution(_)
         | Message::ToggleBorderless(_)
-        | Message::ToggleClipboardFiles(_)
+        | Message::SetFullscreenHotkeyEnabled(_)
+        | Message::EditFullscreenHotkeyChord(_)
+        | Message::SetClipboardEnabled(_)
+        | Message::SetClipboardDirection(_)
+        | Message::ToggleClipboardSyncText(_)
+        | Message::ToggleClipboardSyncFiles(_)
+        | Message::ToggleClipboardSyncImages(_)
         | Message::SetKeymapPreset(_)
         | Message::SetKeymapMod(..)
         | Message::EditKeymapBindingHost(..)

@@ -443,6 +443,318 @@ impl KeymapConfig {
     }
 }
 
+/// Default clipboard text payload cap in bytes (1 MiB): the cap the guest
+/// bridge enforced before limits became part of the stored policy.
+pub const DEFAULT_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+/// Default clipboard image (PNG) payload cap in bytes (16 MiB).
+pub const DEFAULT_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Default clipboard files payload cap in bytes (128 MiB, total decoded).
+pub const DEFAULT_CLIPBOARD_FILES_BYTES: usize = 128 * 1024 * 1024;
+
+/// Accepted range for `clipboard.limits.max_text_bytes` (1 KiB to 16 MiB;
+/// the default sits well inside, at 1 MiB).
+pub const CLIPBOARD_TEXT_BYTES_RANGE: std::ops::RangeInclusive<u64> = 1024..=16 * 1024 * 1024;
+/// Accepted range for `clipboard.limits.max_image_bytes` (1 MiB to 64 MiB;
+/// the default is 16 MiB).
+pub const CLIPBOARD_IMAGE_BYTES_RANGE: std::ops::RangeInclusive<u64> =
+    1024 * 1024..=64 * 1024 * 1024;
+/// Accepted range for `clipboard.limits.max_files_bytes` (1 MiB to 512 MiB,
+/// matching the upstream bridge's validation range; the default is 128 MiB).
+pub const CLIPBOARD_FILES_BYTES_RANGE: std::ops::RangeInclusive<u64> =
+    1024 * 1024..=512 * 1024 * 1024;
+
+/// One kind of clipboard payload, for the policy table below. The names
+/// mirror the bridge wire kinds (`text` / `files` / `image`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClipKind {
+    /// Plain text.
+    Text,
+    /// One or more files copied as files.
+    Files,
+    /// A PNG image.
+    Image,
+}
+
+impl ClipKind {
+    /// The short wire spelling of this kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Files => "files",
+            Self::Image => "image",
+        }
+    }
+}
+
+/// Which clipboard directions a [`ClipboardPolicy`] permits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardDirection {
+    /// Both host-to-guest and guest-to-host sync.
+    #[default]
+    Bidirectional,
+    /// The host clipboard reaches the guest; the guest clipboard never uploads.
+    HostToGuest,
+    /// The guest clipboard reaches the host; the host clipboard never uploads.
+    GuestToHost,
+}
+
+impl ClipboardDirection {
+    /// The stored spelling of this direction (`vm.toml` and the bridge's
+    /// `X-Clip-Policy` header share it).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bidirectional => "bidirectional",
+            Self::HostToGuest => "host_to_guest",
+            Self::GuestToHost => "guest_to_host",
+        }
+    }
+}
+
+/// Byte caps for one typed clipboard payload, in decoded bytes. The
+/// defaults are the caps the guest bridge enforced before limits were
+/// stored in `vm.toml`; a field at its default is not serialized inside a
+/// stored `[clipboard.limits]` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct ClipboardLimits {
+    /// Maximum plain-text payload in bytes.
+    #[serde(
+        default = "default_max_text_bytes",
+        skip_serializing_if = "is_default_max_text_bytes"
+    )]
+    pub max_text_bytes: u64,
+    /// Maximum PNG image payload in bytes.
+    #[serde(
+        default = "default_max_image_bytes",
+        skip_serializing_if = "is_default_max_image_bytes"
+    )]
+    pub max_image_bytes: u64,
+    /// Maximum total decoded files payload in bytes.
+    #[serde(
+        default = "default_max_files_bytes",
+        skip_serializing_if = "is_default_max_files_bytes"
+    )]
+    pub max_files_bytes: u64,
+}
+
+const fn default_max_text_bytes() -> u64 {
+    DEFAULT_CLIPBOARD_TEXT_BYTES as u64
+}
+
+const fn default_max_image_bytes() -> u64 {
+    DEFAULT_CLIPBOARD_IMAGE_BYTES as u64
+}
+
+const fn default_max_files_bytes() -> u64 {
+    DEFAULT_CLIPBOARD_FILES_BYTES as u64
+}
+
+fn is_default_max_text_bytes(value: &u64) -> bool {
+    *value == default_max_text_bytes()
+}
+
+fn is_default_max_image_bytes(value: &u64) -> bool {
+    *value == default_max_image_bytes()
+}
+
+fn is_default_max_files_bytes(value: &u64) -> bool {
+    *value == default_max_files_bytes()
+}
+
+impl Default for ClipboardLimits {
+    fn default() -> Self {
+        Self {
+            max_text_bytes: default_max_text_bytes(),
+            max_image_bytes: default_max_image_bytes(),
+            max_files_bytes: default_max_files_bytes(),
+        }
+    }
+}
+
+impl ClipboardLimits {
+    /// Whether every limit is at its default (the serde skip test: a
+    /// default limits table writes nothing into `vm.toml`).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Validate for ClipboardLimits {
+    fn validate(&self) -> Result<(), ContractError> {
+        for (field, value, range) in [
+            (
+                "clipboard.limits.max_text_bytes",
+                self.max_text_bytes,
+                &CLIPBOARD_TEXT_BYTES_RANGE,
+            ),
+            (
+                "clipboard.limits.max_image_bytes",
+                self.max_image_bytes,
+                &CLIPBOARD_IMAGE_BYTES_RANGE,
+            ),
+            (
+                "clipboard.limits.max_files_bytes",
+                self.max_files_bytes,
+                &CLIPBOARD_FILES_BYTES_RANGE,
+            ),
+        ] {
+            ContractError::require(
+                range.contains(&value),
+                field,
+                format!("expected {}..={} bytes", range.start(), range.end()),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Stored clipboard sync policy for one VM (`[clipboard]` in `vm.toml`):
+/// whether sync runs at all, in which direction, and which payload kinds
+/// travel. Text is the historical default; files and images are opt-in.
+///
+/// This is the policy a config *derives* when no `[clipboard]` table is
+/// stored (see [`effective_clipboard_policy`]): enabled, bidirectional,
+/// text only — exactly the behaviour before this table existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct ClipboardPolicy {
+    /// Master switch: when false no clipboard payload moves either way.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Which directions may move payloads.
+    #[serde(default)]
+    pub direction: ClipboardDirection,
+    /// Whether plain text syncs.
+    #[serde(default = "default_true")]
+    pub sync_text: bool,
+    /// Whether copied files sync as files.
+    #[serde(default)]
+    pub sync_files: bool,
+    /// Whether copied PNG images sync.
+    #[serde(default)]
+    pub sync_images: bool,
+    /// Per-kind byte caps. At the defaults the table writes nothing.
+    #[serde(default, skip_serializing_if = "ClipboardLimits::is_default")]
+    pub limits: ClipboardLimits,
+}
+
+impl Default for ClipboardPolicy {
+    fn default() -> Self {
+        Self::text_only()
+    }
+}
+
+impl ClipboardPolicy {
+    /// The pre-policy behaviour: enabled, bidirectional, text only.
+    #[must_use]
+    pub const fn text_only() -> Self {
+        Self {
+            enabled: true,
+            direction: ClipboardDirection::Bidirectional,
+            sync_text: true,
+            sync_files: false,
+            sync_images: false,
+            limits: ClipboardLimits {
+                max_text_bytes: DEFAULT_CLIPBOARD_TEXT_BYTES as u64,
+                max_image_bytes: DEFAULT_CLIPBOARD_IMAGE_BYTES as u64,
+                max_files_bytes: DEFAULT_CLIPBOARD_FILES_BYTES as u64,
+            },
+        }
+    }
+
+    /// The policy a stored legacy `clipboard_files` flag derives: text
+    /// always, and files plus images when the flag is on.
+    #[must_use]
+    pub const fn from_legacy_files_enabled(files_enabled: bool) -> Self {
+        Self {
+            sync_files: files_enabled,
+            sync_images: files_enabled,
+            ..Self::text_only()
+        }
+    }
+
+    /// Whether this kind is switched on at all, direction aside.
+    #[must_use]
+    pub const fn syncs(self, kind: ClipKind) -> bool {
+        match kind {
+            ClipKind::Text => self.sync_text,
+            ClipKind::Files => self.sync_files,
+            ClipKind::Image => self.sync_images,
+        }
+    }
+
+    /// Whether a payload of `kind` may travel from the host to the guest:
+    /// the master switch, the direction, and the kind's toggle.
+    #[must_use]
+    pub const fn allows_host_to_guest(self, kind: ClipKind) -> bool {
+        self.enabled
+            && !matches!(self.direction, ClipboardDirection::GuestToHost)
+            && self.syncs(kind)
+    }
+
+    /// Whether a payload of `kind` may travel from the guest to the host.
+    #[must_use]
+    pub const fn allows_guest_to_host(self, kind: ClipKind) -> bool {
+        self.enabled
+            && !matches!(self.direction, ClipboardDirection::HostToGuest)
+            && self.syncs(kind)
+    }
+
+    /// Whether any payload kind may travel host-to-guest.
+    #[must_use]
+    pub const fn allows_any_host_to_guest(self) -> bool {
+        self.allows_host_to_guest(ClipKind::Text)
+            || self.allows_host_to_guest(ClipKind::Files)
+            || self.allows_host_to_guest(ClipKind::Image)
+    }
+
+    /// Whether any payload kind may travel guest-to-host.
+    #[must_use]
+    pub const fn allows_any_guest_to_host(self) -> bool {
+        self.allows_guest_to_host(ClipKind::Text)
+            || self.allows_guest_to_host(ClipKind::Files)
+            || self.allows_guest_to_host(ClipKind::Image)
+    }
+
+    /// The `X-Clip-Policy` header value the guest bridge stamps on its
+    /// clipboard meta responses, so the guest agent can cache the policy
+    /// and gate its own uploads: `enabled=1;dir=bidirectional;text=1;files=0;images=1`.
+    #[must_use]
+    pub fn header_value(&self) -> String {
+        fn bit(on: bool) -> u32 {
+            u32::from(on)
+        }
+        format!(
+            "enabled={};dir={};text={};files={};images={}",
+            bit(self.enabled),
+            self.direction.as_str(),
+            bit(self.sync_text),
+            bit(self.sync_files),
+            bit(self.sync_images),
+        )
+    }
+}
+
+impl Validate for ClipboardPolicy {
+    fn validate(&self) -> Result<(), ContractError> {
+        self.limits.validate()
+    }
+}
+
+/// Whether an optional stored policy is absent or exactly the derived
+/// text-only default, so `vm.toml` writes no `[clipboard]` table for it
+/// and a default VM stays byte-for-byte what it was before the field
+/// existed.
+fn is_default_clipboard_option(value: &Option<ClipboardPolicy>) -> bool {
+    value
+        .as_ref()
+        .is_none_or(|policy| *policy == ClipboardPolicy::text_only())
+}
+
 impl GraphicsMode {
     /// The `--graphics` value `reims-ctl create` understands for this mode.
     ///
@@ -616,8 +928,23 @@ pub struct VmConfig {
     /// Sync clipboard files and images in both directions, not only text.
     /// Off by default: file payloads are heavier than text and the guest
     /// must visibly receive them, so they are never enabled unasked.
+    ///
+    /// Deprecated: superseded by the stored [`ClipboardPolicy`] in
+    /// `clipboard`. Kept readable so a `vm.toml` written before the policy
+    /// table existed still loads; [`effective_clipboard_policy`] derives
+    /// the policy from it when no stored policy is present. Setting a
+    /// policy through [`VmConfig::set_clipboard_policy`] clears this flag,
+    /// so the first policy write migrates the file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipboard_files: bool,
+    /// Stored clipboard policy ([`ClipboardPolicy`]). Absent — including
+    /// files written before the field existed — derives the policy from
+    /// the deprecated `clipboard_files` flag (see
+    /// [`effective_clipboard_policy`]). A stored policy equal to that
+    /// derived default (text-only) is not serialized, so a default VM's
+    /// file stays byte-for-byte unchanged.
+    #[serde(default, skip_serializing_if = "is_default_clipboard_option")]
+    pub clipboard: Option<ClipboardPolicy>,
     /// Additional named shared folders beyond the default `share` folder
     /// ([`SharedFolder`]). Empty — including files written before this field
     /// existed — keeps the single-folder behaviour.
@@ -654,10 +981,37 @@ impl VmConfig {
             target_display: None,
             borderless: false,
             clipboard_files: false,
+            clipboard: None,
             shared_folders: Vec::new(),
             scan_policy: SCAN_POLICY_INSTALL,
         }
     }
+
+    /// Stores `policy` as this VM's clipboard policy and clears the
+    /// deprecated `clipboard_files` flag, so the first policy write
+    /// migrates the file off the legacy boolean. A policy equal to the
+    /// derived text-only default is stored as "absent" instead (see the
+    /// field's serde note), which serializes identically.
+    pub fn set_clipboard_policy(&mut self, policy: ClipboardPolicy) {
+        self.clipboard_files = false;
+        self.clipboard = if policy == ClipboardPolicy::text_only() {
+            None
+        } else {
+            Some(policy)
+        };
+    }
+}
+
+/// The clipboard policy in effect for `config`: the stored `[clipboard]`
+/// policy when one is present, otherwise the policy derived from the
+/// deprecated `clipboard_files` flag — on means files and images sync,
+/// off or absent means the historical text-only behaviour (enabled,
+/// bidirectional, text only).
+#[must_use]
+pub fn effective_clipboard_policy(config: &VmConfig) -> ClipboardPolicy {
+    config
+        .clipboard
+        .unwrap_or_else(|| ClipboardPolicy::from_legacy_files_enabled(config.clipboard_files))
 }
 
 impl Validate for VmConfig {
@@ -748,6 +1102,9 @@ impl Validate for VmConfig {
                 "target_display",
                 "must be a display name or omitted",
             )?;
+        }
+        if let Some(policy) = &self.clipboard {
+            policy.validate()?;
         }
         for (index, folder) in self.shared_folders.iter().enumerate() {
             folder.validate()?;
@@ -1522,5 +1879,182 @@ mod tests {
             resolution_setting(at(1920, 1080), true, true, false),
             "1920x1080"
         );
+    }
+
+    /// The policy table: enabled × direction × kind toggle, both ways.
+    #[test]
+    fn clipboard_policy_allows_table() {
+        use crate::contracts::{ClipKind, ClipboardDirection, ClipboardPolicy};
+
+        let kinds = [ClipKind::Text, ClipKind::Files, ClipKind::Image];
+        let all_on = |direction| ClipboardPolicy {
+            direction,
+            sync_files: true,
+            sync_images: true,
+            ..ClipboardPolicy::default()
+        };
+        for kind in kinds {
+            let policy = all_on(ClipboardDirection::Bidirectional);
+            assert!(policy.allows_host_to_guest(kind), "{kind:?}");
+            assert!(policy.allows_guest_to_host(kind), "{kind:?}");
+
+            let policy = all_on(ClipboardDirection::HostToGuest);
+            assert!(policy.allows_host_to_guest(kind), "{kind:?}");
+            assert!(!policy.allows_guest_to_host(kind), "{kind:?}");
+
+            let policy = all_on(ClipboardDirection::GuestToHost);
+            assert!(!policy.allows_host_to_guest(kind), "{kind:?}");
+            assert!(policy.allows_guest_to_host(kind), "{kind:?}");
+
+            let mut policy = all_on(ClipboardDirection::Bidirectional);
+            policy.enabled = false;
+            assert!(!policy.allows_host_to_guest(kind), "{kind:?}");
+            assert!(!policy.allows_guest_to_host(kind), "{kind:?}");
+        }
+        // Each kind toggle gates only its own kind.
+        let mut policy = all_on(ClipboardDirection::Bidirectional);
+        policy.sync_files = false;
+        assert!(policy.allows_host_to_guest(ClipKind::Text));
+        assert!(!policy.allows_host_to_guest(ClipKind::Files));
+        assert!(policy.allows_host_to_guest(ClipKind::Image));
+        policy.sync_text = false;
+        assert!(!policy.allows_guest_to_host(ClipKind::Text));
+        assert!(policy.allows_guest_to_host(ClipKind::Image));
+        policy.sync_images = false;
+        assert!(!policy.allows_any_host_to_guest());
+        assert!(!policy.allows_any_guest_to_host());
+    }
+
+    /// Migration: legacy `clipboard_files` derives files+images when on
+    /// and the historical text-only policy when off or absent; a stored
+    /// `[clipboard]` always wins, and the text-only default writes no
+    /// table at all.
+    #[test]
+    fn vm_config_clipboard_policy_migration_and_round_trip() {
+        use crate::contracts::{
+            ClipboardDirection, ClipboardLimits, ClipboardPolicy, effective_clipboard_policy,
+        };
+
+        // Neither field present: the historical text-only behaviour.
+        let plain = VmConfig::new("macos-tahoe");
+        let policy = effective_clipboard_policy(&plain);
+        assert!(policy.enabled);
+        assert_eq!(policy.direction, ClipboardDirection::Bidirectional);
+        assert!(policy.sync_text && !policy.sync_files && !policy.sync_images);
+        let raw = toml::to_string(&plain).expect("serialize vm config");
+        assert!(!raw.contains("clipboard_files"), "{raw}");
+        assert!(!raw.contains("[clipboard]"), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse");
+        assert_eq!(parsed, plain);
+
+        // Legacy bool on: files and images derive on, still no table.
+        let mut legacy = VmConfig::new("macos-tahoe");
+        legacy.clipboard_files = true;
+        let policy = effective_clipboard_policy(&legacy);
+        assert!(policy.sync_text && policy.sync_files && policy.sync_images);
+        let raw = toml::to_string(&legacy).expect("serialize vm config");
+        assert!(raw.contains("clipboard_files = true"), "{raw}");
+        assert!(!raw.contains("[clipboard]"), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse");
+        assert_eq!(parsed, legacy);
+
+        // A stored policy wins over the legacy bool, round-trips under
+        // `[clipboard]`, and setting it clears the bool (migration).
+        let stored_policy = ClipboardPolicy {
+            direction: ClipboardDirection::GuestToHost,
+            sync_images: true,
+            limits: ClipboardLimits {
+                max_text_bytes: 2048,
+                ..ClipboardLimits::default()
+            },
+            ..ClipboardPolicy::default()
+        };
+        let mut config = VmConfig::new("macos-tahoe");
+        config.clipboard_files = true;
+        config.set_clipboard_policy(stored_policy);
+        assert!(!config.clipboard_files, "the setter clears the legacy bool");
+        assert_eq!(effective_clipboard_policy(&config), stored_policy);
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        assert!(raw.contains("[clipboard]"), "{raw}");
+        assert!(raw.contains("direction = \"guest_to_host\""), "{raw}");
+        assert!(raw.contains("[clipboard.limits]"), "{raw}");
+        assert!(raw.contains("max_text_bytes = 2048"), "{raw}");
+        assert!(!raw.contains("clipboard_files"), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse");
+        assert_eq!(parsed, config);
+        assert_eq!(effective_clipboard_policy(&parsed), stored_policy);
+
+        // Setting the derived-default policy back stores nothing.
+        config.set_clipboard_policy(ClipboardPolicy::text_only());
+        assert!(config.clipboard.is_none());
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        assert!(!raw.contains("[clipboard]"), "{raw}");
+        assert_eq!(
+            effective_clipboard_policy(&config),
+            ClipboardPolicy::text_only()
+        );
+
+        // A stored table carrying only some keys loads the rest at their
+        // defaults, like `[keymap]`.
+        let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+             disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+             audio = true\nverbose = false\nhidpi = \"1x\"\n\
+             mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+             [resolution]\nwidth = 1920\nheight = 1080\n\n\
+             [clipboard]\nenabled = false\n";
+        let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse");
+        let policy = effective_clipboard_policy(&parsed);
+        assert!(!policy.enabled);
+        assert!(policy.sync_text && !policy.sync_files && !policy.sync_images);
+
+        // An unknown direction spelling is refused at parse time.
+        let bad = raw.replace("enabled = false", "direction = \"sideways\"");
+        assert!(parse_toml::<VmConfig>(&bad, Path::new("vm.toml")).is_err());
+    }
+
+    /// Limit ranges are validated against the stored policy, and the
+    /// header spelling the bridge stamps matches the agent's parser.
+    #[test]
+    fn vm_config_clipboard_limits_validate_and_header_spells() {
+        use crate::contracts::{ClipboardPolicy, effective_clipboard_policy};
+
+        fn assert_policy_invalid(field: &'static str, mutate: impl FnOnce(&mut ClipboardPolicy)) {
+            let mut policy = ClipboardPolicy::from_legacy_files_enabled(true);
+            mutate(&mut policy);
+            let mut config = VmConfig::new("macos-tahoe");
+            config.set_clipboard_policy(policy);
+            match config.validate() {
+                Err(ContractError::Invalid { field: got, .. }) => assert_eq!(got, field),
+                other => panic!("expected Invalid {field:?}, got {other:?}"),
+            }
+        }
+        assert_policy_invalid("clipboard.limits.max_text_bytes", |policy| {
+            policy.limits.max_text_bytes = 1;
+        });
+        assert_policy_invalid("clipboard.limits.max_image_bytes", |policy| {
+            policy.limits.max_image_bytes = 65 * 1024 * 1024;
+        });
+        assert_policy_invalid("clipboard.limits.max_files_bytes", |policy| {
+            policy.limits.max_files_bytes = 513 * 1024 * 1024;
+        });
+
+        let mut config = VmConfig::new("macos-tahoe");
+        // The range edges themselves are accepted.
+        let mut policy = ClipboardPolicy::default();
+        policy.limits.max_text_bytes = 1024;
+        policy.limits.max_image_bytes = 1024 * 1024;
+        policy.limits.max_files_bytes = 512 * 1024 * 1024;
+        config.set_clipboard_policy(policy);
+        config.validate().expect("range edges are valid");
+
+        let header_policy = ClipboardPolicy {
+            sync_images: true,
+            ..ClipboardPolicy::default()
+        };
+        assert_eq!(
+            header_policy.header_value(),
+            "enabled=1;dir=bidirectional;text=1;files=0;images=1"
+        );
+        assert!(effective_clipboard_policy(&config).sync_text);
     }
 }

@@ -7,7 +7,7 @@ use super::setup::{InstallerKind, InstallerState};
 use crate::screen;
 use crate::snapshot;
 use crate::suspend;
-use reims_core::prelude::{DiskBus, GraphicsMode, KeymapConfig};
+use reims_core::prelude::{ClipboardPolicy, DiskBus, GraphicsMode, KeymapConfig};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -39,8 +39,10 @@ pub(crate) struct VmFormState {
     pub(crate) auto_resolution: bool,
     /// Start with the guest window borderless.
     pub(crate) borderless: bool,
-    /// Sync clipboard files and images, not only text.
-    pub(crate) clipboard_files: bool,
+    /// Clipboard sync policy (enabled, direction, per-kind toggles),
+    /// seeded from the saved VM's effective policy at boot — the whole
+    /// policy rides the form like the keymap does.
+    pub(crate) clipboard: ClipboardPolicy,
     /// Whether the VM gets sound devices (seeded from the saved config;
     /// the Settings card toggles it, the wizard keeps the default).
     pub(crate) audio: bool,
@@ -86,6 +88,15 @@ pub(crate) struct VmRuntimeState {
     pub(crate) guest_window: Option<reims_platform::GuestWindowHandle>,
     /// Whether the borderless style was applied to `guest_window`.
     pub(crate) borderless_applied: bool,
+    /// Whether `guest_window` was verified borderless-fullscreen. The
+    /// tick derives this from the platform fact check every tick while
+    /// fullscreen is desired, so a fullscreen set by another actor (the
+    /// engine, a headless CLI) is adopted instead of fought.
+    pub(crate) fullscreen_applied: bool,
+    /// Desired fullscreen state (dashboard/tray/hotkey toggle). The
+    /// tick applies it idempotently; survives a VM stop so a restart
+    /// re-enters fullscreen, like the borderless config.
+    pub(crate) fullscreen_on: bool,
     /// Last observed guest-window client size, for aspect-lock settling.
     pub(crate) aspect_size: Option<(u32, u32)>,
     /// Ticks the client size has been unchanged; aspect snaps only once
@@ -127,8 +138,8 @@ pub(crate) enum VmConfirm {
 }
 
 impl VmRuntimeState {
-    /// Clears the cached guest-window state (pid, window, borderless and
-    /// aspect tracking) for a runtime reset.
+    /// Clears the cached guest-window state (pid, window, borderless,
+    /// fullscreen and aspect tracking) for a runtime reset.
     ///
     /// Deliberately does *not* bump `window_generation`: bumping is the
     /// stop transition's job ([`VmRuntimeState::mark_stopped`]), because
@@ -143,11 +154,20 @@ impl VmRuntimeState {
     /// the apply path reaches the same forget through this helper.
     pub(crate) fn clear_guest_window_state(&mut self) {
         if let Some(handle) = self.guest_window {
+            // Restore an applied fullscreen BEFORE forgetting: the
+            // platform forget drops the saved placement the restore
+            // needs. The fact check guards the toggle (which flips):
+            // a window already exited externally must not be
+            // re-entered here. Best effort — a dead window just fails.
+            if self.fullscreen_applied && reims_platform::is_fullscreen(&handle) {
+                let _ = reims_platform::toggle_fullscreen(&handle);
+            }
             reims_platform::forget_saved_window_style(&handle);
         }
         self.window_pid = None;
         self.guest_window = None;
         self.borderless_applied = false;
+        self.fullscreen_applied = false;
         self.aspect_size = None;
         self.aspect_stable = 0;
     }

@@ -31,8 +31,10 @@ pub use reims_core::contracts::SLIRP_GATEWAY;
 pub use server::{serve, serve_on};
 
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use reims_core::contracts::ClipboardPolicy;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
@@ -42,11 +44,11 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_NETWORK_REPORT_CHARS: usize = 8192;
 /// Maximum clipboard text payload, in bytes. Larger text is rejected with
 /// `413`, never truncated.
-pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = reims_core::contracts::DEFAULT_CLIPBOARD_TEXT_BYTES;
 /// Maximum clipboard image (PNG) payload, in bytes, after decoding.
-pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = reims_core::contracts::DEFAULT_CLIPBOARD_IMAGE_BYTES;
 /// Maximum total decoded clipboard files payload, in bytes.
-pub const MAX_CLIPBOARD_FILES_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_CLIPBOARD_FILES_BYTES: usize = reims_core::contracts::DEFAULT_CLIPBOARD_FILES_BYTES;
 /// Maximum text queued for guest-side typing (`/input/type`), in bytes.
 pub const MAX_INPUT_TEXT_BYTES: usize = 64 * 1024;
 /// Maximum queued typing entries awaiting the guest agent's next drain.
@@ -124,7 +126,7 @@ pub struct SharedFolderMount {
 }
 
 /// Configuration of one bridge instance.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct BridgeConfig {
     /// TCP port on loopback, reachable from the guest via `10.0.2.2`.
     pub port: u16,
@@ -139,6 +141,12 @@ pub struct BridgeConfig {
     /// the id-validity and first-registration-wins guards; read them back
     /// through [`BridgeConfig::folders`].
     folders: Vec<SharedFolderMount>,
+    /// Live clipboard policy, shared with the running bridge behind one
+    /// `Arc` so the launcher can retune it without a restart. A standalone
+    /// bridge defaults to allowing every kind in both directions (the
+    /// pre-policy behaviour); the launcher installs the VM's effective
+    /// policy through [`BridgeConfig::with_clipboard_policy`].
+    pub clipboard_policy: Arc<RwLock<ClipboardPolicy>>,
 }
 
 impl BridgeConfig {
@@ -154,7 +162,39 @@ impl BridgeConfig {
                 writable: true,
             }],
             share_dir,
+            clipboard_policy: Arc::new(RwLock::new(ClipboardPolicy {
+                sync_files: true,
+                sync_images: true,
+                ..ClipboardPolicy::default()
+            })),
         }
+    }
+
+    /// Installs `policy` as the bridge's clipboard policy, replacing the
+    /// handle [`BridgeConfig::new`] created. The returned configuration
+    /// shares that one handle with the running bridge; keep a clone from
+    /// [`BridgeConfig::clipboard_policy_handle`] (taken before serving) to
+    /// retune the policy live.
+    #[must_use]
+    pub fn with_clipboard_policy(mut self, policy: ClipboardPolicy) -> Self {
+        self.clipboard_policy = Arc::new(RwLock::new(policy));
+        self
+    }
+
+    /// A clone of the shared policy handle, for live updates after this
+    /// configuration has been handed to [`serve`](crate::serve).
+    #[must_use]
+    pub fn clipboard_policy_handle(&self) -> Arc<RwLock<ClipboardPolicy>> {
+        Arc::clone(&self.clipboard_policy)
+    }
+
+    /// Replaces the policy behind the shared handle; a running bridge
+    /// sees the new policy on its next clipboard request.
+    pub fn set_clipboard_policy(&self, policy: ClipboardPolicy) {
+        *self
+            .clipboard_policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
     }
 
     /// The shared-folder mounts served over WebDAV, in registration order
@@ -209,6 +249,27 @@ impl BridgeConfig {
     }
 }
 
+// Manual equality: the shared policy handle has no `Eq` of its own, and
+// two configs are equal when the policies behind their handles are.
+impl PartialEq for BridgeConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.port == other.port
+            && self.token == other.token
+            && self.share_dir == other.share_dir
+            && self.folders == other.folders
+            && *self
+                .clipboard_policy
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                == *other
+                    .clipboard_policy
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Eq for BridgeConfig {}
+
 /// Kind of a typed clipboard payload, as named on the wire: the `kind`
 /// field of `GET`/`POST /clipboard.json` and the `kind=` line of
 /// `GET /clipboard/meta`. The serde renames pin the wire spellings
@@ -241,6 +302,71 @@ impl ClipboardKind {
 impl std::fmt::Display for ClipboardKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.as_str())
+    }
+}
+
+impl ClipboardKind {
+    /// The same kind in the core policy vocabulary ([`ClipKind`](reims_core::contracts::ClipKind)).
+    pub(crate) fn core_kind(self) -> reims_core::contracts::ClipKind {
+        match self {
+            Self::Text => reims_core::contracts::ClipKind::Text,
+            Self::Files => reims_core::contracts::ClipKind::Files,
+            Self::Image => reims_core::contracts::ClipKind::Image,
+        }
+    }
+}
+
+/// Bridge clipboard counters, served at `GET /clipboard/stats` as JSON.
+/// Counts only: payload bytes and names never leave the bridge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClipboardStats {
+    /// Accepted host-to-guest text posts.
+    pub h2g_text: u64,
+    /// Accepted host-to-guest files posts.
+    pub h2g_files: u64,
+    /// Accepted host-to-guest image posts.
+    pub h2g_image: u64,
+    /// Accepted guest-to-host text posts.
+    pub g2h_text: u64,
+    /// Accepted guest-to-host files posts.
+    pub g2h_files: u64,
+    /// Accepted guest-to-host image posts.
+    pub g2h_image: u64,
+    /// Accepted `/clipboard/ack` posts.
+    pub acks: u64,
+    /// Clipboard requests refused by policy (503 disabled / 403 kind or
+    /// direction), the only failures these counters include.
+    pub errors: u64,
+}
+
+impl ClipboardStats {
+    /// Records one accepted clipboard post in `host_to_guest` direction.
+    pub(crate) fn inc_post(&mut self, host_to_guest: bool, kind: ClipboardKind) {
+        let counter = match (host_to_guest, kind) {
+            (true, ClipboardKind::Text) => &mut self.h2g_text,
+            (true, ClipboardKind::Files) => &mut self.h2g_files,
+            (true, ClipboardKind::Image) => &mut self.h2g_image,
+            (false, ClipboardKind::Text) => &mut self.g2h_text,
+            (false, ClipboardKind::Files) => &mut self.g2h_files,
+            (false, ClipboardKind::Image) => &mut self.g2h_image,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    /// Total accepted host-to-guest posts across kinds.
+    #[must_use]
+    pub fn host_to_guest_total(&self) -> u64 {
+        self.h2g_text
+            .saturating_add(self.h2g_files)
+            .saturating_add(self.h2g_image)
+    }
+
+    /// Total accepted guest-to-host posts across kinds.
+    #[must_use]
+    pub fn guest_to_host_total(&self) -> u64 {
+        self.g2h_text
+            .saturating_add(self.g2h_files)
+            .saturating_add(self.g2h_image)
     }
 }
 
@@ -367,10 +493,15 @@ pub(crate) struct ClipboardState {
     payload: ClipboardPayload,
     next_id: u64,
     last_acked_id: u64,
+    /// Current payload id, broadcast on every `set_*` (and every revoke)
+    /// while the state lock is held, so longpoll waiters wake under the
+    /// same critical section that changed the payload.
+    changed: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for ClipboardState {
     fn default() -> Self {
+        let (changed, _initial) = tokio::sync::watch::channel(0);
         Self {
             payload: ClipboardPayload::Text {
                 id: 0,
@@ -378,6 +509,7 @@ impl Default for ClipboardState {
             },
             next_id: 1,
             last_acked_id: 0,
+            changed,
         }
     }
 }
@@ -401,9 +533,38 @@ impl ClipboardState {
         self.last_acked_id = id;
     }
 
+    /// A receiver on the payload-id watch, for longpoll waits. Subscribe
+    /// before checking the current id so no change slips between the
+    /// check and the wait.
+    pub(crate) fn subscribe_changed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    /// Revoke-analog: when the current payload's kind is switched off in
+    /// `policy` entirely (its sync toggle is false), replace the slot
+    /// with empty text under a fresh id. A kind allowed in at least one
+    /// direction is left alone — reads are not direction-gated, and the
+    /// payload may legitimately be in flight toward the allowed side.
+    pub(crate) fn revoke_if_forbidden(&mut self, policy: &ClipboardPolicy) {
+        let forbidden = match self.payload {
+            ClipboardPayload::Text { .. } => !policy.sync_text,
+            ClipboardPayload::Files { .. } => !policy.sync_files,
+            ClipboardPayload::Image { .. } => !policy.sync_images,
+        };
+        if forbidden {
+            let id = self.assign_id();
+            self.payload = ClipboardPayload::Text {
+                id,
+                text: String::new(),
+            };
+            let _ = self.changed.send(id);
+        }
+    }
+
     pub(crate) fn set_text(&mut self, text: String) -> u64 {
         let id = self.assign_id();
         self.payload = ClipboardPayload::Text { id, text };
+        let _ = self.changed.send(id);
         id
     }
 
@@ -425,12 +586,14 @@ impl ClipboardState {
             None => self.assign_id(),
         };
         self.payload = ClipboardPayload::Files { id, entries };
+        let _ = self.changed.send(id);
         id
     }
 
     pub(crate) fn set_image(&mut self, png: Vec<u8>) -> u64 {
         let id = self.assign_id();
         self.payload = ClipboardPayload::Image { id, png };
+        let _ = self.changed.send(id);
         id
     }
 }
@@ -476,6 +639,10 @@ struct State {
     /// The guest agent's latest active-window report (one JSON line), when
     /// it has reported one.
     active_window: Mutex<Option<String>>,
+    /// Live clipboard policy, the same handle `BridgeConfig` carried in.
+    clipboard_policy: Arc<RwLock<ClipboardPolicy>>,
+    /// Clipboard traffic counters (counts only, never payload content).
+    clipboard_stats: Mutex<ClipboardStats>,
 }
 
 /// Bookkeeping for the staged-paste handshake: the sequence the agent is

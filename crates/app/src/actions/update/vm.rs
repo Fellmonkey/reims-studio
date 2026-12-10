@@ -213,6 +213,13 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.vm.delete_keep_files = keep;
             Task::none()
         }
+        Message::ToggleFullscreen => {
+            // Dashboard, tray and hotkey all land here: flip the desired
+            // state only — the tick applies it to the guest window and
+            // derives the applied flag from the platform fact check.
+            studio.vm.fullscreen_on = !studio.vm.fullscreen_on;
+            Task::none()
+        }
         Message::VmRestarted(result) => on_vm_restarted(studio, result),
         Message::VmDeleted(result) => on_vm_deleted(studio, result),
         Message::PipeVmEvent(event) => on_pipe_vm_event(studio, event),
