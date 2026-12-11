@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/platform", "crates/clip-tool", "crates/engine-mgr", "crates/vk-gpu-select", "crates/guest-bridge", "crates/app", "crates/testkit"]
+members = ["crates/core", "crates/platform", "crates/clip-tool", "crates/engine-mgr", "crates/vk-gpu-select", "crates/guest-bridge", "crates/guest-agent", "crates/app", "crates/testkit"]
 resolver = "3"
 
 [workspace.package]

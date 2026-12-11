@@ -1,0 +1,42 @@
+[package]
+name = "reims-guest-agent"
+version = "0.5.1"
+description = "Phase-1 spike: macOS pasteboard boundary and host/guest exchange client for the future Reims guest agent"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+# macOS pasteboard backend only (phase-1 spike, cfg-gated). The crate
+# still builds and tests everywhere: off macOS the backend is an
+# in-memory fake behind the same trait. objc2 is MIT/Apache-2.0.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+
+[dev-dependencies]
+reims-core = { version = "0.5.1", path = "../core" }
+reims-guest-bridge = { version = "0.5.1", path = "../guest-bridge" }
+# Integration tests only: the host side of a fixture bridge and the
+# wire types the launcher parses its meta replies with.
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[lib]
+name = "reims_guest_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "guest-agent"
+path = "src/bin/guest-agent.rs"
+
+[lints]
+workspace = true

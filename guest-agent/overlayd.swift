@@ -32,10 +32,46 @@
 // ad-hoc codesigned, served from /files/overlayd; the guest installer
 // falls back to a background swiftc build when no prebuilt binary is
 // present. Target macos14: only APIs available there are used.
+//
+// Configuration (O4): ~/.local/share/reims/overlay.conf, key=value
+// lines ("#" comments and blank lines ignored), read at startup and
+// re-read whenever its mtime changes — no helper restart needed:
+//   position=top-right|top-left|bottom-right|bottom-left
+//   autohide_secs=<seconds after a finished transfer; 0 = never hide>
+//   clickthrough=0|1 (see updateClickthrough for the exact rules)
+//   show_on_start=0|1 (evaluated when the helper starts; 0 starts
+//     hidden and only appears on a transfer or a new clipboard event)
+// Booleans also accept true/false/yes/no/on/off. Unknown keys and
+// invalid values fall back to the defaults (top-right, 6, 0, 1) for
+// that key only; a missing or unreadable file means all defaults.
+// The agent creates the file with these defaults on first start and
+// never overwrites an existing one.
+//
+// Placement (O4): the panel sits on the screen containing the centre
+// of the frontmost app's first layer-0 window (the same CGWindowList
+// wingeom reads), not necessarily NSScreen.main; re-evaluated on
+// every show and every poll while visible, so a frontmost-screen
+// change moves the panel. With no usable window list it falls back
+// to NSScreen.main. The macOS Reduce Motion setting (NSWorkspace
+// accessibilityDisplayOptions containing .reduceMotion) disables the
+// fade-in/fade-out of the panel and the indeterminate progress spin:
+// showing and hiding are then instant.
 
 import AppKit
+import CoreGraphics
 import Darwin
 import Foundation
+
+// overlay.conf contents (see the file header for the full grammar).
+// The defaults are the long-standing behaviour: top-right corner,
+// hide 6 s after a finished transfer, fully interactive, visible
+// from the moment the helper starts.
+struct OverlayConf {
+    var position = "top-right"
+    var autohideSecs = 6.0
+    var clickthrough = false
+    var showOnStart = true
+}
 
 // A borderless nonactivating panel still has to be able to become key
 // so its buttons receive clicks, without ever becoming main (the
@@ -48,6 +84,7 @@ final class OverlayPanel: NSPanel {
 final class OverlayController: NSObject {
     let statePath = NSHomeDirectory() + "/.local/share/reims/overlay-state.json"
     let actionPath = NSHomeDirectory() + "/.local/share/reims/overlay-action.txt"
+    let confPath = NSHomeDirectory() + "/.local/share/reims/overlay.conf"
     let agentPid = pid_t(ProcessInfo.processInfo.environment["REIMS_AGENT_PID"] ?? "") ?? 0
 
     var panel: OverlayPanel!
@@ -64,6 +101,19 @@ final class OverlayController: NSObject {
     var policyLabel: NSTextField!
     var lastErrorLabel: NSTextField!
     var cancelButton: NSButton!
+    // Stored (not buildUI locals) so the clickthrough hit carve-out
+    // can test the mouse against their screen rects.
+    var openButton: NSButton!
+    var hideButton: NSButton!
+
+    // Current overlay.conf contents plus the mtime they were read at;
+    // reloadConfIfChanged is the only writer after start().
+    var conf = OverlayConf()
+    var confMtime: Date?
+    var confLoaded = false
+    // Bumped by every show/hide so a fade-out completion block from
+    // an earlier hide cannot order out a panel shown again since.
+    var hideGeneration = 0
 
     var pollTimer: Timer?
     var firstPollDone = false
@@ -87,10 +137,29 @@ final class OverlayController: NSObject {
 
     func start() {
         NSApp.setActivationPolicy(.accessory)
+        // First overlay.conf read (missing file = all defaults);
+        // show_on_start is only ever evaluated here, at helper start.
+        _ = reloadConfIfChanged()
+        // Clickthrough carve-out tracking: while the panel ignores
+        // mouse events the guest app below receives them, so a
+        // global monitor sees the moves; once the cursor is over a
+        // button the panel stops ignoring and the moves become local
+        // events of this app. Watch both, forever (process lifetime).
+        _ = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) {
+            [weak self] _ in
+            self?.updateClickthrough()
+        }
+        _ = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) {
+            [weak self] event in
+            self?.updateClickthrough()
+            return event
+        }
         pollTimer = Timer.scheduledTimer(
             timeInterval: 0.25, target: self, selector: #selector(poll),
             userInfo: nil, repeats: true)
-        showPanel()
+        if conf.showOnStart {
+            showPanel()
+        }
         poll()
     }
 
@@ -227,13 +296,13 @@ final class OverlayController: NSObject {
         // Actions. Cancel writes the action file the agent consumes
         // while its transfer poll runs (killing the curl); it is
         // enabled only while a transfer is active (see updateTransfer).
-        let openButton = NSButton(
+        openButton = NSButton(
             title: "Open ReimsShare", target: self, action: #selector(openShare))
         cancelButton = NSButton(
             title: "Cancel", target: self, action: #selector(cancelTransfer))
         cancelButton.isEnabled = false
         cancelButton.toolTip = "Available during a transfer"
-        let dismissButton = NSButton(
+        hideButton = NSButton(
             title: "Hide", target: self, action: #selector(dismissPanel))
         let buttons = NSStackView()
         buttons.orientation = .horizontal
@@ -243,25 +312,228 @@ final class OverlayController: NSObject {
         let buttonSpacer = NSView()
         buttonSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         buttons.addArrangedSubview(buttonSpacer)
-        buttons.addArrangedSubview(dismissButton)
+        buttons.addArrangedSubview(hideButton)
         root.addArrangedSubview(buttons)
+    }
+
+    // MARK: - overlay.conf
+
+    func parseBool(_ value: String) -> Bool? {
+        switch value.lowercased() {
+        case "1", "true", "yes", "on": return true
+        case "0", "false", "no", "off": return false
+        default: return nil
+        }
+    }
+
+    // Parses overlay.conf text over the defaults: an invalid value
+    // for a key keeps that key's default (never aborts the helper),
+    // unknown keys and malformed lines are ignored.
+    func parseConf(_ text: String) -> OverlayConf {
+        var parsed = OverlayConf()
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            let parts = line.split(
+                separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { continue }
+            let key = String(parts[0]).trimmingCharacters(
+                in: .whitespaces).lowercased()
+            let value = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            switch key {
+            case "position":
+                let candidate = value.lowercased()
+                if ["top-right", "top-left", "bottom-right", "bottom-left"]
+                    .contains(candidate) {
+                    parsed.position = candidate
+                }
+            case "autohide_secs":
+                if let secs = Double(value), secs >= 0, secs.isFinite {
+                    parsed.autohideSecs = secs
+                }
+            case "clickthrough":
+                if let flag = parseBool(value) { parsed.clickthrough = flag }
+            case "show_on_start":
+                if let flag = parseBool(value) { parsed.showOnStart = flag }
+            default:
+                break
+            }
+        }
+        return parsed
+    }
+
+    // Re-reads overlay.conf only when its mtime changed since the
+    // last read (a deleted file resets to the defaults). Returns
+    // true when the effective contents may have changed.
+    func reloadConfIfChanged() -> Bool {
+        var mtime: Date?
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: confPath) {
+            mtime = attrs[.modificationDate] as? Date
+        }
+        if confLoaded && mtime == confMtime { return false }
+        confLoaded = true
+        confMtime = mtime
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: confPath)),
+           let text = String(data: data, encoding: .utf8) {
+            conf = parseConf(text)
+        } else {
+            conf = OverlayConf()
+        }
+        return true
+    }
+
+    // Live-apply a freshly read config: clickthrough takes effect
+    // immediately, and a visible panel re-anchors to the new corner.
+    // show_on_start is deliberately not re-applied here — it is a
+    // start-time preference only (see start()).
+    func applyConf() {
+        updateClickthrough()
+        if panel != nil && panel.isVisible { positionPanel() }
     }
 
     // MARK: - Panel placement / visibility
 
+    // The user's Reduce Motion preference disables the panel fade
+    // and the indeterminate progress spin (instant show/hide).
+    func reduceMotionEnabled() -> Bool {
+        // NOTE: NSWorkspace has no accessibilityDisplayOptions member
+        // in the SDK this builds against; the universal-access
+        // preference domain is the supported read.
+        UserDefaults(suiteName: "com.apple.universalaccess")?
+            .bool(forKey: "reduceMotion") ?? false
+    }
+
+    // Screen of the frontmost app's first on-screen layer-0 window
+    // (CGWindowList front-to-back order, the same list wingeom
+    // reads), so on a multi-display guest the panel follows the
+    // display the user is working on instead of NSScreen.main. The
+    // window bounds are Quartz coordinates (top-left origin); flip
+    // the centre by the main display's height into AppKit
+    // coordinates (bottom-left origin) and pick the screen whose
+    // frame contains it. Falls back to the first layer-0 window of
+    // any app when the frontmost app has none, then NSScreen.main.
+    func targetScreen() -> NSScreen? {
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        let list = (CGWindowListCopyWindowInfo(options, kCGNullWindowID)
+            as? [[CFString: Any]]) ?? []
+        var firstLayer0Rect: CGRect?
+        var frontmostRect: CGRect?
+        for window in list {
+            guard let layer = window[kCGWindowLayer] as? Int32, layer == 0,
+                  let alpha = window[kCGWindowAlpha] as? Double, alpha > 0.01,
+                  let pid = window[kCGWindowOwnerPID] as? pid_t, pid != ownPid,
+                  let boundsDict = window[kCGWindowBounds] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict),
+                  rect.width >= 32, rect.height >= 32
+            else { continue }
+            if firstLayer0Rect == nil { firstLayer0Rect = rect }
+            if let frontPid = frontPid, pid == frontPid {
+                frontmostRect = rect
+                break
+            }
+        }
+        if let rect = frontmostRect ?? firstLayer0Rect {
+            let primaryHeight = CGFloat(CGDisplayBounds(CGMainDisplayID()).height)
+            if primaryHeight > 0 {
+                let center = NSPoint(x: rect.midX, y: primaryHeight - rect.midY)
+                if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+                    return screen
+                }
+            }
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
     func positionPanel() {
-        guard let screen = NSScreen.main else { return }
+        guard let screen = targetScreen() else { return }
         let frame = screen.visibleFrame
         let size = panel.frame.size
-        panel.setFrameOrigin(NSPoint(
-            x: frame.maxX - size.width - 12,
-            y: frame.maxY - size.height - 12))
+        let point: NSPoint
+        switch conf.position {
+        case "top-left":
+            point = NSPoint(x: frame.minX + 12, y: frame.maxY - size.height - 12)
+        case "bottom-left":
+            point = NSPoint(x: frame.minX + 12, y: frame.minY + 12)
+        case "bottom-right":
+            point = NSPoint(x: frame.maxX - size.width - 12, y: frame.minY + 12)
+        default:
+            point = NSPoint(x: frame.maxX - size.width - 12, y: frame.maxY - size.height - 12)
+        }
+        panel.setFrameOrigin(point)
     }
 
     func showPanel() {
+        hideGeneration += 1
         fitHeight()
         positionPanel()
-        panel.orderFrontRegardless()
+        updateClickthrough()
+        if reduceMotionEnabled() {
+            panel.alphaValue = 1
+            panel.orderFrontRegardless()
+        } else {
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            panel.animator().alphaValue = 1
+        }
+    }
+
+    // Hides the panel: instant under Reduce Motion, a short fade
+    // otherwise. The generation guard keeps a fade-out completion
+    // from a previous hide from ordering out a panel shown again
+    // in the meantime; alpha is restored to 1 for the next show.
+    func hidePanel() {
+        hideGeneration += 1
+        let generation = hideGeneration
+        if reduceMotionEnabled() {
+            panel.alphaValue = 1
+            panel.orderOut(nil)
+            return
+        }
+        panel.animator().alphaValue = 0
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let strongSelf = self else { return }
+            guard strongSelf.hideGeneration == generation else { return }
+            strongSelf.panel.orderOut(nil)
+            strongSelf.panel.alphaValue = 1
+        }
+    }
+
+    // MARK: - Clickthrough
+
+    // True when the cursor is over an enabled, visible action button
+    // (Open ReimsShare, Cancel while enabled mid-transfer, Hide).
+    // Button rects go view -> window -> screen coordinates.
+    func mouseOverClickableButton() -> Bool {
+        guard panel.isVisible else { return false }
+        let mouse = NSEvent.mouseLocation
+        let buttons: [NSButton?] = [openButton, cancelButton, hideButton]
+        for candidate in buttons {
+            guard let button = candidate, !button.isHidden, button.isEnabled,
+                  let window = button.window
+            else { continue }
+            let windowRect = button.convert(button.bounds, to: nil)
+            if window.convertToScreen(windowRect).contains(mouse) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Clickthrough decision (documented semantics): with
+    // clickthrough=1 the panel background is fully transparent to
+    // clicks (panel.ignoresMouseEvents) so guest clicks reach the
+    // app underneath — EXCEPT over an action button, where the
+    // panel becomes interactive again and the button stays
+    // clickable (Hide/Cancel/Open ReimsShare keep working). The
+    // mouse position is tracked by the global/local mouseMoved
+    // monitors installed in start() plus every 250 ms poll.
+    func updateClickthrough() {
+        let shouldIgnore = conf.clickthrough && !mouseOverClickableButton()
+        if panel.ignoresMouseEvents != shouldIgnore {
+            panel.ignoresMouseEvents = shouldIgnore
+        }
     }
 
     func fitHeight() {
@@ -285,7 +557,7 @@ final class OverlayController: NSObject {
 
     @objc func dismissPanel(_ sender: Any?) {
         dismissed = true
-        panel.orderOut(nil)
+        hidePanel()
     }
 
     func writeAction(_ token: String) {
@@ -302,6 +574,14 @@ final class OverlayController: NSObject {
         // agent pid no longer exists.
         if getppid() == 1 { exit(0) }
         if agentPid > 0 && kill(agentPid, 0) != 0 { exit(0) }
+        // overlay.conf live reload (mtime-gated, no helper restart)
+        // plus the clickthrough mouse-position refresh; the applied
+        // position/screen changes take effect in this same poll via
+        // the positionPanel() calls in applyState/applyWaitingState.
+        if reloadConfIfChanged() {
+            applyConf()
+        }
+        updateClickthrough()
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: statePath)),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else {
@@ -327,6 +607,16 @@ final class OverlayController: NSObject {
             transferIdentity = ""
             transferSpeed = 0
             transferPrevDate = nil
+        }
+    }
+
+    // Indeterminate-bar spin, suppressed under Reduce Motion (the
+    // bar then simply stays static while the meta text updates).
+    func setProgressSpinning(_ spinning: Bool) {
+        if spinning && !reduceMotionEnabled() {
+            transferProgress.startAnimation(nil)
+        } else {
+            transferProgress.stopAnimation(nil)
         }
     }
 
@@ -405,7 +695,7 @@ final class OverlayController: NSObject {
             // Unknown total (older bridge): bytes + speed only, bar
             // spins because no fraction can be computed.
             transferProgress.isIndeterminate = true
-            transferProgress.startAnimation(nil)
+            setProgressSpinning(true)
             var meta = formatBytes(bytes)
             if transferSpeed >= 1000 {
                 meta += " · \(formatBytes(Int(transferSpeed)))/s"
@@ -413,7 +703,7 @@ final class OverlayController: NSObject {
             transferMetaLabel.stringValue = meta
         } else {
             transferProgress.isIndeterminate = true
-            transferProgress.startAnimation(nil)
+            setProgressSpinning(true)
             transferMetaLabel.stringValue = total > 0
                 ? "\(formatBytes(total)) total"
                 : "In progress…"
@@ -589,16 +879,18 @@ final class OverlayController: NSObject {
             return
         }
         // Never autohide mid-transfer, and only a TERMINAL ok event
-        // (stage done, or legacy no-stage) starts the 6s countdown —
+        // (stage done, or legacy no-stage) starts the countdown —
         // a started/progress event must not hide the panel while the
-        // agent is still working.
+        // agent is still working. autohide_secs=0 disables autohide
+        // entirely (the panel stays until Hide is clicked).
         let newestStage = events.last.map { stringValue($0, "stage") } ?? ""
-        guard !dismissed, !transferActive, let newest = events.last,
+        guard conf.autohideSecs > 0, !dismissed, !transferActive,
+              let newest = events.last,
               stringValue(newest, "result") == "ok",
               newestStage.isEmpty || newestStage == "done",
-              Date().timeIntervalSince(lastEventChange) > 6
+              Date().timeIntervalSince(lastEventChange) > conf.autohideSecs
         else { return }
-        panel.orderOut(nil)
+        hidePanel()
     }
 }
 

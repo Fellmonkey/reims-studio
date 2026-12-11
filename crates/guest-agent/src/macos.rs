@@ -1,0 +1,287 @@
+//! macOS `NSPasteboard` backend (phase-1 spike surface only: probe
+//! plus text/file/image writes).
+//!
+//! Compiles only under `cfg(target_os = "macos")`; the macOS CI job
+//! is what type-checks it, and the `--probe-once` / `--selftest`
+//! binary modes validate it live on a guest VM. Every method takes a
+//! fresh `generalPasteboard` handle, so no AppKit object is held
+//! across calls; callers run on the binary's main thread.
+
+use std::path::PathBuf;
+
+use objc2::AnyThread as _;
+use objc2::ClassType as _;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
+use objc2_app_kit::{
+    NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey, NSImage, NSPasteboard,
+    NSPasteboardItem, NSPasteboardType, NSPasteboardWriting,
+};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
+
+use crate::{Pasteboard, PasteboardError, Probe, has_png_signature};
+
+fn general() -> Retained<NSPasteboard> {
+    NSPasteboard::generalPasteboard()
+}
+
+#[allow(unsafe_code, reason = "reads an AppKit-exported static reference")]
+fn string_type() -> Retained<NSString> {
+    // SAFETY: `NSPasteboardTypeString` is a valid `&'static NSString`
+    // exported by AppKit; copying the reference out of the unsafe
+    // static is the documented access pattern, and we retain it.
+    let ty: &NSPasteboardType = unsafe { objc2_app_kit::NSPasteboardTypeString };
+    ty.to_owned()
+}
+
+#[allow(unsafe_code, reason = "reads an AppKit-exported static reference")]
+fn png_type() -> Retained<NSString> {
+    // SAFETY: as `string_type`, for `NSPasteboardTypePNG`.
+    let ty: &NSPasteboardType = unsafe { objc2_app_kit::NSPasteboardTypePNG };
+    ty.to_owned()
+}
+
+#[allow(unsafe_code, reason = "reads an AppKit-exported static reference")]
+fn tiff_type() -> Retained<NSString> {
+    // SAFETY: as `string_type`, for `NSPasteboardTypeTIFF`.
+    let ty: &NSPasteboardType = unsafe { objc2_app_kit::NSPasteboardTypeTIFF };
+    ty.to_owned()
+}
+
+#[allow(
+    unsafe_code,
+    deprecated,
+    reason = "reads the deprecated filenames static Finder still publishes"
+)]
+fn filenames_type() -> Retained<NSString> {
+    // SAFETY: as `string_type`, for the deprecated
+    // `NSFilenamesPboardType` (still what Finder publishes).
+    let ty: &NSPasteboardType = unsafe { objc2_app_kit::NSFilenamesPboardType };
+    ty.to_owned()
+}
+
+fn types_of(pasteboard: &NSPasteboard) -> Vec<String> {
+    pasteboard.types().map_or_else(Vec::new, |types| {
+        types.to_vec().iter().map(ToString::to_string).collect()
+    })
+}
+
+fn filenames_of(pasteboard: &NSPasteboard) -> Vec<String> {
+    let Some(plist) = pasteboard.propertyListForType(&filenames_type()) else {
+        return Vec::new();
+    };
+    // The filenames flavour is an NSArray of NSString; the generic
+    // parameter cannot be downcast directly, so take the array as
+    // `AnyObject` elements and downcast each element.
+    let Some(array) = plist.downcast_ref::<NSArray<AnyObject>>() else {
+        return Vec::new();
+    };
+    array
+        .to_vec()
+        .iter()
+        .filter_map(|item| item.downcast_ref::<NSString>())
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[allow(
+    unsafe_code,
+    reason = "readObjectsForClasses_options is unsafe; see SAFETY"
+)]
+fn url_paths_of(pasteboard: &NSPasteboard) -> Vec<String> {
+    let classes = NSArray::<AnyClass>::from_slice(&[NSURL::class()]);
+    // SAFETY: `classes` holds exactly the NSURL class the method is
+    // asked for, and `None` options (nil) is the documented
+    // no-options form. The generic-erased result is downcast element
+    // by element below.
+    let Some(objects) = (unsafe { pasteboard.readObjectsForClasses_options(&classes, None) })
+    else {
+        return Vec::new();
+    };
+    objects
+        .to_vec()
+        .iter()
+        .filter_map(|item| item.downcast_ref::<NSURL>())
+        .filter_map(|url| url.path())
+        .map(|path| path.to_string())
+        .collect()
+}
+
+fn write_objects(
+    objects: &[Retained<ProtocolObject<dyn NSPasteboardWriting>>],
+) -> Result<(), PasteboardError> {
+    let array = NSArray::from_retained_slice(objects);
+    let pasteboard = general();
+    pasteboard.clearContents();
+    if pasteboard.writeObjects(&array) {
+        Ok(())
+    } else {
+        Err(PasteboardError::WriteRefused(String::from(
+            "writeObjects returned false",
+        )))
+    }
+}
+
+/// Re-encodes TIFF bytes as PNG through `NSBitmapImageRep` (the
+/// in-process equivalent of the shell agent's `sips` conversion for
+/// TIFF-only pasteboards). The re-encode is lossless over the same
+/// bitmap rep, so the pixels are preserved by construction; only the
+/// container bytes change. `None` when the TIFF cannot be decoded as
+/// a bitmap rep or the PNG encode fails.
+#[allow(
+    unsafe_code,
+    reason = "representationUsingType_properties is unsafe; the empty properties dictionary cannot mismatch the declared generic types"
+)]
+fn tiff_to_png(tiff: &NSData) -> Option<Vec<u8>> {
+    let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), tiff)?;
+    let properties = NSDictionary::<NSBitmapImageRepPropertyKey, AnyObject>::new();
+    // SAFETY: `properties` is the empty dictionary spelled with the
+    // declared `NSBitmapImageRepPropertyKey`/`AnyObject` generics, so
+    // no value can carry a mismatched type.
+    let data =
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties) }?;
+    let bytes = data.to_vec();
+    has_png_signature(&bytes).then_some(bytes)
+}
+
+/// The stateless macOS backend; each operation re-acquires the
+/// general pasteboard.
+pub struct MacPasteboard;
+
+impl Pasteboard for MacPasteboard {
+    fn backend_name(&self) -> &'static str {
+        "macos-nspasteboard"
+    }
+
+    fn probe(&self) -> Result<Probe, PasteboardError> {
+        let pasteboard = general();
+        Ok(Probe {
+            change_count: i64::try_from(pasteboard.changeCount()).unwrap_or(i64::MAX),
+            types: types_of(&pasteboard),
+            filenames: filenames_of(&pasteboard),
+            url_paths: url_paths_of(&pasteboard),
+            image_png_len: pasteboard
+                .dataForType(&png_type())
+                .map_or(0, |data| data.length()),
+            image_tiff_len: pasteboard
+                .dataForType(&tiff_type())
+                .map_or(0, |data| data.length()),
+        })
+    }
+
+    fn types(&self) -> Result<Vec<String>, PasteboardError> {
+        Ok(types_of(&general()))
+    }
+
+    fn text(&self) -> Result<Option<String>, PasteboardError> {
+        Ok(general()
+            .stringForType(&string_type())
+            .map(|text| text.to_string()))
+    }
+
+    fn write_text(&self, text: &str, stealth: bool) -> Result<(), PasteboardError> {
+        let pasteboard = general();
+        pasteboard.clearContents();
+        let value = NSString::from_str(text);
+        if !pasteboard.setString_forType(&value, &string_type()) {
+            return Err(PasteboardError::WriteRefused(String::from(
+                "setString returned false",
+            )));
+        }
+        if stealth {
+            // Empty strings under the three stealth markers, exactly
+            // as the shell staged-paste snippet stages them, so
+            // clipboard managers skip the staged text.
+            let empty = NSString::from_str("");
+            for marker in [
+                crate::TYPE_TRANSIENT,
+                crate::TYPE_AUTO_GENERATED,
+                crate::TYPE_CONCEALED,
+            ] {
+                let marker_type = NSString::from_str(marker);
+                pasteboard.setString_forType(&empty, &marker_type);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_files(&self, paths: &[PathBuf]) -> Result<(), PasteboardError> {
+        if paths.is_empty() {
+            return Err(PasteboardError::EmptyFilePaths);
+        }
+        let urls: Vec<Retained<NSURL>> = paths
+            .iter()
+            .map(|path| NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())))
+            .collect();
+        let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = urls
+            .into_iter()
+            .map(ProtocolObject::from_retained)
+            .collect();
+        write_objects(&objects)
+    }
+
+    fn image_png(&self) -> Result<Option<Vec<u8>>, PasteboardError> {
+        let pasteboard = general();
+        if let Some(data) = pasteboard.dataForType(&png_type()) {
+            return Ok(Some(data.to_vec()));
+        }
+        // TIFF-only pasteboard: AppKit sources often publish only
+        // TIFF (the shell agent falls back to TIFF + `sips` the same
+        // way). Convert in-process; a conversion failure reads as no
+        // PNG, while `image_tiff` still exposes the raw TIFF.
+        let Some(tiff) = pasteboard.dataForType(&tiff_type()) else {
+            return Ok(None);
+        };
+        Ok(tiff_to_png(&tiff))
+    }
+
+    fn image_tiff(&self) -> Result<Option<Vec<u8>>, PasteboardError> {
+        Ok(general()
+            .dataForType(&tiff_type())
+            .map(|data| data.to_vec()))
+    }
+
+    fn write_image_png(&self, png: &[u8]) -> Result<(), PasteboardError> {
+        if !has_png_signature(png) {
+            return Err(PasteboardError::InvalidImage);
+        }
+        let data = NSData::with_bytes(png);
+
+        // Attempt 1 (primary): the PNG bytes go to the pasteboard
+        // verbatim — an `NSPasteboardItem` carrying them under
+        // `public.png`, published after `clearContents` (the
+        // shell snapshot-restore trace: build the item, clear, then
+        // `writeObjects:`; `write_objects` does the clear+write).
+        // No decode and no TIFF re-encode happens on this path, and
+        // `dataForType:` for PNG returns exactly these bytes.
+        //
+        // Attempt 2 (fallback, only when attempt 1 is refused —
+        // `setData:forType:` false or `writeObjects:` false): an
+        // `NSImage` decoded from the bytes, published with
+        // `writeObjects:`. This stays last because an `NSImage`
+        // write promises TIFF first and materializes it lazily: on
+        // the live VM that path read back `png_len=0 tiff_len=0`
+        // with `CGImageDestinationFinalize failed for output type
+        // 'public.tiff'` (its input sample was also corrupt — see
+        // `SAMPLE_PNG_1X1`), and the old nil-check fallback never
+        // fired because lazy `NSImage` construction still returns
+        // an image for undecodable bytes.
+        let item = NSPasteboardItem::new();
+        if item.setData_forType(&data, &png_type()) {
+            let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+                vec![ProtocolObject::from_retained(item)];
+            if write_objects(&objects).is_ok() {
+                return Ok(());
+            }
+            // `writeObjects:` refused; the pasteboard was already
+            // cleared by that attempt, so the fallback below simply
+            // rewrites it wholesale.
+        }
+        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+            let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+                vec![ProtocolObject::from_retained(image)];
+            return write_objects(&objects);
+        }
+        Err(PasteboardError::InvalidImage)
+    }
+}

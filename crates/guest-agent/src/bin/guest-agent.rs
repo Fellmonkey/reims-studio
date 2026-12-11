@@ -1,0 +1,178 @@
+//! `guest-agent` — phase-1 spike binary (no agent loop yet).
+//!
+//! Hidden validation modes for the orchestrator's live-VM checks:
+//!
+//! * `--probe-once` — one pasteboard probe as `key=value` lines:
+//!   backend, change count, every advertised type, file paths from
+//!   both the `NSFilenamesPboardType` and the NSURL source (plus the
+//!   preferred combined view), and both image lengths. Exits 0.
+//! * `--selftest` — overwrites the general pasteboard (on a VM this
+//!   is the throwaway guest clipboard): write/read-back round-trips
+//!   for text, files and image, one `selftest_<stage>=ok|failed`
+//!   line each, a final `selftest=ok|failed`, exit 0 only when every
+//!   stage passed. On non-macOS the fake in-memory backend runs the
+//!   same round-trips (`backend=fake-memory` says so).
+//! * `--version` / `--help` — smoke and usage. Anything else is a
+//!   usage error (exit 2); there is no agent loop in the spike.
+
+use std::path::PathBuf;
+
+use reims_guest_agent::{Pasteboard, SAMPLE_PNG_1X1, has_png_signature, system_pasteboard};
+
+const USAGE: &str = "\
+guest-agent (phase-1 pasteboard spike)
+
+USAGE:
+  guest-agent --probe-once   print one pasteboard probe (key=value lines)
+  guest-agent --selftest     text/files/image write+read-back round-trips
+  guest-agent --version      print the spike version
+  guest-agent --help         print this usage
+
+There is no agent loop in the spike; unknown modes are usage errors.
+";
+
+fn probe_once(pasteboard: &dyn Pasteboard) -> i32 {
+    match pasteboard.probe() {
+        Ok(probe) => {
+            println!("backend={}", pasteboard.backend_name());
+            println!("change_count={}", probe.change_count);
+            println!("types_count={}", probe.types.len());
+            for ty in &probe.types {
+                println!("type={ty}");
+            }
+            println!("filenames_count={}", probe.filenames.len());
+            for path in &probe.filenames {
+                println!("filename={path}");
+            }
+            println!("url_paths_count={}", probe.url_paths.len());
+            for path in &probe.url_paths {
+                println!("url_path={path}");
+            }
+            let preferred = probe.file_paths();
+            println!("file_paths_count={}", preferred.len());
+            for path in preferred {
+                println!("file_path={path}");
+            }
+            println!("image_png_len={}", probe.image_png_len);
+            println!("image_tiff_len={}", probe.image_tiff_len);
+            match pasteboard.text() {
+                Ok(Some(text)) => println!("text_len={}", text.len()),
+                Ok(None) => println!("text_len=0"),
+                Err(error) => {
+                    eprintln!("guest-agent: text read failed: {error}");
+                    return 1;
+                }
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!("guest-agent: probe failed: {error}");
+            1
+        }
+    }
+}
+
+/// One selftest stage line; returns the stage's verdict so the
+/// caller can fold it into the overall result.
+fn stage(name: &str, ok: bool, detail: &str) -> bool {
+    if ok {
+        println!("selftest_{name}=ok {detail}");
+    } else {
+        println!("selftest_{name}=failed {detail}");
+    }
+    ok
+}
+
+fn selftest(pasteboard: &dyn Pasteboard) -> i32 {
+    // The selftest deliberately overwrites the guest pasteboard;
+    // say so loudly on stdout for whoever runs it on a live VM.
+    println!("backend={}", pasteboard.backend_name());
+    println!("warning=selftest overwrites the general pasteboard");
+    let mut all_ok = true;
+
+    let text_ok = match pasteboard.write_text("reims-guest-agent selftest", false) {
+        Ok(()) => pasteboard
+            .text()
+            .is_ok_and(|text| text.as_deref() == Some("reims-guest-agent selftest")),
+        Err(_) => false,
+    };
+    all_ok &= stage("text", text_ok, "write_text+text round-trip");
+
+    let file_path: PathBuf = std::env::temp_dir().join("reims-guest-agent-selftest.txt");
+    // The file does not need to exist for NSURL pasteboard writes,
+    // but creating it keeps the published path pasteable in Finder.
+    let _ = std::fs::write(&file_path, b"reims-guest-agent selftest\n");
+    let file_text = pasteboard
+        .write_files(std::slice::from_ref(&file_path))
+        .and_then(|()| pasteboard.probe())
+        .is_ok_and(|probe| {
+            let expected = file_path.to_string_lossy();
+            probe
+                .file_paths()
+                .iter()
+                .any(|path| path == expected.as_ref())
+        });
+    all_ok &= stage("files", file_text, "write_files+probe round-trip");
+
+    let image_detail = match pasteboard.write_image_png(&SAMPLE_PNG_1X1) {
+        Ok(()) => match (pasteboard.image_png(), pasteboard.image_tiff()) {
+            (Ok(png), Ok(tiff)) => {
+                let png_len = png.as_ref().map_or(0, Vec::len);
+                let tiff_len = tiff.as_ref().map_or(0, Vec::len);
+                let png_equal = png.as_deref() == Some(SAMPLE_PNG_1X1.as_slice());
+                // Success is byte-exact PNG round-trip (`png_equal`),
+                // or a TIFF-only pasteboard whose image came back as
+                // a valid PNG anyway: on macOS `image_png` re-encodes
+                // the same bitmap rep from TIFF (`NSBitmapImageRep`,
+                // lossless), so a signature-valid PNG alongside a
+                // TIFF flavour means the conversion produced the same
+                // pixels in a new container — `tiff_len > 0` alone no
+                // longer passes.
+                let png_from_tiff = !png_equal
+                    && tiff_len > 0
+                    && png.as_ref().is_some_and(|bytes| has_png_signature(bytes));
+                (
+                    png_equal || png_from_tiff,
+                    format!(
+                        "png_len={png_len} png_equal={png_equal} tiff_len={tiff_len} \
+                         png_from_tiff={png_from_tiff}"
+                    ),
+                )
+            }
+            _ => (false, String::from("image read-back failed")),
+        },
+        Err(error) => (false, format!("write_image_png failed: {error}")),
+    };
+    all_ok &= stage("image", image_detail.0, &image_detail.1);
+
+    if all_ok {
+        println!("selftest=ok");
+        0
+    } else {
+        println!("selftest=failed");
+        1
+    }
+}
+
+fn main() {
+    let owned: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let pasteboard = system_pasteboard();
+    let code = match args.as_slice() {
+        [] | ["--help"] | ["-h"] => {
+            print!("{USAGE}");
+            0
+        }
+        ["--version"] => {
+            println!("guest-agent {} (phase-1 spike)", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        ["--probe-once"] => probe_once(pasteboard.as_ref()),
+        ["--selftest"] => selftest(pasteboard.as_ref()),
+        _ => {
+            eprint!("guest-agent: unknown mode\n\n{USAGE}");
+            2
+        }
+    };
+    std::process::exit(code);
+}

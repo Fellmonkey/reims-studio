@@ -1033,6 +1033,7 @@ pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -
          elif command -v swiftc >/dev/null 2>&1 && [ -s \"$HOME/.local/share/reims/overlayd.swift\" ]; then\n\
          ( swiftc -O \"$HOME/.local/share/reims/overlayd.swift\" -o \"$HOME/.local/share/reims/overlayd\" >/dev/null 2>&1 || true ) &\n\
          fi\n\
+         [ -f \"$HOME/.local/share/reims/overlay.conf\" ] || printf 'position=top-right\\nautohide_secs=6\\nclickthrough=0\\nshow_on_start=1\\n' > \"$HOME/.local/share/reims/overlay.conf\" || true\n\
          if curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/ssh-pubkey.txt\" -o \"$HOME/.local/share/reims/ssh-pubkey.txt\" 2>/dev/null && [ -s \"$HOME/.local/share/reims/ssh-pubkey.txt\" ]; then\n\
          mkdir -p \"$HOME/.ssh\" && chmod 700 \"$HOME/.ssh\"\n\
          touch \"$HOME/.ssh/authorized_keys\" && chmod 600 \"$HOME/.ssh/authorized_keys\"\n\

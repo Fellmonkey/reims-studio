@@ -1140,6 +1140,97 @@ class GuestAgentScriptTests(unittest.TestCase):
             loop.index("overlay_write_state || true"),
         )
 
+    def test_overlay_conf_contract(self) -> None:
+        # O4: overlay.conf path, create-with-defaults generation in
+        # the agent (never overwriting) and in the install script,
+        # and the helper-side config/screen/reduce-motion machinery.
+        self.assertIn(
+            'overlay_conf_file="${state_dir}/overlay.conf"', self.text
+        )
+        ensure = function_body(self.text, "overlay_ensure_conf")
+        self.assertIn('[ -f "$overlay_conf_file" ]', ensure)
+        for line in (
+            "position=top-right",
+            "autohide_secs=6",
+            "clickthrough=0",
+            "show_on_start=1",
+        ):
+            self.assertIn(line, ensure)
+        # Publish is a hardlink of the temp: ln refuses to replace
+        # an existing destination, and nothing writes the conf path
+        # directly.
+        self.assertIn('ln "$oec_tmp_file" "$overlay_conf_file"', ensure)
+        self.assertIn('oec_tmp_file="${overlay_conf_file}.tmp-$$"', ensure)
+        self.assertNotIn('> "$overlay_conf_file"', ensure)
+        # Generation runs before the executable check in the starter
+        # that the main loop calls on the 15-tick cadence (tick 1
+        # included), so the file exists before the helper first
+        # reads it and a deleted file is recreated with defaults.
+        start = function_body(self.text, "maybe_start_overlay")
+        self.assertLess(
+            start.index("overlay_ensure_conf || true"),
+            start.index('[ -x "$overlay_bin" ]'),
+        )
+        # The install script generates the same defaults up front,
+        # also create-if-absent.
+        vm_text = (ROOT / "crates" / "app" / "src" / "vm.rs").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            '[ -f \\"$HOME/.local/share/reims/overlay.conf\\" ]', vm_text
+        )
+        for fragment in (
+            "position=top-right",
+            "autohide_secs=6",
+            "clickthrough=0",
+            "show_on_start=1",
+        ):
+            self.assertIn(fragment, vm_text)
+        # Helper side: mtime-gated reload, all four keys with their
+        # positions, autohide semantics, clickthrough carve-out for
+        # the buttons, frontmost-window screen choice with the
+        # NSScreen.main fallback, and Reduce Motion handling.
+        swift = (ROOT / "guest-agent" / "overlayd.swift").read_text(
+            encoding="utf-8"
+        )
+        for needle in (
+            "overlay.conf",
+            "func reloadConfIfChanged()",
+            "modificationDate",
+            "func parseConf(_ text: String)",
+            "top-right",
+            "top-left",
+            "bottom-right",
+            "bottom-left",
+            "autohide_secs",
+            "conf.autohideSecs > 0",
+            "timeIntervalSince(lastEventChange) > conf.autohideSecs",
+            "clickthrough",
+            "ignoresMouseEvents",
+            "mouseOverClickableButton",
+            "NSEvent.mouseLocation",
+            "convertToScreen",
+            "show_on_start",
+            "if conf.showOnStart",
+            "func targetScreen()",
+            "CGWindowListCopyWindowInfo",
+            "kCGWindowLayer",
+            "frontmostApplication",
+            "CGMainDisplayID()",
+            "NSScreen.main",
+            "com.apple.universalaccess",
+            '"reduceMotion"',
+            "func reduceMotionEnabled()",
+            "panel.animator().alphaValue",
+        ):
+            self.assertIn(needle, swift, needle)
+        # Defaults pinned in the helper struct match the generated
+        # file (top-right / 6 s / interactive / shown at start).
+        self.assertIn('var position = "top-right"', swift)
+        self.assertIn("var autohideSecs = 6.0", swift)
+        self.assertIn("var clickthrough = false", swift)
+        self.assertIn("var showOnStart = true", swift)
+
     def test_guest_files_counters_events_and_report(self) -> None:
         files = function_body(self.text, "sync_guest_files")
         reject = function_body(self.text, "guest_note_reject")
@@ -1646,6 +1737,86 @@ class GuestAgentStubExecutionTests(unittest.TestCase):
             for line in lines:
                 json.loads(line)
             # Atomic publish consumed its temp; the event trim did too.
+            leftovers = [
+                p.name for p in state.iterdir() if ".tmp-" in p.name
+            ]
+            self.assertEqual(leftovers, [])
+
+    def test_overlay_ensure_conf_defaults_and_preserves_existing(self) -> None:
+        # O4 stub execution: the real overlay_ensure_conf creates
+        # overlay.conf with exactly the documented defaults, a
+        # second call is a no-op, a user-edited file survives
+        # byte-for-byte, and deletion recreates the defaults. The
+        # hardlink publish must leave no temp file behind.
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            state = td / "state"
+            state.mkdir()
+            harness = self._functions("overlay_ensure_conf")
+            harness += (
+                f'state_dir="{_msys_path(state)}"\n'
+                'overlay_conf_file="$state_dir/overlay.conf"\n'
+                "overlay_ensure_conf\n"
+                'echo "first_rc=$?"\n'
+                'cp "$overlay_conf_file" "$state_dir/conf-first.txt"\n'
+                "overlay_ensure_conf\n"
+                'echo "second_rc=$?"\n'
+                "printf 'position=bottom-left\\nautohide_secs=0\\n"
+                "clickthrough=1\\nshow_on_start=0\\n' "
+                '> "$overlay_conf_file"\n'
+                "overlay_ensure_conf\n"
+                'echo "third_rc=$?"\n'
+                'cp "$overlay_conf_file" "$state_dir/conf-custom.txt"\n'
+                'rm -f "$overlay_conf_file"\n'
+                "overlay_ensure_conf\n"
+                'echo "fourth_rc=$?"\n'
+            )
+            result = self._execute(td, self._OK_STUB, harness)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for marker in ("first_rc=0", "second_rc=0", "third_rc=0", "fourth_rc=0"):
+                self.assertIn(marker, result.stdout.splitlines(), marker)
+
+            def parse_conf(text: str) -> dict[str, str]:
+                parsed = {}
+                for line in text.splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    key, _, value = line.partition("=")
+                    parsed[key.strip()] = value.strip()
+                return parsed
+
+            defaults = {
+                "position": "top-right",
+                "autohide_secs": "6",
+                "clickthrough": "0",
+                "show_on_start": "1",
+            }
+            self.assertEqual(
+                parse_conf(
+                    (state / "conf-first.txt").read_text(encoding="utf-8")
+                ),
+                defaults,
+            )
+            # Recreated after deletion with the same defaults.
+            self.assertEqual(
+                parse_conf(
+                    (state / "overlay.conf").read_text(encoding="utf-8")
+                ),
+                defaults,
+            )
+            # The user-edited file was never overwritten.
+            self.assertEqual(
+                parse_conf(
+                    (state / "conf-custom.txt").read_text(encoding="utf-8")
+                ),
+                {
+                    "position": "bottom-left",
+                    "autohide_secs": "0",
+                    "clickthrough": "1",
+                    "show_on_start": "0",
+                },
+            )
             leftovers = [
                 p.name for p in state.iterdir() if ".tmp-" in p.name
             ]

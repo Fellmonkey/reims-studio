@@ -854,6 +854,8 @@ fn guest_scripts_use_the_qemu_default_gateway() {
     );
     assert!(install.contains("--connect-timeout 5 --max-time 30 --retry 2 --retry-delay 1"));
     assert!(!install.contains("-o /usr/local/bin"));
+    // O4: install seeds overlay.conf defaults, create-if-absent only.
+    assert!(install.contains("[ -f \"$HOME/.local/share/reims/overlay.conf\" ] || printf 'position=top-right\\nautohide_secs=6\\nclickthrough=0\\nshow_on_start=1\\n' > \"$HOME/.local/share/reims/overlay.conf\""));
 }
 
 /// A hostile bridge token (shell + XML metacharacters) must reach

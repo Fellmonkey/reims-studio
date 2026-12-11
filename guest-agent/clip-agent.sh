@@ -97,6 +97,7 @@ overlay_pid_file="${state_dir}/overlayd.pid"
 overlay_state_file="${state_dir}/overlay-state.json"
 overlay_action_file="${state_dir}/overlay-action.txt"
 overlay_events_file="${state_dir}/overlay-events.jsonl"
+overlay_conf_file="${state_dir}/overlay.conf"
 
 # Documented globals shared across functions (initialized here so every
 # reader sees a defined value under `set -u`):
@@ -3765,6 +3766,50 @@ maybe_start_wingeom() {
 # The state snapshot embeds the last five events; the ring file keeps
 # the last thirty lines (see overlay_note_event). Additive fields
 # (transfer, stage) stay within v1: older helpers ignore them.
+#
+# overlay.conf (same state dir) is the helper's user configuration:
+# the agent creates it with defaults on first start (see
+# overlay_ensure_conf below and the install script in vm.rs) and
+# never overwrites an existing file; the helper re-reads it whenever
+# its mtime changes, so edits need no helper restart.
+
+# Creates overlay.conf with the helper defaults when (and only
+# when) it does not exist yet, so a user's edited file survives
+# every agent reinstall and every tick. The publish is a hardlink
+# of a fully written temp file: ln fails instead of overwriting
+# when the destination appeared in the meantime, so the existing
+# config always wins the race. Best effort (always returns 0): the
+# helper falls back to the same defaults when the file is missing,
+# and a later call retries. Called at the top of maybe_start_overlay
+# (first loop tick, then every 15 ticks), which also recreates a
+# deleted file with defaults within one cadence.
+overlay_ensure_conf() {
+  [ -f "$overlay_conf_file" ] && return 0
+  oec_tmp_file="${overlay_conf_file}.tmp-$$"
+  {
+    printf '%s\n' \
+      '# Reims overlay panel configuration. overlayd re-reads this' \
+      '# file automatically when it changes; invalid values fall' \
+      '# back to the defaults shown here.' \
+      '# position: top-right | top-left | bottom-right | bottom-left' \
+      'position=top-right' \
+      '# Seconds after a finished transfer before the panel hides' \
+      '# itself; 0 = never autohide.' \
+      'autohide_secs=6' \
+      '# 1 = clicks pass through the panel background; the action' \
+      '# buttons (Open ReimsShare/Cancel/Hide) stay clickable.' \
+      'clickthrough=0' \
+      '# 1 = show the panel when overlayd starts; 0 = start hidden' \
+      '# and only appear on transfers or new clipboard events.' \
+      'show_on_start=1'
+  } > "$oec_tmp_file" 2>/dev/null || {
+    rm -f "$oec_tmp_file" 2>/dev/null || true
+    return 0
+  }
+  ln "$oec_tmp_file" "$overlay_conf_file" 2>/dev/null || true
+  rm -f "$oec_tmp_file" 2>/dev/null || true
+  return 0
+}
 
 # True when the recorded overlayd helper pid is alive AND is really
 # the helper binary (a recycled pid running something else does not
@@ -4049,6 +4094,7 @@ overlay_consume_action() {
 # accepts that a reused agent pid reads alive, mitigated there by
 # the getppid()==1 orphan check (see overlayd.swift).
 maybe_start_overlay() {
+  overlay_ensure_conf || true
   [ -x "$overlay_bin" ] || return 0
   if overlay_alive; then
     return 0
