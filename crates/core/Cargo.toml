@@ -1,6 +1,6 @@
 [package]
 name = "reims-core"
-version = "0.5.0"
+version = "0.5.1"
 description = "Versioned contracts, logs and host units for Reims Studio"
 edition.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,7 @@ regex.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
-reims-testkit = { version = "0.5.0", path = "../testkit" }
+reims-testkit = { version = "0.5.1", path = "../testkit" }
 
 [lints]
 workspace = true

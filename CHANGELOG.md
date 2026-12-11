@@ -20,6 +20,12 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+## [0.5.1] - 2026-12-11
+
+### Highlights
+
+**This version adds the Machines page with per-VM management, clipboard sync policies over a long-poll transport, a Windows IME bridge and guest-window fullscreen, disk resize/import flows, resumable downloads and a full log viewer — while keeping the engine version gate (`min_launcher_version = "0.6.0"`) in place until the 0.6.0 launcher.**
+
 ### Added
 
 - Machines page (new rail tab between Dashboard and Engine): every VM
@@ -72,6 +78,10 @@ All notable changes to Reims Studio are recorded here. The format follows
   into `incoming` like a drop, and sends exactly those. Both buttons
   require a running VM, a connected guest agent, and file sync allowed
   host-to-guest by the clipboard policy.
+- Engine host-drops over the bridge: files dropped onto the engine
+  window are received by the guest bridge and staged into the guest's
+  frontmost application, joining the clipboard send path above instead
+  of needing a separate copy step.
 - Guest-window fullscreen: the dashboard action bar and the tray menu
   gain a Fullscreen toggle for the running VM, plus a headless
   `vm fullscreen` CLI command (JSON `{fullscreen, changed}`) that flips
@@ -262,6 +272,13 @@ All notable changes to Reims Studio are recorded here. The format follows
   low-memory hint also matches its OS out-of-memory forms
   (`out-of-host-memory`, `outofmemory`, and related wordings) — counts
   telemetry codes alone still produce no finding.
+- Windows clipboard reads now decode BI_BITFIELDS DIB images from the
+  host clipboard instead of dropping them, so host-to-guest image pastes
+  keep working with apps that copy in that layout.
+- Suspend/resume over the single-instance pipe waits longer before
+  giving up, and an empty retained clipboard slot in the guest agent no
+  longer wedges later pastes — the staged-paste path reports its last
+  failure instead of blocking silently.
 
 ## [0.5.0] - 2026-12-10
 
