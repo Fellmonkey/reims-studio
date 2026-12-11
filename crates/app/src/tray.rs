@@ -914,8 +914,8 @@ mod platform {
     use ksni::blocking::TrayMethods as _;
 
     use super::{
-        TRAY_ICON_SIZE, TrayEvent, TrayInit, TrayItem, TrayVmKind, TrayVmStatus,
-        parse_name_has_owner, tray_icon_rgba_for_status, tray_init_outcome,
+        TRAY_ICON_SIZE, TrayEvent, TrayInit, TrayItem, TrayVmStatus, parse_name_has_owner,
+        tray_icon_rgba_for_status, tray_init_outcome,
     };
 
     /// Live ksni state: the service handle plus the event receiver the
@@ -1171,7 +1171,18 @@ fn raw_handle_u64(window: &dyn iced::window::Window) -> Option<u64> {
 
     match window.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => u64::try_from(handle.hwnd.get()).ok(),
-        RawWindowHandle::Xlib(handle) => Some(u64::from(handle.window)),
+        RawWindowHandle::Xlib(handle) => {
+            // `c_ulong` is u64 on Linux (LP64) and u32 on Windows, where
+            // this arm is compiled but never taken.
+            #[cfg(target_os = "linux")]
+            {
+                Some(handle.window)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Some(u64::from(handle.window))
+            }
+        }
         _ => None,
     }
 }

@@ -36,15 +36,18 @@ const PROBE_MIN_INTERVAL: Duration = Duration::from_secs(2);
 /// Bounded code-unit channel between the hook callback and the
 /// coalescer worker; a full channel drops the unit (the keystroke is
 /// still suppressed, so nothing reaches the guest window twice).
+#[cfg(windows)]
 const UNIT_CHANNEL_CAPACITY: usize = 512;
 /// Coalescer flush timer: a phrase is emitted this long after the
 /// last code unit of a burst (mirrors the Go coalescer's 40 ms).
+#[cfg(windows)]
 const COALESCE_FLUSH_DELAY: Duration = Duration::from_millis(40);
 
 /// Whether a `VK_PACKET` event for foreground pid `foreground_pid`
 /// belongs to the bridge target. `target_pid == 0` (no target set)
 /// never matches. Pure so the hook callback's gate is testable
 /// without a desktop.
+#[cfg(any(windows, test))]
 pub(crate) fn foreground_match(target_pid: u32, foreground_pid: u32) -> bool {
     target_pid != 0 && target_pid == foreground_pid
 }
@@ -67,7 +70,7 @@ pub enum ImeHookEvent {
 /// typed text, and the probe log line built from it
 /// ([`format_probe_line`]) therefore cannot contain input content.
 /// Counting itself is unconditional (seven counters); file output is
-/// gated on [`PROBE_ENV`] and throttled. The four state mirrors
+/// gated on `PROBE_ENV` and throttled. The four state mirrors
 /// (`installed`/`enabled`/`agent_active`/`target_pid`) are not
 /// counters: the Windows hook stores a copy beside each of its own
 /// gate atomics so a snapshot taken from the coalescer or the app
@@ -126,7 +129,7 @@ impl ImeProbeCounters {
     }
 
     /// Appends one counts-only line to the probe log when the probe
-    /// is enabled and at least [`PROBE_MIN_INTERVAL`] passed since
+    /// is enabled and at least `PROBE_MIN_INTERVAL` passed since
     /// the last append. Best effort: every failure is silent (the
     /// probe must never disturb the bridge it observes).
     pub fn maybe_write(&self) {

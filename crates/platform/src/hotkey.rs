@@ -175,6 +175,7 @@ pub fn parse_hotkey_chord(raw: &str) -> Result<HotkeyChord, String> {
 }
 
 /// What the fullscreen Esc hook should do with one Esc keydown.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EscDecision {
     /// Let the keydown through untouched (no event).
@@ -190,6 +191,7 @@ pub(crate) enum EscDecision {
 /// combination — inactive, no target set (`target_pid == 0`), or focus
 /// elsewhere — lets Esc pass exactly as if no hook existed. Pure so the
 /// gate is testable without a desktop.
+#[cfg(any(windows, test))]
 pub(crate) fn esc_decision(active: bool, foreground_pid: u32, target_pid: u32) -> EscDecision {
     if active && crate::ime_hook::foreground_match(target_pid, foreground_pid) {
         EscDecision::SuppressAndExit

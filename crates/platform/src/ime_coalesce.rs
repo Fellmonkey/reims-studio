@@ -14,7 +14,7 @@ pub(crate) const MAX_COALESCE_RUNES: usize = 128;
 ///
 /// Feed units with [`push`](Self::push) in arrival order; it returns
 /// `Some((pid, text))` whenever a phrase completes (pid change, a
-/// newline, or [`MAX_COALESCE_RUNES`] runes). Buffered leftovers are
+/// newline, or `MAX_COALESCE_RUNES` runes). Buffered leftovers are
 /// handed out by [`flush`](Self::flush).
 #[derive(Debug, Default)]
 pub struct ImeCoalescer {

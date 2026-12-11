@@ -61,21 +61,23 @@ impl std::fmt::Display for FullscreenError {
 impl std::error::Error for FullscreenError {}
 
 /// `WS_CAPTION`: the style bit a borderless-fullscreen window must not carry.
+#[cfg(any(windows, test))]
 pub(crate) const WS_CAPTION: u32 = 0x00C0_0000;
 /// `WS_THICKFRAME`: the resizable-frame bit a borderless-fullscreen window
 /// must not carry.
+#[cfg(any(windows, test))]
 pub(crate) const WS_THICKFRAME: u32 = 0x0004_0000;
 
 /// Style bits stripped when entering fullscreen (the Go host's
 /// `windowFrameStyles` set: caption, thick frame, minimise/maximise boxes
 /// and the system menu).
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) const WINDOW_FRAME_STYLES: u32 =
     WS_CAPTION | WS_THICKFRAME | 0x0002_0000 | 0x0001_0000 | 0x0008_0000;
 
 /// Extended style bits stripped when entering fullscreen (the Go host's
 /// `windowFrameExStyles` set: modal frame and the three edge styles).
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) const WINDOW_FRAME_EX_STYLES: u32 =
     0x0000_0001 | 0x0000_0100 | 0x0000_0200 | 0x0002_0000;
 
@@ -91,6 +93,7 @@ const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 /// without a desktop. Oversized rectangles count (an engine may place the
 /// window slightly past the monitor edges); a shortfall past the
 /// tolerance on any side does not.
+#[cfg(any(windows, test))]
 pub(crate) fn is_borderless_fullscreen_rect(
     style_bits: u32,
     rect: WindowRect,
@@ -108,6 +111,7 @@ pub(crate) fn is_borderless_fullscreen_rect(
 /// 85% of the work area, centred (the Go host's
 /// `computeFallbackWindowRect`, including its 640x480 floor clamped to the
 /// work area). A degenerate work area is returned unchanged.
+#[cfg(any(windows, test))]
 pub(crate) fn fullscreen_fallback_rect(work_area: WindowRect) -> WindowRect {
     let width = work_area.width();
     let height = work_area.height();

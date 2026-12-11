@@ -2,8 +2,9 @@
 //!
 //! Reading and writing file lists goes through the `CF_HDROP` format.
 //! Images travel as PNG bytes at this layer's boundary: reading decodes a
-//! 32bpp `BI_RGB` `CF_DIB` into PNG (pure `dib_to_png` encoder backed by
-//! the `image` crate's PNG encoder), falling back to a directly published
+//! 32bpp `BI_RGB` or `BI_BITFIELDS` `CF_DIB` into PNG (pure `dib_to_png`
+//! encoder backed by the `image` crate's PNG encoder), falling back to a
+//! directly published
 //! `PNG` format;
 //! writing publishes **both** a bottom-up 32bpp `CF_DIB` built from the
 //! decoded PNG (`png_to_dib`) and the registered `"PNG"` format, so
@@ -108,9 +109,10 @@ pub fn read_clipboard_files() -> Option<Vec<PathBuf>> {
 
 /// Reads a clipboard image and re-encodes it as PNG bytes.
 ///
-/// A 32bpp `BI_RGB` DIB (bottom-up or top-down) is converted first; when
-/// no DIB is present, a directly published `PNG` format is returned
-/// as-is after a signature check. Anything else yields `None`.
+/// A 32bpp `BI_RGB` or `BI_BITFIELDS` DIB (bottom-up or top-down) is
+/// converted first; when no DIB is present, a directly published `PNG`
+/// format is returned as-is after a signature check. Anything else
+/// yields `None`.
 ///
 /// On Linux this reads `image/png` via the bundled `reims-clip-tool`
 /// helper and applies the same PNG signature check; a missing helper
@@ -359,6 +361,159 @@ pub(crate) fn rgba_to_dib(width: u32, height: u32, rgba_top_down: &[u8]) -> Opti
         }
     }
     Some(dib)
+}
+
+#[cfg(any(windows, test))]
+/// Reads one little-endian `u32` at `offset`, or `None` when the slice
+/// does not hold all four bytes.
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+#[cfg(any(windows, test))]
+/// The shift of a pure 8-bit channel mask (`0xFF << shift` covering
+/// exactly bits `shift..shift + 8`), or `None` for a zero, wider,
+/// narrower, or non-contiguous mask.
+fn mask_shift(mask: u32) -> Option<u32> {
+    if mask == 0 {
+        return None;
+    }
+    let shift = mask.trailing_zeros();
+    if shift > 24 || (mask >> shift) != 0xFF {
+        return None;
+    }
+    Some(shift)
+}
+
+#[cfg(any(windows, test))]
+/// Parses a 32bpp `CF_DIB` payload (`BITMAPINFOHEADER`-family header
+/// plus pixels) into PNG bytes.
+///
+/// `BI_RGB` (compression 0) keeps the historical behaviour: pixels
+/// start at `header_size` and are passed to `dib_to_png` as-is
+/// (implicit BGRA order, fourth byte taken as alpha).
+///
+/// `BI_BITFIELDS` (compression 3, e.g. .NET WinForms
+/// `Clipboard.SetImage`, which publishes a 40-byte `CF_DIB` and a
+/// 124-byte `CF_DIBV5` with compression 3) carries explicit RGB(A)
+/// masks. For a 40-byte header the three masks sit immediately after
+/// the header (offsets 40, 44, 48) and pixels start at offset 52; for
+/// a header of 52 bytes or more (including `BITMAPV5HEADER`, 124
+/// bytes) the masks live inside the header at those same offsets (the
+/// alpha mask at 52 when the header is at least 56 bytes) and pixels
+/// start at `header_size`. A header size between 41 and 51 cannot
+/// locate the masks, so it is rejected. A missing or zero alpha mask
+/// means opaque.
+///
+/// Masks must be pure contiguous 8-bit fields (`0xFF << shift`); a
+/// zero, non-8-bit, or overlapping channel mask yields `None`. The
+/// standard BGRA masks (R `0x00FF0000`, G `0x0000FF00`, B
+/// `0x000000FF`, alpha `0xFF000000` or absent) take the fast path and
+/// feed `dib_to_png` untouched; any other arrangement is repacked
+/// channel-by-channel from the masks into BGRA before encoding.
+pub(crate) fn dib_bytes_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 40 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if header_size < 40 || header_size > bytes.len() {
+        return None;
+    }
+    let width_raw = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let height_raw = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let bit_count = u16::from_le_bytes([bytes[14], bytes[15]]);
+    let compression = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    if width_raw <= 0
+        || height_raw == 0
+        || bit_count != 32
+        || (compression != 0 && compression != 3)
+    {
+        return None;
+    }
+    let width = u32::try_from(width_raw).ok()?;
+    let height = u32::try_from(height_raw.checked_abs()?).ok()?;
+    let top_down = height_raw < 0;
+    if compression == 0 {
+        return dib_to_png(width, height, top_down, &bytes[header_size..]);
+    }
+    // BI_BITFIELDS: locate the masks and the pixel array.
+    let (pixels_offset, red_mask, green_mask, blue_mask, alpha_mask) = if header_size == 40 {
+        // Pixels start right after the three masks; a payload
+        // shorter than offset 52 fails in the `read_u32_le` calls
+        // below. Alpha is implied opaque (three masks only).
+        (
+            52,
+            read_u32_le(bytes, 40)?,
+            read_u32_le(bytes, 44)?,
+            read_u32_le(bytes, 48)?,
+            None,
+        )
+    } else if header_size >= 52 {
+        // Masks inside the header; a fourth (alpha) mask is
+        // present only when the header is large enough to hold it
+        // (BITMAPV4HEADER/V5HEADER: alpha at offset 52).
+        let alpha_mask = if header_size >= 56 {
+            Some(read_u32_le(bytes, 52)?)
+        } else {
+            None
+        };
+        (
+            header_size,
+            read_u32_le(bytes, 40)?,
+            read_u32_le(bytes, 44)?,
+            read_u32_le(bytes, 48)?,
+            alpha_mask,
+        )
+    } else {
+        // 41..=51: the masks fit neither after a 40-byte header
+        // nor inside the declared header.
+        return None;
+    };
+    let red_shift = mask_shift(red_mask)?;
+    let green_shift = mask_shift(green_mask)?;
+    let blue_shift = mask_shift(blue_mask)?;
+    // A present-but-zero alpha mask (common for V5) means "unused":
+    // treat the channel as opaque instead of rejecting the DIB.
+    let alpha_shift = match alpha_mask {
+        Some(0) | None => None,
+        Some(mask) => Some(mask_shift(mask)?),
+    };
+    if red_shift == green_shift
+        || red_shift == blue_shift
+        || green_shift == blue_shift
+        || alpha_shift
+            .is_some_and(|shift| shift == red_shift || shift == green_shift || shift == blue_shift)
+    {
+        return None;
+    }
+    let is_standard_bgra = red_mask == 0x00FF_0000
+        && green_mask == 0x0000_FF00
+        && blue_mask == 0x0000_00FF
+        && matches!(alpha_mask, None | Some(0) | Some(0xFF00_0000));
+    if is_standard_bgra {
+        return dib_to_png(width, height, top_down, bytes.get(pixels_offset..)?);
+    }
+    // Generic repack: extract each channel through its mask and emit
+    // BGRA bytes for `dib_to_png`.
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    let pixel_bytes = bytes.get(pixels_offset..pixels_offset.checked_add(expected)?)?;
+    let mut bgra = Vec::with_capacity(expected);
+    for chunk in pixel_bytes.as_chunks::<4>().0 {
+        let pixel = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let extract =
+            |mask: u32, shift: u32| -> u8 { u8::try_from((pixel & mask) >> shift).unwrap_or(0) };
+        bgra.push(extract(blue_mask, blue_shift));
+        bgra.push(extract(green_mask, green_shift));
+        bgra.push(extract(red_mask, red_shift));
+        bgra.push(match alpha_shift {
+            Some(shift) => extract(alpha_mask.unwrap_or(0), shift),
+            None => 0xFF,
+        });
+    }
+    dib_to_png(width, height, top_down, &bgra)
 }
 
 /// Pure `text/uri-list` codecs for the Linux clipboard path: `linux_impl`
@@ -987,8 +1142,9 @@ mod windows_impl {
         unsafe { RegisterClipboardFormatW(format_name.as_ptr()) }
     }
 
-    /// Reads a clipboard image as PNG bytes: a 32bpp `BI_RGB` `CF_DIB`
-    /// converted first, then a directly published `PNG` format.
+    /// Reads a clipboard image as PNG bytes: a 32bpp `BI_RGB` or
+    /// `BI_BITFIELDS` `CF_DIB` converted first, then a directly
+    /// published `PNG` format.
     pub(super) fn read_clipboard_image_png() -> Option<Vec<u8>> {
         let png_format = png_format();
         let _guard = open_clipboard()?;
@@ -1015,26 +1171,12 @@ mod windows_impl {
         None
     }
 
-    /// Parses a `BITMAPINFOHEADER` plus 32bpp pixels into PNG bytes.
+    /// Parses a `BITMAPINFOHEADER`-family header plus 32bpp pixels
+    /// into PNG bytes. The pure parser lives at `crate::clipboard`
+    /// level (shared with the cross-platform tests); this wrapper
+    /// keeps the Windows reader's entry point.
     fn dib_bytes_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
-        if bytes.len() < 40 {
-            return None;
-        }
-        let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-        if header_size < 40 || header_size > bytes.len() {
-            return None;
-        }
-        let width_raw = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        let height_raw = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        let bit_count = u16::from_le_bytes([bytes[14], bytes[15]]);
-        let compression = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        if width_raw <= 0 || height_raw == 0 || bit_count != 32 || compression != 0 {
-            return None;
-        }
-        let width = u32::try_from(width_raw).ok()?;
-        let height = u32::try_from(height_raw.checked_abs()?).ok()?;
-        let top_down = height_raw < 0;
-        crate::clipboard::dib_to_png(width, height, top_down, &bytes[header_size..])
+        crate::clipboard::dib_bytes_to_png(bytes)
     }
 
     /// Publishes a `CF_HDROP` file list.
@@ -1095,7 +1237,7 @@ mod tests {
         build_text_uri_list, fold_sequence_hash, parse_clipboard_targets, parse_text_uri_list,
         sequence_fingerprint,
     };
-    use super::{build_hdrop, dib_to_png, parse_hdrop};
+    use super::{build_hdrop, dib_bytes_to_png, dib_to_png, parse_hdrop};
 
     #[test]
     fn hdrop_round_trip_including_unicode() {
@@ -1231,6 +1373,223 @@ mod tests {
         assert!(rgba_to_dib(2, 2, &[0; 8]).is_none());
         assert!(png_to_dib(b"not a png").is_none());
         assert!(png_to_dib(&[]).is_none());
+    }
+
+    /// Builds a zero-filled DIB of `pixel_offset` bytes (header plus
+    /// any mask space) with the standard 32bpp header fields set for
+    /// `width` x `height` (signed, so negative height is top-down),
+    /// followed by `pixels` as little-endian `u32` values in file
+    /// order. Tests write any masks into the reserved bytes.
+    fn build_dib(
+        header_size: u32,
+        pixel_offset: usize,
+        width: i32,
+        height: i32,
+        compression: u32,
+        pixels: &[u32],
+    ) -> Vec<u8> {
+        let mut dib = vec![0u8; pixel_offset];
+        dib[0..4].copy_from_slice(&header_size.to_le_bytes());
+        dib[4..8].copy_from_slice(&width.to_le_bytes());
+        dib[8..12].copy_from_slice(&height.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&compression.to_le_bytes());
+        dib[20..24].copy_from_slice(
+            &u32::try_from(pixels.len() * 4)
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        for pixel in pixels {
+            dib.extend_from_slice(&pixel.to_le_bytes());
+        }
+        dib
+    }
+
+    fn write_mask(dib: &mut [u8], offset: usize, mask: u32) {
+        dib[offset..offset + 4].copy_from_slice(&mask.to_le_bytes());
+    }
+
+    fn png_rgba(png: &[u8]) -> Vec<u8> {
+        image::load_from_memory(png)
+            .expect("decodable PNG")
+            .to_rgba8()
+            .into_raw()
+    }
+
+    // Pixel `u32` values packed with the standard masks
+    // (R 0x00FF0000, G 0x0000FF00, B 0x000000FF, A 0xFF000000):
+    // red, green, blue, white fully opaque.
+    const STD_RED: u32 = 0xFFFF_0000;
+    const STD_GREEN: u32 = 0xFF00_FF00;
+    const STD_BLUE: u32 = 0xFF00_00FF;
+    const OPAQUE_WHITE: u32 = 0xFFFF_FFFF;
+    // Top-down RGBA of the 2x2 image red/green over blue/white.
+    const RGBA_2X2: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+
+    #[test]
+    fn dib_bytes_to_png_bi_rgb_round_trips() {
+        use super::rgba_to_dib;
+        let dib = rgba_to_dib(2, 2, &RGBA_2X2).expect("dib");
+        let png = dib_bytes_to_png(&dib).expect("png from BI_RGB dib");
+        assert_eq!(png_rgba(&png), RGBA_2X2);
+    }
+
+    #[test]
+    fn dib_bytes_to_png_bitfields_standard_masks_bottom_up() {
+        // 40-byte header: the three masks follow it, pixels at 52,
+        // bottom row (blue, white) first.
+        let mut dib = build_dib(
+            40,
+            52,
+            2,
+            2,
+            3,
+            &[STD_BLUE, OPAQUE_WHITE, STD_RED, STD_GREEN],
+        );
+        write_mask(&mut dib, 40, 0x00FF_0000);
+        write_mask(&mut dib, 44, 0x0000_FF00);
+        write_mask(&mut dib, 48, 0x0000_00FF);
+        let png = dib_bytes_to_png(&dib).expect("png from bitfields dib");
+        assert_eq!(png_rgba(&png), RGBA_2X2);
+    }
+
+    #[test]
+    fn dib_bytes_to_png_bitfields_top_down() {
+        let mut dib = build_dib(
+            40,
+            52,
+            2,
+            -2,
+            3,
+            &[STD_RED, STD_GREEN, STD_BLUE, OPAQUE_WHITE],
+        );
+        write_mask(&mut dib, 40, 0x00FF_0000);
+        write_mask(&mut dib, 44, 0x0000_FF00);
+        write_mask(&mut dib, 48, 0x0000_00FF);
+        let png = dib_bytes_to_png(&dib).expect("png from top-down bitfields dib");
+        assert_eq!(png_rgba(&png), RGBA_2X2);
+    }
+
+    #[test]
+    fn dib_bytes_to_png_bitfields_reversed_masks_swap_r_and_b() {
+        // R mask in the low byte and B mask in the third byte: pixels
+        // are packed accordingly (RGBA order in memory), so the
+        // decoder must swap R/B back. No alpha mask (40-byte header):
+        // alpha is implied opaque.
+        // Packed values: blue 0xFFFF0000, white, red 0xFF0000FF, green.
+        let mut dib = build_dib(
+            40,
+            52,
+            2,
+            2,
+            3,
+            &[0xFFFF_0000, OPAQUE_WHITE, 0xFF00_00FF, STD_GREEN],
+        );
+        write_mask(&mut dib, 40, 0x0000_00FF);
+        write_mask(&mut dib, 44, 0x0000_FF00);
+        write_mask(&mut dib, 48, 0x00FF_0000);
+        let png = dib_bytes_to_png(&dib).expect("png from reversed-mask dib");
+        assert_eq!(png_rgba(&png), RGBA_2X2);
+    }
+
+    #[test]
+    fn dib_bytes_to_png_bitfields_v5_header_with_alpha_mask() {
+        // BITMAPV5HEADER (124 bytes): masks inside the header at
+        // 40/44/48 plus alpha at 52, pixels at 124. Reversed R/B masks
+        // with a half-transparent red pixel prove the alpha channel
+        // is extracted through its mask, not passed through.
+        let mut dib = build_dib(
+            124,
+            124,
+            2,
+            2,
+            3,
+            &[0xFFFF_0000, OPAQUE_WHITE, 0x8000_00FF, STD_GREEN],
+        );
+        write_mask(&mut dib, 40, 0x0000_00FF);
+        write_mask(&mut dib, 44, 0x0000_FF00);
+        write_mask(&mut dib, 48, 0x00FF_0000);
+        write_mask(&mut dib, 52, 0xFF00_0000);
+        let png = dib_bytes_to_png(&dib).expect("png from V5 dib");
+        assert_eq!(
+            png_rgba(&png),
+            [
+                255, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn dib_bytes_to_png_rejects_rle_truncated_and_bad_masks() {
+        // Compression 1 (BI_RLE8) is never accepted, even at 32bpp.
+        let rle = build_dib(
+            40,
+            40,
+            2,
+            2,
+            1,
+            &[STD_BLUE, OPAQUE_WHITE, STD_RED, STD_GREEN],
+        );
+        assert!(dib_bytes_to_png(&rle).is_none());
+
+        // Truncated pixel array: only half the pixels present.
+        let mut truncated = build_dib(40, 52, 2, 2, 3, &[STD_BLUE, OPAQUE_WHITE]);
+        write_mask(&mut truncated, 40, 0x00FF_0000);
+        write_mask(&mut truncated, 44, 0x0000_FF00);
+        write_mask(&mut truncated, 48, 0x0000_00FF);
+        assert!(dib_bytes_to_png(&truncated).is_none());
+
+        // Truncated masks: a 40-byte-header bitfields DIB cut at 44
+        // bytes cannot even hold its three masks.
+        let mut short_masks = build_dib(40, 52, 2, 2, 3, &[STD_RED]);
+        write_mask(&mut short_masks, 40, 0x00FF_0000);
+        short_masks.truncate(44);
+        assert!(dib_bytes_to_png(&short_masks).is_none());
+
+        // Zero and non-8-bit masks are rejected.
+        let mut zero_mask = build_dib(
+            40,
+            52,
+            2,
+            2,
+            3,
+            &[STD_RED, STD_GREEN, STD_BLUE, OPAQUE_WHITE],
+        );
+        write_mask(&mut zero_mask, 40, 0);
+        write_mask(&mut zero_mask, 44, 0x0000_FF00);
+        write_mask(&mut zero_mask, 48, 0x0000_00FF);
+        assert!(dib_bytes_to_png(&zero_mask).is_none());
+
+        let mut wide_mask = build_dib(
+            40,
+            52,
+            2,
+            2,
+            3,
+            &[STD_RED, STD_GREEN, STD_BLUE, OPAQUE_WHITE],
+        );
+        write_mask(&mut wide_mask, 40, 0x00FF_FF00);
+        write_mask(&mut wide_mask, 44, 0x0000_FF00);
+        write_mask(&mut wide_mask, 48, 0x0000_00FF);
+        assert!(dib_bytes_to_png(&wide_mask).is_none());
+
+        // bpp other than 32 is rejected even for bitfields.
+        let mut bpp24 = build_dib(
+            40,
+            52,
+            2,
+            2,
+            3,
+            &[STD_RED, STD_GREEN, STD_BLUE, OPAQUE_WHITE],
+        );
+        write_mask(&mut bpp24, 40, 0x00FF_0000);
+        write_mask(&mut bpp24, 44, 0x0000_FF00);
+        write_mask(&mut bpp24, 48, 0x0000_00FF);
+        bpp24[14..16].copy_from_slice(&24u16.to_le_bytes());
+        assert!(dib_bytes_to_png(&bpp24).is_none());
     }
 
     #[test]

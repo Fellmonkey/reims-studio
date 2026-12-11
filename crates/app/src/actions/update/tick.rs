@@ -198,8 +198,6 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
             }
             unchanged
         };
-        #[cfg(not(windows))]
-        let sequence_unchanged = false;
         // Windows rounds start on the tick a changed sequence is first
         // probed; elsewhere the round keeps a one-second wall cadence
         // at either tick rate (`periodic / 2` ticks: 4 at the fast
