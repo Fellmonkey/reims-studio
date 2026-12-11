@@ -2041,6 +2041,7 @@ fn every_message() -> Vec<Message> {
             result: Err(String::from("x")),
         },
         Message::ToggleVmImages(String::from("other")),
+        Message::ToggleVmSettings(String::from("other")),
         Message::VmImagesLoaded {
             name: String::from("other"),
             result: Err(String::from("x")),
@@ -2379,6 +2380,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::VmListCancelSnapshotConfirm
         | Message::VmSnapshotsLoaded { .. }
         | Message::ToggleVmImages(_)
+        | Message::ToggleVmSettings(_)
         | Message::VmImagesLoaded { .. }
         | Message::ToggleVmOverflow(_) => Domain::Vms,
     }

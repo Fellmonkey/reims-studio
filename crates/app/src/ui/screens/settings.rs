@@ -1,4 +1,7 @@
 //! Settings screen: appearance, host health, engine summary, ports and upkeep.
+//! Per-VM settings (sizing/devices, display, clipboard, keymap) live on the
+//! active VM's card on the Machines page; the renderers stay here and are
+//! reused from `screens::vms`.
 //!
 //! Engine browsing moved to its own page and the Doctor card is explicit: it
 //! shows when the background check last ran, what it found and one primary
@@ -44,10 +47,6 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 (12.0, host_checks(studio, theme)),
                 (8.0, host_tuning(studio, theme)),
                 (9.0, ports(studio, theme)),
-                (11.0, display_card(studio, theme)),
-                (10.0, clipboard_card(studio, theme)),
-                (13.0, vm_card(studio, theme)),
-                (14.0, keymap_card(studio, theme)),
                 (4.0, maintenance(studio, theme)),
             ],
         ),]
@@ -886,7 +885,7 @@ const ALL_TARGETS: [(ModTarget, &str); 5] = [
 /// Keyboard shortcuts: the VM's per-modifier keymap for chords sent to
 /// the guest (CLI `key` and the guest-setup typer). A preset sets every
 /// row; touching one row flips the preset label to Custom.
-fn keymap_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+pub(crate) fn keymap_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     let keymap = shown_keymap(studio);
     t::card_headed(
@@ -1006,7 +1005,7 @@ fn ports<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 /// the read-only list of additional shared folders from `vm.toml`
 /// (edited there, like other VM settings). The clipboard policy has its
 /// own card beside this one ([`clipboard_card`]).
-fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+pub(crate) fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     let shared_lines = studio.vm_config.as_ref().map_or_else(
         || tr.tr("settings-shared-default"),
@@ -1132,7 +1131,7 @@ fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 /// retunes the running bridge) through the savers in `form.rs`; the
 /// wizard mirrors the master switch and kind toggles (see
 /// `setup::configure`), the direction tabs live here.
-fn clipboard_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+pub(crate) fn clipboard_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     let policy = studio.form.clipboard;
     t::card_headed(
@@ -1207,7 +1206,7 @@ fn clipboard_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 /// into `vm.toml` at once (the savers in `form.rs`) and applies at the
 /// next start, where the stale-registration check re-registers what
 /// changed; until a VM exists the same form values ride creation.
-fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+pub(crate) fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     let mut resolution_select =
         shadcn_iced::select::select(Some(studio.form.resolution.clone()), |value| {

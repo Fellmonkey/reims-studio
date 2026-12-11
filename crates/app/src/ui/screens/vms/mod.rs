@@ -1,6 +1,7 @@
 //! Machines page: every VM folder under `vms/` as a card — the active VM
 //! first — with its status, read-only specs, warnings, primary action,
-//! overflow menu and a lazily expanding Images section.
+//! overflow menu, a lazily expanding Images section and — on the active
+//! card only — the VM settings section moved here from Settings.
 //!
 //! Non-active entries act through the parameterized `VmList*` messages;
 //! the active entry acts through the dashboard's own messages plus a
@@ -497,9 +498,21 @@ fn card<'a>(studio: &'a Studio, theme: &'a Theme, entry: &'a VmEntry) -> Ui<'a> 
             tr.tr("action-open-dashboard"),
             Message::Stage(crate::Page::Dashboard),
         ));
+        let settings_open = studio.vms.settings_expanded.contains(&entry.name);
+        secondary.push(t::secondary(
+            format!(
+                "{} {}",
+                tr.tr("vms-settings"),
+                if settings_open { "▾" } else { "▸" }
+            ),
+            Message::ToggleVmSettings(entry.name.clone()),
+        ));
     }
     secondary.push(overflow_menu(studio, entry, actions));
     body.push(widgets::action_bar(rtl, vec![primary], secondary));
+    if entry.is_active && studio.vms.settings_expanded.contains(&entry.name) {
+        body.push(vm_settings_section(studio, theme));
+    }
     if expanded {
         body.push(images_section(studio, theme, entry, actions));
     }
@@ -583,6 +596,23 @@ fn overflow_menu<'a>(studio: &'a Studio, entry: &'a VmEntry, actions: VmCardActi
         open,
         Message::ToggleVmOverflow(entry.name.clone()),
     )
+}
+
+/// The active VM's settings section: the per-VM cards that used to live
+/// on the Settings page (sizing/devices, display, clipboard, keymap),
+/// rendered by the same components from `screens::settings`. Only the
+/// active card shows it — the controls edit the loaded VM's form values.
+fn vm_settings_section<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    column![
+        t::muted(theme, tr.tr("vms-settings")),
+        super::settings::vm_card(studio, theme),
+        super::settings::display_card(studio, theme),
+        super::settings::clipboard_card(studio, theme),
+        super::settings::keymap_card(studio, theme),
+    ]
+    .spacing(tokens::GAP_MD)
+    ._boxed()
 }
 
 /// One Images-section row: label over a size (or the missing word), with

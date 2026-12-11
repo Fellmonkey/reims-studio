@@ -35,6 +35,11 @@ All notable changes to Reims Studio are recorded here. The format follows
   JSON, and `--vm=<name>` targets the per-VM CLI commands
   (status/start/stop/restart/delete, snapshots, compact) instead of the
   default VM.
+- VM-specific settings moved from Settings to the Machines tab: the active
+  VM's card now expands a "VM settings" section with the sizing/devices,
+  display, clipboard and keymap cards that used to live on the Settings
+  page. Settings keeps only app-global sections (appearance, engine
+  summary, Doctor, host tuning, ports, shell, maintenance).
 - Windows IME bridge (Settings → Display, off by default, Windows hosts
   only): text composed with a Windows IME — CJK input methods, the
   emoji panel, voice dictation — normally arrives at the QEMU window
@@ -75,7 +80,11 @@ All notable changes to Reims Studio are recorded here. The format follows
   toggles fullscreen while the guest window is focused; on Linux the
   X11 window path supports the toggle but no global hotkey is
   registered yet, and native Wayland sessions cannot manipulate the
-  guest window at all.
+  guest window at all. On Windows, Esc pressed while the fullscreen
+  guest window is focused exits fullscreen (the Esc keydown is
+  swallowed, never sent to the guest; Esc aimed at any other window
+  is untouched), so a fullscreen guest on the only monitor can always
+  be left without the tray, the hotkey, or the CLI — no opt-in needed.
 
 - Clipboard sync policies with a longpoll transport: each VM gains a
   stored `[clipboard]` policy in `vm.toml` (master switch, direction —
@@ -202,6 +211,9 @@ All notable changes to Reims Studio are recorded here. The format follows
   suspended, a grey ring when stopped) with a matching
   `Reims Studio — {state}` tooltip, and the tray menu gains a
   Screenshot item that copies the guest screen to the host clipboard.
+  The menu is reordered (safe items first, the state-changing
+  Suspend/Restart/Stop group below, Quit last) and gains an explicit
+  graceful Stop item.
 - True hide to tray on window close: closing the window now hides it
   (`ShowWindow(SW_HIDE)` on Windows; minimize plus skip-taskbar on
   Linux/X11) instead of only minimizing, falling back to minimize

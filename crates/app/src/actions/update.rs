@@ -257,6 +257,7 @@ fn domain(message: &Message) -> Domain {
         | Message::VmListCancelSnapshotConfirm
         | Message::VmSnapshotsLoaded { .. }
         | Message::ToggleVmImages(_)
+        | Message::ToggleVmSettings(_)
         | Message::VmImagesLoaded { .. }
         | Message::ToggleVmOverflow(_) => Domain::Vms,
         Message::BridgeExited(_)

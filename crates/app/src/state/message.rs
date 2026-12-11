@@ -317,6 +317,8 @@ pub(crate) enum Message {
     /// Expand or collapse one card's Images section; expanding lazily
     /// loads its disk info and snapshot list.
     ToggleVmImages(String),
+    /// Expand or collapse one card's VM settings section (active VM only).
+    ToggleVmSettings(String),
     /// Result of loading one VM's `qemu-img info`.
     VmImagesLoaded {
         /// Folder name the info belongs to.

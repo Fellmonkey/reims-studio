@@ -345,6 +345,8 @@ pub(crate) struct VmManagerUiState {
     pub(crate) list: Load<Vec<crate::vm_inventory::VmEntry>>,
     /// Cards whose Images section is expanded.
     pub(crate) expanded: std::collections::BTreeSet<String>,
+    /// Cards whose VM settings section is expanded (active VM only).
+    pub(crate) settings_expanded: std::collections::BTreeSet<String>,
     /// The operation running per VM name, while one is in flight.
     pub(crate) busy: std::collections::BTreeMap<String, VmOpKind>,
     /// Compaction progress (permille) per VM name.
@@ -368,6 +370,7 @@ impl Default for VmManagerUiState {
         Self {
             list: Load::Idle,
             expanded: std::collections::BTreeSet::new(),
+            settings_expanded: std::collections::BTreeSet::new(),
             busy: std::collections::BTreeMap::new(),
             progress: std::collections::BTreeMap::new(),
             confirm_delete: None,

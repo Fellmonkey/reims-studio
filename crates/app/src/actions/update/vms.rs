@@ -305,6 +305,12 @@ pub(super) fn on_vms(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ToggleVmImages(name) => toggle_images(studio, name),
+        Message::ToggleVmSettings(name) => {
+            if !studio.vms.settings_expanded.remove(&name) {
+                studio.vms.settings_expanded.insert(name);
+            }
+            Task::none()
+        }
         Message::VmImagesLoaded { name, result } => on_images_loaded(studio, name, result),
         Message::ToggleVmOverflow(name) => {
             studio.vms.overflow = if studio.vms.overflow.as_deref() == Some(name.as_str()) {
@@ -334,6 +340,10 @@ fn on_vms_scanned(studio: &mut Studio, result: Result<Vec<VmEntry>, String>) -> 
     let present: std::collections::BTreeSet<String> =
         entries.iter().map(|entry| entry.name.clone()).collect();
     studio.vms.expanded.retain(|name| present.contains(name));
+    studio
+        .vms
+        .settings_expanded
+        .retain(|name| present.contains(name));
     studio.vms.images.retain(|name, _| present.contains(name));
     studio
         .vms
@@ -1016,5 +1026,16 @@ mod tests {
             Message::ToggleVmImages(String::from("other-vm")),
         );
         assert!(!studio.vms.expanded.contains("other-vm"));
+    }
+
+    #[test]
+    fn toggle_vm_settings_expands_once_and_collapses() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = studio_with_two_vms(directory.path());
+        let active = studio.vm_name.clone();
+        let _ = crate::update(&mut studio, Message::ToggleVmSettings(active.clone()));
+        assert!(studio.vms.settings_expanded.contains(&active));
+        let _ = crate::update(&mut studio, Message::ToggleVmSettings(active.clone()));
+        assert!(!studio.vms.settings_expanded.contains(&active));
     }
 }

@@ -8,14 +8,18 @@
 //! `Alt+F4`, `Ctrl+Alt+Delete` and `Win+L` are rejected.
 //!
 //! Registration is Windows-only (`RegisterHotKey` on a message-only
-//! window owned by a dedicated service thread — the Go host's low-level
-//! keyboard hook deliberately is *not* ported). The service exists only
+//! window owned by a dedicated service thread). The service exists only
 //! while the caller asks for it: [`FullscreenHotkeyService::set_active`]
 //! registers the chord, [`FullscreenHotkeyService::set_inactive`]
 //! unregisters, and dropping the service shuts the thread down. Events
 //! ([`HotkeyEvent::Pressed`], [`HotkeyEvent::RegisterFailed`]) are drained
-//! by the caller. Off Windows the same API is an honest no-op stub: it
-//! never fires and never fails.
+//! by the caller. While the caller reports an applied fullscreen guest
+//! ([`FullscreenHotkeyService::set_fullscreen_active`]), the same thread
+//! also owns a temporary low-level keyboard hook that turns an Esc
+//! keydown aimed at the guest window into
+//! [`HotkeyEvent::FullscreenEsc`] and suppresses it — the anti-trap exit
+//! for a fullscreen guest covering the only monitor. Off Windows the
+//! same API is an honest no-op stub: it never fires and never fails.
 
 /// The default fullscreen chord.
 pub const DEFAULT_FULLSCREEN_HOTKEY: &str = "Ctrl+Shift+F";
@@ -69,6 +73,11 @@ pub enum HotkeyEvent {
     /// the service window could not be created). Sent once per
     /// activation attempt, never per tick.
     RegisterFailed,
+    /// Esc went down while fullscreen was reported active and the
+    /// foreground window belonged to the guest pid: the keydown was
+    /// suppressed (never sent to the guest) and the app should exit
+    /// fullscreen. Auto-repeat of a held Esc does not re-fire this.
+    FullscreenEsc,
 }
 
 /// Named non-modifier keys: upper-case token -> `(vk, canonical name)`.
@@ -165,6 +174,30 @@ pub fn parse_hotkey_chord(raw: &str) -> Result<HotkeyChord, String> {
     Ok(chord)
 }
 
+/// What the fullscreen Esc hook should do with one Esc keydown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscDecision {
+    /// Let the keydown through untouched (no event).
+    Pass,
+    /// Suppress the keydown (the hook returns 1) and emit
+    /// [`HotkeyEvent::FullscreenEsc`].
+    SuppressAndExit,
+}
+
+/// Pure gate for the Esc-to-exit hook: suppress Esc (and emit
+/// [`HotkeyEvent::FullscreenEsc`]) only while fullscreen is reported
+/// active *and* the foreground window's pid is the guest's. Every other
+/// combination — inactive, no target set (`target_pid == 0`), or focus
+/// elsewhere — lets Esc pass exactly as if no hook existed. Pure so the
+/// gate is testable without a desktop.
+pub(crate) fn esc_decision(active: bool, foreground_pid: u32, target_pid: u32) -> EscDecision {
+    if active && crate::ime_hook::foreground_match(target_pid, foreground_pid) {
+        EscDecision::SuppressAndExit
+    } else {
+        EscDecision::Pass
+    }
+}
+
 /// One non-modifier token -> `(vk, canonical name)`: a letter or digit,
 /// `F1`–`F12`, or a named key from [`NAMED_KEYS`].
 fn parse_key_token(token: &str) -> Option<(u32, String)> {
@@ -216,6 +249,8 @@ mod stub_impl {
 
         pub(super) fn set_inactive(&self) {}
 
+        pub(super) fn set_fullscreen_active(&self, _active: bool, _target_pid: u32) {}
+
         pub(super) fn poll_events(&self) -> Vec<HotkeyEvent> {
             Vec::new()
         }
@@ -255,6 +290,22 @@ impl FullscreenHotkeyService {
     /// Unregisters the chord, if any.
     pub fn set_inactive(&self) {
         self.inner.set_inactive();
+    }
+
+    /// Reports whether the guest window is currently in verified
+    /// fullscreen, together with the guest (QEMU) pid (`0` = unknown).
+    ///
+    /// The caller invokes this every tick; it is idempotent — the
+    /// low-level Esc hook is installed on the false→true edge and
+    /// removed on the true→false edge (on the service thread, the same
+    /// one owning `RegisterHotKey`), never per tick. While active, an
+    /// Esc keydown whose foreground window belongs to `target_pid` is
+    /// suppressed and reported as [`HotkeyEvent::FullscreenEsc`]; every
+    /// other Esc passes through untouched. `target_pid` is re-synced on
+    /// every call, so a pid change mid-fullscreen needs no reinstall.
+    /// Off Windows this is a no-op.
+    pub fn set_fullscreen_active(&self, active: bool, target_pid: u32) {
+        self.inner.set_fullscreen_active(active, target_pid);
     }
 
     /// Drains the events queued since the last poll, oldest first.
@@ -395,6 +446,25 @@ mod tests {
         // and inactive drops cleanly either way.
         let service = super::FullscreenHotkeyService::new().expect("service starts");
         service.set_inactive();
+        service.set_fullscreen_active(true, 0);
+        service.set_fullscreen_active(true, 0);
+        service.set_fullscreen_active(false, 0);
         assert!(service.poll_events().is_empty());
+    }
+
+    #[test]
+    fn esc_decision_requires_active_fullscreen_and_the_guest_foreground() {
+        use super::{EscDecision, esc_decision};
+        // Active, guest (pid 42) in the foreground: suppress + exit.
+        assert_eq!(esc_decision(true, 42, 42), EscDecision::SuppressAndExit);
+        // Active, but another window (or no window) is foreground: pass.
+        assert_eq!(esc_decision(true, 43, 42), EscDecision::Pass);
+        assert_eq!(esc_decision(true, 0, 42), EscDecision::Pass);
+        // Inactive: pass even when the guest is foreground.
+        assert_eq!(esc_decision(false, 42, 42), EscDecision::Pass);
+        // No target set (pid 0): never suppresses, not even pid 0 itself.
+        assert_eq!(esc_decision(true, 0, 0), EscDecision::Pass);
+        assert_eq!(esc_decision(true, 42, 0), EscDecision::Pass);
+        assert_eq!(esc_decision(false, 0, 0), EscDecision::Pass);
     }
 }

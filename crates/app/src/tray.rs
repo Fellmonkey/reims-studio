@@ -1,5 +1,6 @@
-//! System tray: a small, important-only menu (open, the one VM lifecycle
-//! action that matters right now, screenshot, quit), plus a status dot
+//! System tray: a small, important-only menu (open, screenshot,
+//! fullscreen, the one VM lifecycle action that matters right now,
+//! restart, stop, quit), plus a status dot
 //! composited onto the tray icon's bottom-right corner ([`TrayVmStatus`]:
 //! green running, orange suspended/busy, grey ring stopped).
 //!
@@ -32,8 +33,8 @@ use std::sync::OnceLock;
 use crate::{Message, Studio};
 
 /// Which VM lifecycle command a tray item drives: the one action that
-/// matters for the current VM state, or the always-present Restart and
-/// Fullscreen items.
+/// matters for the current VM state, or one of the always-present
+/// Restart, Fullscreen, Screenshot and Stop items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrayVmKind {
     /// The state-dependent primary action (Start/Stop/Suspend/Resume).
@@ -44,6 +45,8 @@ pub(crate) enum TrayVmKind {
     Fullscreen,
     /// Copy a guest screenshot to the host clipboard.
     Screenshot,
+    /// Stop the running VM gracefully (never the force-stop path).
+    Stop,
 }
 
 /// The VM state shown by the tray icon's status dot and tooltip.
@@ -149,7 +152,7 @@ pub(crate) fn close_action(
 #[derive(Debug, Clone)]
 #[allow(
     clippy::large_enum_variant,
-    reason = "the menu holds five items; the VM message payload is the point"
+    reason = "the menu holds eight items; the VM message payload is the point"
 )]
 pub(crate) enum TrayItem {
     /// Show/focus the launcher window.
@@ -158,7 +161,8 @@ pub(crate) enum TrayItem {
         label: String,
     },
     /// A VM lifecycle action: the primary one for the current VM state,
-    /// plus Restart while the VM runs.
+    /// plus the always-present Screenshot, Fullscreen, Restart and Stop
+    /// items (enabled only while their state allows them).
     VmAction {
         /// Which VM command this item drives.
         kind: TrayVmKind,
@@ -199,8 +203,30 @@ pub(crate) enum TrayEvent {
 /// engine advertises `vm-suspend`) or Stop, and a stopped VM offers
 /// Start. Any suspend/resume migration in flight (`suspend_busy`)
 /// disables the action.
+///
+/// Order, top to bottom: the safe items first (Open, Screenshot,
+/// Fullscreen), then the state-changing group (the primary action,
+/// Restart, Stop) — suspend/restart/stop sit together at the bottom,
+/// away from the items a casual click is most likely to hit — and Quit
+/// last, behind a separator.
 pub(crate) fn tray_menu_model(studio: &Studio) -> Vec<TrayItem> {
     let tr = &studio.locale;
+    // Screenshot needs a running VM with no lifecycle work or capture
+    // already in flight.
+    let screenshot_action = TrayItem::VmAction {
+        kind: TrayVmKind::Screenshot,
+        label: tr.tr("tray-screenshot"),
+        enabled: screenshot_enabled(studio),
+        message: Message::TrayScreenshot,
+    };
+    // Fullscreen needs a running VM (the tick applies it to the guest
+    // window once discovered).
+    let fullscreen_action = TrayItem::VmAction {
+        kind: TrayVmKind::Fullscreen,
+        label: tr.tr("act-fullscreen-vm"),
+        enabled: studio.vm.launched,
+        message: Message::ToggleFullscreen,
+    };
     let primary = TrayVmKind::Primary;
     let vm_action = if studio.suspend.info.is_some() {
         TrayItem::VmAction {
@@ -233,8 +259,7 @@ pub(crate) fn tray_menu_model(studio: &Studio) -> Vec<TrayItem> {
             message: Message::StartVm,
         }
     };
-    // Restart sits between the primary action and the separator; it needs
-    // a running VM and no lifecycle work already in flight.
+    // Restart needs a running VM and no lifecycle work already in flight.
     let lifecycle_busy = studio.suspend.busy
         || studio.vm.deleting
         || studio.pending_action.as_ref().is_some_and(|job| {
@@ -249,35 +274,38 @@ pub(crate) fn tray_menu_model(studio: &Studio) -> Vec<TrayItem> {
         enabled: studio.vm.launched && !lifecycle_busy,
         message: Message::RestartVm,
     };
-    // Fullscreen sits beside Restart; it needs a running VM (the tick
-    // applies it to the guest window once discovered).
-    let fullscreen_action = TrayItem::VmAction {
-        kind: TrayVmKind::Fullscreen,
-        label: tr.tr("act-fullscreen-vm"),
-        enabled: studio.vm.launched,
-        message: Message::ToggleFullscreen,
+    // Stop closes the state-changing group: an explicit graceful stop
+    // (the plain `StopVm` path, never force-stop — that stays behind the
+    // dashboard confirmation and the CLI) for a launched VM whose tray
+    // status is not Busy, the same busy definition Screenshot uses.
+    let stop_action = TrayItem::VmAction {
+        kind: TrayVmKind::Stop,
+        label: tr.tr("act-stop-vm"),
+        enabled: studio.vm.launched && vm_tray_status(studio) != TrayVmStatus::Busy,
+        message: Message::StopVm,
     };
-    // Screenshot sits beside Fullscreen; it needs a running VM with no
-    // lifecycle work or capture already in flight.
-    let screenshot_action = TrayItem::VmAction {
-        kind: TrayVmKind::Screenshot,
-        label: tr.tr("tray-screenshot"),
-        enabled: screenshot_enabled(studio),
-        message: Message::TrayScreenshot,
-    };
-    vec![
+    // The explicit Stop item is omitted when the primary action already
+    // IS Stop (a running VM whose engine cannot suspend): two identical
+    // "Stop VM" entries would sit back to back in the menu.
+    let primary_is_stop =
+        studio.vm.launched && studio.suspend.info.is_none() && !studio.suspend.supported;
+    let mut items = vec![
         TrayItem::Open {
             label: tr.tr("tray-open"),
         },
+        screenshot_action,
+        fullscreen_action,
         vm_action,
         restart_action,
-        fullscreen_action,
-        screenshot_action,
-        TrayItem::Separator,
-        TrayItem::Quit {
-            label: tr.tr("tray-quit"),
-        },
-    ]
+    ];
+    if !primary_is_stop {
+        items.push(stop_action);
+    }
+    items.push(TrayItem::Separator);
+    items.push(TrayItem::Quit {
+        label: tr.tr("tray-quit"),
+    });
+    items
 }
 
 /// A stable text signature of a menu model: label plus enabled state per
@@ -302,6 +330,7 @@ pub(crate) fn tray_menu_signature(items: &[TrayItem]) -> String {
                     TrayVmKind::Restart => "restart:",
                     TrayVmKind::Fullscreen => "fullscreen:",
                     TrayVmKind::Screenshot => "screenshot:",
+                    TrayVmKind::Stop => "stop:",
                 });
                 signature.push_str(label);
                 signature.push_str(if *enabled { ":on\n" } else { ":off\n" });
@@ -684,6 +713,8 @@ mod platform {
     const ID_VM_FULLSCREEN: &str = "reims-tray-vm-fullscreen";
     /// Menu id of the Screenshot item.
     const ID_VM_SCREENSHOT: &str = "reims-tray-vm-screenshot";
+    /// Menu id of the Stop item.
+    const ID_VM_STOP: &str = "reims-tray-vm-stop";
     /// Menu id of the Quit item.
     const ID_QUIT: &str = "reims-tray-quit";
 
@@ -713,6 +744,7 @@ mod platform {
                         TrayVmKind::Restart => ID_VM_RESTART,
                         TrayVmKind::Fullscreen => ID_VM_FULLSCREEN,
                         TrayVmKind::Screenshot => ID_VM_SCREENSHOT,
+                        TrayVmKind::Stop => ID_VM_STOP,
                     };
                     menu.append(&muda::MenuItem::with_id(id, label, *enabled, None))
                 }
@@ -822,6 +854,8 @@ mod platform {
                 events.push(TrayEvent::VmAction(TrayVmKind::Fullscreen));
             } else if id == ID_VM_SCREENSHOT {
                 events.push(TrayEvent::VmAction(TrayVmKind::Screenshot));
+            } else if id == ID_VM_STOP {
+                events.push(TrayEvent::VmAction(TrayVmKind::Stop));
             } else if id == ID_QUIT {
                 events.push(TrayEvent::Quit);
             }
@@ -841,6 +875,32 @@ mod platform {
             }
         }
         events
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{
+            ID_OPEN, ID_QUIT, ID_VM, ID_VM_FULLSCREEN, ID_VM_RESTART, ID_VM_SCREENSHOT, ID_VM_STOP,
+        };
+
+        /// Every menu item owns a distinct id, so a click can never be
+        /// routed to the wrong item.
+        #[test]
+        fn menu_ids_are_unique() {
+            let mut ids = [
+                ID_OPEN,
+                ID_VM,
+                ID_VM_RESTART,
+                ID_VM_FULLSCREEN,
+                ID_VM_SCREENSHOT,
+                ID_VM_STOP,
+                ID_QUIT,
+            ]
+            .to_vec();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), 7, "menu ids must be unique: {ids:?}");
+        }
     }
 }
 
@@ -1221,87 +1281,131 @@ mod tests {
     use crate::tray::tray_render_signature;
     use crate::tray::vm_tray_status;
 
-    /// The single VM action of a model, with its label/enabled/message.
+    /// The primary VM action of a model, with its label/enabled/message.
     fn vm_action(items: &[TrayItem]) -> (String, bool, &Message) {
-        match items.get(1) {
+        match items.get(3) {
             Some(TrayItem::VmAction {
+                kind: TrayVmKind::Primary,
                 label,
                 enabled,
                 message,
-                ..
             }) => (label.clone(), *enabled, message),
-            other => panic!("expected a VM action at index 1, got {other:?}"),
+            other => panic!("expected a primary VM action at index 3, got {other:?}"),
         }
     }
 
-    /// The fixed frame around the VM actions: Open, primary action,
-    /// Restart, Fullscreen, Screenshot, separator, Quit.
+    /// The fixed frame around the VM actions: Open, Screenshot,
+    /// Fullscreen, primary action, Restart, Stop (omitted when the
+    /// primary action already is Stop), separator, Quit.
     fn assert_frame(items: &[TrayItem]) {
-        assert_eq!(items.len(), 7, "{items:?}");
+        assert!(items.len() == 7 || items.len() == 8, "{items:?}");
         assert!(matches!(items.first(), Some(TrayItem::Open { .. })));
+        assert!(matches!(
+            items.get(1),
+            Some(TrayItem::VmAction {
+                kind: TrayVmKind::Screenshot,
+                ..
+            })
+        ));
         assert!(matches!(
             items.get(2),
             Some(TrayItem::VmAction {
-                kind: TrayVmKind::Restart,
+                kind: TrayVmKind::Fullscreen,
                 ..
             })
         ));
         assert!(matches!(
             items.get(3),
             Some(TrayItem::VmAction {
-                kind: TrayVmKind::Fullscreen,
+                kind: TrayVmKind::Primary,
                 ..
             })
         ));
         assert!(matches!(
             items.get(4),
             Some(TrayItem::VmAction {
-                kind: TrayVmKind::Screenshot,
+                kind: TrayVmKind::Restart,
                 ..
             })
         ));
-        assert!(matches!(items.get(5), Some(TrayItem::Separator)));
-        assert!(matches!(items.get(6), Some(TrayItem::Quit { .. })));
+        if items.len() == 8 {
+            assert!(matches!(
+                items.get(5),
+                Some(TrayItem::VmAction {
+                    kind: TrayVmKind::Stop,
+                    ..
+                })
+            ));
+            assert!(matches!(items.get(6), Some(TrayItem::Separator)));
+            assert!(matches!(items.get(7), Some(TrayItem::Quit { .. })));
+        } else {
+            assert!(
+                !items.iter().any(|item| matches!(
+                    item,
+                    TrayItem::VmAction {
+                        kind: TrayVmKind::Stop,
+                        ..
+                    }
+                )),
+                "no explicit Stop item when the primary action already is Stop: {items:?}"
+            );
+            assert!(matches!(items.get(5), Some(TrayItem::Separator)));
+            assert!(matches!(items.get(6), Some(TrayItem::Quit { .. })));
+        }
     }
 
     /// The Restart item of a model, with its label and enabled state.
     fn restart_action(items: &[TrayItem]) -> (String, bool) {
-        match items.get(2) {
+        match items.get(4) {
             Some(TrayItem::VmAction {
                 kind: TrayVmKind::Restart,
                 label,
                 enabled,
                 ..
             }) => (label.clone(), *enabled),
-            other => panic!("expected a Restart action at index 2, got {other:?}"),
+            other => panic!("expected a Restart action at index 4, got {other:?}"),
         }
     }
 
     /// The Fullscreen item of a model, with its label, enabled state
     /// and message.
     fn fullscreen_action(items: &[TrayItem]) -> (String, bool, &Message) {
-        match items.get(3) {
+        match items.get(2) {
             Some(TrayItem::VmAction {
                 kind: TrayVmKind::Fullscreen,
                 label,
                 enabled,
                 message,
             }) => (label.clone(), *enabled, message),
-            other => panic!("expected a Fullscreen action at index 3, got {other:?}"),
+            other => panic!("expected a Fullscreen action at index 2, got {other:?}"),
         }
     }
 
     /// The Screenshot item of a model, with its label, enabled state
     /// and message.
     fn screenshot_action(items: &[TrayItem]) -> (String, bool, &Message) {
-        match items.get(4) {
+        match items.get(1) {
             Some(TrayItem::VmAction {
                 kind: TrayVmKind::Screenshot,
                 label,
                 enabled,
                 message,
             }) => (label.clone(), *enabled, message),
-            other => panic!("expected a Screenshot action at index 4, got {other:?}"),
+            other => panic!("expected a Screenshot action at index 1, got {other:?}"),
+        }
+    }
+
+    /// The Stop item of a model, with its label, enabled state and
+    /// message.
+    fn stop_action(items: &[TrayItem]) -> (String, bool, &Message) {
+        match items.get(5) {
+            Some(TrayItem::VmAction {
+                kind: TrayVmKind::Stop,
+                label,
+                enabled,
+                message,
+            }) => (label.clone(), *enabled, message),
+            other => panic!("expected a Stop action at index 5, got {other:?}"),
         }
     }
 
@@ -1327,6 +1431,11 @@ mod tests {
         assert_eq!(label, "Screenshot");
         assert!(!enabled);
         assert!(matches!(message, Message::TrayScreenshot));
+        // Stop needs a running VM too.
+        let (label, enabled, message) = stop_action(&items);
+        assert_eq!(label, "Stop VM");
+        assert!(!enabled);
+        assert!(matches!(message, Message::StopVm));
     }
 
     #[test]
@@ -1345,11 +1454,33 @@ mod tests {
         assert_eq!(label, "Screenshot");
         assert!(enabled);
         assert!(matches!(message, Message::TrayScreenshot));
+        // No suspend support in this fixture, so the primary action
+        // already is Stop and the explicit Stop item is omitted.
+        assert!(
+            !items.iter().any(|item| matches!(
+                item,
+                TrayItem::VmAction {
+                    kind: TrayVmKind::Stop,
+                    ..
+                }
+            )),
+            "explicit Stop must be omitted when primary is Stop: {items:?}"
+        );
 
         // A lifecycle job in flight disables Restart (no double restart).
         studio.pending_action = Some(crate::state::Job::start(crate::ActionKind::Restart));
         let items = tray_menu_model(&studio);
         assert_eq!(restart_action(&items), (String::from("Restart VM"), false));
+        assert!(
+            !items.iter().any(|item| matches!(
+                item,
+                TrayItem::VmAction {
+                    kind: TrayVmKind::Stop,
+                    ..
+                }
+            )),
+            "explicit Stop must be omitted when primary is Stop: {items:?}"
+        );
 
         // A deletion in flight disables it too.
         studio.pending_action = None;
@@ -1369,6 +1500,12 @@ mod tests {
         assert_eq!(label, "Suspend VM");
         assert!(enabled);
         assert!(matches!(message, Message::SuspendVm));
+        // The explicit Stop item sits below Restart even though the
+        // primary action is Suspend here.
+        let (label, enabled, message) = stop_action(&items);
+        assert_eq!(label, "Stop VM");
+        assert!(enabled);
+        assert!(matches!(message, Message::StopVm));
     }
 
     #[test]
@@ -1382,6 +1519,18 @@ mod tests {
         assert_eq!(label, "Stop VM");
         assert!(enabled);
         assert!(matches!(message, Message::StopVm));
+        // With no suspend support the primary action already IS Stop,
+        // so the explicit Stop item is omitted instead of duplicated.
+        assert!(
+            !items.iter().any(|item| matches!(
+                item,
+                TrayItem::VmAction {
+                    kind: TrayVmKind::Stop,
+                    ..
+                }
+            )),
+            "explicit Stop must be omitted when primary is Stop: {items:?}"
+        );
     }
 
     #[test]
@@ -1394,6 +1543,11 @@ mod tests {
         assert_eq!(label, "Resume VM");
         assert!(enabled);
         assert!(matches!(message, Message::ResumeVm));
+        // A suspended VM is not launched, so Stop stays disabled.
+        let (label, enabled, message) = stop_action(&items);
+        assert_eq!(label, "Stop VM");
+        assert!(!enabled);
+        assert!(matches!(message, Message::StopVm));
     }
 
     #[test]
@@ -1408,6 +1562,12 @@ mod tests {
         assert_eq!(label, "Suspend VM");
         assert!(!enabled);
         assert!(matches!(message, Message::SuspendVm));
+        // Busy disables Screenshot and the explicit Stop too.
+        assert!(!screenshot_action(&items).1);
+        let (label, enabled, message) = stop_action(&items);
+        assert_eq!(label, "Stop VM");
+        assert!(!enabled);
+        assert!(matches!(message, Message::StopVm));
 
         // Resume in flight for a suspended VM.
         studio.vm.launched = false;
@@ -1419,6 +1579,8 @@ mod tests {
         assert!(matches!(message, Message::ResumeVm));
 
         // And a busy stop is disabled too: stopping mid-migration is unsafe.
+        // With no suspend support the primary action is Stop itself, so
+        // the explicit Stop item is omitted here as well.
         studio.suspend.info = None;
         studio.vm.launched = true;
         studio.suspend.supported = false;
@@ -1427,6 +1589,117 @@ mod tests {
         assert_eq!(label, "Stop VM");
         assert!(!enabled);
         assert!(matches!(message, Message::StopVm));
+        assert!(
+            !items.iter().any(|item| matches!(
+                item,
+                TrayItem::VmAction {
+                    kind: TrayVmKind::Stop,
+                    ..
+                }
+            )),
+            "explicit Stop must be omitted when primary is Stop: {items:?}"
+        );
+    }
+
+    /// The whole frame, top to bottom, per VM state: the safe items
+    /// first (Open, Screenshot, Fullscreen), then the state-changing
+    /// group (primary, Restart, Stop), separator, Quit last.
+    #[test]
+    fn tray_menu_model_frame_order_by_state() {
+        fn frame(items: &[TrayItem]) -> Vec<String> {
+            items
+                .iter()
+                .map(|item| match item {
+                    TrayItem::Open { label } => format!("open:{label}"),
+                    TrayItem::VmAction {
+                        kind,
+                        label,
+                        enabled,
+                        ..
+                    } => format!("{kind:?}:{label}:{}", if *enabled { "on" } else { "off" }),
+                    TrayItem::Separator => String::from("separator"),
+                    TrayItem::Quit { label } => format!("quit:{label}"),
+                })
+                .collect()
+        }
+
+        let (_directory, mut studio) = test_studio();
+        assert_frame(&tray_menu_model(&studio));
+        // Stopped: only Open and the primary Start are enabled.
+        assert_eq!(
+            frame(&tray_menu_model(&studio)),
+            [
+                "open:Open Reims Studio",
+                "Screenshot:Screenshot:off",
+                "Fullscreen:Fullscreen VM:off",
+                "Primary:Start VM:on",
+                "Restart:Restart VM:off",
+                "Stop:Stop VM:off",
+                "separator",
+                "quit:Quit",
+            ]
+            .map(String::from)
+            .to_vec()
+        );
+
+        // Running with suspend support: every VM item is enabled.
+        studio.vm.launched = true;
+        studio.suspend.supported = true;
+        assert_eq!(
+            frame(&tray_menu_model(&studio)),
+            [
+                "open:Open Reims Studio",
+                "Screenshot:Screenshot:on",
+                "Fullscreen:Fullscreen VM:on",
+                "Primary:Suspend VM:on",
+                "Restart:Restart VM:on",
+                "Stop:Stop VM:on",
+                "separator",
+                "quit:Quit",
+            ]
+            .map(String::from)
+            .to_vec()
+        );
+
+        // Suspended: only Open and the primary Resume are enabled.
+        studio.vm.launched = false;
+        studio.suspend.info = Some(suspended_info(&studio));
+        assert_eq!(
+            frame(&tray_menu_model(&studio)),
+            [
+                "open:Open Reims Studio",
+                "Screenshot:Screenshot:off",
+                "Fullscreen:Fullscreen VM:off",
+                "Primary:Resume VM:on",
+                "Restart:Restart VM:off",
+                "Stop:Stop VM:off",
+                "separator",
+                "quit:Quit",
+            ]
+            .map(String::from)
+            .to_vec()
+        );
+
+        // Busy migration: Screenshot, the primary action, Restart and
+        // Stop are disabled; Fullscreen keeps its launched-only gate.
+        studio.vm.launched = true;
+        studio.suspend.info = None;
+        studio.suspend.busy = true;
+        assert_eq!(
+            frame(&tray_menu_model(&studio)),
+            [
+                "open:Open Reims Studio",
+                "Screenshot:Screenshot:off",
+                "Fullscreen:Fullscreen VM:on",
+                "Primary:Suspend VM:off",
+                "Restart:Restart VM:off",
+                "Stop:Stop VM:off",
+                "separator",
+                "quit:Quit",
+            ]
+            .map(String::from)
+            .to_vec()
+        );
     }
 
     #[test]
@@ -1488,12 +1761,32 @@ mod tests {
             message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Screenshot)),
             Some(Message::TrayScreenshot)
         ));
+        // No suspend support here, so the primary action already is
+        // Stop and the explicit Stop item is omitted from the model:
+        // a Stop event resolves to nothing (the primary StopVm item
+        // right above it is the way).
+        assert!(message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Stop)).is_none());
 
         studio.suspend.supported = true;
         assert!(matches!(
             message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Primary)),
             Some(Message::SuspendVm)
         ));
+        // The explicit Stop item resolves to the same plain StopVm even
+        // while the primary action is Suspend.
+        assert!(matches!(
+            message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Stop)),
+            Some(Message::StopVm)
+        ));
+
+        // A Stop click enqueued while running cannot replay once the VM
+        // turns busy: resolution uses the fresh model, not the click's.
+        studio.suspend.busy = true;
+        assert!(message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Stop)).is_none());
+        assert!(
+            message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Primary)).is_none()
+        );
+        studio.suspend.busy = false;
 
         studio.suspend.info = Some(suspended_info(&studio));
         studio.vm.launched = false;
@@ -1501,12 +1794,15 @@ mod tests {
             message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Primary)),
             Some(Message::ResumeVm)
         ));
+        // Stop stays disabled for a suspended (not launched) VM.
+        assert!(message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Stop)).is_none());
 
         // A stale click while a migration runs maps to nothing.
         studio.suspend.busy = true;
         assert!(
             message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Primary)).is_none()
         );
+        assert!(message_for_tray_event(&studio, TrayEvent::VmAction(TrayVmKind::Stop)).is_none());
     }
 
     #[test]
