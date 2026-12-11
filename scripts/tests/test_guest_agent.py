@@ -11,6 +11,11 @@ its AppleScript paths. What can be verified headlessly is held here:
   (typed clipboard endpoints, the input drain, named-folder mounts);
 * outcome counters are bumped at the apply sites and reported back in
   the network report;
+* the bounded osascript runner and the staged-paste inject chain actually
+  execute against a stub ``osascript`` placed in ``PATH`` (the functions
+  are extracted verbatim from ``clip-agent.sh``), so wiring regressions
+  like the dropped ``"$@"`` argv forwarding (-1728 on the guest) fail
+  here instead of only on real hardware;
 * the section-banner TOC in the header matches the banners in the body,
   and the agent stays a single served file (see ``docs/ARCHITECTURE.md``);
 * no bashisms sneaked in (`[[ ]]`, arrays, `declare`).
@@ -22,9 +27,12 @@ Run from the repository root::
 
 from __future__ import annotations
 
+import base64
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -37,6 +45,43 @@ def function_body(text: str, name: str) -> str:
     start = text.index(f"{name}() {{")
     end = text.index("\n}\n", start)
     return text[start:end]
+
+
+def function_source(text: str, name: str) -> str:
+    """Full ``name() { ... }`` definition, closing brace included.
+
+    Used by the executable stub harness below, which writes the extracted
+    definitions verbatim into a temp harness script.
+    """
+    return function_body(text, name) + "\n}\n"
+
+
+def _find_posix_sh() -> str | None:
+    """A POSIX sh executable: ``PATH`` first, then the Git-for-Windows sh."""
+    sh = shutil.which("sh")
+    if sh is not None:
+        return sh
+    for candidate in (
+        r"C:\Program Files\Git\bin\sh.exe",
+        r"C:\Program Files\Git\usr\bin\sh.exe",
+    ):
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
+def _msys_path(path: Path) -> str:
+    """Windows path spelled the way Git/MSYS sh expects (``/c/...``).
+
+    A no-op off Windows (and for paths without a drive letter), so the
+    harness also runs under a native POSIX sh in CI.
+    """
+    resolved = path.resolve()
+    if not resolved.drive:
+        return resolved.as_posix()
+    drive = resolved.drive.rstrip(":").lower()
+    rest = resolved.as_posix().split(":", 1)[1]
+    return f"/{drive}{rest}"
 
 
 def applescript_blocks(text: str) -> list[str]:
@@ -62,15 +107,7 @@ class GuestAgentScriptTests(unittest.TestCase):
         cls.text = SCRIPT.read_text(encoding="utf-8")
 
     def test_shell_syntax(self) -> None:
-        sh = shutil.which("sh")
-        if sh is None:
-            for candidate in (
-                r"C:\Program Files\Git\bin\sh.exe",
-                r"C:\Program Files\Git\usr\bin\sh.exe",
-            ):
-                if Path(candidate).exists():
-                    sh = candidate
-                    break
+        sh = _find_posix_sh()
         if sh is None:
             self.skipTest("no POSIX sh available to syntax-check the script")
         result = subprocess.run(
@@ -372,7 +409,8 @@ class GuestAgentScriptTests(unittest.TestCase):
         self.assertIn('clip_direction="${lp_kv#dir=}"', helper)
         self.assertIn('if [ "$lp_status" = "200" ]', helper)
         # Defaults allow everything until the first bridge answer, and
-        # the first longpoll starts at since=0 (immediate 200).
+        # the first longpoll starts at since=0 (a set slot answers at
+        # once; the never-set slot waits/304s — S8c).
         self.assertIn('clip_enabled=1', self.text)
         self.assertIn('clip_sync_files=1', self.text)
         self.assertIn("lp_since=0", self.text)
@@ -431,6 +469,50 @@ class GuestAgentScriptTests(unittest.TestCase):
             body = function_body(self.text, name)
             self.assertIn('"$clip_enabled" = "1"', body)
             self.assertIn("clip_direction", body)
+
+    def test_guest_detect_unconditional_and_empty_meta_never_acked(self) -> None:
+        # S8c: the never-set slot (meta id=0) must never be applied or
+        # acked — the empty-slot longpoll spin acked/applied nothing
+        # at full speed — and guest-to-host detection/upload must run
+        # on EVERY longpoll branch (200/304/error/503), not only
+        # inside the clipboard_block_ok host-apply guard.
+        ack = function_body(self.text, "post_ack")
+        self.assertIn('[ "$1" -gt 0 ]', ack)
+        self.assertLess(
+            ack.index('[ "$1" -gt 0 ]'), ack.index("bridge_post_stdin_fast")
+        )
+        helper = function_body(self.text, "bridge_longpoll_meta")
+        self.assertIn('[ "$lp_meta_id" -gt 0 ]', helper)
+        apply = function_body(self.text, "apply_typed_from_host")
+        self.assertIn('[ "$meta_id" -eq 0 ]', apply)
+        # The id-0 guard precedes every kind branch, so no branch can
+        # apply the empty slot or overwrite host_last_id with 0.
+        self.assertLess(
+            apply.index('[ "$meta_id" -eq 0 ]'),
+            apply.index('case "$meta_kind" in'),
+        )
+        loop = self.text[self.text.index("\nwhile true; do") :]
+        self.assertIn(
+            "Guest-to-host detection and upload run on EVERY tick", loop
+        )
+        sync_at = loop.index("sync_guest_typed || true")
+        first_guard = loop.index('if [ "$clipboard_block_ok" -eq 1 ]; then')
+        legacy_at = loop.index('bridge_post_stdin_fast "${url}/clipboard"')
+        apply_at = loop.index("apply_typed_from_host || true")
+        second_guard = loop.rindex(
+            'if [ "$clipboard_block_ok" -eq 1 ]; then', 0, apply_at
+        )
+        # Typed detect sits before the first host-apply guard opens,
+        # i.e. at loop level: it runs on 200, 304 and error ticks.
+        self.assertLess(sync_at, first_guard)
+        # The legacy text upload sits after that guard's closing
+        # loop-level `fi` and before the typed-apply guard: outside
+        # both host-apply blocks, after sync (this tick's
+        # clip_has_files) and after the host text apply.
+        self.assertLess(sync_at, legacy_at)
+        self.assertIn("\n  fi\n", loop[first_guard:legacy_at])
+        self.assertLess(legacy_at, second_guard)
+        self.assertLess(second_guard, apply_at)
 
     def test_paste_retention_fast_routing_and_bounded_commands(self) -> None:
         inject = function_body(self.text, "inject_text_paste")
@@ -978,6 +1060,226 @@ class GuestAgentScriptTests(unittest.TestCase):
             r'\"$HOME/.local/bin/reims-clip-agent.sh\"',
             vm_text,
         )
+
+
+class GuestAgentStubExecutionTests(unittest.TestCase):
+    """Executable stub harness (S4h style) for the bounded-runner chain.
+
+    The contract tests above only grep ``clip-agent.sh`` for shapes. The
+    guest-only -1728 bug (``run_osascript_bounded`` dropping ``"$@"``, so
+    every argv script died with "Can't get item 1 of {}") passed the grep
+    for as long as it existed and was caught only on real hardware. These
+    tests instead extract the real function definitions verbatim into a
+    temp harness script, shadow ``osascript`` with a stub shell script in
+    ``PATH``, and execute them under a local POSIX sh. The stub records
+    its argv and stdin to files in the harness working directory, which
+    the Python side then asserts on byte-for-byte.
+    """
+
+    # Stub that succeeds: records argv/stdin, prints a known stdout line.
+    _OK_STUB = (
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$@\" > argv.txt\n"
+        "cat > stdin.txt\n"
+        "printf 'stub-out\\n'\n"
+    )
+    # Stub that fails the way a broken stage does: no stdout, rc 3.
+    _FAILING_STUB = (
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$@\" > argv.txt\n"
+        "cat > stdin.txt\n"
+        "printf 'stage boom\\n' >&2\n"
+        "exit 3\n"
+    )
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = SCRIPT.read_text(encoding="utf-8")
+        cls.sh = _find_posix_sh()
+
+    def setUp(self) -> None:
+        if self.sh is None:
+            self.skipTest("no POSIX sh available for the stub harness")
+
+    def _execute(
+        self, td: Path, stub_body: str, harness: str
+    ) -> subprocess.CompletedProcess[str]:
+        bindir = td / "bin"
+        bindir.mkdir(parents=True, exist_ok=True)
+        stub = bindir / "osascript"
+        stub.write_bytes(stub_body.encode("utf-8"))
+        try:
+            os.chmod(stub, 0o755)
+        except OSError:
+            pass  # Git/MSYS sh runs the stub regardless of the mode bit.
+        harness_path = td / "harness.sh"
+        harness_path.write_bytes(harness.encode("utf-8"))
+        return subprocess.run(
+            [self.sh, _msys_path(harness_path)],
+            cwd=str(td),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    def _functions(self, *names: str) -> str:
+        return "\n".join(function_source(self.text, name) for name in names)
+
+    def test_osascript_argv_passthrough_with_stub(self) -> None:
+        # Regression test for the -1728 bug: argv placed after the "-"
+        # stdin script must reach osascript intact, including arguments
+        # containing spaces. If run_osascript_bounded ever drops "$@" (or
+        # splits it), the stub sees only ["-"] (or more, mis-split, lines)
+        # and the stdin script check catches a lost heredoc too.
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            harness = self._functions(
+                "stage_stdin_to_file", "run_osascript_bounded", "run_bounded"
+            )
+            harness += f'\nPATH="{_msys_path(td / "bin")}:$PATH"\n'
+            harness += (
+                'run_osascript_bounded 5 out.txt err.txt "text path.txt" '
+                '"snap dir" <<\'APPLESCRIPT\'\n'
+                "-- stub-marker-argv-passthrough\n"
+                "on run argv\n"
+                "end run\n"
+                "APPLESCRIPT\n"
+                'echo "rc=$?"\n'
+            )
+            result = self._execute(td, self._OK_STUB, harness)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("rc=0", result.stdout.splitlines())
+            argv = (td / "argv.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(argv, ["-", "text path.txt", "snap dir"])
+            stdin_script = (td / "stdin.txt").read_text(encoding="utf-8")
+            self.assertIn("stub-marker-argv-passthrough", stdin_script)
+            self.assertIn("on run argv", stdin_script)
+            self.assertEqual(
+                (td / "out.txt").read_text(encoding="utf-8"), "stub-out\n"
+            )
+
+    def _stage_failure_harness(
+        self, td: Path, *, via_typed_input: bool
+    ) -> str:
+        # Real inject chain with every external call stubbed: the paste
+        # signal (bridge_post_paste_signal) only records a marker file,
+        # restore/quarantine never run in the fresh-snapshot scenario but
+        # are defined so a stray call cannot degrade to "command not
+        # found", and (for the typed-input variant) the drain download is
+        # a stub writing one base64 line. The stub osascript always fails,
+        # so stage_paste_snapshot returns rc 3 with empty stdout.
+        state = _msys_path(td / "state")
+        names = [
+            "stage_stdin_to_file",
+            "run_osascript_bounded",
+            "run_bounded",
+            "read_number_file",
+            "bump_counter",
+            "set_input_last_error",
+            "stage_paste_snapshot",
+            "inject_text_paste",
+        ]
+        if via_typed_input:
+            names.append("type_queued_input")
+        harness = self._functions(*names)
+        harness += (
+            f'\nPATH="{_msys_path(td / "bin")}:$PATH"\n'
+            f'state_dir="{state}"\n'
+            'input_type_tmp_file="$state_dir/input-type.txt"\n'
+            'paste_snap_dir="$state_dir/paste-snap"\n'
+            'input_last_error_file="$state_dir/input-last-error"\n'
+            'paste_signal_status_file="$state_dir/paste-signal.status"\n'
+            'osa_out_file="$state_dir/osascript.out"\n'
+            'osa_err_file="$state_dir/osascript.err"\n'
+            'input_drain_tmp_file="$state_dir/input-drain.txt"\n'
+            'paste_seq_file="$state_dir/paste-seq.count"\n'
+            'url="http://stub.invalid:9"\n'
+            'counter_src="main"\n'
+            'input_last_error=""\n'
+            "printf 'seed text' > \"$input_type_tmp_file\"\n"
+            "bridge_post_paste_signal() { printf '%s' \"$1\" > signal.txt; "
+            "cat >/dev/null; printf '200' > \"$paste_signal_status_file\"; "
+            "return 0; }\n"
+            "restore_paste_snapshot() { printf 'restore\\n' >> "
+            "restore-calls.txt; return 1; }\n"
+            "quarantine_wedged_paste_snap() { return 0; }\n"
+        )
+        if via_typed_input:
+            drain_b64 = base64.b64encode(b"hello typed text").decode("ascii")
+            harness += (
+                "bridge_download_fast() { printf '%s\\n' "
+                f"'{drain_b64}' > \"$2\"; return 0; }}\n"
+                "type_queued_input\n"
+                'echo "tqi_rc=$?"\n'
+            )
+        else:
+            harness += 'inject_text_paste 7\necho "inject_rc=$?"\n'
+        return harness
+
+    def test_inject_stage_failure_never_signals_and_leaves_no_staged_cc(
+        self,
+    ) -> None:
+        # Stage falls (stub osascript rc 3, empty stdout): inject must
+        # return nonzero, tag the failure "stage-failed", never call the
+        # /input/paste signal, and leave no staged-cc (nor the snap dir:
+        # with no pre-clear markers the pasteboard was untouched, so the
+        # dir is removed). Note inject itself does NOT bump input_failed
+        # on this path -- the bump belongs to type_queued_input after its
+        # keystroke fallback also fails (next test), so it is not asserted
+        # here.
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            (td / "state").mkdir()
+            harness = self._stage_failure_harness(td, via_typed_input=False)
+            result = self._execute(td, self._FAILING_STUB, harness)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("inject_rc=1", result.stdout.splitlines())
+            state = td / "state"
+            self.assertEqual(
+                (state / "input-last-error").read_text(encoding="utf-8"),
+                "stage-failed",
+            )
+            self.assertFalse((td / "signal.txt").exists())
+            self.assertFalse((state / "paste-snap" / "staged-cc").exists())
+            self.assertFalse((state / "paste-snap").exists())
+            # The stage call itself reached the stub with its argv
+            # (text tmp file + snap dir) after the "-" script marker.
+            argv = (td / "argv.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(argv[0], "-")
+            self.assertTrue(argv[1].endswith("input-type.txt"), argv)
+            self.assertTrue(argv[2].endswith("paste-snap"), argv)
+
+    def test_typed_input_stage_failure_bumps_input_failed_without_signal(
+        self,
+    ) -> None:
+        # Same failing stage, driven through the real caller: inject
+        # fails -> keystroke fallback runs (the same stub osascript fails
+        # it) -> type_queued_input bumps input_failed exactly once and
+        # tags keystroke-failed. The paste signal is still never called
+        # and no staged-cc survives.
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            (td / "state").mkdir()
+            harness = self._stage_failure_harness(td, via_typed_input=True)
+            result = self._execute(td, self._FAILING_STUB, harness)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("tqi_rc=0", result.stdout.splitlines())
+            state = td / "state"
+            self.assertEqual(
+                (state / "input_failed.count.main")
+                .read_text(encoding="utf-8")
+                .strip(),
+                "1",
+            )
+            self.assertFalse((state / "input_typed.count.main").exists())
+            self.assertEqual(
+                (state / "input-last-error").read_text(encoding="utf-8"),
+                "keystroke-failed",
+            )
+            self.assertFalse((td / "signal.txt").exists())
+            self.assertFalse((state / "paste-snap" / "staged-cc").exists())
+            self.assertFalse((state / "paste-snap").exists())
 
 
 if __name__ == "__main__":

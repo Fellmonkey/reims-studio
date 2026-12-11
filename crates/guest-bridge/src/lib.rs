@@ -406,6 +406,20 @@ impl ClipboardPayload {
         }
     }
 
+    /// True only for the never-changed initial slot: empty text with
+    /// id 0. The invariant making `id == 0` mean "never set" is that
+    /// [`ClipboardState::default`] starts `next_id` at 1, every
+    /// `set_*` assigns through `assign_id` (or, for files, a
+    /// caller-requested id the HTTP layer validates as `> 0`), and
+    /// even a revoke assigns a fresh id — so id 0 can never reappear
+    /// once anything has been posted, and a deliberately posted empty
+    /// text carries id ≥ 1 and is NOT this slot. Longpoll treats the
+    /// initial slot as "unchanged" for every `since` (see
+    /// `handle_clipboard_meta_like`), never as a payload to deliver.
+    pub(crate) fn is_initial_empty(&self) -> bool {
+        matches!(self, Self::Text { id: 0, text } if text.is_empty())
+    }
+
     pub(crate) fn kind(&self) -> ClipboardKind {
         match self {
             Self::Text { .. } => ClipboardKind::Text,

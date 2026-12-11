@@ -254,14 +254,45 @@ impl PipeAttempt {
     }
 }
 
-/// How long the client waits for the instance's reply. Generous: a
-/// long-running command (suspend, bootstrap typing) can take minutes.
+/// How long the client waits for the instance's reply for most commands.
+/// Generous: a long-running command (bootstrap typing) can take minutes.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long the client waits for a `vm suspend` / `vm resume` reply.
+/// Migrating guest RAM to/from the suspend image scales with the VM's
+/// RAM and disk speed (a 10.5 GiB vmstate already exceeded the default
+/// 120 s on an 8 GiB host), so these two commands get a much longer
+/// budget instead of the default. Everything else keeps
+/// [`REQUEST_TIMEOUT`]; see [`reply_timeout_for`].
+const SUSPEND_RESUME_REQUEST_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// The reply timeout for one parsed command path.
+///
+/// `command` is the exact token path after `--cli` parsing (the
+/// `path` from `cli_cmd::parse_cli`, carried as `Request::cmd`): the
+/// same tokens the dispatcher matches on, with every flag already
+/// stripped wherever it appeared. Only the exact two-token paths
+/// `["vm", "suspend"]` and `["vm", "resume"]` get the long timeout —
+/// no substring matching, so e.g. `vm discard-suspend` keeps the
+/// default. All other commands (including `focus`/`ping`) keep
+/// [`REQUEST_TIMEOUT`].
+pub(crate) fn reply_timeout_for(command: &[String]) -> Duration {
+    match command {
+        [verb, sub] if verb == "vm" && matches!(sub.as_str(), "suspend" | "resume") => {
+            SUSPEND_RESUME_REQUEST_TIMEOUT
+        }
+        _ => REQUEST_TIMEOUT,
+    }
+}
 
 /// Sends one request to the instance serving `root`, if any answers within
 /// the connect timeout.
 pub(crate) fn try_request(root: &Path, request: &Request) -> PipeAttempt {
-    try_request_endpoint(&endpoint_for_root(root), request, REQUEST_TIMEOUT)
+    try_request_endpoint(
+        &endpoint_for_root(root),
+        request,
+        reply_timeout_for(&request.cmd),
+    )
 }
 
 /// [`try_request`] against an explicit endpoint and reply timeout, so tests
@@ -610,7 +641,7 @@ pub(crate) fn connect(endpoint: &str) -> Option<std::os::unix::net::UnixStream> 
     loop {
         match UnixStream::connect(endpoint) {
             Ok(stream) => {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+                let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
                 return Some(stream);
             }
             Err(_) if std::time::Instant::now() < deadline => {
@@ -686,6 +717,65 @@ mod tests {
         assert!(
             matches!(timed_out, PipeAttempt::Failed(reason) if reason.contains("timed out")),
             "a reached instance that timed out is a failure, not an absence"
+        );
+    }
+
+    /// Per-command reply timeouts: only the exact parsed paths
+    /// `vm suspend` / `vm resume` wait 900 s (migrating guest RAM
+    /// scales with RAM size); every other command keeps the 120 s
+    /// default — including look-alikes that merely contain the words
+    /// as a substring (`vm discard-suspend`).
+    #[test]
+    fn reply_timeout_is_long_only_for_vm_suspend_and_resume() {
+        use crate::pipe_proto::reply_timeout_for;
+        use std::time::Duration;
+
+        let long = Duration::from_secs(900);
+        let default = Duration::from_secs(120);
+        let cases: &[(&[&str], Duration)] = &[
+            (&["vm", "suspend"], long),
+            (&["vm", "resume"], long),
+            (&["vm", "start"], default),
+            (&["vm", "stop"], default),
+            (&["vm", "delete"], default),
+            (&["vm", "status"], default),
+            (&["doctor"], default),
+            (&["vm", "discard-suspend"], default),
+            (&["vm", "force-stop"], default),
+            (&["focus"], default),
+            (&["ping"], default),
+            (&["suspend"], default),
+            (&["vm"], default),
+            (&[], default),
+            (&["vm", "Suspend"], default),
+            (&["vm", "suspend", "extra"], default),
+        ];
+        for (command, expected) in cases {
+            let owned: Vec<String> = command.iter().map(|word| (*word).to_owned()).collect();
+            assert_eq!(
+                reply_timeout_for(&owned),
+                *expected,
+                "{command:?} must wait {expected:?}"
+            );
+        }
+    }
+
+    /// Even with the long suspend budget, a reply that still never
+    /// arrives is a reached-instance `Failed` attempt — never
+    /// `NoInstance`, which would let the caller run the command a
+    /// second time in-process while the instance may still be
+    /// executing the first suspend/resume.
+    #[test]
+    fn a_timed_out_suspend_attempt_is_failed_not_no_instance() {
+        use crate::pipe_proto::PipeAttempt;
+
+        let timed_out = PipeAttempt::classify(
+            true,
+            Err(String::from("timed out waiting for the instance reply")),
+        );
+        assert!(
+            matches!(timed_out, PipeAttempt::Failed(_)),
+            "a timed-out suspend must not fall back to a second run, got {timed_out:?}"
         );
     }
 

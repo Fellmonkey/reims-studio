@@ -133,9 +133,10 @@ clip_sync_text=1
 clip_sync_files=1
 clip_sync_images=1
 # Longpoll state (see bridge_longpoll_meta): lp_since is the last meta
-# id the bridge answered 200 with (0 at start, which the bridge answers
-# immediately), lp_meta_* is that answer's snapshot, retained across
-# 304 ticks so a failed apply retries from the same snapshot.
+# id the bridge answered 200 with (0 at start; the bridge answers a
+# set slot's current payload at once, but waits/304s on its never-set
+# id-0 slot — S8c), lp_meta_* is that answer's snapshot, retained
+# across 304 ticks so a failed apply retries from the same snapshot.
 lp_since=0
 lp_status=""
 lp_meta_kind=""
@@ -457,7 +458,9 @@ pbcopy_safe() {
 # - bridge_longpoll_meta (no -f, status in $lp_status): the foreground
 #   meta longpoll at the head of every loop iteration; a 200 refreshes
 #   the lp_meta_* snapshot, a 304 keeps it, anything else (incl. the
-#   policy-disabled 503) skips this tick's clipboard blocks.
+#   policy-disabled 503) skips this tick's host-to-guest apply blocks
+#   (the guest-to-host detection/upload at the loop head runs on
+#   every tick regardless — see the main loop).
 # - bridge_download_long (no retry, 120s): sync file bodies in the
 #   background sync pass only.
 bridge_download() {
@@ -622,9 +625,13 @@ bridge_longpoll_meta() {
         size) : ;;
       esac
     done < "$meta_tmp_file"
+    # Only a real payload id advances lp_since: id 0 is the bridge's
+    # never-set slot, not a version — recording it would rewind a
+    # stale-but-higher since and re-arm the old instant-200 spin
+    # against a bridge that still had the pre-fix behaviour (S8c).
     case "$lp_meta_id" in
       ''|*[!0-9]*) ;;
-      *) lp_since="$lp_meta_id" ;;
+      *) if [ "$lp_meta_id" -gt 0 ]; then lp_since="$lp_meta_id"; fi ;;
     esac
   fi
   return "$lp_rc"
@@ -774,7 +781,18 @@ percent_decode() {
 
 # POSTs a typed-payload id to /clipboard/ack; status is curl's, so callers
 # only record the id as applied when the bridge confirmed receipt.
+# The id>0 guard is the ack choke point (S8c): id 0 is the bridge's
+# never-set slot and must never be acked — acking it only inflated
+# the bridge acks counter during the empty-slot spin. The other half
+# of "ack only fresh ids" already holds at every call site: the
+# files/image branches return early when meta_id equals the recorded
+# host_last_id, and record meta_id into host_last_id just BEFORE
+# calling here, so a lost ack can never re-apply the payload.
 post_ack() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$1" -gt 0 ] || return 1
   printf '%s' "$1" | bridge_post_stdin_fast "${url}/clipboard/ack"
 }
 
@@ -928,6 +946,15 @@ apply_typed_from_host() {
   case "$meta_id" in
     ''|*[!0-9]*) return 0 ;;
   esac
+  # id 0 is the bridge's never-set slot, not a payload (S8c): applying
+  # it would clear the pasteboard to empty text and, in the text
+  # branch below, overwrite host_last_id with 0 — destroying the
+  # dedup marker every later fresh id is compared against. The
+  # bridge longpoll no longer answers 200 for it; this guard keeps a
+  # stray or retained snapshot harmless if one ever arrives.
+  if [ "$meta_id" -eq 0 ]; then
+    return 0
+  fi
   typed_last_id="$(read_number_file "$host_last_id_file" 0)"
   case "$meta_kind" in
     text)
@@ -3274,9 +3301,11 @@ while true; do
   # Foreground longpoll first: it paces the loop (the bridge waits up
   # to 1s when nothing changed) in place of the old fixed sleep, and it
   # refreshes the cached clipboard policy + meta snapshot the blocks
-  # below consume. since=0 on the first pass answers any current
-  # payload at once; the host_last_id dedup in apply_typed_from_host
-  # keeps that first answer from re-applying anything.
+  # below consume. since=0 on the first pass answers a set slot's
+  # current payload at once; the never-set slot (id 0) waits out the
+  # 1s like any unchanged id (S8c — it must not spin the loop). The
+  # host_last_id dedup in apply_typed_from_host keeps that first
+  # answer from re-applying anything.
   clipboard_block_ok=1
   bridge_longpoll_meta "${url}/clipboard/meta?since=${lp_since}&wait=1" 1
   lp_rc=$?
@@ -3294,7 +3323,8 @@ while true; do
   # Mount maintenance runs on a slow cadence (probes can take seconds);
   # failures are silent on purpose: clipboard relay keeps working.
   # Mount/frontmost cadences run even when the longpoll failed: only
-  # the clipboard blocks below are skipped on an error/503 tick.
+  # the host-to-guest apply blocks below are skipped on an error/503
+  # tick; guest-to-host detection/upload runs every tick (see below).
   mount_ticks=$((mount_ticks + 1))
   if [ $((mount_ticks % 15)) -eq 1 ]; then
     maybe_start_mount_tick || true
@@ -3307,28 +3337,44 @@ while true; do
     report_frontmost || true
   fi
 
+  # Guest-to-host detection and upload run on EVERY tick, whatever
+  # the longpoll answered (200/304/error/503) — deliberately NOT
+  # inside a clipboard_block_ok guard (S8c). That guard used to wrap
+  # them, so an error/503 tick skipped guest-to-host sync entirely
+  # and a fast empty-slot 200 answer raced them in a hot loop:
+  # detection only reads the pasteboard, and the uploads gate
+  # themselves (clip_enabled=0 after a 503; a dead bridge fails the
+  # POST and leaves the markers behind for the next tick). The
+  # host-to-guest applies stay gated — they need a successful
+  # longpoll snapshot. Tick order is otherwise unchanged:
+  # sync_guest_typed first, then the legacy host text apply, then
+  # the legacy guest text upload, then apply_typed_from_host — the
+  # user's copy is captured before any host payload can overwrite
+  # the pasteboard, and local_clip is resampled after the host text
+  # apply so host text is never uploaded straight back.
+  remote=""
+  local_clip="$(pbpaste_safe)"
+
+  # Typed detection+sync runs BEFORE the legacy text block below so
+  # clip_has_files is this tick's flag, not last tick's: a multi-file
+  # pasteboard's path list must not slip into the text upload path on
+  # the first tick it appears. No legacy->typed dependency breaks in
+  # this order (the typed sync keys only on its hash/id files and the
+  # pasteboard itself, never on last/seen_text), and the legacy block's
+  # single-file guard below remains as a belt. This sync only reads
+  # the pasteboard, so the local_clip sampled above stays valid.
+  sync_guest_typed || true
+
+  # Host-to-guest legacy text apply (gated: needs the longpoll tick).
+  # Separate markers: `last` (synced) advances only on a successful
+  # pbcopy / POST, while `seen_text` records values already observed so
+  # ineligible ones are not retried every tick. A failed transfer keeps
+  # both markers behind, so the change is retried next tick instead of
+  # being lost forever.
   if [ "$clipboard_block_ok" -eq 1 ]; then
-    remote=""
     if host_apply_allowed text; then
       remote="$(bridge_curl_get_fast "${url}/clipboard" || true)"
     fi
-    local_clip="$(pbpaste_safe)"
-
-    # Typed detection+sync runs BEFORE the legacy text block below so
-    # clip_has_files is this tick's flag, not last tick's: a multi-file
-    # pasteboard's path list must not slip into the text upload path on
-    # the first tick it appears. No legacy->typed dependency breaks in
-    # this order (the typed sync keys only on its hash/id files and the
-    # pasteboard itself, never on last/seen_text), and the legacy block's
-    # single-file guard below remains as a belt. This sync only reads
-    # the pasteboard, so the local_clip sampled above stays valid.
-    sync_guest_typed || true
-
-    # Separate markers: `last` (synced) advances only on a successful
-    # pbcopy / POST, while `seen_text` records values already observed so
-    # ineligible ones are not retried every tick. A failed transfer keeps
-    # both markers behind, so the change is retried next tick instead of
-    # being lost forever.
     if [ -n "${remote}" ] && [ "${remote}" != "${last}" ] && [ "${remote}" != "${local_clip}" ]; then
       if printf '%s' "${remote}" | pbcopy_safe; then
         last="${remote}"
@@ -3336,35 +3382,41 @@ while true; do
         local_clip="$(pbpaste_safe)"
       fi
     fi
+  fi
 
-    if [ "${local_clip}" != "${last}" ] && [ "${local_clip}" != "${seen_text}" ]; then
-      if [ "$clip_has_files" -eq 1 ]; then
-        # File URLs on the pasteboard (per the latest detection): paths
-        # must never upload as text. Leave both markers behind; the next
-        # tick's detection refreshes the flag before any retry.
-        :
-      elif [ -n "${local_clip}" ] && [ "${#local_clip}" -le "${max_bytes}" ] \
-          && [ ! -f "${local_clip}" ] && guest_upload_allowed text; then
-        # An empty pbpaste usually means a non-text clipboard (files/image):
-        # uploading "" would clobber the bridge text payload with nothing.
-        # Likewise, pbpaste prints file paths for file clipboards — that
-        # string is not clipboard text; the typed sync owns that case.
-        if printf '%s' "${local_clip}" | bridge_post_stdin_fast "${url}/clipboard"; then
-          last="${local_clip}"
-          seen_text="${local_clip}"
-        fi
-      elif [ -n "${local_clip}" ] && [ "${#local_clip}" -le "${max_bytes}" ] \
-          && [ ! -f "${local_clip}" ]; then
-        # Text upload is policy-forbidden this tick: leave both markers
-        # behind (do NOT record seen) so re-enabling retries the upload.
-        :
-      else
-        # Ineligible (empty, oversized, or a file path): remember it as
-        # seen so it is not re-judged every tick, without marking synced.
+  # Legacy guest-to-host text upload: unconditional like the typed
+  # sync above (every longpoll branch), policy-gated inside.
+  if [ "${local_clip}" != "${last}" ] && [ "${local_clip}" != "${seen_text}" ]; then
+    if [ "$clip_has_files" -eq 1 ]; then
+      # File URLs on the pasteboard (per the latest detection): paths
+      # must never upload as text. Leave both markers behind; the next
+      # tick's detection refreshes the flag before any retry.
+      :
+    elif [ -n "${local_clip}" ] && [ "${#local_clip}" -le "${max_bytes}" ] \
+        && [ ! -f "${local_clip}" ] && guest_upload_allowed text; then
+      # An empty pbpaste usually means a non-text clipboard (files/image):
+      # uploading "" would clobber the bridge text payload with nothing.
+      # Likewise, pbpaste prints file paths for file clipboards — that
+      # string is not clipboard text; the typed sync owns that case.
+      if printf '%s' "${local_clip}" | bridge_post_stdin_fast "${url}/clipboard"; then
+        last="${local_clip}"
         seen_text="${local_clip}"
       fi
+    elif [ -n "${local_clip}" ] && [ "${#local_clip}" -le "${max_bytes}" ] \
+        && [ ! -f "${local_clip}" ]; then
+      # Text upload is policy-forbidden this tick: leave both markers
+      # behind (do NOT record seen) so re-enabling retries the upload.
+      :
+    else
+      # Ineligible (empty, oversized, or a file path): remember it as
+      # seen so it is not re-judged every tick, without marking synced.
+      seen_text="${local_clip}"
     fi
+  fi
 
+  # Host-to-guest typed apply (gated like the legacy text apply):
+  # consumes the longpoll snapshot refreshed/retained above.
+  if [ "$clipboard_block_ok" -eq 1 ]; then
     apply_typed_from_host || true
   fi
 

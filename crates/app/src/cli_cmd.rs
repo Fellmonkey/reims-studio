@@ -503,6 +503,45 @@ mod tests {
         assert!(message.contains("not executed twice"), "{message}");
     }
 
+    /// The long suspend/resume reply budget keys on the parsed command
+    /// path (`parse_cli` output), so flags scattered anywhere —
+    /// before, between or after the command words, value-taking ones
+    /// included — do not hide `vm suspend`/`vm resume`, and non-suspend
+    /// commands keep the default wherever their flags sit.
+    #[test]
+    fn reply_timeout_follows_parsed_path_when_flags_are_scattered() {
+        use crate::pipe_proto::reply_timeout_for;
+        use std::time::Duration;
+
+        let long = Duration::from_secs(900);
+        let default = Duration::from_secs(120);
+        for (arguments, expected) in [
+            (vec!["vm", "suspend"], long),
+            (vec!["--json", "vm", "suspend"], long),
+            (vec!["vm", "--json", "suspend"], long),
+            (vec!["vm", "suspend", "--json"], long),
+            (vec!["vm", "resume", "--json"], long),
+            (vec!["--json", "vm", "--yes", "resume"], long),
+            (vec!["--portable", "/tmp/x", "vm", "suspend"], long),
+            (vec!["vm", "suspend", "--portable=/tmp/x"], long),
+            (vec!["--keymap", "mac", "vm", "resume"], long),
+            (vec!["vm", "start"], default),
+            (vec!["--json", "vm", "status"], default),
+            (vec!["vm", "--json", "stop"], default),
+            (vec!["vm", "delete", "--yes"], default),
+            (vec!["doctor"], default),
+            (vec!["--json", "doctor"], default),
+        ] {
+            let arguments: Vec<String> = arguments.iter().map(|word| (*word).to_owned()).collect();
+            let (_, path, _, _) = parse_cli(&arguments);
+            assert_eq!(
+                reply_timeout_for(&path),
+                expected,
+                "{arguments:?} parses to {path:?}"
+            );
+        }
+    }
+
     #[test]
     fn help_lists_focus_and_disk_compact() {
         let directory = tempfile::tempdir().expect("temp dir");

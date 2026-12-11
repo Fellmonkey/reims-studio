@@ -191,7 +191,9 @@ async fn ensure_write_allowed(
 /// Parses a longpoll query (`since=<id>&wait=<secs>`) for the meta/json
 /// GETs. Unknown keys and unparseable numbers are invalid (`400`
 /// territory); `wait` clamps to the 0..=5 range instead of failing.
-/// Absent keys default to `since=0, wait=0` (answer immediately).
+/// Absent keys default to `since=0, wait=0` (never wait: a `200` for a
+/// set slot, a `304` for the never-set slot — see
+/// [`handle_clipboard_meta_like`]).
 fn parse_longpoll_query(query: &str) -> Option<(u64, u64)> {
     let mut since = 0u64;
     let mut wait = 0u64;
@@ -264,10 +266,26 @@ pub(super) async fn handle_clipboard_post(
 /// Shared `GET /clipboard/meta` / `GET /clipboard.json` serving, with the
 /// longpoll form when a query is present (`?since=<id>&wait=<0..=5>`).
 /// Without a query this is the immediate read the endpoints always had.
-/// With one: a payload id different from `since` answers `200` at once
-/// (and `since=0` always does), an unchanged id waits up to `wait`
-/// seconds on the payload watch and then answers `304`; waking into a
-/// policy that was disabled mid-wait re-checks and answers `503`.
+/// With one, "unchanged" waits up to `wait` seconds on the payload
+/// watch and then answers `304`; anything else answers `200` at once.
+/// Unchanged covers three cases:
+///
+/// | slot            | `since`     | result            |
+/// |-----------------|-------------|-------------------|
+/// | never-set (id 0)| any         | wait, then `304`  |
+/// | set, id = since | (== id)     | wait, then `304`  |
+/// | set, id ≠ since | 0, stale >0 | `200` at once     |
+///
+/// The never-set slot must NOT take the `since=0` immediate path it
+/// used to: that answered `200` with the empty id-0 payload instantly,
+/// so a poller starting at `since=0` (the guest agent, the host sync
+/// loop) spun re-applying/acking nothing at full speed until the
+/// first real post. A stale `since` above the current id (the poller's
+/// counter surviving a bridge restart, which resets ids to 0) waits
+/// the same way until the first post lands in this incarnation — the
+/// watch firing during the wait is what then guarantees a `200` even
+/// when the first new id collides with the stale `since`. Waking into
+/// a policy that was disabled mid-wait re-checks and answers `503`.
 /// Reads are never direction- or kind-gated beyond the master switch —
 /// the payload the slot holds is what the caller gets when enabled.
 async fn handle_clipboard_meta_like(
@@ -307,24 +325,37 @@ async fn handle_clipboard_meta_like(
     let Some((since, wait_secs)) = parse_longpoll_query(query) else {
         return respond(stream, "400 Bad Request", "text/plain", b"bad query").await;
     };
-    if since == 0 {
-        return respond_body(stream, state, policy, content_type, make_body).await;
-    }
+    // No `since == 0` shortcut: on a never-set slot that used to answer
+    // the empty id-0 payload instantly and spin pollers (S8c). `since=0`
+    // on a SET slot still answers at once via the id comparison below
+    // (every set id is ≥ 1), so the shortcut bought nothing.
     // Subscribe BEFORE the id check below, so a change landing between
     // the check and the wait is observed by the receiver, never missed.
     let mut changed = state.clipboard.lock().await.subscribe_changed();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    // Set when the watch fires during THIS wait. A post-restart id
+    // collision (stale `since` equal to the first new id) reads as
+    // "already seen" in a pure id comparison, but a change observed
+    // by this very waiter is unambiguously new and must deliver.
+    let mut changed_during_wait = false;
     loop {
         let policy = policy_snapshot(state);
         if !policy.enabled {
             return respond_clipboard_disabled(stream, state, &policy).await;
         }
-        let current_id = {
+        let (current_id, initial_empty) = {
             let mut clipboard = state.clipboard.lock().await;
             clipboard.revoke_if_forbidden(&policy);
-            clipboard.payload().id()
+            let payload = clipboard.payload();
+            (payload.id(), payload.is_initial_empty())
         };
-        if current_id != since {
+        // Unchanged = the never-set slot (for `since=0` it IS the
+        // current id; for `since>0` the counter is stale across a
+        // bridge restart and stays "unchanged" until the first post
+        // in this incarnation), or the same id with no change this
+        // wait observed.
+        let unchanged = initial_empty || (current_id == since && !changed_during_wait);
+        if !unchanged {
             return respond_body(stream, state, policy, content_type, make_body).await;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -347,7 +378,11 @@ async fn handle_clipboard_meta_like(
             changed = changed.changed() => {
                 // `Err` means every sender dropped, which cannot happen
                 // while the state lives; either way, loop and re-check.
-                let _ = changed;
+                // Only an `Ok` marks a change this wait observed (see
+                // `changed_during_wait`).
+                if changed.is_ok() {
+                    changed_during_wait = true;
+                }
             }
             () = tokio::time::sleep(slice) => {}
         }
