@@ -270,6 +270,7 @@ fn domain(message: &Message) -> Domain {
         | Message::SetDisplays(_)
         | Message::ToggleAutoResolution(_)
         | Message::ToggleBorderless(_)
+        | Message::ToggleImeBridge(_)
         | Message::SetFullscreenHotkeyEnabled(_)
         | Message::EditFullscreenHotkeyChord(_)
         | Message::SetClipboardEnabled(_)

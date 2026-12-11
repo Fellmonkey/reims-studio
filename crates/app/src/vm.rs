@@ -638,6 +638,7 @@ pub(crate) struct VmForm<'a> {
     pub(crate) displays: u32,
     pub(crate) auto_resolution: bool,
     pub(crate) borderless: bool,
+    pub(crate) ime_bridge: bool,
     pub(crate) clipboard: reims_core::prelude::ClipboardPolicy,
     pub(crate) keymap: KeymapConfig,
     /// The wizard asked to import an existing disk: the config carries
@@ -697,6 +698,7 @@ impl VmForm<'_> {
         config.displays = self.displays;
         config.auto_resolution = self.auto_resolution;
         config.borderless = self.borderless;
+        config.ime_bridge = self.ime_bridge;
         config.set_clipboard_policy(self.clipboard);
         config.keymap = self.keymap.clone();
         config.audio = self.audio;
@@ -741,6 +743,7 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         displays: studio.form.displays,
         auto_resolution: studio.form.auto_resolution,
         borderless: studio.form.borderless,
+        ime_bridge: studio.form.ime_bridge,
         clipboard: studio.form.clipboard,
         keymap: studio.form.keymap.clone(),
         existing_disk: studio.installer.kind == InstallerKind::ExistingDisk,
@@ -793,6 +796,7 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         displays: studio.form.displays,
         auto_resolution: studio.form.auto_resolution,
         borderless: studio.form.borderless,
+        ime_bridge: studio.form.ime_bridge,
         clipboard: studio.form.clipboard,
         keymap: studio.form.keymap.clone(),
         // The existing-disk source rides the job, not the config: the
@@ -821,6 +825,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         displays: job.displays,
         auto_resolution: job.auto_resolution,
         borderless: job.borderless,
+        ime_bridge: job.ime_bridge,
         clipboard: job.clipboard,
         keymap: job.keymap.clone(),
         existing_disk: job.disk_import.is_some(),
@@ -1177,11 +1182,13 @@ pub(crate) fn set_vm_display_settings(studio: &mut Studio) -> AppResult<()> {
     let displays = studio.form.displays;
     let auto_resolution = studio.form.auto_resolution;
     let borderless = studio.form.borderless;
+    let ime_bridge = studio.form.ime_bridge;
     update_saved_config(studio, |config| {
         config.lock_aspect_ratio = lock_aspect_ratio;
         config.displays = displays;
         config.auto_resolution = auto_resolution;
         config.borderless = borderless;
+        config.ime_bridge = ime_bridge;
     })
 }
 
@@ -1294,6 +1301,7 @@ mod tests {
             displays: 1,
             auto_resolution: false,
             borderless: false,
+            ime_bridge: false,
             clipboard: reims_core::prelude::ClipboardPolicy::default(),
             keymap: KeymapConfig::default(),
             existing_disk: false,

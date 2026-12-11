@@ -114,6 +114,18 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .spacing(tokens::GAP_XS)
         ._boxed()
     };
+    // IME bridge states, plainly: active (hook intercepting), on but
+    // the guest agent cannot receive yet, or off with an active
+    // agent the hint is worth showing to (one line, only then).
+    let ime_active = studio.form.ime_bridge
+        && studio
+            .bridge
+            .ime_hook
+            .as_ref()
+            .is_some_and(|hook| hook.is_active());
+    let ime_needs_agent =
+        studio.form.ime_bridge && studio.vm.launched && !studio.bridge.agent_active;
+    let ime_hint = !studio.form.ime_bridge && studio.vm.launched && studio.bridge.agent_active;
     let network = network_editor(studio, theme);
     let body: Ui<'a> = column![
         row![
@@ -124,6 +136,19 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .wrap(),
         t::muted(theme, tr.tr("dash-tools-clipboard")),
         clipboard_status,
+        format::maybe(ime_active.then(|| {
+            row![
+                t::badge(tr.tr("dash-ime-active"), t::Tone::Success),
+                t::muted(theme, tr.tr("dash-ime-active-hint")),
+            ]
+            .spacing(tokens::GAP_XS)
+            .wrap()
+            ._boxed()
+        })),
+        format::maybe(
+            ime_needs_agent.then(|| { t::badge(tr.tr("dash-ime-needs-agent"), t::Tone::Warning) })
+        ),
+        format::maybe(ime_hint.then(|| t::muted(theme, tr.tr("dash-ime-hint"))),),
         format::maybe(
             (!studio.bridge.agent_active && policy.enabled)
                 .then(|| t::code(theme, bootstrap.clone())),

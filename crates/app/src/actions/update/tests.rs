@@ -1688,6 +1688,65 @@ fn guest_active_window_read_updates_activity_and_logs_only_frontmost_changes() {
     assert!(studio.logs.page(0, 256).contains("Safari"));
 }
 
+#[test]
+fn guest_reports_prove_the_agent_active() {
+    // A live guest report is liveness proof even before any
+    // clipboard traffic: the network and active-window reads stamp
+    // `agent_active` (the IME bridge and Guest Tools gates read it),
+    // while empty/error/malformed reports do not.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    assert!(!studio.bridge.agent_active);
+
+    // Empty and failed network reads prove nothing.
+    let _ = update(
+        &mut studio,
+        Message::GuestNetworkRead(Ok(String::from("  "))),
+    );
+    assert!(!studio.bridge.agent_active);
+    assert_eq!(studio.bridge.network_report, None);
+    let _ = update(
+        &mut studio,
+        Message::GuestNetworkRead(Err(String::from("down"))),
+    );
+    assert!(!studio.bridge.agent_active);
+
+    // A malformed active-window report proves nothing either.
+    let _ = update(
+        &mut studio,
+        Message::GuestActiveWindowRead(Ok(String::from("{broken"))),
+    );
+    assert!(!studio.bridge.agent_active);
+
+    // A real network report: agent proven, report stored.
+    let _ = update(
+        &mut studio,
+        Message::GuestNetworkRead(Ok(String::from("en0=10.0.2.15"))),
+    );
+    assert!(studio.bridge.agent_active);
+    assert_eq!(
+        studio.bridge.network_report.as_deref(),
+        Some("en0=10.0.2.15")
+    );
+
+    // The active-window path alone proves it too (fresh studio).
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    assert!(!studio.bridge.agent_active);
+    let _ = update(
+        &mut studio,
+        Message::GuestActiveWindowRead(Ok(String::from(
+            "{\"front_pid\":20,\"disp\":[1920,1080],\"wins\":[{\"pid\":20,\"app\":\"Terminal\"}]}",
+        ))),
+    );
+    assert!(studio.bridge.agent_active);
+    assert!(studio.bridge.guest_activity.is_some());
+
+    // Bridge exit still clears it (existing reset semantics kept).
+    let _ = update(&mut studio, Message::BridgeExited(Ok(())));
+    assert!(!studio.bridge.agent_active);
+}
+
 /// A finished-export payload fixture for the routing table below.
 fn diagnostics_export_fixture() -> crate::DiagnosticsDialogData {
     crate::DiagnosticsDialogData {
@@ -1895,6 +1954,7 @@ fn every_message() -> Vec<Message> {
         Message::SetDisplays(2),
         Message::ToggleAutoResolution(false),
         Message::ToggleBorderless(false),
+        Message::ToggleImeBridge(false),
         Message::SetFullscreenHotkeyEnabled(true),
         Message::EditFullscreenHotkeyChord(String::from("Ctrl+Shift+F")),
         Message::SetClipboardEnabled(false),
@@ -2150,6 +2210,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::SetDisplays(_)
         | Message::ToggleAutoResolution(_)
         | Message::ToggleBorderless(_)
+        | Message::ToggleImeBridge(_)
         | Message::SetFullscreenHotkeyEnabled(_)
         | Message::EditFullscreenHotkeyChord(_)
         | Message::SetClipboardEnabled(_)

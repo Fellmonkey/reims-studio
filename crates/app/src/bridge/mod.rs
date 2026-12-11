@@ -1,8 +1,11 @@
 //! Guest bridge: dropped-file copying and the in-process clipboard bridge.
 mod clipboard_sync;
 mod drop_files;
+mod ime;
 mod tasks;
 mod typing;
+
+pub(crate) use ime::{ImeNotice, disable_ime_hook, start_ime_hook, stop_ime_hook};
 
 pub(crate) use clipboard_sync::{
     GuestTypedClipboard, HostTypedCapture, claim_paste, confirm_paste_done, new_paste_claim_token,
@@ -127,7 +130,20 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     studio.bridge.stop = Some(stop);
     studio.bridge.healthy = true;
+    studio
+        .bridge
+        .ime_healthy_flag
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     studio.push_log(studio.locale.tr("act-bridge-started-log"));
+    // The Windows IME hook rides the bridge session: installed here
+    // when the setting is on, suspended again by `stop_bridge`.
+    // Failures are one log line (never the typed text) and leave the
+    // bridge itself untouched.
+    match start_ime_hook(studio) {
+        Ok(true) => studio.push_log(studio.locale.tr("act-ime-hook-started-log")),
+        Ok(false) => {}
+        Err(error) => studio.push_log(studio.locale.tr_error("act-ime-hook-failed-log", error)),
+    }
     Task::perform(
         async move {
             let server = reims_guest_bridge::serve(config);
@@ -164,6 +180,16 @@ pub(crate) fn reset_bridge_session(studio: &mut Studio) {
     studio.bridge.paste_claim = None;
     studio.bridge.frontmost_paste = None;
     studio.bridge.frontmost_write_pending = false;
+    // The IME hook must not intercept into a dead session either:
+    // its agent gate closes with the reset (the tick re-syncs it
+    // from `agent_active` while a session is live).
+    if let Some(hook) = &studio.bridge.ime_hook {
+        hook.set_agent_active(false);
+    }
+    studio
+        .bridge
+        .ime_healthy_flag
+        .store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The clipboard policy in effect right now: the saved VM's effective
@@ -189,6 +215,9 @@ pub(crate) fn stop_bridge(studio: &mut Studio) {
         studio.bridge.agent_active = false;
         reset_bridge_session(studio);
     }
+    // Outside the stop-token block on purpose: a hook installed
+    // against a bridge that already exited must still go quiet.
+    disable_ime_hook(studio);
 }
 
 #[cfg(test)]

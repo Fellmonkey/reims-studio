@@ -110,6 +110,9 @@ pub(crate) enum Message {
     ToggleAutoResolution(bool),
     /// Start with the guest window borderless.
     ToggleBorderless(bool),
+    /// Bridge Windows IME text into the guest (Windows only). On a
+    /// running VM this starts/stops the hook at once.
+    ToggleImeBridge(bool),
     /// Arm or disarm the fullscreen hotkey preference.
     SetFullscreenHotkeyEnabled(bool),
     /// Edit the fullscreen chord draft as typed (Settings text field;

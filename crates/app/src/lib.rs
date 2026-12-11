@@ -61,6 +61,9 @@ use crate::ui::help::HelpEntry;
 pub use boot::run;
 
 pub(crate) use boot::needs_fast_tick;
+// Test-only at the crate root: production code calls it inside `boot`.
+#[cfg(test)]
+pub(crate) use boot::tick_interval;
 pub(crate) use bridge::{
     GuestTypedClipboard, HostTypedCapture, copy_dropped_file, current_clipboard_policy,
     frontmost_clipboard_write_task, frontmost_paste_press_task, guest_clipboard_stats_task,

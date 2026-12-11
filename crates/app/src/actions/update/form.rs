@@ -440,6 +440,26 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
             apply_display_settings(studio);
             Task::none()
         }
+        Message::ToggleImeBridge(on) => {
+            studio.form.ime_bridge = on;
+            apply_display_settings(studio);
+            // Live apply on a running VM: enabling installs the hook
+            // at once, disabling unloads it (Drop). The tick keeps
+            // target/enabled/agent synced from here on. Log lines
+            // carry no typed text — there is none to carry yet.
+            if on {
+                match crate::bridge::start_ime_hook(studio) {
+                    Ok(true) => studio.push_log(studio.locale.tr("act-ime-hook-started-log")),
+                    Ok(false) => {}
+                    Err(error) => {
+                        studio.push_log(studio.locale.tr_error("act-ime-hook-failed-log", error))
+                    }
+                }
+            } else {
+                crate::bridge::stop_ime_hook(studio);
+            }
+            Task::none()
+        }
         Message::SetFullscreenHotkeyEnabled(on) => {
             if on {
                 // Arming validates the draft as typed: an invalid chord

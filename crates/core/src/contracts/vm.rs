@@ -925,6 +925,15 @@ pub struct VmConfig {
     /// never removes the ability to close or move the window by keyboard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub borderless: bool,
+    /// Bridge Windows IME (`VK_PACKET`) text into the guest over the
+    /// bridge's `/input/type` queue instead of letting it fall into the
+    /// QEMU window, so CJK/emoji/voice input composed on the host lands
+    /// in the guest. Windows-host only; the launcher installs a
+    /// low-level keyboard hook while it runs. Off by default on purpose:
+    /// a global LL hook reads as an antivirus heuristic, so it is never
+    /// enabled unasked (the Reims-Go default-on behavior is NOT copied).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ime_bridge: bool,
     /// Sync clipboard files and images in both directions, not only text.
     /// Off by default: file payloads are heavier than text and the guest
     /// must visibly receive them, so they are never enabled unasked.
@@ -980,6 +989,7 @@ impl VmConfig {
             auto_resolution: false,
             target_display: None,
             borderless: false,
+            ime_bridge: false,
             clipboard_files: false,
             clipboard: None,
             shared_folders: Vec::new(),
@@ -1524,6 +1534,7 @@ mod tests {
             "auto_resolution",
             "target_display",
             "borderless",
+            "ime_bridge",
             "clipboard_files",
             "shared_folders",
         ] {
@@ -1537,6 +1548,7 @@ mod tests {
         config.auto_resolution = true;
         config.target_display = Some(String::from("\\\\.\\DISPLAY2"));
         config.borderless = true;
+        config.ime_bridge = true;
         config.clipboard_files = true;
         config.shared_folders = vec![SharedFolder {
             id: String::from("docs"),

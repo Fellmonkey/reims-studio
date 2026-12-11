@@ -39,6 +39,9 @@ pub(crate) struct VmFormState {
     pub(crate) auto_resolution: bool,
     /// Start with the guest window borderless.
     pub(crate) borderless: bool,
+    /// Bridge Windows IME text into the guest (Windows host only;
+    /// default off — see `VmConfig::ime_bridge`).
+    pub(crate) ime_bridge: bool,
     /// Clipboard sync policy (enabled, direction, per-kind toggles),
     /// seeded from the saved VM's effective policy at boot — the whole
     /// policy rides the form like the keymap does.
@@ -253,6 +256,9 @@ pub(crate) struct PreviewState {
     pub(crate) busy: bool,
     /// Why the last screen capture failed, shown as a quiet hint.
     pub(crate) error: Option<String>,
+    /// When the last screen capture was spawned; the tick gates the
+    /// next screendump on a minimum interval from this stamp.
+    pub(crate) last_capture: Option<std::time::Instant>,
 }
 
 /// Automatic macOS installer preparation (distinct from engine installs).

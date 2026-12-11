@@ -190,6 +190,21 @@ fn toggle_row_with_note<'a>(
     on_toggle: fn(bool) -> Message,
     note: String,
 ) -> Ui<'a> {
+    toggle_row_with_note_enabled(studio, theme, label_key, on, true, on_toggle, note)
+}
+
+/// [`toggle_row_with_note`] with the switch's enabled state: a
+/// platform-gated setting stays visible but cannot be flipped where
+/// it cannot work.
+fn toggle_row_with_note_enabled<'a>(
+    studio: &'a Studio,
+    theme: &'a Theme,
+    label_key: &'static str,
+    on: bool,
+    enabled: bool,
+    on_toggle: fn(bool) -> Message,
+    note: String,
+) -> Ui<'a> {
     let rtl = studio.locale.rtl();
     // The label carries the remaining row width itself (Fill text inside a
     // Fill container), so long labels wrap inside the card instead of
@@ -203,7 +218,10 @@ fn toggle_row_with_note<'a>(
     )
     .width(Length::Fill)
     ._boxed();
-    let switch: Ui<'a> = shadcn_iced::switch::switch(on).on_toggle(on_toggle).into();
+    let switch: Ui<'a> = shadcn_iced::switch::switch(on)
+        .on_toggle(on_toggle)
+        .disabled(!enabled)
+        .into();
     let items = if rtl {
         vec![switch, label]
     } else {
@@ -217,6 +235,17 @@ fn toggle_row_with_note<'a>(
     ]
     .spacing(tokens::GAP_XS)
     ._boxed()
+}
+
+/// The IME-bridge row's note: the plain explanation plus, off
+/// Windows, the Windows-only sentence where the switch is disabled.
+fn ime_bridge_note(studio: &Studio) -> String {
+    let mut note = studio.locale.tr("cfg-display-ime-bridge-note");
+    if !cfg!(windows) {
+        note.push(' ');
+        note.push_str(&studio.locale.tr("cfg-display-ime-bridge-windows-only"));
+    }
+    note
 }
 
 /// One engine-update channel subscription row: channel name at the
@@ -1018,6 +1047,16 @@ fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 studio.form.borderless,
                 Message::ToggleBorderless,
                 "cfg-display-borderless-note",
+            ),
+            t::divider(),
+            toggle_row_with_note_enabled(
+                studio,
+                theme,
+                "cfg-display-ime-bridge",
+                studio.form.ime_bridge,
+                cfg!(windows),
+                Message::ToggleImeBridge,
+                ime_bridge_note(studio),
             ),
             t::divider(),
             column![

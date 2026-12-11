@@ -492,6 +492,7 @@ pub(crate) fn boot_from(
         seed_displays,
         seed_auto_resolution,
         seed_borderless,
+        seed_ime_bridge,
         seed_clipboard,
         seed_ram,
         seed_vcpus,
@@ -505,6 +506,7 @@ pub(crate) fn boot_from(
             true,
             1,
             true,
+            false,
             false,
             reims_core::prelude::ClipboardPolicy::from_legacy_files_enabled(true),
             DEFAULT_RAM_MIB.to_string(),
@@ -521,6 +523,7 @@ pub(crate) fn boot_from(
                 config.displays,
                 config.auto_resolution,
                 config.borderless,
+                config.ime_bridge,
                 reims_core::contracts::effective_clipboard_policy(config),
                 config.ram_mib.to_string(),
                 config.vcpus.to_string(),
@@ -578,6 +581,7 @@ pub(crate) fn boot_from(
             displays: seed_displays,
             auto_resolution: seed_auto_resolution,
             borderless: seed_borderless,
+            ime_bridge: seed_ime_bridge,
             clipboard: seed_clipboard,
             audio: seed_audio,
             graphics: seed_graphics,
@@ -634,6 +638,7 @@ pub(crate) fn boot_from(
             frame: None,
             busy: false,
             error: None,
+            last_capture: None,
         },
         installer: InstallerUiState {
             state: installer,
@@ -675,6 +680,12 @@ pub(crate) fn boot_from(
             clipboard_applied_id: 0,
             clipboard_pending_text: None,
             agent_active: false,
+            ime_hook: None,
+            ime_probe: None,
+            ime_healthy_flag: Arc::new(AtomicBool::new(false)),
+            ime_dispatcher_stop: None,
+            ime_dispatcher_join: None,
+            ime_log_rx: None,
             network_report: None,
             network_pending: false,
             active_window_pending: false,
@@ -789,14 +800,42 @@ pub(crate) fn animation_frames_needed(store: &Store) -> bool {
 
 /// Whether periodic work needs the fast (250 ms) tick right now.
 ///
-/// Every tick rebuilds the whole view and, on the tiny-skia software
-/// renderer, re-rasters the entire window — at 4 fps idle that measurably
-/// janks scrolling and burns CPU for nothing. While the VM runs (clipboard
-/// sync, live meters, preview) or any progress is in flight the fast tick
-/// stays; otherwise the tick relaxes to one second and the periodic gates
-/// in the tick handler divide by a smaller factor to keep their cadence.
+/// Every tick rebuilds the whole view and, on the software renderer,
+/// re-rasters the entire window — at 4 fps idle that measurably janks
+/// scrolling and burns CPU for nothing. The fast tick is therefore
+/// owed only where sub-second cadence is actually consumed:
+///
+/// * the Dashboard with a launched VM (live preview and meters, the
+///   paste poll, host-clipboard probes);
+/// * a modal or toast on screen (expiry and progress chrome);
+/// * a bridge operation in flight whose deadlines are sub-second
+///   (a frontmost send — soft/hard deadlines of 1.2 s/3 s — or a
+///   staged paste claim the host must press for). The guest-to-host
+///   longpoll is *not* listed: it is steady-state while the bridge is
+///   healthy and its completion handler restarts it immediately, so
+///   the tick only ever launches it, which one second does fine;
+/// * any progress operation already in flight (installs, downloads,
+///   suspend/compact), as before.
+///
+/// Everything else keeps its wall-clock cadence at the relaxed
+/// one-second tick: the tick handler's `periodic` divisor shrinks so
+/// host/VM meters, bridge health, liveness and adoption still run
+/// every two seconds, guest-window preferences apply within a second,
+/// and the network/active-window reports simply poll less often
+/// while their page is not even visible.
 pub(crate) fn needs_fast_tick(studio: &Studio) -> bool {
-    studio.vm.launched
+    (studio.vm.launched && studio.stage == Stage::Dashboard)
+        || studio.form.modal.is_some()
+        || studio.snapshots.resize_open
+        || studio.snapshots.confirm.is_some()
+        || studio.snapshots.start_confirm_installer
+        || studio.vm.vm_confirm.is_some()
+        || !studio.toasts.is_empty()
+        || studio.bridge.clipboard_capture_pending
+        || studio.bridge.paste_sending
+        || studio.bridge.paste_claim.is_some()
+        || studio.bridge.frontmost_paste.is_some()
+        || studio.bridge.frontmost_write_pending
         || studio.engine_install.installing
         || matches!(studio.installer.state, InstallerState::Downloading(_))
         || matches!(
@@ -809,14 +848,20 @@ pub(crate) fn needs_fast_tick(studio: &Studio) -> bool {
         || studio.pending_action.is_some()
 }
 
-pub(crate) fn subscription(studio: &Studio) -> Subscription<Message> {
-    // The tick drives toast expiry and live progress. Its cadence adapts:
-    // fast while anything is live, relaxed while idle (see needs_fast_tick).
-    let interval = if needs_fast_tick(studio) {
+/// The tick period for the current state: [`constants::TICK`] while
+/// [`needs_fast_tick`], one second otherwise.
+pub(crate) fn tick_interval(studio: &Studio) -> std::time::Duration {
+    if needs_fast_tick(studio) {
         constants::TICK
     } else {
         std::time::Duration::from_secs(1)
-    };
+    }
+}
+
+pub(crate) fn subscription(studio: &Studio) -> Subscription<Message> {
+    // The tick drives toast expiry and live progress. Its cadence adapts:
+    // fast while anything is live, relaxed while idle (see needs_fast_tick).
+    let interval = tick_interval(studio);
     let tick = iced::time::every(interval).map(|_| Message::Tick);
     // Files dropped on the window land in the guest's shared folder; resizes
     // feed the responsive wide/narrow layout choice.

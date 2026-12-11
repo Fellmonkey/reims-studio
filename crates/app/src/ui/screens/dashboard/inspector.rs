@@ -219,6 +219,24 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         {
             controls.push(t::badge(tr.tr("dash-log-truncated"), t::Tone::Warning));
         }
+        if ui.query.trim().is_empty() && ui.filtered_cache.len() > crate::log_view::LOG_RENDER_CAP {
+            controls.push(t::badge(
+                tr.tr_args(
+                    "dash-log-showing-last",
+                    &crate::i18n::make_args([
+                        (
+                            "shown",
+                            crate::i18n::num_arg(crate::log_view::LOG_RENDER_CAP as u64),
+                        ),
+                        (
+                            "total",
+                            crate::i18n::num_arg(ui.filtered_cache.len() as u64),
+                        ),
+                    ]),
+                ),
+                t::Tone::Info,
+            ));
+        }
         let lines = crate::log_view::visible_lines(studio);
         let body: Ui<'a> = if lines.is_empty() {
             let key = match ui.tab {

@@ -71,6 +71,8 @@ input_drain_tmp_file="${state_dir}/input-drain.txt"
 input_type_tmp_file="${state_dir}/input-type.txt"
 paste_seq_file="${state_dir}/paste-seq.count"
 paste_snap_dir="${state_dir}/paste-snap"
+input_last_error_file="${state_dir}/input-last-error"
+paste_signal_status_file="${state_dir}/paste-signal.status"
 frontmost_tmp_file="${state_dir}/frontmost.txt"
 wingeom_bin="${state_dir}/wingeom"
 clip_detect_tmp_file="${state_dir}/clip-types.txt"
@@ -98,6 +100,8 @@ wingeom_reader_pid_file="${state_dir}/wingeom-reader.pid"
 #   counter_src       outcome-counter source ("main" in this shell,
 #                     "mount" in the mount-tick subshell, "sync" in the
 #                     background sync worker: see bump_counter)
+#   input_last_error  last queued-typing outcome tag (see
+#                     set_input_last_error); "" until the first inject
 #   self_pid_value    result of the last self_pid call (call it bare,
 #                     never in a command substitution: see self_pid)
 sync_newstate=""
@@ -110,6 +114,7 @@ self_pid_value=""
 folders_tmp_counter=0
 wingeom_gen_counter=0
 counter_src="main"
+input_last_error=""
 last=""
 seen_text=""
 clip_has_files=0
@@ -138,6 +143,11 @@ wingeom_pid=""
 wingeom_reader_pid=""
 
 mkdir -p "$state_dir" || true
+
+# Reload the last typing-outcome tag across agent restarts (written by
+# set_input_last_error on every inject outcome), sanitized the same way;
+# empty ("none" in the report) until the first inject ever runs.
+input_last_error="$(cat "$input_last_error_file" 2>/dev/null | tr -dc 'a-z0-9-' || true)"
 
 # --- Signal cleanup and small validators -------------------------------------
 
@@ -313,7 +323,10 @@ run_osascript_bounded() {
   # Stage stdin synchronously first (see stage_stdin_to_file).
   boa_stdin_file="${boa_out}.stdin"
   stage_stdin_to_file "$boa_stdin_file"
-  run_bounded "$boa_secs" "$boa_out" "$boa_err" "$boa_stdin_file" osascript -
+  # The remaining "$@" MUST follow the stdin-script "-": osascript
+  # passes everything after "-" as argv to `on run`. Dropping it made
+  # every argv-using script die with "Can't get item 1 of {}" (-1728).
+  run_bounded "$boa_secs" "$boa_out" "$boa_err" "$boa_stdin_file" osascript - "$@"
   boa_rc=$?
   rm -f "$boa_stdin_file" 2>/dev/null || true
   return "$boa_rc"
@@ -440,12 +453,32 @@ bridge_post_stdin() {
     --data-binary @- "$1" >/dev/null 2>&1
 }
 
+# bridge_post_stdin twin for the /input/paste signal in inject_text_paste:
+# same retrying flags, plus the HTTP status captured via -w into
+# $paste_signal_status_file so the caller can tell a bridge 504 (paste
+# never confirmed) / curl timeout (rc 28) from any other signal failure
+# for input_last_error. The status goes to a FILE, not a global: the
+# caller pipes the seq through stdin, and a pipeline component's globals
+# die with its subshell. With --retry, -w prints one code per attempt;
+# only the last three digits (the final attempt's code) are kept.
+bridge_post_paste_signal() {
+  paste_signal_status="$(curl -fsS --connect-timeout 3 --max-time 10 \
+    --retry 2 --retry-delay 1 -X POST \
+    -H "Authorization: Bearer ${token}" --data-binary @- -o /dev/null \
+    -w '%{http_code}' "$1" 2>/dev/null)"
+  paste_signal_rc=$?
+  paste_signal_status="$(printf '%s' "$paste_signal_status" | tail -c 3)"
+  printf '%s' "$paste_signal_status" > "$paste_signal_status_file" 2>/dev/null || true
+  return "$paste_signal_rc"
+}
+
 # Fast variants for per-tick work (no retries, short deadline). The
-# remaining retrying poster, bridge_post_stdin above, is used only by:
-# the detached network report, the clipboard/from-files registration
-# in sync_guest_files, and the /input/paste signal in
-# inject_text_paste (losing a registration or the paste signal loses
-# the payload itself, unlike the calls below). Everything else is
+# remaining retrying posters are used only by: bridge_post_stdin for
+# the detached network report and the clipboard/from-files registration
+# in sync_guest_files, and bridge_post_paste_signal for the
+# /input/paste signal in inject_text_paste (losing a registration or
+# the paste signal loses the payload itself, unlike the calls below).
+# Everything else is
 # fast: bridge_post_stdin_fast for acks (the applied-id marker is
 # recorded before the ack, so a lost ack is safe), frontmost reports,
 # the wingeom reader, the legacy text POST, and bridge_post_file for
@@ -601,8 +634,8 @@ report_network() (
 "
   fi
   for counter_name in typed_files_applied typed_files_failed typed_image_applied \
-      typed_image_failed input_typed input_failed sync_downloaded sync_uploaded \
-      sync_conflicts sync_errors sync_deleted; do
+      typed_image_failed input_typed input_failed input_wedged sync_downloaded \
+      sync_uploaded sync_conflicts sync_errors sync_deleted; do
     # Sum the legacy numeric file plus every per-source file (see
     # bump_counter): missing or non-numeric parts count as 0.
     counter_value="$(read_number_file "${state_dir}/${counter_name}.count" 0)"
@@ -617,6 +650,17 @@ report_network() (
 "
     fi
   done
+  # Last queued-typing outcome tag (see set_input_last_error): always
+  # reported, sanitized to [a-z0-9-] with no spaces, "none" until the
+  # first inject. The persisted file is the fallback when the global
+  # is empty in this subshell (e.g. a setter that ran in a subshell).
+  report_last_error="$(printf '%s' "${input_last_error:-}" | tr -dc 'a-z0-9-')"
+  if [ -z "$report_last_error" ]; then
+    report_last_error="$(cat "$input_last_error_file" 2>/dev/null | tr -dc 'a-z0-9-' || true)"
+  fi
+  [ -n "$report_last_error" ] || report_last_error="none"
+  report="${report}input_last_error=${report_last_error}
+"
   # No glob here: launchd runs this script under /bin/sh, so find output is
   # consumed line by line instead of relying on word splitting.
   mounted_list=""
@@ -2427,6 +2471,22 @@ sync_share_roots() {
 # keystroke is the fallback; either way failures are counted in
 # input_failed instead of looking typed.
 
+# Records the outcome tag of the latest queued-typing attempt in the
+# input_last_error global (reported in the network report, where a
+# bare input_failed count cannot say WHY typing fails). Tags: ok,
+# stage-failed, stage-timeout, restore-failed, persist-failed,
+# signal-failed, signal-timeout, keystroke-failed, decode-failed.
+# Sanitized to [a-z0-9-] only (no spaces ever reach the report) and
+# persisted best-effort so the tag survives agent restarts. Callers
+# must run in the main shell: a setter call inside a command
+# substitution would lose the global to the subshell (the file write
+# would still land, and report_network falls back to it).
+set_input_last_error() {
+  input_last_error="$(printf '%s' "$1" | tr -dc 'a-z0-9-')"
+  [ -n "$input_last_error" ] || input_last_error="none"
+  printf '%s' "$input_last_error" > "$input_last_error_file" 2>/dev/null || true
+}
+
 stage_paste_snapshot() {
   # $1 = snap dir. Prints line 1 = staged changeCount, line 2 = hold
   # seconds, remaining lines = manifest (item TAB type TAB file).
@@ -2492,16 +2552,72 @@ on run argv
     set fileData to (current application's NSData's dataWithContentsOfFile:(textPath))
     set theText to (current application's NSString's alloc)'s initWithData:fileData encoding:(current application's NSUTF8StringEncoding)
     if theText is missing value then error "cannot read staged text"
-    set stagedItem to current application's NSPasteboardItem's alloc()'s init()
-    stagedItem's setString:(theText) forType:(current application's NSPasteboardTypeString)
-    stagedItem's setString:("") forType:("org.nspasteboard.TransientType")
-    stagedItem's setString:("") forType:("org.nspasteboard.AutoGeneratedType")
-    stagedItem's setString:("") forType:("org.nspasteboard.ConcealedType")
+    -- Stage by writing the string straight to the pasteboard, not via
+    -- an NSPasteboardItem + writeObjects: that path silently produced
+    -- a pasteboard no receiving app would read (the item's setString
+    -- and the writeObjects result went unchecked), while a manual
+    -- Cmd+V of ordinary clipboard content worked. setString:forType:
+    -- on the pasteboard itself returns BOOL and adds the type to the
+    -- contents, so after clearContents it creates the sole item.
     pb's clearContents()
-    pb's writeObjects:({stagedItem})
+    set stagedSetOk to pb's setString:(theText) forType:(current application's NSPasteboardTypeString)
+    if stagedSetOk is false then error "cannot set staged string"
+    -- Read-back verification: what a reader at Cmd+V gets must be
+    -- exactly theText. Failing here aborts BEFORE the staged-cc write
+    -- below, so no staged-cc exists and the caller retains the
+    -- snapshot (manifest.txt is already persisted) for a later
+    -- restore instead of signalling a paste holding nothing readable.
+    set readBack to pb's stringForType:(current application's NSPasteboardTypeString)
+    if readBack is missing value then error "staged string readback mismatch"
+    if (readBack as text) is not equal to (theText as text) then error "staged string readback mismatch"
+    -- Stealth markers AFTER the read-back, best-effort: each
+    -- setString:forType: adds its type to the same item (types
+    -- accumulate until the next clearContents), so they belong after
+    -- the strict check above -- a marker failure must not fail a
+    -- stage whose string already verified, and markers written first
+    -- could mask a broken main write. Clipboard managers told to
+    -- ignore transient/autogenerated/concealed content skip these.
+    try
+        pb's setString:("") forType:("org.nspasteboard.TransientType")
+    end try
+    try
+        pb's setString:("") forType:("org.nspasteboard.AutoGeneratedType")
+    end try
+    try
+        pb's setString:("") forType:("org.nspasteboard.ConcealedType")
+    end try
+    -- A marker write is not expected to disturb the string type, but
+    -- the readable string is the whole point of staging: if it is
+    -- gone or changed, write it again and re-verify before anything
+    -- signals a paste.
+    set finalReadBack to pb's stringForType:(current application's NSPasteboardTypeString)
+    set guardTry to 0
+    repeat while guardTry < 2
+        set finalOk to false
+        if finalReadBack is not missing value then
+            if (finalReadBack as text) is equal to (theText as text) then
+                set finalOk to true
+            end if
+        end if
+        if finalOk then
+            set guardTry to 2
+        else
+            set stagedResetOk to pb's setString:(theText) forType:(current application's NSPasteboardTypeString)
+            if stagedResetOk is false then error "cannot set staged string"
+            set finalReadBack to pb's stringForType:(current application's NSPasteboardTypeString)
+            set guardTry to guardTry + 1
+        end if
+    end repeat
+    set finalOk to false
+    if finalReadBack is not missing value then
+        if (finalReadBack as text) is equal to (theText as text) then
+            set finalOk to true
+        end if
+    end if
+    if finalOk is false then error "staged string readback mismatch"
     set stagedCc to pb's changeCount()
     -- Persist the staged changeCount atomically into the snap dir
-    -- ITSELF, immediately after writeObjects and before the hold
+    -- ITSELF, immediately after the staged string write and before the hold
     -- computation or the return value: if the process is killed or
     -- times out from here on, the shell finds this cc file and retains
     -- the snapshot dir for next-inject restore instead of deleting the
@@ -2599,6 +2715,58 @@ end run
 APPLESCRIPT
 }
 
+quarantine_wedged_paste_snap() {
+  # Renames the retained paste snapshot aside so a snapshot whose
+  # restore keeps failing stops wedging every later inject forever.
+  # The dir (the only copy of the user's previous clipboard in that
+  # case) is PRESERVED as paste-snap.wedged.<unix-ts> next to the snap
+  # dir for manual recovery/diagnosis -- never deleted here -- and
+  # only the latest 3 wedged dirs are kept (older ones are removed).
+  # Returns nonzero only when the rename itself fails; pruning is
+  # best-effort. The input_wedged counter is bumped on success.
+  paste_wedged_ts="$(date +%s 2>/dev/null || true)"
+  case "$paste_wedged_ts" in
+    ''|*[!0-9]*) paste_wedged_ts="unknown" ;;
+  esac
+  paste_wedged_dir="${state_dir}/paste-snap.wedged.${paste_wedged_ts}"
+  paste_wedged_try=0
+  while [ -e "$paste_wedged_dir" ]; do
+    paste_wedged_try=$((paste_wedged_try + 1))
+    paste_wedged_dir="${state_dir}/paste-snap.wedged.${paste_wedged_ts}-${paste_wedged_try}"
+  done
+  mv "$paste_snap_dir" "$paste_wedged_dir" 2>/dev/null || return 1
+  bump_counter input_wedged
+  # Prune to the latest 3 wedged dirs. find+sort (no glob, no word
+  # splitting: state paths may contain spaces), sorted NUMERICALLY by
+  # the timestamp suffix (lexical order would misorder different
+  # widths; a non-numeric suffix keys as 0, i.e. oldest). The listing
+  # rides a temp file outside the wedged glob namespace; each line is
+  # "<ts> <path>" and only the first field is stripped again below.
+  paste_wedged_list_file="${state_dir}/paste-snap.wedged-prune.txt"
+  find "$state_dir" -maxdepth 1 -type d -name 'paste-snap.wedged.*' 2>/dev/null \
+    | awk '{ p=$0; n=split(p, parts, "/"); base=parts[n]
+        sub(/^paste-snap\.wedged\./, "", base); ts=base
+        sub(/[^0-9].*$/, "", ts); if (ts == "") ts=0
+        print ts " " p }' \
+    | LC_ALL=C sort -n > "$paste_wedged_list_file" 2>/dev/null || true
+  paste_wedged_total="$(wc -l < "$paste_wedged_list_file" 2>/dev/null || true)"
+  paste_wedged_total="$(printf '%s' "$paste_wedged_total" | tr -dc '0-9')"
+  case "$paste_wedged_total" in
+    ''|*[!0-9]*) paste_wedged_total=0 ;;
+  esac
+  paste_wedged_seen=0
+  while IFS= read -r paste_wedged_line || [ -n "$paste_wedged_line" ]; do
+    [ -n "$paste_wedged_line" ] || continue
+    paste_wedged_seen=$((paste_wedged_seen + 1))
+    if [ "$paste_wedged_seen" -le $((paste_wedged_total - 3)) ]; then
+      paste_wedged_old="${paste_wedged_line#* }"
+      rm -rf "$paste_wedged_old" 2>/dev/null || true
+    fi
+  done < "$paste_wedged_list_file"
+  rm -f "$paste_wedged_list_file" 2>/dev/null || true
+  return 0
+}
+
 inject_text_paste() {
   # $1 = paste sequence (monotonic, so bridge confirmations cannot be
   # confused with an earlier paste). Nonzero exit = not confirmed.
@@ -2613,13 +2781,27 @@ inject_text_paste() {
   # both pre-clear markers already exist, so it never retains alone.
   # A retained snapshot is restored BEFORE any removal; the dir goes
   # away only after the restore succeeds or reports the staged
-  # clipboard was superseded by a user copy. A restore that errors
-  # again keeps the dir untouched and aborts this inject. The no-cc
+  # clipboard was superseded by a user copy. Wedge quarantine
+  # semantics (chosen): a restore that errors in THIS call -- after
+  # the existing restore attempt below, which is the conditional one
+  # (the AS compares the persisted staged-cc against the current
+  # changeCount; no valid cc anywhere means the legacy unconditional
+  # restore) -- quarantines the dir aside in the SAME call
+  # (paste-snap.wedged.<ts>, input_wedged bumped, retained state
+  # reset) and this inject proceeds with a fresh stage, instead of
+  # aborting forever on a wedged snapshot. Quarantine therefore never
+  # happens without a restore attempt first, and exactly one failed
+  # restore in this call is enough. Only when the rename itself
+  # fails does the old abort-this-inject behaviour apply. The wedged
+  # dir keeps the previous clipboard files for manual recovery; the
+  # pasteboard may still hold the staged text until the fresh stage
+  # overwrites it. The no-cc
   # case (manifest.txt present, no valid cc anywhere) restores
   # unconditionally: the snap files are then the only copy of the
   # previous clipboard, so data preservation wins over the clobber
   # risk to a copy made meanwhile (failure-only path).
   paste_retained=0
+  paste_restore_failed=0
   if [ -f "${paste_snap_dir}/manifest.txt" ] \
       || [ -f "${paste_snap_dir}/staged-cc" ]; then
     paste_retained=1
@@ -2655,20 +2837,29 @@ inject_text_paste() {
       esac
     fi
     if [ -f "${paste_snap_dir}/manifest.txt" ]; then
+      # The restore above the quarantine: conditional on the persisted
+      # staged-cc matching the current changeCount inside the AS (or
+      # unconditional when no valid cc was persisted). Only its
+      # failure in this call triggers the wedge quarantine below.
+      paste_retained_restore_ok=0
       if restore_paste_snapshot "$persisted_cc" "$paste_snap_dir" "${paste_snap_dir}/manifest.txt"; then
         persisted_restore_out="$(cat "$osa_out_file" 2>/dev/null || true)"
         case "$persisted_restore_out" in
           restored|kept-user-copy)
-            rm -rf "$paste_snap_dir" 2>/dev/null || true
-            ;;
-          *)
-            bump_counter input_failed
-            return 1
+            paste_retained_restore_ok=1
             ;;
         esac
+      fi
+      if [ "$paste_retained_restore_ok" -eq 1 ]; then
+        rm -rf "$paste_snap_dir" 2>/dev/null || true
       else
         bump_counter input_failed
-        return 1
+        set_input_last_error restore-failed
+        if quarantine_wedged_paste_snap; then
+          paste_retained=0
+        else
+          return 1
+        fi
       fi
     else
       # staged-cc without manifest.txt: the AS script writes
@@ -2677,14 +2868,27 @@ inject_text_paste() {
       # names. Remove it and proceed rather than wedging every later
       # inject on a snapshot that can never be restored.
       bump_counter input_failed
+      set_input_last_error restore-failed
       rm -rf "$paste_snap_dir" 2>/dev/null || true
     fi
   fi
   rm -rf "$paste_snap_dir" 2>/dev/null || true
-  mkdir -p "$paste_snap_dir" || return 1
+  if ! mkdir -p "$paste_snap_dir"; then
+    set_input_last_error persist-failed
+    return 1
+  fi
   stage_out="$(stage_paste_snapshot "$paste_snap_dir")"
   stage_rc=$?
   if [ "$stage_rc" -ne 0 ]; then
+    # run_osascript_bounded returns 124 exactly on its bounded-runner
+    # timeout (see run_bounded); any other rc is a plain stage failure.
+    # Set here in the parent shell: stage_paste_snapshot itself ran in
+    # a command substitution, so a tag set inside it would be lost.
+    if [ "$stage_rc" -eq 124 ]; then
+      set_input_last_error stage-timeout
+    else
+      set_input_last_error stage-failed
+    fi
     # Stage failed. Retention is keyed on PRE-CLEAR markers: once
     # manifest.txt exists the stage got past snapshot capture, and
     # once staged-cc exists the pasteboard was cleared and staged —
@@ -2745,6 +2949,7 @@ inject_text_paste() {
   case "$staged_cc" in
     ''|*[!0-9]*)
       bump_counter input_failed
+      set_input_last_error persist-failed
       if [ -f "${paste_snap_dir}/staged-cc" ] \
           || [ -f "${paste_snap_dir}/manifest.txt" ]; then
         return 1
@@ -2765,6 +2970,7 @@ inject_text_paste() {
   fi
   if [ "$paste_persist_failed" -eq 1 ]; then
     bump_counter input_failed
+    set_input_last_error persist-failed
     # Immediate restore needs the AS manifest; without it the snapshot
     # is unrestorable and the dir is retained for the next inject's
     # anomaly handling instead of clearing the pasteboard blindly.
@@ -2783,10 +2989,21 @@ inject_text_paste() {
   case "$hold_secs" in
     ''|*[!0-9.]*) hold_secs="1.0" ;;
   esac
-  printf '%s' "$1" | bridge_post_stdin "${url}/input/paste"
+  printf '' > "$paste_signal_status_file" 2>/dev/null || true
+  printf '%s' "$1" | bridge_post_paste_signal "${url}/input/paste"
   signal_rc=$?
   if [ "$signal_rc" -eq 0 ]; then
     sleep "$hold_secs" 2>/dev/null || sleep 1
+  else
+    # 504 = the bridge held the request and the host never confirmed
+    # the paste; curl rc 28 = our own client timeout. Both mean the
+    # paste chord timing question, distinct from any other failure.
+    paste_signal_status="$(cat "$paste_signal_status_file" 2>/dev/null || true)"
+    if [ "$paste_signal_status" = "504" ] || [ "$signal_rc" -eq 28 ]; then
+      set_input_last_error signal-timeout
+    else
+      set_input_last_error signal-failed
+    fi
   fi
   if restore_paste_snapshot "$staged_cc" "$paste_snap_dir" "${paste_snap_dir}/manifest.txt"; then
     restore_out="$(cat "$osa_out_file" 2>/dev/null || true)"
@@ -2798,16 +3015,31 @@ inject_text_paste() {
         ;;
       *)
         bump_counter input_failed
+        set_input_last_error restore-failed
+        paste_restore_failed=1
         ;;
     esac
   else
     # Restore failed: count it and keep the snapshot dir on disk (with
     # the persisted staged changeCount) so the previous clipboard is
     # not destroyed by the failed restore; the next inject retries the
-    # restore before removing anything.
+    # restore before removing anything (and quarantines it aside if
+    # that restore fails again -- see the retention block).
     bump_counter input_failed
+    set_input_last_error restore-failed
+    paste_restore_failed=1
   fi
-  [ "$signal_rc" -eq 0 ]
+  # Return status is the signal's, as before: a failed post-paste
+  # restore must not make type_queued_input retry with the keystroke
+  # fallback (the text already landed). "ok" is recorded only when
+  # the signal confirmed AND the restore afterwards did not fail.
+  if [ "$signal_rc" -eq 0 ]; then
+    if [ "$paste_restore_failed" -eq 0 ]; then
+      set_input_last_error ok
+    fi
+    return 0
+  fi
+  return 1
 }
 
 type_queued_input() {
@@ -2821,6 +3053,7 @@ type_queued_input() {
       > "$input_type_tmp_file" 2>/dev/null || true
     if [ ! -s "$input_type_tmp_file" ]; then
       bump_counter input_failed
+      set_input_last_error decode-failed
       continue
     fi
     paste_seq=$(( $(read_number_file "$paste_seq_file" 0) + 1 ))
@@ -2848,8 +3081,10 @@ APPLESCRIPT
     keystroke_out="$(cat "$osa_out_file" 2>/dev/null || true)"
     if [ "$keystroke_rc" -eq 0 ] && [ "$keystroke_out" = "ok" ]; then
       bump_counter input_typed
+      set_input_last_error ok
     else
       bump_counter input_failed
+      set_input_last_error keystroke-failed
     fi
   done < "$input_drain_tmp_file"
   return 0

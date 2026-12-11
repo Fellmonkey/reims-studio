@@ -551,6 +551,11 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             if let Ok(report) = result
                 && !report.trim().is_empty()
             {
+                // A live agent report proves the guest agent is up,
+                // even before any clipboard traffic crosses (the
+                // other `agent_active = true` sites) — without this
+                // the IME bridge stayed gated off on a healthy VM.
+                studio.bridge.agent_active = true;
                 studio.bridge.network_report = Some(report);
             }
             Task::none()
@@ -563,6 +568,8 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             if let Ok(report) = result
                 && let Some(activity) = crate::bridge::parse_guest_activity(&report)
             {
+                // Same liveness proof as the network report above.
+                studio.bridge.agent_active = true;
                 let frontmost_changed = studio
                     .bridge
                     .guest_activity

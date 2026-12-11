@@ -1,6 +1,7 @@
 //! Periodic tick work: progress toasts, gated probes and tray polling.
 
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use iced::{Task, clipboard};
 
@@ -19,6 +20,30 @@ use crate::{
     stop_bridge, vm_is_running, vm_qmp_socket,
 };
 use reims_core::prelude::{VmConfig, resolution_setting};
+
+/// Minimum interval between two preview screendumps, whatever the tick
+/// cadence: a capture writes a full-size PPM through QMP and replaces
+/// the preview image handle, so firing one per available tick would
+/// burn a worker and force a fresh image raster for nothing.
+const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(900);
+
+/// Whether a preview screendump may start now: only on the Dashboard
+/// (the only page showing the preview), never while the window is
+/// minimized (nobody can see the frame), and never sooner than
+/// [`PREVIEW_MIN_INTERVAL`] after the previous capture was spawned.
+/// The caller keeps its other gates (VM launched, no capture already
+/// in flight, parseable QMP port, the 12-tick cadence).
+#[must_use]
+fn should_capture_preview(
+    page_is_dashboard: bool,
+    minimized: bool,
+    last_capture: Option<Instant>,
+    now: Instant,
+) -> bool {
+    page_is_dashboard
+        && !minimized
+        && last_capture.is_none_or(|last| now.duration_since(last) >= PREVIEW_MIN_INTERVAL)
+}
 
 /// Periodic tick: sentinel lifetime and live progress in the busy toast.
 pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
@@ -157,7 +182,7 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     // kind travel host-to-guest. On Windows the clipboard sequence is a
     // cheap OS call, so the tick probes it every tick and skips the
     // round entirely while it is unchanged; elsewhere (the probe spawns
-    // the clip-tool helper) the round keeps its every-4-ticks cadence.
+    // the clip-tool helper) the round keeps a one-second cadence.
     let clipboard_policy = crate::current_clipboard_policy(studio);
     if studio.vm.launched
         && studio.bridge.healthy
@@ -176,11 +201,13 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         #[cfg(not(windows))]
         let sequence_unchanged = false;
         // Windows rounds start on the tick a changed sequence is first
-        // probed; elsewhere the round keeps the every-4-ticks cadence.
+        // probed; elsewhere the round keeps a one-second wall cadence
+        // at either tick rate (`periodic / 2` ticks: 4 at the fast
+        // tick, every tick at the relaxed one).
         #[cfg(windows)]
         let due = !sequence_unchanged;
         #[cfg(not(windows))]
-        let due = studio.ticks.is_multiple_of(4);
+        let due = studio.ticks.is_multiple_of(periodic / 2);
         if due {
             studio.bridge.clipboard_capture_pending = true;
             tasks.push(
@@ -216,8 +243,9 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     if studio.vm.launched {
         // Window discovery (a process/window enumeration) runs on a
         // blocking worker, never on the UI thread: at most one probe in
-        // flight, retried every 10 ticks while the pid or window is
-        // unknown and a window preference is actually active.
+        // flight, retried every `periodic + 2` ticks (~2.5 s at the
+        // fast tick, ~4 s at the relaxed one) while the pid or window
+        // is unknown and a window preference is actually active.
         // Probing (and the Wayland warning) is only worth it for a
         // preference the launcher itself must apply to the window: a
         // shaped VM's aspect is kept by the engine natively, on Wayland
@@ -229,7 +257,11 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
             .as_ref()
             .is_some_and(|config| config.borderless || aspect_lock_fallback(config))
             || studio.vm.fullscreen_on
-            || studio.vm.fullscreen_applied;
+            || studio.vm.fullscreen_applied
+            // The IME hook needs the QEMU pid too, so discovery runs
+            // for it as well (Windows only — the toggle is inert
+            // elsewhere).
+            || (cfg!(windows) && studio.form.ime_bridge);
         let probe_reachable = !cfg!(target_os = "linux")
             || guest_window_probe_reachable(
                 std::env::var_os("WAYLAND_DISPLAY").is_some(),
@@ -245,7 +277,7 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
             && studio.ticks >= studio.vm.window_next_probe_tick
         {
             studio.vm.window_discovery_pending = true;
-            studio.vm.window_next_probe_tick = studio.ticks + 10;
+            studio.vm.window_next_probe_tick = studio.ticks + periodic + 2;
             let known_pid = studio.vm.window_pid;
             // Stamp the probe with the current boot generation: if the VM
             // stops (and the generation bumps) before it lands, the
@@ -268,7 +300,11 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
             ));
         }
         apply_guest_window_preferences(studio);
-    } else {
+    }
+    // IME hook sync rides the same tick, right after guest-window
+    // discovery (whose cached pid it reuses).
+    sync_ime_hook(studio);
+    if !studio.vm.launched {
         // Idempotent tidy-up only: the generation bump belongs to the
         // stop transition itself (`mark_stopped`, called where
         // `launched` flips to false), so a probe still in flight from
@@ -438,12 +474,24 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
                 }
             }
         }
+        // The minimized probe is `false` for now: neither iced's window
+        // events (no minimized variant) nor the platform crate (its
+        // `IsIconic` queries only ever target guest-window handles)
+        // expose the launcher window's own iconic state, so the gate
+        // is page + cadence only until a probe exists.
         if studio.vm.launched
             && studio.ticks.is_multiple_of(12)
             && !studio.preview.busy
+            && should_capture_preview(
+                studio.stage == Stage::Dashboard,
+                false,
+                studio.preview.last_capture,
+                Instant::now(),
+            )
             && let Ok(port) = studio.form.qmp_port.trim().parse::<u16>()
         {
             studio.preview.busy = true;
+            studio.preview.last_capture = Some(Instant::now());
             let socket = vm_qmp_socket(studio);
             let target = studio.portable_root.join("preview.ppm");
             tasks.push(Task::perform(
@@ -580,6 +628,60 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         ));
     }
     Task::batch(tasks)
+}
+
+/// Syncs the IME hook's gates from the live session and drains
+/// dispatcher drop notices into the log.
+///
+/// The hook is enabled while every lifetime condition holds —
+/// setting on (also checked by the caller-facing start), VM
+/// launched, bridge healthy — and only against the current boot's
+/// QEMU pid: the cached `window_pid` from guest-window discovery
+/// wins, with a direct `find_qemu_pid` fallback so the very first
+/// ticks before discovery lands still have a target. Both read on
+/// this (UI) thread in the current generation, so no stale-boot
+/// pid can be applied. The guest-agent flag is synced separately
+/// and gates only `VK_PACKET` text inside the callback (without
+/// the agent, text keeps flowing into the QEMU window exactly as
+/// before).
+fn sync_ime_hook(studio: &mut Studio) {
+    studio.bridge.ime_healthy_flag.store(
+        studio.vm.launched && studio.bridge.healthy,
+        Ordering::Relaxed,
+    );
+    if let Some(hook) = &studio.bridge.ime_hook {
+        hook.set_agent_active(studio.bridge.agent_active);
+        if studio.vm.launched && studio.bridge.healthy && studio.form.ime_bridge {
+            hook.set_enabled(true);
+            let pid = studio
+                .vm
+                .window_pid
+                .or_else(reims_platform::find_qemu_pid)
+                .unwrap_or(0);
+            hook.set_target(pid);
+        } else {
+            hook.set_enabled(false);
+            hook.set_target(0);
+        }
+    }
+    let mut notices = 0usize;
+    if let Some(rx) = &studio.bridge.ime_log_rx {
+        while rx.try_recv().is_ok() {
+            notices += 1;
+        }
+    }
+    for _ in 0..notices {
+        let drops = studio
+            .bridge
+            .ime_probe
+            .as_ref()
+            .map_or(0, |probe| probe.dispatcher_drops.load(Ordering::Relaxed));
+        studio.push_log(
+            studio
+                .locale
+                .tr_count("act-ime-dispatch-dropped-log", drops),
+        );
+    }
 }
 
 /// Stores an off-thread guest-window discovery result. A stale result
@@ -891,12 +993,16 @@ fn sync_fullscreen_hotkey(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
 
 #[cfg(test)]
 mod tests {
+    use super::PREVIEW_MIN_INTERVAL;
     use super::aspect_lock_fallback;
     use super::aspect_mismatched;
     use super::aspect_snap_allowed;
     use super::borderless_allowed;
     use super::guest_window_probe_reachable;
+    use super::should_capture_preview;
+    use crate::{SetupStep, Stage};
     use reims_core::prelude::{GraphicsMode, Resolution, VmConfig};
+    use std::time::{Duration, Instant};
 
     fn locked(width: u32, height: u32, graphics: GraphicsMode) -> VmConfig {
         let mut config = VmConfig::new("macos-tahoe");
@@ -960,6 +1066,64 @@ mod tests {
         assert!(!aspect_snap_allowed(false, true));
         assert!(!aspect_snap_allowed(true, true));
         assert!(aspect_snap_allowed(false, false));
+    }
+
+    /// The preview gate table: Dashboard only, never minimized, and
+    /// never two screendumps closer than the minimum interval — while
+    /// the first capture and any capture after the interval pass.
+    #[test]
+    fn preview_capture_gate_table() {
+        let now = Instant::now();
+        let at = |ago: Duration| Some(now - ago);
+
+        // Dashboard, visible: first capture, inside 900 ms, and at/after it.
+        assert!(should_capture_preview(true, false, None, now));
+        assert!(!should_capture_preview(
+            true,
+            false,
+            at(PREVIEW_MIN_INTERVAL - Duration::from_millis(1)),
+            now
+        ));
+        assert!(should_capture_preview(
+            true,
+            false,
+            at(PREVIEW_MIN_INTERVAL),
+            now
+        ));
+        assert!(should_capture_preview(
+            true,
+            false,
+            at(Duration::from_secs(30)),
+            now
+        ));
+
+        // Minimized blocks every timing case.
+        assert!(!should_capture_preview(true, true, None, now));
+        assert!(!should_capture_preview(
+            true,
+            true,
+            at(Duration::from_secs(30)),
+            now
+        ));
+
+        // Every non-Dashboard page blocks, timed or not.
+        for stage in [
+            Stage::Settings,
+            Stage::Engine,
+            Stage::About,
+            Stage::Setup(SetupStep::Welcome),
+        ] {
+            let dashboard = stage == Stage::Dashboard;
+            assert!(!dashboard, "{stage:?} must not count as Dashboard");
+            assert!(!should_capture_preview(dashboard, false, None, now));
+            assert!(!should_capture_preview(
+                dashboard,
+                false,
+                at(Duration::from_secs(30)),
+                now
+            ));
+        }
+        assert!(Stage::Dashboard == Stage::Dashboard);
     }
 
     #[test]

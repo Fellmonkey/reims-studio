@@ -167,6 +167,33 @@ pub(crate) const MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
 /// A single line longer than this is dropped whole, never partially kept.
 pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024;
 
+/// Most lines the log pane builds into its single text widget outside
+/// search paging. The pane renders one joined `text()` block: with the
+/// full 2000-line retained tail, every redraw (each 250 ms tick while
+/// the VM runs, and every scroll event while the scrollbar is dragged)
+/// re-clones, re-joins and re-lays-out the whole block on the software
+/// renderer, which is what made the scrollbar lag. Retained lines are
+/// untouched — copy-all and search still see everything, and search
+/// paging already bounds its pages — only the built widget is capped
+/// to the newest lines, with a "showing last N" badge in the view.
+pub(crate) const LOG_RENDER_CAP: usize = 600;
+
+/// The `[start, end)` slice of `total` candidate lines the pane
+/// renders: everything while searching (the match pager already
+/// bounds a page) or at/below [`LOG_RENDER_CAP`], otherwise the last
+/// `LOG_RENDER_CAP` lines. Follow-independent on purpose: follow
+/// flips off on the first scrollbar movement, so a follow-only cap
+/// would restore the full render exactly mid-drag; lines older than
+/// the window stay reachable through search and copy-all.
+#[must_use]
+pub(crate) const fn log_render_range(total: usize, searching: bool) -> (usize, usize) {
+    if searching || total <= LOG_RENDER_CAP {
+        (0, total)
+    } else {
+        (total - LOG_RENDER_CAP, total)
+    }
+}
+
 /// Accumulator for one tailed log file: complete lines retained under a
 /// line/byte cap, the trailing partial line carried between chunks, and
 /// the byte offset the next chunk should start from.
@@ -340,10 +367,12 @@ pub(crate) const fn is_large_copy(lines: usize, bytes: usize) -> bool {
 }
 
 /// Lines the log pane renders for the active tab, from the handler-built
-/// filtered cache: paged when a search query is active, the whole
-/// filtered set otherwise. The App tab prepends its vm-launch section
+/// filtered cache: paged when a search query is active, otherwise the
+/// last [`LOG_RENDER_CAP`] of the filtered set (see
+/// [`log_render_range`]). The App tab prepends its vm-launch section
 /// when that file has content. Shared by the view and Copy visible so
-/// what is shown is exactly what copies. Pure over `studio` state — no
+/// what is shown is exactly what copies; copy-all and search still
+/// cover the whole retained set. Pure over `studio` state — no
 /// filtering is recomputed here.
 #[must_use]
 pub(crate) fn visible_lines(studio: &crate::Studio) -> Vec<String> {
@@ -355,6 +384,8 @@ pub(crate) fn visible_lines(studio: &crate::Studio) -> Vec<String> {
     } else {
         &ui.filtered_cache
     };
+    let (range_start, range_end) = log_render_range(shown.len(), searching);
+    let shown = &shown[range_start..range_end];
     let mut lines: Vec<String> = match ui.tab.file_index() {
         Some(index) => shown
             .iter()
@@ -644,6 +675,70 @@ mod tests {
         assert_eq!(count_lines("one\r\ntwo"), 2);
         assert!(needs_large_copy_guard(&"a\n".repeat(500)));
         assert!(!needs_large_copy_guard("short\n"));
+    }
+
+    /// Render-range edges: empty, below/at the cap, above it (the
+    /// window ends at the newest line, so follow/snap-to-end keep
+    /// working), and the searching bypass (the pager bounds pages).
+    #[test]
+    fn render_range_edges() {
+        assert_eq!(log_render_range(0, false), (0, 0));
+        assert_eq!(log_render_range(0, true), (0, 0));
+        assert_eq!(log_render_range(10, false), (0, 10));
+        assert_eq!(log_render_range(LOG_RENDER_CAP, false), (0, LOG_RENDER_CAP));
+        assert_eq!(
+            log_render_range(LOG_RENDER_CAP + 1, false),
+            (1, LOG_RENDER_CAP + 1)
+        );
+        assert_eq!(
+            log_render_range(MAX_RETAINED_LINES, false),
+            (MAX_RETAINED_LINES - LOG_RENDER_CAP, MAX_RETAINED_LINES)
+        );
+        assert_eq!(
+            log_render_range(MAX_RETAINED_LINES, true),
+            (0, MAX_RETAINED_LINES)
+        );
+    }
+
+    /// A full 2000-line file tail renders only its last
+    /// [`LOG_RENDER_CAP`] lines — in follow and scrolled-up alike —
+    /// while a search page stays exactly the pager's slice.
+    #[test]
+    fn visible_lines_caps_the_render_but_not_the_retained_tail() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        studio.logs_ui.tab = LogTab::Qemu;
+        let lines: Vec<String> = (0..MAX_RETAINED_LINES)
+            .map(|index| format!("line-{index}"))
+            .collect();
+        studio.logs_ui.tails[0].seed(lines, String::new(), 0);
+        assert_eq!(studio.logs_ui.tails[0].lines.len(), MAX_RETAINED_LINES);
+        studio.logs_ui.filtered_cache = (0..MAX_RETAINED_LINES).collect();
+
+        for follow in [true, false] {
+            studio.logs_ui.follow = follow;
+            let shown = visible_lines(&studio);
+            assert_eq!(shown.len(), LOG_RENDER_CAP, "follow={follow}");
+            assert_eq!(
+                shown[0],
+                format!("line-{}", MAX_RETAINED_LINES - LOG_RENDER_CAP)
+            );
+            assert_eq!(
+                shown[LOG_RENDER_CAP - 1],
+                format!("line-{}", MAX_RETAINED_LINES - 1)
+            );
+        }
+        // Retained state is untouched by the render cap.
+        assert_eq!(studio.logs_ui.tails[0].lines.len(), MAX_RETAINED_LINES);
+        assert_eq!(studio.logs_ui.filtered_cache.len(), MAX_RETAINED_LINES);
+
+        // Searching keeps the pager slice over the full filtered set.
+        studio.logs_ui.query = String::from("line-1");
+        let shown = visible_lines(&studio);
+        let page_size = visible_page_size(studio.logs_ui.height_px);
+        assert_eq!(shown.len(), page_size.min(MAX_RETAINED_LINES));
+        assert_eq!(shown[0], "line-0");
+        assert_eq!(shown[shown.len() - 1], format!("line-{}", shown.len() - 1));
     }
 
     #[test]

@@ -42,6 +42,8 @@ pub mod cpu;
 pub(crate) mod fullscreen;
 pub(crate) mod guest_window;
 pub(crate) mod hotkey;
+pub mod ime_coalesce;
+pub(crate) mod ime_hook;
 pub mod metrics;
 pub(crate) mod monitors;
 pub mod preflight;
@@ -64,6 +66,9 @@ pub use guest_window::{
 pub use hotkey::{
     DEFAULT_FULLSCREEN_HOTKEY, FullscreenHotkeyService, HotkeyChord, HotkeyEvent,
     parse_hotkey_chord,
+};
+pub use ime_hook::{
+    ImeHookEvent, ImeHookHandle, ImeProbeCounters, ProbeSnapshot, format_probe_line,
 };
 pub use metrics::{
     HostMetrics, VmMetrics, find_qemu_pid, free_bytes_at, process_created_at,

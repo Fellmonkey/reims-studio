@@ -95,6 +95,24 @@ pub(crate) struct BridgeUiState {
     /// originated in the guest. Until then clipboard sync is not proven to
     /// work, whatever the bridge badge says.
     pub(crate) agent_active: bool,
+    /// The Windows IME hook, installed while the setting is on and a
+    /// bridge session runs; `None` on other platforms and while the
+    /// bridge is unloaded. Dropping it unhooks and joins its threads.
+    pub(crate) ime_hook: Option<reims_platform::ImeHookHandle>,
+    /// Probe counters shared with the hook and the dispatcher.
+    pub(crate) ime_probe: Option<Arc<reims_platform::ImeProbeCounters>>,
+    /// Bridge-health mirror for the IME dispatcher thread, synced
+    /// from `healthy` by the tick and by start/stop.
+    pub(crate) ime_healthy_flag: Arc<AtomicBool>,
+    /// Dispatcher stop flag (the worker also exits on channel
+    /// disconnect when the hook drops).
+    pub(crate) ime_dispatcher_stop: Option<Arc<AtomicBool>>,
+    /// Dispatcher worker join handle; detached (not joined) on
+    /// unload so the UI thread never waits behind a slow POST.
+    pub(crate) ime_dispatcher_join: Option<std::thread::JoinHandle<()>>,
+    /// Drop notices from the dispatcher, drained by the tick into
+    /// the log (counts only, never typed text).
+    pub(crate) ime_log_rx: Option<std::sync::mpsc::Receiver<crate::bridge::ImeNotice>>,
     /// The guest agent's last network report (its interface addresses and default
     /// gateway, as text lines), when it has reported one.
     pub(crate) network_report: Option<String>,

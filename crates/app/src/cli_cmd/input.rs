@@ -182,6 +182,15 @@ fn queue_type_via_bridge(root: &Path, text: &str) -> Result<(), String> {
     service_queued_paste(root, &agent, port, token.trim())
 }
 
+/// Consecutive empty `paste-pending` polls (after a pending paste was
+/// seen) that mean "another presser already did it". Two, not one: a
+/// single empty answer can be a bridge/agent transient (the agent
+/// re-staging between its own attempts clears and re-arms the pending
+/// seq), and returning success then would report text typed that never
+/// landed. Transport failures do not count at all (see the `Err` arm
+/// in [`wait_queued_paste`]) — they prove nothing about the paste.
+const EMPTY_POLLS_AFTER_PENDING: u32 = 2;
+
 /// Waits for the guest agent to stage the queued text, claims the paste
 /// if the GUI tick has not, presses Cmd+V over QMP, and confirms — or
 /// returns once the pending paste clears (the GUI pressed it).
@@ -197,7 +206,78 @@ fn service_queued_paste(
     // is even pending; the bridge's own 10 s window is per staged POST
     // and re-arms per attempt, so this wait gets a wider budget.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    // `fetch_pending`: `Ok(None)` is the bridge saying nothing is staged
+    // (empty `paste-pending` body); transport/body/parse failures are
+    // `Err` so the wait loop never mistakes them for a cleared paste.
+    let mut fetch_pending = || -> Result<Option<u64>, String> {
+        let mut response = agent
+            .get(&format!("http://127.0.0.1:{port}/input/paste-pending"))
+            .header("Authorization", &auth)
+            .call()
+            .map_err(|error| format!("reading the pending paste failed: {error}"))?;
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| format!("reading the pending paste failed: {error}"))?;
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        trimmed
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|error| format!("bad paste-pending body: {error}"))
+    };
+    let mut try_claim = |seq: u64, claim_token: &str| {
+        crate::bridge::claim_paste(agent, port, token, claim_token, seq)
+    };
+    let mut press_and_confirm = |seq: u64, claim_token: &str| -> Result<(), String> {
+        let chord = key_chord_command("cmd+v", &KeymapConfig::raw())?;
+        qmp_send(root, &chord)?;
+        crate::bridge::confirm_paste_done(agent, port, token, claim_token, seq)
+    };
+    wait_queued_paste(
+        deadline,
+        std::time::Duration::from_millis(200),
+        &mut fetch_pending,
+        &mut try_claim,
+        &mut press_and_confirm,
+    )
+}
+
+/// The claim race between this process and the GUI tick, factored over
+/// its three effects so tests can drive it with a fake bridge:
+///
+/// - `fetch_pending` reports the staged seq (`Ok(Some(seq))`), nothing
+///   staged (`Ok(None)` — the bridge's empty body after a done), or a
+///   failed read (`Err`).
+/// - `try_claim(seq, token)` claims the paste for this presser:
+///   `Ok(true)` won, `Ok(false)` a 409 (the other presser holds it),
+///   `Err` transport failure.
+/// - `press_and_confirm(seq, token)` presses Cmd+V and confirms.
+///
+/// Exit conditions: our claim wins and the press confirms (`Ok`); or a
+/// pending paste we saw is gone for [`EMPTY_POLLS_AFTER_PENDING`]
+/// consecutive polls — the other presser claimed, pressed and
+/// confirmed between our polls, which is exactly the successful
+/// insertion the caller is waiting for (`Ok`, never having claimed).
+/// A 409 therefore never spins to the deadline: it keeps polling until
+/// the pending clears. Only a paste that never becomes pending at all
+/// (the agent never staged) hits the deadline `Err`.
+fn wait_queued_paste<F, C, P>(
+    deadline: std::time::Instant,
+    poll_interval: std::time::Duration,
+    fetch_pending: &mut F,
+    try_claim: &mut C,
+    press_and_confirm: &mut P,
+) -> Result<(), String>
+where
+    F: FnMut() -> Result<Option<u64>, String>,
+    C: FnMut(u64, &str) -> Result<bool, String>,
+    P: FnMut(u64, &str) -> Result<(), String>,
+{
     let mut saw_pending = false;
+    let mut empty_polls: u32 = 0;
     // One claim token per seq-attempt, reused across this repoll loop for
     // the same seq (a 409 stand-down keeps retrying as the same presser);
     // a new seq mints a new token.
@@ -208,43 +288,40 @@ fn service_queued_paste(
                 "timed out waiting for the guest agent to confirm the paste",
             ));
         }
-        let pending = agent
-            .get(&format!("http://127.0.0.1:{port}/input/paste-pending"))
-            .header("Authorization", &auth)
-            .call()
-            .ok()
-            .and_then(|mut response| response.body_mut().read_to_string().ok())
-            .and_then(|body| body.trim().parse::<u64>().ok());
-        let Some(seq) = pending else {
-            if saw_pending {
-                return Ok(());
+        match fetch_pending() {
+            // A failed read proves nothing: neither a cleared paste nor
+            // a still-staged one. Sleep and poll again without touching
+            // the empty streak.
+            Err(_) => std::thread::sleep(poll_interval),
+            Ok(None) => {
+                if saw_pending {
+                    empty_polls += 1;
+                    if empty_polls >= EMPTY_POLLS_AFTER_PENDING {
+                        return Ok(());
+                    }
+                }
+                std::thread::sleep(poll_interval);
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            continue;
-        };
-        saw_pending = true;
-        let claim_token = match &claim_for {
-            Some((held_seq, held_token)) if *held_seq == seq => held_token.clone(),
-            _ => {
-                let minted = crate::bridge::new_paste_claim_token();
-                claim_for = Some((seq, minted.clone()));
-                minted
+            Ok(Some(seq)) => {
+                saw_pending = true;
+                empty_polls = 0;
+                let claim_token = match &claim_for {
+                    Some((held_seq, held_token)) if *held_seq == seq => held_token.clone(),
+                    _ => {
+                        let minted = crate::bridge::new_paste_claim_token();
+                        claim_for = Some((seq, minted.clone()));
+                        minted
+                    }
+                };
+                // Ok(false) (the GUI claimed it) and Err (transport) both mean
+                // "not ours to press": sleep and poll again. The poll loop
+                // above turns the pending clearing into the success return.
+                if matches!(try_claim(seq, &claim_token), Ok(true)) {
+                    return press_and_confirm(seq, &claim_token);
+                }
+                std::thread::sleep(poll_interval);
             }
-        };
-        // Ok(false) (the GUI claimed it) and Err (transport) both mean
-        // "not ours to press": sleep and poll again, as before.
-        let claimed = matches!(
-            crate::bridge::claim_paste(agent, port, token, &claim_token, seq),
-            Ok(true)
-        );
-        if !claimed {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            continue;
         }
-        let chord = key_chord_command("cmd+v", &KeymapConfig::raw())?;
-        qmp_send(root, &chord)?;
-        crate::bridge::confirm_paste_done(agent, port, token, &claim_token, seq)?;
-        return Ok(());
     }
 }
 
@@ -416,4 +493,187 @@ pub(super) fn drag_outcome(root: &Path, args: &[String]) -> CmdOutcome {
         json!({ "from": [x1, y1], "to": [x2, y2], "steps": DRAG_STEPS }),
         format!("Dragged ({x1}, {y1}) -> ({x2}, {y2})."),
     )
+}
+
+#[cfg(test)]
+mod queued_paste_tests {
+    use super::wait_queued_paste;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    /// Scripted `paste-pending` answers.
+    type PendingScript = VecDeque<Result<Option<u64>, String>>;
+
+    /// Scripted `paste-pending` answers plus call logs for the claim
+    /// and press effects. `presses` records `(seq, token)` pairs the
+    /// wait loop asked to press under.
+    struct FakeBridge {
+        script: Rc<RefCell<PendingScript>>,
+        fetches: Rc<RefCell<usize>>,
+        claims: Rc<RefCell<Vec<(u64, String)>>>,
+        presses: Rc<RefCell<Vec<(u64, String)>>>,
+    }
+
+    impl FakeBridge {
+        fn new(script: Vec<Result<Option<u64>, String>>) -> Self {
+            Self {
+                script: Rc::new(RefCell::new(script.into())),
+                fetches: Rc::new(RefCell::new(0)),
+                claims: Rc::new(RefCell::new(Vec::new())),
+                presses: Rc::new(RefCell::new(Vec::new())),
+            }
+        }
+
+        fn fetch_count(&self) -> usize {
+            *self.fetches.borrow()
+        }
+
+        fn presses(&self) -> Vec<(u64, String)> {
+            self.presses.borrow().clone()
+        }
+    }
+
+    /// Runs the wait loop against `bridge` with a 1 ms poll interval and
+    /// a generous deadline (success paths exit on script logic, long
+    /// before it). The claim answer is fixed per test.
+    fn run_wait(
+        bridge: &FakeBridge,
+        claim_answer: Result<bool, String>,
+        press_outcome: Result<(), String>,
+    ) -> Result<(), String> {
+        let script = Rc::clone(&bridge.script);
+        let fetches = Rc::clone(&bridge.fetches);
+        let mut fetch_pending = move || -> Result<Option<u64>, String> {
+            *fetches.borrow_mut() += 1;
+            script
+                .borrow_mut()
+                .pop_front()
+                .expect("fetch script exhausted: wait loop polled past the script")
+        };
+        let claims = Rc::clone(&bridge.claims);
+        let claim_answer = claim_answer.clone();
+        let mut try_claim = move |seq: u64, claim_token: &str| {
+            claims.borrow_mut().push((seq, claim_token.to_owned()));
+            claim_answer.clone()
+        };
+        let presses = Rc::clone(&bridge.presses);
+        let mut press_and_confirm = move |seq: u64, claim_token: &str| {
+            presses.borrow_mut().push((seq, claim_token.to_owned()));
+            press_outcome.clone()
+        };
+        wait_queued_paste(
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_millis(1),
+            &mut fetch_pending,
+            &mut try_claim,
+            &mut press_and_confirm,
+        )
+    }
+
+    #[test]
+    fn other_presser_done_is_success() {
+        // Pending appears, our claim is refused (409: the GUI tick holds
+        // it), then the pending clears: the GUI pressed and confirmed.
+        // The extra scripted seq after the two empty polls proves the
+        // loop exited on the second empty poll instead of polling on.
+        let bridge = FakeBridge::new(vec![
+            Ok(Some(7)),
+            Ok(Some(7)),
+            Ok(None),
+            Ok(None),
+            Ok(Some(9)),
+        ]);
+        let outcome = run_wait(&bridge, Ok(false), Ok(()));
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(bridge.fetch_count(), 4);
+        assert!(bridge.presses().is_empty(), "we never pressed");
+    }
+
+    #[test]
+    fn single_empty_poll_does_not_finish() {
+        // One empty poll between sightings (agent re-staging) must not
+        // be mistaken for the other presser's done.
+        let bridge = FakeBridge::new(vec![Ok(Some(7)), Ok(None), Ok(Some(7)), Ok(None), Ok(None)]);
+        let outcome = run_wait(&bridge, Ok(false), Ok(()));
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(bridge.fetch_count(), 5);
+        assert!(bridge.presses().is_empty(), "we never pressed");
+    }
+
+    #[test]
+    fn transport_error_does_not_count_as_empty() {
+        // Failed reads between empty polls neither finish the wait nor
+        // reset the streak: only genuine empty answers count.
+        let bridge = FakeBridge::new(vec![
+            Ok(Some(7)),
+            Err(String::from("connection reset")),
+            Ok(None),
+            Err(String::from("connection reset")),
+            Ok(None),
+        ]);
+        let outcome = run_wait(&bridge, Ok(false), Ok(()));
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(bridge.fetch_count(), 5);
+        assert!(bridge.presses().is_empty(), "we never pressed");
+    }
+
+    #[test]
+    fn pending_never_appears_times_out() {
+        // The agent never stages: the deadline error stands, and we
+        // never claim or press anything.
+        let bridge = FakeBridge::new(Vec::new());
+        let fetches = Rc::clone(&bridge.fetches);
+        let mut fetch_pending = move || -> Result<Option<u64>, String> {
+            *fetches.borrow_mut() += 1;
+            Ok(None)
+        };
+        let claims = Rc::clone(&bridge.claims);
+        let mut try_claim = |seq: u64, claim_token: &str| {
+            claims.borrow_mut().push((seq, claim_token.to_owned()));
+            Ok(true)
+        };
+        let presses = Rc::clone(&bridge.presses);
+        let mut press_and_confirm = |seq: u64, claim_token: &str| {
+            presses.borrow_mut().push((seq, claim_token.to_owned()));
+            Ok(())
+        };
+        let outcome = wait_queued_paste(
+            Instant::now() + Duration::from_millis(250),
+            Duration::from_millis(20),
+            &mut fetch_pending,
+            &mut try_claim,
+            &mut press_and_confirm,
+        );
+        let error = outcome.expect_err("a paste that never stages must time out");
+        assert!(error.contains("timed out"), "unexpected error: {error}");
+        assert!(bridge.claims.borrow().is_empty(), "never claimed");
+        assert!(bridge.presses().is_empty(), "never pressed");
+    }
+
+    #[test]
+    fn our_claim_presses_once_under_our_token() {
+        let bridge = FakeBridge::new(vec![Ok(Some(3))]);
+        let outcome = run_wait(&bridge, Ok(true), Ok(()));
+        assert_eq!(outcome, Ok(()));
+        let presses = bridge.presses();
+        assert_eq!(presses.len(), 1, "pressed exactly once");
+        let (seq, token) = &presses[0];
+        assert_eq!(*seq, 3);
+        assert!(!token.is_empty(), "press carries the claim token");
+        assert_eq!(
+            bridge.claims.borrow().clone(),
+            presses,
+            "claim and press share the token"
+        );
+    }
+
+    #[test]
+    fn press_failure_propagates() {
+        let bridge = FakeBridge::new(vec![Ok(Some(5))]);
+        let outcome = run_wait(&bridge, Ok(true), Err(String::from("QMP error: boom")));
+        assert_eq!(outcome, Err(String::from("QMP error: boom")));
+        assert_eq!(bridge.presses().len(), 1);
+    }
 }

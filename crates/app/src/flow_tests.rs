@@ -1431,12 +1431,66 @@ fn saved_theme_is_restored_at_boot() {
 fn tick_rate_relaxes_only_when_idle() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
+    let slow = std::time::Duration::from_secs(1);
     assert!(!crate::needs_fast_tick(&studio), "stopped VM ticks slowly");
+    assert_eq!(crate::tick_interval(&studio), slow);
+
+    // A launched VM alone no longer forces the fast tick: off the
+    // Dashboard nothing consumes sub-second cadence (the periodic
+    // divisor keeps the two-second work at two seconds there).
     studio.vm.launched = true;
-    assert!(crate::needs_fast_tick(&studio), "running VM ticks fast");
+    assert!(
+        !crate::needs_fast_tick(&studio),
+        "launched VM off-Dashboard ticks slowly"
+    );
+    studio.stage = Stage::Settings;
+    assert!(
+        !crate::needs_fast_tick(&studio),
+        "launched VM on Settings ticks slowly"
+    );
+    assert_eq!(crate::tick_interval(&studio), slow);
+    studio.stage = Stage::Dashboard;
+    assert!(
+        crate::needs_fast_tick(&studio),
+        "launched VM on Dashboard ticks fast"
+    );
+    assert_eq!(crate::tick_interval(&studio), crate::constants::TICK);
     studio.vm.launched = false;
+    assert!(
+        !crate::needs_fast_tick(&studio),
+        "stopped VM on Dashboard ticks slowly"
+    );
+
+    // Busy progress work ticks fast from any page.
     studio.suspend.busy = true;
     assert!(crate::needs_fast_tick(&studio), "busy work ticks fast");
+    studio.suspend.busy = false;
+    assert!(!crate::needs_fast_tick(&studio));
+
+    // A modal or a toast on screen ticks fast.
+    studio.form.modal = Some(Modal::LargeLogCopy);
+    assert!(crate::needs_fast_tick(&studio), "modal ticks fast");
+    studio.form.modal = None;
+    studio
+        .toasts
+        .push("Working", None, crate::ui::toast::Kind::Default);
+    assert!(crate::needs_fast_tick(&studio), "toast ticks fast");
+    studio.toasts = crate::ui::toast::Store::default();
+    assert!(!crate::needs_fast_tick(&studio));
+
+    // An in-flight frontmost send or staged paste claim ticks fast
+    // (their deadlines are sub-second), from any page.
+    studio.stage = Stage::Settings;
+    studio.bridge.frontmost_write_pending = true;
+    assert!(
+        crate::needs_fast_tick(&studio),
+        "pending frontmost send ticks fast"
+    );
+    studio.bridge.frontmost_write_pending = false;
+    studio.bridge.paste_claim = Some((1, String::new(), false));
+    assert!(crate::needs_fast_tick(&studio), "paste claim ticks fast");
+    studio.bridge.paste_claim = None;
+    assert!(!crate::needs_fast_tick(&studio));
 }
 
 #[test]

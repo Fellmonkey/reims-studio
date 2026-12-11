@@ -22,6 +22,22 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ### Added
 
+- Windows IME bridge (Settings → Display, off by default, Windows hosts
+  only): text composed with a Windows IME — CJK input methods, the
+  emoji panel, voice dictation — normally arrives at the QEMU window
+  as synthesized `VK_PACKET` keystrokes the guest keyboard path
+  mangles. With the bridge on, the launcher intercepts exactly those
+  events when the guest window is focused (a low-level keyboard hook;
+  ordinary physical typing is never inspected), coalesces them into
+  phrases, and hands them to the guest agent's `/input/type` queue,
+  which pastes them into the guest. It needs the guest agent
+  connected; without one the hook passes everything through
+  untouched, and turning it off unloads the hook entirely. The guest
+  agent also quarantines a retained paste snapshot that fails to
+  restore (keeping the latest three wedged snapshots on disk for
+  recovery) instead of wedging every later inject, and reports the
+  last typing failure reason (`input_last_error`) and the wedge
+  count (`input_wedged`) in its network report.
 - "Send to guest frontmost app" (Guest Tools card): one click puts the
   files from the shared `incoming` folder on the host clipboard — the
   existing typed-clipboard capture then publishes them to the guest,
