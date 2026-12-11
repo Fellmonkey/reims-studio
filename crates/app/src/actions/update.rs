@@ -20,9 +20,11 @@ mod snapshots;
 mod telemetry;
 mod tick;
 mod vm;
+mod vms;
 
 pub(crate) use engine_update::{engine_catalogs_task, evaluate_engine_update};
 pub(crate) use snapshots::list_snapshots_task;
+pub(crate) use vms::scan_vms_task;
 
 /// Which handler owns a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +45,8 @@ enum Domain {
     Telemetry,
     /// Settings form and its persistence.
     Form,
+    /// Machines page: inventory scan and per-VM operations by name.
+    Vms,
 }
 
 /// Routes one message to its domain handler.
@@ -56,6 +60,7 @@ pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
         Domain::Bridge => bridge::on_bridge(studio, message),
         Domain::Telemetry => telemetry::on_telemetry(studio, message),
         Domain::Form => form::on_form(studio, message),
+        Domain::Vms => vms::on_vms(studio, message),
     }
 }
 
@@ -70,7 +75,9 @@ fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
         accent: studio.theme.accent,
         radius: studio.theme.radius,
         autoupdate: studio.update.autoupdate,
-        tray_minimize: studio.tray.minimize,
+        tray_hide: studio.tray.hide,
+        autostart_app: studio.tray.autostart_app,
+        autostart_vm: studio.tray.autostart_vm,
         language: studio.locale.stored(),
         engine_update_channels: studio.engine_update.subscribed.clone(),
         log_height_px: Some(crate::ui::clamp_log_height(studio.logs_ui.height_px)),
@@ -147,9 +154,15 @@ fn domain(message: &Message) -> Domain {
         | Message::SetAutoUpdate(_)
         | Message::TrayOpen
         | Message::WindowCloseRequested(_)
+        | Message::WindowHiddenApplied(_, _)
         | Message::WindowResized(_)
         | Message::GuestWindowDiscovered(..)
-        | Message::SetTrayMinimize(_) => Domain::Shell,
+        | Message::SetHideToTray(_)
+        | Message::SetAutostartApp(_)
+        | Message::SetAutostartVm(_)
+        | Message::AutostartFinished { .. }
+        | Message::TrayScreenshot
+        | Message::TrayScreenshotFinished(_) => Domain::Shell,
         Message::RunDoctor
         | Message::DoctorFinished(_)
         | Message::AckWarnings(_)
@@ -228,6 +241,24 @@ fn domain(message: &Message) -> Domain {
         | Message::MarkGuestExpanded
         | Message::VmCommandDone { .. }
         | Message::CreateArmVm => Domain::Vm,
+        Message::RefreshVms
+        | Message::VmsScanned(_)
+        | Message::VmListStart(_)
+        | Message::VmListStop(_)
+        | Message::VmListCompact(_)
+        | Message::VmListPrepareInstaller(_)
+        | Message::VmOpFinished { .. }
+        | Message::VmListAskDelete(_)
+        | Message::VmListCancelDelete
+        | Message::VmListConfirmDelete
+        | Message::VmListDeleted { .. }
+        | Message::VmListSnapshotOp { .. }
+        | Message::VmListAskSnapshotConfirm { .. }
+        | Message::VmListCancelSnapshotConfirm
+        | Message::VmSnapshotsLoaded { .. }
+        | Message::ToggleVmImages(_)
+        | Message::VmImagesLoaded { .. }
+        | Message::ToggleVmOverflow(_) => Domain::Vms,
         Message::BridgeExited(_)
         | Message::BridgeHealth(_)
         | Message::HostClipboardRead(_)

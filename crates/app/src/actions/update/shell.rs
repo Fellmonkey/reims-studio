@@ -34,12 +34,15 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::Stage(stage) => {
             let dashboard = matches!(stage, Stage::Dashboard);
+            let vms = matches!(stage, Stage::Vms);
             if dashboard {
                 studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
             }
             studio.stage = stage;
             if dashboard {
                 list_snapshots_task(studio)
+            } else if vms {
+                super::scan_vms_task(studio)
             } else {
                 Task::none()
             }
@@ -431,9 +434,17 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SetAutoUpdate(enabled) => on_set_autoupdate(studio, enabled),
-        Message::TrayOpen => crate::tray::tray_open_task(),
+        Message::TrayOpen => crate::tray::tray_open_task(studio),
         Message::WindowCloseRequested(id) => on_window_close_requested(studio, id),
-        Message::SetTrayMinimize(enabled) => on_set_tray_minimize(studio, enabled),
+        Message::WindowHiddenApplied(id, applied) => on_window_hidden_applied(studio, id, applied),
+        Message::SetHideToTray(enabled) => on_set_hide_to_tray(studio, enabled),
+        Message::SetAutostartApp(enabled) => on_set_autostart_app(studio, enabled),
+        Message::SetAutostartVm(enabled) => on_set_autostart_vm(studio, enabled),
+        Message::AutostartFinished { enabled, result } => {
+            on_autostart_finished(studio, enabled, result)
+        }
+        Message::TrayScreenshot => on_tray_screenshot(studio),
+        Message::TrayScreenshotFinished(result) => on_tray_screenshot_finished(studio, result),
         _ => Task::none(),
     }
 }
@@ -719,16 +730,46 @@ pub(super) fn rerun_setup(studio: &mut Studio) -> Task<Message> {
 }
 
 /// A close request intercepted from the window (see `window_settings`):
-/// with tray-minimize on the window minimizes instead of quitting — the
-/// tray icon (or the taskbar button) brings it back. With it off, or
-/// from the tray Quit item and the Exit button, the launcher exits for
-/// real through the normal Exit message.
+/// with hide-to-tray on, the window true-hides to the tray icon when a
+/// tray is available and the platform supports hiding, and minimizes
+/// to the taskbar otherwise — either way the launcher keeps running
+/// and the tray icon (or the taskbar button) brings it back. With the
+/// preference off, or from the tray Quit item and the Exit button, the
+/// launcher exits for real through the normal Exit message. The
+/// decision itself is the pure [`crate::tray::close_action`] table.
 fn on_window_close_requested(studio: &mut Studio, id: iced::window::Id) -> Task<Message> {
-    if studio.tray.minimize {
-        studio.push_log(studio.locale.tr("act-window-minimized-log"));
-        iced::window::minimize(id, true)
+    match crate::tray::close_action(
+        studio.tray.hide,
+        studio.tray.available,
+        reims_platform::main_window_hide_supported(),
+        studio.tray.hidden,
+    ) {
+        crate::tray::CloseAction::Hide => crate::tray::hide_main_window_task(id),
+        crate::tray::CloseAction::Minimize => {
+            studio.push_log(studio.locale.tr("act-window-minimized-log"));
+            iced::window::minimize(id, true)
+        }
+        crate::tray::CloseAction::Exit => Task::done(Message::Exit),
+    }
+}
+
+/// The platform hide attempt finished: on success the in-memory
+/// `hidden` flag sets (it is the only record of true-hide — iced
+/// exposes no visibility query), on failure the close falls back to
+/// minimizing so the window never ends up in limbo.
+fn on_window_hidden_applied(
+    studio: &mut Studio,
+    id: iced::window::Id,
+    applied: bool,
+) -> Task<Message> {
+    if applied {
+        studio.tray.hidden = true;
+        studio.push_log(studio.locale.tr("act-tray-hidden-log"));
+        Task::none()
     } else {
-        Task::done(Message::Exit)
+        studio.tray.hidden = false;
+        studio.push_log(studio.locale.tr("act-tray-hide-failed-log"));
+        iced::window::minimize(id, true)
     }
 }
 
@@ -745,20 +786,159 @@ fn save_locale_prefs(studio: &mut Studio) {
     }
 }
 
-/// Flips the close-to-tray preference and persists it.
-fn on_set_tray_minimize(studio: &mut Studio, enabled: bool) -> Task<Message> {
-    studio.tray.minimize = enabled;
+/// Flips the hide-to-tray preference and persists it.
+fn on_set_hide_to_tray(studio: &mut Studio, enabled: bool) -> Task<Message> {
+    studio.tray.hide = enabled;
     let prefs = current_ui_prefs(studio);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         Ok(()) => {
             studio.status = Notice::success(studio.locale.tr(if enabled {
-                "act-tray-minimize-on"
+                "act-tray-hide-on"
             } else {
-                "act-tray-minimize-off"
+                "act-tray-hide-off"
             }));
         }
         Err(error) => {
             studio.status = Notice::error(studio.locale.tr_error("act-tray-not-saved", error));
+        }
+    }
+    Task::none()
+}
+
+/// Flips the autostart-VM preference and persists it. The start itself
+/// happens once at the next app launch (see `boot`); this toggle only
+/// records the preference.
+fn on_set_autostart_vm(studio: &mut Studio, enabled: bool) -> Task<Message> {
+    studio.tray.autostart_vm = enabled;
+    let prefs = current_ui_prefs(studio);
+    match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
+        Ok(()) => {
+            studio.status = Notice::success(studio.locale.tr(if enabled {
+                "act-tray-autostart-vm-on"
+            } else {
+                "act-tray-autostart-vm-off"
+            }));
+        }
+        Err(error) => {
+            studio.status = Notice::error(studio.locale.tr_error("act-tray-not-saved", error));
+        }
+    }
+    Task::none()
+}
+
+/// Flips launch-at-login: persists the preference, then applies the
+/// entry (Startup shortcut / autostart desktop file) on a worker. A
+/// persistence failure reverts the in-memory toggle; an apply failure
+/// is reported (and rolled back) by [`on_autostart_finished`].
+fn on_set_autostart_app(studio: &mut Studio, enabled: bool) -> Task<Message> {
+    studio.tray.autostart_app = enabled;
+    let prefs = current_ui_prefs(studio);
+    if let Err(error) = crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
+        studio.tray.autostart_app = !enabled;
+        studio.status = Notice::error(studio.locale.tr_error("act-tray-not-saved", error));
+        return Task::none();
+    }
+    match std::env::current_exe() {
+        Ok(exe) => crate::tray::autostart_apply_task(enabled, exe, studio.portable_root.clone()),
+        Err(error) => {
+            studio.tray.autostart_app = !enabled;
+            studio.status = Notice::error(
+                studio
+                    .locale
+                    .tr_error("act-tray-autostart-failed", error.to_string()),
+            );
+            Task::none()
+        }
+    }
+}
+
+/// The launch-at-login entry write finished. Success confirms the
+/// toggle in the status line; failure rolls the preference back (in
+/// memory and on disk, best effort) and reports the entry error —
+/// never a panic, never a silent lie about the toggle's state.
+fn on_autostart_finished(
+    studio: &mut Studio,
+    enabled: bool,
+    result: Result<(), String>,
+) -> Task<Message> {
+    match result {
+        Ok(()) => {
+            studio.tray.autostart_app = enabled;
+            studio.status = Notice::success(studio.locale.tr(if enabled {
+                "act-tray-autostart-on"
+            } else {
+                "act-tray-autostart-off"
+            }));
+        }
+        Err(error) => {
+            studio.tray.autostart_app = !enabled;
+            let prefs = current_ui_prefs(studio);
+            let _ = crate::ui::save_ui_prefs(&studio.portable_root, &prefs);
+            let text = studio.locale.tr_error("act-tray-autostart-failed", error);
+            studio.status = Notice::error(text.clone());
+            studio.push_log(text);
+        }
+    }
+    Task::none()
+}
+
+/// Tray Screenshot: capture the guest screen over QMP on a worker and
+/// publish it as a host clipboard image. The shared `preview.busy`
+/// capture guard keeps a second screendump (preview or tray) from
+/// racing the first; staleness is rechecked here so a queued click
+/// after the VM stopped does nothing.
+fn on_tray_screenshot(studio: &mut Studio) -> Task<Message> {
+    if !crate::tray::screenshot_enabled(studio) {
+        return Task::none();
+    }
+    let Ok(port) = studio.form.qmp_port.trim().parse::<u16>() else {
+        studio.status = Notice::error(studio.locale.tr_error(
+            "act-tray-screenshot-failed",
+            format!("invalid QMP port {}", studio.form.qmp_port),
+        ));
+        return Task::none();
+    };
+    studio.preview.busy = true;
+    let socket = crate::vm_qmp_socket(studio);
+    let target = studio.portable_root.join("tray-shot.ppm");
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let (width, height, pixels) =
+                    crate::screen::capture_pixels(Some(&socket), port, &target)?;
+                let image = image::RgbaImage::from_raw(width, height, pixels)
+                    .ok_or_else(|| String::from("captured frame has unexpected size"))?;
+                let mut png = Vec::new();
+                image::DynamicImage::ImageRgba8(image)
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .map_err(|error| format!("cannot encode the screenshot PNG: {error}"))?;
+                if reims_platform::write_clipboard_png(&png) {
+                    Ok(())
+                } else {
+                    Err(String::from("host clipboard write failed"))
+                }
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("screenshot task failed: {error}")))
+        },
+        Message::TrayScreenshotFinished,
+    )
+}
+
+/// A tray screenshot run finished: release the capture guard and
+/// report through the usual status/log channel.
+fn on_tray_screenshot_finished(studio: &mut Studio, result: Result<(), String>) -> Task<Message> {
+    studio.preview.busy = false;
+    match result {
+        Ok(()) => {
+            let text = studio.locale.tr("act-tray-screenshot-copied");
+            studio.status = Notice::success(text.clone());
+            studio.push_log(text);
+        }
+        Err(error) => {
+            let text = studio.locale.tr_error("act-tray-screenshot-failed", error);
+            studio.status = Notice::error(text.clone());
+            studio.push_log(text);
         }
     }
     Task::none()

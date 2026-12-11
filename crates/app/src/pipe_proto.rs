@@ -347,6 +347,18 @@ pub(crate) fn try_focus_existing(root: &Path) -> bool {
     )
 }
 
+/// Pings the running instance (if any) without asking it to focus.
+/// Returns whether an instance answered. Used by `--background` /
+/// `--start-vm` second launches, which must stay silent and must not
+/// steal focus from the running instance.
+pub(crate) fn try_ping_existing(root: &Path) -> bool {
+    let request = Request::new(&["ping"], Vec::new(), false, false);
+    matches!(
+        try_request(root, &request),
+        PipeAttempt::Answered(response) if response.ok
+    )
+}
+
 // ---------------------------------------------------------------------
 // Windows idle-read watchdog (moved from `pipe_server`, where the
 // serving side uses it for blocked handler reads; the client side

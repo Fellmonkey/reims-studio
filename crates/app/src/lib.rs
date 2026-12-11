@@ -49,6 +49,7 @@ mod ui;
 mod update_check;
 mod vm;
 mod vm_delete;
+mod vm_inventory;
 
 pub use crate::ui::toast::{Kind, Toast};
 
@@ -108,6 +109,7 @@ pub(crate) use vm::{
     set_vm_disk_size, set_vm_display_settings, set_vm_forwards, set_vm_graphics, set_vm_keymap,
     set_vm_resolution, set_vm_settings, set_vm_sizing, start_disk_import_task, start_vm_sync,
     start_vm_task, suspend_expectation, tool_version, vm_create_job, vm_is_running, vm_qmp_socket,
+    vm_start_job_for_entry,
 };
 #[cfg(test)]
 pub(crate) use vm::{kexts_in_order, prepare_guest_agent};

@@ -538,8 +538,10 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     // (counted down in the else branch) before probing again.
     if studio.tray.available || studio.tray.init_retry_ticks == 0 {
         let tray_model = crate::tray::tray_menu_model(studio);
+        let tray_status = crate::tray::vm_tray_status(studio);
+        let tray_tooltip = crate::tray::tray_tooltip(studio, tray_status);
         if !studio.tray.available {
-            studio.tray.available = crate::tray::init_tray(&tray_model);
+            studio.tray.available = crate::tray::init_tray(&tray_model, tray_status, &tray_tooltip);
             studio.tray.init_retry_ticks = 20;
             // Retries stay silent (boot already explained an absent or
             // unverified host once); only the unavailable-to-available
@@ -550,12 +552,12 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
             }
         }
         if studio.tray.available {
-            let signature = crate::tray::tray_menu_signature(&tray_model);
+            let signature = crate::tray::tray_render_signature(&tray_model, tray_status);
             if signature != studio.tray.menu_signature {
                 // Advance the signature only when the rebuild landed; on
                 // failure keep the old one so the next tick retries instead
-                // of believing the new menu is already in place.
-                if crate::tray::rebuild_tray(&tray_model) {
+                // of believing the new menu/icon is already in place.
+                if crate::tray::rebuild_tray(&tray_model, tray_status, &tray_tooltip) {
                     studio.tray.menu_signature = signature;
                 }
             }
@@ -570,7 +572,7 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     }
     // A `--cli focus` (or a second GUI launch) asked this instance forward.
     if studio.tray.pipe_focus.swap(false, Ordering::Relaxed) {
-        tasks.push(crate::tray::tray_open_task());
+        tasks.push(crate::tray::tray_open_task(studio));
     }
     // A CLI-driven VM delete/restart over the pipe finished: reconcile the
     // cached run state with what the pipe thread just did to the VM.

@@ -23,9 +23,19 @@ pub struct UiPrefs {
     /// Periodic GitHub-release update checks (kill-switch). Defaults to
     /// `true` when the persisted file predates the setting.
     pub autoupdate: bool,
-    /// Minimize to the system tray instead of quitting when the window
-    /// closes. Defaults to `true` when the persisted file predates it.
-    pub tray_minimize: bool,
+    /// Hide to the system tray instead of quitting when the window
+    /// closes (minimizing to the taskbar where true hide is
+    /// unavailable). Defaults to `true` when the persisted file
+    /// predates it; files written by the former `tray_minimize` key
+    /// migrate onto this field on load (see [`load_ui_prefs`]).
+    pub tray_hide: bool,
+    /// Launch the app hidden at login via a Startup shortcut /
+    /// autostart desktop entry (the `--background` flag). Defaults to
+    /// `false`.
+    pub autostart_app: bool,
+    /// Start (or resume) the VM once when the app launches, on the
+    /// Dashboard. Defaults to `false`.
+    pub autostart_vm: bool,
     /// Explicit interface language, or `None` to follow the system
     /// language (re-resolved at every launch, like the theme).
     pub language: Option<crate::i18n::Locale>,
@@ -71,7 +81,9 @@ impl Default for UiPrefs {
             accent: Some(shadcn_iced::theme::Accent::Blue),
             radius: shadcn_iced::theme::Radius::Default,
             autoupdate: true,
-            tray_minimize: true,
+            tray_hide: true,
+            autostart_app: false,
+            autostart_vm: false,
             language: None,
             engine_update_channels: vec![reims_core::prelude::Channel::Master],
             log_height_px: None,
@@ -88,7 +100,12 @@ struct UiPreferences {
     accent: Option<String>,
     radius: Option<String>,
     autoupdate: Option<bool>,
+    tray_hide: Option<bool>,
+    /// Pre-rename key, read only as the load-time fallback for
+    /// `tray_hide`; never written any more.
     tray_minimize: Option<bool>,
+    autostart_app: Option<bool>,
+    autostart_vm: Option<bool>,
     language: Option<String>,
     engine_update_channels: Option<String>,
     log_height_px: Option<f32>,
@@ -155,7 +172,10 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         accent: None,
         radius: None,
         autoupdate: None,
+        tray_hide: None,
         tray_minimize: None,
+        autostart_app: None,
+        autostart_vm: None,
         language: None,
         engine_update_channels: None,
         log_height_px: None,
@@ -222,7 +242,11 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         accent,
         radius,
         autoupdate: stored.autoupdate.unwrap_or(true),
-        tray_minimize: stored.tray_minimize.unwrap_or(true),
+        // The pre-rename `tray_minimize` key migrates onto `tray_hide`;
+        // the new key wins when both are present.
+        tray_hide: stored.tray_hide.or(stored.tray_minimize).unwrap_or(true),
+        autostart_app: stored.autostart_app.unwrap_or(false),
+        autostart_vm: stored.autostart_vm.unwrap_or(false),
         // An unknown or unshipped tag means "follow the system", never a
         // bundle that does not exist.
         language: stored
@@ -276,11 +300,13 @@ pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), Stri
     crate::fsutil::write_atomic(
         &root.join("ui_settings.toml"),
         format!(
-            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_minimize = {}\nengine_update_channels = \"{}\"\n{language_line}{log_height_line}fullscreen_hotkey_enabled = {}\nfullscreen_hotkey = \"{chord_escaped}\"\n",
+            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_hide = {}\nautostart_app = {}\nautostart_vm = {}\nengine_update_channels = \"{}\"\n{language_line}{log_height_line}fullscreen_hotkey_enabled = {}\nfullscreen_hotkey = \"{chord_escaped}\"\n",
             prefs.base.name(),
             prefs.radius.to_string().to_lowercase(),
             prefs.autoupdate,
-            prefs.tray_minimize,
+            prefs.tray_hide,
+            prefs.autostart_app,
+            prefs.autostart_vm,
             format_engine_update_channels(&prefs.engine_update_channels),
             prefs.fullscreen_hotkey_enabled
         )
@@ -336,7 +362,7 @@ mod tests {
         save_ui_prefs(directory.path(), &light).expect("save prefs");
         assert_eq!(
             std::fs::read_to_string(directory.path().join("ui_settings.toml")).expect("read"),
-            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\nengine_update_channels = \"master\"\nfullscreen_hotkey_enabled = false\nfullscreen_hotkey = \"Ctrl+Shift+F\"\n"
+            "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_hide = true\nautostart_app = false\nautostart_vm = false\nengine_update_channels = \"master\"\nfullscreen_hotkey_enabled = false\nfullscreen_hotkey = \"Ctrl+Shift+F\"\n"
         );
         assert_eq!(load_ui_prefs(directory.path()), light);
 
@@ -347,7 +373,9 @@ mod tests {
             accent: None,
             radius: shadcn_iced::theme::Radius::Large,
             autoupdate: false,
-            tray_minimize: false,
+            tray_hide: false,
+            autostart_app: true,
+            autostart_vm: true,
             language: None,
             engine_update_channels: vec![
                 reims_core::prelude::Channel::Master,
@@ -377,7 +405,7 @@ mod tests {
         assert_eq!(load_ui_prefs(directory.path()).language, None);
 
         // follow_system off for the round-trip, as in
-        // tray_minimize_defaults_on_and_round_trips: with it on, load
+        // tray_hide_defaults_on_and_round_trips: with it on, load
         // re-resolves the mode from the OS and the equality would only hold
         // on machines whose OS theme matches the default (dark).
         let russian = UiPrefs {
@@ -396,25 +424,80 @@ mod tests {
     }
 
     #[test]
-    fn tray_minimize_defaults_on_and_round_trips() {
+    fn tray_hide_defaults_on_and_round_trips() {
         let directory = tempfile::tempdir().expect("temp dir");
         // A file written before the setting existed keeps the default: on.
         let settings = directory.path().join("ui_settings.toml");
         std::fs::write(&settings, "theme = \"dark\"\nautoupdate = true\n").expect("write fixture");
-        assert!(load_ui_prefs(directory.path()).tray_minimize);
+        assert!(load_ui_prefs(directory.path()).tray_hide);
 
         // follow_system off: with it on, save stores no theme key and load
         // re-resolves the mode from the OS, so the round-trip below would
         // only hold on machines whose OS theme matches the default (dark).
         let off = UiPrefs {
-            tray_minimize: false,
+            tray_hide: false,
             follow_system: false,
             ..UiPrefs::default()
         };
         save_ui_prefs(directory.path(), &off).expect("save prefs");
         let raw = std::fs::read_to_string(&settings).expect("read prefs");
-        assert!(raw.contains("tray_minimize = false"), "{raw}");
+        assert!(raw.contains("tray_hide = false"), "{raw}");
+        assert!(
+            !raw.contains("tray_minimize"),
+            "save writes only the new key: {raw}"
+        );
         assert_eq!(load_ui_prefs(directory.path()), off);
+    }
+
+    /// The pre-rename `tray_minimize` key migrates onto `tray_hide` on
+    /// load (the one case of the rename the file format still accepts),
+    /// and the new key wins when a file somehow carries both.
+    #[test]
+    fn tray_minimize_key_migrates_to_tray_hide_on_load() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let settings = directory.path().join("ui_settings.toml");
+
+        std::fs::write(&settings, "tray_minimize = false\n").expect("write fixture");
+        assert!(!load_ui_prefs(directory.path()).tray_hide);
+
+        std::fs::write(&settings, "tray_minimize = true\n").expect("write fixture");
+        assert!(load_ui_prefs(directory.path()).tray_hide);
+
+        std::fs::write(&settings, "tray_hide = false\ntray_minimize = true\n")
+            .expect("write fixture");
+        assert!(
+            !load_ui_prefs(directory.path()).tray_hide,
+            "the new key wins over the legacy one"
+        );
+
+        // Saving the migrated value drops the legacy key entirely.
+        let prefs = load_ui_prefs(directory.path());
+        save_ui_prefs(directory.path(), &prefs).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(raw.contains("tray_hide = false"), "{raw}");
+        assert!(!raw.contains("tray_minimize"), "{raw}");
+    }
+
+    #[test]
+    fn autostart_prefs_default_off_and_round_trip() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let settings = directory.path().join("ui_settings.toml");
+        std::fs::write(&settings, "theme = \"dark\"\n").expect("write fixture");
+        let loaded = load_ui_prefs(directory.path());
+        assert!(!loaded.autostart_app);
+        assert!(!loaded.autostart_vm);
+
+        let custom = UiPrefs {
+            follow_system: false,
+            autostart_app: true,
+            autostart_vm: true,
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &custom).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(raw.contains("autostart_app = true"), "{raw}");
+        assert!(raw.contains("autostart_vm = true"), "{raw}");
+        assert_eq!(load_ui_prefs(directory.path()), custom);
     }
 
     #[test]

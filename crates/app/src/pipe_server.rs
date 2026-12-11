@@ -21,7 +21,7 @@ use crate::pipe_proto::{PROTOCOL_VERSION, Request, Response};
 
 /// Client-side helpers re-exported so existing `pipe_server::…` paths in
 /// `lib` keep working; the definitions live in the `pipe_proto` leaf.
-pub(crate) use crate::pipe_proto::{endpoint_for_root, try_focus_existing};
+pub(crate) use crate::pipe_proto::{endpoint_for_root, try_focus_existing, try_ping_existing};
 
 /// Per-connection request cap: one JSON line, bounded.
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
@@ -140,6 +140,20 @@ fn handle_line(
         }
         .encode();
     }
+    // Liveness ping for `--background`/`--start-vm` second launches:
+    // answer ok *without* setting the focus flag, so a background
+    // relaunch against a live instance exits silently in the newcomer
+    // and never steals focus here.
+    if request.cmd.iter().any(|part| part == "ping") && request.cmd.len() == 1 {
+        return Response {
+            v: request.v,
+            id: request.id,
+            ok: true,
+            data: Some(serde_json::json!({ "pong": true })),
+            error: None,
+        }
+        .encode();
+    }
     let flags = crate::cli_cmd::Flags {
         json: request.json,
         yes: request.yes,
@@ -147,6 +161,8 @@ fn handle_line(
         keep_files: request.keep_files,
         keymap: request.keymap,
         keymap_invalid: request.keymap_invalid,
+        vm: None,
+        vm_invalid: false,
     };
     let op = vm_pipe_op(&request.cmd, request.force);
     if op.is_some() {
@@ -598,6 +614,35 @@ mod tests {
         let focus_response = request_with_retry(&root, &focus_request);
         assert!(focus_response.ok);
         assert!(focus.load(Ordering::Relaxed));
+    }
+
+    /// A `ping` answers ok but must never raise the focus flag: a
+    /// `--background` second launch against this instance exits
+    /// silently in the newcomer and leaves this window alone.
+    #[test]
+    fn pipe_ping_answers_without_requesting_focus() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().to_path_buf();
+        let focus = Arc::new(AtomicBool::new(false));
+        assert!(
+            serve(
+                root.clone(),
+                focus.clone(),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            ),
+            "bind pipe"
+        );
+
+        let ping = Request::new(&["ping"], Vec::new(), false, false);
+        let response = request_with_retry(&root, &ping);
+        assert!(response.ok, "error: {:?}", response.error);
+        let data = response.data.expect("data");
+        assert_eq!(data["pong"], true);
+        assert!(
+            !focus.load(Ordering::Relaxed),
+            "ping must not set the focus flag"
+        );
     }
 
     /// A `vm delete` arriving over the pipe runs through the shared

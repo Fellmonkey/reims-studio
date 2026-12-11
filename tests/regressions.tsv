@@ -51,9 +51,9 @@ local/050	The tray VM action stayed enabled while a suspend/resume migration was
 local/051	The tray menu was rebuilt on every tick or never refreshed when VM state changed	tray_menu_signature_tracks_label_and_enabled_state
 local/052	Tray clicks bypassed the normal message handlers and replayed stale VM actions	tray_events_map_to_existing_messages
 local/053	The tray icon asset did not render to a usable 32px bitmap	tray_icon_renders_the_monitor_svg_at_32px
-local/054	The minimize-to-tray preference was not persisted, or toggling it reset other preferences	set_tray_minimize_persists_the_preference
-local/055	Closing the window quit the launcher even with minimize-to-tray on	window_close_minimizes_to_tray_only_when_enabled
-local/056	ui_settings.toml files predating the tray preference defaulted it wrong	tray_minimize_defaults_on_and_round_trips
+local/054	The hide-to-tray preference was not persisted, or toggling it reset other preferences	set_hide_to_tray_persists_the_preference
+local/055	Closing the window quit the launcher even with hide-to-tray on	window_close_minimizes_to_tray_only_when_enabled
+local/056	ui_settings.toml files predating the tray preference defaulted it wrong	tray_hide_defaults_on_and_round_trips
 local/057	The Windows updater helpers were dead code in the Linux build and failed CI with -D warnings	windows_script_waits_moves_relaunches_and_self_deletes
 local/058	The window re-rasterized four times a second even when idle, making scrolling feel laggy on the software renderer	tick_rate_relaxes_only_when_idle
 local/059	A stored theme choice was forced on first launch instead of following the OS appearance	load_theme_defaults_to_dark

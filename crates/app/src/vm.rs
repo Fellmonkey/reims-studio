@@ -138,6 +138,25 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
     Ok(config)
 }
 
+/// Builds the start job for one inventoried VM: the Machines page starts a
+/// non-active VM from its scanned entry (its own recorded engine, a fresh
+/// registration), never through the studio's active-VM state.
+pub(crate) fn vm_start_job_for_entry(
+    root: &Path,
+    name: &str,
+    engine_id: &str,
+    gpu_select: &str,
+) -> VmStartJob {
+    VmStartJob {
+        root: root.to_path_buf(),
+        name: name.to_owned(),
+        engine_id: engine_id.to_owned(),
+        installer_kind: InstallerKind::Online,
+        gpu_select: gpu_select.to_owned(),
+        register: true,
+    }
+}
+
 /// Starts the VM lifecycle on a background task; the window stays responsive.
 pub(crate) fn start_vm_task(studio: &Studio, register: bool) -> Task<Message> {
     let job = VmStartJob {
@@ -585,6 +604,17 @@ pub(crate) fn engine_ready(studio: &Studio) -> bool {
         })
 }
 
+/// Whether the QEMU process named by one VM's own `qemu.pid` is alive:
+/// the pidfile-only liveness signal the Machines page and the CLI use per
+/// VM name, with no TCP fallback and no global process scan.
+pub(crate) fn vm_is_running_for(root: &Path, name: &str) -> bool {
+    let vm_dir = crate::actions::ctl::ctl_vm_dir(root, name);
+    std::fs::read_to_string(vm_dir.join("qemu.pid"))
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .is_some_and(reims_platform::qemu_process_is_alive)
+}
+
 /// Whether this VM's QEMU process is still alive.
 ///
 /// `reims-ctl` owns the VM and does not expose a TCP QMP port: it starts QEMU
@@ -600,11 +630,7 @@ pub(crate) fn vm_is_running(studio: &Studio) -> bool {
     if let Some(result) = studio.vm.liveness_override {
         return result;
     }
-    let vm_dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
-    if let Ok(raw) = std::fs::read_to_string(vm_dir.join("qemu.pid"))
-        && let Ok(pid) = raw.trim().parse::<u32>()
-        && reims_platform::qemu_process_is_alive(pid)
-    {
+    if vm_is_running_for(&studio.portable_root, &studio.vm_name) {
         return true;
     }
     let Ok(port) = studio.form.qmp_port.trim().parse::<u16>() else {

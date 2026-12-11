@@ -6,11 +6,11 @@ use reims_core::prelude::{EngineManifest, load_toml};
 use reims_engine_mgr::{engine_dir, vm_dir};
 use serde_json::{Value, json};
 
-use super::{CmdOutcome, Flags, resolve_engine, settings, vm_config};
+use super::{CmdOutcome, Flags, resolve_engine, settings, target_vm, vm_config};
 
-/// Pid from the pidfile plus process-creation uptime, when QEMU lives.
-fn live_pid(root: &Path) -> Option<(u32, Option<u64>)> {
-    let dir = crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM);
+/// Pid from `name`'s pidfile plus process-creation uptime, when QEMU lives.
+fn live_pid(root: &Path, name: &str) -> Option<(u32, Option<u64>)> {
+    let dir = crate::actions::ctl::ctl_vm_dir(root, name);
     let pid: u32 = std::fs::read_to_string(dir.join("qemu.pid"))
         .ok()?
         .trim()
@@ -29,12 +29,13 @@ fn live_pid(root: &Path) -> Option<(u32, Option<u64>)> {
     Some((pid, uptime))
 }
 
-pub(super) fn vm_status_outcome(root: &Path) -> CmdOutcome {
-    let live = live_pid(root);
-    let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM);
+pub(super) fn vm_status_outcome(root: &Path, name: &str) -> CmdOutcome {
+    let live = live_pid(root, name);
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, name);
     let suspended = crate::suspend::read_suspend_info(&ctl_dir);
-    let qmp_status = live.as_ref().and_then(|_| qmp_query_status(root));
+    let qmp_status = live.as_ref().and_then(|_| qmp_query_status(root, name));
     let data = json!({
+        "name": name,
         "launched": live.is_some(),
         "pid": live.as_ref().map(|(pid, _)| *pid),
         "uptime_secs": live.as_ref().and_then(|(_, uptime)| *uptime),
@@ -62,8 +63,8 @@ pub(super) fn vm_status_outcome(root: &Path) -> CmdOutcome {
     CmdOutcome::ok(data, human)
 }
 
-fn qmp_query_status(root: &Path) -> Option<String> {
-    let socket = crate::actions::ctl::qmp_socket_path(root, reims_engine_mgr::DEFAULT_VM);
+fn qmp_query_status(root: &Path, name: &str) -> Option<String> {
+    let socket = crate::actions::ctl::qmp_socket_path(root, name);
     let mut reader = crate::qmp::connect_unix(&socket, std::time::Duration::from_secs(2)).ok()?;
     // `execute_command` returns the `return` payload and turns an error reply
     // into `Err`, so a rejected query surfaces here as an unavailable status
@@ -75,46 +76,125 @@ fn qmp_query_status(root: &Path) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn ctl_client(root: &Path) -> Result<crate::actions::CtlClient, String> {
-    let settings = settings(root)?;
-    let engine_id = resolve_engine(root, settings.channel).ok_or_else(|| {
-        String::from("no engine selected: open the GUI once or install an engine")
-    })?;
-    Ok(crate::actions::CtlClient::at(root.to_path_buf(), engine_id))
+/// The scanned entry for `name`, when the inventory holds it.
+fn inventory_entry(root: &Path, name: &str) -> Option<crate::vm_inventory::VmEntry> {
+    crate::vm_inventory::scan(root, reims_engine_mgr::DEFAULT_VM)
+        .into_iter()
+        .find(|entry| entry.name == name)
 }
 
-pub(super) fn vm_start_outcome(root: &Path) -> CmdOutcome {
+/// Engine id a `--vm` command acts through: the default VM keeps the
+/// historic settings-channel resolution, any other VM uses the installed
+/// bundle its own `engine.id` recorded.
+fn engine_for_vm(root: &Path, name: &str) -> Result<String, String> {
+    if name == reims_engine_mgr::DEFAULT_VM {
+        let settings = settings(root)?;
+        return resolve_engine(root, settings.channel).ok_or_else(|| {
+            String::from("no engine selected: open the GUI once or install an engine")
+        });
+    }
+    let entry =
+        inventory_entry(root, name).ok_or_else(|| format!("no VM named {name} (see vm list)"))?;
+    entry
+        .engine
+        .installed_id()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("VM {name}'s engine bundle is not installed (see vm list)"))
+}
+
+/// `vm list`: the local inventory scan as JSON — name, status, whether the
+/// contract is configured, running/suspended flags, the recorded engine
+/// and any broken-config error. Runs in-process (never through the pipe):
+/// it is a pure filesystem read.
+pub(super) fn vm_list_outcome(root: &Path) -> CmdOutcome {
+    let entries = crate::vm_inventory::scan(root, reims_engine_mgr::DEFAULT_VM);
+    let mut human = String::new();
+    let items: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            let running = entry.status.is_running();
+            let suspended = matches!(entry.status, crate::vm_inventory::VmStatus::Suspended);
+            let error = entry.broken_reason();
+            human.push_str(&format!(
+                "{}  {}{}  engine: {}\n",
+                entry.name,
+                entry.status.label(),
+                if entry.is_active { " (active)" } else { "" },
+                entry.engine.recorded_id().unwrap_or("-"),
+            ));
+            json!({
+                "name": entry.name,
+                "status": entry.status.label(),
+                "configured": entry.config.is_ok() && !entry.config_name_mismatch,
+                "running": running,
+                "suspended": suspended,
+                "engine": entry.engine.recorded_id(),
+                "engine_state": entry.engine.kind_label(),
+                "active": entry.is_active,
+                "error": error,
+            })
+        })
+        .collect();
+    if entries.is_empty() {
+        human.push_str("No VMs found under vms/.\n");
+    }
+    CmdOutcome::ok(
+        json!({ "vms": items, "count": entries.len() }),
+        format!("{} VM(s)\n{}", entries.len(), human)
+            .trim_end()
+            .to_owned(),
+    )
+}
+
+pub(super) fn vm_start_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
+    let name = target_vm(flags);
     let settings = match settings(root) {
         Ok(settings) => settings,
         Err(error) => return CmdOutcome::fail(error),
     };
-    let Some(engine_id) = resolve_engine(root, settings.channel) else {
-        return CmdOutcome::fail("no engine selected: open the GUI once or install an engine");
+    let engine_id = match engine_for_vm(root, name) {
+        Ok(engine_id) => engine_id,
+        Err(error) => return CmdOutcome::fail(error),
     };
-    let job = crate::VmStartJob {
-        root: root.to_path_buf(),
-        name: String::from(reims_engine_mgr::DEFAULT_VM),
-        engine_id,
-        installer_kind: crate::InstallerKind::Online,
-        gpu_select: settings.gpu_select.clone(),
-        register: false,
+    // The default VM keeps its historic no-register start; any other VM
+    // registers first (it may never have been registered), through the
+    // same builder the Machines page uses.
+    let job = if name == reims_engine_mgr::DEFAULT_VM {
+        crate::VmStartJob {
+            root: root.to_path_buf(),
+            name: name.to_owned(),
+            engine_id,
+            installer_kind: crate::InstallerKind::Online,
+            gpu_select: settings.gpu_select.clone(),
+            register: false,
+        }
+    } else {
+        crate::vm_start_job_for_entry(root, name, &engine_id, &settings.gpu_select)
     };
     match crate::start_vm_sync(&job) {
-        Ok(_) => CmdOutcome::ok(json!({ "started": true }), String::from("VM started.")),
+        Ok(_) => CmdOutcome::ok(
+            json!({ "started": true, "name": name }),
+            String::from("VM started."),
+        ),
         Err(error) => CmdOutcome::fail(error),
     }
 }
 
-pub(super) fn vm_stop_outcome(root: &Path, force: bool) -> CmdOutcome {
-    if force {
-        return vm_force_stop_outcome(root);
+pub(super) fn vm_stop_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
+    if flags.force {
+        return vm_force_stop_outcome(root, flags);
     }
-    let client = match ctl_client(root) {
-        Ok(client) => client,
+    let name = target_vm(flags).to_owned();
+    let engine_id = match engine_for_vm(root, &name) {
+        Ok(engine_id) => engine_id,
         Err(error) => return CmdOutcome::fail(error),
     };
-    match client.stop(reims_engine_mgr::DEFAULT_VM) {
-        Ok(_) => CmdOutcome::ok(json!({ "stopped": true }), String::from("VM stopped.")),
+    let client = crate::actions::CtlClient::at(root.to_path_buf(), engine_id);
+    match client.stop(&name) {
+        Ok(_) => CmdOutcome::ok(
+            json!({ "stopped": true, "name": name }),
+            String::from("VM stopped."),
+        ),
         Err(error) => CmdOutcome::fail(format!("{error}")),
     }
 }
@@ -122,10 +202,10 @@ pub(super) fn vm_stop_outcome(root: &Path, force: bool) -> CmdOutcome {
 /// `vm force-stop` (and `vm stop --force`): power off at once, no graceful
 /// ACPI wait. A suspended VM has no process to force off, and a stopped VM
 /// nothing to stop — both refuse with their reason in the fail data.
-pub(super) fn vm_force_stop_outcome(root: &Path) -> CmdOutcome {
-    let name = reims_engine_mgr::DEFAULT_VM;
+pub(super) fn vm_force_stop_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
+    let name = target_vm(flags);
     let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, name);
-    let suspended = live_pid(root).is_none() && crate::suspend::has_suspend_state(&ctl_dir);
+    let suspended = live_pid(root, name).is_none() && crate::suspend::has_suspend_state(&ctl_dir);
     if suspended {
         let message = String::from(
             "VM is suspended; force-stop needs a running VM (resume it first, or discard the snapshot)",
@@ -135,14 +215,15 @@ pub(super) fn vm_force_stop_outcome(root: &Path) -> CmdOutcome {
             message,
         );
     }
-    if live_pid(root).is_none() {
+    if live_pid(root, name).is_none() {
         let message = String::from("VM is not running");
         return CmdOutcome::fail_with(json!({ "error": message, "stopped": false }), message);
     }
-    let client = match ctl_client(root) {
-        Ok(client) => client,
+    let engine_id = match engine_for_vm(root, name) {
+        Ok(engine_id) => engine_id,
         Err(error) => return CmdOutcome::fail(error),
     };
+    let client = crate::actions::CtlClient::at(root.to_path_buf(), engine_id);
     match client.stop_force(name) {
         Ok(_) => CmdOutcome::ok(
             json!({ "stopped": true, "forced": true }),
@@ -155,24 +236,29 @@ pub(super) fn vm_force_stop_outcome(root: &Path) -> CmdOutcome {
 /// `vm restart`: stop the running VM (when running), then start it again.
 /// A start failure after a successful stop reports `stopped: true` so a
 /// caller can tell "still running, untouched" from "now off".
-pub(super) fn vm_restart_outcome(root: &Path) -> CmdOutcome {
+pub(super) fn vm_restart_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
+    let name = target_vm(flags);
     let settings = match settings(root) {
         Ok(settings) => settings,
         Err(error) => return CmdOutcome::fail(error),
     };
-    let Some(engine_id) = resolve_engine(root, settings.channel) else {
-        return CmdOutcome::fail("no engine selected: open the GUI once or install an engine");
+    let engine_id = match engine_for_vm(root, name) {
+        Ok(engine_id) => engine_id,
+        Err(error) => return CmdOutcome::fail(error),
     };
-    let job = crate::VmRestartJob {
-        start: crate::VmStartJob {
+    let start = if name == reims_engine_mgr::DEFAULT_VM {
+        crate::VmStartJob {
             root: root.to_path_buf(),
-            name: String::from(reims_engine_mgr::DEFAULT_VM),
+            name: name.to_owned(),
             engine_id,
             installer_kind: crate::InstallerKind::Online,
             gpu_select: settings.gpu_select.clone(),
             register: false,
-        },
+        }
+    } else {
+        crate::vm_start_job_for_entry(root, name, &engine_id, &settings.gpu_select)
     };
+    let job = crate::VmRestartJob { start };
     match crate::restart_vm_sync(&job) {
         Ok(outcome) => CmdOutcome::ok(
             json!({
@@ -213,8 +299,17 @@ pub(super) fn vm_delete_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
         Ok(settings) => settings,
         Err(error) => return CmdOutcome::fail(error),
     };
-    let engine_id = resolve_engine(root, settings.channel);
-    let name = reims_engine_mgr::DEFAULT_VM;
+    let name = target_vm(flags);
+    // The default VM keeps its historic channel-engine resolution; any
+    // other VM deletes through its own installed engine when it has one
+    // (manual cleanup alone otherwise — the CLI path may delete the
+    // active VM, unlike the GUI button).
+    let engine_id = if name == reims_engine_mgr::DEFAULT_VM {
+        resolve_engine(root, settings.channel)
+    } else {
+        inventory_entry(root, name)
+            .and_then(|entry| entry.engine.installed_id().map(ToOwned::to_owned))
+    };
     match crate::delete_vm_sync(root, name, engine_id.as_deref(), flags.keep_files) {
         Ok(outcome) => {
             let human = if outcome.existed {
@@ -361,7 +456,7 @@ pub(super) fn vm_discard_suspend_outcome(root: &Path) -> CmdOutcome {
 /// session without a manipulable window) fails with
 /// `{fullscreen: false}` instead of guessing.
 pub(super) fn vm_fullscreen_outcome(root: &Path) -> CmdOutcome {
-    let Some((pid, _)) = live_pid(root) else {
+    let Some((pid, _)) = live_pid(root, reims_engine_mgr::DEFAULT_VM) else {
         let message = String::from("VM is not running");
         return CmdOutcome::fail_with(
             json!({ "fullscreen": false, "changed": false, "error": message }),

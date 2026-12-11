@@ -81,6 +81,8 @@ pub(crate) enum Page {
     Setup(SetupStep),
     /// Compact home after setup.
     Dashboard,
+    /// Every VM under `vms/`: cards with status, actions and images.
+    Vms,
     /// Engine builds and the active bundle.
     Engine,
     /// Advanced settings.
@@ -98,6 +100,7 @@ impl Page {
         let key = match self {
             Self::Setup(_) => "page-setup",
             Self::Dashboard => "page-dashboard",
+            Self::Vms => "page-vms",
             Self::Engine => "page-engine",
             Self::Settings => "page-settings",
             Self::About => "page-about",

@@ -577,11 +577,28 @@ impl LogUiState {
 
 /// System-tray presence and the single-instance pipe focus flag.
 pub(crate) struct TrayState {
-    /// Minimize to the tray instead of quitting when the window closes,
-    /// from `ui_settings.toml`.
-    pub(crate) minimize: bool,
-    /// Signature of the tray menu model last pushed to the platform tray,
-    /// so the tick handler rebuilds the menu only when it changes.
+    /// Hide to the tray instead of quitting when the window closes,
+    /// from `ui_settings.toml` (`tray_hide`; migrated from the former
+    /// `tray_minimize` key). Where true hide is unavailable the window
+    /// minimizes to the taskbar instead — the launcher keeps running
+    /// either way.
+    pub(crate) hide: bool,
+    /// Whether the main window is currently true-hidden (in memory
+    /// only; a relaunch always starts visible unless `--background`
+    /// hides it again). Set only when the platform hide reports
+    /// success, cleared when the window is shown again.
+    pub(crate) hidden: bool,
+    /// Launch-at-login registration on, from `ui_settings.toml`
+    /// (`autostart_app`): the Startup shortcut / autostart entry that
+    /// starts the app with `--background` exists (or is being healed
+    /// at boot).
+    pub(crate) autostart_app: bool,
+    /// Start/resume the VM once at app launch, from `ui_settings.toml`
+    /// (`autostart_vm`).
+    pub(crate) autostart_vm: bool,
+    /// Signature of the tray render (menu model plus VM status icon
+    /// and tooltip) last pushed to the platform tray, so the tick
+    /// handler rebuilds the tray only when it changes.
     pub(crate) menu_signature: String,
     /// Whether the platform tray icon was created at boot.
     pub(crate) available: bool,

@@ -22,6 +22,19 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ### Added
 
+- Machines page (new rail tab between Dashboard and Engine): every VM
+  folder under `vms/` as a card — status badge (running, suspended,
+  stopped, broken, running-elsewhere), read-only specs, duplicate
+  MAC/host-port and missing-installer warnings, and per-VM Start/Stop,
+  snapshot create/restore/delete, disk compaction, installer preparation
+  and deletion for non-active VMs (the active VM keeps the Dashboard
+  flows). Each card expands an Images section with per-file sizes and the
+  lazy `qemu-img info` details (format, virtual size, snapshot count,
+  overlay) of its system disk. The rail shows a count badge when more
+  than one VM exists. Headless: `vm list` prints the same inventory as
+  JSON, and `--vm=<name>` targets the per-VM CLI commands
+  (status/start/stop/restart/delete, snapshots, compact) instead of the
+  default VM.
 - Windows IME bridge (Settings → Display, off by default, Windows hosts
   only): text composed with a Windows IME — CJK input methods, the
   emoji panel, voice dictation — normally arrives at the QEMU window
@@ -184,6 +197,24 @@ All notable changes to Reims Studio are recorded here. The format follows
   with `reims-ctl set --disk-controller` after `create` (a tool without
   the flag refuses a non-default controller instead of booting the wrong
   bus).
+- System tray status icon and Screenshot item: the tray icon gains a
+  status dot (green running, orange busy, orange pause bars when
+  suspended, a grey ring when stopped) with a matching
+  `Reims Studio — {state}` tooltip, and the tray menu gains a
+  Screenshot item that copies the guest screen to the host clipboard.
+- True hide to tray on window close: closing the window now hides it
+  (`ShowWindow(SW_HIDE)` on Windows; minimize plus skip-taskbar on
+  Linux/X11) instead of only minimizing, falling back to minimize
+  wherever a tray icon or hide support is missing. The preference
+  moved from Appearance to the new Shell settings card and its
+  persisted key migrated from `tray_minimize` to `tray_hide`.
+- `--background` and `--start-vm` launch flags, plus launch-at-login:
+  `--background` opens the GUI hidden in the tray (a second such
+  launch against a running instance exits silently, without focus),
+  `--start-vm` starts or resumes the VM once after opening, and the
+  Shell card can register either at every login (Startup shortcut on
+  Windows, autostart entry on Linux, always with `--background`) or
+  start the VM whenever the app launches.
 
 ### Changed
 

@@ -19,7 +19,7 @@ pub(crate) use ui_state::{
 pub(crate) use vm_state::{
     DiskImportState, DiskImportUiState, EngineInstallState, InstallerUiState, PendingResizeView,
     PreviewState, SnapshotConfirm, SnapshotUiState, SuspendUiState, VmConfirm, VmFormState,
-    VmRuntimeState,
+    VmManagerUiState, VmOpKind, VmRuntimeState, VmSnapshotConfirm,
 };
 
 use crate::HelpEntry;
@@ -69,6 +69,8 @@ pub(crate) struct Studio {
     pub(crate) form: VmFormState,
     pub(crate) vm: VmRuntimeState,
     pub(crate) snapshots: SnapshotUiState,
+    /// Machines-page inventory of every VM under `vms/`.
+    pub(crate) vms: VmManagerUiState,
     pub(crate) suspend: SuspendUiState,
     pub(crate) preview: PreviewState,
     pub(crate) installer: InstallerUiState,

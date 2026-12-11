@@ -38,6 +38,16 @@ pub(crate) struct Flags {
     pub keymap: Option<KeymapConfig>,
     /// `--keymap` carried a value that is neither `raw` nor `mac`.
     pub keymap_invalid: bool,
+    /// Explicit `--vm=<name>` target for the per-VM commands; `None` means
+    /// the default VM, so existing scripts are unaffected.
+    pub vm: Option<String>,
+    /// `--vm` carried a value that is not a safe single path component.
+    pub vm_invalid: bool,
+}
+
+/// The VM a per-VM command targets: the `--vm` value, else the default VM.
+pub(super) fn target_vm(flags: &Flags) -> &str {
+    flags.vm.as_deref().unwrap_or(reims_engine_mgr::DEFAULT_VM)
 }
 
 /// Result of one CLI command: process exit code plus structured data.
@@ -99,6 +109,18 @@ pub(crate) fn run_cli(arguments: &[String]) -> i32 {
         print_outcome(&flags, outcome.data.clone(), Some(&outcome.human));
         return outcome.code;
     }
+    if flags.vm_invalid {
+        let outcome =
+            CmdOutcome::usage("--vm requires a VM folder name (a safe single path component)");
+        print_outcome(&flags, outcome.data.clone(), Some(&outcome.human));
+        return outcome.code;
+    }
+    // `vm list` is a purely local inventory scan, and a non-default `--vm`
+    // target is resolved from that VM's own recorded engine — neither goes
+    // through the running instance's pipe (whose request envelope carries
+    // no VM field); both execute in-process through the same executor.
+    let local_only = path == ["vm", "list"]
+        || matches!(flags.vm.as_deref(), Some(name) if name != reims_engine_mgr::DEFAULT_VM);
     // A live GUI instance owns the VM lifecycle state; ask it first so
     // status/start/stop/suspend agree with the window the user sees.
     let mut request =
@@ -107,30 +129,32 @@ pub(crate) fn run_cli(arguments: &[String]) -> i32 {
     request.keymap_invalid = flags.keymap_invalid;
     request.force = flags.force;
     request.keep_files = flags.keep_files;
-    match crate::pipe_proto::try_request(&root, &request) {
-        crate::pipe_proto::PipeAttempt::Answered(response) => {
-            if response.ok {
-                print_outcome(&flags, response.data.unwrap_or(Value::Null), None);
-                return 0;
+    if !local_only {
+        match crate::pipe_proto::try_request(&root, &request) {
+            crate::pipe_proto::PipeAttempt::Answered(response) => {
+                if response.ok {
+                    print_outcome(&flags, response.data.unwrap_or(Value::Null), None);
+                    return 0;
+                }
+                let message = response
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| String::from("command failed"));
+                // Keep the structured fail data (e.g. `running: true`) when the
+                // instance sent it; the bare error is the fallback.
+                let data = response
+                    .data
+                    .unwrap_or_else(|| json!({ "error": message.clone() }));
+                print_outcome(&flags, data, Some(&message));
+                return 1;
             }
-            let message = response
-                .error
-                .clone()
-                .unwrap_or_else(|| String::from("command failed"));
-            // Keep the structured fail data (e.g. `running: true`) when the
-            // instance sent it; the bare error is the fallback.
-            let data = response
-                .data
-                .unwrap_or_else(|| json!({ "error": message.clone() }));
-            print_outcome(&flags, data, Some(&message));
-            return 1;
+            crate::pipe_proto::PipeAttempt::Failed(reason) => {
+                let message = unanswered_instance_message(&reason);
+                print_outcome(&flags, json!({ "error": message }), Some(&message));
+                return 1;
+            }
+            crate::pipe_proto::PipeAttempt::NoInstance => {}
         }
-        crate::pipe_proto::PipeAttempt::Failed(reason) => {
-            let message = unanswered_instance_message(&reason);
-            print_outcome(&flags, json!({ "error": message }), Some(&message));
-            return 1;
-        }
-        crate::pipe_proto::PipeAttempt::NoInstance => {}
     }
     let outcome = execute(&root, &path, &args, &flags);
     print_outcome(&flags, outcome.data.clone(), Some(&outcome.human));
@@ -186,6 +210,10 @@ pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<Stri
                 Some(value) => apply_keymap(&mut flags, value),
                 None => flags.keymap_invalid = true,
             },
+            "--vm" => match iter.next() {
+                Some(value) => apply_vm(&mut flags, value),
+                None => flags.vm_invalid = true,
+            },
             "--portable" => {
                 if let Some(value) = iter.next() {
                     root = Some(PathBuf::from(value));
@@ -193,6 +221,9 @@ pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<Stri
             }
             other if other.starts_with("--keymap=") => {
                 apply_keymap(&mut flags, other.trim_start_matches("--keymap="));
+            }
+            other if other.starts_with("--vm=") => {
+                apply_vm(&mut flags, other.trim_start_matches("--vm="));
             }
             other if other.starts_with("--portable=") => {
                 root = Some(PathBuf::from(other.trim_start_matches("--portable=")));
@@ -207,6 +238,18 @@ pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<Stri
         args,
         flags,
     )
+}
+
+/// Records one `--vm` value on the flags, marking the parse invalid when
+/// it is not a safe single path component (it names a folder under `vms/`,
+/// so a separator or traversal must never reach a path join).
+fn apply_vm(flags: &mut Flags, value: &str) {
+    let value = value.trim();
+    if reims_core::contracts::is_safe_name(value) {
+        flags.vm = Some(value.to_owned());
+    } else {
+        flags.vm_invalid = true;
+    }
 }
 
 /// Records one `--keymap` value on the flags, marking the parse invalid
@@ -267,6 +310,9 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
     if flags.keymap_invalid {
         return CmdOutcome::usage("--keymap requires a value: raw or mac");
     }
+    if flags.vm_invalid {
+        return CmdOutcome::usage("--vm requires a VM folder name (a safe single path component)");
+    }
     let cmd: Vec<&str> = path.iter().map(String::as_str).collect();
     match cmd.as_slice() {
         [] | ["help"] | ["--help"] | ["-h"] => help_outcome(),
@@ -275,11 +321,12 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["diagnostics", "export", ..] => export::export_outcome(root, args),
         ["runtime", "list"] => runtime::runtime_list_outcome(root),
         ["runtime", "check"] => runtime::runtime_check_outcome(root),
-        ["vm", "status"] => vm::vm_status_outcome(root),
-        ["vm", "start"] => vm::vm_start_outcome(root),
-        ["vm", "stop"] => vm::vm_stop_outcome(root, flags.force),
-        ["vm", "force-stop"] => vm::vm_force_stop_outcome(root),
-        ["vm", "restart"] => vm::vm_restart_outcome(root),
+        ["vm", "list"] => vm::vm_list_outcome(root),
+        ["vm", "status"] => vm::vm_status_outcome(root, target_vm(flags)),
+        ["vm", "start"] => vm::vm_start_outcome(root, flags),
+        ["vm", "stop"] => vm::vm_stop_outcome(root, flags),
+        ["vm", "force-stop"] => vm::vm_force_stop_outcome(root, flags),
+        ["vm", "restart"] => vm::vm_restart_outcome(root, flags),
         ["vm", "delete"] => vm::vm_delete_outcome(root, flags),
         ["vm", "suspend"] => vm::vm_suspend_outcome(root, args.is_empty()),
         ["vm", "resume"] => vm::vm_resume_outcome(root),
@@ -287,7 +334,7 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["vm", "fullscreen"] => vm::vm_fullscreen_outcome(root),
         ["installer", "eject"] => vm::installer_set_outcome(root, false),
         ["installer", "attach"] => vm::installer_set_outcome(root, true),
-        ["snapshot", "list"] => snapshot::snapshot_list_outcome(root),
+        ["snapshot", "list"] => snapshot::snapshot_list_outcome(root, flags),
         ["snapshot", "create", ..] => {
             snapshot::snapshot_op_outcome(root, args, flags, crate::snapshot::SnapshotOp::Create)
         }
@@ -297,7 +344,7 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["snapshot", "delete", ..] => {
             snapshot::snapshot_op_outcome(root, args, flags, crate::snapshot::SnapshotOp::Delete)
         }
-        ["compact"] | ["disk", "compact"] => snapshot::compact_outcome(root),
+        ["compact"] | ["disk", "compact"] => snapshot::compact_outcome(root, flags),
         ["vm", "resize", ..] | ["disk", "resize", ..] => snapshot::resize_outcome(root, args),
         ["shot", ..] => capture::shot_outcome(root, args),
         ["qmp", ..] => input::qmp_outcome(root, args),
@@ -316,13 +363,14 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
 
 /// Usage text shared by `help` and unknown-command errors.
 pub(crate) const HELP: &str = "\
-Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--keymap <raw|mac>] [--portable <dir>] <command>
+Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--keymap <raw|mac>] [--vm <name>] [--portable <dir>] <command>
 
   version                 name, version, recorded engine and channel
   doctor                  host checks (exit 1 when a blocker is found)
   diagnostics export [p]  write a redacted diagnostics bundle (zip) for a bug report
   runtime list            catalog engines and what is installed
   runtime check           verify the recorded/installed engine bundle (--check)
+  vm list                 every VM under vms/ (name, status, engine); --vm applies to status/start/stop/force-stop/restart/delete, snapshot * and compact
   vm status               launched?, pid, uptime, suspended state, QMP status
   vm start | stop         start or stop the VM (stop is graceful, then QMP quit)
   vm restart              stop the VM (when running) and start it again
@@ -360,7 +408,7 @@ fn help_outcome() -> CmdOutcome {
         json!({
             "commands": [
                 "version", "doctor", "diagnostics export", "runtime list", "runtime check",
-                "vm status", "vm start", "vm stop", "vm force-stop", "vm restart",
+                "vm list", "vm status", "vm start", "vm stop", "vm force-stop", "vm restart",
                 "vm delete", "vm suspend", "vm resume",
                 "vm discard-suspend", "vm fullscreen", "installer eject", "installer attach",
                 "snapshot list", "snapshot create", "snapshot restore",
@@ -561,6 +609,124 @@ mod tests {
         assert_eq!(outcome.data["deleted"], true);
         assert_eq!(outcome.data["existed"], false);
         assert_eq!(outcome.data["name"], reims_engine_mgr::DEFAULT_VM);
+    }
+
+    #[test]
+    fn parses_vm_flag_and_rejects_unsafe_names() {
+        let (_, path, _, flags) = parse_cli(&[
+            String::from("vm"),
+            String::from("--vm=other-vm"),
+            String::from("status"),
+        ]);
+        assert_eq!(path, ["vm", "status"]);
+        assert_eq!(flags.vm.as_deref(), Some("other-vm"));
+        assert!(!flags.vm_invalid);
+
+        for arguments in [
+            vec![
+                String::from("--vm"),
+                String::from("../escape"),
+                String::from("status"),
+            ],
+            vec![String::from("--vm="), String::from("status")],
+            vec![String::from("status"), String::from("--vm")],
+        ] {
+            let (_, _, _, flags) = parse_cli(&arguments);
+            assert!(flags.vm_invalid, "{arguments:?} must be rejected");
+        }
+    }
+
+    /// Two VM folders on a temp root, for the `vm list` / `--vm` tests.
+    fn write_two_vm_fixture(root: &std::path::Path) {
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        for name in [reims_engine_mgr::DEFAULT_VM, "other-vm"] {
+            let vm_dir = root.join("vms").join(name);
+            std::fs::create_dir_all(&vm_dir).expect("vm dir");
+            let config = reims_core::prelude::VmConfig::new(name);
+            std::fs::write(
+                vm_dir.join("vm.toml"),
+                toml::to_string(&config).expect("serialize"),
+            )
+            .expect("vm.toml");
+            std::fs::write(vm_dir.join("disk.qcow2"), b"disk").expect("disk");
+            let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, name);
+            std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+            std::fs::write(ctl_dir.join("vm.toml"), "name = \"x\"\n").expect("ctl vm.toml");
+        }
+    }
+
+    #[test]
+    fn vm_list_reports_the_inventory() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        write_two_vm_fixture(root);
+
+        let outcome = execute(
+            root,
+            &["vm".to_owned(), "list".to_owned()],
+            &[],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert_eq!(outcome.data["count"], 2);
+        let names: Vec<&str> = outcome.data["vms"]
+            .as_array()
+            .expect("vms list")
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert_eq!(names, [reims_engine_mgr::DEFAULT_VM, "other-vm"]);
+        let other = &outcome.data["vms"][1];
+        assert_eq!(other["status"], "stopped");
+        assert_eq!(other["configured"], true);
+        assert_eq!(other["running"], false);
+        assert_eq!(other["engine_state"], "none");
+        assert!(outcome.human.contains("other-vm"), "{}", outcome.human);
+
+        // An empty root lists empty, not an error.
+        let empty = tempfile::tempdir().expect("temp dir");
+        let outcome = execute(
+            empty.path(),
+            &["vm".to_owned(), "list".to_owned()],
+            &[],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert_eq!(outcome.data["count"], 0);
+    }
+
+    #[test]
+    fn vm_delete_with_vm_flag_removes_only_the_named_vm() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        write_two_vm_fixture(root);
+        let default_disk = root
+            .join("vms")
+            .join(reims_engine_mgr::DEFAULT_VM)
+            .join("disk.qcow2");
+        let default_bytes = std::fs::read(&default_disk).expect("default disk");
+
+        let flags = Flags {
+            yes: true,
+            vm: Some(String::from("other-vm")),
+            ..Flags::default()
+        };
+        let outcome = execute(root, &["vm".to_owned(), "delete".to_owned()], &[], &flags);
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert_eq!(outcome.data["name"], "other-vm");
+        assert!(
+            !root.join("vms").join("other-vm").exists(),
+            "target folder gone"
+        );
+        assert_eq!(
+            std::fs::read(&default_disk).expect("default disk"),
+            default_bytes,
+            "default VM untouched"
+        );
     }
 
     #[test]

@@ -5,19 +5,29 @@ use std::sync::atomic::AtomicU64;
 use reims_engine_mgr::{Tool, tool, vm_dir};
 use serde_json::{Value, json};
 
-use super::{CmdOutcome, Flags, resolve_engine, settings, vm_config};
+use super::{CmdOutcome, Flags, resolve_engine, settings, target_vm, vm_config};
 
-fn snapshot_paths(root: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let settings = settings(root)?;
-    let engine_id =
-        resolve_engine(root, settings.channel).ok_or_else(|| String::from("no engine selected"))?;
+fn snapshot_paths(root: &Path, name: &str) -> Result<(PathBuf, PathBuf), String> {
+    let engine_id = if name == reims_engine_mgr::DEFAULT_VM {
+        let settings = settings(root)?;
+        resolve_engine(root, settings.channel).ok_or_else(|| String::from("no engine selected"))?
+    } else {
+        crate::vm_inventory::scan(root, reims_engine_mgr::DEFAULT_VM)
+            .into_iter()
+            .find(|entry| entry.name == name)
+            .ok_or_else(|| format!("no VM named {name} (see vm list)"))?
+            .engine
+            .installed_id()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| format!("VM {name}'s engine bundle is not installed (see vm list)"))?
+    };
     let img = tool(root, &engine_id, Tool::QemuImg);
-    let disk = vm_dir(root, reims_engine_mgr::DEFAULT_VM).join("disk.qcow2");
+    let disk = vm_dir(root, name).join("disk.qcow2");
     Ok((img, disk))
 }
 
-pub(super) fn snapshot_list_outcome(root: &Path) -> CmdOutcome {
-    let (img, disk) = match snapshot_paths(root) {
+pub(super) fn snapshot_list_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
+    let (img, disk) = match snapshot_paths(root, target_vm(flags)) {
         Ok(paths) => paths,
         Err(error) => return CmdOutcome::fail(error),
     };
@@ -123,7 +133,8 @@ fn snapshot_op_outcome_inner(
     // has it open: a snapshot taken that way corrupts the snapshot metadata
     // (the running emulator's cached tables overwrite the external writes).
     // Resize and compact guard the same way; listing stays read-only.
-    let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM);
+    let target = target_vm(flags);
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, target);
     let pidfile_pid = std::fs::read_to_string(ctl_dir.join("qemu.pid"))
         .ok()
         .and_then(|raw| raw.trim().parse::<u32>().ok());
@@ -135,7 +146,7 @@ fn snapshot_op_outcome_inner(
         };
         return CmdOutcome::fail(format!("VM is running; stop it before {action} a snapshot"));
     }
-    let (img, disk) = match snapshot_paths(root) {
+    let (img, disk) = match snapshot_paths(root, target) {
         Ok(paths) => paths,
         Err(error) => return CmdOutcome::fail(error),
     };
@@ -181,7 +192,7 @@ pub(super) fn resize_outcome(root: &Path, args: &[String]) -> CmdOutcome {
             "VM is suspended; resume or discard the suspend state before resizing the disk",
         );
     }
-    let (img, disk) = match snapshot_paths(root) {
+    let (img, disk) = match snapshot_paths(root, reims_engine_mgr::DEFAULT_VM) {
         Ok(paths) => paths,
         Err(error) => return CmdOutcome::fail(error),
     };
@@ -226,8 +237,18 @@ pub(super) fn resize_outcome(root: &Path, args: &[String]) -> CmdOutcome {
     }
 }
 
-pub(super) fn compact_outcome(root: &Path) -> CmdOutcome {
-    let (img, disk) = match snapshot_paths(root) {
+pub(super) fn compact_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
+    let name = target_vm(flags);
+    if crate::vm::vm_is_running_for(root, name) {
+        return CmdOutcome::fail("VM is running; stop it before compacting the disk");
+    }
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, name);
+    if crate::suspend::has_suspend_state(&ctl_dir) {
+        return CmdOutcome::fail(
+            "VM is suspended; resume or discard the suspend state before compacting the disk",
+        );
+    }
+    let (img, disk) = match snapshot_paths(root, name) {
         Ok(paths) => paths,
         Err(error) => return CmdOutcome::fail(error),
     };

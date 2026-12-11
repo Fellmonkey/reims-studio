@@ -31,7 +31,7 @@ use crate::state::{
     BridgeUiState, DiskImportUiState, DoctorUiState, EngineInstallState, EngineUpdateState,
     EngineUpdateUiState, FullscreenHotkeyState, GpuUiState, InstallerUiState, LocaleState,
     MetricsState, PreviewState, SnapshotUiState, SuspendUiState, ThemeState, TrayState,
-    UpdateUiState, VmFormState, VmRuntimeState,
+    UpdateUiState, VmFormState, VmManagerUiState, VmRuntimeState,
 };
 use crate::suspend;
 use crate::tray;
@@ -51,11 +51,92 @@ use reims_core::prelude::load_toml;
 use reims_engine_mgr::DEFAULT_VM;
 use shadcn_iced::prelude::ApplicationExt;
 
+/// GUI-only launch flags (`--background`, `--start-vm`): combinable
+/// with each other, exclusive with every headless mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct GuiFlags {
+    /// Open hidden in the tray instead of showing the window
+    /// (`--background`).
+    pub(crate) start_hidden: bool,
+    /// Start (or resume) the VM once after opening (`--start-vm`).
+    pub(crate) start_vm_once: bool,
+}
+
+/// The parsed boot command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BootArgs {
+    /// Open the GUI with `flags`.
+    Gui(GuiFlags),
+    /// `--check`: the headless engine visibility check.
+    Check,
+    /// `--e2e`: the check plus the archive SHA256.
+    E2e,
+    /// `--cli <command…>`: headless commands with their arguments.
+    Cli(Vec<String>),
+    /// `--help`/`-h`: print the usage and exit.
+    Help,
+}
+
+/// Parses the arguments after the program name.
+///
+/// `--background` and `--start-vm` combine freely with each other but
+/// with nothing else: mixing either into `--cli`/`--check`/`--e2e`/
+/// `--help` is a usage error, as is any unknown option. The headless
+/// modes keep their historical shape (first word decides; `--cli`
+/// collects the rest verbatim).
+pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
+    let gui_word = |word: &str| word == "--background" || word == "--start-vm";
+    if args.iter().any(|arg| gui_word(arg)) {
+        if let Some(other) = args.iter().find(|arg| {
+            matches!(
+                arg.as_str(),
+                "--cli" | "--check" | "--e2e" | "--help" | "-h"
+            )
+        }) {
+            return Err(format!(
+                "{other} cannot be combined with --background/--start-vm"
+            ));
+        }
+        if let Some(other) = args.iter().find(|arg| !gui_word(arg)) {
+            return Err(format!("Unknown option: {other}"));
+        }
+        return Ok(BootArgs::Gui(GuiFlags {
+            start_hidden: args.iter().any(|arg| arg == "--background"),
+            start_vm_once: args.iter().any(|arg| arg == "--start-vm"),
+        }));
+    }
+    match args.first().map(String::as_str) {
+        None => Ok(BootArgs::Gui(GuiFlags::default())),
+        Some("--check") => Ok(BootArgs::Check),
+        Some("--e2e") => Ok(BootArgs::E2e),
+        Some("--cli") => Ok(BootArgs::Cli(args[1..].to_vec())),
+        Some("--help" | "-h") => Ok(BootArgs::Help),
+        Some(other) => Err(format!("Unknown option: {other}")),
+    }
+}
+
+fn print_usage() {
+    println!(
+        "Usage: reims-studio [--background] [--start-vm] [--cli <command> | --check | --e2e | --help]"
+    );
+    println!("  --background  open the GUI hidden in the tray (a second --background");
+    println!("           launch against a running instance exits silently, unfocused)");
+    println!("  --start-vm    start (or resume) the VM once after opening; against a");
+    println!("           running instance it neither focuses nor starts it");
+    println!("           (use --cli vm start for that)");
+    println!("  --cli    headless commands: version, doctor, diagnostics, runtime, vm,");
+    println!("           installer, snapshot, compact, shot, qmp, key, type, click,");
+    println!("           mouse, drag, focus, update (--cli help)");
+    println!("  --check  verify that a built engine is visible to the launcher");
+    println!("  --e2e    also verify the engine archive SHA256");
+}
+
 /// Starts the launcher with the command line it was given.
 ///
 /// `--check` and `--e2e` run the headless engine checks; `--help` prints the
-/// usage; no arguments open the GUI. The Windows binary is a thin wrapper
-/// around this entry point.
+/// usage; no arguments open the GUI. `--background`/`--start-vm` are
+/// GUI-only flags (see `parse_boot_args`). The Windows binary is a
+/// thin wrapper around this entry point.
 ///
 /// # Errors
 ///
@@ -66,46 +147,51 @@ use shadcn_iced::prelude::ApplicationExt;
 ///
 /// Panics only if iced itself panics while creating the window.
 pub fn run() -> iced::Result {
-    let mut arguments = std::env::args().skip(1);
-    match arguments.next().as_deref() {
-        Some("--check") => {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_boot_args(&args) {
+        Ok(BootArgs::Check) => {
             console::attach_for_cli();
-            return headless("--check", cli::Mode::Check);
+            headless("--check", cli::Mode::Check)
         }
-        Some("--e2e") => {
+        Ok(BootArgs::E2e) => {
             console::attach_for_cli();
-            return headless("--e2e", cli::Mode::Install);
+            headless("--e2e", cli::Mode::Install)
         }
-        Some("--cli") => {
+        Ok(BootArgs::Cli(rest)) => {
             console::attach_for_cli();
-            let rest: Vec<String> = arguments.collect();
             std::process::exit(cli_cmd::run_cli(&rest));
         }
-        Some("--help") | Some("-h") => {
+        Ok(BootArgs::Help) => {
             console::attach_for_cli();
-            println!("Usage: reims-studio [--cli <command> | --check | --e2e | --help]");
-            println!("  --cli    headless commands: version, doctor, diagnostics, runtime, vm,");
-            println!("           installer, snapshot, compact, shot, qmp, key, type, click,");
-            println!("           mouse, drag, focus, update (--cli help)");
-            println!("  --check  verify that a built engine is visible to the launcher");
-            println!("  --e2e    also verify the engine archive SHA256");
-            return Ok(());
+            print_usage();
+            Ok(())
         }
-        Some(other) => {
+        Err(error) => {
             console::attach_for_cli();
-            eprintln!("Unknown option: {other}");
-            eprintln!("Usage: reims-studio [--cli <command> | --check | --e2e | --help]");
+            eprintln!("{error}");
+            eprintln!(
+                "Usage: reims-studio [--background] [--start-vm] [--cli <command> | --check | --e2e | --help]"
+            );
             std::process::exit(2);
         }
-        None => {
-            // Single-instance handoff: a second GUI launch just asks the
-            // running instance to come forward instead of opening twice.
-            if pipe_server::try_focus_existing(&portable_root()) {
+        Ok(BootArgs::Gui(flags)) => {
+            // Single-instance handoff. A plain second launch asks the
+            // running instance to come forward. A `--background` (or
+            // `--start-vm`) launch against a live instance pings it
+            // instead: when one answers, exit silently — no focus steal
+            // for `--background`, and `--start-vm` neither focuses nor
+            // starts anything in a running instance (the `--cli vm`
+            // commands are the way to drive a live instance).
+            if flags.start_hidden || flags.start_vm_once {
+                if pipe_server::try_ping_existing(&portable_root()) {
+                    return Ok(());
+                }
+            } else if pipe_server::try_focus_existing(&portable_root()) {
                 return Ok(());
             }
+            launch_gui(flags)
         }
     }
-    launch_gui()
 }
 
 pub(crate) fn headless(mode: &str, check: cli::Mode) -> iced::Result {
@@ -122,7 +208,7 @@ pub(crate) fn headless(mode: &str, check: cli::Mode) -> iced::Result {
     }
 }
 
-pub(crate) fn launch_gui() -> iced::Result {
+pub(crate) fn launch_gui(flags: GuiFlags) -> iced::Result {
     // HEAD experiment (vellohead worktree): the workspace is built without
     // the wgpu feature, so the only renderer is the vello_cpu software
     // compositor. The guard below would reject every other value; an
@@ -133,7 +219,7 @@ pub(crate) fn launch_gui() -> iced::Result {
         // the change.
         unsafe { std::env::set_var("ICED_BACKEND", "vello-cpu") };
     }
-    iced::application(boot, update, ui::view)
+    iced::application(move || boot_with_flags(flags), update, ui::view)
         .title(|_: &Studio| String::from("Reims Studio"))
         .theme(|state: &Studio| state.theme.theme.clone())
         .window(window_settings())
@@ -146,10 +232,10 @@ pub(crate) fn window_settings() -> iced::window::Settings {
     let mut settings = iced::window::Settings {
         size: Size::new(1120.0, 760.0),
         // Close requests are delivered to the subscription instead of
-        // exiting here, so `Message::WindowCloseRequested` can minimize
-        // to the tray when the preference is on (and exit for real when
-        // it is off). True window hiding is not offered by iced 0.14;
-        // minimizing to the taskbar/tray is the shipped behaviour.
+        // exiting here, so `Message::WindowCloseRequested` can hide to
+        // the tray when the preference is on (minimizing to the
+        // taskbar where true hide is unavailable, and exiting for real
+        // when it is off).
         exit_on_close_request: false,
         ..iced::window::Settings::default()
     };
@@ -235,7 +321,34 @@ pub(crate) fn bootstrap_settings(
     }
 }
 
-pub(crate) fn boot() -> (Studio, Task<Message>) {
+/// The one VM-start message an autostart launch owes, if any:
+/// `ResumeVm` for a suspended VM, `StartVm` otherwise, routed through
+/// the existing handlers exactly once (no retry). A launch still in
+/// the setup wizard, an already-launched VM, a pending action, or any
+/// pending confirmation modal suppresses it — a hidden window must
+/// never be backed by a modal the user cannot see; when the existing
+/// start handler itself gates on the installer-boot confirmation, that
+/// modal simply appears when the window is next shown.
+pub(crate) fn autostart_vm_message(studio: &Studio, want: bool) -> Option<Message> {
+    if !want
+        || studio.stage != Stage::Dashboard
+        || studio.vm.launched
+        || studio.pending_action.is_some()
+        || studio.form.modal.is_some()
+        || studio.vm.vm_confirm.is_some()
+        || studio.snapshots.confirm.is_some()
+        || studio.snapshots.start_confirm_installer
+    {
+        return None;
+    }
+    Some(if studio.suspend.info.is_some() {
+        Message::ResumeVm
+    } else {
+        Message::StartVm
+    })
+}
+
+pub(crate) fn boot_with_flags(flags: GuiFlags) -> (Studio, Task<Message>) {
     let root = portable_root();
     let boot_locale = crate::i18n::resolve(
         ui::load_ui_prefs(&root).language,
@@ -254,10 +367,12 @@ pub(crate) fn boot() -> (Studio, Task<Message>) {
     // old silent failure. Tests go through `boot_from` directly and
     // never create a real tray.
     let tray_model = tray::tray_menu_model(&studio);
-    let tray_status = tray::init_tray_status(&tray_model);
+    let tray_vm_status = tray::vm_tray_status(&studio);
+    let tray_tooltip = tray::tray_tooltip(&studio, tray_vm_status);
+    let tray_status = tray::init_tray_status(&tray_model, tray_vm_status, &tray_tooltip);
     studio.tray.available = tray_status.available();
     if studio.tray.available {
-        studio.tray.menu_signature = tray::tray_menu_signature(&tray_model);
+        studio.tray.menu_signature = tray::tray_render_signature(&tray_model, tray_vm_status);
     }
     #[cfg(target_os = "linux")]
     match tray_status {
@@ -332,9 +447,63 @@ pub(crate) fn boot() -> (Studio, Task<Message>) {
     // Subscribed engine-update channels beyond the current catalog
     // channel refresh silently too, for offer evaluation only.
     let engine_catalogs = crate::engine_catalogs_task(&mut studio);
+    // `--background` start: hide on the first task instead of opening
+    // visible and covering it up afterwards. Without a tray (or hide
+    // support) the window simply stays visible and the log says why —
+    // the creation-time `visible: false` setting is deliberately not
+    // used, so a failed hide can never strand an invisible launcher.
+    let start_hidden_task = if flags.start_hidden {
+        if studio.tray.available && reims_platform::main_window_hide_supported() {
+            tray::hide_main_window_task_latest()
+        } else {
+            studio.push_log(studio.locale.tr("act-tray-start-hidden-unavailable-log"));
+            Task::none()
+        }
+    } else {
+        Task::none()
+    };
+    // Autostart VM: the persisted preference, or the one-shot
+    // `--start-vm` flag. One attempt through the existing handlers; see
+    // `autostart_vm_message` for the gates.
+    let autostart_vm_task =
+        match autostart_vm_message(&studio, flags.start_vm_once || studio.tray.autostart_vm) {
+            Some(message) => Task::done(message),
+            None => Task::none(),
+        };
+    // Launch-at-login self-heal: with the preference on, rewrite the
+    // entry for the current executable once per launch (idempotent)
+    // so moving the portable folder cannot strand a stale shortcut.
+    let autostart_heal_task = if studio.tray.autostart_app {
+        match std::env::current_exe() {
+            Ok(exe) => {
+                let workdir = studio.portable_root.clone();
+                tray::autostart_apply_task(true, exe, workdir)
+            }
+            Err(error) => {
+                studio.push_log(
+                    studio
+                        .locale
+                        .tr_error("act-tray-autostart-failed", error.to_string()),
+                );
+                Task::none()
+            }
+        }
+    } else {
+        Task::none()
+    };
     (
         studio,
-        Task::batch([task, doctor, snapshots, bridge, catalog, engine_catalogs]),
+        Task::batch([
+            task,
+            doctor,
+            snapshots,
+            bridge,
+            catalog,
+            engine_catalogs,
+            start_hidden_task,
+            autostart_vm_task,
+            autostart_heal_task,
+        ]),
     )
 }
 
@@ -615,6 +784,7 @@ pub(crate) fn boot_from(
             delete_keep_files: false,
             deleting: false,
         },
+        vms: VmManagerUiState::default(),
         snapshots: SnapshotUiState {
             list: Load::Idle,
             name: String::new(),
@@ -765,7 +935,10 @@ pub(crate) fn boot_from(
             pending_apply: None,
         },
         tray: TrayState {
-            minimize: prefs.tray_minimize,
+            hide: prefs.tray_hide,
+            hidden: false,
+            autostart_app: prefs.autostart_app,
+            autostart_vm: prefs.autostart_vm,
             menu_signature: String::new(),
             available: false,
             init_retry_ticks: 0,
@@ -871,7 +1044,7 @@ pub(crate) fn subscription(studio: &Studio) -> Subscription<Message> {
         _ => None,
     });
     // The window closes only through this message (see `window_settings`):
-    // the handler minimizes to the tray or exits for real.
+    // the handler hides/minimizes to the tray or exits for real.
     let closes = iced::window::close_requests().map(Message::WindowCloseRequested);
     let mut subscriptions = vec![tick, window_events, closes];
     // ~60 fps: the toast's canvas spinner follows these full redraws, so the
@@ -882,4 +1055,118 @@ pub(crate) fn subscription(studio: &Studio) -> Subscription<Message> {
             .push(iced::time::every(constants::ANIMATION_TICK).map(|_| Message::AnimationTick));
     }
     Subscription::batch(subscriptions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BootArgs, GuiFlags, autostart_vm_message, parse_boot_args};
+    use crate::test_support::{suspended_info, test_studio};
+    use crate::{Message, Stage};
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_gui_flags_alone_and_combined() {
+        assert_eq!(parse_boot_args(&[]), Ok(BootArgs::Gui(GuiFlags::default())));
+        assert_eq!(
+            parse_boot_args(&words(&["--background"])),
+            Ok(BootArgs::Gui(GuiFlags {
+                start_hidden: true,
+                start_vm_once: false
+            }))
+        );
+        assert_eq!(
+            parse_boot_args(&words(&["--start-vm"])),
+            Ok(BootArgs::Gui(GuiFlags {
+                start_hidden: false,
+                start_vm_once: true
+            }))
+        );
+        assert_eq!(
+            parse_boot_args(&words(&["--background", "--start-vm"])),
+            Ok(BootArgs::Gui(GuiFlags {
+                start_hidden: true,
+                start_vm_once: true
+            }))
+        );
+        assert_eq!(
+            parse_boot_args(&words(&["--start-vm", "--background"])),
+            Ok(BootArgs::Gui(GuiFlags {
+                start_hidden: true,
+                start_vm_once: true
+            }))
+        );
+    }
+
+    #[test]
+    fn gui_flags_reject_exclusive_modes_and_unknown_words() {
+        for args in [
+            words(&["--background", "--cli", "vm", "start"]),
+            words(&["--cli", "vm", "start", "--background"]),
+            words(&["--background", "--check"]),
+            words(&["--start-vm", "--e2e"]),
+            words(&["--background", "--help"]),
+            words(&["--background", "--bogus"]),
+            words(&["--bogus"]),
+        ] {
+            assert!(
+                parse_boot_args(&args).is_err(),
+                "{args:?} must be a usage error"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_modes_keep_their_historical_shape() {
+        assert_eq!(parse_boot_args(&words(&["--check"])), Ok(BootArgs::Check));
+        assert_eq!(parse_boot_args(&words(&["--e2e"])), Ok(BootArgs::E2e));
+        assert_eq!(
+            parse_boot_args(&words(&["--cli", "vm", "start"])),
+            Ok(BootArgs::Cli(words(&["vm", "start"])))
+        );
+        assert_eq!(parse_boot_args(&words(&["--help"])), Ok(BootArgs::Help));
+        assert_eq!(parse_boot_args(&words(&["-h"])), Ok(BootArgs::Help));
+    }
+
+    #[test]
+    fn autostart_vm_message_gates() {
+        let (_directory, mut studio) = test_studio();
+        // Setup stage: no autostart.
+        assert!(autostart_vm_message(&studio, true).is_none());
+        studio.stage = Stage::Dashboard;
+        assert!(matches!(
+            autostart_vm_message(&studio, true),
+            Some(Message::StartVm)
+        ));
+        assert!(autostart_vm_message(&studio, false).is_none(), "not wanted");
+
+        studio.suspend.info = Some(suspended_info(&studio));
+        assert!(matches!(
+            autostart_vm_message(&studio, true),
+            Some(Message::ResumeVm)
+        ));
+        studio.suspend.info = None;
+
+        studio.vm.launched = true;
+        assert!(
+            autostart_vm_message(&studio, true).is_none(),
+            "already launched"
+        );
+        studio.vm.launched = false;
+
+        studio.pending_action = Some(crate::state::Job::start(crate::ActionKind::Launch));
+        assert!(
+            autostart_vm_message(&studio, true).is_none(),
+            "pending action"
+        );
+        studio.pending_action = None;
+
+        studio.snapshots.start_confirm_installer = true;
+        assert!(
+            autostart_vm_message(&studio, true).is_none(),
+            "pending installer confirm"
+        );
+    }
 }

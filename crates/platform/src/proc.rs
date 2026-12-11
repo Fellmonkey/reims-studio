@@ -129,8 +129,8 @@ pub fn run_bounded_output(
     })
 }
 
-/// One bounded tool invocation's outcome (Linux probes).
-#[cfg(target_os = "linux")]
+/// One bounded tool invocation's outcome (non-Windows probes).
+#[cfg(not(windows))]
 pub(crate) struct ToolRun {
     /// Process exit status.
     pub(crate) status: std::process::ExitStatus,
@@ -150,7 +150,7 @@ pub(crate) struct ToolRun {
 /// `capture_stdout` selects whether stdout is drained into the result
 /// (writes discard it, so a daemonized tool holding the pipe cannot
 /// delay them).
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 pub(crate) fn run_bounded(
     tool: &Path,
     args: &[&str],

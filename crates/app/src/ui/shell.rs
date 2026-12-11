@@ -25,34 +25,57 @@ struct NavItem {
     page: Option<Page>,
     /// Message sent when the entry is pressed.
     action: Message,
+    /// Optional dynamic badge computed from live state at render time.
+    badge: NavBadge,
+}
+
+/// A rail badge showing only when its condition holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavBadge {
+    /// Never shown.
+    None,
+    /// VM inventory: the count when more than one VM exists, else an
+    /// attention mark for a broken, conflicting or elsewhere-running VM.
+    VmCount,
 }
 
 /// Rail contents, in render order. Setup is deliberately absent: rerunning it
 /// is a maintenance action and lives on the Settings page.
-const NAV: [NavItem; 4] = [
+const NAV: [NavItem; 5] = [
     NavItem {
         label_key: "page-dashboard",
         icon: "house",
         page: Some(Page::Dashboard),
         action: Message::Stage(Page::Dashboard),
+        badge: NavBadge::None,
+    },
+    NavItem {
+        label_key: "page-vms",
+        icon: "monitor",
+        page: Some(Page::Vms),
+        action: Message::Stage(Page::Vms),
+        badge: NavBadge::VmCount,
     },
     NavItem {
         label_key: "page-engine",
         icon: "cpu",
         page: Some(Page::Engine),
         action: Message::Stage(Page::Engine),
+        badge: NavBadge::None,
     },
     NavItem {
         label_key: "page-settings",
         icon: "settings",
         page: Some(Page::Settings),
         action: Message::Stage(Page::Settings),
+        badge: NavBadge::None,
     },
     NavItem {
         label_key: "page-about",
         icon: "info",
         page: Some(Page::About),
         action: Message::Stage(Page::About),
+        badge: NavBadge::None,
     },
 ];
 
@@ -151,11 +174,16 @@ fn rail_button<'a>(studio: &Studio, theme: &Theme, item: &NavItem, active: bool)
     // No explicit alignment: right-aligning Arabic Fill text here drew
     // the label past the tray's right edge, over the icon.
     let label = text(label_text).size(13.0).width(Length::Fill);
-    let items = if studio.locale.rtl() {
+    let mut items = if studio.locale.rtl() {
         vec![label._boxed(), glyph]
     } else {
         vec![glyph, label._boxed()]
     };
+    if let NavBadge::VmCount = item.badge
+        && let Some(badge) = vm_count_badge(studio)
+    {
+        items.push(badge);
+    }
     // Extra gap in RTL: the icon's ink advance overlaps the label's first
     // letter at the shared edge otherwise.
     let gap = if studio.locale.rtl() {
@@ -169,6 +197,31 @@ fn rail_button<'a>(studio: &Studio, theme: &Theme, item: &NavItem, active: bool)
         row(items).spacing(gap).width(Length::Fill)._boxed(),
         item.action.clone(),
     )
+}
+
+/// The Machines rail badge: the inventory count when more than one VM
+/// exists, otherwise an attention mark when any VM is broken, conflicts
+/// with the active VM's process, or runs elsewhere. Absent until the
+/// first scan lands, and for the quiet single-VM case.
+fn vm_count_badge(studio: &Studio) -> Option<Ui<'static>> {
+    use crate::ui::theme as t;
+    use crate::vm_inventory::VmStatus;
+
+    let entries = studio.vms.list.ready()?;
+    let attention = entries.iter().any(|entry| {
+        matches!(entry.status, VmStatus::Broken { .. } | VmStatus::Conflict)
+            || (entry.status.is_running() && !entry.is_active)
+    });
+    if entries.len() > 1 {
+        Some(t::badge(
+            studio.locale.digits(&entries.len().to_string()),
+            t::Tone::Info,
+        ))
+    } else if attention {
+        Some(t::badge("!", t::Tone::Warning))
+    } else {
+        None
+    }
 }
 
 fn exit_button<'a>(studio: &Studio) -> Ui<'a> {
@@ -201,7 +254,13 @@ mod tests {
 
     #[test]
     fn every_page_has_one_nav_entry() {
-        for page in [Page::Dashboard, Page::Engine, Page::Settings, Page::About] {
+        for page in [
+            Page::Dashboard,
+            Page::Vms,
+            Page::Engine,
+            Page::Settings,
+            Page::About,
+        ] {
             let matches = NAV.iter().filter(|item| item.page == Some(page)).count();
             assert_eq!(matches, 1, "{page:?} must have exactly one rail entry");
         }
@@ -216,6 +275,7 @@ mod tests {
         let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
         let titles = [
             Page::Dashboard.title(&tr),
+            Page::Vms.title(&tr),
             Page::Engine.title(&tr),
             Page::Settings.title(&tr),
             Page::About.title(&tr),

@@ -39,6 +39,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             studio.locale.rtl(),
             vec![
                 (14.0, appearance(studio, theme)),
+                (6.0, shell_card(studio, theme)),
                 (5.0, engine_summary(studio, theme)),
                 (12.0, host_checks(studio, theme)),
                 (8.0, host_tuning(studio, theme)),
@@ -130,24 +131,6 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 "appearance-autoupdate-note",
             ),
             t::divider(),
-            toggle_row(
-                studio,
-                theme,
-                "appearance-tray",
-                studio.tray.minimize,
-                Message::SetTrayMinimize,
-                "appearance-tray-note",
-            ),
-            // Linux without a tray host: the toggle can never hide to a
-            // tray icon, so say what is missing instead of leaving the
-            // setting looking broken.
-            format::maybe(
-                (cfg!(target_os = "linux") && !studio.tray.available).then(|| t::muted(
-                    theme,
-                    studio.locale.tr("act-settings-tray-unavailable-hint")
-                )),
-            ),
-            t::divider(),
             t::body(theme, studio.locale.tr("engine-updates-title")),
             engine_channel_row(studio, theme, Channel::Master, "engine-channel-master"),
             engine_channel_row(
@@ -158,6 +141,57 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ),
             engine_channel_row(studio, theme, Channel::Patched, "engine-channel-patched"),
             t::muted(theme, studio.locale.tr("engine-updates-note")),
+        ]
+        .spacing(tokens::GAP_MD)
+        ._boxed(),
+    )
+}
+
+/// Shell behaviour: hiding to the tray on window close, launch at
+/// login (hidden), and starting the VM when the app launches. Moved
+/// out of Appearance: these are window/shell lifecycle settings, not
+/// appearance ones.
+fn shell_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    t::card_headed(
+        tr.rtl(),
+        tr.tr("cfg-shell-eyebrow"),
+        tr.tr("cfg-shell-title"),
+        "ui_settings.toml",
+        column![
+            toggle_row(
+                studio,
+                theme,
+                "appearance-tray",
+                studio.tray.hide,
+                Message::SetHideToTray,
+                "appearance-tray-note",
+            ),
+            // Linux without a tray host: there is no icon to hide to,
+            // so closing minimizes to the taskbar instead — say so
+            // instead of leaving the setting looking broken.
+            format::maybe(
+                (cfg!(target_os = "linux") && !studio.tray.available)
+                    .then(|| t::muted(theme, tr.tr("act-settings-tray-unavailable-hint"))),
+            ),
+            t::divider(),
+            toggle_row(
+                studio,
+                theme,
+                "cfg-autostart-app",
+                studio.tray.autostart_app,
+                Message::SetAutostartApp,
+                "cfg-autostart-app-note",
+            ),
+            t::divider(),
+            toggle_row(
+                studio,
+                theme,
+                "cfg-autostart-vm",
+                studio.tray.autostart_vm,
+                Message::SetAutostartVm,
+                "cfg-autostart-vm-note",
+            ),
         ]
         .spacing(tokens::GAP_MD)
         ._boxed(),

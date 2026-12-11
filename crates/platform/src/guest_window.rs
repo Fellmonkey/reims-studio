@@ -1911,6 +1911,7 @@ mod linux_impl {
         let event = ClientMessageEvent {
             response_type: CLIENT_MESSAGE_EVENT,
             format: 32,
+            sequence: 0,
             window,
             type_: state_atom,
             data: ClientMessageData::from([u32::from(add), fullscreen_atom, 0, 0, 0]),
@@ -2006,7 +2007,7 @@ mod linux_impl {
                         right: i32::from(x) + i32::from(width),
                         bottom: i32::from(y) + i32::from(height),
                     };
-                    crate::fullscreen::monitor_for_rect(&rect, &monitors)
+                    crate::fullscreen::monitor_for_rect(rect, &monitors)
                         .and_then(|index| monitors.get(index))
                         .map(|monitor| (monitor.x, monitor.y, monitor.width, monitor.height))
                 })

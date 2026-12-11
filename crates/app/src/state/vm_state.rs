@@ -303,6 +303,83 @@ pub(crate) struct DiskImportUiState {
     pub(crate) cancel: Arc<AtomicBool>,
 }
 
+/// One lifecycle operation the Machines page runs against a VM by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VmOpKind {
+    /// Register and start the VM.
+    Start,
+    /// Gracefully stop the VM.
+    Stop,
+    /// Rewrite the system disk without its freed clusters.
+    Compact,
+    /// Delete the VM folder and its registration.
+    Delete,
+    /// Create one disk snapshot.
+    SnapshotCreate,
+    /// Roll the disk back to one snapshot.
+    SnapshotRestore,
+    /// Delete one snapshot.
+    SnapshotDelete,
+    /// Download/prepare the macOS installer image.
+    PrepareInstaller,
+}
+
+/// A snapshot restore/delete waiting for confirmation on the Machines page,
+/// by VM name, operation and snapshot tag (the list-page counterpart of
+/// [`SnapshotConfirm`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VmSnapshotConfirm {
+    /// Folder name of the VM owning the snapshot.
+    pub vm_name: String,
+    /// Which snapshot operation awaits confirmation.
+    pub op: crate::snapshot::SnapshotOp,
+    /// Snapshot tag the operation names.
+    pub tag: String,
+}
+
+/// Machines-page state: the scanned inventory plus per-VM operation,
+/// expansion and lazily loaded image/snapshot details, all keyed by folder
+/// name so several VMs' background work never collides.
+pub(crate) struct VmManagerUiState {
+    /// The scanned inventory, busy while a scan runs.
+    pub(crate) list: Load<Vec<crate::vm_inventory::VmEntry>>,
+    /// Cards whose Images section is expanded.
+    pub(crate) expanded: std::collections::BTreeSet<String>,
+    /// The operation running per VM name, while one is in flight.
+    pub(crate) busy: std::collections::BTreeMap<String, VmOpKind>,
+    /// Compaction progress (permille) per VM name.
+    pub(crate) progress: std::collections::BTreeMap<String, Arc<AtomicU64>>,
+    /// A VM deletion waiting for confirmation, if any.
+    pub(crate) confirm_delete: Option<String>,
+    /// A snapshot restore/delete waiting for confirmation, if any.
+    pub(crate) snapshot_confirm: Option<VmSnapshotConfirm>,
+    /// Lazily loaded `qemu-img info` per VM name.
+    pub(crate) images: std::collections::BTreeMap<String, Load<crate::qimg::Qcow2Info>>,
+    /// The stamp each loaded images entry was read under, for invalidation.
+    pub(crate) image_stamps: std::collections::BTreeMap<String, crate::vm_inventory::ImageStamp>,
+    /// Lazily loaded snapshot lists per VM name.
+    pub(crate) snapshots: std::collections::BTreeMap<String, Load<snapshot::SnapshotList>>,
+    /// The card whose overflow popover is open, if any.
+    pub(crate) overflow: Option<String>,
+}
+
+impl Default for VmManagerUiState {
+    fn default() -> Self {
+        Self {
+            list: Load::Idle,
+            expanded: std::collections::BTreeSet::new(),
+            busy: std::collections::BTreeMap::new(),
+            progress: std::collections::BTreeMap::new(),
+            confirm_delete: None,
+            snapshot_confirm: None,
+            images: std::collections::BTreeMap::new(),
+            image_stamps: std::collections::BTreeMap::new(),
+            snapshots: std::collections::BTreeMap::new(),
+            overflow: None,
+        }
+    }
+}
+
 /// Download/unpack of the selected engine bundle.
 pub(crate) struct EngineInstallState {
     pub(crate) installing: bool,

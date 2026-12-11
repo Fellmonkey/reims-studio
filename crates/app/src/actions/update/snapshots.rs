@@ -10,16 +10,27 @@ use crate::state::Load;
 use crate::ui::theme::Notice;
 use crate::{Message, Studio, vm_is_running, vm_qmp_socket};
 
-/// Resolves the bundled `qemu-img` and the VM disk for snapshot work.
+/// Resolves the bundled `qemu-img` and one VM's disk for snapshot work.
+pub(super) fn snapshot_paths_for(
+    root: &std::path::Path,
+    name: &str,
+    engine_id: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let img = tool(root, engine_id, Tool::QemuImg);
+    let disk = root.join("vms").join(name).join("disk.qcow2");
+    (img, disk)
+}
+
+/// Resolves the bundled `qemu-img` and the active VM's disk for snapshot
+/// work; the Machines page resolves other VMs through
+/// [`snapshot_paths_for`] instead.
 fn snapshot_paths(studio: &Studio) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let engine_id = studio.engine_id()?;
-    let img = tool(&studio.portable_root, engine_id, Tool::QemuImg);
-    let disk = studio
-        .portable_root
-        .join("vms")
-        .join(&studio.vm_name)
-        .join("disk.qcow2");
-    Some((img, disk))
+    Some(snapshot_paths_for(
+        &studio.portable_root,
+        &studio.vm_name,
+        engine_id,
+    ))
 }
 
 /// Lists disk snapshots on a worker thread; also used for the boot-time load.

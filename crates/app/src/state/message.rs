@@ -253,6 +253,79 @@ pub(crate) enum Message {
     /// A VM lifecycle operation finished over the pipe (CLI): 1 = deleted
     /// (full), 2 = deleted keeping files, 3 = restarted.
     PipeVmEvent(u8),
+    /// Rescan the `vms/` inventory for the Machines page.
+    RefreshVms,
+    /// Result of an inventory scan.
+    VmsScanned(Result<Vec<crate::vm_inventory::VmEntry>, String>),
+    /// Start one stopped, non-active VM by folder name.
+    VmListStart(String),
+    /// Stop one running, non-active VM by folder name.
+    VmListStop(String),
+    /// Compact one stopped, non-active VM's disk by folder name.
+    VmListCompact(String),
+    /// Prepare the installer image of one non-active VM by folder name.
+    VmListPrepareInstaller(String),
+    /// A Machines-page operation finished for one VM.
+    VmOpFinished {
+        /// Folder name of the VM the operation targeted.
+        name: String,
+        /// Which operation finished.
+        kind: crate::state::VmOpKind,
+        /// One-line success summary, or why the operation failed.
+        result: Result<String, String>,
+    },
+    /// Ask to confirm deleting one non-active VM by folder name.
+    VmListAskDelete(String),
+    /// Dismiss the Machines-page delete confirmation.
+    VmListCancelDelete,
+    /// Delete the confirmed non-active VM.
+    VmListConfirmDelete,
+    /// Result of a Machines-page VM deletion.
+    VmListDeleted {
+        /// Folder name of the deleted VM.
+        name: String,
+        /// What the deletion removed, or why it failed.
+        result: Result<crate::VmDeleteOutcome, String>,
+    },
+    /// Run one snapshot operation for a non-active VM.
+    VmListSnapshotOp {
+        /// Folder name of the VM owning the disk.
+        name: String,
+        /// Which snapshot operation to run.
+        op: snapshot::SnapshotOp,
+        /// Snapshot tag (empty on create requests an auto-generated tag).
+        tag: String,
+    },
+    /// Ask to confirm a snapshot restore/delete for a non-active VM.
+    VmListAskSnapshotConfirm {
+        /// Folder name of the VM owning the snapshot.
+        name: String,
+        /// Which snapshot operation awaits confirmation.
+        op: snapshot::SnapshotOp,
+        /// Snapshot tag the operation names.
+        tag: String,
+    },
+    /// Dismiss the Machines-page snapshot confirmation.
+    VmListCancelSnapshotConfirm,
+    /// Result of listing one non-active VM's snapshots.
+    VmSnapshotsLoaded {
+        /// Folder name the list belongs to.
+        name: String,
+        /// The snapshot list, or why it failed.
+        result: Result<snapshot::SnapshotList, String>,
+    },
+    /// Expand or collapse one card's Images section; expanding lazily
+    /// loads its disk info and snapshot list.
+    ToggleVmImages(String),
+    /// Result of loading one VM's `qemu-img info`.
+    VmImagesLoaded {
+        /// Folder name the info belongs to.
+        name: String,
+        /// The parsed info, or why it failed.
+        result: Result<crate::qimg::Qcow2Info, String>,
+    },
+    /// Open or close one card's overflow popover (also its dismiss).
+    ToggleVmOverflow(String),
     /// Ask QMP for the VM's current state (reims-ctl status).
     VmStatus,
     /// Result of a QMP screen dump for the live preview.
@@ -501,10 +574,30 @@ pub(crate) enum Message {
     /// Show/focus the main window (tray Open item or tray icon click).
     TrayOpen,
     /// The window's close button was requested; intercepted so the
-    /// tray-minimize preference can keep the launcher running instead.
+    /// hide-to-tray preference can keep the launcher running instead.
     WindowCloseRequested(iced::window::Id),
-    /// Enable or disable minimizing to the tray on window close.
-    SetTrayMinimize(bool),
+    /// Result of a true-hide attempt on the main window: `true` when
+    /// the platform hid it, `false` when the handler should fall back
+    /// to minimizing instead.
+    WindowHiddenApplied(iced::window::Id, bool),
+    /// Enable or disable hiding to the tray on window close.
+    SetHideToTray(bool),
+    /// Enable or disable launch-at-login (the `--background` entry).
+    SetAutostartApp(bool),
+    /// Enable or disable starting the VM when the app launches.
+    SetAutostartVm(bool),
+    /// Result of writing/removing the launch-at-login entry for the
+    /// requested state (`enabled` is the state the attempt applied).
+    AutostartFinished {
+        /// The state the finished attempt applied.
+        enabled: bool,
+        /// The outcome: `Ok` when the entry now matches `enabled`.
+        result: Result<(), String>,
+    },
+    /// Capture the guest screen into the host clipboard (tray item).
+    TrayScreenshot,
+    /// Result of a tray screenshot capture-and-copy run.
+    TrayScreenshotFinished(Result<(), String>),
     /// The window was resized; carries the new size for responsive layouts.
     WindowResized(iced::Size),
 }

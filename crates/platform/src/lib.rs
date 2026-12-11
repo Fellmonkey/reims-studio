@@ -34,6 +34,7 @@
 //! ```
 
 pub mod adapter;
+pub mod autostart;
 // `clipboard`, `guest_window` and `monitors` are crate-internal modules:
 // external callers use the crate-root re-exports below and no in-workspace
 // crate reaches through these module paths, so they stay `pub(crate)`.
@@ -44,12 +45,15 @@ pub(crate) mod guest_window;
 pub(crate) mod hotkey;
 pub mod ime_coalesce;
 pub(crate) mod ime_hook;
+pub mod main_window;
 pub mod metrics;
 pub(crate) mod monitors;
 pub mod preflight;
 pub(crate) mod proc;
 
 pub use adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
+pub use autostart::apply_autostart;
+pub use main_window::{hide_main_window, main_window_hide_supported, show_main_window};
 // The pure clipboard codecs (build_hdrop/parse_hdrop/dib_to_png/png_to_dib/
 // rgba_to_dib) stay module-internal: nothing outside this crate uses them,
 // and a crate-root re-export would be dead surface.

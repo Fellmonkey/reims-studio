@@ -40,6 +40,7 @@ pub fn view(studio: &Studio) -> Ui<'_> {
     let content = match studio.stage {
         Page::Setup(step) => screens::setup::view(studio, theme, step),
         Page::Dashboard => shell::frame(studio, theme, screens::dashboard::view(studio, theme)),
+        Page::Vms => shell::frame(studio, theme, screens::vms::view(studio, theme)),
         Page::Engine => shell::frame(studio, theme, screens::engine::view(studio, theme)),
         Page::Settings => shell::frame(studio, theme, screens::settings::view(studio, theme)),
         Page::About => shell::frame(studio, theme, screens::about::view(studio, theme)),

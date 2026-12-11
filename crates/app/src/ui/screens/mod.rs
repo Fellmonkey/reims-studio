@@ -6,3 +6,4 @@ pub mod diagnostics_dialog;
 pub mod engine;
 pub mod settings;
 pub mod setup;
+pub mod vms;

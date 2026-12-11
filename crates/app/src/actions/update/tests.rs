@@ -672,7 +672,7 @@ fn set_theme_saves_file() {
         .expect("ui_settings.toml");
     assert_eq!(
         raw,
-        "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_minimize = true\nengine_update_channels = \"master\"\nlog_height_px = 220\nfullscreen_hotkey_enabled = false\nfullscreen_hotkey = \"Ctrl+Shift+F\"\n"
+        "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_hide = true\nautostart_app = false\nautostart_vm = false\nengine_update_channels = \"master\"\nlog_height_px = 220\nfullscreen_hotkey_enabled = false\nfullscreen_hotkey = \"Ctrl+Shift+F\"\n"
     );
     assert_eq!(studio.status.tone, Tone::Success);
 
@@ -1492,25 +1492,26 @@ fn set_language_switches_translator_and_persists_the_choice() {
 }
 
 #[test]
-fn set_tray_minimize_persists_the_preference() {
+fn set_hide_to_tray_persists_the_preference() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    assert!(studio.tray.minimize, "absent preference defaults to on");
+    assert!(studio.tray.hide, "absent preference defaults to on");
 
-    // Turning tray-minimize off must not clobber the autoupdate switch.
+    // Turning hide-to-tray off must not clobber the autoupdate switch.
     let _ = update(&mut studio, Message::SetAutoUpdate(false));
-    let _ = update(&mut studio, Message::SetTrayMinimize(false));
-    assert!(!studio.tray.minimize);
+    let _ = update(&mut studio, Message::SetHideToTray(false));
+    assert!(!studio.tray.hide);
     let prefs = crate::ui::load_ui_prefs(directory.path());
-    assert!(!prefs.tray_minimize);
+    assert!(!prefs.tray_hide);
     assert!(!prefs.autoupdate, "autoupdate survives the tray toggle");
     let raw = std::fs::read_to_string(directory.path().join("ui_settings.toml"))
         .expect("ui_settings.toml");
-    assert!(raw.contains("tray_minimize = false"), "{raw}");
+    assert!(raw.contains("tray_hide = false"), "{raw}");
+    assert!(!raw.contains("tray_minimize"), "{raw}");
 
-    let _ = update(&mut studio, Message::SetTrayMinimize(true));
-    assert!(studio.tray.minimize);
-    assert!(crate::ui::load_ui_prefs(directory.path()).tray_minimize);
+    let _ = update(&mut studio, Message::SetHideToTray(true));
+    assert!(studio.tray.hide);
+    assert!(crate::ui::load_ui_prefs(directory.path()).tray_hide);
     assert!(
         !crate::ui::load_ui_prefs(directory.path()).autoupdate,
         "autoupdate still survives the second toggle"
@@ -1518,10 +1519,31 @@ fn set_tray_minimize_persists_the_preference() {
 }
 
 #[test]
+fn set_autostart_vm_persists_the_preference() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    assert!(!studio.tray.autostart_vm, "autostart VM defaults off");
+
+    let _ = update(&mut studio, Message::SetAutostartVm(true));
+    assert!(studio.tray.autostart_vm);
+    let raw = std::fs::read_to_string(directory.path().join("ui_settings.toml"))
+        .expect("ui_settings.toml");
+    assert!(raw.contains("autostart_vm = true"), "{raw}");
+
+    let _ = update(&mut studio, Message::SetAutostartVm(false));
+    assert!(!studio.tray.autostart_vm);
+    assert!(!crate::ui::load_ui_prefs(directory.path()).autostart_vm);
+}
+
+#[test]
 fn window_close_minimizes_to_tray_only_when_enabled() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    assert!(studio.tray.minimize);
+    assert!(studio.tray.hide);
+    // Tests never create a real tray, so `available` is false and the
+    // close decision minimizes (the pre-hide behaviour) rather than
+    // hiding or exiting.
+    assert!(!studio.tray.available);
 
     let _ = update(
         &mut studio,
@@ -1533,7 +1555,7 @@ fn window_close_minimizes_to_tray_only_when_enabled() {
         "close with the preference on minimizes instead of exiting: {log}"
     );
 
-    studio.tray.minimize = false;
+    studio.tray.hide = false;
     let before = studio.logs.page(0, 256);
     let _ = update(
         &mut studio,
@@ -1544,6 +1566,60 @@ fn window_close_minimizes_to_tray_only_when_enabled() {
         before,
         "close with the preference off exits without minimizing"
     );
+}
+
+/// The hide result message is the only place `hidden` sets: success
+/// records the hidden window (and logs it), failure keeps it visible
+/// and falls back to the minimized log line, never to exiting.
+#[test]
+fn window_hidden_applied_sets_hidden_only_on_success() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let id = iced::window::Id::unique();
+
+    let _ = update(&mut studio, Message::WindowHiddenApplied(id, true));
+    assert!(studio.tray.hidden);
+    let log = studio.logs.page(0, 256);
+    assert!(log.contains("hidden to the system tray"), "{log}");
+
+    let _ = update(&mut studio, Message::WindowHiddenApplied(id, false));
+    assert!(!studio.tray.hidden);
+    let log = studio.logs.page(0, 256);
+    assert!(log.contains("minimized to the system tray"), "{log}");
+}
+
+/// A failed autostart-entry write rolls the toggle back in memory and
+/// on disk and reports the error instead of claiming success; a
+/// successful apply confirms the requested state.
+#[test]
+fn autostart_finished_rolls_back_on_failure() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+
+    let _ = update(
+        &mut studio,
+        Message::AutostartFinished {
+            enabled: true,
+            result: Err(String::from("no entry for you")),
+        },
+    );
+    assert!(!studio.tray.autostart_app, "rolled back in memory");
+    assert!(
+        !crate::ui::load_ui_prefs(directory.path()).autostart_app,
+        "rolled back on disk"
+    );
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(studio.status.text.contains("no entry for you"));
+
+    let _ = update(
+        &mut studio,
+        Message::AutostartFinished {
+            enabled: true,
+            result: Ok(()),
+        },
+    );
+    assert!(studio.tray.autostart_app);
+    assert_eq!(studio.status.tone, Tone::Success);
 }
 
 #[test]
@@ -1931,6 +2007,45 @@ fn every_message() -> Vec<Message> {
             result: Ok(String::new()),
         },
         Message::CreateArmVm,
+        Message::RefreshVms,
+        Message::VmsScanned(Err(String::from("x"))),
+        Message::VmListStart(String::from("other")),
+        Message::VmListStop(String::from("other")),
+        Message::VmListCompact(String::from("other")),
+        Message::VmListPrepareInstaller(String::from("other")),
+        Message::VmOpFinished {
+            name: String::from("other"),
+            kind: crate::state::VmOpKind::Start,
+            result: Ok(String::new()),
+        },
+        Message::VmListAskDelete(String::from("other")),
+        Message::VmListCancelDelete,
+        Message::VmListConfirmDelete,
+        Message::VmListDeleted {
+            name: String::from("other"),
+            result: Err(String::from("x")),
+        },
+        Message::VmListSnapshotOp {
+            name: String::from("other"),
+            op: SnapshotOp::Create,
+            tag: String::new(),
+        },
+        Message::VmListAskSnapshotConfirm {
+            name: String::from("other"),
+            op: SnapshotOp::Restore,
+            tag: String::from("studio-1"),
+        },
+        Message::VmListCancelSnapshotConfirm,
+        Message::VmSnapshotsLoaded {
+            name: String::from("other"),
+            result: Err(String::from("x")),
+        },
+        Message::ToggleVmImages(String::from("other")),
+        Message::VmImagesLoaded {
+            name: String::from("other"),
+            result: Err(String::from("x")),
+        },
+        Message::ToggleVmOverflow(String::from("other")),
         Message::InstallEngine,
         Message::InstallEngineUpdate,
         Message::CancelInstall,
@@ -2026,7 +2141,16 @@ fn every_message() -> Vec<Message> {
         Message::SetAutoUpdate(true),
         Message::TrayOpen,
         Message::WindowCloseRequested(iced::window::Id::unique()),
-        Message::SetTrayMinimize(true),
+        Message::WindowHiddenApplied(iced::window::Id::unique(), true),
+        Message::SetHideToTray(true),
+        Message::SetAutostartApp(true),
+        Message::SetAutostartVm(true),
+        Message::AutostartFinished {
+            enabled: true,
+            result: Ok(()),
+        },
+        Message::TrayScreenshot,
+        Message::TrayScreenshotFinished(Ok(())),
     ]
 }
 
@@ -2087,9 +2211,15 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::SetAutoUpdate(_)
         | Message::TrayOpen
         | Message::WindowCloseRequested(_)
+        | Message::WindowHiddenApplied(_, _)
         | Message::WindowResized(_)
         | Message::GuestWindowDiscovered(..)
-        | Message::SetTrayMinimize(_) => Domain::Shell,
+        | Message::SetHideToTray(_)
+        | Message::SetAutostartApp(_)
+        | Message::SetAutostartVm(_)
+        | Message::AutostartFinished { .. }
+        | Message::TrayScreenshot
+        | Message::TrayScreenshotFinished(_) => Domain::Shell,
         Message::RunDoctor
         | Message::DoctorFinished(_)
         | Message::AckWarnings(_)
@@ -2233,6 +2363,24 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ForwardDraftUdp(_)
         | Message::ForwardDraftAll(_)
         | Message::AddForward => Domain::Form,
+        Message::RefreshVms
+        | Message::VmsScanned(_)
+        | Message::VmListStart(_)
+        | Message::VmListStop(_)
+        | Message::VmListCompact(_)
+        | Message::VmListPrepareInstaller(_)
+        | Message::VmOpFinished { .. }
+        | Message::VmListAskDelete(_)
+        | Message::VmListCancelDelete
+        | Message::VmListConfirmDelete
+        | Message::VmListDeleted { .. }
+        | Message::VmListSnapshotOp { .. }
+        | Message::VmListAskSnapshotConfirm { .. }
+        | Message::VmListCancelSnapshotConfirm
+        | Message::VmSnapshotsLoaded { .. }
+        | Message::ToggleVmImages(_)
+        | Message::VmImagesLoaded { .. }
+        | Message::ToggleVmOverflow(_) => Domain::Vms,
     }
 }
 
@@ -2254,6 +2402,7 @@ fn every_message_has_a_handler() {
         Domain::Vm,
         Domain::Telemetry,
         Domain::Form,
+        Domain::Vms,
     ] {
         assert!(
             messages.iter().any(|message| domain(message) == category),

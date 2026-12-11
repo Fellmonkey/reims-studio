@@ -68,7 +68,13 @@ pub(crate) fn copy_dropped_file(
     // reserved dir is removed again before the walk so a single-file
     // drop can rename its staged file onto that (now free, but uniquely
     // ours) path; the destination is reserved the same way, by rename,
-    // after staging completes.
+    // after staging completes. The root itself is shared by every
+    // concurrent drop and is never removed: a finishing drop deleting
+    // it would pull the parent out from under a concurrent drop that
+    // has created the root but not yet reserved its staging entry (or
+    // has freed its reservation but not yet written its `.part` file),
+    // failing that drop with "path not found". An empty root is simply
+    // reused by the next drop.
     let staging_root = share_dir
         .parent()
         .unwrap_or(share_dir)
@@ -93,6 +99,15 @@ pub(crate) fn copy_dropped_file(
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     last_error = Some(error);
+                }
+                // The shared root vanished under us (never removed by a
+                // drop any more — see above — so this is an outside
+                // actor): recreate it and retry the reservation.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    last_error = Some(error);
+                    if std::fs::create_dir_all(&staging_root).is_err() {
+                        break;
+                    }
                 }
                 Err(error) => {
                     last_error = Some(error);
@@ -132,7 +147,6 @@ pub(crate) fn copy_dropped_file(
     // zero-count copy that created no staging tree is the same clean
     // no-op as the pre-flight case above.
     if count == 0 && std::fs::symlink_metadata(&staging).is_err() {
-        let _ = std::fs::remove_dir(&staging_root);
         return Ok(copied_message(0));
     }
     // Reserve the destination by renaming the finished staging tree into
@@ -221,7 +235,7 @@ pub(crate) fn copy_dropped_file(
             ])),
         ));
     }
-    let _ = std::fs::remove_dir(&staging_root);
+    // The shared staging root stays for the next drop (see above).
     Ok(copied_message(count))
 }
 
