@@ -6,7 +6,7 @@ use crate::actions::update::domain;
 use crate::update;
 use std::sync::atomic::Ordering;
 
-use super::bridge::bridge_credentials;
+use super::bridge::{bridge_credentials, host_drop_pre_click};
 use crate::actions::ctl::CtlReplyKind;
 use crate::host_setup::HostFix;
 use crate::snapshot::SnapshotOp;
@@ -18,6 +18,171 @@ use reims_platform::{Finding, Level, PreflightReport};
 
 use crate::{ActionKind, Diagnosis, Field, InstallerKind, SetupStep, Stage, can_continue, fsutil};
 use shadcn_iced::prelude::Mode;
+
+#[test]
+fn host_drop_pre_click_maps_norm_to_device_units_only_in_image() {
+    let event = |norm_x: f64, norm_y: f64, in_image: bool| reims_guest_bridge::DropEvent {
+        display_index: 0,
+        norm_x,
+        norm_y,
+        in_image,
+        paths: vec![String::from("C:/a.txt")],
+    };
+    // round(norm × 32767) on the tablet's absolute range.
+    assert_eq!(
+        host_drop_pre_click(&event(0.5, 0.25, true)),
+        Some((16_384, 8_192))
+    );
+    assert_eq!(host_drop_pre_click(&event(0.0, 0.0, true)), Some((0, 0)));
+    assert_eq!(
+        host_drop_pre_click(&event(1.0, 1.0, true)),
+        Some((32_767, 32_767))
+    );
+    // Outside the display image: no click, the paste lands at focus.
+    assert_eq!(host_drop_pre_click(&event(0.5, 0.25, false)), None);
+}
+
+/// A launched, agent-proven studio whose form policy lets files travel
+/// host-to-guest (mirrors the flow-tests frontmost helper; the
+/// host-drop handler tests live here because `flow_tests.rs` is at the
+/// reviewable-size cap).
+fn host_drop_ready_studio(root: &std::path::Path) -> crate::Studio {
+    use reims_core::prelude::ClipboardPolicy;
+
+    let mut studio = boot_with_root(root);
+    studio.vm.launched = true;
+    studio.bridge.agent_active = true;
+    studio.form.clipboard = ClipboardPolicy {
+        sync_files: true,
+        ..ClipboardPolicy::default()
+    };
+    studio
+}
+
+#[test]
+fn host_drop_events_stage_then_send_with_the_click_armed() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = host_drop_ready_studio(directory.path());
+    let event = |norm_x: f64, in_image: bool| reims_guest_bridge::DropEvent {
+        display_index: 0,
+        norm_x,
+        norm_y: 0.25,
+        in_image,
+        paths: vec![String::from("C:/Users/me/report.txt")],
+    };
+
+    // Two reports drain at once: the first starts staging, the second
+    // waits in the queue behind the frontmost-send slot.
+    let _ = update(
+        &mut studio,
+        Message::HostDropEvents(Ok(vec![event(0.5, true), event(0.0, false)])),
+    );
+    assert!(studio.bridge.host_drop_staging, "first drop is staging");
+    assert_eq!(studio.bridge.host_drop_queue.len(), 1, "second drop waits");
+
+    // Staging landed: the send starts, with the pre-click for the
+    // in-image drop point.
+    let staged = vec![std::path::PathBuf::from(
+        "share/.host-drop/1/incoming/report.txt",
+    )];
+    let _ = update(
+        &mut studio,
+        Message::HostDropStaged {
+            pre_click: Some((16_384, 8_192)),
+            result: Ok(staged.clone()),
+        },
+    );
+    assert!(!studio.bridge.host_drop_staging);
+    assert!(studio.bridge.frontmost_write_pending, "the send started");
+
+    let _ = update(
+        &mut studio,
+        Message::FrontmostClipboardWritten(Ok((
+            staged,
+            String::from("report.txt:3"),
+            Some((16_384, 8_192)),
+        ))),
+    );
+    let pending = studio.bridge.frontmost_paste.as_ref().expect("pending");
+    assert_eq!(
+        pending.pre_click,
+        Some((16_384, 8_192)),
+        "click rides along"
+    );
+
+    // Press done: success notice, and the queued second drop starts
+    // staging (its out-of-image report carries no click).
+    let _ = update(&mut studio, Message::FrontmostPastePressed(Ok(())));
+    assert!(studio.bridge.frontmost_paste.is_none());
+    assert_eq!(studio.status.tone, Tone::Success);
+    assert!(
+        studio
+            .status
+            .text
+            .contains("Sent 1 file to the guest clipboard"),
+        "{}",
+        studio.status.text
+    );
+    assert!(studio.bridge.host_drop_staging, "second drop now staging");
+    assert!(studio.bridge.host_drop_queue.is_empty());
+}
+
+#[test]
+fn host_drop_refusals_name_the_reason_and_never_write() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = host_drop_ready_studio(directory.path());
+
+    // File sync host-to-guest off: the staged drop is refused by the
+    // same gate as a dashboard send — notice, no clipboard write.
+    studio.form.clipboard.sync_files = false;
+    let _ = update(
+        &mut studio,
+        Message::HostDropStaged {
+            pre_click: None,
+            result: Ok(vec![std::path::PathBuf::from("share/.host-drop/1/a.txt")]),
+        },
+    );
+    assert!(!studio.bridge.frontmost_write_pending);
+    assert!(studio.bridge.frontmost_paste.is_none());
+    assert!(
+        studio.status.text.contains("file sync is off"),
+        "{}",
+        studio.status.text
+    );
+
+    // An empty stage (every file skipped or gone) is an error notice.
+    let _ = update(
+        &mut studio,
+        Message::HostDropStaged {
+            pre_click: None,
+            result: Ok(Vec::new()),
+        },
+    );
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(
+        studio
+            .status
+            .text
+            .contains("No files in the incoming folder"),
+        "{}",
+        studio.status.text
+    );
+
+    // A failed stage surfaces the copy failure.
+    let _ = update(
+        &mut studio,
+        Message::HostDropStaged {
+            pre_click: None,
+            result: Err(String::from("cannot copy: gone")),
+        },
+    );
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(
+        studio.status.text.contains("cannot copy"),
+        "{}",
+        studio.status.text
+    );
+}
 
 #[test]
 fn bridge_credentials_use_the_portable_vm_token() {
@@ -2085,7 +2250,12 @@ fn every_message() -> Vec<Message> {
             before: Vec::new(),
             result: Ok(String::from("copied")),
         },
-        Message::FrontmostClipboardWritten(Ok((Vec::new(), String::from("a.txt:1")))),
+        Message::HostDropEvents(Ok(Vec::new())),
+        Message::HostDropStaged {
+            pre_click: None,
+            result: Ok(Vec::new()),
+        },
+        Message::FrontmostClipboardWritten(Ok((Vec::new(), String::from("a.txt:1"), None))),
         Message::FrontmostPastePressed(Ok(())),
         Message::VmTuningDone(Err(String::from("x"))),
         Message::SnapshotVm,
@@ -2445,6 +2615,8 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::SendIncomingToGuest
         | Message::PickFilesForGuest
         | Message::PickedFilesCopied { .. }
+        | Message::HostDropEvents(_)
+        | Message::HostDropStaged { .. }
         | Message::FrontmostClipboardWritten(_)
         | Message::FrontmostPastePressed(_) => Domain::Bridge,
         Message::MetricsFetched(_)
@@ -2467,6 +2639,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::SetDisplays(_)
         | Message::ToggleAutoResolution(_)
         | Message::ToggleBorderless(_)
+        | Message::ToggleDropToGuest(_)
         | Message::ToggleImeBridge(_)
         | Message::SetFullscreenHotkeyEnabled(_)
         | Message::EditFullscreenHotkeyChord(_)

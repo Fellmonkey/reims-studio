@@ -23,6 +23,8 @@ mod http;
 mod server;
 
 #[cfg(test)]
+mod host_drop_tests;
+#[cfg(test)]
 mod tests;
 
 pub use dav::percent_encode_segment;
@@ -55,6 +57,14 @@ pub const MAX_INPUT_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_INPUT_QUEUE: usize = 64;
 /// Maximum accepted active-window report (one JSON line from the guest).
 pub const MAX_ACTIVE_WINDOW_BYTES: usize = 16 * 1024;
+/// Maximum accepted `POST /host-drop` body (one engine drop report).
+pub const MAX_HOST_DROP_BYTES: usize = 256 * 1024;
+/// Maximum drop reports buffered for the host tick to drain. Older
+/// reports are dropped past the cap: the poll is frequent, so a full
+/// queue means the host stopped draining, not a burst worth keeping.
+pub const MAX_HOST_DROP_QUEUE: usize = 32;
+/// Maximum file paths in one host-drop report.
+pub const MAX_HOST_DROP_PATHS: usize = 64;
 /// How long a staged-paste request waits for the host to press the paste
 /// chord before the guest agent gives up and restores its clipboard.
 pub(crate) const PASTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -132,6 +142,11 @@ pub struct BridgeConfig {
     pub port: u16,
     /// Bearer token shared with the guest agent.
     pub token: String,
+    /// Bearer token for `POST /host-drop` (engine drop reports). A
+    /// separate secret from the guest bridge token — the guest must
+    /// never learn it. `None` (the default) disables the route with
+    /// `503`; a present-but-unmatched credential answers `401`.
+    pub drop_token: Option<String>,
     /// Directory for the file portal.
     pub share_dir: PathBuf,
     /// Shared folders served over WebDAV. [`BridgeConfig::new`] seeds this
@@ -156,6 +171,7 @@ impl BridgeConfig {
         Self {
             port,
             token: token.into(),
+            drop_token: None,
             folders: vec![SharedFolderMount {
                 id: String::from("share"),
                 dir: share_dir.clone(),
@@ -182,7 +198,7 @@ impl BridgeConfig {
     }
 
     /// A clone of the shared policy handle, for live updates after this
-    /// configuration has been handed to [`serve`](crate::serve).
+    /// configuration has been handed to [`serve`].
     #[must_use]
     pub fn clipboard_policy_handle(&self) -> Arc<RwLock<ClipboardPolicy>> {
         Arc::clone(&self.clipboard_policy)
@@ -195,6 +211,16 @@ impl BridgeConfig {
             .clipboard_policy
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+    }
+
+    /// Installs the `POST /host-drop` bearer token (see
+    /// [`BridgeConfig::drop_token`]). `Some("")` is treated as no token
+    /// by the route handler comparison — callers pass a generated
+    /// secret, never an empty string.
+    #[must_use]
+    pub fn with_drop_token(mut self, drop_token: Option<String>) -> Self {
+        self.drop_token = drop_token;
+        self
     }
 
     /// The shared-folder mounts served over WebDAV, in registration order
@@ -255,6 +281,7 @@ impl PartialEq for BridgeConfig {
     fn eq(&self, other: &Self) -> bool {
         self.port == other.port
             && self.token == other.token
+            && self.drop_token == other.drop_token
             && self.share_dir == other.share_dir
             && self.folders == other.folders
             && *self
@@ -499,6 +526,45 @@ pub struct ClipboardFileMeta {
     pub size: u64,
 }
 
+/// One engine host-drop report (`POST /host-drop`): files the user
+/// dropped onto the engine window, with the normalized position inside
+/// the display image and which display it landed on. The launcher
+/// stages copies of `paths` (absolute host paths) and pastes them into
+/// the guest; `GET /host-drop-events` drains the buffered reports.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DropEvent {
+    /// Index of the display the drop landed on.
+    pub display_index: u32,
+    /// Drop x position inside the display image, `0.0..=1.0`.
+    pub norm_x: f64,
+    /// Drop y position inside the display image, `0.0..=1.0`.
+    pub norm_y: f64,
+    /// Whether the drop point is inside the guest display image.
+    pub in_image: bool,
+    /// Absolute host paths of the dropped files, 1 to
+    /// [`MAX_HOST_DROP_PATHS`] non-empty entries.
+    pub paths: Vec<String>,
+}
+
+impl DropEvent {
+    /// Validates the report semantics serde cannot express: normalized
+    /// coordinates finite and in `0.0..=1.0` (an overflowing JSON number
+    /// such as `1e999` parses to an infinite `f64`), and 1 to
+    /// [`MAX_HOST_DROP_PATHS`] non-empty paths.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        fn unit(value: f64) -> bool {
+            value.is_finite() && (0.0..=1.0).contains(&value)
+        }
+        unit(self.norm_x)
+            && unit(self.norm_y)
+            && !self.paths.is_empty()
+            && self.paths.len() <= MAX_HOST_DROP_PATHS
+            && self.paths.iter().all(|path| !path.is_empty())
+    }
+}
+
 /// Clipboard payload plus its bookkeeping: the next monotonic id to assign
 /// (starting at 1, so the first change made through any endpoint gets id 1)
 /// and the last id the guest reported as applied via `/clipboard/ack`.
@@ -628,6 +694,12 @@ pub(crate) struct DavLock {
 
 struct State {
     token: String,
+    /// `POST /host-drop` credential; `None` disables the route (`503`).
+    drop_token: Option<String>,
+    /// Engine drop reports buffered for the host tick's
+    /// `GET /host-drop-events` drain, oldest first, capped at
+    /// [`MAX_HOST_DROP_QUEUE`] (oldest dropped past the cap).
+    host_drop_queue: Mutex<std::collections::VecDeque<DropEvent>>,
     share_dir: PathBuf,
     folders: Vec<SharedFolderMount>,
     clipboard: Mutex<ClipboardState>,

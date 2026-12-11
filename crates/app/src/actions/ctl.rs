@@ -95,6 +95,27 @@ pub(crate) fn legacy_aspect_lock_env(config: &VmConfig, shape_supported: bool) -
     config.lock_aspect_ratio && config.graphics.supports_aspect_lock() && !shape_supported
 }
 
+/// Environment switches a host-drop-capable engine reads at start: the
+/// loopback URL of the launcher bridge's `POST /host-drop` route (the
+/// engine reports files dropped onto its window there, with the
+/// normalized position) and the per-process token that route requires
+/// (see `crate::bridge::host_drop_token` — a separate secret from the
+/// guest bridge token, which the guest never learns).
+pub(crate) const HOST_DROP_URL_ENV: &str = "REIMS_HOST_DROP_URL";
+pub(crate) const HOST_DROP_TOKEN_ENV: &str = "REIMS_HOST_DROP_TOKEN";
+
+/// Whether a start should hand the engine the host-drop env: the
+/// bundle advertises the `host-drop` capability AND the VM's
+/// `drop_to_guest` toggle is on. The env is set even when no GUI
+/// bridge will receive the reports (a CLI in-process start): the
+/// engine then gets a connection refusal on a drop and warns in its
+/// own log, which is preferable to the toggle silently doing nothing
+/// in the GUI case.
+/// (resume goes through the same `start`, so it inherits this.)
+pub(crate) fn host_drop_env_enabled(capability: bool, drop_to_guest: bool) -> bool {
+    capability && drop_to_guest
+}
+
 /// The `--graphics` value to pass at registration, if any.
 ///
 /// A mode without a tool value ([`GraphicsMode::Lavapipe`], a diagnostic
@@ -433,6 +454,23 @@ impl CtlClient {
         command.arg("start").arg(name);
         if set_legacy_aspect_lock_env {
             command.env(ASPECT_LOCK_ENV, "1");
+        }
+        // Host-drop: a capable engine whose VM opted in learns where
+        // to report drops onto its window (see `host_drop_env_enabled`
+        // for why the env goes out even without a GUI bridge).
+        let drop_enabled = host_drop_env_enabled(
+            crate::engine_supports_host_drop(&self.root, &self.engine_id),
+            crate::load_vm_config(&self.root, name).is_some_and(|config| config.drop_to_guest),
+        );
+        if drop_enabled {
+            command.env(
+                HOST_DROP_URL_ENV,
+                format!(
+                    "http://127.0.0.1:{}/host-drop",
+                    crate::bridge_port_in(&self.root)
+                ),
+            );
+            command.env(HOST_DROP_TOKEN_ENV, crate::host_drop_token());
         }
         let output = command
             .output()
@@ -2655,6 +2693,18 @@ mod tests {
         let mut safe = config.clone();
         safe.graphics = GraphicsMode::SvgaSafe;
         assert!(!legacy_aspect_lock_env(&safe, false));
+    }
+
+    /// The host-drop env goes out only when a capable engine meets an
+    /// opted-in VM: either half alone never sets it.
+    #[test]
+    fn host_drop_env_requires_capability_and_toggle() {
+        use super::host_drop_env_enabled;
+
+        assert!(host_drop_env_enabled(true, true));
+        assert!(!host_drop_env_enabled(true, false));
+        assert!(!host_drop_env_enabled(false, true));
+        assert!(!host_drop_env_enabled(false, false));
     }
 
     #[test]

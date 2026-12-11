@@ -28,7 +28,8 @@ use reims_core::prelude::{
 ///   is spelled from (`ctl_resolution_stale` over
 ///   `resolution_setting`), display count (`ctl_displays_stale`),
 ///   auto-resolution (re-resolved per start in `resolved_for_start`,
-///   `hidpi` included), audio (`ctl_audio_stale`), forwards
+///   `hidpi` included), host-drop (the engine's report env is set at
+///   start), audio (`ctl_audio_stale`), forwards
 ///   (`ctl_forwards_match`), automatic guest setup (the tick reads it
 ///   once per boot, so a change after that one shot — agent answered
 ///   or already tried — waits for the next boot), and the installer
@@ -511,6 +512,13 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::ToggleBorderless(on) => {
             studio.form.borderless = on;
             apply_display_settings(studio, SaveTiming::Immediate);
+            Task::none()
+        }
+        Message::ToggleDropToGuest(on) => {
+            studio.form.drop_to_guest = on;
+            // The engine learns the drop-report env only at start, so
+            // the toggle applies from the next start.
+            apply_display_settings(studio, SaveTiming::NextStart);
             Task::none()
         }
         Message::ToggleImeBridge(on) => {

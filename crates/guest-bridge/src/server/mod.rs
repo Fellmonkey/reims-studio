@@ -186,6 +186,8 @@ pub async fn serve_on(listener: TcpListener, config: BridgeConfig) -> Result<(),
     }
     let state = Arc::new(State {
         token: config.token,
+        drop_token: config.drop_token,
+        host_drop_queue: Mutex::new(std::collections::VecDeque::new()),
         share_dir: config.share_dir,
         folders: config.folders,
         clipboard: Mutex::new(ClipboardState::default()),

@@ -13,10 +13,11 @@ pub(crate) use clipboard_sync::{
 };
 pub(crate) use drop_files::{collect_incoming_files, copy_dropped_file, new_incoming_files};
 pub(crate) use tasks::{
-    GuestActivity, PasteSendResult, frontmost_clipboard_write_task, frontmost_paste_press_task,
-    guest_active_window_task, guest_clipboard_stats_task, guest_network_task,
-    guest_paste_pending_task, guest_paste_send_task, guest_typed_clipboard_task,
-    host_typed_capture_task, parse_guest_activity, typed_clipboard_post_task,
+    FrontmostWrittenPayload, GuestActivity, PasteSendResult, frontmost_clipboard_write_task,
+    frontmost_paste_press_task, guest_active_window_task, guest_clipboard_stats_task,
+    guest_network_task, guest_paste_pending_task, guest_paste_send_task,
+    guest_typed_clipboard_task, host_drop_events_task, host_typed_capture_task,
+    parse_guest_activity, typed_clipboard_post_task,
 };
 pub(crate) use typing::type_bootstrap_into_guest;
 
@@ -33,6 +34,27 @@ use drop_files::{
 
 use crate::{Message, Studio};
 use iced::Task;
+
+/// The per-process host-drop token: 32 random bytes as 64 lowercase hex
+/// characters, minted once (first call) and stable for the process
+/// lifetime. Both halves of the host-drop handshake read this one
+/// value — [`start_bridge`] installs it on the bridge config and the
+/// `reims-ctl start` env in `actions::ctl` hands the same secret to
+/// the engine — so the two sides agree without threading the secret
+/// through job structs. It is a separate secret from the guest bridge
+/// token: the guest agent must never learn it, and the engine (which
+/// receives it via env) is the only other holder.
+pub(crate) fn host_drop_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let bytes: [u8; 32] = rand::random();
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        hex
+    })
+}
 
 /// Starts the guest bridge inside the launcher process.
 ///
@@ -61,7 +83,12 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
         token.trim(),
         studio.portable_root.join("share"),
     )
-    .with_clipboard_policy(crate::current_clipboard_policy(studio));
+    .with_clipboard_policy(crate::current_clipboard_policy(studio))
+    // The engine host-drop route always carries this process's token;
+    // whether the engine is told the URL at all is the start-time env
+    // gate in `actions::ctl` (capability + `drop_to_guest`), so an
+    // untold engine simply never posts.
+    .with_drop_token(Some(host_drop_token().to_owned()));
     // Keep the shared handle: the policy saver retunes the running
     // bridge through it, and a restart installs a fresh handle here
     // (the old one simply stops mattering with the old bridge).
@@ -185,6 +212,9 @@ pub(crate) fn reset_bridge_session(studio: &mut Studio) {
     studio.bridge.paste_claim = None;
     studio.bridge.frontmost_paste = None;
     studio.bridge.frontmost_write_pending = false;
+    studio.bridge.host_drop_pending = false;
+    studio.bridge.host_drop_queue.clear();
+    studio.bridge.host_drop_staging = false;
     // The IME hook must not intercept into a dead session either:
     // its agent gate closes with the reset (the tick re-syncs it
     // from `agent_active` while a session is live).
@@ -232,6 +262,23 @@ mod tests {
         MAX_DROP_TOTAL_BYTES, collect_incoming_files, expected_files_fingerprint,
         new_incoming_files, parse_guest_activity, safe_clipboard_name, typed_fingerprint,
     };
+
+    #[test]
+    fn host_drop_token_is_stable_and_hex() {
+        use super::host_drop_token;
+
+        let first = host_drop_token();
+        // One value per process: the bridge config and the start env
+        // both read it, so it must never change between calls.
+        assert_eq!(first, host_drop_token());
+        assert_eq!(first.len(), 64, "32 bytes as hex");
+        assert!(
+            first
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "{first} is not lowercase hex"
+        );
+    }
 
     #[test]
     fn guest_activity_resolves_frontmost_by_pid() {

@@ -249,11 +249,10 @@ pub(crate) fn adopted_vm_started_at(ctl_dir: &Path) -> Option<std::time::Instant
     Some(started)
 }
 
-/// Whether an engine bundle advertises live migration in its manifest.
-///
-/// Current engine builds block migration in the graphics device; only builds
-/// carrying the `vm-suspend` capability can save and restore guest state.
-pub(crate) fn engine_supports_suspend(root: &Path, engine_id: &str) -> bool {
+/// Whether an engine bundle's manifest advertises `capability` in its
+/// `capabilities` list. A missing or unparsable manifest advertises
+/// nothing.
+fn engine_has_capability(root: &Path, engine_id: &str, capability: &str) -> bool {
     let manifest = engine_dir(root, engine_id).join("manifest.json");
     let Ok(raw) = std::fs::read(&manifest) else {
         return false;
@@ -267,8 +266,24 @@ pub(crate) fn engine_supports_suspend(root: &Path, engine_id: &str) -> bool {
         .is_some_and(|capabilities| {
             capabilities
                 .iter()
-                .any(|capability| capability.as_str() == Some("vm-suspend"))
+                .any(|advertised| advertised.as_str() == Some(capability))
         })
+}
+
+/// Whether an engine bundle advertises live migration in its manifest.
+///
+/// Current engine builds block migration in the graphics device; only builds
+/// carrying the `vm-suspend` capability can save and restore guest state.
+pub(crate) fn engine_supports_suspend(root: &Path, engine_id: &str) -> bool {
+    engine_has_capability(root, engine_id, "vm-suspend")
+}
+
+/// Whether an engine bundle advertises host-drop reporting in its
+/// manifest: builds carrying the `host-drop` capability POST drop
+/// reports to the launcher bridge when files land on the engine
+/// window (see `REIMS_HOST_DROP_URL` in `actions::ctl`).
+pub(crate) fn engine_supports_host_drop(root: &Path, engine_id: &str) -> bool {
+    engine_has_capability(root, engine_id, "host-drop")
 }
 
 /// Hardware fingerprint of the current VM for suspend sealing and validation.
@@ -664,6 +679,7 @@ pub(crate) struct VmForm<'a> {
     pub(crate) displays: u32,
     pub(crate) auto_resolution: bool,
     pub(crate) borderless: bool,
+    pub(crate) drop_to_guest: bool,
     pub(crate) ime_bridge: bool,
     pub(crate) clipboard: reims_core::prelude::ClipboardPolicy,
     pub(crate) keymap: KeymapConfig,
@@ -724,6 +740,7 @@ impl VmForm<'_> {
         config.displays = self.displays;
         config.auto_resolution = self.auto_resolution;
         config.borderless = self.borderless;
+        config.drop_to_guest = self.drop_to_guest;
         config.ime_bridge = self.ime_bridge;
         config.set_clipboard_policy(self.clipboard);
         config.keymap = self.keymap.clone();
@@ -769,6 +786,7 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         displays: studio.form.displays,
         auto_resolution: studio.form.auto_resolution,
         borderless: studio.form.borderless,
+        drop_to_guest: studio.form.drop_to_guest,
         ime_bridge: studio.form.ime_bridge,
         clipboard: studio.form.clipboard,
         keymap: studio.form.keymap.clone(),
@@ -822,6 +840,7 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         displays: studio.form.displays,
         auto_resolution: studio.form.auto_resolution,
         borderless: studio.form.borderless,
+        drop_to_guest: studio.form.drop_to_guest,
         ime_bridge: studio.form.ime_bridge,
         clipboard: studio.form.clipboard,
         keymap: studio.form.keymap.clone(),
@@ -851,6 +870,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         displays: job.displays,
         auto_resolution: job.auto_resolution,
         borderless: job.borderless,
+        drop_to_guest: job.drop_to_guest,
         ime_bridge: job.ime_bridge,
         clipboard: job.clipboard,
         keymap: job.keymap.clone(),
@@ -1200,20 +1220,23 @@ pub(crate) fn set_vm_disk_size(studio: &mut Studio, disk_size_gib: u64) -> AppRe
 
 /// Persists the display form toggles into the saved VM config and
 /// refreshes the in-memory copy, so ticks and the next start see them
-/// without a reload. Aspect lock and auto-resolution apply at the next
-/// start; borderless takes effect on the running VM. (The clipboard
-/// policy has its own saver, [`set_vm_clipboard_policy`].)
+/// without a reload. Aspect lock, auto-resolution and host-drop apply
+/// at the next start (the drop env is a start-time switch); borderless
+/// takes effect on the running VM. (The clipboard policy has its own
+/// saver, [`set_vm_clipboard_policy`].)
 pub(crate) fn set_vm_display_settings(studio: &mut Studio) -> AppResult<()> {
     let lock_aspect_ratio = studio.form.lock_aspect_ratio;
     let displays = studio.form.displays;
     let auto_resolution = studio.form.auto_resolution;
     let borderless = studio.form.borderless;
+    let drop_to_guest = studio.form.drop_to_guest;
     let ime_bridge = studio.form.ime_bridge;
     update_saved_config(studio, |config| {
         config.lock_aspect_ratio = lock_aspect_ratio;
         config.displays = displays;
         config.auto_resolution = auto_resolution;
         config.borderless = borderless;
+        config.drop_to_guest = drop_to_guest;
         config.ime_bridge = ime_bridge;
     })
 }
@@ -1327,6 +1350,7 @@ mod tests {
             displays: 1,
             auto_resolution: false,
             borderless: false,
+            drop_to_guest: false,
             ime_bridge: false,
             clipboard: reims_core::prelude::ClipboardPolicy::default(),
             keymap: KeymapConfig::default(),

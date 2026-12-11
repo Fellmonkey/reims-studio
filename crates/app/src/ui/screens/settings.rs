@@ -270,6 +270,27 @@ fn toggle_row_with_note_enabled<'a>(
     ._boxed()
 }
 
+/// Whether the active engine bundle advertises host-drop reporting:
+/// the toggle stays visible but disabled (with the unsupported note)
+/// on engines that cannot report drops. Read from the bundle manifest
+/// at render, like the suspend capability read at boot.
+fn host_drop_supported(studio: &Studio) -> bool {
+    studio
+        .engine_id()
+        .is_some_and(|engine_id| crate::engine_supports_host_drop(&studio.portable_root, engine_id))
+}
+
+/// The host-drop row's note: the plain explanation plus, on an engine
+/// without the capability, the unsupported sentence.
+fn host_drop_note(studio: &Studio) -> String {
+    let mut note = studio.locale.tr("cfg-display-host-drop-note");
+    if !host_drop_supported(studio) {
+        note.push(' ');
+        note.push_str(&studio.locale.tr("cfg-display-host-drop-unsupported"));
+    }
+    note
+}
+
 /// The IME-bridge row's note: the plain explanation plus, off
 /// Windows, the Windows-only sentence where the switch is disabled.
 fn ime_bridge_note(studio: &Studio) -> String {
@@ -1080,6 +1101,16 @@ pub(crate) fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 studio.form.borderless,
                 Message::ToggleBorderless,
                 "cfg-display-borderless-note",
+            ),
+            t::divider(),
+            toggle_row_with_note_enabled(
+                studio,
+                theme,
+                "cfg-display-host-drop",
+                studio.form.drop_to_guest,
+                host_drop_supported(studio),
+                Message::ToggleDropToGuest,
+                host_drop_note(studio),
             ),
             t::divider(),
             toggle_row_with_note_enabled(

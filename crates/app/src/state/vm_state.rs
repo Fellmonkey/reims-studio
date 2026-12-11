@@ -39,6 +39,10 @@ pub(crate) struct VmFormState {
     pub(crate) auto_resolution: bool,
     /// Start with the guest window borderless.
     pub(crate) borderless: bool,
+    /// Forward files dropped onto the engine window into the guest
+    /// (seeded from the saved config; the engine sees the report env
+    /// at start only on a `host-drop`-capable bundle).
+    pub(crate) drop_to_guest: bool,
     /// Bridge Windows IME text into the guest (Windows host only;
     /// default off — see `VmConfig::ime_bridge`).
     pub(crate) ime_bridge: bool,

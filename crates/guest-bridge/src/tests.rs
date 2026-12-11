@@ -19,13 +19,13 @@ use tokio::net::TcpStream;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-struct Fixture {
-    _directory: tempfile::TempDir,
-    address: SocketAddr,
-    server: tokio::task::JoinHandle<Result<(), BridgeError>>,
-    share: PathBuf,
-    extra: PathBuf,
-    readonly: PathBuf,
+pub(crate) struct Fixture {
+    pub(crate) _directory: tempfile::TempDir,
+    pub(crate) address: SocketAddr,
+    pub(crate) server: tokio::task::JoinHandle<Result<(), BridgeError>>,
+    pub(crate) share: PathBuf,
+    pub(crate) extra: PathBuf,
+    pub(crate) readonly: PathBuf,
 }
 
 impl Drop for Fixture {
@@ -34,7 +34,7 @@ impl Drop for Fixture {
     }
 }
 
-async fn fixture() -> Fixture {
+pub(crate) async fn fixture() -> Fixture {
     fixture_inner(false).await
 }
 
@@ -120,7 +120,7 @@ async fn fixture_inner(extra_folders: bool) -> Fixture {
     }
 }
 
-async fn request(address: SocketAddr, raw: &[u8]) -> String {
+pub(crate) async fn request(address: SocketAddr, raw: &[u8]) -> String {
     String::from_utf8_lossy(&request_bytes(address, raw).await).into_owned()
 }
 
@@ -133,7 +133,7 @@ async fn request_bytes(address: SocketAddr, raw: &[u8]) -> Vec<u8> {
 }
 
 /// Builds one authenticated request with a binary-safe body.
-fn http_request(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
+pub(crate) fn http_request(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
     let mut raw = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nContent-Length: {}\r\n\r\n",
         body.len()
@@ -144,7 +144,7 @@ fn http_request(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
 }
 
 /// The body of a raw HTTP response (everything after the header separator).
-fn response_body(response: &[u8]) -> &[u8] {
+pub(crate) fn response_body(response: &[u8]) -> &[u8] {
     response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")

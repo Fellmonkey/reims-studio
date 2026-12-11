@@ -39,6 +39,8 @@ pub(crate) struct VmCreateJob {
     pub(crate) displays: u32,
     pub(crate) auto_resolution: bool,
     pub(crate) borderless: bool,
+    /// Files dropped onto the engine window go to the guest.
+    pub(crate) drop_to_guest: bool,
     /// Windows IME bridge chosen in the wizard/settings form.
     pub(crate) ime_bridge: bool,
     /// Clipboard sync policy chosen in the wizard.

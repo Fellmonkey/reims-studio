@@ -18,6 +18,25 @@ pub(super) fn press_keys(
         .map_err(|error| format!("send-key {label} failed: {error}"))
 }
 
+/// Clicks the absolute tablet point `(x, y)` (device units, `0..=32767`)
+/// in the guest over QMP: move, press, release as separate commands (the
+/// USB tablet polls, so a bundled press could come and go between polls —
+/// the same command construction the CLI `click` command uses).
+/// Used by the host-drop flow to focus the guest app at the drop point
+/// just before the paste chord.
+pub(super) fn click_at(
+    reader: &mut std::io::BufReader<crate::qmp::QmpStream>,
+    x: u32,
+    y: u32,
+) -> Result<(), String> {
+    for command in crate::cli_cmd::pointer_commands(u64::from(x), u64::from(y), true) {
+        crate::qmp::send(reader, &command)
+            .and_then(|()| crate::qmp::expect_success(crate::qmp::read_reply(reader)?))
+            .map_err(|error| format!("click at ({x}, {y}) failed: {error}"))?;
+    }
+    Ok(())
+}
+
 /// Types `text` into the guest keystroke by keystroke.
 fn type_text(
     reader: &mut std::io::BufReader<crate::qmp::QmpStream>,
@@ -84,4 +103,37 @@ pub(crate) fn type_bootstrap_into_guest(socket: &Path, command: &str) -> Result<
             .map_err(|error| format!("running the setup command: {error}"))?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// The pre-click the host-drop press sends is the CLI click's
+    /// command construction: absolute move first, then left press and
+    /// release as their own commands (the tablet polls between them).
+    #[test]
+    fn click_commands_move_then_press_and_release() {
+        let commands = crate::cli_cmd::pointer_commands(16_384, 8_192, true);
+        assert_eq!(commands.len(), 3);
+        assert_eq!(
+            commands[0],
+            serde_json::json!({
+                "execute": "input-send-event",
+                "arguments": { "events": [
+                    { "type": "abs", "data": { "axis": "x", "value": 16384 } },
+                    { "type": "abs", "data": { "axis": "y", "value": 8192 } },
+                ] },
+            })
+        );
+        for (index, down) in [(1usize, true), (2usize, false)] {
+            assert_eq!(
+                commands[index],
+                serde_json::json!({
+                    "execute": "input-send-event",
+                    "arguments": { "events": [
+                        { "type": "btn", "data": { "button": "left", "down": down } },
+                    ] },
+                })
+            );
+        }
+    }
 }

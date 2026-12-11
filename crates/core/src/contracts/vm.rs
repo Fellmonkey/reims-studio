@@ -925,6 +925,13 @@ pub struct VmConfig {
     /// never removes the ability to close or move the window by keyboard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub borderless: bool,
+    /// Forward files dropped onto the engine window into the guest:
+    /// the engine reports the drop (paths + normalized point) to the
+    /// launcher bridge, which stages copies and pastes them into the
+    /// guest frontmost app. Only engines advertising the `host-drop`
+    /// capability receive the report env at start. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_to_guest: bool,
     /// Bridge Windows IME (`VK_PACKET`) text into the guest over the
     /// bridge's `/input/type` queue instead of letting it fall into the
     /// QEMU window, so CJK/emoji/voice input composed on the host lands
@@ -989,6 +996,7 @@ impl VmConfig {
             auto_resolution: false,
             target_display: None,
             borderless: false,
+            drop_to_guest: false,
             ime_bridge: false,
             clipboard_files: false,
             clipboard: None,

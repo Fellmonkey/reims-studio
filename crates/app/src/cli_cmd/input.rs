@@ -446,7 +446,8 @@ fn button_command(down: bool) -> Value {
 /// Move first, then press/release as their own commands: the USB tablet
 /// polls its state, so a press/release bundled with the move in one command
 /// can come and go between polls and the guest never sees the click.
-pub(super) fn pointer_commands(x: u64, y: u64, click: bool) -> Vec<Value> {
+/// Shared with the bridge's host-drop pre-click (`bridge::typing::click_at`).
+pub(crate) fn pointer_commands(x: u64, y: u64, click: bool) -> Vec<Value> {
     let mut commands = vec![move_command(x, y)];
     if click {
         commands.push(button_command(true));

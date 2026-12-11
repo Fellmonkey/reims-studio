@@ -22,6 +22,8 @@ mod runtime;
 mod snapshot;
 mod vm;
 
+pub(crate) use input::pointer_commands;
+
 /// Flags shared by every command.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Flags {

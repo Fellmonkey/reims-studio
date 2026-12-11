@@ -69,8 +69,9 @@ pub(crate) use bridge::{
     GuestTypedClipboard, HostTypedCapture, copy_dropped_file, current_clipboard_policy,
     frontmost_clipboard_write_task, frontmost_paste_press_task, guest_clipboard_stats_task,
     guest_network_task, guest_paste_pending_task, guest_paste_send_task,
-    guest_typed_clipboard_task, host_typed_capture_task, post_clipboard, reset_bridge_session,
-    start_bridge, stop_bridge, type_bootstrap_into_guest, typed_clipboard_post_task,
+    guest_typed_clipboard_task, host_drop_token, host_typed_capture_task, post_clipboard,
+    reset_bridge_session, start_bridge, stop_bridge, type_bootstrap_into_guest,
+    typed_clipboard_post_task,
 };
 pub(crate) use diagnose::{
     apply_doctor_fix, apply_fix_task, apply_post_install, diagnose, finish_doctor, run_doctor,
@@ -80,8 +81,8 @@ pub(crate) use installer::{
     apply_catalog, open_path, open_url, prepare_installer_task, start_install,
 };
 pub(crate) use settings::{
-    apply_edit, can_continue, doctor_report_for_setup, progress_detail, save_settings,
-    setup_succeeded,
+    apply_edit, bridge_port_in, can_continue, doctor_report_for_setup, progress_detail,
+    save_settings, setup_succeeded,
 };
 // Items reached from crate root only by tests (`use super::*` in `flow_tests` and
 // `provision_tests`); their home modules keep them `pub(crate)` for all builds.
@@ -103,12 +104,13 @@ pub(crate) use state::{
 };
 pub(crate) use vm::{
     VmRestartError, VmRestartJob, VmRestartOutcome, VmResumeJob, VmStartJob, adopted_vm_started_at,
-    apply_host_settings_sync, count_windowed_vms, create_vm, engine_ready, engine_supports_suspend,
-    load_vm_config, provision_vm, read_vm_config, render_command, restart_vm_sync, resume_vm_sync,
-    set_vm_audio, set_vm_auto_guest_setup, set_vm_clipboard_policy, set_vm_disk_bus,
-    set_vm_disk_size, set_vm_display_settings, set_vm_forwards, set_vm_graphics, set_vm_keymap,
-    set_vm_resolution, set_vm_settings, set_vm_sizing, start_disk_import_task, start_vm_sync,
-    start_vm_task, suspend_expectation, tool_version, vm_create_job, vm_is_running, vm_qmp_socket,
+    apply_host_settings_sync, count_windowed_vms, create_vm, engine_ready,
+    engine_supports_host_drop, engine_supports_suspend, load_vm_config, provision_vm,
+    read_vm_config, render_command, restart_vm_sync, resume_vm_sync, set_vm_audio,
+    set_vm_auto_guest_setup, set_vm_clipboard_policy, set_vm_disk_bus, set_vm_disk_size,
+    set_vm_display_settings, set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_resolution,
+    set_vm_settings, set_vm_sizing, start_disk_import_task, start_vm_sync, start_vm_task,
+    suspend_expectation, tool_version, vm_create_job, vm_is_running, vm_qmp_socket,
     vm_start_job_for_entry,
 };
 #[cfg(test)]

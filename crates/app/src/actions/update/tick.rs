@@ -8,7 +8,7 @@ use iced::{Task, clipboard};
 use super::autoupdate::update_check_task;
 use super::bridge::{
     FrontmostPasteAction, bridge_credentials, bridge_health_task, frontmost_paste_action,
-    paste_chord_keys, type_guest_setup_task,
+    kick_host_drop, paste_chord_keys, type_guest_setup_task,
 };
 use crate::guest_network_task;
 use crate::guest_paste_pending_task;
@@ -367,6 +367,23 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         studio.bridge.paste_fetch_pending = true;
         tasks.push(guest_paste_pending_task(port, token, studio.locale.active));
     }
+    // Engine host-drop reports: the bridge buffers each report until
+    // this poll drains it (whole queue per GET). Same short cycle and
+    // one-at-a-time rule as the staged-paste poll above; the handler
+    // stages and sends them one at a time through the frontmost slot.
+    if studio.vm.launched
+        && studio.bridge.healthy
+        && !studio.bridge.host_drop_pending
+        && studio.ticks.is_multiple_of(2)
+        && let Some((port, token)) = bridge_credentials(studio)
+    {
+        studio.bridge.host_drop_pending = true;
+        tasks.push(crate::bridge::host_drop_events_task(
+            port,
+            token,
+            studio.locale.active,
+        ));
+    }
     // Frontmost-app send: the files are on the host clipboard and the
     // capture contour owes their bridge publication. The tick presses
     // Cmd+V exactly once the posted fingerprint proves publication (and
@@ -393,18 +410,25 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         });
         match action {
             Some(FrontmostPasteAction::Press) => {
+                let pre_click = studio
+                    .bridge
+                    .frontmost_paste
+                    .as_ref()
+                    .and_then(|pending| pending.pre_click);
                 if let Some(pending) = studio.bridge.frontmost_paste.as_mut() {
                     pending.sending = true;
                 }
                 let keys = paste_chord_keys(studio);
                 let socket = vm_qmp_socket(studio);
-                tasks.push(crate::frontmost_paste_press_task(keys, socket));
+                tasks.push(crate::frontmost_paste_press_task(keys, socket, pre_click));
             }
             Some(FrontmostPasteAction::Timeout) => {
                 studio.bridge.frontmost_paste = None;
                 let text = studio.locale.tr("act-frontmost-paste-timeout");
                 studio.status = crate::ui::theme::Notice::error(text.clone());
                 studio.push_log(text);
+                // The send slot is free again: stage the next queued drop.
+                tasks.push(kick_host_drop(studio));
             }
             Some(FrontmostPasteAction::Wait) | None => {}
         }

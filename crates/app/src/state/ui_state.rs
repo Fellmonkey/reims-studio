@@ -38,6 +38,12 @@ pub(crate) struct PendingFrontmostPaste {
     pub(crate) published_at: Option<std::time::Instant>,
     /// Whether the Cmd+V press task is already in flight.
     pub(crate) sending: bool,
+    /// Optional absolute-tablet click (device units `0..=32767`) the
+    /// press task performs in the same QMP session right before the
+    /// paste chord: armed by host-drop sends (`in_image` reports) so
+    /// the app under the drop point holds focus when the chord lands.
+    /// `None` for the dashboard sends, which never click.
+    pub(crate) pre_click: Option<(u32, u32)>,
 }
 
 /// In-process guest bridge and clipboard sync.
@@ -142,6 +148,19 @@ pub(crate) struct BridgeUiState {
     /// pending is armed only when it lands; this flag closes the
     /// double-click window between the click and that answer).
     pub(crate) frontmost_write_pending: bool,
+    /// One host-drop-events drain (`GET /host-drop-events`) is in
+    /// flight; the tick polls only while this is clear.
+    pub(crate) host_drop_pending: bool,
+    /// Engine drop reports drained from the bridge but not yet staged:
+    /// staged and sent strictly one at a time (the frontmost-send slot
+    /// holds one send), in arrival order.
+    pub(crate) host_drop_queue: std::collections::VecDeque<reims_guest_bridge::DropEvent>,
+    /// A host-drop staging copy is running on a worker (its answer
+    /// arrives as `Message::HostDropStaged`).
+    pub(crate) host_drop_staging: bool,
+    /// Monotonic host-drop staging counter: names each staged drop's
+    /// directory under `share/.host-drop/<id>/`.
+    pub(crate) host_drop_counter: u64,
     /// The automatic guest setup was already typed at this boot.
     pub(crate) auto_setup_tried: bool,
     /// The custom-forward form's host port, as typed.

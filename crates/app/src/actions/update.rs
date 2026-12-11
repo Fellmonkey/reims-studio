@@ -280,6 +280,8 @@ fn domain(message: &Message) -> Domain {
         | Message::SendIncomingToGuest
         | Message::PickFilesForGuest
         | Message::PickedFilesCopied { .. }
+        | Message::HostDropEvents(_)
+        | Message::HostDropStaged { .. }
         | Message::FrontmostClipboardWritten(_)
         | Message::FrontmostPastePressed(_) => Domain::Bridge,
         Message::MetricsFetched(_)
@@ -302,6 +304,7 @@ fn domain(message: &Message) -> Domain {
         | Message::SetDisplays(_)
         | Message::ToggleAutoResolution(_)
         | Message::ToggleBorderless(_)
+        | Message::ToggleDropToGuest(_)
         | Message::ToggleImeBridge(_)
         | Message::SetFullscreenHotkeyEnabled(_)
         | Message::EditFullscreenHotkeyChord(_)

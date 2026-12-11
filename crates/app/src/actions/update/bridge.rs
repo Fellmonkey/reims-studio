@@ -258,8 +258,13 @@ pub(super) fn frontmost_paste_action(
 /// notice, never a clipboard write), an empty list is the no-files
 /// notice, then the host-clipboard write runs on a worker. The pending
 /// state is armed by [`Message::FrontmostClipboardWritten`] once the
-/// write lands.
-fn start_frontmost_send(studio: &mut Studio, files: Vec<std::path::PathBuf>) -> Task<Message> {
+/// write lands. `pre_click` is the host-drop-only tablet click armed
+/// into the pending (dashboard sends pass `None`).
+fn start_frontmost_send(
+    studio: &mut Studio,
+    files: Vec<std::path::PathBuf>,
+    pre_click: Option<(u32, u32)>,
+) -> Task<Message> {
     if frontmost_gate_refused(studio) {
         return Task::none();
     }
@@ -272,7 +277,93 @@ fn start_frontmost_send(studio: &mut Studio, files: Vec<std::path::PathBuf>) -> 
         return Task::none();
     }
     studio.bridge.frontmost_write_pending = true;
-    crate::frontmost_clipboard_write_task(files)
+    crate::frontmost_clipboard_write_task(files, pre_click)
+}
+
+/// The absolute-tablet click point for one engine drop report, in
+/// device units (`round(norm × 32767)`, the tablet's absolute range):
+/// only drops inside the display image click (to focus the app under
+/// the point before the paste chord); drops outside it paste at the
+/// current focus with no click. The bridge already validated the
+/// normalized coordinates finite in `0.0..=1.0`; the clamp keeps this
+/// pure helper total regardless.
+pub(super) fn host_drop_pre_click(event: &reims_guest_bridge::DropEvent) -> Option<(u32, u32)> {
+    if !event.in_image {
+        return None;
+    }
+    let to_units = |norm: f64| -> u32 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to the 0..=32767 device range, so the rounded value fits u32 non-negatively"
+        )]
+        {
+            (norm * 32_767.0).round().clamp(0.0, 32_767.0) as u32
+        }
+    };
+    Some((to_units(event.norm_x), to_units(event.norm_y)))
+}
+
+/// Stages the next queued host drop when the frontmost-send slot is
+/// free: pops one report, copies its files into
+/// `share/.host-drop/<drop_id>/` on a worker (the existing dropped-file
+/// copy path — the preview-free, staging-first walk with the drop
+/// budget — into a per-drop directory, whose `incoming` subtree then
+/// lists the staged files), and answers with
+/// [`Message::HostDropStaged`]. A busy slot (a send already in flight)
+/// or an empty queue is a no-op; the completion handlers (press done,
+/// write failed, staged refused) kick again for the next report.
+pub(super) fn kick_host_drop(studio: &mut Studio) -> Task<Message> {
+    if studio.bridge.host_drop_staging
+        || studio.bridge.frontmost_write_pending
+        || studio.bridge.frontmost_paste.is_some()
+    {
+        return Task::none();
+    }
+    let Some(event) = studio.bridge.host_drop_queue.pop_front() else {
+        return Task::none();
+    };
+    studio.bridge.host_drop_staging = true;
+    studio.bridge.host_drop_counter = studio.bridge.host_drop_counter.saturating_add(1);
+    let drop_id = studio.bridge.host_drop_counter;
+    let pre_click = host_drop_pre_click(&event);
+    let stage_dir = studio
+        .portable_root
+        .join("share")
+        .join(".host-drop")
+        .join(drop_id.to_string());
+    let locale = studio.locale.active;
+    let paths = event.paths;
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let tr = crate::i18n::Translator::new(locale);
+                let mut first_error: Option<String> = None;
+                for raw in &paths {
+                    if let Err(error) =
+                        crate::copy_dropped_file(std::path::Path::new(raw), &stage_dir, &tr)
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
+                    }
+                }
+                let staged = crate::bridge::collect_incoming_files(&stage_dir.join("incoming"));
+                // Proceed on any staged file; only a fully empty stage
+                // is an error (the first copy failure when there was
+                // one, else an empty `Ok` the handler reads as "no
+                // files survived staging").
+                if staged.is_empty()
+                    && let Some(error) = first_error
+                {
+                    return Err(error);
+                }
+                Ok(staged)
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("host drop stage task failed: {error}")))
+        },
+        move |result| Message::HostDropStaged { pre_click, result },
+    )
 }
 
 /// Guest bridge lifecycle and clipboard sync in both directions.
@@ -730,7 +821,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
         Message::SendIncomingToGuest => {
             let incoming = studio.portable_root.join("share").join("incoming");
             let files = crate::bridge::collect_incoming_files(&incoming);
-            start_frontmost_send(studio, files)
+            start_frontmost_send(studio, files, None)
         }
         Message::PickFilesForGuest => {
             // Gates first: no dialog opens for a send that cannot start.
@@ -795,19 +886,58 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                 let incoming = studio.portable_root.join("share").join("incoming");
                 let after = crate::bridge::collect_incoming_files(&incoming);
                 let files = crate::bridge::new_incoming_files(&before, &after);
-                start_frontmost_send(studio, files)
+                start_frontmost_send(studio, files, None)
             }
         },
+        Message::HostDropEvents(result) => {
+            studio.bridge.host_drop_pending = false;
+            // A failed drain is silent like the other polls: the next
+            // tick re-polls (reports the bridge already handed over
+            // are gone, the rest still queue there).
+            if let Ok(events) = result {
+                studio.bridge.host_drop_queue.extend(events);
+            }
+            kick_host_drop(studio)
+        }
+        Message::HostDropStaged { pre_click, result } => {
+            studio.bridge.host_drop_staging = false;
+            match result {
+                Err(error) => {
+                    let text = studio
+                        .locale
+                        .tr_error("act-drop-copy-failed", error.clone());
+                    studio.status = Notice::error(text.clone());
+                    studio.push_log(text);
+                    kick_host_drop(studio)
+                }
+                Ok(files) if files.is_empty() => {
+                    studio.status = Notice::error(studio.locale.tr("act-frontmost-no-files"));
+                    kick_host_drop(studio)
+                }
+                Ok(files) => {
+                    let task = start_frontmost_send(studio, files, pre_click);
+                    // A refused send (a gate closed between staging and
+                    // here) must not stall the queue; an accepted one
+                    // armed the write, and its completion kicks again.
+                    if studio.bridge.frontmost_write_pending {
+                        task
+                    } else {
+                        kick_host_drop(studio)
+                    }
+                }
+            }
+        }
         Message::FrontmostClipboardWritten(result) => {
             studio.bridge.frontmost_write_pending = false;
             match result {
-                Ok((files, fingerprint)) => {
+                Ok((files, fingerprint, pre_click)) => {
                     if fingerprint.is_empty() {
                         // Every file was over the capture caps: no
                         // publication can ever match, so say so at once
                         // instead of arming a pending that only times out.
                         studio.status =
                             Notice::error(studio.locale.tr("act-frontmost-not-syncable"));
+                        kick_host_drop(studio)
                     } else if studio.bridge.frontmost_paste.is_none() {
                         studio.bridge.frontmost_paste = Some(crate::state::PendingFrontmostPaste {
                             files,
@@ -815,8 +945,12 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                             started_at: std::time::Instant::now(),
                             published_at: None,
                             sending: false,
+                            pre_click,
                         });
                         studio.status = Notice::info(studio.locale.tr("act-frontmost-sending"));
+                        Task::none()
+                    } else {
+                        Task::none()
                     }
                 }
                 Err(error) => {
@@ -825,9 +959,9 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                         .tr_error("act-frontmost-clip-write-failed", error.clone());
                     studio.status = Notice::error(text.clone());
                     studio.push_log(text);
+                    kick_host_drop(studio)
                 }
             }
-            Task::none()
         }
         Message::FrontmostPastePressed(result) => {
             let pending = studio.bridge.frontmost_paste.take();
@@ -853,7 +987,8 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     }
                 }
             }
-            Task::none()
+            // The send slot is free again: stage the next queued drop.
+            kick_host_drop(studio)
         }
         _ => Task::none(),
     }

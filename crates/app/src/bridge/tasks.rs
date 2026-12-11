@@ -2,7 +2,12 @@ use super::clipboard_sync::{
     HostTypedCapture, capture_typed_clipboard, claim_paste, confirm_paste_done,
     guest_typed_clipboard, new_paste_claim_token, post_typed_clipboard,
 };
-use super::typing::press_keys;
+use super::typing::{click_at, press_keys};
+
+/// The `FrontmostClipboardWritten` success payload: the written files,
+/// the fingerprint the capture contour will stamp for them, and the
+/// send's optional pre-press tablet click (host drops only).
+pub(crate) type FrontmostWrittenPayload = (Vec<PathBuf>, String, Option<(u32, u32)>);
 use crate::Message;
 use iced::Task;
 use std::path::PathBuf;
@@ -442,7 +447,13 @@ pub(crate) fn guest_paste_send_task(
 /// run on the UI thread) and, on success, reports the files together with
 /// the fingerprint the capture contour will stamp once it posts them.
 /// The caller arms its pending frontmost paste from that fingerprint.
-pub(crate) fn frontmost_clipboard_write_task(files: Vec<PathBuf>) -> Task<Message> {
+/// `pre_click` (an absolute tablet point) rides along untouched: the
+/// sends that carry one are host drops, whose press task clicks the drop
+/// point before the paste chord (see [`frontmost_paste_press_task`]).
+pub(crate) fn frontmost_clipboard_write_task(
+    files: Vec<PathBuf>,
+    pre_click: Option<(u32, u32)>,
+) -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
@@ -450,7 +461,7 @@ pub(crate) fn frontmost_clipboard_write_task(files: Vec<PathBuf>) -> Task<Messag
                     return Err(String::from("host clipboard write failed"));
                 }
                 let fingerprint = super::clipboard_sync::expected_files_fingerprint(&files);
-                Ok((files, fingerprint))
+                Ok((files, fingerprint, pre_click))
             })
             .await
             .unwrap_or_else(|error| Err(format!("clipboard write task failed: {error}")))
@@ -464,15 +475,23 @@ pub(crate) fn frontmost_clipboard_write_task(files: Vec<PathBuf>) -> Task<Messag
 /// pasteboard on its own when the bridge publishes them, it never stages
 /// a `/input/paste` request for files, so there is no sequence to claim.
 /// Runs on a blocking thread: the QMP socket is synchronous.
+///
+/// `pre_click`, when armed by a host drop, clicks the absolute tablet
+/// point first so the app under the drop point holds focus when the
+/// chord lands (same QMP session, immediately before the press).
 pub(crate) fn frontmost_paste_press_task(
     keys: Vec<String>,
     socket: std::path::PathBuf,
+    pre_click: Option<(u32, u32)>,
 ) -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
                 let session_key = crate::qmp::SessionKey::new(Some(socket), 0);
                 crate::qmp::with_qmp_session(&session_key, |reader| {
+                    if let Some((x, y)) = pre_click {
+                        click_at(reader, x, y)?;
+                    }
                     let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
                     press_keys(reader, &refs)
                 })
@@ -484,10 +503,68 @@ pub(crate) fn frontmost_paste_press_task(
     )
 }
 
+/// Parses one `GET /host-drop-events` body: a JSON array of drop
+/// reports. Empty arrays parse to an empty vec; anything else —
+/// non-JSON, a non-array, malformed entries — is an `Err` the handler
+/// ignores like the other silent polls (the next tick re-polls; a
+/// report the bridge already drained is gone either way).
+pub(crate) fn parse_host_drop_events(
+    body: &str,
+) -> Result<Vec<reims_guest_bridge::DropEvent>, String> {
+    serde_json::from_str(body).map_err(|error| error.to_string())
+}
+
+/// Drains the bridge's buffered engine drop reports
+/// (`GET /host-drop-events`) on a worker thread, for the tick handler
+/// to stage and paste into the guest.
+pub(crate) fn host_drop_events_task(
+    port: u16,
+    token: String,
+    locale: crate::i18n::Locale,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let body = bridge_get_text(
+                    port,
+                    &token,
+                    "/host-drop-events",
+                    locale,
+                    "clip-network-read-failed",
+                    "clip-network-body-failed",
+                )?;
+                parse_host_drop_events(&body)
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("host drop events task failed: {error}")))
+        },
+        Message::HostDropEvents,
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_guest_paste_pending;
+    use super::{parse_guest_paste_pending, parse_host_drop_events};
     use crate::i18n::Locale;
+
+    #[test]
+    fn host_drop_events_parse_the_drained_array() {
+        let events = parse_host_drop_events(
+            r#"[{"display_index":1,"norm_x":0.5,"norm_y":0.25,"in_image":true,"paths":["C:/a.txt"]}]"#,
+        )
+        .expect("valid events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].display_index, 1);
+        assert_eq!(events[0].norm_x, 0.5);
+        assert_eq!(events[0].paths, ["C:/a.txt"]);
+        assert_eq!(parse_host_drop_events("[]").expect("empty"), Vec::new());
+        for body in ["not json", "{}", "[{\"display_index\":0}]"] {
+            assert!(
+                parse_host_drop_events(body).is_err(),
+                "{body:?} must not parse as events"
+            );
+        }
+    }
 
     #[test]
     fn guest_paste_pending_parses_empty_and_sequence() {

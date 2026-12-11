@@ -361,6 +361,7 @@ jobs:
           ENGINE_PREFIX: win64
           VIDEO_PROP: ${{ steps.collect.outputs.video_prop }}
           VA_DRIVER: ${{ steps.collect.outputs.va_driver }}
+          ENGINE_CAPABILITIES: host-drop
         run: bash scripts/ci/generate-manifest.sh
 
       - name: Pack the archive
@@ -493,6 +494,7 @@ jobs:
           OS_NAME: linux
           ENGINE_PREFIX: linux64
           VIDEO_PROP: ${{ steps.collect.outputs.video_prop }}
+          ENGINE_CAPABILITIES: host-drop
         run: bash scripts/ci/generate-manifest.sh
 
       - name: Pack the archive

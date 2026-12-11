@@ -7,8 +7,8 @@ use super::manifest;
 use crate::dav::{dispatch_dav, is_dav_path};
 use crate::http::{authorized, base64_encode, respond};
 use crate::{
-    BridgeError, MAX_ACTIVE_WINDOW_BYTES, MAX_INPUT_QUEUE, MAX_INPUT_TEXT_BYTES,
-    MAX_NETWORK_REPORT_CHARS, State,
+    BridgeError, DropEvent, MAX_ACTIVE_WINDOW_BYTES, MAX_HOST_DROP_BYTES, MAX_HOST_DROP_QUEUE,
+    MAX_INPUT_QUEUE, MAX_INPUT_TEXT_BYTES, MAX_NETWORK_REPORT_CHARS, State,
 };
 
 /// Decodes and validates one `/files/<name>` portal segment: clients
@@ -39,6 +39,12 @@ pub(super) async fn dispatch(
     // under the SLIRP trust boundary.
     if target == "/bootstrap" && method == "GET" {
         return manifest::handle_bootstrap(stream, state).await;
+    }
+    // Engine host-drop reports carry their own token (the guest never
+    // learns it), so this route is authorized against the drop token
+    // before the guest bridge-token gate below.
+    if target == "/host-drop" && method == "POST" {
+        return handle_host_drop(stream, state, body, header).await;
     }
     if !authorized(header, &state.token) {
         return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
@@ -161,6 +167,13 @@ pub(super) async fn dispatch(
                 None => respond(stream, "404 Not Found", "text/plain", b"not reported").await,
             }
         }
+        ("GET", "/host-drop-events") => {
+            // The host tick polls this: drain the whole buffered queue
+            // as one JSON array (empty when nothing was dropped).
+            let events: Vec<DropEvent> = state.host_drop_queue.lock().await.drain(..).collect();
+            let body = serde_json::to_string(&events).unwrap_or_default();
+            respond(stream, "200 OK", "application/json", body.as_bytes()).await
+        }
         ("GET", "/clipboard/image") => {
             clipboard_http::handle_clipboard_image_get(stream, state).await
         }
@@ -216,4 +229,51 @@ pub(super) async fn dispatch(
         }
         _ => respond(stream, "404 Not Found", "text/plain", b"not found").await,
     }
+}
+
+/// `POST /host-drop`: one engine drop report, authorized by the drop
+/// token (never the guest bridge token). No drop token configured
+/// answers `503` (the route exists but the feature is off); a present
+/// token with an unmatched credential answers `401`. The body caps at
+/// [`MAX_HOST_DROP_BYTES`], must be UTF-8 JSON matching [`DropEvent`]
+/// exactly (unknown fields are refused), and must validate
+/// ([`DropEvent::is_valid`]). Accepted reports queue for the host
+/// tick's `GET /host-drop-events` drain, capped at
+/// [`MAX_HOST_DROP_QUEUE`] with the oldest dropped past the cap.
+async fn handle_host_drop(
+    stream: &mut TcpStream,
+    state: &State,
+    body: &[u8],
+    header: &str,
+) -> Result<(), BridgeError> {
+    let Some(token) = state.drop_token.as_deref() else {
+        return respond(
+            stream,
+            "503 Service Unavailable",
+            "text/plain",
+            b"host drop disabled",
+        )
+        .await;
+    };
+    if !authorized(header, token) {
+        return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
+    }
+    if body.len() > MAX_HOST_DROP_BYTES {
+        return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
+    }
+    if std::str::from_utf8(body).is_err() {
+        return respond(stream, "400 Bad Request", "text/plain", b"not utf8").await;
+    }
+    let Ok(event) = serde_json::from_slice::<DropEvent>(body) else {
+        return respond(stream, "400 Bad Request", "text/plain", b"bad json").await;
+    };
+    if !event.is_valid() {
+        return respond(stream, "400 Bad Request", "text/plain", b"invalid drop").await;
+    }
+    let mut queue = state.host_drop_queue.lock().await;
+    if queue.len() >= MAX_HOST_DROP_QUEUE {
+        queue.pop_front();
+    }
+    queue.push_back(event);
+    respond(stream, "204 No Content", "text/plain", b"").await
 }
