@@ -28,6 +28,7 @@ Run from the repository root::
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
 import shutil
@@ -35,6 +36,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "guest-agent" / "clip-agent.sh"
@@ -196,7 +198,7 @@ class GuestAgentScriptTests(unittest.TestCase):
             ".reims-folders",
             "NSPasteboardTypePNG",
             "NSUTF8StringEncoding",
-            "NSPasteboardTypeFileURL",
+            "NSFilenamesPboardType",
             "/sync.lock",
             "/mount.lock",
             'ln "$lock_tmp" "$lock_file"',
@@ -212,6 +214,8 @@ class GuestAgentScriptTests(unittest.TestCase):
             "org.nspasteboard.ConcealedType",
             "/active-window",
             "maybe_start_wingeom",
+            "maybe_start_overlay",
+            "overlay-state.json",
             "mount_webdav -S -a 3",
             "mount-node",
             "probe_mount_live",
@@ -257,6 +261,8 @@ class GuestAgentScriptTests(unittest.TestCase):
             "sync_conflicts",
             "sync_errors",
             "sync_deleted",
+            "guest_files_uploaded",
+            "guest_files_failed",
         ):
             # Listed in the network report, and bumped at an apply site
             # (directly or via the once-per-id failure helper) — a bare
@@ -415,11 +421,14 @@ class GuestAgentScriptTests(unittest.TestCase):
         self.assertIn('clip_sync_files=1', self.text)
         self.assertIn("lp_since=0", self.text)
         # The meta fetch moved out of apply_typed_from_host into the
-        # longpoll snapshot; bytes/image stay fast downloads.
+        # longpoll snapshot; bytes/image downloads run through the
+        # background .part polling helper (progress + cancel).
         apply = function_body(self.text, "apply_typed_from_host")
         self.assertIn('meta_kind="$lp_meta_kind"', apply)
         self.assertNotIn('/clipboard/meta" "$meta_tmp_file"', self.text)
-        self.assertIn("bridge_download_fast", apply)
+        self.assertIn("bridge_download_bg", apply)
+        self.assertIn(".part", apply)
+        self.assertIn("transfer_wait_bg", apply)
         # Loop order: longpoll first, then the mount/frontmost cadences,
         # clipboard blocks, apply, and /input/drain AFTER all clipboard
         # work (the documented IME coordination point). The fixed
@@ -459,7 +468,7 @@ class GuestAgentScriptTests(unittest.TestCase):
         files = function_body(self.text, "sync_guest_files")
         self.assertLess(
             files.index("guest_upload_allowed files"),
-            files.index("bridge_post_file"),
+            files.index("bridge_post_file_bg"),
         )
         self.assertIn("guest_upload_allowed text", loop)
         for kind in ("text", "files", "image"):
@@ -538,7 +547,7 @@ class GuestAgentScriptTests(unittest.TestCase):
         self.assertIn(
             "bridge_post_stdin_fast", function_body(self.text, "report_frontmost")
         )
-        self.assertNotIn("--retry", function_body(self.text, "bridge_post_file"))
+        self.assertNotIn("--retry", function_body(self.text, "bridge_post_file_bg"))
         self.assertIn("--retry 2", function_body(self.text, "bridge_download"))
         # Detection failure (timeout or any error) assumes files;
         # frontmost gates on runner rc; pbpaste/pbcopy/sips run bounded.
@@ -668,7 +677,9 @@ class GuestAgentScriptTests(unittest.TestCase):
         self.assertEqual(apply.count('prune_old_clipboard_dirs "$download_dir"'), 1)
         applied_at = apply.index('if [ "$typed_applied" -eq 1 ]')
         prune_at = apply.index('prune_old_clipboard_dirs "$download_dir"')
-        failed_at = apply.index("note_typed_failure typed_files_failed")
+        # The apply-failure branch specifically (a cancelled-download
+        # note_typed_failure now precedes the prune legitimately).
+        failed_at = apply.index("failed apply-failed")
         self.assertLess(applied_at, prune_at)
         self.assertLess(prune_at, failed_at)
         # The timeout-after-write probe also counts as applied, so its
@@ -755,11 +766,12 @@ class GuestAgentScriptTests(unittest.TestCase):
             inject.index("restore_paste_snapshot"),
             inject.index('rm -rf "$paste_snap_dir"'),
         )
-        # Registration stays on the retrying poster; the paste signal
-        # uses its retrying twin that also captures the HTTP status
+        # Registration stays on the retrying poster (the body-capturing
+        # twin, for the bridge-assigned id); the paste signal uses its
+        # retrying twin that also captures the HTTP status
         # (bridge_post_paste_signal, for input_last_error).
         self.assertIn(
-            'bridge_post_stdin "', function_body(self.text, "sync_guest_files")
+            'bridge_post_stdin_body "', function_body(self.text, "sync_guest_files")
         )
         self.assertIn('bridge_post_paste_signal "', inject)
         # fetch_folders_file tmp naming carries the self pid suffix.
@@ -854,7 +866,7 @@ class GuestAgentScriptTests(unittest.TestCase):
         inject = function_body(self.text, "inject_text_paste")
         self.assertIn("restored|kept-user-copy", inject)
         self.assertIn(
-            'bridge_post_stdin "', function_body(self.text, "sync_guest_files")
+            'bridge_post_stdin_body "', function_body(self.text, "sync_guest_files")
         )
         self.assertIn('bridge_post_paste_signal "', inject)
         # Retention keyed on pre-clear markers; an invalid shell cc
@@ -910,8 +922,20 @@ class GuestAgentScriptTests(unittest.TestCase):
         self.assertIn("file_checksum", landed)
         self.assertIn("LC_ALL=C sort", landed)
         probe = function_body(self.text, "pasteboard_change_probe")
-        self.assertIn("(aUrl's path())", probe)
+        self.assertIn("anObj's path()", probe)
         self.assertIn("writeToFile:(item 2 of argv)", probe)
+        # `probeData's length()` is a syntax error in AppleScript (the
+        # parser chokes on the following line, -2741, live-verified):
+        # the probe must use `length of probeData`.
+        self.assertIn("length of probeData", probe)
+        self.assertNotIn("probeData's length()", probe)
+        # FileURL property lists are bookmark data on current macOS and
+        # `repeat with` over them dies ("doesn't understand the count
+        # message", live-verified): paths come from the legacy
+        # filenames type, with readObjectsForClasses as fallback.
+        self.assertIn("NSFilenamesPboardType", probe)
+        self.assertIn("readObjectsForClasses", probe)
+        self.assertNotIn("NSPasteboardTypeFileURL", probe)
         # Stat tuples carry the inode; append never re-stats (m6).
         self.assertIn("'%m %z %i'", function_body(self.text, "local_stat"))
         self.assertNotIn("local_stat", function_body(self.text, "sync_append_state"))
@@ -1013,6 +1037,171 @@ class GuestAgentScriptTests(unittest.TestCase):
         body = function_body(self.text, "maybe_start_wingeom")
         self.assertIn('REIMS_AGENT_PID="$$"', body)
 
+    def test_overlay_lifecycle_contract(self) -> None:
+        swift = (ROOT / "guest-agent" / "overlayd.swift").read_text(
+            encoding="utf-8"
+        )
+        # Orphan bound and panel shape mirror wingeom + the O1 design:
+        # nonactivating NSPanel over a hudWindow visual-effect view.
+        self.assertIn("REIMS_AGENT_PID", swift)
+        self.assertIn("kill(agentPid, 0)", swift)
+        self.assertIn("getppid() == 1", swift)
+        self.assertIn("OverlayPanel: NSPanel", swift)
+        self.assertIn("NSVisualEffectView", swift)
+        self.assertIn(".hudWindow", swift)
+        self.assertIn("overlay-state.json", swift)
+        self.assertIn("overlay-action.txt", swift)
+        self.assertIn("ReimsShare", swift)
+        # Cancel is wired: the button starts disabled and is enabled
+        # only while the agent reports an active transfer; clicking
+        # writes the action token the agent's poll loop consumes.
+        self.assertIn('writeAction("cancel")', swift)
+        self.assertIn("cancelButton.isEnabled = false", swift)
+        self.assertIn("cancelButton.isEnabled = visible", swift)
+        self.assertIn("Transfer now", swift)
+        self.assertIn("NSProgressIndicator", swift)
+        self.assertIn('root["transfer"]', swift)
+        self.assertIn('stringValue(event, "stage")', swift)
+        body = function_body(self.text, "maybe_start_overlay")
+        self.assertIn('[ -x "$overlay_bin" ]', body)
+        self.assertIn('REIMS_AGENT_PID="$$"', body)
+        self.assertIn('"$overlay_bin"', body)
+        # Pidfile written exactly once, synchronously from $!.
+        self.assertEqual(body.count('> "$overlay_pid_file"'), 1)
+        self.assertIn(
+            'printf \'%s\' "$overlay_pid" > "$overlay_pid_file"', body
+        )
+        self.assertLess(
+            body.index("overlay_pid=$!"),
+            body.index('printf \'%s\' "$overlay_pid"'),
+        )
+        alive = function_body(self.text, "overlay_alive")
+        self.assertIn('kill -0 "$overlay_pid"', alive)
+        self.assertIn('ps -ww -p "$overlay_pid" -o command=', alive)
+        self.assertIn('[ "$overlay_cmd" = "$overlay_bin" ]', alive)
+        # Started from the same 15-tick cadence as wingeom, before any
+        # clipboard work of that tick.
+        loop = self.text[self.text.index("\nwhile true; do") :]
+        self.assertIn("maybe_start_overlay || true", loop)
+        self.assertLess(
+            loop.index("maybe_start_wingeom || true"),
+            loop.index("maybe_start_overlay || true"),
+        )
+        self.assertLess(
+            loop.index("maybe_start_overlay || true"),
+            loop.index("sync_guest_typed || true"),
+        )
+
+    def test_overlay_state_channel_contract(self) -> None:
+        for needle in (
+            'overlay_bin="${state_dir}/overlayd"',
+            'overlay_pid_file="${state_dir}/overlayd.pid"',
+            'overlay_state_file="${state_dir}/overlay-state.json"',
+            'overlay_action_file="${state_dir}/overlay-action.txt"',
+            'overlay_events_file="${state_dir}/overlay-events.jsonl"',
+        ):
+            self.assertIn(needle, self.text)
+        write = function_body(self.text, "overlay_write_state")
+        # Atomic publish: temp sibling (never the summed glob kinds),
+        # printf into it, then a single mv over the state file.
+        self.assertIn('.tmp-$$', write)
+        self.assertIn('mv "$ow_state_tmp" "$overlay_state_file"', write)
+        self.assertLess(
+            write.index('> "$ow_state_tmp"'),
+            write.index('mv "$ow_state_tmp" "$overlay_state_file"'),
+        )
+        # Schema v1 fields the helper decodes.
+        self.assertIn('"v":1', write)
+        self.assertIn("date +%s", write)
+        self.assertIn("json_escape", write)
+        for counter in (
+            "guest_files_uploaded",
+            "guest_files_failed",
+            "typed_files_applied",
+            "typed_files_failed",
+            "typed_image_applied",
+            "typed_image_failed",
+        ):
+            self.assertIn(counter, write)
+        self.assertIn("tail -n 5", write)
+        note = function_body(self.text, "overlay_note_event")
+        self.assertIn("json_escape", note)
+        self.assertIn('>> "$overlay_events_file"', note)
+        self.assertIn("tail -n 30", note)
+        consume = function_body(self.text, "overlay_consume_action")
+        self.assertIn('rm -f "$overlay_action_file"', consume)
+        # Both channel calls run every tick (heartbeat even in idle),
+        # at the end of the tick after the clipboard work.
+        loop = self.text[self.text.index("\nwhile true; do") :]
+        self.assertIn("overlay_consume_action || true", loop)
+        self.assertIn("overlay_write_state || true", loop)
+        self.assertLess(
+            loop.index("type_queued_input || true"),
+            loop.index("overlay_write_state || true"),
+        )
+
+    def test_guest_files_counters_events_and_report(self) -> None:
+        files = function_body(self.text, "sync_guest_files")
+        reject = function_body(self.text, "guest_note_reject")
+        # Success bumps once per uploaded file (inside the per-file
+        # loop); every failure/reject path funnels through
+        # guest_note_reject, which owns the failed bump + last-error.
+        self.assertEqual(files.count("bump_counter guest_files_uploaded"), 1)
+        self.assertIn("bump_counter guest_files_failed", reject)
+        self.assertIn('overlay_last_error="$3"', reject)
+        self.assertIn('overlay_note_event g2h files "$1" "$2" failed "$3" done', reject)
+        # Retry records stay exactly at the two transient failures
+        # (portal upload, then registration).
+        self.assertEqual(files.count("record_retry_after"), 2)
+        self.assertLess(
+            files.index("clear_retry_record"),
+            files.index("bump_counter guest_files_uploaded"),
+        )
+        # Visible reason codes for every formerly silent return.
+        for tag in (
+            "policy-files-off",
+            "is-dir",
+            "missing",
+            "bad-name",
+            "too-many-files",
+            "too-large",
+            "upload-failed",
+            "register-failed",
+            "cancelled",
+        ):
+            self.assertIn(tag, files, f"missing reject tag {tag}")
+        # Stage events: started at batch start, progress per file,
+        # done at registration.
+        self.assertIn(
+            'overlay_note_event g2h files "$gu_first_upload_base" '
+            '"$gu_upload_bytes" ok "" started',
+            files,
+        )
+        self.assertIn(
+            'overlay_note_event g2h files "$gu_base" "$gu_size" ok "" progress',
+            files,
+        )
+        self.assertIn(
+            'overlay_note_event g2h files "$gu_first_upload_base" '
+            '"$gu_upload_bytes" ok "" done',
+            files,
+        )
+        # No name-charset silent filter remains; unicode-capable name
+        # validation lives in its own helper and is consulted
+        # per file.
+        self.assertNotIn("[!A-Za-z0-9._", files)
+        self.assertIn("guest_clip_name_ok", files)
+        clip_ok = function_body(self.text, "guest_clip_name_ok")
+        self.assertIn("255", clip_ok)
+        self.assertIn("perl", clip_ok)
+        # Both counters ride the existing network report sums.
+        report_at = self.text.index("report_network() (")
+        report_seg = self.text[
+            report_at : self.text.index("# --- Outcome counters", report_at)
+        ]
+        self.assertIn("guest_files_uploaded", report_seg)
+        self.assertIn("guest_files_failed", report_seg)
+
     # The deliberate single-file decision (docs/ARCHITECTURE.md,
     # "Architecture boundaries"): one served /files download renamed
     # into place (.tmp + mv) before the plist reload, and one 1s loop
@@ -1032,6 +1221,7 @@ class GuestAgentScriptTests(unittest.TestCase):
         "HTTP share sync fallback",
         "Staged paste snapshot, restore and queued typing",
         "Frontmost report and wingeom lifecycle",
+        "Overlayd state channel and lifecycle",
         "Main loop: the 1s tick and its ordering contract",
     )
 
@@ -1058,6 +1248,18 @@ class GuestAgentScriptTests(unittest.TestCase):
         self.assertIn(
             r'mv \"$HOME/.local/bin/reims-clip-agent.sh.tmp\" '
             r'\"$HOME/.local/bin/reims-clip-agent.sh\"',
+            vm_text,
+        )
+        # The overlayd helper ships exactly like wingeom (pinned here
+        # rather than in flow_tests.rs, which sits at the 2800-line
+        # architecture ratchet): source embedded, written into share/,
+        # prebuilt binary downloaded first, swiftc fallback behind it.
+        self.assertIn("GUEST_OVERLAYD_SOURCE", vm_text)
+        self.assertIn('("overlayd.swift", overlayd.as_str())', vm_text)
+        self.assertIn("$base/files/overlayd.swift", vm_text)
+        self.assertIn(r'$base/files/overlayd\"', vm_text)
+        self.assertIn(
+            r'swiftc -O \"$HOME/.local/share/reims/overlayd.swift\"',
             vm_text,
         )
 
@@ -1120,6 +1322,33 @@ class GuestAgentStubExecutionTests(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
+        )
+
+    def _execute_with_stubs(
+        self,
+        td: Path,
+        stubs: dict[str, str],
+        harness: str,
+    ) -> subprocess.CompletedProcess[str]:
+        """Like _execute but installs several PATH stubs (curl/stat/…)."""
+        bindir = td / "bin"
+        bindir.mkdir(parents=True, exist_ok=True)
+        for name, body in stubs.items():
+            stub = bindir / name
+            stub.write_bytes(body.encode("utf-8"))
+            try:
+                os.chmod(stub, 0o755)
+            except OSError:
+                pass  # Git/MSYS sh runs the stub regardless of the mode bit.
+        harness_path = td / "harness.sh"
+        harness_path.write_bytes(harness.encode("utf-8"))
+        return subprocess.run(
+            [self.sh, _msys_path(harness_path)],
+            cwd=str(td),
+            capture_output=True,
+            text=True,
+            timeout=120,
             check=False,
         )
 
@@ -1244,6 +1473,7 @@ class GuestAgentStubExecutionTests(unittest.TestCase):
             self.assertFalse((state / "paste-snap" / "staged-cc").exists())
             self.assertFalse((state / "paste-snap").exists())
             # The stage call itself reached the stub with its argv
+
             # (text tmp file + snap dir) after the "-" script marker.
             argv = (td / "argv.txt").read_text(encoding="utf-8").splitlines()
             self.assertEqual(argv[0], "-")
@@ -1280,6 +1510,694 @@ class GuestAgentStubExecutionTests(unittest.TestCase):
             self.assertFalse((td / "signal.txt").exists())
             self.assertFalse((state / "paste-snap" / "staged-cc").exists())
             self.assertFalse((state / "paste-snap").exists())
+
+    def test_overlay_state_and_events_roundtrip(self) -> None:
+        # The real overlay_note_event + overlay_write_state functions,
+        # extracted verbatim, with is_mounted stubbed off (share not
+        # mounted here) and seeded per-source counter files. The
+        # published snapshot must parse as JSON with the v1 fields,
+        # summed counters (legacy + per-source), the last events in
+        # order, and no temp leftovers from the atomic publish.
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            state = td / "state"
+            state.mkdir()
+            harness = self._functions(
+                "json_escape",
+                "read_number_file",
+                "overlay_counter_sum",
+                "overlay_transfer_set",
+                "overlay_transfer_clear",
+                "overlay_note_event",
+                "overlay_write_state",
+            )
+            harness += (
+                "is_mounted() { return 1; }\n"
+                f'state_dir="{_msys_path(state)}"\n'
+                'overlay_state_file="$state_dir/overlay-state.json"\n'
+                'overlay_events_file="$state_dir/overlay-events.jsonl"\n'
+                'overlay_action_file="$state_dir/overlay-action.txt"\n'
+                'clip_enabled=1\n'
+                'clip_direction="bidirectional"\n'
+                'clip_sync_text=1\n'
+                'clip_sync_files=0\n'
+                'clip_sync_images=1\n'
+                'lp_status="200"\n'
+                'overlay_last_error="upload-failed"\n'
+                'overlay_transfer_active=0\n'
+                'overlay_transfer_dir=""\n'
+                'overlay_transfer_kind=""\n'
+                'overlay_transfer_name=""\n'
+                'overlay_transfer_index=0\n'
+                'overlay_transfer_count=0\n'
+                'overlay_transfer_bytes=0\n'
+                'overlay_transfer_total=0\n'
+                "printf '7' > \"$state_dir/guest_files_uploaded.count.main\"\n"
+                "printf '1' > \"$state_dir/guest_files_uploaded.count\"\n"
+                "printf '2' > \"$state_dir/guest_files_failed.count.sync\"\n"
+                "printf '3' > \"$state_dir/typed_files_applied.count.main\"\n"
+                "overlay_note_event g2h files 'we\"ird\\name (1).pdf' 42 ok \"\"\n"
+                'overlay_note_event h2g image image 2048 ok ""\n'
+                'overlay_note_event g2h text "" 5 failed upload-failed\n'
+                'overlay_note_event h2g files "отчёт.pdf" 100 ok "" started\n'
+                "overlay_transfer_set h2g files 'we\"ird\\name (1).pdf' 2 3 512 2048\n"
+                "overlay_write_state\n"
+                'cp "$overlay_state_file" "$state_dir/state-active.json"\n'
+                "overlay_transfer_clear\n"
+                "overlay_write_state\n"
+                'echo "write_rc=$?"\n'
+            )
+            result = self._execute(td, self._OK_STUB, harness)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("write_rc=0", result.stdout.splitlines())
+            data = json.loads(
+                (state / "overlay-state.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(data["v"], 1)
+            self.assertIsInstance(data["ts"], int)
+            self.assertGreater(data["ts"], 0)
+            self.assertIsInstance(data["agent_pid"], int)
+            self.assertGreater(data["agent_pid"], 0)
+            self.assertEqual(data["lp_status"], "200")
+            self.assertEqual(data["clip_enabled"], 1)
+            self.assertEqual(data["clip_direction"], "bidirectional")
+            self.assertEqual(data["clip_text"], 1)
+            self.assertEqual(data["clip_files"], 0)
+            self.assertEqual(data["clip_images"], 1)
+            self.assertEqual(data["share_mounted"], 0)
+            self.assertEqual(data["last_error"], "upload-failed")
+            self.assertEqual(
+                data["counters"],
+                {
+                    "guest_files_uploaded": 8,
+                    "guest_files_failed": 2,
+                    "typed_files_applied": 3,
+                    "typed_files_failed": 0,
+                    "typed_image_applied": 0,
+                    "typed_image_failed": 0,
+                },
+            )
+            # Idle after clear: transfer is null (additive v1 field).
+            self.assertIsNone(data["transfer"])
+            # The mid-transfer snapshot carries the transfer object
+            # with the file's byte progress; names JSON-escape.
+            active = json.loads(
+                (state / "state-active.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                active["transfer"],
+                {
+                    "dir": "h2g",
+                    "kind": "files",
+                    "name": 'we"ird\\name (1).pdf',
+                    "index": 2,
+                    "count": 3,
+                    "bytes": 512,
+                    "total": 2048,
+                },
+            )
+            events = data["events"]
+            self.assertEqual(len(events), 4)
+            self.assertEqual(events[0]["dir"], "g2h")
+            self.assertEqual(events[0]["kind"], "files")
+            self.assertEqual(events[0]["name"], 'we"ird\\name (1).pdf')
+            self.assertEqual(events[0]["bytes"], 42)
+            self.assertEqual(events[0]["result"], "ok")
+            self.assertEqual(events[0]["error"], "")
+            # Six-arg legacy calls default to the terminal stage.
+            self.assertEqual(events[0]["stage"], "done")
+            self.assertEqual(events[1]["dir"], "h2g")
+            self.assertEqual(events[1]["kind"], "image")
+            self.assertEqual(events[1]["bytes"], 2048)
+            self.assertEqual(events[2]["kind"], "text")
+            self.assertEqual(events[2]["result"], "failed")
+            self.assertEqual(events[2]["error"], "upload-failed")
+            self.assertEqual(events[3]["name"], "отчёт.pdf")
+            self.assertEqual(events[3]["stage"], "started")
+            for event in events:
+                self.assertGreater(event["ts"], 0)
+            # The ring file itself is one JSON object per line.
+            lines = (
+                (state / "overlay-events.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            )
+            self.assertEqual(len(lines), 4)
+            for line in lines:
+                json.loads(line)
+            # Atomic publish consumed its temp; the event trim did too.
+            leftovers = [
+                p.name for p in state.iterdir() if ".tmp-" in p.name
+            ]
+            self.assertEqual(leftovers, [])
+
+    # --- O2/O3 stub execution: guest uploads and host downloads ---------
+    #
+    # Real sync_guest_files / apply_typed_from_host extracted verbatim,
+    # with curl/osascript/stat/pbpaste shadowed in PATH. The curl stub
+    # records portal uploads, captures the from-files registration body
+    # and answers with a bridge-assigned id (77); with slow.flag present
+    # it writes partial bytes (downloads) then sleeps forever so the
+    # poll+cancel path must kill it. The stat stub emulates BSD
+    # `stat -f %z/%m` via python (the agent targets macOS; GNU stat
+    # syntax differs). The osascript stub answers probe calls from
+    # probe-out.txt (changeCount + paths per test phase).
+
+    _CURL_STUB = (
+        "#!/bin/sh\n"
+        'out=""\n'
+        'url=""\n'
+        'prev=""\n'
+        'for a in "$@"; do\n'
+        '  if [ "$prev" = "-o" ]; then out="$a"; fi\n'
+        '  prev="$a"\n'
+        '  url="$a"\n'
+        "done\n"
+        'case "$url" in\n'
+        '  *"/clipboard/from-files"*)\n'
+        "    cat > regbody.txt\n"
+        "    printf '77' > \"$out\"\n"
+        "    exit 0\n"
+        "    ;;\n"
+        '  *"/clipboard/bytes/"*)\n'
+        '    if [ -f slow.flag ]; then printf \'hel\' > "$out"; exec sleep 30; fi\n'
+        "    printf 'hello world' > \"$out\"\n"
+        "    exit 0\n"
+        "    ;;\n"
+        '  *"/clipboard/image"*)\n'
+        '    if [ -f slow.flag ]; then printf \'PN\' > "$out"; exec sleep 30; fi\n'
+        "    printf 'PNGDATA!' > \"$out\"\n"
+        "    exit 0\n"
+        "    ;;\n"
+        '  *"/files/"*)\n'
+        "    printf '%s\\n' \"$url\" >> uploads.log\n"
+        "    if [ -f slow.flag ]; then exec sleep 30; fi\n"
+        "    exit 0\n"
+        "    ;;\n"
+        '  *"/clipboard/ack"*)\n'
+        "    cat >/dev/null\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "esac\n"
+        "exit 0\n"
+    )
+
+    _PROBE_OSASCRIPT_STUB = (
+        "#!/bin/sh\n"
+        "cat >/dev/null\n"
+        "cat probe-out.txt\n"
+    )
+
+    _APPLY_OSASCRIPT_STUB = (
+        "#!/bin/sh\n"
+        "script_text=$(cat)\n"
+        "printf '%s\\n---\\n' \"$script_text\" >> scripts.log\n"
+        'case "$script_text" in\n'
+        "  *writeObjects*) printf 'ok\\n' ;;\n"
+        "  *propertyListForType*)\n"
+        "    printf '99\\n'\n"
+        '    for a in "$@"; do\n'
+        "      case \"$a\" in\n"
+        "        -|files|image) ;;\n"
+        "        *) printf '%s\\n' \"$a\" ;;\n"
+        "      esac\n"
+        "    done\n"
+        "    ;;\n"
+        "  *) printf '99\\n' ;;\n"
+        "esac\n"
+        "exit 0\n"
+    )
+
+    _STAT_STUB = (
+        "#!/bin/sh\n"
+        "code='\n"
+        "import os,sys\n"
+        "args=sys.argv[1:]\n"
+        "path=args[2]\n"
+        "st=os.stat(path)\n"
+        "fmt=args[1]\n"
+        'out=fmt.replace("%z",str(st.st_size)).replace("%m",str(int(st.st_mtime))).replace("%i",str(st.st_ino)).replace("%N",path).replace("%d","1")\n'
+        'sys.stdout.write(out+"\\n")\n'
+        "'\n"
+        # Prefer a python that actually runs: on Git-for-Windows
+        # `python3` may resolve to the WindowsApps execution-alias
+        # stub (exits nonzero printing nothing to stdout), while
+        # `python` is the real interpreter. Probe with a trivial
+        # import so a broken alias falls through to the next name.
+        "if command -v python >/dev/null 2>&1 && python -c 'import os,sys' 2>/dev/null; then exec python -c \"$code\" \"$@\"; fi\n"
+        "exec python3 -c \"$code\" \"$@\"\n"
+    )
+
+    _PBPASTE_STUB = "#!/bin/sh\nexit 0\n"
+
+    def _common_globals(self, td: Path, home: Path) -> str:
+        state = _msys_path(td / "state")
+        return (
+            f'PATH="{_msys_path(td / "bin")}:$PATH"\n'
+            f'state_dir="{state}"\n'
+            f'HOME="{_msys_path(home)}"\n'
+            'overlay_state_file="$state_dir/overlay-state.json"\n'
+            'overlay_events_file="$state_dir/overlay-events.jsonl"\n'
+            'overlay_action_file="$state_dir/overlay-action.txt"\n'
+            'guest_files_hash_file="$state_dir/clipboard-guest-files.hash"\n'
+            'guest_files_retry_file="$state_dir/clipboard-guest-files.retry"\n'
+            'guest_files_reject_file="$state_dir/clipboard-guest-files.reject"\n'
+            'guest_counter_file="$state_dir/clipboard-guest-counter"\n'
+            'host_last_id_file="$state_dir/clipboard-host-last-id"\n'
+            'host_cancelled_file="$state_dir/clipboard-host-cancelled"\n'
+            'host_retry_file="$state_dir/clipboard-host-retry"\n'
+            'guest_files_list_file="$state_dir/clipboard-guest-files.list"\n'
+            'file_names_tmp_file="$state_dir/clipboard-file-names.txt"\n'
+            'file_sizes_tmp_file="$state_dir/clipboard-file-sizes.txt"\n'
+            'host_png_tmp_file="$state_dir/clipboard-host.png"\n'
+            'pasteboard_probe_tmp_file="$state_dir/pasteboard-probe.bin"\n'
+            'guest_image_hash_file="$state_dir/clipboard-guest-image.hash"\n'
+            'guest_image_retry_file="$state_dir/clipboard-guest-image.retry"\n'
+            'guest_png_tmp_file="$state_dir/clipboard-guest.png"\n'
+            'osa_out_file="$state_dir/osascript.out"\n'
+            'osa_err_file="$state_dir/osascript.err"\n'
+            'clip_detect_tmp_file="$state_dir/clip-types.txt"\n'
+            'url="http://stub.invalid:9"\n'
+            'token="t"\n'
+            'counter_src="main"\n'
+            'bridge_bg_pid=""\n'
+            'transfer_poll_bytes=0\n'
+            'clip_enabled=1\n'
+            'clip_direction="bidirectional"\n'
+            'clip_sync_text=1\n'
+            'clip_sync_files=1\n'
+            'clip_sync_images=1\n'
+            'lp_status="200"\n'
+            'overlay_last_error=""\n'
+            'overlay_transfer_active=0\n'
+            'overlay_transfer_dir=""\n'
+            'overlay_transfer_kind=""\n'
+            'overlay_transfer_name=""\n'
+            'overlay_transfer_index=0\n'
+            'overlay_transfer_count=0\n'
+            'overlay_transfer_bytes=0\n'
+            'overlay_transfer_total=0\n'
+            'last=""\n'
+            'seen_text=""\n'
+            "is_mounted() { return 1; }\n"
+        )
+
+    def _upload_harness(self, td: Path, home: Path) -> str:
+        names = [
+            "stage_stdin_to_file",
+            "run_osascript_bounded",
+            "run_bounded",
+            "pasteboard_change_probe",
+            "sync_guest_typed",
+            "sync_guest_files",
+            "guest_clip_name_ok",
+            "guest_note_reject",
+            "json_escape",
+            "read_number_file",
+            "bump_counter",
+            "record_retry_after",
+            "retry_backed_off",
+            "clear_retry_record",
+            "guest_upload_allowed",
+            "url_encode_path",
+            "overlay_counter_sum",
+            "overlay_transfer_set",
+            "overlay_transfer_clear",
+            "overlay_take_cancel",
+            "transfer_wait_bg",
+            "overlay_note_event",
+            "overlay_write_state",
+            "bridge_post_file_bg",
+            "bridge_post_stdin_body",
+        ]
+        return self._functions(*names) + self._common_globals(td, home)
+
+    def _download_harness(self, td: Path, home: Path) -> str:
+        names = [
+            "stage_stdin_to_file",
+            "run_osascript_bounded",
+            "run_bounded",
+            "pasteboard_change_probe",
+            "timeout_write_landed",
+            "file_checksum",
+            "pbpaste_safe",
+            "read_number_file",
+            "bump_counter",
+            "note_typed_failure",
+            "record_retry_after",
+            "retry_backed_off",
+            "clear_retry_record",
+            "retry_gate",
+            "host_apply_allowed",
+            "json_escape",
+            "overlay_counter_sum",
+            "overlay_transfer_set",
+            "overlay_transfer_clear",
+            "overlay_take_cancel",
+            "transfer_wait_bg",
+            "overlay_note_event",
+            "overlay_write_state",
+            "bridge_download_bg",
+            "bridge_post_stdin_fast",
+            "post_ack",
+            "prune_old_clipboard_dirs",
+            "apply_typed_from_host",
+        ]
+        harness = self._functions(*names)
+        # The real prune walks $HOME with BSD stat formats; the apply
+        # outcome under test does not depend on it.
+        harness += "prune_old_clipboard_dirs() { :; }\n"
+        harness += self._common_globals(td, home)
+        harness += 'lp_meta_kind="files"\nlp_meta_id="5"\nlp_meta_size=0\n'
+        return harness
+
+    def _counter(self, td: Path, name: str) -> str:
+        path = td / "state" / f"{name}.count.main"
+        if not path.exists():
+            return "0"
+        return path.read_text(encoding="utf-8").strip()
+
+    def _events(self, td: Path) -> list[dict]:
+        path = td / "state" / "overlay-events.jsonl"
+        if not path.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def _uploads(self, td: Path) -> list[str]:
+        path = td / "uploads.log"
+        if not path.exists():
+            return []
+        return [
+            unquote(line.rsplit("/files/", 1)[1])
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def test_guest_upload_cyrillic_name_and_repeat_copy(self) -> None:
+        # O3 regression: a cyrillic name with brackets/spaces used to
+        # fall out of the agent's ASCII-charset filter silently. It now
+        # uploads percent-encoded to the portal and registers verbatim;
+        # the SAME pasteboard content is deduped by changeCount, and a
+        # re-copy (new changeCount) uploads again. The bridge-assigned
+        # id from the response body (77) lands in host_last_id.
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            home = td / "home"
+            (td / "state").mkdir(parents=True)
+            home.mkdir()
+            target = home / "отчёт (1).pdf"
+            target.write_bytes(b"hello")
+            harness = self._upload_harness(td, home)
+            harness += (
+                "printf '42\\n%s\\n' \"$HOME/отчёт (1).pdf\" > probe-out.txt\n"
+                "sync_guest_typed\n"
+                "sync_guest_typed\n"
+                "printf '43\\n%s\\n' \"$HOME/отчёт (1).pdf\" > probe-out.txt\n"
+                "sync_guest_typed\n"
+                'echo "phase=done"\n'
+            )
+            stubs = {
+                "curl": self._CURL_STUB,
+                "osascript": self._PROBE_OSASCRIPT_STUB,
+                "stat": self._STAT_STUB,
+            }
+            result = self._execute_with_stubs(td, stubs, harness)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(
+                self._uploads(td),
+                ["clip-1-отчёт (1).pdf", "clip-2-отчёт (1).pdf"],
+            )
+            self.assertEqual(
+                (td / "regbody.txt").read_text(encoding="utf-8"),
+                "id=2\nname=clip-2-отчёт (1).pdf\n",
+            )
+            self.assertEqual(self._counter(td, "guest_files_uploaded"), "2")
+            self.assertEqual(self._counter(td, "guest_files_failed"), "0")
+            self.assertEqual(
+                (td / "state" / "clipboard-host-last-id").read_text(
+                    encoding="utf-8"
+                ),
+                "77",
+            )
+            stages = [
+                (e["stage"], e["result"])
+                for e in self._events(td)
+                if e["dir"] == "g2h" and e["kind"] == "files"
+            ]
+            self.assertEqual(
+                stages,
+                [
+                    ("started", "ok"),
+                    ("progress", "ok"),
+                    ("done", "ok"),
+                    ("started", "ok"),
+                    ("progress", "ok"),
+                    ("done", "ok"),
+                ],
+            )
+
+    def test_guest_upload_multifile_with_folder(self) -> None:
+        # Multi-file pasteboards upload EVERY file in one registered
+        # payload (not just the first URL); a folder is refused
+        # visibly (is-dir) without blocking the rest of the batch.
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            home = td / "home"
+            (td / "state").mkdir(parents=True)
+            home.mkdir()
+            (home / "a.txt").write_bytes(b"aaa")
+            (home / "b c.txt").write_bytes(b"bbbb")
+            (home / "folder").mkdir()
+            harness = self._upload_harness(td, home)
+            harness += (
+                "printf '7\\n%s\\n%s\\n%s\\n' \"$HOME/a.txt\" "
+                "\"$HOME/folder\" \"$HOME/b c.txt\" > probe-out.txt\n"
+                "sync_guest_typed\n"
+                'echo "phase=done"\n'
+            )
+            stubs = {
+                "curl": self._CURL_STUB,
+                "osascript": self._PROBE_OSASCRIPT_STUB,
+                "stat": self._STAT_STUB,
+            }
+            result = self._execute_with_stubs(td, stubs, harness)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self._uploads(td), ["clip-1-a.txt", "clip-1-b c.txt"])
+            self.assertEqual(
+                (td / "regbody.txt").read_text(encoding="utf-8"),
+                "id=1\nname=clip-1-a.txt\nname=clip-1-b c.txt\n",
+            )
+            self.assertEqual(self._counter(td, "guest_files_uploaded"), "2")
+            self.assertEqual(self._counter(td, "guest_files_failed"), "1")
+            errors = [e["error"] for e in self._events(td)]
+            self.assertIn("is-dir", errors)
+
+    def test_guest_upload_policy_reject_visible_once(self) -> None:
+        # Files policy off: ONE policy-files-off event+counter per
+        # pasteboard copy (not per tick, not silent), and enabling
+        # files afterwards uploads that same copy (sig unstored).
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            home = td / "home"
+            (td / "state").mkdir(parents=True)
+            home.mkdir()
+            (home / "a.txt").write_bytes(b"aaa")
+            harness = self._upload_harness(td, home)
+            harness += (
+                'clip_sync_files=0\n'
+                "printf '7\\n%s\\n' \"$HOME/a.txt\" > probe-out.txt\n"
+                "sync_guest_typed\n"
+                "sync_guest_typed\n"
+                'clip_sync_files=1\n'
+                "sync_guest_typed\n"
+                'echo "phase=done"\n'
+            )
+            stubs = {
+                "curl": self._CURL_STUB,
+                "osascript": self._PROBE_OSASCRIPT_STUB,
+                "stat": self._STAT_STUB,
+            }
+            result = self._execute_with_stubs(td, stubs, harness)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self._uploads(td), ["clip-1-a.txt"])
+            self.assertEqual(self._counter(td, "guest_files_failed"), "1")
+            self.assertEqual(self._counter(td, "guest_files_uploaded"), "1")
+            policy_events = [
+                e for e in self._events(td) if e["error"] == "policy-files-off"
+            ]
+            self.assertEqual(len(policy_events), 1)
+
+    def test_guest_upload_cancel_interrupts(self) -> None:
+        # Cancel during a portal upload kills the curl, stores the
+        # copy's signature (no unprompted resend of the same copy),
+        # bumps guest_files_failed and notes a cancelled event.
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            home = td / "home"
+            (td / "state").mkdir(parents=True)
+            home.mkdir()
+            (home / "big.bin").write_bytes(b"x" * 64)
+            (td / "slow.flag").write_text("", encoding="utf-8")
+            harness = self._upload_harness(td, home)
+            harness += (
+                "printf 'cancel' > \"$overlay_action_file\"\n"
+                "printf '9\\n%s\\n' \"$HOME/big.bin\" > probe-out.txt\n"
+                "sync_guest_typed\n"
+                "sync_guest_typed\n"
+                'echo "phase=done"\n'
+            )
+            stubs = {
+                "curl": self._CURL_STUB,
+                "osascript": self._PROBE_OSASCRIPT_STUB,
+                "stat": self._STAT_STUB,
+            }
+            result = self._execute_with_stubs(td, stubs, harness)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # One attempt only: the second sync deduped by stored sig.
+            self.assertEqual(len(self._uploads(td)), 1)
+            self.assertEqual(self._counter(td, "guest_files_failed"), "1")
+            self.assertEqual(self._counter(td, "guest_files_uploaded"), "0")
+            self.assertFalse((td / "regbody.txt").exists())
+            self.assertFalse((td / "state" / "clipboard-host-last-id").exists())
+            cancelled = [e for e in self._events(td) if e["error"] == "cancelled"]
+            self.assertEqual(len(cancelled), 1)
+            self.assertEqual(cancelled[0]["result"], "failed")
+
+    def test_host_download_progress_and_size_verified_apply(self) -> None:
+        # O2: the .part download is renamed only at the meta size,
+        # then applied; started/progress/done events bracket it.
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            home = td / "home"
+            (td / "state").mkdir(parents=True)
+            home.mkdir()
+            harness = self._download_harness(td, home)
+            harness += (
+                "printf 'report.pdf\\n' > \"$file_names_tmp_file\"\n"
+                "printf '11\\n' > \"$file_sizes_tmp_file\"\n"
+                "apply_typed_from_host\n"
+                'echo "phase=done"\n'
+            )
+            stubs = {
+                "curl": self._CURL_STUB,
+                "osascript": self._APPLY_OSASCRIPT_STUB,
+                "stat": self._STAT_STUB,
+                "pbpaste": self._PBPASTE_STUB,
+            }
+            result = self._execute_with_stubs(td, stubs, harness)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            staged = home / "ReimsClipboard-5" / "report.pdf"
+            self.assertEqual(staged.read_bytes(), b"hello world")
+            self.assertFalse(staged.with_name("report.pdf.part").exists())
+            scripts = (td / "scripts.log").read_text(encoding="utf-8")
+            self.assertIn("writeObjects", scripts)
+            self.assertEqual(self._counter(td, "typed_files_applied"), "1")
+            stages = [
+                e["stage"]
+                for e in self._events(td)
+                if e["dir"] == "h2g" and e["kind"] == "files" and e["result"] == "ok"
+            ]
+            self.assertEqual(stages, ["started", "progress", "done"])
+
+    def test_host_download_size_mismatch_never_applies(self) -> None:
+        # Meta size disagrees with the downloaded bytes: the .part is
+        # discarded, nothing reaches the pasteboard, and the failure
+        # is counted + evented as download-failed.
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            home = td / "home"
+            (td / "state").mkdir(parents=True)
+            home.mkdir()
+            harness = self._download_harness(td, home)
+            harness += (
+                "printf 'report.pdf\\n' > \"$file_names_tmp_file\"\n"
+                "printf '999\\n' > \"$file_sizes_tmp_file\"\n"
+                "apply_typed_from_host\n"
+                'echo "phase=done"\n'
+            )
+            stubs = {
+                "curl": self._CURL_STUB,
+                "osascript": self._APPLY_OSASCRIPT_STUB,
+                "stat": self._STAT_STUB,
+                "pbpaste": self._PBPASTE_STUB,
+            }
+            result = self._execute_with_stubs(td, stubs, harness)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse((home / "ReimsClipboard-5" / "report.pdf").exists())
+            self.assertFalse(
+                (home / "ReimsClipboard-5" / "report.pdf.part").exists()
+            )
+            scripts_path = td / "scripts.log"
+            if scripts_path.exists():
+                self.assertNotIn(
+                    "writeObjects", scripts_path.read_text(encoding="utf-8")
+                )
+            self.assertEqual(self._counter(td, "typed_files_failed"), "1")
+            errors = [e["error"] for e in self._events(td)]
+            self.assertIn("download-failed", errors)
+
+    def test_host_download_cancel_publishes_progress_and_stops(self) -> None:
+        # Cancel mid-download: the poll loop published byte progress
+        # (transfer object in state: 3 of 999 bytes), the curl dies,
+        # nothing is applied, and the payload id is marked cancelled
+        # so later ticks do not silently re-download it.
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            home = td / "home"
+            (td / "state").mkdir(parents=True)
+            home.mkdir()
+            (td / "slow.flag").write_text("", encoding="utf-8")
+            harness = self._download_harness(td, home)
+            harness += (
+                "printf 'report.pdf\\n' > \"$file_names_tmp_file\"\n"
+                "printf '999\\n' > \"$file_sizes_tmp_file\"\n"
+                "( sleep 1; printf 'cancel' > \"$overlay_action_file\" ) &\n"
+                "cancel_writer=$!\n"
+                "apply_typed_from_host\n"
+                'wait "$cancel_writer" 2>/dev/null || true\n'
+                'echo "phase=done"\n'
+            )
+            stubs = {
+                "curl": self._CURL_STUB,
+                "osascript": self._APPLY_OSASCRIPT_STUB,
+                "stat": self._STAT_STUB,
+                "pbpaste": self._PBPASTE_STUB,
+            }
+            result = self._execute_with_stubs(td, stubs, harness)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse((home / "ReimsClipboard-5" / "report.pdf").exists())
+            self.assertFalse(
+                (home / "ReimsClipboard-5" / "report.pdf.part").exists()
+            )
+            self.assertEqual(self._counter(td, "typed_files_failed"), "1")
+            self.assertEqual(
+                (td / "state" / "clipboard-host-cancelled").read_text(
+                    encoding="utf-8"
+                ),
+                "5",
+            )
+            cancelled = [e for e in self._events(td) if e["error"] == "cancelled"]
+            self.assertEqual(len(cancelled), 1)
+            self.assertEqual(cancelled[0]["result"], "failed")
+            state = json.loads(
+                (td / "state" / "overlay-state.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                state["transfer"],
+                {
+                    "dir": "h2g",
+                    "kind": "files",
+                    "name": "report.pdf",
+                    "index": 1,
+                    "count": 1,
+                    "bytes": 3,
+                    "total": 999,
+                },
+            )
 
 
 if __name__ == "__main__":

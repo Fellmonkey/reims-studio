@@ -359,6 +359,10 @@ mod tests {
         assert_eq!(safe_clipboard_name(" .hidden", &mut taken), "hidden-2");
         assert_eq!(safe_clipboard_name("тест.txt", &mut taken), "____.txt");
         assert_eq!(safe_clipboard_name("", &mut taken), "file");
+        // A trailing dot would be stripped by Windows path handling and
+        // fail the bridge predicate; the mapped name drops it too.
+        assert_eq!(safe_clipboard_name("notes.", &mut taken), "notes");
+        assert!(reims_guest_bridge::is_valid_clipboard_name("notes"));
 
         // The dedup suffix respects the 128-byte cap.
         let long = "a".repeat(128);

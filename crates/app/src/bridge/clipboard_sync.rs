@@ -183,14 +183,19 @@ pub(super) fn safe_clipboard_name(raw: &str, taken: &mut Vec<String>) -> String 
         })
         .collect();
     // Edge spaces do not survive the bridge's line-based guest protocols,
-    // and a leading dot must not survive either — but trimming one can
-    // expose the other (" .hidden" -> ".hidden" -> "hidden"), so repeat
-    // until stable.
+    // and edge dots must not survive either (a leading dot makes a
+    // hidden name, a trailing dot is stripped by Windows path handling
+    // and would not round-trip) — but trimming one can expose the
+    // other (" .hidden" -> ".hidden" -> "hidden"), so repeat until
+    // stable.
     loop {
         let before = cleaned.clone();
         cleaned = cleaned.trim_matches(' ').to_owned();
         while cleaned.starts_with('.') {
             cleaned.remove(0);
+        }
+        while cleaned.ends_with('.') {
+            cleaned.pop();
         }
         if cleaned == before {
             break;
@@ -471,6 +476,37 @@ pub(crate) fn confirm_paste_done(
         .map_err(|error| format!("confirming the guest paste failed: {error}"))
 }
 
+/// Resolves `paths` against `cwd` when they are relative, normalizing
+/// `.`/`..` lexically (no symlink resolution, no `\\?\` prefix).
+/// `CF_HDROP` paths must be absolute: Explorer resolves relative ones
+/// against its own working directory, not the launcher's, so a
+/// relative portable root (e.g. `REIMS_PORTABLE_DIR=.`) would stage
+/// files the user then cannot paste. Already-absolute paths pass
+/// through unchanged.
+fn absolutize_paths(paths: &[PathBuf], cwd: &Path) -> Vec<PathBuf> {
+    use std::path::Component;
+
+    paths
+        .iter()
+        .map(|path| {
+            if path.is_absolute() {
+                return path.clone();
+            }
+            let mut normalized = PathBuf::new();
+            for component in cwd.join(path).components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            normalized
+        })
+        .collect()
+}
+
 /// Acknowledges a bridge clipboard payload id (plain-text body).
 fn post_clipboard_ack(agent: &ureq::Agent, port: u16, token: &str, id: u64) {
     let url = format!("http://127.0.0.1:{port}/clipboard/ack");
@@ -573,7 +609,15 @@ pub(crate) fn guest_typed_clipboard(
                 std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
                 paths.push(path);
             }
-            let applied = !paths.is_empty() && reims_platform::write_clipboard_files(&paths);
+            // CF_HDROP needs absolute paths (see `absolutize_paths`):
+            // the staging root can be relative when the portable dir
+            // was configured that way.
+            let absolute_paths = absolutize_paths(
+                &paths,
+                &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            );
+            let applied =
+                !paths.is_empty() && reims_platform::write_clipboard_files(&absolute_paths);
             if applied {
                 post_clipboard_ack(&agent, port, token, id);
             }
@@ -624,7 +668,32 @@ pub(crate) fn guest_typed_clipboard(
 
 #[cfg(test)]
 mod tests {
-    use super::{cleanup_clipboard_guest_at_start, cleanup_stale_payload_dirs};
+    use super::{absolutize_paths, cleanup_clipboard_guest_at_start, cleanup_stale_payload_dirs};
+    use std::path::{Path, PathBuf};
+
+    /// CF_HDROP (and pasting generally) needs absolute staged paths:
+    /// relative ones (a relative portable root) would resolve against
+    /// Explorer's working directory instead of the staging dir.
+    #[test]
+    fn absolutize_paths_resolves_relative_against_cwd() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let relative = PathBuf::from("clipboard-guest")
+            .join("7")
+            .join("..")
+            .join("8")
+            .join("отчёт.pdf");
+        let out = absolutize_paths(std::slice::from_ref(&relative), &cwd);
+        assert!(out[0].is_absolute(), "got {}", out[0].display());
+        assert!(
+            out[0].ends_with(Path::new("clipboard-guest").join("8").join("отчёт.pdf")),
+            "got {}",
+            out[0].display()
+        );
+        // Already-absolute paths pass through untouched.
+        let absolute = cwd.join("already").join("f.txt");
+        let out = absolutize_paths(std::slice::from_ref(&absolute), &cwd);
+        assert_eq!(out, vec![absolute]);
+    }
 
     /// Builds `clipboard-guest/` with payload dirs `ids` (each holding one
     /// file, created in ascending order so mtimes and ids agree on the

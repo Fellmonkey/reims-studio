@@ -40,8 +40,13 @@ use reims_core::contracts::ClipboardPolicy;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-/// Maximum accepted request body for clipboard and file-portal uploads.
-pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum accepted request body for buffered (non-DAV) uploads: the
+/// `/files` portal and the clipboard routes share this one cap with the
+/// clipboard files payload, so a file that fits the clipboard cap can
+/// always travel through the portal (previously the portal stopped at
+/// 64 MiB while clipboard files allowed 128 MiB, silently stranding
+/// files in between).
+pub const MAX_BODY_BYTES: usize = MAX_CLIPBOARD_FILES_BYTES;
 /// Maximum kept length of the guest agent's network report, in characters.
 pub const MAX_NETWORK_REPORT_CHARS: usize = 8192;
 /// Maximum clipboard text payload, in bytes. Larger text is rejected with
@@ -101,25 +106,35 @@ pub(crate) fn is_valid_safe_segment(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// Returns true for a safe clipboard file basename: the safe-segment
-/// charset plus *internal* spaces, 1 to 128
-/// bytes, neither `.` nor `..`, and no leading or trailing space (the
-/// line-based guest protocols trim around names, so an edge space would
-/// not survive the trip). Folder mount ids keep the stricter segment
-/// policy; real file names — `my notes.txt` copied on either side —
-/// keep theirs. `pub` because the launcher re-validates guest-supplied
-/// names with this same predicate before writing them to disk, so the
-/// bridge and host policies cannot drift apart.
+/// Returns true for a safe clipboard file basename: a single path
+/// segment of 1 to 255 bytes (the file-portal segment cap, and the
+/// common filesystem component limit on both sides), neither `.` nor
+/// `..`, with no leading or trailing space and no trailing dot (the
+/// line-based guest protocols and Windows path handling would not
+/// preserve those), and no control characters or separator/reserved
+/// characters (`/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`). Unicode
+/// letters, brackets, `+`, `#` and internal spaces are all welcome —
+/// real guest file names (`отчёт (1).pdf`) must round-trip, so the
+/// name is validated against the characters that are invalid on BOTH
+/// filesystems rather than restricted to an ASCII safe set. `pub`
+/// because the launcher re-validates guest-supplied names with this
+/// same predicate before writing them to disk, so the bridge and host
+/// policies cannot drift apart.
 pub fn is_valid_clipboard_name(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 128
+        && value.len() <= 255
         && value != "."
         && value != ".."
         && !value.starts_with(' ')
         && !value.ends_with(' ')
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b' '))
+        && !value.ends_with('.')
+        && value.chars().all(|character| {
+            !character.is_control()
+                && !matches!(
+                    character,
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+        })
 }
 
 /// One shared folder exposed over WebDAV.
@@ -435,9 +450,8 @@ impl ClipboardPayload {
 
     /// True only for the never-changed initial slot: empty text with
     /// id 0. The invariant making `id == 0` mean "never set" is that
-    /// [`ClipboardState::default`] starts `next_id` at 1, every
-    /// `set_*` assigns through `assign_id` (or, for files, a
-    /// caller-requested id the HTTP layer validates as `> 0`), and
+    /// [`ClipboardState::default`] starts `next_id` at 1 and every
+    /// `set_*` assigns through `assign_id`, and
     /// even a revoke assigns a fresh id — so id 0 can never reappear
     /// once anything has been posted, and a deliberately posted empty
     /// text carries id ≥ 1 and is NOT this slot. Longpoll treats the
@@ -648,23 +662,14 @@ impl ClipboardState {
         id
     }
 
-    /// Sets a files payload. When `requested_id` is present (the guest's own
-    /// pasteboard sequence, via `/clipboard/from-files`) it is used as the
-    /// payload id verbatim and the monotonic counter is advanced past it so
-    /// later server-assigned ids stay greater; otherwise a fresh monotonic
-    /// id is assigned.
-    pub(crate) fn set_files(
-        &mut self,
-        entries: Vec<(String, Vec<u8>)>,
-        requested_id: Option<u64>,
-    ) -> u64 {
-        let id = match requested_id {
-            Some(id) => {
-                self.next_id = self.next_id.max(id.saturating_add(1));
-                id
-            }
-            None => self.assign_id(),
-        };
+    /// Sets a files payload under a fresh monotonic id. The id is
+    /// always server-assigned (including for `/clipboard/from-files`
+    /// guest uploads, whose caller-chosen id line is accepted for wire
+    /// compatibility but ignored): guest-chosen ids lived in the same
+    /// space as the monotonic counter, so a collision made the host
+    /// mistake a fresh payload for an already-applied echo.
+    pub(crate) fn set_files(&mut self, entries: Vec<(String, Vec<u8>)>) -> u64 {
+        let id = self.assign_id();
         self.payload = ClipboardPayload::Files { id, entries };
         let _ = self.changed.send(id);
         id

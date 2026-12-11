@@ -37,6 +37,7 @@
 #   HTTP share sync fallback
 #   Staged paste snapshot, restore and queued typing
 #   Frontmost report and wingeom lifecycle
+#   Overlayd state channel and lifecycle
 #   Main loop: the 1s tick and its ordering contract
 
 set -u
@@ -65,6 +66,10 @@ guest_image_hash_file="${state_dir}/clipboard-guest-image.hash"
 meta_tmp_file="${state_dir}/clipboard-meta.txt"
 lp_headers_file="${state_dir}/clipboard-longpoll.headers"
 file_names_tmp_file="${state_dir}/clipboard-file-names.txt"
+file_sizes_tmp_file="${state_dir}/clipboard-file-sizes.txt"
+guest_files_list_file="${state_dir}/clipboard-guest-files.list"
+guest_files_reject_file="${state_dir}/clipboard-guest-files.reject"
+host_cancelled_file="${state_dir}/clipboard-host-cancelled"
 host_png_tmp_file="${state_dir}/clipboard-host.png"
 guest_png_tmp_file="${state_dir}/clipboard-guest.png"
 input_drain_tmp_file="${state_dir}/input-drain.txt"
@@ -87,6 +92,11 @@ guest_image_retry_file="${state_dir}/clipboard-guest-image.retry"
 wingeom_pid_file="${state_dir}/wingeom.pid"
 wingeom_fifo="${state_dir}/wingeom.fifo"
 wingeom_reader_pid_file="${state_dir}/wingeom-reader.pid"
+overlay_bin="${state_dir}/overlayd"
+overlay_pid_file="${state_dir}/overlayd.pid"
+overlay_state_file="${state_dir}/overlay-state.json"
+overlay_action_file="${state_dir}/overlay-action.txt"
+overlay_events_file="${state_dir}/overlay-events.jsonl"
 
 # Documented globals shared across functions (initialized here so every
 # reader sees a defined value under `set -u`):
@@ -98,6 +108,9 @@ wingeom_reader_pid_file="${state_dir}/wingeom-reader.pid"
 #   clip_has_files    1 when the latest detection saw file URLs
 #   wingeom_pid       recorded pid of the wingeom helper, when known
 #   wingeom_reader_pid recorded pid of the wingeom reader subshell
+#   overlay_pid       recorded pid of the overlayd helper, when known
+#   overlay_last_error last guest-file upload failure tag ("" until the
+#                     first failed guest-to-host file upload)
 #   counter_src       outcome-counter source ("main" in this shell,
 #                     "mount" in the mount-tick subshell, "sync" in the
 #                     background sync worker: see bump_counter)
@@ -141,8 +154,26 @@ lp_since=0
 lp_status=""
 lp_meta_kind=""
 lp_meta_id=""
+lp_meta_size=0
 wingeom_pid=""
 wingeom_reader_pid=""
+overlay_pid=""
+overlay_last_error=""
+# In-flight transfer published in the overlay state snapshot (see
+# overlay_write_state): set while a host-to-guest download or a
+# guest-to-host upload polls its background curl, cleared when the
+# transfer ends. All zero/empty when idle.
+overlay_transfer_active=0
+overlay_transfer_dir=""
+overlay_transfer_kind=""
+overlay_transfer_name=""
+overlay_transfer_index=0
+overlay_transfer_count=0
+overlay_transfer_bytes=0
+overlay_transfer_total=0
+# Pid of the background curl spawned by bridge_download_bg /
+# bridge_post_file_bg, waited on by transfer_wait_bg.
+bridge_bg_pid=""
 
 mkdir -p "$state_dir" || true
 
@@ -449,12 +480,18 @@ pbcopy_safe() {
 # - bridge_download (retry 2): ONLY the .reims-folders fetch and the
 #   dav-manifest fetch — bulk/background work whose callers already run
 #   off the 1s loop, so an in-curl retry stalls nothing interactive.
-# - bridge_download_fast (no retry): the typed downloads in
-#   apply_typed_from_host (clipboard/bytes/*, clipboard/image) and the
-#   /input/drain fetch. These are already fast by design: the
-#   retry/backoff markers (typed applies) or the next tick's refetch
-#   (drain) gate re-attempts, so an in-curl retry would only stall the
-#   loop. The meta read itself moved to bridge_longpoll_meta below.
+# - bridge_download_fast (no retry): only the /input/drain fetch now.
+#   The typed downloads in apply_typed_from_host (clipboard/bytes/*,
+#   clipboard/image) moved to bridge_download_bg so the panel can show
+#   byte progress and cancel mid-download; their retry/backoff markers
+#   still gate re-attempts. The meta read itself moved to
+#   bridge_longpoll_meta below.
+# - bridge_download_bg / bridge_post_file_bg (background, pid in
+#   $bridge_bg_pid): typed downloads and guest file/image uploads,
+#   waited on by transfer_wait_bg in ~250ms polls. Uploads scale the
+#   max-time from the file size (10s up to 2 MiB, else 120s); downloads
+#   always allow 120s. A foreground 3s cap made every large transfer
+#   fail into its 60s retry instead of completing.
 # - bridge_longpoll_meta (no -f, status in $lp_status): the foreground
 #   meta longpoll at the head of every loop iteration; a 200 refreshes
 #   the lp_meta_* snapshot, a 304 keeps it, anything else (incl. the
@@ -495,15 +532,17 @@ bridge_post_paste_signal() {
 
 # Fast variants for per-tick work (no retries, short deadline). The
 # remaining retrying posters are used only by: bridge_post_stdin for
-# the detached network report and the clipboard/from-files registration
-# in sync_guest_files, and bridge_post_paste_signal for the
-# /input/paste signal in inject_text_paste (losing a registration or
-# the paste signal loses the payload itself, unlike the calls below).
-# Everything else is
+# the detached network report, bridge_post_stdin_body for the
+# clipboard/from-files registration in sync_guest_files (it also
+# captures the response body: the bridge-assigned payload id), and
+# bridge_post_paste_signal for the /input/paste signal in
+# inject_text_paste (losing a registration or the paste signal loses
+# the payload itself, unlike the calls below). Everything else is
 # fast: bridge_post_stdin_fast for acks (the applied-id marker is
 # recorded before the ack, so a lost ack is safe), frontmost reports,
-# the wingeom reader, the legacy text POST, and bridge_post_file for
-# the guest file/image uploads (their retry files gate re-attempts).
+# the wingeom reader, and the legacy text POST. Guest file/image
+# uploads run through bridge_post_file_bg (background, size-scaled
+# deadline) so they can publish progress and be cancelled.
 bridge_curl_get_fast() {
   curl -fsS --connect-timeout 2 --max-time 3 \
     -H "Authorization: Bearer ${token}" "$1" 2>/dev/null
@@ -520,10 +559,34 @@ bridge_post_stdin_fast() {
     --data-binary @- "$1" >/dev/null 2>&1
 }
 
-bridge_post_file() {
-  curl -fsS --connect-timeout 2 --max-time 3 \
+# Retrying poster twin that captures the response body into $2 (the
+# clipboard/from-files registration response carries the
+# bridge-assigned payload id; an older bridge answers 204 with an
+# empty body and the caller falls back to its own counter).
+bridge_post_stdin_body() {
+  curl -fsS --connect-timeout 3 --max-time 10 --retry 2 --retry-delay 1 \
     -X POST -H "Authorization: Bearer ${token}" \
-    --data-binary "@$2" "$1" >/dev/null 2>&1
+    --data-binary @- -o "$2" "$1" >/dev/null 2>&1
+}
+
+# Background download: spawns curl writing $2 and records its pid in
+# $bridge_bg_pid for transfer_wait_bg to poll (byte progress via stat
+# of the .part file, cancel via the overlay action file). Callers must
+# invoke bare in the main shell so $! is the curl pid.
+bridge_download_bg() {
+  curl -fsS --connect-timeout 3 --max-time 120 \
+    -H "Authorization: Bearer ${token}" -o "$2" "$1" </dev/null >/dev/null 2>&1 &
+  bridge_bg_pid=$!
+}
+
+# Background file upload: $1 = URL, $2 = local file, $3 = curl
+# --max-time seconds (callers scale it from the file size). Same
+# polling contract as bridge_download_bg.
+bridge_post_file_bg() {
+  curl -fsS --connect-timeout 3 --max-time "$3" \
+    -X POST -H "Authorization: Bearer ${token}" \
+    --data-binary "@$2" "$1" </dev/null >/dev/null 2>&1 &
+  bridge_bg_pid=$!
 }
 
 # Long-transfer DAV variants for the background sync passes (not the 1s
@@ -616,13 +679,35 @@ bridge_longpoll_meta() {
   if [ "$lp_status" = "200" ]; then
     lp_meta_kind=""
     lp_meta_id=""
+    lp_meta_size=0
+    lp_name_count=0
     printf '' > "$file_names_tmp_file" || true
+    printf '' > "$file_sizes_tmp_file" || true
     while IFS='=' read -r lp_key lp_value || [ -n "$lp_key" ]; do
       case "$lp_key" in
         kind) lp_meta_kind="$lp_value" ;;
         id) lp_meta_id="$lp_value" ;;
-        name) printf '%s\n' "$lp_value" >> "$file_names_tmp_file" ;;
-        size) : ;;
+        name)
+          printf '%s\n' "$lp_value" >> "$file_names_tmp_file"
+          # Parallel placeholder, replaced when the size= line that
+          # follows each name= lands (older bridges send none: the
+          # file then reads as all-zero, i.e. unknown totals).
+          printf '0\n' >> "$file_sizes_tmp_file"
+          lp_name_count=$((lp_name_count + 1))
+          ;;
+        size)
+          case "$lp_value" in
+            ''|*[!0-9]*) lp_value=0 ;;
+          esac
+          lp_meta_size="$lp_value"
+          if [ "$lp_name_count" -gt 0 ]; then
+            lp_sizes_tmp="${file_sizes_tmp_file}.tmp-$$"
+            awk -v n="$lp_name_count" 'NR < n' "$file_sizes_tmp_file" \
+              > "$lp_sizes_tmp" 2>/dev/null || true
+            printf '%s\n' "$lp_value" >> "$lp_sizes_tmp"
+            mv "$lp_sizes_tmp" "$file_sizes_tmp_file" 2>/dev/null || true
+          fi
+          ;;
       esac
     done < "$meta_tmp_file"
     # Only a real payload id advances lp_since: id 0 is the bridge's
@@ -660,7 +745,8 @@ report_network() (
   fi
   for counter_name in typed_files_applied typed_files_failed typed_image_applied \
       typed_image_failed input_typed input_failed input_wedged sync_downloaded \
-      sync_uploaded sync_conflicts sync_errors sync_deleted; do
+      sync_uploaded sync_conflicts sync_errors sync_deleted guest_files_uploaded \
+      guest_files_failed; do
     # Sum the legacy numeric file plus every per-source file (see
     # bump_counter): missing or non-numeric parts count as 0.
     counter_value="$(read_number_file "${state_dir}/${counter_name}.count" 0)"
@@ -816,11 +902,23 @@ on run argv
     set pb to current application's NSPasteboard's generalPasteboard()
     set probeOut to pb's changeCount() as text
     if (item 1 of argv) is "files" then
-        set urls to pb's propertyListForType:(current application's NSPasteboardTypeFileURL)
-        if urls is not missing value then
-            repeat with aUrl in urls
-                set probeOut to probeOut & linefeed & ((aUrl's path()) as text)
+        -- Finder copies advertise NSFilenamesPboardType (plain path
+        -- strings). The FileURL property list is bookmark data on
+        -- current macOS: iterating it dies with a count-message
+        -- error, so readObjectsForClasses is the
+        -- fallback for sources that only publish NSURL objects.
+        set names to pb's propertyListForType:(current application's NSFilenamesPboardType)
+        if names is not missing value then
+            repeat with aName in names
+                set probeOut to probeOut & linefeed & (aName as text)
             end repeat
+        else
+            set objs to pb's readObjectsForClasses:({current application's NSURL}) options:(missing value)
+            if objs is not missing value then
+                repeat with anObj in objs
+                    set probeOut to probeOut & linefeed & (anObj's path() as text)
+                end repeat
+            end if
         end if
     else if (item 1 of argv) is "image" then
         set probeData to pb's dataForType:(current application's NSPasteboardTypePNG)
@@ -829,7 +927,7 @@ on run argv
         end if
         set probeLen to 0
         if probeData is not missing value then
-            set probeLen to probeData's length()
+            set probeLen to length of probeData
             if (count of argv) > 1 then
                 probeData's writeToFile:(item 2 of argv) atomically:(true)
             end if
@@ -967,6 +1065,7 @@ apply_typed_from_host() {
               && printf '%s' "$lazy_remote" | pbcopy_safe; then
             last="$lazy_remote"
             seen_text="$lazy_remote"
+            overlay_note_event h2g text "" "${#lazy_remote}" ok "" done
           fi
         fi
         printf '%s' "$meta_id" > "$host_last_id_file" || true
@@ -976,6 +1075,11 @@ apply_typed_from_host() {
     files)
       host_apply_allowed files || return 0
       [ "$meta_id" != "$typed_last_id" ] || return 0
+      # A payload the user cancelled in the overlay is not silently
+      # re-downloaded on a later tick; a new host post (new id) is.
+      if [ "$(cat "$host_cancelled_file" 2>/dev/null || true)" = "$meta_id" ]; then
+        return 0
+      fi
       # Backoff: a failed apply must not re-run every tick for 60s.
       if ! retry_gate "$host_retry_file" "$meta_id"; then
         return 0
@@ -988,25 +1092,107 @@ apply_typed_from_host() {
       download_ok=1
       file_count=0
       dl_name=""
+      # Byte progress + cancel: each file downloads into <name>.part
+      # via a background curl while transfer_wait_bg polls stat and
+      # publishes the overlay transfer section; the .part is renamed
+      # only when the byte count matches the meta size= expectation
+      # (unknown/0 from an older bridge: curl success is enough).
+      total_file_count="$(awk 'END {print NR+0}' "$file_names_tmp_file" 2>/dev/null || true)"
+      case "$total_file_count" in
+        ''|*[!0-9]*) total_file_count=0 ;;
+      esac
+      expected_total_bytes="$(awk '{s+=$1} END {print s+0}' "$file_sizes_tmp_file" 2>/dev/null || true)"
+      case "$expected_total_bytes" in
+        ''|*[!0-9]*) expected_total_bytes=0 ;;
+      esac
+      [ -f "$file_sizes_tmp_file" ] || printf '' > "$file_sizes_tmp_file" 2>/dev/null || true
+      dl_sizes_fd=0
+      if [ -f "$file_sizes_tmp_file" ]; then
+        exec 3< "$file_sizes_tmp_file"
+        dl_sizes_fd=1
+      fi
+      dl_started=0
+      dl_cancelled=0
+      dl_bytes_done=0
+      dl_expected=0
+      dl_actual=0
+      dl_part_path=""
       set --
       while IFS= read -r dl_name || [ -n "$dl_name" ]; do
+        dl_expected=0
+        if [ "$dl_sizes_fd" -eq 1 ]; then
+          IFS= read -r dl_expected <&3 || true
+        fi
+        case "$dl_expected" in
+          ''|*[!0-9]*) dl_expected=0 ;;
+        esac
         case "$dl_name" in
           ''|'.'|'..'|*/*|*\\*) download_ok=0; continue ;;
         esac
         file_count=$((file_count + 1))
         dl_path="${download_dir}/${dl_name}"
-        if ! bridge_download_fast "${url}/clipboard/bytes/${meta_id}/$(url_encode_path "$dl_name")" "$dl_path"; then
+        dl_part_path="${dl_path}.part"
+        rm -f "$dl_part_path" || true
+        if [ "$dl_started" -eq 0 ]; then
+          dl_started=1
+          overlay_note_event h2g files "$dl_name" "$expected_total_bytes" ok "" started
+        fi
+        overlay_transfer_set h2g files "$dl_name" "$file_count" "$total_file_count" 0 "$dl_expected"
+        bridge_download_bg "${url}/clipboard/bytes/${meta_id}/$(url_encode_path "$dl_name")" "$dl_part_path"
+        transfer_wait_bg "$dl_part_path"
+        tw_rc=$?
+        if [ "$tw_rc" -eq 2 ]; then
+          dl_cancelled=1
+          rm -f "$dl_part_path" || true
+          break
+        fi
+        if [ "$tw_rc" -ne 0 ]; then
+          download_ok=0
+          rm -f "$dl_part_path" || true
+          continue
+        fi
+        dl_actual="$(stat -f %z "$dl_part_path" 2>/dev/null || true)"
+        case "$dl_actual" in
+          ''|*[!0-9]*) dl_actual=0 ;;
+        esac
+        if [ "$dl_expected" -gt 0 ] && [ "$dl_actual" != "$dl_expected" ]; then
+          download_ok=0
+          rm -f "$dl_part_path" || true
+          continue
+        fi
+        if ! mv "$dl_part_path" "$dl_path"; then
           download_ok=0
           continue
         fi
+        dl_bytes_done=$((dl_bytes_done + dl_actual))
         set -- "$@" "$dl_path"
+        overlay_note_event h2g files "$dl_name" "$dl_actual" ok "" progress
       done < "$file_names_tmp_file"
+      if [ "$dl_sizes_fd" -eq 1 ]; then
+        exec 3<&- || true
+      fi
+      overlay_transfer_clear
+      if [ "$dl_cancelled" -eq 1 ]; then
+        # User cancelled: nothing from this payload reaches the
+        # pasteboard; the cancelled-id marker keeps later ticks from
+        # re-downloading it until the host posts a new id (the 60s
+        # retry gate above stays intact for genuine failures).
+        printf '%s' "$meta_id" > "$host_cancelled_file" || true
+        note_typed_failure typed_files_failed "$meta_id"
+        overlay_last_error="cancelled"
+        overlay_note_event h2g files "$dl_name" "$transfer_poll_bytes" failed cancelled done
+        return 0
+      fi
       if [ "$download_ok" -eq 1 ] && [ "$file_count" -gt 0 ]; then
         # AppleScript's `set clipboard to POSIX file` is rejected on current
         # macOS (-10006); publishing file URLs through AppKit works. Paths
         # travel as argv (never interpolated), the heredoc stays a plain
         # command (heredoc parsing inside conditions can misfeed the
         # interpreter under /bin/sh), and the write result is checked.
+        # Applying phase: keep the panel honest while the bounded
+        # probe+write below run (download bytes are complete here).
+        overlay_transfer_set h2g files "$(head -n 1 "$file_names_tmp_file" 2>/dev/null || true)" "$file_count" "$total_file_count" "$dl_bytes_done" "$expected_total_bytes"
+        overlay_write_state || true
         # Capture the changeCount before applying so a timeout-after-write
         # (rc 124 below) can be probed instead of counted as a failure.
         pb_probe_before="$(pasteboard_change_probe files "$@")"
@@ -1040,6 +1226,7 @@ APPLESCRIPT
             typed_applied=1
           fi
         fi
+        overlay_transfer_clear
         if [ "$typed_applied" -eq 1 ]; then
           # Record before the ack: an ack failure must never re-apply this
           # payload and clobber copies the user made meanwhile.
@@ -1051,27 +1238,74 @@ APPLESCRIPT
           prune_old_clipboard_dirs "$download_dir"
           if post_ack "$meta_id"; then
             bump_counter typed_files_applied
+            overlay_note_event h2g files "$(head -n 1 "$file_names_tmp_file" 2>/dev/null || true)" "$dl_bytes_done" ok "" done
           fi
           last="$(pbpaste_safe)"
           seen_text="$last"
         else
           note_typed_failure typed_files_failed "$meta_id"
+          overlay_note_event h2g files "$(head -n 1 "$file_names_tmp_file" 2>/dev/null || true)" "$dl_bytes_done" failed apply-failed done
         fi
       elif [ "$file_count" -gt 0 ]; then
         note_typed_failure typed_files_failed "$meta_id"
+        overlay_note_event h2g files "$(head -n 1 "$file_names_tmp_file" 2>/dev/null || true)" "$dl_bytes_done" failed download-failed done
       fi
       return 0
       ;;
     image)
       host_apply_allowed image || return 0
       [ "$meta_id" != "$typed_last_id" ] || return 0
+      # User-cancelled payload: skip until the host posts a new id
+      # (same marker as the files branch).
+      if [ "$(cat "$host_cancelled_file" 2>/dev/null || true)" = "$meta_id" ]; then
+        return 0
+      fi
       if ! retry_gate "$host_retry_file" "$meta_id"; then
         return 0
       fi
-      if ! bridge_download_fast "${url}/clipboard/image" "$host_png_tmp_file"; then
+      # Background download into a .part with the same progress/cancel
+      # polling as files; renamed only at the meta size= byte count.
+      img_part_file="${host_png_tmp_file}.part"
+      rm -f "$img_part_file" || true
+      overlay_transfer_set h2g image image 1 1 0 "$lp_meta_size"
+      overlay_note_event h2g image image "$lp_meta_size" ok "" started
+      bridge_download_bg "${url}/clipboard/image" "$img_part_file"
+      transfer_wait_bg "$img_part_file"
+      tw_rc=$?
+      overlay_transfer_clear
+      if [ "$tw_rc" -eq 2 ]; then
+        rm -f "$img_part_file" || true
+        printf '%s' "$meta_id" > "$host_cancelled_file" || true
         note_typed_failure typed_image_failed "$meta_id"
+        overlay_last_error="cancelled"
+        overlay_note_event h2g image image "$transfer_poll_bytes" failed cancelled done
         return 0
       fi
+      if [ "$tw_rc" -ne 0 ]; then
+        rm -f "$img_part_file" || true
+        note_typed_failure typed_image_failed "$meta_id"
+        overlay_note_event h2g image image 0 failed download-failed done
+        return 0
+      fi
+      img_actual_bytes="$(stat -f %z "$img_part_file" 2>/dev/null || true)"
+      case "$img_actual_bytes" in
+        ''|*[!0-9]*) img_actual_bytes=0 ;;
+      esac
+      case "$lp_meta_size" in
+        ''|*[!0-9]*) lp_meta_size=0 ;;
+      esac
+      if [ "$lp_meta_size" -gt 0 ] && [ "$img_actual_bytes" != "$lp_meta_size" ]; then
+        rm -f "$img_part_file" || true
+        note_typed_failure typed_image_failed "$meta_id"
+        overlay_note_event h2g image image "$img_actual_bytes" failed download-failed done
+        return 0
+      fi
+      if ! mv "$img_part_file" "$host_png_tmp_file"; then
+        note_typed_failure typed_image_failed "$meta_id"
+        overlay_note_event h2g image image "$img_actual_bytes" failed download-failed done
+        return 0
+      fi
+      overlay_note_event h2g image image "$img_actual_bytes" ok "" progress
       # Own echo: bytes identical to the last guest upload are our own
       # payload coming back — ack and record the id, never re-apply.
       host_png_sum="$(file_checksum "$host_png_tmp_file")"
@@ -1131,11 +1365,14 @@ APPLESCRIPT
         fi
         if post_ack "$meta_id"; then
           bump_counter typed_image_applied
+          h2g_image_bytes="$(stat -f %z "$host_png_tmp_file" 2>/dev/null || true)"
+          overlay_note_event h2g image image "$h2g_image_bytes" ok "" done
         fi
         last="$(pbpaste_safe)"
         seen_text="$last"
       else
         note_typed_failure typed_image_failed "$meta_id"
+        overlay_note_event h2g image image 0 failed apply-failed done
       fi
       return 0
       ;;
@@ -1145,69 +1382,273 @@ APPLESCRIPT
   esac
 }
 
-# Uploads the single file at $1 (when it changed since the last tick) to
-# the bridge file portal and registers it, with the next guest-chosen
-# sequence id, as a files clipboard payload.
-sync_guest_files() {
-  # $1 = guest file path (explicit: reading a caller's global would die
-  # under `set -u` the first time a new call site forgets to set it).
-  guest_file_path="$1"
-  guest_file_sig=""
-  if [ -f "$guest_file_path" ]; then
-    guest_file_size="$(stat -f %z "$guest_file_path" 2>/dev/null || true)"
-    guest_file_mtime="$(stat -f %m "$guest_file_path" 2>/dev/null || true)"
-    guest_file_sig="$(printf '%s|%s|%s' "$guest_file_path" "$guest_file_size" \
-      "$guest_file_mtime" | cksum 2>/dev/null || true)"
-  else
-    guest_file_sig="missing|${guest_file_path}"
-  fi
-  stored_file_sig="$(cat "$guest_files_hash_file" 2>/dev/null || true)"
-  if [ "$guest_file_sig" = "$stored_file_sig" ]; then
-    return 0
-  fi
-  if [ ! -f "$guest_file_path" ]; then
-    printf '%s' "$guest_file_sig" > "$guest_files_hash_file" || true
-    return 0
-  fi
-  guest_base_name="${guest_file_path##*/}"
-  # Internal spaces are fine (real file names have them); edge spaces are
-  # not — the bridge clipboard-name policy rejects them because the
-  # line-based clipboard protocols trim around names.
-  case "$guest_base_name" in
-    ''|'.'|'..'|' '*|*' '|*[!A-Za-z0-9._\ -]*) return 0 ;;
+# True when $1 (a file basename) may register under upload prefix $2:
+# the bridge clipboard-name policy mirrored agent-side so a name that
+# could never register is refused VISIBLY (bad-name event) instead of
+# silently dropped like the old ASCII-charset filter did. Unicode,
+# brackets and internal spaces pass (url_encode_path percent-encodes
+# them byte-wise for the portal); separators, Windows-invalid
+# characters, controls, edge spaces/dots and an over-long
+# prefix+basename (>255 bytes, the portal segment cap) do not.
+guest_clip_name_ok() {
+  case "$1" in
+    ''|'.'|'..'|' '*|*' ') return 1 ;;
   esac
-  if retry_backed_off "$guest_files_retry_file" "$guest_file_sig"; then
+  case "$1" in
+    *'.') return 1 ;;
+  esac
+  gcn_len="$(printf '%s%s' "$2" "$1" | wc -c | tr -d ' ')"
+  case "$gcn_len" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$gcn_len" -le 255 ] || return 1
+  printf '%s' "$1" | perl -ne 'exit 1 if m{[/\\:*?"<>|\x00-\x1f\x7f]}' 2>/dev/null
+}
+
+# Records one failed/rejected guest-to-host file: failed counter +
+# last-error tag + ring event with the short reason code.
+guest_note_reject() {
+  bump_counter guest_files_failed
+  overlay_last_error="$3"
+  overlay_note_event g2h files "$1" "$2" failed "$3" done
+}
+
+# Uploads every file on the guest pasteboard to the bridge file
+# portal and registers them as ONE files payload. $1 = pasteboard
+# changeCount at detection: the dedup signature covers cc + each
+# path|size|mtime, so re-copying the same unchanged file (new cc)
+# uploads again instead of reading as "already sent". Files already
+# staged under ~/ReimsClipboard-* (our own host-applied payloads) are
+# never re-uploaded.
+sync_guest_files() {
+  gu_cc="$1"
+  case "$gu_cc" in
+    ''|*[!0-9]*) gu_cc=0 ;;
+  esac
+  gu_work_file="${state_dir}/clipboard-guest-files.work"
+  gu_work2_file="${state_dir}/clipboard-guest-files.work2"
+  gu_reg_resp_file="${state_dir}/clipboard-guest-files.regresp"
+  # Bridge clipboard files cap (MAX_CLIPBOARD_FILES_BYTES), mirrored so
+  # an over-cap batch is refused visibly BEFORE the first upload.
+  gu_max_total_bytes=134217728
+  gu_count="$(awk 'END {print NR+0}' "$guest_files_list_file" 2>/dev/null || true)"
+  case "$gu_count" in
+    ''|*[!0-9]*) gu_count=0 ;;
+  esac
+  # Pass 1: signature + per-file status work file ("path|size|status",
+  # parsed back from the right so paths containing '|' survive).
+  gu_sig_input="cc=${gu_cc}"
+  gu_total_size=0
+  gu_first_name=""
+  gu_all_echo=1
+  printf '' > "$gu_work_file" || true
+  while IFS= read -r gu_path || [ -n "$gu_path" ]; do
+    [ -n "$gu_path" ] || continue
+    case "$gu_path" in
+      "$HOME"/ReimsClipboard-*/*) ;;
+      *)
+        gu_all_echo=0
+        if [ -z "$gu_first_name" ]; then
+          gu_first_name="${gu_path##*/}"
+        fi
+        ;;
+    esac
+    if [ -f "$gu_path" ]; then
+      gu_size="$(stat -f %z "$gu_path" 2>/dev/null || true)"
+      gu_mtime="$(stat -f %m "$gu_path" 2>/dev/null || true)"
+      case "$gu_size" in
+        ''|*[!0-9]*) gu_size=0 ;;
+      esac
+      gu_sig_input="${gu_sig_input}
+${gu_path}|${gu_size}|${gu_mtime}"
+      printf '%s|%s|ok\n' "$gu_path" "$gu_size" >> "$gu_work_file"
+      gu_total_size=$((gu_total_size + gu_size))
+    elif [ -d "$gu_path" ]; then
+      gu_sig_input="${gu_sig_input}
+${gu_path}|dir"
+      printf '%s|0|dir\n' "$gu_path" >> "$gu_work_file"
+    else
+      gu_sig_input="${gu_sig_input}
+${gu_path}|missing"
+      printf '%s|0|missing\n' "$gu_path" >> "$gu_work_file"
+    fi
+  done < "$guest_files_list_file"
+  gu_sig="$(printf '%s' "$gu_sig_input" | cksum 2>/dev/null || true)"
+  [ -n "$gu_sig" ] || gu_sig="cc${gu_cc}"
+  stored_file_sig="$(cat "$guest_files_hash_file" 2>/dev/null || true)"
+  if [ "$gu_sig" = "$stored_file_sig" ]; then
+    rm -f "$gu_work_file" "$gu_work2_file" 2>/dev/null || true
     return 0
   fi
-  # Policy gate after detection, before any upload: a forbidden kind
-  # leaves every marker untouched so re-enabling uploads next tick.
-  guest_upload_allowed files || return 0
+  if [ "$gu_all_echo" -eq 1 ]; then
+    # Only our own staged payloads: handled, never uploaded.
+    printf '%s' "$gu_sig" > "$guest_files_hash_file" || true
+    rm -f "$gu_work_file" "$gu_work2_file" 2>/dev/null || true
+    return 0
+  fi
+  if [ "$gu_count" -gt 64 ]; then
+    printf '%s' "$gu_sig" > "$guest_files_hash_file" || true
+    guest_note_reject "$gu_first_name" "$gu_total_size" too-many-files
+    rm -f "$gu_work_file" "$gu_work2_file" 2>/dev/null || true
+    return 0
+  fi
+  # Policy gate: refusing silently hid hypothesis "files off"; refuse
+  # ONCE per pasteboard copy (reject marker), leaving the sig unstored
+  # so enabling files uploads this same copy on a later tick.
+  if ! guest_upload_allowed files; then
+    stored_reject="$(cat "$guest_files_reject_file" 2>/dev/null || true)"
+    if [ "$stored_reject" != "${gu_sig}|policy-files-off" ]; then
+      printf '%s|policy-files-off' "$gu_sig" > "$guest_files_reject_file" || true
+      guest_note_reject "$gu_first_name" "$gu_total_size" policy-files-off
+    fi
+    rm -f "$gu_work_file" "$gu_work2_file" 2>/dev/null || true
+    return 0
+  fi
+  if retry_backed_off "$guest_files_retry_file" "$gu_sig"; then
+    rm -f "$gu_work_file" "$gu_work2_file" 2>/dev/null || true
+    return 0
+  fi
   guest_counter="$(read_number_file "$guest_counter_file" 0)"
   guest_counter_next=$((guest_counter + 1))
   guest_upload_prefix="clip-${guest_counter_next}-"
-  # The registered name must fit the host's 128-byte clipboard-name budget,
-  # prefix included — reject basenames that could never register instead
-  # of retrying them forever.
-  guest_name_budget=$((128 - ${#guest_upload_prefix}))
-  if [ "${#guest_base_name}" -gt "$guest_name_budget" ]; then
+  # Pass 2: classify. Permanent per-file problems (folder, missing,
+  # unregistrable name) are refused visibly for just that file; the
+  # rest of the batch still uploads.
+  gu_upload_count=0
+  gu_upload_bytes=0
+  gu_first_upload_base=""
+  gu_used_names=""
+  printf '' > "$gu_work2_file" || true
+  while IFS= read -r gu_line || [ -n "$gu_line" ]; do
+    [ -n "$gu_line" ] || continue
+    gu_status="${gu_line##*|}"
+    gu_rest="${gu_line%|*}"
+    gu_size="${gu_rest##*|}"
+    gu_path="${gu_rest%|*}"
+    case "$gu_path" in
+      "$HOME"/ReimsClipboard-*/*) continue ;;
+    esac
+    gu_base="${gu_path##*/}"
+    if [ "$gu_status" = "dir" ]; then
+      guest_note_reject "$gu_base" 0 is-dir
+      continue
+    fi
+    if [ "$gu_status" = "missing" ]; then
+      guest_note_reject "$gu_base" 0 missing
+      continue
+    fi
+    if ! guest_clip_name_ok "$gu_base" "$guest_upload_prefix"; then
+      guest_note_reject "$gu_base" "$gu_size" bad-name
+      continue
+    fi
+    gu_upload_name="${guest_upload_prefix}${gu_base}"
+    gu_suffix=2
+    while printf '%s\n' "$gu_used_names" | grep -qxF "$gu_upload_name" 2>/dev/null; do
+      gu_upload_name="${guest_upload_prefix}${gu_base}-${gu_suffix}"
+      gu_suffix=$((gu_suffix + 1))
+    done
+    gu_name_len="$(printf '%s' "$gu_upload_name" | wc -c | tr -d ' ')"
+    case "$gu_name_len" in
+      ''|*[!0-9]*) gu_name_len=0 ;;
+    esac
+    if [ "$gu_name_len" -gt 255 ]; then
+      guest_note_reject "$gu_base" "$gu_size" bad-name
+      continue
+    fi
+    gu_used_names="${gu_used_names}
+${gu_upload_name}"
+    printf '%s|%s|%s|%s\n' "$gu_path" "$gu_size" "$gu_base" "$gu_upload_name" >> "$gu_work2_file"
+    gu_upload_count=$((gu_upload_count + 1))
+    gu_upload_bytes=$((gu_upload_bytes + gu_size))
+    if [ -z "$gu_first_upload_base" ]; then
+      gu_first_upload_base="$gu_base"
+    fi
+  done < "$gu_work_file"
+  if [ "$gu_upload_count" -eq 0 ]; then
+    # Everything was permanently refused above (or echoed): this copy
+    # is handled; a re-copy (new cc) re-evaluates.
+    printf '%s' "$gu_sig" > "$guest_files_hash_file" || true
+    rm -f "$gu_work_file" "$gu_work2_file" 2>/dev/null || true
     return 0
   fi
-  guest_upload_name="${guest_upload_prefix}${guest_base_name}"
-  if ! bridge_post_file "${url}/files/$(url_encode_path "$guest_upload_name")" "$guest_file_path"; then
-    record_retry_after "$guest_files_retry_file" "$guest_file_sig"
+  if [ "$gu_upload_bytes" -gt "$gu_max_total_bytes" ]; then
+    guest_note_reject "$gu_first_upload_base" "$gu_upload_bytes" too-large
+    printf '%s' "$gu_sig" > "$guest_files_hash_file" || true
+    rm -f "$gu_work_file" "$gu_work2_file" 2>/dev/null || true
     return 0
   fi
-  if ! printf 'id=%s\nname=%s\n' "$guest_counter_next" "$guest_upload_name" | \
-      bridge_post_stdin "${url}/clipboard/from-files"; then
-    record_retry_after "$guest_files_retry_file" "$guest_file_sig"
+  overlay_note_event g2h files "$gu_first_upload_base" "$gu_upload_bytes" ok "" started
+  gu_index=0
+  while IFS= read -r gu_line || [ -n "$gu_line" ]; do
+    [ -n "$gu_line" ] || continue
+    gu_upload_name="${gu_line##*|}"
+    gu_rest="${gu_line%|*}"
+    gu_base="${gu_rest##*|}"
+    gu_rest="${gu_rest%|*}"
+    gu_size="${gu_rest##*|}"
+    gu_path="${gu_rest%|*}"
+    gu_index=$((gu_index + 1))
+    overlay_transfer_set g2h files "$gu_base" "$gu_index" "$gu_upload_count" 0 "$gu_size"
+    gu_max_time=120
+    if [ "$gu_size" -le 2097152 ]; then
+      gu_max_time=10
+    fi
+    bridge_post_file_bg "${url}/files/$(url_encode_path "$gu_upload_name")" "$gu_path" "$gu_max_time"
+    transfer_wait_bg ""
+    tw_rc=$?
+    if [ "$tw_rc" -eq 2 ]; then
+      overlay_transfer_clear
+      # Cancelled copy: store its signature so the same pasteboard
+      # content is not resent unprompted; a re-copy (new cc) sends.
+      printf '%s' "$gu_sig" > "$guest_files_hash_file" || true
+      guest_note_reject "$gu_base" "$gu_size" cancelled
+      rm -f "$gu_work_file" "$gu_work2_file" 2>/dev/null || true
+      return 0
+    fi
+    if [ "$tw_rc" -ne 0 ]; then
+      overlay_transfer_clear
+      record_retry_after "$guest_files_retry_file" "$gu_sig"
+      guest_note_reject "$gu_base" "$gu_size" upload-failed
+      rm -f "$gu_work_file" "$gu_work2_file" 2>/dev/null || true
+      return 0
+    fi
+    overlay_note_event g2h files "$gu_base" "$gu_size" ok "" progress
+  done < "$gu_work2_file"
+  overlay_transfer_clear
+  # Register once for the whole batch. The id= line keeps the request
+  # shape older bridges expect; the bridge assigns the real id and
+  # returns it in the body (fallback: our counter for an older bridge).
+  { printf 'id=%s\n' "$guest_counter_next"
+    while IFS= read -r gu_line || [ -n "$gu_line" ]; do
+      printf 'name=%s\n' "${gu_line##*|}"
+    done < "$gu_work2_file"
+  } | bridge_post_stdin_body "${url}/clipboard/from-files" "$gu_reg_resp_file"
+  gu_reg_rc=$?
+  if [ "$gu_reg_rc" -ne 0 ]; then
+    record_retry_after "$guest_files_retry_file" "$gu_sig"
+    guest_note_reject "$gu_first_upload_base" "$gu_upload_bytes" register-failed
+    rm -f "$gu_work_file" "$gu_work2_file" 2>/dev/null || true
     return 0
   fi
-  clear_retry_record "$guest_files_retry_file" "$guest_file_sig"
+  gu_server_id="$(cat "$gu_reg_resp_file" 2>/dev/null | tr -dc '0-9' || true)"
+  gu_server_id="$(printf '%s' "$gu_server_id" | cut -c 1-20)"
+  case "$gu_server_id" in
+    ''|*[!0-9]*) gu_server_id="$guest_counter_next" ;;
+  esac
+  clear_retry_record "$guest_files_retry_file" "$gu_sig"
   printf '%s' "$guest_counter_next" > "$guest_counter_file" || true
-  # This payload originated here; record it as already applied so the
-  # host-to-guest step does not download the same files back.
-  printf '%s' "$guest_counter_next" > "$host_last_id_file" || true
-  printf '%s' "$guest_file_sig" > "$guest_files_hash_file" || true
+  # This payload originated here; record the bridge-assigned id as
+  # already applied so the host-to-guest step does not download the
+  # same files back.
+  printf '%s' "$gu_server_id" > "$host_last_id_file" || true
+  printf '%s' "$gu_sig" > "$guest_files_hash_file" || true
+  gu_bumped=0
+  while [ "$gu_bumped" -lt "$gu_upload_count" ]; do
+    bump_counter guest_files_uploaded
+    gu_bumped=$((gu_bumped + 1))
+  done
+  overlay_note_event g2h files "$gu_first_upload_base" "$gu_upload_bytes" ok "" done
+  rm -f "$gu_work_file" "$gu_work2_file" 2>/dev/null || true
   return 0
 }
 
@@ -1268,11 +1709,25 @@ APPLESCRIPT
   if retry_backed_off "$guest_image_retry_file" "$guest_image_sig"; then
     return 0
   fi
-  if bridge_post_file "${url}/clipboard/image" "$guest_png_tmp_file"; then
+  overlay_transfer_set g2h image image 1 1 0 "$guest_image_size"
+  bridge_post_file_bg "${url}/clipboard/image" "$guest_png_tmp_file" 120
+  transfer_wait_bg ""
+  tw_rc=$?
+  overlay_transfer_clear
+  if [ "$tw_rc" -eq 2 ]; then
+    # Cancelled: remember this capture so it is not resent unprompted;
+    # a different image (different checksum) uploads normally.
+    printf '%s' "$guest_image_sig" > "$guest_image_hash_file" || true
+    overlay_last_error="cancelled"
+    overlay_note_event g2h image image "$guest_image_size" failed cancelled done
+  elif [ "$tw_rc" -eq 0 ]; then
     printf '%s' "$guest_image_sig" > "$guest_image_hash_file" || true
     clear_retry_record "$guest_image_retry_file" "$guest_image_sig"
+    overlay_note_event g2h image image "$guest_image_size" ok "" done
   else
     record_retry_after "$guest_image_retry_file" "$guest_image_sig"
+    overlay_last_error="upload-failed"
+    overlay_note_event g2h image image "$guest_image_size" failed upload-failed done
   fi
   return 0
 }
@@ -1280,7 +1735,8 @@ APPLESCRIPT
 # Guest-to-host typed sync, best effort and fully guarded: a file
 # pasteboard wins over an image pasteboard, anything else is left to the
 # legacy text loop. Files downloaded by apply_typed_from_host live under
-# ~/ReimsClipboard-<id>/ and are never re-uploaded.
+# ~/ReimsClipboard-<id>/ and are never re-uploaded (filtered inside
+# sync_guest_files).
 sync_guest_typed() {
   guest_file_path=""
   clip_has_files=0
@@ -1289,30 +1745,19 @@ sync_guest_typed() {
   if ! guest_upload_allowed files && ! guest_upload_allowed image; then
     return 0
   fi
-  # Detection via the pasteboard's file-URL list: the AppleScript
-  # clipboard command, the `types` property and pbpaste all come back
-  # empty from this launchd context, while direct pasteboard reads
-  # (dataForType / propertyListForType) work — the image capture path
-  # proves it. One file per tick by design, de-duped by signature. The
-  # first URL's NSURL path is already a decoded POSIX path, so no
-  # percent-decoding or list splitting happens shell-side (a name like
-  # "a, b.txt" must survive intact).
-  run_osascript_bounded 5 "$clip_detect_tmp_file" "$osa_err_file" <<'APPLESCRIPT'
-use framework "AppKit"
-set pb to current application's NSPasteboard's generalPasteboard()
-set urls to pb's propertyListForType:(current application's NSPasteboardTypeFileURL)
-if urls is missing value then
-    return ""
-end if
-if (count of urls) is 0 then
-    return ""
-end if
-return ((item 1 of urls)'s path()) as text
-APPLESCRIPT
+  # Detection via pasteboard_change_probe: line 1 is the pasteboard
+  # changeCount, lines 2.. are ALL file-URL paths (a multi-file copy
+  # uploads every file, not just the first). Each NSURL path is already
+  # a decoded POSIX path, so no percent-decoding happens shell-side (a
+  # name like "a, b.txt" or "отчёт.pdf" survives intact; only a literal
+  # newline in a path would split lines, as everywhere in this relay).
+  guest_probe_out="$(pasteboard_change_probe files)"
   detect_rc=$?
-  guest_file_path=""
-  if [ "$detect_rc" -eq 0 ]; then
-    guest_file_path="$(cat "$clip_detect_tmp_file" 2>/dev/null || true)"
+  guest_change_count=""
+  printf '' > "$guest_files_list_file" || true
+  if [ "$detect_rc" -eq 0 ] && [ -n "$guest_probe_out" ]; then
+    guest_change_count="$(printf '%s' "$guest_probe_out" | head -n 1)"
+    printf '%s\n' "$guest_probe_out" | tail -n +2 > "$guest_files_list_file" 2>/dev/null || true
   fi
   if [ "$detect_rc" -ne 0 ]; then
     # Detection failed this tick (timeout 124 or any other error): the
@@ -1322,14 +1767,12 @@ APPLESCRIPT
     clip_has_files=1
     return 0
   fi
+  guest_file_path="$(head -n 1 "$guest_files_list_file" 2>/dev/null || true)"
   if [ -n "$guest_file_path" ]; then
     clip_has_files=1
   fi
   if [ -n "$guest_file_path" ]; then
-    case "$guest_file_path" in
-      "$HOME"/ReimsClipboard-*/*) return 0 ;;
-    esac
-    sync_guest_files "$guest_file_path" || true
+    sync_guest_files "$guest_change_count" || true
     return 0
   fi
   sync_guest_image || true
@@ -3285,6 +3728,336 @@ maybe_start_wingeom() {
   printf '%s' "$wingeom_reader_pid" > "$wingeom_reader_pid_file" 2>/dev/null || true
 }
 
+# --- Overlayd state channel and lifecycle ------------------------------------
+
+# Channel agent -> overlayd: this section publishes one JSON snapshot
+# (overlay-state.json, schema v1 below) atomically (temp + mv in the
+# 077 state dir) on every tick, heartbeat included, so the resident
+# helper never has to guess whether the agent is alive. The helper
+# polls the file every 250 ms and renders the last events, the cached
+# clipboard policy and the outcome counters. A torn write is
+# impossible by construction: readers only ever see the complete old
+# or complete new file. Channel helper -> agent: overlay-action.txt
+# holds one action token ("cancel" during a transfer); the agent
+# consumes it in transfer_wait_bg while a transfer runs
+# (overlay_take_cancel) or once per tick otherwise
+# (overlay_consume_action). Open-share and dismiss are helper-local
+# and never reach the agent. During a transfer the snapshot also
+# carries the "transfer" object (current file, byte progress, totals)
+# refreshed by the polling loop in transfer_wait_bg.
+#
+# Schema v1 (single line, names escaped via json_escape):
+#   {"v":1,"ts":<epoch>,"agent_pid":<pid>,"lp_status":"<http code>",
+#    "clip_enabled":0|1,"clip_direction":"...","clip_text":0|1,
+#    "clip_files":0|1,"clip_images":0|1,"share_mounted":0|1,
+#    "last_error":"<tag>","counters":{"guest_files_uploaded":N,
+#    "guest_files_failed":N,"typed_files_applied":N,
+#    "typed_files_failed":N,"typed_image_applied":N,
+#    "typed_image_failed":N},"transfer":<transfer|null>,
+#    "events":[<event>, ...]}
+# transfer (null when idle) is the in-flight download/upload:
+#   {"dir":"h2g"|"g2h","kind":"...","name":"...","index":N,
+#    "count":N,"bytes":N,"total":N}
+# Each event is one overlay-events.jsonl line:
+#   {"ts":N,"dir":"h2g"|"g2h","kind":"text"|"files"|"image",
+#    "name":"...","bytes":N,"result":"ok"|"failed","error":"<tag>",
+#    "stage":"started"|"progress"|"done"}
+# The state snapshot embeds the last five events; the ring file keeps
+# the last thirty lines (see overlay_note_event). Additive fields
+# (transfer, stage) stay within v1: older helpers ignore them.
+
+# True when the recorded overlayd helper pid is alive AND is really
+# the helper binary (a recycled pid running something else does not
+# count). Mirrors wingeom_alive minus the FIFO reader: overlayd has
+# no stdout consumer, it only polls the state file.
+overlay_alive() {
+  overlay_pid="$(cat "$overlay_pid_file" 2>/dev/null || true)"
+  case "$overlay_pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  kill -0 "$overlay_pid" 2>/dev/null || return 1
+  overlay_cmd="$(ps -ww -p "$overlay_pid" -o command= 2>/dev/null || true)"
+  [ "$overlay_cmd" = "$overlay_bin" ]
+}
+
+# Prints the summed outcome counter named $1 (legacy numeric file plus
+# every per-source file), the same sum report_network reports.
+overlay_counter_sum() {
+  oc_sum_name="$1"
+  oc_sum_value="$(read_number_file "${state_dir}/${oc_sum_name}.count" 0)"
+  for oc_part_file in "${state_dir}/${oc_sum_name}.count."*; do
+    [ -e "$oc_part_file" ] || continue
+    [ -f "$oc_part_file" ] || continue
+    oc_part_value="$(read_number_file "$oc_part_file" 0)"
+    oc_sum_value=$((oc_sum_value + oc_part_value))
+  done
+  printf '%s' "$oc_sum_value"
+}
+
+# Records the in-flight transfer the overlay panel renders in its
+# "Transfer now" section (published via overlay_write_state):
+# $1 = dir (h2g|g2h), $2 = kind, $3 = current file name, $4 = file
+# index (1-based), $5 = file count, $6 = bytes done in the current
+# file (downloads: .part stat; uploads: 0, sent bytes are not
+# observable), $7 = current file total (0 when unknown).
+overlay_transfer_set() {
+  overlay_transfer_active=1
+  overlay_transfer_dir="$1"
+  overlay_transfer_kind="$2"
+  overlay_transfer_name="$3"
+  overlay_transfer_index="$4"
+  overlay_transfer_count="$5"
+  overlay_transfer_bytes="$6"
+  overlay_transfer_total="$7"
+  case "$overlay_transfer_index" in
+    ''|*[!0-9]*) overlay_transfer_index=0 ;;
+  esac
+  case "$overlay_transfer_count" in
+    ''|*[!0-9]*) overlay_transfer_count=0 ;;
+  esac
+  case "$overlay_transfer_bytes" in
+    ''|*[!0-9]*) overlay_transfer_bytes=0 ;;
+  esac
+  case "$overlay_transfer_total" in
+    ''|*[!0-9]*) overlay_transfer_total=0 ;;
+  esac
+}
+
+overlay_transfer_clear() {
+  overlay_transfer_active=0
+  overlay_transfer_dir=""
+  overlay_transfer_kind=""
+  overlay_transfer_name=""
+  overlay_transfer_index=0
+  overlay_transfer_count=0
+  overlay_transfer_bytes=0
+  overlay_transfer_total=0
+}
+
+# True (and consumes the action file) when the overlay helper asked to
+# cancel the in-flight transfer. Polled by transfer_wait_bg while a
+# download/upload runs; a stray token outside a transfer is discarded
+# by overlay_consume_action at tick end as before.
+overlay_take_cancel() {
+  [ -f "$overlay_action_file" ] || return 1
+  oc_token="$(cat "$overlay_action_file" 2>/dev/null || true)"
+  rm -f "$overlay_action_file" 2>/dev/null || true
+  [ "$oc_token" = "cancel" ]
+}
+
+# Waits for the background curl in $bridge_bg_pid (see
+# bridge_download_bg / bridge_post_file_bg), publishing overlay state
+# every ~250ms: $1 = progress file to stat for byte progress (""
+# for uploads, whose sent bytes are unobservable — the panel shows
+# an indeterminate bar). Returns 0 when curl succeeded, 2 when the
+# user cancelled via the overlay (curl killed and reaped), otherwise
+# curl's own exit code. transfer_poll_bytes carries the last stat.
+transfer_poll_bytes=0
+transfer_wait_bg() {
+  tw_file="$1"
+  transfer_poll_bytes=0
+  while kill -0 "$bridge_bg_pid" 2>/dev/null; do
+    if [ -n "$tw_file" ]; then
+      tw_size="$(stat -f %z "$tw_file" 2>/dev/null || true)"
+      case "$tw_size" in
+        ''|*[!0-9]*) tw_size=0 ;;
+      esac
+      transfer_poll_bytes="$tw_size"
+      overlay_transfer_bytes="$tw_size"
+    fi
+    overlay_write_state || true
+    if overlay_take_cancel; then
+      kill "$bridge_bg_pid" 2>/dev/null || true
+      wait "$bridge_bg_pid" 2>/dev/null || true
+      return 2
+    fi
+    sleep 0.25
+  done
+  wait "$bridge_bg_pid" 2>/dev/null
+  tw_rc=$?
+  if [ -n "$tw_file" ]; then
+    tw_size="$(stat -f %z "$tw_file" 2>/dev/null || true)"
+    case "$tw_size" in
+      ''|*[!0-9]*) tw_size=0 ;;
+    esac
+    transfer_poll_bytes="$tw_size"
+    overlay_transfer_bytes="$tw_size"
+  fi
+  return "$tw_rc"
+}
+
+# Appends one clipboard event to the ring file (best effort, always
+# returns 0: visibility must never break the relay). $1 = direction
+# (h2g|g2h), $2 = kind (text|files|image), $3 = display name (may be
+# empty for text), $4 = byte count (0 when unknown), $5 = result
+# (ok|failed), $6 = short error tag ("" when ok), $7 = stage
+# (started|progress|done; omitted means done, the pre-stage shape).
+# started/progress events mark transfer phases (one per batch start /
+# per completed file); done is the terminal outcome. The stage field
+# is additive within schema v1: older helpers ignore it.
+overlay_note_event() {
+  oe_dir="$1"
+  oe_kind="$2"
+  oe_name="$3"
+  oe_bytes="$4"
+  oe_result="$5"
+  oe_error="$6"
+  oe_stage="${7:-done}"
+  case "$oe_stage" in
+    started|progress|done) ;;
+    *) oe_stage="done" ;;
+  esac
+  case "$oe_dir" in
+    h2g|g2h) ;;
+    *) return 0 ;;
+  esac
+  case "$oe_kind" in
+    text|files|image) ;;
+    *) return 0 ;;
+  esac
+  case "$oe_result" in
+    ok) ;;
+    *) oe_result="failed" ;;
+  esac
+  case "$oe_bytes" in
+    ''|*[!0-9]*) oe_bytes=0 ;;
+  esac
+  oe_ts="$(date +%s 2>/dev/null || true)"
+  case "$oe_ts" in
+    ''|*[!0-9]*) oe_ts=0 ;;
+  esac
+  oe_name_json="$(json_escape "$oe_name")"
+  oe_error_json="$(json_escape "$oe_error")"
+  printf '{"ts":%s,"dir":"%s","kind":"%s","name":"%s","bytes":%s,"result":"%s","error":"%s","stage":"%s"}\n' \
+    "$oe_ts" "$oe_dir" "$oe_kind" "$oe_name_json" "$oe_bytes" "$oe_result" "$oe_error_json" "$oe_stage" \
+    >> "$overlay_events_file" 2>/dev/null || true
+  # Ring bound: keep only the last thirty lines, rewritten through a
+  # temp outside the events namespace and renamed over the ring.
+  oe_trim_tmp="${overlay_events_file}.tmp-$$"
+  if tail -n 30 "$overlay_events_file" > "$oe_trim_tmp" 2>/dev/null; then
+    if ! mv "$oe_trim_tmp" "$overlay_events_file" 2>/dev/null; then
+      rm -f "$oe_trim_tmp" 2>/dev/null || true
+    fi
+  fi
+  return 0
+}
+
+# Publishes the overlay state snapshot (schema above) atomically.
+# Called once per tick from the main loop, after all clipboard work,
+# so the heartbeat, policy, counters and events are this tick's. Best
+# effort: a failed write leaves the previous snapshot for the helper
+# to age out, never a torn file.
+overlay_write_state() {
+  ow_ts="$(date +%s 2>/dev/null || true)"
+  case "$ow_ts" in
+    ''|*[!0-9]*) ow_ts=0 ;;
+  esac
+  ow_lp_status_json=""
+  case "$lp_status" in
+    ''|*[!0-9]*) ;;
+    *) ow_lp_status_json="$lp_status" ;;
+  esac
+  ow_enabled=0
+  [ "$clip_enabled" = "1" ] && ow_enabled=1
+  ow_text=0
+  [ "$clip_sync_text" = "1" ] && ow_text=1
+  ow_files=0
+  [ "$clip_sync_files" = "1" ] && ow_files=1
+  ow_images=0
+  [ "$clip_sync_images" = "1" ] && ow_images=1
+  ow_direction_json="$(json_escape "$clip_direction")"
+  ow_last_error_json="$(json_escape "$overlay_last_error")"
+  ow_share_mounted=0
+  if is_mounted "${state_dir}/mount-node"; then
+    ow_share_mounted=1
+  fi
+  ow_guest_uploaded="$(overlay_counter_sum guest_files_uploaded)"
+  ow_guest_failed="$(overlay_counter_sum guest_files_failed)"
+  ow_typed_files_applied="$(overlay_counter_sum typed_files_applied)"
+  ow_typed_files_failed="$(overlay_counter_sum typed_files_failed)"
+  ow_typed_image_applied="$(overlay_counter_sum typed_image_applied)"
+  ow_typed_image_failed="$(overlay_counter_sum typed_image_failed)"
+  # Embed the last five ring lines verbatim (each is a complete JSON
+  # object built by overlay_note_event). The tail goes through a temp
+  # file so a file name containing spaces survives line by line.
+  ow_events_json=""
+  ow_tail_file="${state_dir}/overlay-events.tail-$$"
+  if [ -f "$overlay_events_file" ]; then
+    if tail -n 5 "$overlay_events_file" > "$ow_tail_file" 2>/dev/null; then
+      while IFS= read -r ow_event_line || [ -n "$ow_event_line" ]; do
+        [ -n "$ow_event_line" ] || continue
+        if [ -n "$ow_events_json" ]; then
+          ow_events_json="${ow_events_json},"
+        fi
+        ow_events_json="${ow_events_json}${ow_event_line}"
+      done < "$ow_tail_file"
+    fi
+    rm -f "$ow_tail_file" 2>/dev/null || true
+  fi
+  ow_transfer_json="null"
+  if [ "$overlay_transfer_active" = "1" ]; then
+    ow_tr_dir_json="$(json_escape "$overlay_transfer_dir")"
+    ow_tr_kind_json="$(json_escape "$overlay_transfer_kind")"
+    ow_tr_name_json="$(json_escape "$overlay_transfer_name")"
+    ow_transfer_json="$(printf '{"dir":"%s","kind":"%s","name":"%s","index":%s,"count":%s,"bytes":%s,"total":%s}' \
+      "$ow_tr_dir_json" "$ow_tr_kind_json" "$ow_tr_name_json" \
+      "$overlay_transfer_index" "$overlay_transfer_count" \
+      "$overlay_transfer_bytes" "$overlay_transfer_total")"
+  fi
+  ow_state_tmp="${overlay_state_file}.tmp-$$"
+  if ! printf '{"v":1,"ts":%s,"agent_pid":%s,"lp_status":"%s","clip_enabled":%s,"clip_direction":"%s","clip_text":%s,"clip_files":%s,"clip_images":%s,"share_mounted":%s,"last_error":"%s","counters":{"guest_files_uploaded":%s,"guest_files_failed":%s,"typed_files_applied":%s,"typed_files_failed":%s,"typed_image_applied":%s,"typed_image_failed":%s},"transfer":%s,"events":[%s]}\n' \
+      "$ow_ts" "$$" "$ow_lp_status_json" "$ow_enabled" "$ow_direction_json" \
+      "$ow_text" "$ow_files" "$ow_images" "$ow_share_mounted" "$ow_last_error_json" \
+      "$ow_guest_uploaded" "$ow_guest_failed" "$ow_typed_files_applied" \
+      "$ow_typed_files_failed" "$ow_typed_image_applied" "$ow_typed_image_failed" \
+      "$ow_transfer_json" "$ow_events_json" > "$ow_state_tmp" 2>/dev/null; then
+    rm -f "$ow_state_tmp" 2>/dev/null || true
+    return 0
+  fi
+  if ! mv "$ow_state_tmp" "$overlay_state_file" 2>/dev/null; then
+    rm -f "$ow_state_tmp" 2>/dev/null || true
+  fi
+  return 0
+}
+
+# Consumes one helper action token per tick. The file is removed as
+# soon as it is read, so a stale token can never fire later. A "cancel"
+# token arriving DURING a transfer is consumed by transfer_wait_bg
+# (overlay_take_cancel) and interrupts it; one arriving while idle is
+# discarded here. open-share/dismiss are handled inside the helper.
+overlay_consume_action() {
+  [ -f "$overlay_action_file" ] || return 0
+  ow_action_token="$(cat "$overlay_action_file" 2>/dev/null || true)"
+  rm -f "$overlay_action_file" 2>/dev/null || true
+  case "$ow_action_token" in
+    cancel|dismiss|open_share) : ;;
+    *) : ;;
+  esac
+  return 0
+}
+
+# Starts the resident overlayd helper once (lifecycle mirror of
+# maybe_start_wingeom, minus the FIFO reader: overlayd needs no
+# stdout consumer). The helper gets this agent's pid in
+# REIMS_AGENT_PID and exits when the agent is gone; the signal trap
+# kills it as a background job. The pidfile is written synchronously
+# by this starter from $! right after spawning, so overlay_alive
+# never probes a stale pidfile from a previous generation. The sole
+# caller is the serial main loop, so there is no two-starter race.
+# A recycled helper pid is guarded shell-side by the exact ps
+# command match in overlay_alive; the helper's own agent-pid check
+# accepts that a reused agent pid reads alive, mitigated there by
+# the getppid()==1 orphan check (see overlayd.swift).
+maybe_start_overlay() {
+  [ -x "$overlay_bin" ] || return 0
+  if overlay_alive; then
+    return 0
+  fi
+  REIMS_AGENT_PID="$$" "$overlay_bin" >/dev/null 2>/dev/null &
+  overlay_pid=$!
+  printf '%s' "$overlay_pid" > "$overlay_pid_file" 2>/dev/null || true
+}
+
 # --- Main loop: the 1s tick and its ordering contract ------------------------
 
 trap cleanup_on_signal INT TERM
@@ -3329,6 +4102,7 @@ while true; do
   if [ $((mount_ticks % 15)) -eq 1 ]; then
     maybe_start_mount_tick || true
     maybe_start_wingeom || true
+    maybe_start_overlay || true
     report_network || true
     prune_err_log || true
   fi
@@ -3379,6 +4153,7 @@ while true; do
       if printf '%s' "${remote}" | pbcopy_safe; then
         last="${remote}"
         seen_text="${remote}"
+        overlay_note_event h2g text "" "${#remote}" ok "" done
         local_clip="$(pbpaste_safe)"
       fi
     fi
@@ -3401,6 +4176,7 @@ while true; do
       if printf '%s' "${local_clip}" | bridge_post_stdin_fast "${url}/clipboard"; then
         last="${local_clip}"
         seen_text="${local_clip}"
+        overlay_note_event g2h text "" "${#local_clip}" ok "" done
       fi
     elif [ -n "${local_clip}" ] && [ "${#local_clip}" -le "${max_bytes}" ] \
         && [ ! -f "${local_clip}" ]; then
@@ -3446,6 +4222,15 @@ while true; do
       fi
     ) >/dev/null 2>&1 &
   fi
+
+  # Overlayd channel, last in the tick: consume at most one helper
+  # action token (a cancel during a transfer was already consumed by
+  # transfer_wait_bg), then publish this tick's state snapshot for the
+  # helper's 250 ms poll. The write runs on every tick, longpoll
+  # outcome included, so the panel heartbeat never goes stale while
+  # the agent itself is alive.
+  overlay_consume_action || true
+  overlay_write_state || true
 
   # Pacing: a healthy tick was already paced by the bridge-side
   # longpoll wait; an error/503 tick gets the fixed 2s pause instead of

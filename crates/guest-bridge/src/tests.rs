@@ -360,8 +360,10 @@ async fn oversized_body_is_rejected() {
     );
 }
 
-/// Clipboard basenames keep internal spaces (real file names have them)
-/// but reject edge spaces and everything outside the segment charset.
+/// Clipboard basenames keep internal spaces and unicode (real file
+/// names have them: `отчёт (1).pdf` copied in the guest must not be
+/// refused) but reject edge spaces/dots, separators, Windows-invalid
+/// characters and controls.
 #[test]
 fn clipboard_name_allows_internal_spaces_only() {
     for name in [
@@ -369,22 +371,39 @@ fn clipboard_name_allows_internal_spaces_only() {
         "probe spaced file.txt",
         "a b",
         "under_score-dash.dot",
+        "отчёт.pdf",
+        "файл (1).txt",
+        "café 😀.png",
+        "a%20b",
+        "a+b#c&d.txt",
+        ".hidden",
     ] {
         assert!(is_valid_clipboard_name(name), "{name:?} should be valid");
     }
-    assert!(is_valid_clipboard_name(&"a".repeat(128)));
-    let too_long = "a".repeat(129);
+    assert!(is_valid_clipboard_name(&"a".repeat(255)));
+    assert!(is_valid_clipboard_name(&"ä".repeat(127)));
+    let too_long = "a".repeat(256);
+    let too_wide = "ä".repeat(128);
     for name in [
         "",
         ".",
         "..",
         " lead.txt",
         "trail.txt ",
+        "trail.",
         "a/b",
         "a\\b",
-        "a%20b",
         "a\0b",
+        "a\tb",
+        "a:b",
+        "a*b",
+        "a?b",
+        "a\"b",
+        "a<b",
+        "a>b",
+        "a|b",
         too_long.as_str(),
+        too_wide.as_str(),
     ] {
         assert!(!is_valid_clipboard_name(name), "{name:?} should be invalid");
     }
@@ -698,7 +717,7 @@ async fn clipboard_json_files_round_trip_with_bytes_and_meta() {
     )
     .await;
     assert!(
-        response.ends_with("kind=files\nid=1\nname=a.txt\nname=b.bin\n"),
+        response.ends_with("kind=files\nid=1\nname=a.txt\nsize=3\nname=b.bin\nsize=4\n"),
         "got: {response:?}"
     );
 
@@ -961,8 +980,9 @@ async fn clipboard_bad_names_base64_and_kinds_are_rejected() {
         "..".to_string(),
         " lead.txt".to_string(),
         "trail.txt ".to_string(),
-        "é.txt".to_string(),
-        "a".repeat(129),
+        "trail.".to_string(),
+        "a:b.txt".to_string(),
+        "a".repeat(256),
     ] {
         let body = format!(
             r#"{{"kind":"files","files":[{{"name":{},"data_base64":"{}"}}]}}"#,
@@ -1858,15 +1878,17 @@ async fn clipboard_from_files_reads_share_dir_files() {
         .await
         .expect("b.txt");
 
+    // The client-chosen id=70 is accepted on the wire but ignored: the
+    // bridge assigns the monotonic id itself and returns it as the
+    // response body, and the meta body advertises each file's size.
     let body = b"id=70\nname=a.txt\nname=b.txt\n";
-    assert!(
-        request(
-            fixture.address,
-            &http_request("POST", "/clipboard/from-files", body),
-        )
-        .await
-        .contains("204 No Content")
-    );
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/clipboard/from-files", body),
+    )
+    .await;
+    assert!(response.contains("200 OK"), "got: {response}");
+    assert_eq!(response_body(response.as_bytes()), b"1");
 
     let response = request(
         fixture.address,
@@ -1874,17 +1896,17 @@ async fn clipboard_from_files_reads_share_dir_files() {
     )
     .await;
     assert!(
-        response.ends_with("kind=files\nid=70\nname=a.txt\nname=b.txt\n"),
+        response.ends_with("kind=files\nid=1\nname=a.txt\nsize=10\nname=b.txt\nsize=6\n"),
         "got: {response:?}"
     );
     let response = request_bytes(
         fixture.address,
-        &http_request("GET", "/clipboard/bytes/70/a.txt", b""),
+        &http_request("GET", "/clipboard/bytes/1/a.txt", b""),
     )
     .await;
     assert_eq!(response_body(&response), b"first file");
 
-    // Server-assigned ids continue past the client-chosen one.
+    // Server-assigned ids continue monotonically across endpoints.
     assert!(
         request(
             fixture.address,
@@ -1898,10 +1920,7 @@ async fn clipboard_from_files_reads_share_dir_files() {
         &http_request("GET", "/clipboard/meta", b""),
     )
     .await;
-    assert!(
-        response.ends_with("kind=text\nid=71\n"),
-        "got: {response:?}"
-    );
+    assert!(response.ends_with("kind=text\nid=2\n"), "got: {response:?}");
 
     // A missing file is a 404 and a traversal name a 400; neither changes
     // the current payload.
@@ -1926,43 +1945,75 @@ async fn clipboard_from_files_reads_share_dir_files() {
         &http_request("GET", "/clipboard/meta", b""),
     )
     .await;
-    assert!(
-        response.ends_with("kind=text\nid=71\n"),
-        "got: {response:?}"
-    );
+    assert!(response.ends_with("kind=text\nid=2\n"), "got: {response:?}");
 
     // Names with internal spaces round-trip exactly: verbatim in meta
     // lines, percent-encoded in the bytes URL.
     tokio::fs::write(fixture.share.join("a spaced file.txt"), b"spaced")
         .await
         .expect("spaced file");
-    assert!(
-        request(
-            fixture.address,
-            &http_request(
-                "POST",
-                "/clipboard/from-files",
-                b"id=73\nname=a spaced file.txt\n"
-            ),
-        )
-        .await
-        .contains("204 No Content")
-    );
+    let response = request(
+        fixture.address,
+        &http_request(
+            "POST",
+            "/clipboard/from-files",
+            b"id=73\nname=a spaced file.txt\n",
+        ),
+    )
+    .await;
+    assert!(response.contains("200 OK"), "got: {response}");
+    assert_eq!(response_body(response.as_bytes()), b"3");
     let response = request(
         fixture.address,
         &http_request("GET", "/clipboard/meta", b""),
     )
     .await;
     assert!(
-        response.ends_with("kind=files\nid=73\nname=a spaced file.txt\n"),
+        response.ends_with("kind=files\nid=3\nname=a spaced file.txt\nsize=6\n"),
         "got: {response:?}"
     );
     let response = request_bytes(
         fixture.address,
-        &http_request("GET", "/clipboard/bytes/73/a%20spaced%20file.txt", b""),
+        &http_request("GET", "/clipboard/bytes/3/a%20spaced%20file.txt", b""),
     )
     .await;
     assert_eq!(response_body(&response), b"spaced");
+
+    // Unicode guest names travel the whole portal path: percent-encoded
+    // into /files, registered by their decoded name (no id= line at
+    // all), advertised verbatim in meta, fetched percent-encoded.
+    let portal_name = "clip-9-отчёт (1).pdf";
+    let encoded_portal = crate::percent_encode_segment(portal_name);
+    let response = request(
+        fixture.address,
+        &http_request("POST", &format!("/files/{encoded_portal}"), b"unicode"),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    let body = format!("name={portal_name}\n");
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/clipboard/from-files", body.as_bytes()),
+    )
+    .await;
+    assert!(response.contains("200 OK"), "got: {response}");
+    assert_eq!(response_body(response.as_bytes()), b"4");
+    let response = request(
+        fixture.address,
+        &http_request("GET", "/clipboard/meta", b""),
+    )
+    .await;
+    assert!(
+        response.ends_with(&format!("kind=files\nid=4\nname={portal_name}\nsize=7\n")),
+        "got: {response:?}"
+    );
+    let encoded_bytes = crate::percent_encode_segment(portal_name);
+    let response = request_bytes(
+        fixture.address,
+        &http_request("GET", &format!("/clipboard/bytes/4/{encoded_bytes}"), b""),
+    )
+    .await;
+    assert_eq!(response_body(&response), b"unicode");
 }
 
 #[tokio::test]

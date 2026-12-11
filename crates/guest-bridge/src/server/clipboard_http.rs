@@ -45,12 +45,16 @@ struct ClipboardPost<K> {
 }
 
 /// Builds the `GET /clipboard/meta` body for the current payload.
+/// Files entries carry a `size=<bytes>` line after each `name=` line:
+/// an additive line older agents ignore (their parser skips unknown
+/// keys), consumed by newer agents as the expected byte count for
+/// download progress and completion verification.
 fn clipboard_meta_body(payload: &ClipboardPayload) -> String {
     let mut body = format!("kind={}\nid={}\n", payload.kind().as_str(), payload.id());
     match payload {
         ClipboardPayload::Files { entries, .. } => {
-            for (name, _) in entries {
-                body.push_str(&format!("name={name}\n"));
+            for (name, bytes) in entries {
+                body.push_str(&format!("name={name}\nsize={}\n", bytes.len()));
             }
         }
         ClipboardPayload::Image { png, .. } => {
@@ -474,7 +478,7 @@ pub(super) async fn handle_clipboard_json_post(
                 }
                 entries.push((file.name.clone(), bytes));
             }
-            state.clipboard.lock().await.set_files(entries, None);
+            state.clipboard.lock().await.set_files(entries);
         }
         ClipboardKind::Image => {
             let Some(png_base64) = post.png_base64 else {
@@ -775,9 +779,16 @@ pub(super) async fn handle_clipboard_image_post(
 }
 
 /// Handles `POST /clipboard/from-files`: text lines `id=<n>` then
-/// `name=<safe-name>` (a bare `<n>` first line and bare names are also
-/// accepted), reading every named file from the share directory into a
-/// files payload honoring the same caps as the JSON endpoint.
+/// `name=<clipboard-name>` (a bare `<n>` first line and bare names are
+/// also accepted), reading every named file from the share directory
+/// into a files payload honoring the same caps as the JSON endpoint.
+/// The payload id is always assigned here (monotonic); the request's
+/// `id=` line is parsed for wire compatibility with older agents but
+/// ignored, and the assigned id is returned as the 200 response body
+/// so newer agents can record exactly the id the host will apply (an
+/// older agent ignores the body — 200 with a body is success to it —
+/// and records its own counter instead, at worst re-downloading its
+/// own files once). Request shapes are unchanged.
 pub(super) async fn handle_clipboard_from_files(
     stream: &mut TcpStream,
     state: &State,
@@ -826,9 +837,9 @@ pub(super) async fn handle_clipboard_from_files(
             names.push(line.to_string());
         }
     }
-    let Some(id) = requested_id else {
-        return respond(stream, "400 Bad Request", "text/plain", b"missing id").await;
-    };
+    // The requested id (when present) is deliberately not used: see
+    // the handler doc. It was still validated above (> 0, no dup).
+    let _ = requested_id;
     if names.is_empty() {
         return respond(stream, "400 Bad Request", "text/plain", b"no files").await;
     }
@@ -872,9 +883,15 @@ pub(super) async fn handle_clipboard_from_files(
             Err(error) => return Err(error.into()),
         }
     }
-    state.clipboard.lock().await.set_files(entries, Some(id));
+    let assigned_id = state.clipboard.lock().await.set_files(entries);
     count_accepted_post(state, host_origin, ClipboardKind::Files).await;
-    respond(stream, "204 No Content", "text/plain", b"").await
+    respond(
+        stream,
+        "200 OK",
+        "text/plain",
+        assigned_id.to_string().as_bytes(),
+    )
+    .await
 }
 
 pub(super) async fn handle_clipboard_bytes(

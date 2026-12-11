@@ -953,6 +953,7 @@ pub(crate) const GUEST_AGENT_PLIST: &str =
     include_str!("../../../guest-agent/reims-clip-agent.plist");
 pub(crate) const GUEST_AGENT_SCRIPT: &str = include_str!("../../../guest-agent/clip-agent.sh");
 pub(crate) const GUEST_WINGEOM_SOURCE: &str = include_str!("../../../guest-agent/wingeom.swift");
+pub(crate) const GUEST_OVERLAYD_SOURCE: &str = include_str!("../../../guest-agent/overlayd.swift");
 
 /// Single-quotes `value` for a POSIX shell script; delegates to the
 /// canonical [`crate::args::shell_quote_str`] so the quoting idiom
@@ -1000,6 +1001,9 @@ pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -
     let wingeom = GUEST_WINGEOM_SOURCE
         .replace("\r\n", "\n")
         .replace('\r', "\n");
+    let overlayd = GUEST_OVERLAYD_SOURCE
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let gateway = constants::SLIRP_GATEWAY;
     let curl_opts = "--connect-timeout 5 --max-time 30 --retry 2 --retry-delay 1";
     let install = format!(
@@ -1023,6 +1027,12 @@ pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -
          elif command -v swiftc >/dev/null 2>&1 && [ -s \"$HOME/.local/share/reims/wingeom.swift\" ]; then\n\
          ( swiftc -O \"$HOME/.local/share/reims/wingeom.swift\" -o \"$HOME/.local/share/reims/wingeom\" >/dev/null 2>&1 || true ) &\n\
          fi\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/overlayd.swift\" -o \"$HOME/.local/share/reims/overlayd.swift\" 2>/dev/null || true\n\
+         if curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/overlayd\" -o \"$HOME/.local/share/reims/overlayd\" 2>/dev/null; then\n\
+         chmod +x \"$HOME/.local/share/reims/overlayd\" 2>/dev/null || true\n\
+         elif command -v swiftc >/dev/null 2>&1 && [ -s \"$HOME/.local/share/reims/overlayd.swift\" ]; then\n\
+         ( swiftc -O \"$HOME/.local/share/reims/overlayd.swift\" -o \"$HOME/.local/share/reims/overlayd\" >/dev/null 2>&1 || true ) &\n\
+         fi\n\
          if curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/ssh-pubkey.txt\" -o \"$HOME/.local/share/reims/ssh-pubkey.txt\" 2>/dev/null && [ -s \"$HOME/.local/share/reims/ssh-pubkey.txt\" ]; then\n\
          mkdir -p \"$HOME/.ssh\" && chmod 700 \"$HOME/.ssh\"\n\
          touch \"$HOME/.ssh/authorized_keys\" && chmod 600 \"$HOME/.ssh/authorized_keys\"\n\
@@ -1036,6 +1046,7 @@ pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -
         ("clip-agent.sh", agent.as_str()),
         ("install.sh", install.as_str()),
         ("wingeom.swift", wingeom.as_str()),
+        ("overlayd.swift", overlayd.as_str()),
     ] {
         std::fs::write(share.join(name), content).map_err(AppError::io)?;
     }
