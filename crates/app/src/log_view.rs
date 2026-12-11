@@ -236,9 +236,20 @@ impl FileTail {
         self.reset();
         self.truncated = false;
         self.offset = offset;
-        self.partial = partial;
+        // The line-length cap applies to seeds exactly as to live
+        // appends (`apply_chunk`): an oversize seeded line is dropped
+        // whole, and an oversize trailing fragment enters the same
+        // skipping state instead of sitting in `partial` unbounded
+        // until the next chunk happens to arrive.
+        if partial.len() > MAX_LINE_BYTES {
+            self.skipping_oversize = true;
+        } else {
+            self.partial = partial;
+        }
         for line in lines {
-            self.push_line(line);
+            if line.len() <= MAX_LINE_BYTES {
+                self.push_line(line);
+            }
         }
     }
 
@@ -410,13 +421,22 @@ pub(crate) fn visible_lines(studio: &crate::Studio) -> Vec<String> {
         }
     };
     if ui.tab == LogTab::App && !ui.vm_launch_text.trim().is_empty() {
+        // The vm-launch section bypasses the retained-tail caps (its
+        // text is one bounded initial-tail read), so the render cap
+        // applies here too: only the newest LOG_RENDER_CAP launch
+        // lines are built per frame. Copy-all still carries the full
+        // section text.
+        let mut launch_lines: Vec<String> = ui
+            .vm_launch_text
+            .trim_end_matches(['\n', '\r'])
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        if launch_lines.len() > LOG_RENDER_CAP {
+            launch_lines.drain(..launch_lines.len() - LOG_RENDER_CAP);
+        }
         let mut section: Vec<String> = vec![studio.locale.tr("dash-log-vm-launch"), String::new()];
-        section.extend(
-            ui.vm_launch_text
-                .trim_end_matches(['\n', '\r'])
-                .lines()
-                .map(ToOwned::to_owned),
-        );
+        section.extend(launch_lines);
         section.push(String::new());
         section.append(&mut lines);
         lines = section;
@@ -653,6 +673,54 @@ mod tests {
         );
         assert_eq!(tail.lines.len(), MAX_RETAINED_LINES);
         assert_eq!(tail.offset, 9);
+    }
+
+    /// Seed caps mirror live appends: a line over [`MAX_LINE_BYTES`] is
+    /// dropped whole, and an oversize trailing fragment is not kept as
+    /// the partial — the accumulator enters the oversize-skipping
+    /// state until the line's newline, exactly like a chunked append.
+    #[test]
+    fn tail_seed_drops_oversize_lines_and_partial() {
+        let mut tail = FileTail::new();
+        tail.seed(
+            vec![
+                String::from("keep"),
+                "x".repeat(MAX_LINE_BYTES + 1),
+                String::from("also-kept"),
+            ],
+            "y".repeat(MAX_LINE_BYTES + 1),
+            9,
+        );
+        assert_eq!(tail.lines_vec(), vec!["keep", "also-kept"]);
+        assert!(tail.partial.is_empty(), "oversize partial is not retained");
+        assert_eq!(tail.offset, 9);
+        // The rest of the oversize line is skipped to its newline, then
+        // ordinary lines land again.
+        tail.apply_chunk(b"tail of oversize\nok\n", 9 + 20);
+        assert_eq!(tail.lines_vec(), vec!["keep", "also-kept", "ok"]);
+    }
+
+    /// The vm-launch section obeys the same render cap as the retained
+    /// tails: a launch log with more lines than [`LOG_RENDER_CAP`]
+    /// shows only its newest lines per frame (header + blank + capped
+    /// lines + blank), while the stored text stays whole for copy-all.
+    #[test]
+    fn visible_lines_caps_the_vm_launch_section() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        assert_eq!(studio.logs_ui.tab, LogTab::App);
+        let launch: Vec<String> = (0..1000).map(|index| format!("launch-{index}")).collect();
+        studio.logs_ui.vm_launch_text = launch.join("\n");
+        let shown = visible_lines(&studio);
+        // Header, blank, the newest LOG_RENDER_CAP lines, trailing blank;
+        // the App buffer itself is empty in this fixture.
+        assert_eq!(shown.len(), LOG_RENDER_CAP + 3);
+        assert_eq!(shown[2], format!("launch-{}", 1000 - LOG_RENDER_CAP));
+        assert_eq!(shown[shown.len() - 2], format!("launch-{}", 1000 - 1));
+        assert!(
+            studio.logs_ui.vm_launch_text.contains("launch-0\n"),
+            "retained launch text is untouched by the render cap"
+        );
     }
 
     #[test]

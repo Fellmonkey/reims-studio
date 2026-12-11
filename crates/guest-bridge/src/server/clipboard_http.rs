@@ -544,6 +544,10 @@ pub(super) async fn handle_paste(
         } else {
             paste.pending = Some(seq);
             paste.claimed = None;
+            // A fresh staging supersedes the previous completion: the
+            // `done:<seq>` marker must not survive into the new paste's
+            // lifetime (see `last_done_seq`).
+            paste.last_done_seq = None;
             false
         }
     };
@@ -581,8 +585,26 @@ pub(super) async fn handle_paste_pending(
     stream: &mut TcpStream,
     state: &State,
 ) -> Result<(), BridgeError> {
-    let pending = state.paste.lock().await.pending;
-    let body = pending.map_or_else(String::new, |seq| seq.to_string());
+    // Body grammar (the two host-side pollers split on it):
+    // - `<seq>` — a paste is staged and waiting for a presser to claim
+    //   it. The GUI tick parses this as `u64` and claims.
+    // - `done:<seq>` — nothing is pending and the most recent staged
+    //   paste (`last_done_seq`, cleared by every new staging and every
+    //   newly queued `/input/type`) was already pressed and confirmed.
+    //   This is deliberately non-numeric: the GUI tick's `u64` parse
+    //   fails into its no-claim branch, while a CLI waiter that started
+    //   polling after its own `/input/type` POST reads it as the other
+    //   presser's success — including when the whole press+confirm
+    //   landed between two of its polls and it never saw the paste
+    //   pending at all.
+    // - empty — nothing pending and no completion on record.
+    let paste = state.paste.lock().await;
+    let body = match paste.pending {
+        Some(seq) => seq.to_string(),
+        None => paste
+            .last_done_seq
+            .map_or_else(String::new, |seq| format!("done:{seq}")),
+    };
     respond(
         stream,
         "200 OK",
@@ -649,9 +671,11 @@ pub(super) async fn handle_paste_done(
             paste.claimed = None;
             paste.done_seq = seq;
             paste.done_token = Some(claim_token);
+            paste.last_done_seq = Some(seq);
             DoneDecision::Done
         } else if paste.done_seq == seq {
             if paste.done_token.as_deref() == Some(claim_token.as_str()) {
+                paste.last_done_seq = Some(seq);
                 DoneDecision::Done
             } else {
                 DoneDecision::TokenMismatch

@@ -94,6 +94,16 @@ pub(super) async fn dispatch(
                 }
             };
             if queued {
+                // New typing invalidates the previous paste's completion
+                // marker: a CLI waiter starts polling right after its
+                // own POST, and must not read the *previous* paste's
+                // `done:<seq>` (still on record until the agent stages
+                // this text, which can be seconds later) as its own
+                // success. The marker reappears only when a paste
+                // staged after this queue entry completes.
+                state.paste.lock().await.last_done_seq = None;
+            }
+            if queued {
                 respond(stream, "204 No Content", "text/plain", b"").await
             } else {
                 respond(

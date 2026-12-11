@@ -108,6 +108,75 @@ pub(crate) fn bind_fake_qmp_socket(path: &Path) -> std::io::Result<uds_windows::
     uds_windows::UnixListener::bind(path)
 }
 
+/// Listeners a fake-QMP accept loop may serve: the platform Unix listener
+/// [`bind_fake_qmp_socket`] returns on either flavour.
+#[cfg(test)]
+pub(crate) trait FakeQmpListener {
+    type Stream: FakeQmpStream;
+    fn fake_accept(&self) -> std::io::Result<Self::Stream>;
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+impl FakeQmpListener for std::os::unix::net::UnixListener {
+    type Stream = UnixStream;
+
+    fn fake_accept(&self) -> std::io::Result<Self::Stream> {
+        self.accept().map(|(stream, _addr)| stream)
+    }
+}
+
+#[cfg(windows)]
+#[cfg(test)]
+impl FakeQmpListener for uds_windows::UnixListener {
+    type Stream = UnixStream;
+
+    fn fake_accept(&self) -> std::io::Result<Self::Stream> {
+        self.accept().map(|(stream, _addr)| stream)
+    }
+}
+
+/// Serves successive connections on `listener` until `stop` is set, then
+/// returns every captured request plus the number of served connections.
+///
+/// Real QEMU accepts a fresh QMP connection after the previous one drops,
+/// and the production session cache can drop and redial mid-test (a
+/// parallel test invalidating the shared session, an idle-ping redial):
+/// accepting only the first connection turned such a redial into a refused
+/// unix connect (and, through the TCP fallback on port 0, `os error
+/// 10049`). The caller ends the loop by setting `stop` and waking the
+/// blocking accept with [`wake_fake_qmp_listener`]; that wake connection
+/// is accepted and discarded, never served or counted.
+#[cfg(test)]
+pub(crate) fn serve_fake_qmp_listener<L, F>(
+    listener: L,
+    stop: &std::sync::atomic::AtomicBool,
+    mut handler: F,
+) -> (Vec<serde_json::Value>, usize)
+where
+    L: FakeQmpListener,
+    F: FnMut(&serde_json::Value, &mut Vec<serde_json::Value>) -> FakeAction,
+{
+    let mut captured_all = Vec::new();
+    let mut connections = 0;
+    loop {
+        let stream = listener.fake_accept().expect("fake qmp accept");
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        connections += 1;
+        captured_all.extend(serve_fake_qmp(stream, &mut handler));
+    }
+    (captured_all, connections)
+}
+
+/// Wakes a [`serve_fake_qmp_listener`] loop blocked in `accept` (after the
+/// caller sets its stop flag) with a throwaway connection.
+#[cfg(test)]
+pub(crate) fn wake_fake_qmp_listener(path: &Path) -> std::io::Result<()> {
+    UnixStream::connect(path).map(|_stream| ())
+}
+
 /// Serves one accepted fake-QMP connection: greeting first, then every
 /// request is offered to `handler` (handler-first). When the handler
 /// returns [`FakeAction::AutoReply`] for `qmp_capabilities` or
@@ -142,8 +211,22 @@ where
     let mut captured: Vec<serde_json::Value> = Vec::new();
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).expect("fake qmp read command") == 0 {
-            break;
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            // The read timeout is only a hang-guard: a peer idle past it
+            // (a starved client thread that has not hung up yet) ends the
+            // connection like EOF, and the caller's assertions on the
+            // captured commands decide whether the run actually failed.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                break;
+            }
+            Err(error) => panic!("fake qmp read command: {error}"),
         }
         let request: serde_json::Value =
             serde_json::from_str(line.trim()).expect("fake qmp command is JSON");

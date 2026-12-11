@@ -971,6 +971,7 @@ act-vm-autosetup-not-saved = Could not save automatic guest setup: { $error }
 act-vm-resolution-saved = Resolution saved — it applies at the next start.
 act-vm-resolution-saved-log = Resolution saved to vm.toml.
 act-vm-resolution-not-saved = Could not save the resolution: { $error }
+act-applies-next-start = Applies at the next VM start
 act-importing-disk = Importing existing disk…
 act-importing-disk-desc = Converting the disk to qcow2 in the VM folder.
 act-cancelling-import = Cancelling the disk import…

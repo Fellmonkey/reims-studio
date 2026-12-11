@@ -4,6 +4,7 @@ use iced::Task;
 use reims_core::prelude::VmConfig;
 use reims_engine_mgr::Tool;
 
+use super::form::announce_applies_next_start;
 use super::shell::rerun_setup;
 use super::snapshots::{
     list_snapshots_task, on_compact_disk, on_discard_suspend, on_mark_guest_expanded,
@@ -115,6 +116,10 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     studio.snapshots.start_confirm_installer = false;
                     studio.status = Notice::success(studio.locale.tr("act-installer-ejected"));
                     studio.push_log(studio.locale.tr("act-installer-ejected-log"));
+                    // The eject rewrites the saved attachment (and the
+                    // scan policy) only; the running registration keeps
+                    // its installer until the next start re-registers.
+                    announce_applies_next_start(studio);
                 }
                 Err(error) => {
                     studio.status = Notice::error(studio.locale.tr_args(

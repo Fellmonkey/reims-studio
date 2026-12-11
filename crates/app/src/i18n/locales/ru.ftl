@@ -990,6 +990,7 @@ act-vm-autosetup-not-saved = Не удалось сохранить автома
 act-vm-resolution-saved = Разрешение сохранено — применяется со следующего запуска.
 act-vm-resolution-saved-log = Разрешение сохранено в vm.toml.
 act-vm-resolution-not-saved = Не удалось сохранить разрешение: { $error }
+act-applies-next-start = Применится при следующем запуске VM
 act-importing-disk = Импорт существующего диска…
 act-importing-disk-desc = Преобразование диска в qcow2 в папке ВМ.
 act-cancelling-import = Отмена импорта диска…

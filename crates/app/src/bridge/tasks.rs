@@ -262,6 +262,34 @@ pub(crate) fn guest_active_window_task(
     )
 }
 
+/// Parses one `GET /input/paste-pending` body for the GUI tick: empty
+/// is `Ok(None)` (nothing staged), a bare sequence is `Ok(Some(seq))`
+/// (claim it). The bridge's `done:<seq>` completion marker —
+/// "already pressed and confirmed, possibly by the CLI" — is
+/// deliberately non-numeric, so it lands in the `Err` branch exactly
+/// like a malformed body: the `GuestPastePending` handler's
+/// `let Ok(Some(seq)) = result else …` early-return treats both the
+/// same and never claims a completed paste.
+pub(crate) fn parse_guest_paste_pending(
+    body: &str,
+    locale: crate::i18n::Locale,
+) -> Result<Option<u64>, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let tr = crate::i18n::Translator::new(locale);
+    trimmed.parse::<u64>().map(Some).map_err(|error| {
+        tr.format_args(
+            "clip-network-body-failed",
+            Some(&crate::i18n::make_args([(
+                "error",
+                crate::i18n::owned_arg(error.to_string()),
+            )])),
+        )
+    })
+}
+
 /// Asks the bridge whether the guest agent staged a paste waiting for the
 /// host to press the paste chord. The agent holds its own request open
 /// until the chord is confirmed, so this only reports the sequence.
@@ -281,20 +309,7 @@ pub(crate) fn guest_paste_pending_task(
                     "clip-network-read-failed",
                     "clip-network-body-failed",
                 )?;
-                let trimmed = body.trim();
-                if trimmed.is_empty() {
-                    return Ok(None);
-                }
-                let tr = crate::i18n::Translator::new(locale);
-                trimmed.parse::<u64>().map(Some).map_err(|error| {
-                    tr.format_args(
-                        "clip-network-body-failed",
-                        Some(&crate::i18n::make_args([(
-                            "error",
-                            crate::i18n::owned_arg(error.to_string()),
-                        )])),
-                    )
-                })
+                parse_guest_paste_pending(&body, locale)
             })
             .await
             .unwrap_or_else(|error| Err(format!("paste pending task failed: {error}")))
@@ -467,4 +482,36 @@ pub(crate) fn frontmost_paste_press_task(
         },
         Message::FrontmostPastePressed,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_guest_paste_pending;
+    use crate::i18n::Locale;
+
+    #[test]
+    fn guest_paste_pending_parses_empty_and_sequence() {
+        assert_eq!(parse_guest_paste_pending("", Locale::ENGLISH), Ok(None));
+        assert_eq!(parse_guest_paste_pending("  \n", Locale::ENGLISH), Ok(None));
+        assert_eq!(
+            parse_guest_paste_pending("7", Locale::ENGLISH),
+            Ok(Some(7)),
+            "a staged paste is the only shape the tick may claim"
+        );
+    }
+
+    #[test]
+    fn guest_paste_pending_done_marker_is_not_claimable() {
+        // The bridge's `done:<seq>` completion marker (the paste was
+        // already pressed and confirmed, e.g. by a CLI waiter racing
+        // the tick) must not parse as a sequence: `Err` here is the
+        // handler's no-claim branch (`let Ok(Some(seq)) = result else`),
+        // keeping the tick from re-claiming a finished paste.
+        for body in ["done:7", "done:42", "garbage", "7x"] {
+            assert!(
+                parse_guest_paste_pending(body, Locale::ENGLISH).is_err(),
+                "{body:?} must not yield a claimable sequence"
+            );
+        }
+    }
 }

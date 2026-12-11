@@ -975,6 +975,7 @@ act-vm-autosetup-not-saved = Automatische Gast-Einrichtung konnte nicht gespeich
 act-vm-resolution-saved = Auflösung gespeichert — sie gilt ab dem nächsten Start.
 act-vm-resolution-saved-log = Auflösung in vm.toml gespeichert.
 act-vm-resolution-not-saved = Auflösung konnte nicht gespeichert werden: { $error }
+act-applies-next-start = Gilt ab dem nächsten VM-Start
 act-importing-disk = Importiere vorhandene Festplatte…
 act-importing-disk-desc = Wandle die Festplatte im VM-Ordner in qcow2 um.
 act-cancelling-import = Breche den Festplattenimport ab…

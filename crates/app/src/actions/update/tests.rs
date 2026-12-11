@@ -407,6 +407,132 @@ fn dashboard_display_count_saves_vm_toml_and_clamps() {
     assert_eq!(studio.form.displays, 4);
 }
 
+/// A booted studio whose saved VM contract exists on disk and in memory,
+/// the shape every Settings-saver form test needs.
+fn saved_vm_studio(root: &std::path::Path) -> crate::Studio {
+    let mut studio = boot_with_root(root);
+    let vm_dir = root.join("vms").join(&studio.vm_name);
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    let config = VmConfig::new(studio.vm_name.clone());
+    fsutil::write_toml(&vm_dir.join("vm.toml"), &config).expect("vm.toml");
+    studio.vm_config = Some(config);
+    studio
+}
+
+fn next_start_toast_shown(studio: &crate::Studio) -> bool {
+    studio
+        .toasts
+        .items()
+        .iter()
+        .any(|toast| toast.title == "Applies at the next VM start")
+}
+
+#[test]
+fn next_start_save_on_running_vm_pops_the_toast() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = saved_vm_studio(directory.path());
+    studio.vm.launched = true;
+
+    let _ = update(&mut studio, Message::ToggleVmAudio(true));
+
+    assert_eq!(studio.status.tone, Tone::Success);
+    assert!(
+        next_start_toast_shown(&studio),
+        "a deferred save on a running VM says so in a popup: {:?}",
+        studio.toasts.items()
+    );
+    let saved: VmConfig = load_toml(
+        &directory
+            .path()
+            .join("vms")
+            .join(&studio.vm_name)
+            .join("vm.toml"),
+    )
+    .expect("rewritten vm.toml");
+    assert!(saved.audio, "the save itself still lands in vm.toml");
+}
+
+#[test]
+fn next_start_save_on_stopped_vm_pops_no_toast() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = saved_vm_studio(directory.path());
+    assert!(!studio.vm.launched, "the VM starts stopped in this fixture");
+
+    let _ = update(&mut studio, Message::ToggleVmAudio(true));
+
+    assert_eq!(studio.status.tone, Tone::Success);
+    assert!(
+        studio.toasts.is_empty(),
+        "next to a stopped VM the deferral needs no popup"
+    );
+}
+
+#[test]
+fn immediate_save_on_running_vm_pops_no_next_start_toast() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = saved_vm_studio(directory.path());
+    studio.vm.launched = true;
+
+    let _ = update(&mut studio, Message::SetClipboardEnabled(false));
+
+    assert_eq!(studio.status.tone, Tone::Success);
+    assert!(
+        !next_start_toast_shown(&studio),
+        "the clipboard policy retunes the running bridge at once"
+    );
+}
+
+#[test]
+fn display_bundle_splits_its_toast_by_field() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = saved_vm_studio(directory.path());
+    studio.vm.launched = true;
+
+    // Borderless applies to the running guest window on the next tick.
+    let _ = update(&mut studio, Message::ToggleBorderless(true));
+    assert_eq!(studio.status.tone, Tone::Success);
+    assert!(
+        !next_start_toast_shown(&studio),
+        "borderless is immediate: {:?}",
+        studio.toasts.items()
+    );
+
+    // The display count is baked into the registration: next start.
+    let _ = update(&mut studio, Message::SetDisplays(2));
+    assert_eq!(studio.status.tone, Tone::Success);
+    assert!(
+        next_start_toast_shown(&studio),
+        "the display count defers to the next start: {:?}",
+        studio.toasts.items()
+    );
+}
+
+#[test]
+fn failed_next_start_save_pops_no_toast() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = saved_vm_studio(directory.path());
+    studio.vm.launched = true;
+    // A fresh VM config has the installer attached, which refuses a
+    // disk-controller change without writing anything.
+    assert!(
+        studio
+            .vm_config
+            .as_ref()
+            .is_some_and(|config| config.installer_attached)
+    );
+
+    let _ = update(
+        &mut studio,
+        Message::SetVmDiskBus(reims_core::prelude::DiskBus::SataLegacy),
+    );
+
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(
+        !next_start_toast_shown(&studio),
+        "a refused save announces the refusal, never the deferral"
+    );
+}
+
 #[test]
 fn keymap_custom_tab_forces_selection_until_a_preset_is_picked() {
     let directory = tempfile::tempdir().expect("temp dir");

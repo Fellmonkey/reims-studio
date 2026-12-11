@@ -97,36 +97,70 @@ pub(crate) enum GuestTypedClipboard {
     },
 }
 
-/// Drops every older payload's staging dir under `clipboard_guest` after a
-/// successful delivery. Precision matters: only siblings whose names parse
-/// as u64 payload ids (other than the current one) are ours to remove —
-/// anything else in `clipboard-guest/` is not a payload dir — and symlinks
+/// The payload staging dirs under `clipboard-guest/`, freshest first by
+/// (modification time, payload id). Precision matters: only siblings whose
+/// names parse as u64 payload ids and that are real directories are ours —
+/// anything else in `clipboard-guest/` is not a payload dir, and symlinks
 /// are skipped, never followed.
-fn cleanup_stale_payload_dirs(parent: &Path, keep_id: u64) {
+fn payload_dirs_freshest_first(parent: &Path) -> Vec<(u64, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
+        return Vec::new();
     };
+    let mut dirs: Vec<(u64, PathBuf, Option<std::time::SystemTime>)> = Vec::new();
     for entry in entries.flatten() {
-        let stale = entry.path();
-        let Some(name) = stale.file_name() else {
+        let path = entry.path();
+        let Some(name) = path.file_name() else {
             continue;
         };
         let Ok(payload_id) = name.to_string_lossy().parse::<u64>() else {
             continue;
         };
-        if payload_id == keep_id {
-            continue;
-        }
-        let Ok(metadata) = std::fs::symlink_metadata(&stale) else {
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
         // Payload dirs only: a numeric regular file in clipboard-guest/ is
         // not a staging dir we made and is left alone.
-        if metadata.is_dir() {
-            let _ = std::fs::remove_dir_all(&stale);
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            continue;
+        }
+        dirs.push((payload_id, path, metadata.modified().ok()));
+    }
+    dirs.sort_by(|left, right| right.2.cmp(&left.2).then(right.0.cmp(&left.0)));
+    dirs.into_iter()
+        .map(|(payload_id, path, _modified)| (payload_id, path))
+        .collect()
+}
+
+/// Bounds the staging dirs under `clipboard-guest/` after a new payload
+/// was staged: keeps the current payload's dir plus the freshest other
+/// one (an app may still read the previous payload through a file
+/// reference the OS clipboard handed it), and removes every older dir.
+/// Runs whether or not the platform clipboard write landed — a staged
+/// payload supersedes the previous clipboard content either way, and a
+/// host whose clipboard write is unavailable would otherwise accumulate
+/// one staging dir (up to the bridge's files cap) per guest payload
+/// forever.
+fn cleanup_stale_payload_dirs(parent: &Path, keep_id: u64) {
+    let dirs = payload_dirs_freshest_first(parent);
+    let previous = dirs
+        .iter()
+        .find(|(payload_id, _path)| *payload_id != keep_id)
+        .map(|(payload_id, _path)| *payload_id);
+    for (payload_id, path) in &dirs {
+        if *payload_id != keep_id && Some(*payload_id) != previous {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// Bounds the staging dirs left under `clipboard-guest/` by a previous
+/// bridge session when a new bridge starts: keeps only the freshest
+/// payload dir (the last delivery) and removes the older ones, so dirs
+/// from a session whose payloads never got cleaned cannot outlive it.
+pub(super) fn cleanup_clipboard_guest_at_start(parent: &Path) {
+    for (index, (_payload_id, path)) in payload_dirs_freshest_first(parent).iter().enumerate() {
+        if index > 0 {
+            let _ = std::fs::remove_dir_all(path);
         }
     }
 }
@@ -542,10 +576,12 @@ pub(crate) fn guest_typed_clipboard(
             let applied = !paths.is_empty() && reims_platform::write_clipboard_files(&paths);
             if applied {
                 post_clipboard_ack(&agent, port, token, id);
-                // The staging folder for this payload is delivered; drop
-                // every older payload's staging dir so they do not leak.
-                cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
             }
+            // Bound the staging dirs whether or not the OS write landed
+            // (see cleanup_stale_payload_dirs): this payload supersedes
+            // the previous one, and a host without a working platform
+            // write must not leak one dir per guest payload.
+            cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
             Ok(GuestTypedClipboard::Files { id, dir, applied })
         }
         reims_guest_bridge::ClipboardKind::Image => {
@@ -576,9 +612,93 @@ pub(crate) fn guest_typed_clipboard(
             let applied = reims_platform::write_clipboard_png(&png);
             if applied {
                 post_clipboard_ack(&agent, port, token, id);
-                cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
             }
+            // Same bound as the Files branch: staging a new payload
+            // supersedes the previous one even when the platform write
+            // is unavailable and the staged PNG is the delivery.
+            cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
             Ok(GuestTypedClipboard::Image { id, dir, applied })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cleanup_clipboard_guest_at_start, cleanup_stale_payload_dirs};
+
+    /// Builds `clipboard-guest/` with payload dirs `ids` (each holding one
+    /// file, created in ascending order so mtimes and ids agree on the
+    /// freshest-first order) plus one non-numeric dir and one numeric
+    /// regular file that the cleanup must never touch.
+    fn staging_fixture(ids: &[u64]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let parent = directory.path().join("clipboard-guest");
+        for id in ids {
+            let dir = parent.join(id.to_string());
+            std::fs::create_dir_all(&dir).expect("payload dir");
+            std::fs::write(dir.join("file.txt"), b"payload").expect("payload file");
+        }
+        std::fs::create_dir_all(parent.join("keepme")).expect("non-numeric dir");
+        std::fs::write(parent.join("9"), b"not a dir").expect("numeric file");
+        (directory, parent)
+    }
+
+    #[test]
+    fn stale_cleanup_keeps_current_and_freshest_other_only() {
+        let (_directory, parent) = staging_fixture(&[1, 2, 3]);
+
+        // Staging payload 2 (the middle id): the freshest other dir (3)
+        // survives alongside it; the older dir (1) is removed. Anything
+        // that is not a numeric payload dir is left alone.
+        cleanup_stale_payload_dirs(&parent, 2);
+        assert!(parent.join("2").is_dir(), "current payload kept");
+        assert!(parent.join("3").is_dir(), "freshest previous kept");
+        assert!(!parent.join("1").exists(), "older payload removed");
+        assert!(parent.join("keepme").is_dir(), "non-numeric dir untouched");
+        assert!(parent.join("9").is_file(), "numeric regular file untouched");
+
+        // Staging the newest payload next keeps it and the previous one.
+        cleanup_stale_payload_dirs(&parent, 3);
+        assert!(parent.join("3").is_dir());
+        assert!(parent.join("2").is_dir(), "previous payload kept");
+    }
+
+    #[test]
+    fn start_cleanup_keeps_only_the_freshest_payload_dir() {
+        let (_directory, parent) = staging_fixture(&[1, 2, 3]);
+        // A missing parent (fresh install) is not an error.
+        cleanup_clipboard_guest_at_start(&parent.join("missing"));
+
+        cleanup_clipboard_guest_at_start(&parent);
+        assert!(parent.join("3").is_dir(), "freshest delivery kept");
+        assert!(!parent.join("2").exists(), "older payload removed");
+        assert!(!parent.join("1").exists(), "older payload removed");
+        assert!(parent.join("keepme").is_dir(), "non-numeric dir untouched");
+        assert!(parent.join("9").is_file(), "numeric regular file untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_cleanup_skips_symlinked_payload_dirs() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let parent = directory.path().join("clipboard-guest");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(outside.join("4")).expect("outside payload dir");
+        std::fs::create_dir_all(&parent).expect("parent");
+        std::fs::create_dir_all(parent.join("5")).expect("current payload dir");
+        std::os::unix::fs::symlink(outside.join("4"), parent.join("4")).expect("symlink");
+
+        cleanup_stale_payload_dirs(&parent, 5);
+        assert!(
+            outside.join("4").is_dir(),
+            "a symlinked payload dir is never followed or removed"
+        );
+        assert!(
+            std::fs::symlink_metadata(parent.join("4"))
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "the symlink itself is left alone"
+        );
     }
 }

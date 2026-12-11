@@ -562,6 +562,59 @@ class GuestAgentScriptTests(unittest.TestCase):
         self.assertIn('report_last_error="none"', report_seg)
         self.assertIn("tr -dc 'a-z0-9-'", report_seg)
 
+    def test_files_apply_prunes_old_clipboard_dirs(self) -> None:
+        apply = function_body(self.text, "apply_typed_from_host")
+        prune = function_body(self.text, "prune_old_clipboard_dirs")
+        # Every applied host->guest files payload stages a fresh
+        # ~/ReimsClipboard-<id>/; without pruning the home folder grows
+        # by one dir (up to the bridge files cap) per payload forever.
+        # The prune lists real staging dirs only (find -type d excludes
+        # symlinks), sorted ascending by mtime, keeps the just-applied
+        # dir ($1) plus the freshest other, and removes the rest.
+        self.assertIn("-name 'ReimsClipboard-*'", prune)
+        self.assertIn("-type d", prune)
+        self.assertIn("stat -f '%m %N'", prune)
+        self.assertIn("sort -n", prune)
+        self.assertIn('[ "$prune_path" != "$1" ]', prune)
+        self.assertIn('rm -rf "$prune_path"', prune)
+        self.assertIn('rm -f "$prune_list_file"', prune)
+        # Call site: exactly once, inside the files branch's
+        # successful-apply block (after the applied marker is recorded,
+        # before the failure branch) — a failed apply prunes nothing,
+        # and the current dir is passed explicitly so it can never be
+        # the one removed.
+        self.assertEqual(apply.count('prune_old_clipboard_dirs "$download_dir"'), 1)
+        applied_at = apply.index('if [ "$typed_applied" -eq 1 ]')
+        prune_at = apply.index('prune_old_clipboard_dirs "$download_dir"')
+        failed_at = apply.index("note_typed_failure typed_files_failed")
+        self.assertLess(applied_at, prune_at)
+        self.assertLess(prune_at, failed_at)
+        # The timeout-after-write probe also counts as applied, so its
+        # path prunes too: the call sits after the rc-124 probe that
+        # can set typed_applied=1, not inside the rc==0 arm alone.
+        probe_at = apply.index("timeout_write_landed files")
+        self.assertLess(probe_at, prune_at)
+
+    def test_err_log_is_pruned_in_place(self) -> None:
+        # launchd appends the agent's stderr to StandardErrorPath with
+        # no rotation; the loop truncates it in place past 1 MiB on the
+        # slow mount cadence instead of letting one long session grow
+        # the file without bound.
+        plist = (ROOT / "guest-agent" / "reims-clip-agent.plist").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("<key>StandardErrorPath</key>", plist)
+        self.assertIn("/tmp/reims-clip-agent.err.log", plist)
+        prune = function_body(self.text, "prune_err_log")
+        self.assertIn('agent_err_log_file="/tmp/reims-clip-agent.err.log"', self.text)
+        self.assertIn('stat -f %z "$agent_err_log_file"', prune)
+        self.assertIn("-gt 1048576", prune)
+        self.assertIn(': > "$agent_err_log_file"', prune)
+        # Called from the main loop's slow cadence block, not per tick.
+        loop_at = self.text.index("while true; do")
+        self.assertGreater(self.text.index("prune_err_log || true"), loop_at)
+        self.assertIn("prune_err_log || true", self.text[loop_at:])
+
     def test_all_curl_calls_live_in_bridge_helpers(self) -> None:
         current = ""
         for line in self.text.splitlines():

@@ -975,6 +975,7 @@ act-vm-autosetup-not-saved = Impossible d'enregistrer la configuration automatiq
 act-vm-resolution-saved = Résolution enregistrée — elle s'applique au prochain démarrage.
 act-vm-resolution-saved-log = Résolution enregistrée dans vm.toml.
 act-vm-resolution-not-saved = Impossible d'enregistrer la résolution : { $error }
+act-applies-next-start = S'applique au prochain démarrage de la VM
 act-importing-disk = Import du disque existant…
 act-importing-disk-desc = Conversion du disque en qcow2 dans le dossier de la VM.
 act-cancelling-import = Annulation de l'import du disque…

@@ -191,9 +191,56 @@ fn queue_type_via_bridge(root: &Path, text: &str) -> Result<(), String> {
 /// in [`wait_queued_paste`]) — they prove nothing about the paste.
 const EMPTY_POLLS_AFTER_PENDING: u32 = 2;
 
+/// One `GET /input/paste-pending` answer, decoded. The bridge serves
+/// exactly three body shapes: `<seq>` while a paste is staged
+/// ([`PastePoll::Pending`]), the `done:<seq>` completion marker while
+/// idle after the latest paste was pressed and confirmed
+/// ([`PastePoll::Done`]), and an empty body
+/// ([`PastePoll::Empty`] — nothing pending, no completion on record,
+/// or an older bridge that never learned the marker).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PastePoll {
+    /// A paste is staged and waiting for a presser to claim it.
+    Pending(u64),
+    /// The latest completed paste, sequence carried along. Observed by
+    /// this waiter (which only polls after its own `/input/type` POST,
+    /// and the bridge clears the marker on that POST and on every new
+    /// staging) it can only be a paste that completed after that POST
+    /// — pressed by the other presser, possibly without this waiter
+    /// ever seeing it pending.
+    Done(u64),
+    /// Nothing pending and no completion marker.
+    Empty,
+}
+
+/// Parses one `paste-pending` body into a [`PastePoll`]. A malformed
+/// or non-numeric body (including a `done:` prefix with no valid
+/// positive sequence behind it) is an `Err`, so the wait loop treats
+/// it like a failed read — sleep and poll again — never as a cleared
+/// paste.
+fn parse_paste_poll_body(body: &str) -> Result<PastePoll, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(PastePoll::Empty);
+    }
+    if let Some(rest) = trimmed.strip_prefix("done:") {
+        return match rest.trim().parse::<u64>() {
+            Ok(seq) if seq > 0 => Ok(PastePoll::Done(seq)),
+            Ok(_) => Err(String::from("bad paste-pending body: done sequence is 0")),
+            Err(error) => Err(format!("bad paste-pending body: {error}")),
+        };
+    }
+    trimmed
+        .parse::<u64>()
+        .map(PastePoll::Pending)
+        .map_err(|error| format!("bad paste-pending body: {error}"))
+}
+
 /// Waits for the guest agent to stage the queued text, claims the paste
 /// if the GUI tick has not, presses Cmd+V over QMP, and confirms — or
-/// returns once the pending paste clears (the GUI pressed it).
+/// returns once the bridge reports the paste done (the GUI pressed
+/// it, seen directly as the `done:<seq>` marker or as the pending
+/// paste clearing).
 fn service_queued_paste(
     root: &Path,
     agent: &ureq::Agent,
@@ -206,10 +253,11 @@ fn service_queued_paste(
     // is even pending; the bridge's own 10 s window is per staged POST
     // and re-arms per attempt, so this wait gets a wider budget.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
-    // `fetch_pending`: `Ok(None)` is the bridge saying nothing is staged
-    // (empty `paste-pending` body); transport/body/parse failures are
-    // `Err` so the wait loop never mistakes them for a cleared paste.
-    let mut fetch_pending = || -> Result<Option<u64>, String> {
+    // `fetch_pending`: `Ok(PastePoll::Empty)` is the bridge saying
+    // nothing is staged and no paste completed (empty body);
+    // transport/body/parse failures are `Err` so the wait loop never
+    // mistakes them for a cleared paste.
+    let mut fetch_pending = || -> Result<PastePoll, String> {
         let mut response = agent
             .get(&format!("http://127.0.0.1:{port}/input/paste-pending"))
             .header("Authorization", &auth)
@@ -219,14 +267,7 @@ fn service_queued_paste(
             .body_mut()
             .read_to_string()
             .map_err(|error| format!("reading the pending paste failed: {error}"))?;
-        let trimmed = body.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        trimmed
-            .parse::<u64>()
-            .map(Some)
-            .map_err(|error| format!("bad paste-pending body: {error}"))
+        parse_paste_poll_body(&body)
     };
     let mut try_claim = |seq: u64, claim_token: &str| {
         crate::bridge::claim_paste(agent, port, token, claim_token, seq)
@@ -248,22 +289,24 @@ fn service_queued_paste(
 /// The claim race between this process and the GUI tick, factored over
 /// its three effects so tests can drive it with a fake bridge:
 ///
-/// - `fetch_pending` reports the staged seq (`Ok(Some(seq))`), nothing
-///   staged (`Ok(None)` — the bridge's empty body after a done), or a
-///   failed read (`Err`).
+/// - `fetch_pending` reports the staged seq (`Ok(PastePoll::Pending)`),
+///   the `done:<seq>` completion marker (`Ok(PastePoll::Done)`),
+///   nothing staged (`Ok(PastePoll::Empty)`), or a failed read (`Err`).
 /// - `try_claim(seq, token)` claims the paste for this presser:
 ///   `Ok(true)` won, `Ok(false)` a 409 (the other presser holds it),
 ///   `Err` transport failure.
 /// - `press_and_confirm(seq, token)` presses Cmd+V and confirms.
 ///
-/// Exit conditions: our claim wins and the press confirms (`Ok`); or a
-/// pending paste we saw is gone for [`EMPTY_POLLS_AFTER_PENDING`]
-/// consecutive polls — the other presser claimed, pressed and
-/// confirmed between our polls, which is exactly the successful
-/// insertion the caller is waiting for (`Ok`, never having claimed).
-/// A 409 therefore never spins to the deadline: it keeps polling until
-/// the pending clears. Only a paste that never becomes pending at all
-/// (the agent never staged) hits the deadline `Err`.
+/// Exit conditions: our claim wins and the press confirms (`Ok`); a
+/// `Done(seq)` marker arrives (`Ok`, never having claimed — see the
+/// arm below); or a pending paste we saw is gone for
+/// [`EMPTY_POLLS_AFTER_PENDING`] consecutive empty polls — the other
+/// presser claimed, pressed and confirmed between our polls, which is
+/// exactly the successful insertion the caller is waiting for (`Ok`,
+/// never having claimed; kept for bridges too old to serve the
+/// marker). A 409 therefore never spins to the deadline: it keeps
+/// polling until the pending clears. Only a paste that never becomes
+/// pending at all (the agent never staged) hits the deadline `Err`.
 fn wait_queued_paste<F, C, P>(
     deadline: std::time::Instant,
     poll_interval: std::time::Duration,
@@ -272,7 +315,7 @@ fn wait_queued_paste<F, C, P>(
     press_and_confirm: &mut P,
 ) -> Result<(), String>
 where
-    F: FnMut() -> Result<Option<u64>, String>,
+    F: FnMut() -> Result<PastePoll, String>,
     C: FnMut(u64, &str) -> Result<bool, String>,
     P: FnMut(u64, &str) -> Result<(), String>,
 {
@@ -293,7 +336,29 @@ where
             // a still-staged one. Sleep and poll again without touching
             // the empty streak.
             Err(_) => std::thread::sleep(poll_interval),
-            Ok(None) => {
+            // The other presser finished. This waiter only starts
+            // polling after its own `POST /input/type` succeeded, and
+            // that POST returns no sequence (the 204 body is discarded
+            // in `queue_type_via_bridge`), so the sequence cannot be
+            // compared against "ours" here. What makes the marker
+            // trustworthy anyway: the bridge clears its last-done
+            // marker both when text is queued (`/input/type`) and when
+            // a paste is newly staged, so a `done:<seq>` observed by
+            // this poll loop completed *after* our POST — the GUI tick
+            // in this same process claimed, pressed and confirmed,
+            // possibly entirely between two of our polls (the case
+            // `saw_pending` never caught and used to hang to the
+            // deadline). Our own completion never arrives here: a won
+            // claim returns through `press_and_confirm` directly. The
+            // consciously accepted residue: a paste staged *before*
+            // our POST (e.g. an IME phrase queued moments earlier)
+            // completing in the same window would also read as our
+            // success. The only competitor is the GUI tick of this
+            // same user's session serving the same input queue, and
+            // sequential CLI commands cannot be overtaken from outside
+            // that window — the marker is the best signal available.
+            Ok(PastePoll::Done(_seq)) => return Ok(()),
+            Ok(PastePoll::Empty) => {
                 if saw_pending {
                     empty_polls += 1;
                     if empty_polls >= EMPTY_POLLS_AFTER_PENDING {
@@ -302,7 +367,7 @@ where
                 }
                 std::thread::sleep(poll_interval);
             }
-            Ok(Some(seq)) => {
+            Ok(PastePoll::Pending(seq)) => {
                 saw_pending = true;
                 empty_polls = 0;
                 let claim_token = match &claim_for {
@@ -497,14 +562,14 @@ pub(super) fn drag_outcome(root: &Path, args: &[String]) -> CmdOutcome {
 
 #[cfg(test)]
 mod queued_paste_tests {
-    use super::wait_queued_paste;
+    use super::{PastePoll, parse_paste_poll_body, wait_queued_paste};
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     /// Scripted `paste-pending` answers.
-    type PendingScript = VecDeque<Result<Option<u64>, String>>;
+    type PendingScript = VecDeque<Result<PastePoll, String>>;
 
     /// Scripted `paste-pending` answers plus call logs for the claim
     /// and press effects. `presses` records `(seq, token)` pairs the
@@ -517,7 +582,7 @@ mod queued_paste_tests {
     }
 
     impl FakeBridge {
-        fn new(script: Vec<Result<Option<u64>, String>>) -> Self {
+        fn new(script: Vec<Result<PastePoll, String>>) -> Self {
             Self {
                 script: Rc::new(RefCell::new(script.into())),
                 fetches: Rc::new(RefCell::new(0)),
@@ -545,7 +610,7 @@ mod queued_paste_tests {
     ) -> Result<(), String> {
         let script = Rc::clone(&bridge.script);
         let fetches = Rc::clone(&bridge.fetches);
-        let mut fetch_pending = move || -> Result<Option<u64>, String> {
+        let mut fetch_pending = move || -> Result<PastePoll, String> {
             *fetches.borrow_mut() += 1;
             script
                 .borrow_mut()
@@ -579,11 +644,11 @@ mod queued_paste_tests {
         // The extra scripted seq after the two empty polls proves the
         // loop exited on the second empty poll instead of polling on.
         let bridge = FakeBridge::new(vec![
-            Ok(Some(7)),
-            Ok(Some(7)),
-            Ok(None),
-            Ok(None),
-            Ok(Some(9)),
+            Ok(PastePoll::Pending(7)),
+            Ok(PastePoll::Pending(7)),
+            Ok(PastePoll::Empty),
+            Ok(PastePoll::Empty),
+            Ok(PastePoll::Pending(9)),
         ]);
         let outcome = run_wait(&bridge, Ok(false), Ok(()));
         assert_eq!(outcome, Ok(()));
@@ -595,7 +660,13 @@ mod queued_paste_tests {
     fn single_empty_poll_does_not_finish() {
         // One empty poll between sightings (agent re-staging) must not
         // be mistaken for the other presser's done.
-        let bridge = FakeBridge::new(vec![Ok(Some(7)), Ok(None), Ok(Some(7)), Ok(None), Ok(None)]);
+        let bridge = FakeBridge::new(vec![
+            Ok(PastePoll::Pending(7)),
+            Ok(PastePoll::Empty),
+            Ok(PastePoll::Pending(7)),
+            Ok(PastePoll::Empty),
+            Ok(PastePoll::Empty),
+        ]);
         let outcome = run_wait(&bridge, Ok(false), Ok(()));
         assert_eq!(outcome, Ok(()));
         assert_eq!(bridge.fetch_count(), 5);
@@ -607,11 +678,11 @@ mod queued_paste_tests {
         // Failed reads between empty polls neither finish the wait nor
         // reset the streak: only genuine empty answers count.
         let bridge = FakeBridge::new(vec![
-            Ok(Some(7)),
+            Ok(PastePoll::Pending(7)),
             Err(String::from("connection reset")),
-            Ok(None),
+            Ok(PastePoll::Empty),
             Err(String::from("connection reset")),
-            Ok(None),
+            Ok(PastePoll::Empty),
         ]);
         let outcome = run_wait(&bridge, Ok(false), Ok(()));
         assert_eq!(outcome, Ok(()));
@@ -625,9 +696,9 @@ mod queued_paste_tests {
         // never claim or press anything.
         let bridge = FakeBridge::new(Vec::new());
         let fetches = Rc::clone(&bridge.fetches);
-        let mut fetch_pending = move || -> Result<Option<u64>, String> {
+        let mut fetch_pending = move || -> Result<PastePoll, String> {
             *fetches.borrow_mut() += 1;
-            Ok(None)
+            Ok(PastePoll::Empty)
         };
         let claims = Rc::clone(&bridge.claims);
         let mut try_claim = |seq: u64, claim_token: &str| {
@@ -654,7 +725,7 @@ mod queued_paste_tests {
 
     #[test]
     fn our_claim_presses_once_under_our_token() {
-        let bridge = FakeBridge::new(vec![Ok(Some(3))]);
+        let bridge = FakeBridge::new(vec![Ok(PastePoll::Pending(3))]);
         let outcome = run_wait(&bridge, Ok(true), Ok(()));
         assert_eq!(outcome, Ok(()));
         let presses = bridge.presses();
@@ -671,9 +742,58 @@ mod queued_paste_tests {
 
     #[test]
     fn press_failure_propagates() {
-        let bridge = FakeBridge::new(vec![Ok(Some(5))]);
+        let bridge = FakeBridge::new(vec![Ok(PastePoll::Pending(5))]);
         let outcome = run_wait(&bridge, Ok(true), Err(String::from("QMP error: boom")));
         assert_eq!(outcome, Err(String::from("QMP error: boom")));
         assert_eq!(bridge.presses().len(), 1);
+    }
+
+    #[test]
+    fn done_marker_without_saw_pending_is_success() {
+        // The regression this seam exists for: the GUI tick claimed,
+        // pressed and confirmed the whole paste between two of this
+        // waiter's polls, so pending was never seen (`saw_pending`
+        // stays false). The bridge's `done:<seq>` marker is the only
+        // evidence, and it must succeed at once — claim answer is
+        // agreeable (`Ok(true)`) on purpose: the loop must not even
+        // claim, let alone press.
+        let bridge = FakeBridge::new(vec![Ok(PastePoll::Done(7)), Ok(PastePoll::Pending(9))]);
+        let outcome = run_wait(&bridge, Ok(true), Ok(()));
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(bridge.fetch_count(), 1, "exited on the first poll");
+        assert!(bridge.claims.borrow().is_empty(), "never claimed");
+        assert!(bridge.presses().is_empty(), "we never pressed");
+    }
+
+    #[test]
+    fn pending_then_done_marker_is_success() {
+        // Pending seen, our claim refused (409), then the completion
+        // marker instead of two empty polls: success on the marker
+        // itself, without waiting out the empty streak.
+        let bridge = FakeBridge::new(vec![
+            Ok(PastePoll::Pending(7)),
+            Ok(PastePoll::Done(7)),
+            Ok(PastePoll::Pending(9)),
+        ]);
+        let outcome = run_wait(&bridge, Ok(false), Ok(()));
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(bridge.fetch_count(), 2);
+        assert!(bridge.presses().is_empty(), "we never pressed");
+    }
+
+    #[test]
+    fn pending_body_parses_all_three_shapes() {
+        assert_eq!(parse_paste_poll_body(""), Ok(PastePoll::Empty));
+        assert_eq!(parse_paste_poll_body("  \n"), Ok(PastePoll::Empty));
+        assert_eq!(parse_paste_poll_body("7"), Ok(PastePoll::Pending(7)));
+        assert_eq!(parse_paste_poll_body("done:7"), Ok(PastePoll::Done(7)));
+        assert_eq!(parse_paste_poll_body(" done:42 "), Ok(PastePoll::Done(42)));
+        // Malformed bodies are failed reads, never a cleared paste.
+        for body in ["done:", "done:x", "done:0", "garbage", "7x"] {
+            assert!(
+                parse_paste_poll_body(body).is_err(),
+                "{body:?} must not parse as a poll answer"
+            );
+        }
     }
 }

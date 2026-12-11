@@ -27,6 +27,7 @@ mod keyboard;
 #[cfg(test)]
 pub(crate) use fake::{
     FakeAction, FakeQmpStream, bind_fake_qmp_socket, lock_for_test, serve_fake_qmp,
+    serve_fake_qmp_listener, wake_fake_qmp_listener,
 };
 pub(crate) use keyboard::{
     KEY_PACE, canonical_host_chord, char_qcodes, execute_command, expect_success, parse_key_chord,

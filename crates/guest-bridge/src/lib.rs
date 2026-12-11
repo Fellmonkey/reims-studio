@@ -664,9 +664,20 @@ pub(crate) struct PasteState {
     /// invocation); only that exact pair may press and confirm.
     pub(crate) claimed: Option<(u64, String)>,
     /// Last sequence the host confirmed by pressing the paste chord.
+    /// Kept for the agent's wait loop and the idempotent confirm retry;
+    /// unlike [`Self::last_done_seq`] it is not cleared by new work.
     pub(crate) done_seq: u64,
     /// Claim token of the last confirmed paste, so a retried
     /// `/input/paste-done` from the same presser stays idempotent while a
     /// different token is refused even after the claim itself cleared.
     pub(crate) done_token: Option<String>,
+    /// Sequence of the most recently completed paste, served by
+    /// `GET /input/paste-pending` as the `done:<seq>` completion marker
+    /// while nothing is pending. Separate from `done_seq` so it can be
+    /// cleared aggressively without disturbing the agent wait or the
+    /// confirm-retry idempotency: a newly staged paste and a newly
+    /// queued `/input/type` both clear it, so a waiter that starts
+    /// polling after its own queue-the-text POST can never mistake a
+    /// previous paste's completion for its own.
+    pub(crate) last_done_seq: Option<u64>,
 }

@@ -1222,15 +1222,18 @@ mod tests {
             std::fs::create_dir_all(parent).expect("socket dir");
         }
         let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("fake qmp listener");
-        // One cached session carries both `key` invocations below; the
-        // fake serves that single connection until the client hangs up
-        // (the test invalidates the session before joining). The handler
-        // records every send-key frame in the shared captured list (the
-        // serve loop appends each request before calling it) and replies
-        // success to each.
+        // One cached session normally carries both `key` invocations
+        // below; the fake nevertheless accepts successive connections
+        // (like QEMU) so a cached session dropped and redialed between
+        // invocations — parallel tests invalidate the shared session —
+        // still reaches the same handler instead of a refused connect.
+        // The handler records every send-key frame in the captured list
+        // (the serve loop appends each request before calling it) and
+        // replies success to each.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = stop.clone();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept qmp");
-            crate::qmp::serve_fake_qmp(stream, |request, _captured| {
+            crate::qmp::serve_fake_qmp_listener(listener, &server_stop, |request, _captured| {
                 assert!(
                     matches!(
                         request["execute"].as_str(),
@@ -1276,9 +1279,12 @@ mod tests {
         );
         assert_eq!(outcome.code, 0, "{}", outcome.human);
 
-        // Hang up the cached session so the fake's read loop ends.
+        // Hang up the cached session, then stop the fake's accept loop
+        // with a wake connection so its thread can be joined.
         crate::qmp::invalidate_qmp_session();
-        let all_requests = server.join().expect("fake qmp server");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::qmp::wake_fake_qmp_listener(&socket).expect("wake fake qmp listener");
+        let (all_requests, _connections) = server.join().expect("fake qmp server");
         let captured: Vec<serde_json::Value> = all_requests
             .into_iter()
             .filter(|request| request["execute"] == "send-key")
@@ -1315,9 +1321,13 @@ mod tests {
             std::fs::create_dir_all(parent).expect("socket dir");
         }
         let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("fake qmp listener");
+        // The fake accepts successive connections (like QEMU) so the
+        // three round-trips below still land when a parallel test drops
+        // the shared cached session and the next `execute` redials.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = stop.clone();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept qmp");
-            crate::qmp::serve_fake_qmp(stream, |request, _captured| {
+            crate::qmp::serve_fake_qmp_listener(listener, &server_stop, |request, _captured| {
                 match request["execute"].as_str() {
                     Some("qmp_capabilities" | "query-status") => crate::qmp::FakeAction::AutoReply,
                     _ => match request["arguments"]["case"].as_str() {
@@ -1373,6 +1383,8 @@ mod tests {
         assert_eq!(outcome.data, nested_reply);
 
         crate::qmp::invalidate_qmp_session();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::qmp::wake_fake_qmp_listener(&socket).expect("wake fake qmp listener");
         let _ = server.join().expect("fake qmp server");
         let _ = std::fs::remove_file(&socket);
     }
@@ -1381,7 +1393,6 @@ mod tests {
     /// order, over a single accepted QMP connection.
     #[test]
     fn fake_qmp_type_sends_each_character_once_on_one_connection() {
-        use std::sync::Arc;
         let _session_lock = crate::qmp::lock_for_test();
 
         let directory = tempfile::tempdir().expect("temp dir");
@@ -1396,13 +1407,13 @@ mod tests {
             std::fs::create_dir_all(parent).expect("socket dir");
         }
         let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("fake qmp listener");
-        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let server_connections = connections.clone();
+        // The fake accepts successive connections (like QEMU), but the
+        // typed run below must still arrive over a single one; the
+        // served-connection count from the accept loop is asserted below.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = stop.clone();
         let server = std::thread::spawn(move || {
-            // Exactly one accepted connection serves the whole typed run.
-            let (stream, _) = listener.accept().expect("accept qmp");
-            server_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            crate::qmp::serve_fake_qmp(stream, |request, _captured| {
+            crate::qmp::serve_fake_qmp_listener(listener, &server_stop, |request, _captured| {
                 assert!(
                     matches!(
                         request["execute"].as_str(),
@@ -1428,12 +1439,10 @@ mod tests {
         assert_eq!(outcome.data["chars_sent"], 5);
 
         crate::qmp::invalidate_qmp_session();
-        let all_requests = server.join().expect("fake qmp server");
-        assert_eq!(
-            connections.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the typed run used a single QMP connection"
-        );
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::qmp::wake_fake_qmp_listener(&socket).expect("wake fake qmp listener");
+        let (all_requests, connections) = server.join().expect("fake qmp server");
+        assert_eq!(connections, 1, "the typed run used a single QMP connection");
         let captured: Vec<serde_json::Value> = all_requests
             .into_iter()
             .filter(|request| request["execute"] == "send-key")

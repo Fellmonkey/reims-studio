@@ -975,6 +975,7 @@ act-vm-autosetup-not-saved = Não foi possível salvar a configuração automát
 act-vm-resolution-saved = Resolução salva — aplica-se na próxima inicialização.
 act-vm-resolution-saved-log = Resolução salva em vm.toml.
 act-vm-resolution-not-saved = Não foi possível salvar a resolução: { $error }
+act-applies-next-start = Aplica-se na próxima inicialização da VM
 act-importing-disk = Importando disco existente…
 act-importing-disk-desc = Convertendo o disco para qcow2 na pasta da VM.
 act-cancelling-import = Cancelando a importação do disco…

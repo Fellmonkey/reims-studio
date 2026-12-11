@@ -1548,12 +1548,16 @@ async fn staged_paste_waits_for_host_confirmation() {
 
     let response = agent.await.expect("paste request task");
     assert!(response.contains("200 OK"), "got: {response}");
+    // After the confirmation the pending slot is no longer empty: it
+    // serves the `done:<seq>` completion marker, so a waiter that
+    // never saw seq 7 pending (the press+confirm landed between its
+    // polls) still learns the paste completed instead of timing out.
     let response = request_bytes(
         fixture.address,
         &http_request("GET", "/input/paste-pending", b""),
     )
     .await;
-    assert!(response_body(&response).is_empty());
+    assert_eq!(response_body(&response), b"done:7");
 
     // Bad sequences are rejected on both endpoints.
     let response = request(
@@ -1562,6 +1566,85 @@ async fn staged_paste_waits_for_host_confirmation() {
     )
     .await;
     assert!(response.contains("400 Bad Request"), "got: {response}");
+}
+
+#[tokio::test]
+async fn paste_pending_done_marker_lifecycle() {
+    let fixture = fixture().await;
+    // Helper: the current `GET /input/paste-pending` body.
+    async fn pending_body(address: SocketAddr) -> Vec<u8> {
+        let response =
+            request_bytes(address, &http_request("GET", "/input/paste-pending", b"")).await;
+        response_body(&response).to_vec()
+    }
+
+    // Nothing staged and nothing completed yet: empty body.
+    assert!(pending_body(fixture.address).await.is_empty());
+
+    // Stage + claim + confirm seq 7 (the agent holds its POST open).
+    let address = fixture.address;
+    let agent =
+        tokio::spawn(
+            async move { request(address, &http_request("POST", "/input/paste", b"7")).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(pending_body(fixture.address).await, b"7");
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/input/paste-claim", b"7:presser-a"),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/input/paste-done", b"7:presser-a"),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    let response = agent.await.expect("paste request task");
+    assert!(response.contains("200 OK"), "got: {response}");
+
+    // The completion marker is served (repeatedly) while idle: this is
+    // what lets a CLI waiter that missed the pending window succeed.
+    assert_eq!(pending_body(fixture.address).await, b"done:7");
+    assert_eq!(pending_body(fixture.address).await, b"done:7");
+
+    // Newly queued typing clears the stale marker, so the queueing
+    // waiter's first polls cannot mistake seq 7's completion for its
+    // own (its paste has not even been staged yet).
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/input/type", "ещё текст".as_bytes()),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    assert!(pending_body(fixture.address).await.is_empty());
+
+    // A fresh staging supersedes the marker too: pending wins over any
+    // previous completion, and completing the new paste replaces the
+    // marker with the new sequence.
+    let address = fixture.address;
+    let agent =
+        tokio::spawn(
+            async move { request(address, &http_request("POST", "/input/paste", b"8")).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(pending_body(fixture.address).await, b"8");
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/input/paste-claim", b"8:presser-b"),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/input/paste-done", b"8:presser-b"),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    let response = agent.await.expect("paste request task");
+    assert!(response.contains("200 OK"), "got: {response}");
+    assert_eq!(pending_body(fixture.address).await, b"done:8");
 }
 
 #[tokio::test]

@@ -79,6 +79,7 @@ clip_detect_tmp_file="${state_dir}/clip-types.txt"
 pasteboard_probe_tmp_file="${state_dir}/pasteboard-probe.bin"
 osa_out_file="${state_dir}/osascript.out"
 osa_err_file="${state_dir}/osascript.err"
+agent_err_log_file="/tmp/reims-clip-agent.err.log"
 folders_fetched_file="${state_dir}/.reims-folders.fetched"
 host_retry_file="${state_dir}/clipboard-host-retry"
 guest_files_retry_file="${state_dir}/clipboard-guest-files.retry"
@@ -195,6 +196,23 @@ valid_root_id() {
 # mount-listing site goes through here so the match shape stays identical.
 is_mounted() {
   mount | grep -qF "on $1 ("
+}
+
+# launchd appends this shell's stderr to StandardErrorPath (see the
+# plist) with no rotation of its own, so a stderr-spamming failure mode
+# would grow that file for the whole session. Bound it in place: past
+# 1 MiB the file is truncated (launchd writes append-mode, so the next
+# write lands at the new end). Best effort; a missing or unreadable log
+# (manual runs outside launchd) is a no-op.
+prune_err_log() {
+  err_log_size="$(stat -f %z "$agent_err_log_file" 2>/dev/null || true)"
+  case "$err_log_size" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  if [ "$err_log_size" -gt 1048576 ]; then
+    : > "$agent_err_log_file" 2>/dev/null || true
+  fi
+  return 0
 }
 
 # Prints $1 escaped for embedding in a JSON string: backslash, quote, tab
@@ -859,6 +877,43 @@ timeout_write_landed() {
   [ -n "$twl_probe_sum" ] && [ "$twl_probe_sum" = "$twl_expected_sum" ]
 }
 
+# Prunes ~/ReimsClipboard-<id>/ staging dirs after a files payload was
+# successfully applied: $1 is the just-applied payload's dir and is never
+# removed. Every applied payload stages a fresh dir (up to the bridge's
+# files cap each), while the pasteboard only ever points at the newest
+# one, so without pruning the home folder grows by one dir per files
+# clipboard forever. Keeps the current dir plus the freshest other dir
+# by mtime (an app may still read the previous payload through the file
+# reference it pasted), and removes every older one. Line-based
+# find+stat (home paths may contain spaces), sorted ascending by mtime
+# in a temp list file outside the ReimsClipboard-* namespace
+# (find -type d also excludes symlinks: only real staging dirs go).
+# Best effort: any listing failure leaves the dirs alone, and callers
+# invoke this only after a successful apply, never after a failed one.
+prune_old_clipboard_dirs() {
+  prune_list_file="${state_dir}/clipboard-dirs-prune.txt"
+  prune_freshest_other=""
+  find "$HOME" -maxdepth 1 -type d -name 'ReimsClipboard-*' \
+    -exec stat -f '%m %N' {} + 2>/dev/null | LC_ALL=C sort -n \
+    > "$prune_list_file" 2>/dev/null || true
+  while IFS= read -r prune_line || [ -n "$prune_line" ]; do
+    [ -n "$prune_line" ] || continue
+    prune_path="${prune_line#* }"
+    if [ "$prune_path" != "$1" ]; then
+      prune_freshest_other="$prune_path"
+    fi
+  done < "$prune_list_file"
+  while IFS= read -r prune_line || [ -n "$prune_line" ]; do
+    [ -n "$prune_line" ] || continue
+    prune_path="${prune_line#* }"
+    if [ "$prune_path" != "$1" ] && [ "$prune_path" != "$prune_freshest_other" ]; then
+      rm -rf "$prune_path" 2>/dev/null || true
+    fi
+  done < "$prune_list_file"
+  rm -f "$prune_list_file" 2>/dev/null || true
+  return 0
+}
+
 # Host-to-guest typed sync. Consumes the meta snapshot the loop's
 # bridge_longpoll_meta refreshed (or retained across a 304); never
 # fetches meta itself. Text payloads are applied by the legacy loop
@@ -963,6 +1018,10 @@ APPLESCRIPT
           # payload and clobber copies the user made meanwhile.
           printf '%s' "$meta_id" > "$host_last_id_file" || true
           clear_retry_record "$host_retry_file" "$meta_id"
+          # The apply landed, so this payload supersedes every older
+          # staged dir: prune to this dir plus the freshest previous
+          # one. (A failed apply never reaches here and prunes nothing.)
+          prune_old_clipboard_dirs "$download_dir"
           if post_ack "$meta_id"; then
             bump_counter typed_files_applied
           fi
@@ -3241,6 +3300,7 @@ while true; do
     maybe_start_mount_tick || true
     maybe_start_wingeom || true
     report_network || true
+    prune_err_log || true
   fi
   front_ticks=$((front_ticks + 1))
   if [ $((front_ticks % 4)) -eq 0 ]; then

@@ -39,7 +39,12 @@ All notable changes to Reims Studio are recorded here. The format follows
   VM's card now expands a "VM settings" section with the sizing/devices,
   display, clipboard and keymap cards that used to live on the Settings
   page. Settings keeps only app-global sections (appearance, engine
-  summary, Doctor, host tuning, ports, shell, maintenance).
+  summary, Doctor, host tuning, ports, shell, maintenance). Saving a
+  setting that only applies at the next VM start (sizing, disk
+  controller, graphics, resolution, display count/shape, audio,
+  forwards, automatic guest setup, installer eject) while the VM is
+  running pops a toast saying so; settings that apply at once
+  (clipboard, keymap, borderless, IME bridge) stay silent.
 - Windows IME bridge (Settings → Display, off by default, Windows hosts
   only): text composed with a Windows IME — CJK input methods, the
   emoji panel, voice dictation — normally arrives at the QEMU window

@@ -48,6 +48,11 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
         studio.push_log(studio.locale.tr("act-bridge-port-invalid-log"));
         return Task::none();
     };
+    // Staging dirs from a previous bridge session (`clipboard-guest/<id>/`
+    // payloads that were staged but never pruned by a follow-up payload):
+    // keep only the freshest delivery so they cannot accumulate across
+    // restarts.
+    clipboard_sync::cleanup_clipboard_guest_at_start(&studio.portable_root.join("clipboard-guest"));
     let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
     let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
         .unwrap_or_else(|_| studio.bridge_token.clone());

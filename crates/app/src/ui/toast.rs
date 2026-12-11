@@ -183,6 +183,14 @@ impl Toast {
     }
 }
 
+/// Maximum live toasts kept by [`Store::push`]. Non-loading toasts expire
+/// through the toaster widget's own timer, but that dismissal is a widget
+/// callback: a hidden or unmounted window would let the queue grow for the
+/// whole session. The cap makes the bound ours, not the widget's — the
+/// oldest non-busy toast is dropped first, so the tracked spinner and the
+/// newest toasts always survive.
+pub(crate) const MAX_LIVE_TOASTS: usize = 8;
+
 /// The toast queue plus the one entry that tracks a running action.
 ///
 /// The launcher used to keep `toasts`, `toast_seq` and `busy_toast` next to
@@ -211,6 +219,18 @@ impl Store {
             toast = toast.description(description);
         }
         self.items.push(toast);
+        // Bound the queue (see MAX_LIVE_TOASTS): drop the oldest toast
+        // that is not the tracked busy spinner until the cap holds.
+        while self.items.len() > MAX_LIVE_TOASTS {
+            let Some(oldest) = self
+                .items
+                .iter()
+                .position(|toast| Some(toast.id) != self.busy)
+            else {
+                break;
+            };
+            self.items.remove(oldest);
+        }
         id
     }
 
@@ -559,6 +579,49 @@ mod tests {
             assert!((0.0..=1.0).contains(&value), "ease left 0..=1 at {step}");
             previous = value;
         }
+    }
+
+    #[test]
+    fn push_caps_live_toasts_dropping_the_oldest_but_keeping_busy() {
+        use crate::ui::toast::MAX_LIVE_TOASTS;
+        let mut store = Store::default();
+        let busy_id = store.busy("Working", None);
+        let mut first_ids = Vec::new();
+        for index in 0..(MAX_LIVE_TOASTS + 4) {
+            first_ids.push(store.push(format!("toast-{index}"), None, Kind::Success));
+        }
+        assert_eq!(store.items().len(), MAX_LIVE_TOASTS);
+        assert_eq!(
+            store.busy_id(),
+            Some(busy_id),
+            "the tracked spinner is never evicted"
+        );
+        assert!(
+            store.items().iter().any(|toast| toast.id == busy_id),
+            "the busy toast stays live under the cap"
+        );
+        // The oldest non-busy toasts went first; the newest ones survive.
+        assert!(
+            !store.items().iter().any(|toast| toast.id == first_ids[0]),
+            "the oldest success toast is dropped"
+        );
+        assert_eq!(
+            store.items().last().expect("newest toast").id,
+            *first_ids.last().expect("last push")
+        );
+        // Without a busy toast the cap is a plain last-N window: pushing
+        // three more drops the two oldest survivors (s5, s6 above).
+        store.clear_busy();
+        let mut last_extra = 0;
+        for index in 0..3 {
+            last_extra = store.push(format!("extra-{index}"), None, Kind::Success);
+        }
+        assert_eq!(store.items().len(), MAX_LIVE_TOASTS);
+        assert!(
+            !store.items().iter().any(|toast| toast.id == first_ids[5]),
+            "the oldest surviving success toast is dropped next"
+        );
+        assert_eq!(store.items().last().expect("newest toast").id, last_extra);
     }
 
     #[test]

@@ -1059,6 +1059,7 @@ act-vm-autosetup-not-saved = تعذّر حفظ إعداد الضيف التلق�
 act-vm-resolution-saved = تم حفظ الدقة — تُطبَّق عند بدء التشغيل التالي.
 act-vm-resolution-saved-log = تم حفظ الدقة في vm.toml.
 act-vm-resolution-not-saved = تعذّر حفظ الدقة: { $error }
+act-applies-next-start = يُطبَّق عند بدء تشغيل الجهاز الافتراضي التالي
 act-importing-disk = استيراد القرص الموجود…
 act-importing-disk-desc = تحويل القرص إلى qcow2 في مجلد الجهاز الظاهري.
 act-cancelling-import = إلغاء استيراد القرص…

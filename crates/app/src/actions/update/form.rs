@@ -16,6 +16,58 @@ use reims_core::prelude::{
     ForwardBind, ForwardProtocol, GuestForward, KeyBinding, KeymapConfig, KeymapPreset,
 };
 
+/// When a saved VM setting takes effect on an already-running VM,
+/// judged from the savers in `vm.rs` and the stale-registration check
+/// (`ctl_registration_stale` in `actions/ctl/registration.rs`), which
+/// is what re-registers a changed fact at the next start:
+///
+/// - `NextStart` — the fact is baked into the `reims-ctl` registration
+///   or read only at start: RAM/vCPUs (`ctl_sizing_stale`), disk
+///   controller (`ctl_disk_controller_stale`), graphics
+///   (`ctl_graphics_stale`), resolution and the aspect-lock shape it
+///   is spelled from (`ctl_resolution_stale` over
+///   `resolution_setting`), display count (`ctl_displays_stale`),
+///   auto-resolution (re-resolved per start in `resolved_for_start`,
+///   `hidpi` included), audio (`ctl_audio_stale`), forwards
+///   (`ctl_forwards_match`), automatic guest setup (the tick reads it
+///   once per boot, so a change after that one shot — agent answered
+///   or already tried — waits for the next boot), and the installer
+///   attachment/`scan_policy` from `set_vm_settings` (stale on an
+///   installer mismatch). A successful save of one of these while the
+///   VM runs pops the `act-applies-next-start` toast.
+/// - `Immediate` — applied to the running VM at once: the clipboard
+///   policy (the bridge's shared handle is retuned in
+///   `set_vm_clipboard_policy`), the keymap and its bindings (read
+///   from `vm.toml` per CLI `key` invocation), borderless (the tick
+///   applies it to the guest window) and the IME bridge (its hook
+///   installs/unloads in the handler). The fullscreen-hotkey
+///   preferences are launcher-wide UI prefs, never a VM fact. No toast.
+///
+/// `hidpi` and `target_display` have no form saver: `hidpi` is derived
+/// from the target monitor in `resolved_for_start` (so it rides
+/// auto-resolution above), and `target_display` only picks that
+/// monitor — both are start-time facts with no edit point to announce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveTiming {
+    Immediate,
+    NextStart,
+}
+
+/// Pops the "applies at the next VM start" toast after a successful
+/// next-start save, but only while the VM is running — next to a
+/// stopped VM the deferral is obvious and needs no popup. Callers keep
+/// the usual saved status/log line; the toast is the popup, following
+/// the `SaveSettings` handler's status-plus-toast pattern.
+pub(super) fn announce_applies_next_start(studio: &mut Studio) {
+    if studio.vm.launched {
+        studio.toasts.push(
+            studio.locale.tr("act-applies-next-start"),
+            None,
+            ToastKind::Default,
+        );
+    }
+}
+
 /// The forwards the cached VM config currently holds, loading it first
 /// when the dashboard reaches the editor before anything else did.
 fn current_forwards(studio: &mut Studio) -> Vec<GuestForward> {
@@ -35,6 +87,7 @@ fn apply_forwards(studio: &mut Studio, forwards: Vec<GuestForward>) {
         Ok(()) => {
             studio.status = Notice::success(studio.locale.tr("act-forward-saved"));
             studio.push_log(studio.locale.tr("act-forwards-saved-log"));
+            announce_applies_next_start(studio);
         }
         Err(error) => {
             studio.status = Notice::error(
@@ -106,13 +159,18 @@ fn apply_clipboard_policy(studio: &mut Studio, policy: reims_core::prelude::Clip
         "act-clipboard-policy-saved",
         "act-clipboard-policy-saved-log",
         "act-clipboard-policy-not-saved",
+        SaveTiming::Immediate,
     );
 }
 
 /// Persists the display toggles into an existing VM contract, as
 /// [`apply_keymap`] persists the keymap. In the wizard there is no contract
-/// yet, so the form values alone ride the creation job.
-fn apply_display_settings(studio: &mut Studio) {
+/// yet, so the form values alone ride the creation job. The saver writes
+/// one bundle, but its fields split by [`SaveTiming`]: the caller names
+/// the edited field's class (aspect lock, display count and
+/// auto-resolution defer to the next start; borderless and the IME
+/// bridge apply live), and only a next-start save pops the toast.
+fn apply_display_settings(studio: &mut Studio, timing: SaveTiming) {
     if studio.vm_config.is_none() {
         return;
     }
@@ -120,6 +178,9 @@ fn apply_display_settings(studio: &mut Studio) {
         Ok(()) => {
             studio.status = Notice::success(studio.locale.tr("act-display-saved"));
             studio.push_log(studio.locale.tr("act-display-saved-log"));
+            if timing == SaveTiming::NextStart {
+                announce_applies_next_start(studio);
+            }
         }
         Err(error) => {
             studio.status = Notice::error(
@@ -179,18 +240,24 @@ fn parse_resolution(
 
 /// Announces one `vm.toml` saver outcome in the status line and log, the
 /// shared tail of the one-line Settings savers: success names what was
-/// saved, failure names the refusal (the saver wrote nothing).
+/// saved, failure names the refusal (the saver wrote nothing). A
+/// successful `NextStart` save on a running VM also pops the
+/// next-start toast; a failed save never does.
 fn announce_vm_save(
     studio: &mut Studio,
     result: crate::AppResult<()>,
     saved_key: &str,
     saved_log_key: &str,
     not_saved_key: &str,
+    timing: SaveTiming,
 ) {
     match result {
         Ok(()) => {
             studio.status = Notice::success(studio.locale.tr(saved_key));
             studio.push_log(studio.locale.tr(saved_log_key));
+            if timing == SaveTiming::NextStart {
+                announce_applies_next_start(studio);
+            }
         }
         Err(error) => {
             let text = studio.locale.tr_error(not_saved_key, error.to_string());
@@ -334,6 +401,7 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
                     "act-vm-autosetup-saved",
                     "act-vm-autosetup-saved-log",
                     "act-vm-autosetup-not-saved",
+                    SaveTiming::NextStart,
                 );
             }
             Task::none()
@@ -348,6 +416,7 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
                     "act-vm-audio-saved",
                     "act-vm-audio-saved-log",
                     "act-vm-audio-not-saved",
+                    SaveTiming::NextStart,
                 );
             }
             Task::none()
@@ -362,6 +431,7 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
                     "act-vm-graphics-saved",
                     "act-vm-graphics-saved-log",
                     "act-vm-graphics-not-saved",
+                    SaveTiming::NextStart,
                 );
             }
             Task::none()
@@ -376,6 +446,7 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
                     "act-vm-disk-bus-saved",
                     "act-vm-disk-bus-saved-log",
                     "act-vm-disk-bus-not-saved",
+                    SaveTiming::NextStart,
                 );
             }
             Task::none()
@@ -391,6 +462,7 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
                     "act-vm-resolution-saved",
                     "act-vm-resolution-saved-log",
                     "act-vm-resolution-not-saved",
+                    SaveTiming::NextStart,
                 );
             }
             Task::none()
@@ -417,32 +489,33 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
                 "act-vm-sizing-saved",
                 "act-vm-sizing-saved-log",
                 "act-vm-sizing-not-saved",
+                SaveTiming::NextStart,
             );
             Task::none()
         }
         Message::ToggleLockAspect(on) => {
             studio.form.lock_aspect_ratio = on;
-            apply_display_settings(studio);
+            apply_display_settings(studio, SaveTiming::NextStart);
             Task::none()
         }
         Message::SetDisplays(count) => {
             studio.form.displays = count.clamp(*DISPLAYS_RANGE.start(), *DISPLAYS_RANGE.end());
-            apply_display_settings(studio);
+            apply_display_settings(studio, SaveTiming::NextStart);
             Task::none()
         }
         Message::ToggleAutoResolution(on) => {
             studio.form.auto_resolution = on;
-            apply_display_settings(studio);
+            apply_display_settings(studio, SaveTiming::NextStart);
             Task::none()
         }
         Message::ToggleBorderless(on) => {
             studio.form.borderless = on;
-            apply_display_settings(studio);
+            apply_display_settings(studio, SaveTiming::Immediate);
             Task::none()
         }
         Message::ToggleImeBridge(on) => {
             studio.form.ime_bridge = on;
-            apply_display_settings(studio);
+            apply_display_settings(studio, SaveTiming::Immediate);
             // Live apply on a running VM: enabling installs the hook
             // at once, disabling unloads it (Drop). The tick keeps
             // target/enabled/agent synced from here on. Log lines
