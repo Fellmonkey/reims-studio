@@ -402,6 +402,16 @@ async fn host_post_text(fixture: &Fixture, text: &str) {
 
 /// Host-side typed files post, as the launcher sends it.
 async fn host_post_files(fixture: &Fixture, entries: &[(&str, &[u8])]) {
+    host_post_files_with_method(fixture, entries, None).await;
+}
+
+/// [`host_post_files`] with the poster-named transfer method field
+/// (`Some("drag")` for a host drop, `Some("copy")` for a capture).
+async fn host_post_files_with_method(
+    fixture: &Fixture,
+    entries: &[(&str, &[u8])],
+    method: Option<&str>,
+) {
     let files: Vec<_> = entries
         .iter()
         .map(|(name, bytes)| {
@@ -411,7 +421,11 @@ async fn host_post_files(fixture: &Fixture, entries: &[(&str, &[u8])]) {
             })
         })
         .collect();
-    let body = serde_json::json!({"kind": "files", "files": files}).to_string();
+    let mut payload = serde_json::json!({"kind": "files", "files": files});
+    if let Some(method) = method {
+        payload["method"] = serde_json::Value::String(method.to_owned());
+    }
+    let body = payload.to_string();
     let response = raw_request(
         fixture.address,
         &http_request(
@@ -986,6 +1000,72 @@ async fn h2g_files_unicode_names_apply_size_verified_and_ack() {
     assert_eq!(outcome.lp_status, "304");
     assert_eq!(fake.probe().expect("probe").change_count, cc);
     assert_eq!(agent.counter_sum("typed_files_applied"), 1);
+}
+
+/// The poster-named method rides the whole typed apply: a host-drop
+/// payload journals `drag` on every stage (with the PNG dimensions
+/// of a dropped image file), a clipboard capture journals `copy`,
+/// and a payload with no method journals the empty method.
+#[tokio::test]
+async fn h2g_files_journal_the_poster_method_drag_copy_and_absent() {
+    let fixture = fixture().await;
+    let fake = Arc::new(FakePasteboard::new());
+    let mut agent = agent(&fixture, &fake);
+
+    host_post_files_with_method(
+        &fixture,
+        &[
+            ("shot.png", SAMPLE_PNG_1X1.as_slice()),
+            ("notes.txt", b"second"),
+        ],
+        Some("drag"),
+    )
+    .await;
+    let outcome = agent.tick().await;
+    assert_eq!(outcome.lp_status, "200");
+    let events = event_lines(&fixture.state_dir);
+    let files_events: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["dir"] == "h2g" && event["kind"] == "files")
+        .collect();
+    assert_eq!(files_events.len(), 4, "started/progress x2/done");
+    for event in &files_events {
+        assert_eq!(event["method"], "drag", "every stage: {event}");
+    }
+    // The PNG file's progress row and the batch terminal (whose name
+    // is the first file) carry its dimensions; the txt row does not.
+    assert_eq!(files_events[1]["name"], "shot.png");
+    assert_eq!(files_events[1]["dim"], "1x1");
+    assert_eq!(files_events[2]["dim"], "");
+    assert_eq!(files_events[3]["dim"], "1x1");
+
+    // A clipboard capture payload right after journals `copy`.
+    host_post_files_with_method(&fixture, &[("copied.txt", b"third")], Some("copy")).await;
+    let outcome = agent.tick().await;
+    assert_eq!(outcome.lp_status, "200");
+    let events = event_lines(&fixture.state_dir);
+    let copied: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["name"] == "copied.txt")
+        .collect();
+    assert!(!copied.is_empty(), "the copy payload journaled");
+    for event in &copied {
+        assert_eq!(event["method"], "copy", "every stage: {event}");
+    }
+
+    // And a method-less payload (older studio) journals empty.
+    host_post_files(&fixture, &[("legacy.txt", b"fourth")]).await;
+    let outcome = agent.tick().await;
+    assert_eq!(outcome.lp_status, "200");
+    let events = event_lines(&fixture.state_dir);
+    let legacy: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["name"] == "legacy.txt")
+        .collect();
+    assert!(!legacy.is_empty(), "the legacy payload journaled");
+    for event in &legacy {
+        assert_eq!(event["method"], "", "no chip for older posters: {event}");
+    }
 }
 
 #[tokio::test]
@@ -2186,6 +2266,37 @@ async fn queued_unicode_emoji_is_staged_confirmed_and_buffer_restored() {
         b"done:1",
         "the bridge confirms the paste"
     );
+}
+
+/// A queued typing round journals one host-to-guest text event
+/// stamped `typing` (never `copy`): the panel chip distinguishes
+/// text the agent typed itself from a clipboard capture.
+#[tokio::test]
+async fn queued_typing_journals_a_typing_method_event() {
+    let fixture = fixture().await;
+    let fake = Arc::new(FakePasteboard::new());
+    fake.user_copy_text("mine");
+    let mut agent = agent_no_hold(&fixture, &fake);
+    let _presser = spawn_presser(&fixture, None);
+
+    host_queue_input(&fixture, "typed words").await;
+    let _ = agent.tick().await;
+
+    assert_eq!(agent.counter_sum("input_typed"), 1);
+    let events = event_lines(&fixture.state_dir);
+    let typing: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["kind"] == "text")
+        .collect();
+    assert_eq!(
+        typing.len(),
+        1,
+        "one journal event for the round: {events:?}"
+    );
+    assert_eq!(typing[0]["dir"], "h2g");
+    assert_eq!(typing[0]["method"], "typing");
+    assert_eq!(typing[0]["result"], "ok");
+    assert_eq!(typing[0]["bytes"], 11);
 }
 
 #[tokio::test]

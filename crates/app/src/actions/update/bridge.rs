@@ -259,11 +259,16 @@ pub(super) fn frontmost_paste_action(
 /// notice, then the host-clipboard write runs on a worker. The pending
 /// state is armed by [`Message::FrontmostClipboardWritten`] once the
 /// write lands. `pre_click` is the host-drop-only tablet click armed
-/// into the pending (dashboard sends pass `None`).
+/// into the pending (dashboard sends pass `None`). `is_drop` marks
+/// the send as an engine-window host drop: the pending (and the
+/// payload the capture contour then posts) carries method `drag`
+/// instead of `copy`, so the guest overlay labels the batch by how
+/// it arrived.
 fn start_frontmost_send(
     studio: &mut Studio,
     files: Vec<std::path::PathBuf>,
     pre_click: Option<(u32, u32)>,
+    is_drop: bool,
 ) -> Task<Message> {
     if frontmost_gate_refused(studio) {
         return Task::none();
@@ -277,6 +282,11 @@ fn start_frontmost_send(
         return Task::none();
     }
     studio.bridge.frontmost_write_pending = true;
+    studio.bridge.frontmost_write_method = if is_drop {
+        reims_guest_bridge::ClipboardMethod::Drag
+    } else {
+        reims_guest_bridge::ClipboardMethod::Copy
+    };
     crate::frontmost_clipboard_write_task(files, pre_click)
 }
 
@@ -480,11 +490,24 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     // Neither sequence nor echo fingerprint is stamped
                     // here: both land only when the post succeeds (see
                     // TypedClipboardPosted below), so a failed post
-                    // re-captures/reposts on the next tick.
+                    // re-captures/reposts on the next tick. The method
+                    // is decided here, while the pending frontmost
+                    // send (if this capture is its payload coming
+                    // back) still names its origin.
+                    let capture = crate::HostTypedCapture::Files { sequence, entries };
+                    let method = crate::method_for_capture(
+                        &capture,
+                        studio.bridge.frontmost_paste.as_ref(),
+                        studio
+                            .bridge
+                            .frontmost_write_pending
+                            .then_some(studio.bridge.frontmost_write_method),
+                    );
                     crate::typed_clipboard_post_task(
                         port,
                         token,
-                        crate::HostTypedCapture::Files { sequence, entries },
+                        capture,
+                        method,
                         studio.locale.active,
                     )
                 }
@@ -493,11 +516,22 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                 {
                     studio.bridge.clipboard_pending_text = None;
                     // Sequence + echo fingerprint stamp on successful
-                    // post only (see TypedClipboardPosted below).
+                    // post only (see TypedClipboardPosted below); the
+                    // method decision rides along like the Files arm.
+                    let capture = crate::HostTypedCapture::Image { sequence, png };
+                    let method = crate::method_for_capture(
+                        &capture,
+                        studio.bridge.frontmost_paste.as_ref(),
+                        studio
+                            .bridge
+                            .frontmost_write_pending
+                            .then_some(studio.bridge.frontmost_write_method),
+                    );
                     crate::typed_clipboard_post_task(
                         port,
                         token,
-                        crate::HostTypedCapture::Image { sequence, png },
+                        capture,
+                        method,
                         studio.locale.active,
                     )
                 }
@@ -850,7 +884,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
         Message::SendIncomingToGuest => {
             let incoming = studio.portable_root.join("share").join("incoming");
             let files = crate::bridge::collect_incoming_files(&incoming);
-            start_frontmost_send(studio, files, None)
+            start_frontmost_send(studio, files, None, false)
         }
         Message::PickFilesForGuest => {
             // Gates first: no dialog opens for a send that cannot start.
@@ -915,7 +949,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                 let incoming = studio.portable_root.join("share").join("incoming");
                 let after = crate::bridge::collect_incoming_files(&incoming);
                 let files = crate::bridge::new_incoming_files(&before, &after);
-                start_frontmost_send(studio, files, None)
+                start_frontmost_send(studio, files, None, false)
             }
         },
         Message::HostDropEvents(result) => {
@@ -944,7 +978,9 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     kick_host_drop(studio)
                 }
                 Ok(files) => {
-                    let task = start_frontmost_send(studio, files, pre_click);
+                    // The host-drop kick: this send's payload posts
+                    // as `drag` (see `start_frontmost_send`).
+                    let task = start_frontmost_send(studio, files, pre_click, true);
                     // A refused send (a gate closed between staging and
                     // here) must not stall the queue; an accepted one
                     // armed the write, and its completion kicks again.
@@ -975,6 +1011,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                             published_at: None,
                             sending: false,
                             pre_click,
+                            method: studio.bridge.frontmost_write_method,
                         });
                         studio.status = Notice::info(studio.locale.tr("act-frontmost-sending"));
                         Task::none()

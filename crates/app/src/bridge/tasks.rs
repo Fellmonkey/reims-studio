@@ -57,11 +57,14 @@ pub(crate) fn host_typed_capture_task(
     )
 }
 
-/// Posts one typed capture on a worker thread.
+/// Posts one typed capture on a worker thread, stamped with the
+/// transfer `method` the capture handler decided (host-drop files
+/// post as `drag`, clipboard captures as `copy`).
 pub(crate) fn typed_clipboard_post_task(
     port: u16,
     token: String,
     capture: HostTypedCapture,
+    method: reims_guest_bridge::ClipboardMethod,
     locale: crate::i18n::Locale,
 ) -> Task<Message> {
     // The sequence travels with the post result: the caller stamps it
@@ -78,7 +81,7 @@ pub(crate) fn typed_clipboard_post_task(
         async move {
             tokio::task::spawn_blocking(move || {
                 let tr = crate::i18n::Translator::new(locale);
-                post_typed_clipboard(port, &token, &capture, &tr)
+                post_typed_clipboard(port, &token, &capture, method, &tr)
                     .map(|fingerprint| (fingerprint, sequence))
             })
             .await

@@ -6,7 +6,7 @@ use reims_core::contracts::ClipboardPolicy;
 
 use crate::http::{base64_decode_strict, header_value, respond, respond_extra};
 use crate::{
-    BridgeError, ClipboardKind, ClipboardPayload, MAX_CLIPBOARD_FILES_BYTES,
+    BridgeError, ClipboardKind, ClipboardMethod, ClipboardPayload, MAX_CLIPBOARD_FILES_BYTES,
     MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, PASTE_REQUEST_TIMEOUT, State,
     is_valid_clipboard_name, portal_upload_dir,
 };
@@ -42,15 +42,29 @@ struct ClipboardPost<K> {
     files: Option<Vec<ClipboardFilePost>>,
     #[serde(default)]
     png_base64: Option<String>,
+    /// How the payload reached the host clipboard (`drag` for a host
+    /// drop onto the guest window, `copy` for a clipboard capture):
+    /// additive display metadata the guest overlay renders as a
+    /// method chip. Absent from older posters and ignored (`None`)
+    /// when unrecognized — the payload itself is never refused over
+    /// its method spelling.
+    #[serde(default)]
+    method: Option<String>,
 }
 
 /// Builds the `GET /clipboard/meta` body for the current payload.
 /// Files entries carry a `size=<bytes>` line after each `name=` line:
 /// an additive line older agents ignore (their parser skips unknown
 /// keys), consumed by newer agents as the expected byte count for
-/// download progress and completion verification.
+/// download progress and completion verification. The payload's
+/// transfer `method=` line (when the poster named one) rides the
+/// same additive way: older agents skip the unknown key, newer ones
+/// stamp it onto their journal events.
 fn clipboard_meta_body(payload: &ClipboardPayload) -> String {
     let mut body = format!("kind={}\nid={}\n", payload.kind().as_str(), payload.id());
+    if let Some(method) = payload.method() {
+        body.push_str(&format!("method={}\n", method.as_str()));
+    }
     match payload {
         ClipboardPayload::Files { entries, .. } => {
             for (name, bytes) in entries {
@@ -262,7 +276,16 @@ pub(super) async fn handle_clipboard_post(
         return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
     }
     let text = String::from_utf8_lossy(body).into_owned();
-    state.clipboard.lock().await.set_text(text);
+    // The legacy text endpoint has no JSON field, so the studio
+    // stamps its method in this header (host clipboard captures are
+    // `copy`); a guest legacy post carries none and reads as `None`.
+    let method =
+        header_value(request_header, "x-reims-clip-method").and_then(ClipboardMethod::from_wire);
+    state
+        .clipboard
+        .lock()
+        .await
+        .set_text_with_method(text, method);
     count_accepted_post(state, host_origin, ClipboardKind::Text).await;
     respond(stream, "204 No Content", "text/plain", b"").await
 }
@@ -437,6 +460,10 @@ pub(super) async fn handle_clipboard_json_post(
     else {
         return Ok(());
     };
+    // The poster-named method rides every kind: a known spelling
+    // (with the `drop` alias normalized to `drag`) is kept on the
+    // payload for the meta endpoints, anything else reads as absent.
+    let method = post.method.as_deref().and_then(ClipboardMethod::from_wire);
     match post.kind {
         ClipboardKind::Text => {
             let Some(text) = post.text else {
@@ -445,7 +472,11 @@ pub(super) async fn handle_clipboard_json_post(
             if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
                 return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
             }
-            state.clipboard.lock().await.set_text(text);
+            state
+                .clipboard
+                .lock()
+                .await
+                .set_text_with_method(text, method);
         }
         ClipboardKind::Files => {
             let Some(files) = post.files else {
@@ -478,7 +509,11 @@ pub(super) async fn handle_clipboard_json_post(
                 }
                 entries.push((file.name.clone(), bytes));
             }
-            state.clipboard.lock().await.set_files(entries);
+            state
+                .clipboard
+                .lock()
+                .await
+                .set_files_with_method(entries, method);
         }
         ClipboardKind::Image => {
             let Some(png_base64) = post.png_base64 else {
@@ -496,7 +531,11 @@ pub(super) async fn handle_clipboard_json_post(
             if !has_png_signature(&png) {
                 return respond(stream, "400 Bad Request", "text/plain", b"not a png").await;
             }
-            state.clipboard.lock().await.set_image(png);
+            state
+                .clipboard
+                .lock()
+                .await
+                .set_image_with_method(png, method);
         }
     }
     count_accepted_post(state, host_origin, post.kind).await;
@@ -907,7 +946,14 @@ pub(super) async fn handle_clipboard_from_files(
             Err(error) => return Err(error.into()),
         }
     }
-    let assigned_id = state.clipboard.lock().await.set_files(entries);
+    // Guest uploads are clipboard copies by construction (the user
+    // copied the files in the guest), so the payload carries `copy`
+    // for any reader of its meta.
+    let assigned_id = state
+        .clipboard
+        .lock()
+        .await
+        .set_files_with_method(entries, Some(ClipboardMethod::Copy));
     // The payload now owns the bytes in memory (downloadable by id);
     // the isolated portal staging copy of this batch has served its
     // purpose. Best-effort: a leftover dir is harmless — the next
@@ -956,6 +1002,7 @@ pub(super) async fn handle_clipboard_bytes(
                 ClipboardPayload::Files {
                     id: payload_id,
                     entries,
+                    ..
                 } if *payload_id == id => entries
                     .iter()
                     .find(|(entry_name, _)| entry_name == &name)

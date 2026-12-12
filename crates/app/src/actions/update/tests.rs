@@ -127,6 +127,73 @@ fn host_drop_events_stage_then_send_with_the_click_armed() {
     assert!(studio.bridge.host_drop_queue.is_empty());
 }
 
+/// The two frontmost-send origins arm their pendings with opposite
+/// methods: the host-drop kick (`HostDropStaged` → send) stamps
+/// `drag`, a dashboard incoming-folder send stamps `copy`. The
+/// capture contour reads the method off the pending when it posts
+/// the send's payload (see `method_for_capture`).
+#[test]
+fn frontmost_send_pending_method_marks_drop_drag_and_dashboard_copy() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let file = directory.path().join("share/incoming/a.txt");
+    std::fs::create_dir_all(file.parent().expect("incoming dir")).expect("incoming dir");
+    std::fs::write(&file, b"hello").expect("incoming file");
+
+    // Dashboard-style send (incoming folder): copy.
+    let mut studio = host_drop_ready_studio(directory.path());
+    let _ = update(&mut studio, Message::SendIncomingToGuest);
+    assert!(studio.bridge.frontmost_write_pending);
+    assert_eq!(
+        studio.bridge.frontmost_write_method,
+        reims_guest_bridge::ClipboardMethod::Copy
+    );
+    let _ = update(
+        &mut studio,
+        Message::FrontmostClipboardWritten(Ok((vec![file.clone()], String::from("a.txt:5"), None))),
+    );
+    assert_eq!(
+        studio
+            .bridge
+            .frontmost_paste
+            .as_ref()
+            .expect("pending")
+            .method,
+        reims_guest_bridge::ClipboardMethod::Copy
+    );
+
+    // Host-drop kick: drag (with or without an in-image pre-click).
+    let mut studio = host_drop_ready_studio(directory.path());
+    let _ = update(
+        &mut studio,
+        Message::HostDropStaged {
+            pre_click: Some((4000, 9000)),
+            result: Ok(vec![file.clone()]),
+        },
+    );
+    assert!(studio.bridge.frontmost_write_pending);
+    assert_eq!(
+        studio.bridge.frontmost_write_method,
+        reims_guest_bridge::ClipboardMethod::Drag
+    );
+    let _ = update(
+        &mut studio,
+        Message::FrontmostClipboardWritten(Ok((
+            vec![file.clone()],
+            String::from("a.txt:5"),
+            Some((4000, 9000)),
+        ))),
+    );
+    assert_eq!(
+        studio
+            .bridge
+            .frontmost_paste
+            .as_ref()
+            .expect("pending")
+            .method,
+        reims_guest_bridge::ClipboardMethod::Drag
+    );
+}
+
 #[test]
 fn host_drop_refusals_name_the_reason_and_never_write() {
     let directory = tempfile::tempdir().expect("temp dir");

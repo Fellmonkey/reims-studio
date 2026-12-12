@@ -34,7 +34,7 @@ impl Agent {
         error: &str,
         stage: &str,
     ) {
-        self.overlay_note_event_dest(dir, kind, name, bytes, result, error, stage, "");
+        self.overlay_note_event_full(dir, kind, name, bytes, result, error, stage, "", "", "");
     }
 
     /// [`Self::overlay_note_event`] with the event's destination:
@@ -56,6 +56,39 @@ impl Agent {
         stage: &str,
         dest: &str,
     ) {
+        self.overlay_note_event_full(dir, kind, name, bytes, result, error, stage, dest, "", "");
+    }
+
+    /// [`Self::overlay_note_event_dest`] with the transfer method
+    /// and pixel dimensions: `method` names how the payload reached
+    /// the pasteboard (`drag` for a host drop onto the guest window,
+    /// `copy` for a clipboard capture in either direction, `typing`
+    /// for queued host typing; the legacy `drop` spelling normalizes
+    /// to `drag`, anything else — including the empty default of the
+    /// wrappers above — records an empty method the panel renders
+    /// without a chip, exactly like journal lines written before
+    /// methods existed). `dim` is the `"<width>x<height>"` of an
+    /// image payload when its PNG header was readable, empty
+    /// otherwise. Both fields are additive schema v1: older helpers
+    /// ignore them, and the snapshot embeds ring lines verbatim, so
+    /// pre-method lines round-trip untouched.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the shell overlay_note_event positional contract"
+    )]
+    pub fn overlay_note_event_full(
+        &self,
+        dir: &str,
+        kind: &str,
+        name: &str,
+        bytes: u64,
+        result: &str,
+        error: &str,
+        stage: &str,
+        dest: &str,
+        method: &str,
+        dim: &str,
+    ) {
         if !matches!(dir, "h2g" | "g2h") || !matches!(kind, "text" | "files" | "image") {
             return;
         }
@@ -64,12 +97,14 @@ impl Agent {
             "started" | "progress" | "done" => stage,
             _ => "done",
         };
+        let method = normalize_method(method);
         let line = format!(
-            "{{\"ts\":{},\"dir\":\"{dir}\",\"kind\":\"{kind}\",\"name\":\"{}\",\"bytes\":{bytes},\"result\":\"{result}\",\"error\":\"{}\",\"stage\":\"{stage}\",\"dest\":\"{}\"}}\n",
+            "{{\"ts\":{},\"dir\":\"{dir}\",\"kind\":\"{kind}\",\"name\":\"{}\",\"bytes\":{bytes},\"result\":\"{result}\",\"error\":\"{}\",\"stage\":\"{stage}\",\"dest\":\"{}\",\"method\":\"{method}\",\"dim\":\"{}\"}}\n",
             epoch_secs(),
             json_escape(name),
             json_escape(error),
             json_escape(dest),
+            json_escape(dim),
         );
         let events_file = self.state_path("overlay-events.jsonl");
         let append = (|| -> std::io::Result<()> {
@@ -278,5 +313,177 @@ show_on_start=1
             Ok(Some(app)) if !app.name.is_empty() => app.name,
             _ => String::new(),
         }
+    }
+}
+
+/// Normalizes a wire method spelling for the journal line: the
+/// legacy `drop` alias reads as `drag`, the three canonical
+/// spellings pass through, and anything else (including empty)
+/// records the empty method — the panel then renders no chip, like
+/// lines written before methods existed.
+fn normalize_method(method: &str) -> &'static str {
+    match method.trim() {
+        "drag" | "drop" => "drag",
+        "copy" => "copy",
+        "typing" => "typing",
+        _ => "",
+    }
+}
+
+/// The journal method for a host-to-guest typed payload: the
+/// poster's wire spelling normalized, empty when the meta named
+/// none (older bridge/studio) — those events render without a
+/// method chip.
+pub(super) fn meta_method(meta: &ClipboardMetaWire) -> &'static str {
+    normalize_method(meta.method.as_deref().unwrap_or(""))
+}
+
+/// The `"<width>x<height>"` of a PNG from its IHDR header, empty
+/// when the bytes are not a PNG with a readable header. The
+/// journal's `dim` field: clipboard images are PNG in this system,
+/// and a dropped `.png` file carries the same header.
+pub(super) fn png_dimensions(bytes: &[u8]) -> String {
+    if bytes.len() < 24 || bytes[..8] != crate::PNG_SIGNATURE || &bytes[12..16] != b"IHDR" {
+        return String::new();
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return String::new();
+    }
+    format!("{width}x{height}")
+}
+
+/// [`png_dimensions`] over the first 24 bytes of a file (empty
+/// when the file cannot be opened — a missing staging copy must
+/// never fail the transfer it merely annotates).
+pub(super) fn png_dimensions_of_file(path: &Path) -> String {
+    use std::io::Read as _;
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let mut header = [0_u8; 24];
+    let mut filled = 0;
+    while filled < header.len() {
+        match file.read(&mut header[filled..]) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => filled += count,
+        }
+    }
+    png_dimensions(&header[..filled])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FakePasteboard;
+
+    fn test_agent(dir: &Path) -> Agent {
+        Agent::new(
+            AgentConfig::new("127.0.0.1:9", "secret", dir.to_path_buf()),
+            Box::new(FakePasteboard::new()),
+        )
+    }
+
+    #[test]
+    fn overlay_events_carry_method_and_dim_and_legacy_lines_round_trip() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let agent = test_agent(dir.path());
+        // A pre-method journal line, exactly as an older agent wrote
+        // it (dest present, no method/dim keys at all).
+        fs::write(
+            dir.path().join("overlay-events.jsonl"),
+            "{\"ts\":1700000000,\"dir\":\"h2g\",\"kind\":\"files\",\"name\":\"old.txt\",\"bytes\":3,\"result\":\"ok\",\"error\":\"\",\"stage\":\"done\",\"dest\":\"/Users/me/Downloads\"}\n",
+        )
+        .expect("legacy ring");
+        agent.overlay_note_event_full(
+            "h2g",
+            "files",
+            "dropped.png",
+            68,
+            "ok",
+            "",
+            "done",
+            "/Users/me/Desktop",
+            "drop",
+            "1x1",
+        );
+        agent.overlay_note_event_full("h2g", "text", "", 5, "ok", "", "done", "", "typing", "");
+        agent.overlay_note_event_full(
+            "g2h",
+            "files",
+            "copied.txt",
+            4,
+            "ok",
+            "",
+            "done",
+            HOST_CLIPBOARD_DEST,
+            "copy",
+            "",
+        );
+        agent.overlay_note_event_full(
+            "h2g",
+            "files",
+            "mystery.txt",
+            1,
+            "ok",
+            "",
+            "done",
+            "",
+            "teleport",
+            "",
+        );
+        agent.overlay_write_state();
+        let raw =
+            fs::read_to_string(dir.path().join("overlay-state.json")).expect("state snapshot");
+        let state: serde_json::Value = serde_json::from_str(&raw).expect("state parses");
+        let embedded = state["events"].as_array().expect("events array");
+        assert_eq!(embedded.len(), 5);
+        // The legacy line survives the snapshot verbatim: dest kept,
+        // and no method/dim keys appear out of thin air (the panel
+        // renders such events without a chip).
+        assert_eq!(embedded[0]["name"], "old.txt");
+        assert_eq!(embedded[0]["dest"], "/Users/me/Downloads");
+        assert!(embedded[0].get("method").is_none(), "{embedded:?}");
+        assert!(embedded[0].get("dim").is_none(), "{embedded:?}");
+        // The legacy `drop` spelling normalizes to `drag`.
+        assert_eq!(embedded[1]["method"], "drag");
+        assert_eq!(embedded[1]["dim"], "1x1");
+        assert_eq!(embedded[2]["method"], "typing");
+        assert_eq!(embedded[3]["method"], "copy");
+        // An unrecognized spelling records the empty method.
+        assert_eq!(embedded[4]["method"], "");
+    }
+
+    #[test]
+    fn png_dimensions_read_the_ihdr_header_only() {
+        // SAMPLE_PNG_1X1 is a real 1x1 PNG.
+        assert_eq!(png_dimensions(&crate::SAMPLE_PNG_1X1), "1x1");
+        assert_eq!(png_dimensions(b"not a png at all........"), "");
+        assert_eq!(png_dimensions(&crate::SAMPLE_PNG_1X1[..12]), "");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("shot.png");
+        fs::write(&path, crate::SAMPLE_PNG_1X1).expect("png file");
+        assert_eq!(png_dimensions_of_file(&path), "1x1");
+        assert_eq!(png_dimensions_of_file(&dir.path().join("missing.png")), "");
+    }
+
+    #[test]
+    fn meta_method_normalizes_wire_spellings() {
+        let meta = |method: Option<&str>| ClipboardMetaWire {
+            kind: String::from("files"),
+            id: 1,
+            text: None,
+            files: Vec::new(),
+            size: None,
+            mime: None,
+            method: method.map(str::to_owned),
+        };
+        assert_eq!(meta_method(&meta(Some("drag"))), "drag");
+        assert_eq!(meta_method(&meta(Some("drop"))), "drag");
+        assert_eq!(meta_method(&meta(Some("copy"))), "copy");
+        assert_eq!(meta_method(&meta(Some("typing"))), "typing");
+        assert_eq!(meta_method(&meta(Some("teleport"))), "");
+        assert_eq!(meta_method(&meta(None)), "");
     }
 }

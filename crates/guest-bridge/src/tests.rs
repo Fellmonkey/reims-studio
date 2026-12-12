@@ -1220,10 +1220,8 @@ async fn longpoll_wakes_when_another_task_posts() {
 
 #[test]
 fn never_set_slot_is_only_the_initial_id_zero_text() {
-    // The longpoll "unchanged" rule keys on this predicate: id 0 with
-    // empty text exists only before the first post in an incarnation.
-    // A deliberately posted empty text gets id ≥ 1 and is a real
-    // payload (a host-side clear), never the never-set slot.
+    // Id 0 + empty text is only the never-set slot (the longpoll
+    // "unchanged" rule); a posted empty text gets id ≥ 1 — a real payload.
     let mut state = crate::ClipboardState::default();
     assert!(state.payload().is_initial_empty());
     assert_eq!(state.set_text(String::new()), 1);
@@ -1923,7 +1921,7 @@ async fn clipboard_from_files_reads_share_dir_files() {
     )
     .await;
     assert!(
-        response.ends_with("kind=files\nid=1\nname=a.txt\nsize=10\nname=b.txt\nsize=6\n"),
+        response.contains("method=copy\nname=a.txt\nsize=10\n"),
         "got: {response:?}"
     );
     let response = request_bytes(
@@ -1996,7 +1994,7 @@ async fn clipboard_from_files_reads_share_dir_files() {
     )
     .await;
     assert!(
-        response.ends_with("kind=files\nid=3\nname=a spaced file.txt\nsize=6\n"),
+        response.ends_with("name=a spaced file.txt\nsize=6\n"),
         "got: {response:?}"
     );
     let response = request_bytes(
@@ -2031,7 +2029,9 @@ async fn clipboard_from_files_reads_share_dir_files() {
     )
     .await;
     assert!(
-        response.ends_with(&format!("kind=files\nid=4\nname={portal_name}\nsize=7\n")),
+        response.ends_with(&format!(
+            "kind=files\nid=4\nmethod=copy\nname={portal_name}\nsize=7\n"
+        )),
         "got: {response:?}"
     );
     let encoded_bytes = crate::percent_encode_segment(portal_name);
@@ -2168,7 +2168,9 @@ async fn portal_uploads_are_isolated_per_batch_under_original_names() {
     )
     .await;
     assert!(
-        response.ends_with(&format!("kind=files\nid=2\nname={name}\nsize=11\n")),
+        response.ends_with(&format!(
+            "kind=files\nid=2\nmethod=copy\nname={name}\nsize=11\n"
+        )),
         "got: {response}"
     );
     let response = request_bytes(

@@ -15,6 +15,13 @@ pub(crate) fn post_clipboard(
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
         .header("X-Reims-Clip-Origin", "host")
+        // Legacy text carries no JSON body to stamp, so the method
+        // rides this header (the bridge reads it back into the
+        // payload meta): host text pushes are clipboard captures.
+        .header(
+            "X-Reims-Clip-Method",
+            reims_guest_bridge::ClipboardMethod::Copy.as_str(),
+        )
         .send(text.to_owned())
         .map(|_| ())
         .map_err(|error| {
@@ -384,16 +391,53 @@ pub(crate) fn capture_typed_clipboard(
     HostTypedCapture::Unchanged(sequence)
 }
 
-/// Posts a typed payload to the bridge as JSON. Blocking. On success the
-/// `Ok` carries the payload fingerprint, so the caller stamps its echo
-/// guard only once the post actually landed.
-pub(crate) fn post_typed_clipboard(
-    port: u16,
-    token: &str,
+/// The fingerprint a capture will stamp when posted (empty for an
+/// [`HostTypedCapture::Unchanged`] round, which posts nothing).
+pub(crate) fn capture_fingerprint(capture: &HostTypedCapture) -> String {
+    match capture {
+        HostTypedCapture::Files { entries, .. } => typed_fingerprint(entries),
+        HostTypedCapture::Image { png, .. } => image_fingerprint(png.len() as u64),
+        HostTypedCapture::Unchanged(_) => String::new(),
+    }
+}
+
+/// The transfer method a typed capture should post with: `drag`
+/// when the capture is the payload an armed frontmost send is
+/// waiting for (the host-drop kick writes its files to the host
+/// clipboard, and this capture is that write coming back — the
+/// fingerprints matching is what ties the two together), falling
+/// back to the in-flight write's method while that send's pending
+/// is not armed yet (its clipboard write just landed and the
+/// capture contour raced the write's answer). Everything else is a
+/// plain host clipboard capture: `copy`.
+pub(crate) fn method_for_capture(
     capture: &HostTypedCapture,
-    tr: &crate::i18n::Translator,
-) -> Result<String, String> {
-    let (value, fingerprint) = match capture {
+    frontmost_paste: Option<&crate::state::PendingFrontmostPaste>,
+    write_in_flight_method: Option<reims_guest_bridge::ClipboardMethod>,
+) -> reims_guest_bridge::ClipboardMethod {
+    let fingerprint = capture_fingerprint(capture);
+    if let Some(pending) = frontmost_paste
+        && !fingerprint.is_empty()
+        && pending.expected_fingerprint == fingerprint
+    {
+        return pending.method;
+    }
+    if let Some(method) = write_in_flight_method {
+        return method;
+    }
+    reims_guest_bridge::ClipboardMethod::Copy
+}
+
+/// The JSON body and echo fingerprint for one typed post. `method`
+/// is stamped as the additive `"method"` field the bridge carries
+/// into its meta for the guest overlay journal (`"drag"` for a host
+/// drop, `"copy"` for a clipboard capture); older bridges ignore
+/// the unknown field.
+fn typed_payload_json(
+    capture: &HostTypedCapture,
+    method: reims_guest_bridge::ClipboardMethod,
+) -> Option<(serde_json::Value, String)> {
+    let (mut value, fingerprint) = match capture {
         HostTypedCapture::Files { entries, .. } => (
             serde_json::json!({
                 "kind": reims_guest_bridge::ClipboardKind::Files.as_str(),
@@ -416,7 +460,24 @@ pub(crate) fn post_typed_clipboard(
             }),
             image_fingerprint(png.len() as u64),
         ),
-        HostTypedCapture::Unchanged(_) => return Ok(String::new()),
+        HostTypedCapture::Unchanged(_) => return None,
+    };
+    value["method"] = serde_json::Value::String(method.as_str().to_owned());
+    Some((value, fingerprint))
+}
+
+/// Posts a typed payload to the bridge as JSON. Blocking. On success the
+/// `Ok` carries the payload fingerprint, so the caller stamps its echo
+/// guard only once the post actually landed.
+pub(crate) fn post_typed_clipboard(
+    port: u16,
+    token: &str,
+    capture: &HostTypedCapture,
+    method: reims_guest_bridge::ClipboardMethod,
+    tr: &crate::i18n::Translator,
+) -> Result<String, String> {
+    let Some((value, fingerprint)) = typed_payload_json(capture, method) else {
+        return Ok(String::new());
     };
     // The body can legitimately reach the bridge's encoded cap
     // (~171 MiB of base64 for a full-cap files payload), so the post
@@ -696,7 +757,11 @@ pub(crate) fn guest_typed_clipboard(
 
 #[cfg(test)]
 mod tests {
-    use super::{absolutize_paths, cleanup_clipboard_guest_at_start, cleanup_stale_payload_dirs};
+    use super::{
+        HostTypedCapture, absolutize_paths, cleanup_clipboard_guest_at_start,
+        cleanup_stale_payload_dirs, method_for_capture, typed_payload_json,
+    };
+    use reims_guest_bridge::ClipboardMethod;
     use std::path::{Path, PathBuf};
 
     /// CF_HDROP (and pasting generally) needs absolute staged paths:
@@ -721,6 +786,94 @@ mod tests {
         let absolute = cwd.join("already").join("f.txt");
         let out = absolutize_paths(std::slice::from_ref(&absolute), &cwd);
         assert_eq!(out, vec![absolute]);
+    }
+
+    /// The typed post body stamps the decided method (the bridge
+    /// carries it into the meta the guest overlay renders): a host
+    /// drop posts `drag`, a clipboard capture posts `copy`, and the
+    /// echo fingerprint is the same either way.
+    #[test]
+    fn typed_payload_json_stamps_the_method() {
+        let capture = HostTypedCapture::Files {
+            sequence: 3,
+            entries: vec![(String::from("a.txt"), b"hello".to_vec())],
+        };
+        let (drag_body, drag_fp) =
+            typed_payload_json(&capture, ClipboardMethod::Drag).expect("files payload");
+        assert_eq!(drag_body["method"], "drag");
+        assert_eq!(drag_body["kind"], "files");
+        let (copy_body, copy_fp) =
+            typed_payload_json(&capture, ClipboardMethod::Copy).expect("files payload");
+        assert_eq!(copy_body["method"], "copy");
+        assert_eq!(drag_fp, copy_fp);
+        assert_eq!(drag_fp, "a.txt:5");
+
+        let image = HostTypedCapture::Image {
+            sequence: 4,
+            png: vec![9_u8; 12],
+        };
+        let (image_body, _) =
+            typed_payload_json(&image, ClipboardMethod::Drag).expect("image payload");
+        assert_eq!(image_body["method"], "drag");
+
+        assert!(
+            typed_payload_json(&HostTypedCapture::Unchanged(9), ClipboardMethod::Drag).is_none()
+        );
+    }
+
+    /// The capture-side method decision: a capture whose fingerprint
+    /// matches the armed frontmost send posts with that send's
+    /// method (the host-drop kick's files coming back through the
+    /// capture contour are `drag`); a capture that races the write
+    /// answer falls back to the in-flight write's method; anything
+    /// else is a plain clipboard capture (`copy`).
+    #[test]
+    fn method_for_capture_marks_drop_sends_drag_and_captures_copy() {
+        let files = HostTypedCapture::Files {
+            sequence: 3,
+            entries: vec![(String::from("a.txt"), b"hello".to_vec())],
+        };
+        let pending =
+            |fingerprint: &str, method: ClipboardMethod| crate::state::PendingFrontmostPaste {
+                files: vec![PathBuf::from("a.txt")],
+                expected_fingerprint: fingerprint.to_owned(),
+                started_at: std::time::Instant::now(),
+                published_at: None,
+                sending: false,
+                pre_click: None,
+                method,
+            };
+        let drop_pending = pending("a.txt:5", ClipboardMethod::Drag);
+        assert_eq!(
+            method_for_capture(&files, Some(&drop_pending), None),
+            ClipboardMethod::Drag,
+            "the drop kick's own payload posts as drag"
+        );
+        let copy_pending = pending("a.txt:5", ClipboardMethod::Copy);
+        assert_eq!(
+            method_for_capture(&files, Some(&copy_pending), None),
+            ClipboardMethod::Copy,
+        );
+        let other_pending = pending("other.txt:9", ClipboardMethod::Drag);
+        assert_eq!(
+            method_for_capture(&files, Some(&other_pending), None),
+            ClipboardMethod::Copy,
+            "a different capture is a plain copy even while a drop is armed"
+        );
+        assert_eq!(
+            method_for_capture(&files, None, Some(ClipboardMethod::Drag)),
+            ClipboardMethod::Drag,
+            "the write-in-flight fallback covers the answer race"
+        );
+        assert_eq!(
+            method_for_capture(&files, None, None),
+            ClipboardMethod::Copy,
+        );
+        assert_eq!(
+            method_for_capture(&HostTypedCapture::Unchanged(3), Some(&drop_pending), None),
+            ClipboardMethod::Copy,
+            "an unchanged round posts nothing and decides copy"
+        );
     }
 
     /// Builds `clipboard-guest/` with payload dirs `ids` (each holding one

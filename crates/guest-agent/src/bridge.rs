@@ -126,6 +126,14 @@ pub struct ClipboardMetaWire {
     /// Present for `image`: always `image/png` today.
     #[serde(default)]
     pub mime: Option<String>,
+    /// How the payload reached the host clipboard (`drag` for a host
+    /// drop onto the guest window, `copy` for a clipboard capture),
+    /// as named by the poster. Additive: absent from metas written
+    /// by older bridges, which then journal without a method chip.
+    /// Kept as the raw wire spelling (the journal normalizes the
+    /// legacy `drop` alias).
+    #[serde(default)]
+    pub method: Option<String>,
 }
 
 /// The `X-Clip-Policy` header value parsed into fields
@@ -463,6 +471,7 @@ fn parse_meta_body(body: &[u8]) -> Result<ClipboardMetaWire, ExchangeError> {
     let mut files: Vec<FileMetaWire> = Vec::new();
     let mut pending_name: Option<String> = None;
     let mut image_size: Option<u64> = None;
+    let mut method: Option<String> = None;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             return Err(bad("line without ="));
@@ -472,6 +481,9 @@ fn parse_meta_body(body: &[u8]) -> Result<ClipboardMetaWire, ExchangeError> {
             "id" => {
                 id = Some(value.parse::<u64>().map_err(|_| bad("unparseable id"))?);
             }
+            // Additive poster-named transfer method (`drag`/`copy`);
+            // unknown keys keep being skipped for older bridges.
+            "method" => method = Some(value.trim().to_owned()),
             "name" => {
                 if pending_name.is_some() {
                     return Err(bad("file name without size"));
@@ -498,6 +510,7 @@ fn parse_meta_body(body: &[u8]) -> Result<ClipboardMetaWire, ExchangeError> {
         files,
         size: image_size,
         mime: None,
+        method,
     })
 }
 
@@ -1652,10 +1665,15 @@ mod tests {
         assert_eq!(text_meta.kind, "text");
         assert_eq!(text_meta.id, 7);
         assert!(text_meta.files.is_empty());
+        // A meta written before the method line existed parses with
+        // no method (the journal then renders without a chip).
+        assert_eq!(text_meta.method, None);
 
-        let files_meta =
-            parse_meta_body(b"kind=files\nid=3\nname=a.txt\nsize=3\nname=b.bin\nsize=4\n")
-                .expect("files meta");
+        let files_meta = parse_meta_body(
+            b"kind=files\nid=3\nmethod=drag\nname=a.txt\nsize=3\nname=b.bin\nsize=4\n",
+        )
+        .expect("files meta");
+        assert_eq!(files_meta.method.as_deref(), Some("drag"));
         assert_eq!(
             files_meta.files,
             vec![

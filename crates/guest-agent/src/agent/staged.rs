@@ -178,6 +178,18 @@ impl Agent {
     /// `set_input_last_error`): sanitized to `[a-z0-9-]`, empty reads
     /// as `none`, persisted best-effort to `input-last-error` (no
     /// trailing newline, like the shell `printf`).
+    /// Journals one queued-typing outcome (host-to-guest text the
+    /// agent typed itself, never a pasteboard capture): the event's
+    /// method is `typing`, its destination the frontmost app at
+    /// outcome time, and its name empty (text events carry no file
+    /// name — the panel shows the text icon).
+    fn note_typing_event(&self, bytes: u64, result: &str, error: &str) {
+        let dest = self.pasteboard_dest();
+        self.overlay_note_event_full(
+            "h2g", "text", "", bytes, result, error, "done", &dest, "typing", "",
+        );
+    }
+
     fn set_input_last_error(&mut self, tag: &str) {
         let mut sanitized = sanitize_tag(tag);
         if sanitized.is_empty() {
@@ -624,11 +636,14 @@ impl Agent {
             let Some(decoded) = decoded else {
                 self.bump_counter("input_failed");
                 self.set_input_last_error("decode-failed");
+                self.note_typing_event(0, "failed", "decode-failed");
                 continue;
             };
+            let decoded_len = u64::try_from(decoded.len()).unwrap_or(u64::MAX);
             if fs::write(&text_file, &decoded).is_err() {
                 self.bump_counter("input_failed");
                 self.set_input_last_error("decode-failed");
+                self.note_typing_event(decoded_len, "failed", "decode-failed");
                 continue;
             }
             let Ok(text) = String::from_utf8(decoded) else {
@@ -638,6 +653,7 @@ impl Agent {
                 // bytes instead.
                 self.bump_counter("input_failed");
                 self.set_input_last_error("decode-failed");
+                self.note_typing_event(decoded_len, "failed", "decode-failed");
                 continue;
             };
             let paste_seq =
@@ -645,14 +661,17 @@ impl Agent {
             let _ = fs::write(self.state_path("paste-seq.count"), paste_seq.to_string());
             if self.inject_text_paste(paste_seq, &text).await {
                 self.bump_counter("input_typed");
+                self.note_typing_event(decoded_len, "ok", "");
                 continue;
             }
             if self.run_keystroke_fallback(&text_file) {
                 self.bump_counter("input_typed");
                 self.set_input_last_error("ok");
+                self.note_typing_event(decoded_len, "ok", "");
             } else {
                 self.bump_counter("input_failed");
                 self.set_input_last_error("keystroke-failed");
+                self.note_typing_event(decoded_len, "failed", "keystroke-failed");
             }
         }
     }

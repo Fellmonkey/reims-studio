@@ -44,6 +44,14 @@ pub(crate) struct PendingFrontmostPaste {
     /// the app under the drop point holds focus when the chord lands.
     /// `None` for the dashboard sends, which never click.
     pub(crate) pre_click: Option<(u32, u32)>,
+    /// How this send's files reached the host clipboard: a host
+    /// drop onto the guest window (`drag`) or an explicit
+    /// dashboard/picker send (`copy` — the files are put on the
+    /// clipboard by the studio, like a capture). The capture
+    /// contour stamps it onto the bridge payload when the posted
+    /// fingerprint matches this send's, so the guest overlay can
+    /// tell a dragged batch from a copied one.
+    pub(crate) method: reims_guest_bridge::ClipboardMethod,
 }
 
 /// In-process guest bridge and clipboard sync.
@@ -148,6 +156,12 @@ pub(crate) struct BridgeUiState {
     /// pending is armed only when it lands; this flag closes the
     /// double-click window between the click and that answer).
     pub(crate) frontmost_write_pending: bool,
+    /// The method the in-flight frontmost write will arm its pending
+    /// with (`drag` for a host drop, `copy` otherwise): stashed here
+    /// because the write's answer message carries no origin, and
+    /// read by the capture contour if it posts before the pending
+    /// is armed (see `method_for_capture`).
+    pub(crate) frontmost_write_method: reims_guest_bridge::ClipboardMethod,
     /// One host-drop-events drain (`GET /host-drop-events`) is in
     /// flight; the tick polls only while this is clear.
     pub(crate) host_drop_pending: bool,

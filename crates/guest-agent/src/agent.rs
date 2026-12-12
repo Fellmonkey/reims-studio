@@ -805,7 +805,7 @@ impl Agent {
     fn guest_note_reject(&mut self, name: &str, bytes: u64, tag: &str) {
         self.bump_counter("guest_files_failed");
         self.overlay_last_error = tag.to_owned();
-        self.overlay_note_event_dest(
+        self.overlay_note_event_full(
             "g2h",
             "files",
             name,
@@ -814,6 +814,8 @@ impl Agent {
             tag,
             "done",
             HOST_CLIPBOARD_DEST,
+            "copy",
+            "",
         );
     }
 
@@ -1055,6 +1057,7 @@ impl Agent {
         let mut used_names: Vec<String> = Vec::new();
         let mut upload_bytes_total: u64 = 0;
         let mut first_upload_base = String::new();
+        let mut first_upload_path = String::new();
         for entry in &work {
             if entry.echo {
                 continue;
@@ -1091,6 +1094,7 @@ impl Agent {
             used_names.push(upload_name.clone());
             if first_upload_base.is_empty() {
                 first_upload_base.clone_from(&base);
+                first_upload_path.clone_from(&entry.path);
             }
             upload_bytes_total = upload_bytes_total.saturating_add(entry.size);
             uploads.push(UploadEntry {
@@ -1111,7 +1115,7 @@ impl Agent {
             let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
             return;
         }
-        self.overlay_note_event_dest(
+        self.overlay_note_event_full(
             "g2h",
             "files",
             &first_upload_base,
@@ -1120,6 +1124,8 @@ impl Agent {
             "",
             "started",
             HOST_CLIPBOARD_DEST,
+            "copy",
+            "",
         );
         let upload_count = uploads.len();
         let upload_id_text = guest_counter_next.to_string();
@@ -1199,7 +1205,8 @@ impl Agent {
                     return;
                 }
                 Ok(TransferOutcome::Completed { .. }) => {
-                    self.overlay_note_event_dest(
+                    let dim = journal::png_dimensions_of_file(Path::new(&entry.path));
+                    self.overlay_note_event_full(
                         "g2h",
                         "files",
                         &entry.base,
@@ -1208,6 +1215,8 @@ impl Agent {
                         "",
                         "progress",
                         HOST_CLIPBOARD_DEST,
+                        "copy",
+                        &dim,
                     );
                 }
                 Err(_) => {
@@ -1253,7 +1262,8 @@ impl Agent {
                 for _ in 0..upload_count {
                     self.bump_counter("guest_files_uploaded");
                 }
-                self.overlay_note_event_dest(
+                let dim = journal::png_dimensions_of_file(Path::new(&first_upload_path));
+                self.overlay_note_event_full(
                     "g2h",
                     "files",
                     &first_upload_base,
@@ -1262,6 +1272,8 @@ impl Agent {
                     "",
                     "done",
                     HOST_CLIPBOARD_DEST,
+                    "copy",
+                    &dim,
                 );
             }
         }
@@ -1330,7 +1342,8 @@ impl Agent {
                 // checksum) uploads normally.
                 let _ = fs::write(self.state_path("clipboard-guest-image.hash"), &sig);
                 self.overlay_last_error = String::from("cancelled");
-                self.overlay_note_event_dest(
+                let dim = journal::png_dimensions(&bytes);
+                self.overlay_note_event_full(
                     "g2h",
                     "image",
                     "image",
@@ -1339,12 +1352,15 @@ impl Agent {
                     "cancelled",
                     "done",
                     HOST_CLIPBOARD_DEST,
+                    "copy",
+                    &dim,
                 );
             }
             Ok(TransferOutcome::Completed { .. }) => {
                 let _ = fs::write(self.state_path("clipboard-guest-image.hash"), &sig);
                 self.clear_retry_record("clipboard-guest-image.retry", &sig);
-                self.overlay_note_event_dest(
+                let dim = journal::png_dimensions(&bytes);
+                self.overlay_note_event_full(
                     "g2h",
                     "image",
                     "image",
@@ -1353,12 +1369,15 @@ impl Agent {
                     "",
                     "done",
                     HOST_CLIPBOARD_DEST,
+                    "copy",
+                    &dim,
                 );
             }
             Err(_) => {
                 self.record_retry_after("clipboard-guest-image.retry", &sig);
                 self.overlay_last_error = String::from("upload-failed");
-                self.overlay_note_event_dest(
+                let dim = journal::png_dimensions(&bytes);
+                self.overlay_note_event_full(
                     "g2h",
                     "image",
                     "image",
@@ -1367,6 +1386,8 @@ impl Agent {
                     "upload-failed",
                     "done",
                     HOST_CLIPBOARD_DEST,
+                    "copy",
+                    &dim,
                 );
             }
         }
@@ -1391,7 +1412,7 @@ impl Agent {
         self.last.clone_from(&remote);
         self.seen_text.clone_from(&remote);
         let dest = self.pasteboard_dest();
-        self.overlay_note_event_dest(
+        self.overlay_note_event_full(
             "h2g",
             "text",
             "",
@@ -1400,6 +1421,8 @@ impl Agent {
             "",
             "done",
             &dest,
+            "copy",
+            "",
         );
         *local_clip = self.pbpaste_safe();
         true
@@ -1432,7 +1455,7 @@ impl Agent {
             Ok(()) => {
                 self.last = local_clip.to_owned();
                 self.seen_text = local_clip.to_owned();
-                self.overlay_note_event_dest(
+                self.overlay_note_event_full(
                     "g2h",
                     "text",
                     "",
@@ -1441,6 +1464,8 @@ impl Agent {
                     "",
                     "done",
                     HOST_CLIPBOARD_DEST,
+                    "copy",
+                    "",
                 );
                 true
             }
@@ -1476,7 +1501,7 @@ impl Agent {
                         self.last.clone_from(&remote);
                         self.seen_text.clone_from(&remote);
                         let dest = self.pasteboard_dest();
-                        self.overlay_note_event_dest(
+                        self.overlay_note_event_full(
                             "h2g",
                             "text",
                             "",
@@ -1485,6 +1510,8 @@ impl Agent {
                             "",
                             "done",
                             &dest,
+                            journal::meta_method(&meta),
+                            "",
                         );
                     }
                 }
@@ -1539,6 +1566,7 @@ impl Agent {
         if !self.typed_apply_precheck("files", meta_id, typed_last_id) {
             return;
         }
+        let method = journal::meta_method(meta);
         let download_dir = self
             .config
             .home_dir()
@@ -1568,6 +1596,7 @@ impl Agent {
         let mut cancelled = false;
         let mut cancelled_bytes: u64 = 0;
         let mut cancelled_name = String::new();
+        let mut first_dim = String::new();
         for file in &meta.files {
             let dl_expected = file.size;
             if !is_safe_download_name(&file.name) {
@@ -1582,7 +1611,7 @@ impl Agent {
             let _ = fs::remove_file(&dl_part);
             if !started {
                 started = true;
-                self.overlay_note_event(
+                self.overlay_note_event_full(
                     "h2g",
                     "files",
                     &file.name,
@@ -1590,6 +1619,9 @@ impl Agent {
                     "ok",
                     "",
                     "started",
+                    "",
+                    method,
+                    "",
                 );
             }
             self.overlay_transfer_set(
@@ -1633,9 +1665,14 @@ impl Agent {
                         continue;
                     }
                     dl_bytes_done = dl_bytes_done.saturating_add(dl_actual);
+                    let dim = journal::png_dimensions_of_file(&dl_path);
+                    if first_dim.is_empty() {
+                        first_dim.clone_from(&dim);
+                    }
                     downloaded_paths.push(dl_path);
-                    self.overlay_note_event(
-                        "h2g", "files", &file.name, dl_actual, "ok", "", "progress",
+                    self.overlay_note_event_full(
+                        "h2g", "files", &file.name, dl_actual, "ok", "", "progress", "", method,
+                        &dim,
                     );
                 }
                 Err(_) => {
@@ -1656,7 +1693,7 @@ impl Agent {
             );
             self.note_typed_failure("typed_files_failed", &meta_id.to_string());
             self.overlay_last_error = String::from("cancelled");
-            self.overlay_note_event(
+            self.overlay_note_event_full(
                 "h2g",
                 "files",
                 &cancelled_name,
@@ -1664,6 +1701,9 @@ impl Agent {
                 "failed",
                 "cancelled",
                 "done",
+                "",
+                method,
+                "",
             );
             return;
         }
@@ -1740,7 +1780,7 @@ impl Agent {
                 }
                 if self.client.ack(meta_id).await.is_ok() {
                     self.bump_counter("typed_files_applied");
-                    self.overlay_note_event_dest(
+                    self.overlay_note_event_full(
                         "h2g",
                         "files",
                         &first_name,
@@ -1749,6 +1789,8 @@ impl Agent {
                         "",
                         "done",
                         &delivery_dest,
+                        method,
+                        &first_dim,
                     );
                 }
                 let last = self.pbpaste_safe();
@@ -1756,7 +1798,7 @@ impl Agent {
                 self.seen_text.clone_from(&last);
             } else {
                 self.note_typed_failure("typed_files_failed", &meta_id.to_string());
-                self.overlay_note_event_dest(
+                self.overlay_note_event_full(
                     "h2g",
                     "files",
                     &first_name,
@@ -1765,11 +1807,13 @@ impl Agent {
                     "apply-failed",
                     "done",
                     &delivery_dest,
+                    method,
+                    &first_dim,
                 );
             }
         } else if file_count > 0 {
             self.note_typed_failure("typed_files_failed", &meta_id.to_string());
-            self.overlay_note_event(
+            self.overlay_note_event_full(
                 "h2g",
                 "files",
                 &first_name,
@@ -1777,6 +1821,9 @@ impl Agent {
                 "failed",
                 "download-failed",
                 "done",
+                "",
+                method,
+                &first_dim,
             );
         }
     }
@@ -1793,6 +1840,7 @@ impl Agent {
         if !self.typed_apply_precheck("image", meta_id, typed_last_id) {
             return;
         }
+        let method = journal::meta_method(meta);
         let host_png_file = self.state_path("clipboard-host.png");
         let mut part_os = host_png_file.as_os_str().to_owned();
         part_os.push(".part");
@@ -1800,7 +1848,9 @@ impl Agent {
         let _ = fs::remove_file(&img_part);
         let meta_size = meta.size.unwrap_or(0);
         self.overlay_transfer_set("h2g", "image", "image", 1, 1, 0, meta_size);
-        self.overlay_note_event("h2g", "image", "image", meta_size, "ok", "", "started");
+        self.overlay_note_event_full(
+            "h2g", "image", "image", meta_size, "ok", "", "started", "", method, "",
+        );
         let client = self.client.clone();
         let result = client
             .download_to_file("/clipboard/image", &img_part, |bytes| {
@@ -1819,7 +1869,7 @@ impl Agent {
                 );
                 self.note_typed_failure("typed_image_failed", &meta_id.to_string());
                 self.overlay_last_error = String::from("cancelled");
-                self.overlay_note_event(
+                self.overlay_note_event_full(
                     "h2g",
                     "image",
                     "image",
@@ -1827,6 +1877,9 @@ impl Agent {
                     "failed",
                     "cancelled",
                     "done",
+                    "",
+                    method,
+                    "",
                 );
                 return;
             }
@@ -1834,7 +1887,7 @@ impl Agent {
             Err(_) => {
                 let _ = fs::remove_file(&img_part);
                 self.note_typed_failure("typed_image_failed", &meta_id.to_string());
-                self.overlay_note_event(
+                self.overlay_note_event_full(
                     "h2g",
                     "image",
                     "image",
@@ -1842,15 +1895,19 @@ impl Agent {
                     "failed",
                     "download-failed",
                     "done",
+                    "",
+                    method,
+                    "",
                 );
                 return;
             }
         };
         let img_actual = fs::metadata(&img_part).map_or(downloaded_bytes, |m| m.len());
         if meta_size > 0 && img_actual != meta_size {
+            let dim = journal::png_dimensions_of_file(&img_part);
             let _ = fs::remove_file(&img_part);
             self.note_typed_failure("typed_image_failed", &meta_id.to_string());
-            self.overlay_note_event(
+            self.overlay_note_event_full(
                 "h2g",
                 "image",
                 "image",
@@ -1858,12 +1915,16 @@ impl Agent {
                 "failed",
                 "download-failed",
                 "done",
+                "",
+                method,
+                &dim,
             );
             return;
         }
         if fs::rename(&img_part, &host_png_file).is_err() {
             self.note_typed_failure("typed_image_failed", &meta_id.to_string());
-            self.overlay_note_event(
+            let dim = journal::png_dimensions_of_file(&img_part);
+            self.overlay_note_event_full(
                 "h2g",
                 "image",
                 "image",
@@ -1871,10 +1932,16 @@ impl Agent {
                 "failed",
                 "download-failed",
                 "done",
+                "",
+                method,
+                &dim,
             );
             return;
         }
-        self.overlay_note_event("h2g", "image", "image", img_actual, "ok", "", "progress");
+        let dim = journal::png_dimensions_of_file(&host_png_file);
+        self.overlay_note_event_full(
+            "h2g", "image", "image", img_actual, "ok", "", "progress", "", method, &dim,
+        );
         let host_png_bytes = fs::read(&host_png_file).unwrap_or_default();
         // An unreadable/empty download has no checksum (the shell
         // `file_checksum` prints nothing when the file cannot be
@@ -1930,8 +1997,9 @@ impl Agent {
                 self.bump_counter("typed_image_applied");
                 let done_bytes = fs::metadata(&host_png_file).map_or(img_actual, |m| m.len());
                 let dest = self.pasteboard_dest();
-                self.overlay_note_event_dest(
-                    "h2g", "image", "image", done_bytes, "ok", "", "done", &dest,
+                let dim = journal::png_dimensions(&applied_bytes);
+                self.overlay_note_event_full(
+                    "h2g", "image", "image", done_bytes, "ok", "", "done", &dest, method, &dim,
                 );
             }
             let last = self.pbpaste_safe();
@@ -1940,7 +2008,8 @@ impl Agent {
         } else {
             self.note_typed_failure("typed_image_failed", &meta_id.to_string());
             let dest = self.pasteboard_dest();
-            self.overlay_note_event_dest(
+            let dim = journal::png_dimensions(&host_png_bytes);
+            self.overlay_note_event_full(
                 "h2g",
                 "image",
                 "image",
@@ -1949,6 +2018,8 @@ impl Agent {
                 "apply-failed",
                 "done",
                 &dest,
+                method,
+                &dim,
             );
         }
     }

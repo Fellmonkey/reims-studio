@@ -8,8 +8,8 @@ mod typing;
 pub(crate) use ime::{ImeNotice, disable_ime_hook, start_ime_hook, stop_ime_hook};
 
 pub(crate) use clipboard_sync::{
-    GuestTypedClipboard, HostTypedCapture, claim_paste, confirm_paste_done, new_paste_claim_token,
-    post_clipboard,
+    GuestTypedClipboard, HostTypedCapture, claim_paste, confirm_paste_done, method_for_capture,
+    new_paste_claim_token, post_clipboard,
 };
 pub(crate) use drop_files::{collect_incoming_files, copy_dropped_file, new_incoming_files};
 pub(crate) use tasks::{
@@ -267,6 +267,7 @@ pub(crate) fn reset_bridge_session(studio: &mut Studio) {
     studio.bridge.paste_claim = None;
     studio.bridge.frontmost_paste = None;
     studio.bridge.frontmost_write_pending = false;
+    studio.bridge.frontmost_write_method = reims_guest_bridge::ClipboardMethod::Copy;
     studio.bridge.host_drop_pending = false;
     studio.bridge.host_drop_queue.clear();
     studio.bridge.host_drop_staging = false;

@@ -870,6 +870,7 @@ pub(crate) fn boot_from(
             paste_claim: None,
             frontmost_paste: None,
             frontmost_write_pending: false,
+            frontmost_write_method: reims_guest_bridge::ClipboardMethod::Copy,
             host_drop_pending: false,
             host_drop_queue: std::collections::VecDeque::new(),
             host_drop_staging: false,

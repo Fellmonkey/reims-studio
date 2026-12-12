@@ -5,8 +5,12 @@
 // light/dark appearance. It shows, from the agent's state snapshot:
 // the bridge/agent health dot, the in-flight transfer (file name,
 // byte progress bar, smoothed speed, working Cancel), the latest
-// clipboard events (direction, kind, name, size, age, outcome, stage,
-// destination) in a scrollable journal of the last 50
+// clipboard events as a Finder-style journal of the last 50: a
+// file-type icon, the name (two lines, ellipsized), and a compact
+// meta line (size · type · pixel dimensions · age · destination ·
+// outcome), with a direction symbol, a transfer-method chip
+// (Drag/Copy/Typing when the event names one) and multi-file
+// batches grouped under one summary header row
 // and the guest-to-host file counters plus the cached clipboard
 // policy. Byte progress is exact for host-to-guest downloads (the
 // agent stats the .part file); guest-to-host uploads show an
@@ -62,6 +66,7 @@ import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
 // overlay.conf contents (see the file header for the full grammar).
 // The defaults are the long-standing behaviour: top-right corner,
@@ -271,12 +276,12 @@ final class OverlayController: NSObject {
         // Clipboard events (newest first; rebuilt on change, see poll).
         root.addArrangedSubview(sectionTitle("CLIPBOARD"))
         emptyEventsLabel = makeLabel(
-            "No clipboard events yet", font: .systemFont(ofSize: 11.5),
+            "No transfers yet", font: .systemFont(ofSize: 11.5),
             color: .secondaryLabelColor)
         root.addArrangedSubview(emptyEventsLabel)
         eventsStack = NSStackView()
         eventsStack.orientation = .vertical
-        eventsStack.spacing = 3
+        eventsStack.spacing = 8
         // Scrollable journal: the agent embeds the last 50 events
         // in its snapshot; the stack lives in a scroll view whose
         // height renderEvents caps (0 when empty, ~9 rows when
@@ -808,7 +813,292 @@ final class OverlayController: NSObject {
                 + "-\(stringValue($0, "name"))-\(stringValue($0, "result"))"
                 + "-\(stringValue($0, "stage"))-\(stringValue($0, "error"))"
                 + "-\(stringValue($0, "dest"))-\(intValue($0, "bytes"))"
+                + "-\(normalizedMethod($0))-\(stringValue($0, "dim"))"
         }.joined(separator: "|")
+    }
+
+    // MARK: - Journal rows (Finder-style)
+
+    // The transfer method an event names, normalized for display:
+    // the canonical spellings plus the legacy `drop` alias, empty
+    // for events written before methods existed (and for unknown
+    // spellings) — those rows render without a chip.
+    func normalizedMethod(_ event: [String: Any]) -> String {
+        switch stringValue(event, "method") {
+        case "drag", "drop": return "drag"
+        case "copy": return "copy"
+        case "typing": return "typing"
+        default: return ""
+        }
+    }
+
+    func displayName(_ event: [String: Any]) -> String {
+        let name = stringValue(event, "name")
+        if !name.isEmpty { return name }
+        switch stringValue(event, "kind") {
+        case "image": return "Image"
+        case "files": return "Files"
+        default: return "Text"
+        }
+    }
+
+    func symbolView(_ name: String, pointSize: CGFloat, tint: NSColor) -> NSImageView? {
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        else { return nil }
+        guard let configured = image.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular))
+        else { return nil }
+        let view = NSImageView(image: configured)
+        view.contentTintColor = tint
+        view.imageScaling = NSImageScaling.scaleProportionallyUpOrDown
+        return view
+    }
+
+    // The guest path a journal row's file can be probed at, when
+    // one is known: a Finder-folder delivery's destination folder
+    // plus the file name. Pasteboard deliveries stage under
+    // ~/ReimsClipboard-<id>/ (the id is not in the event) and
+    // guest-to-host events name only the basename, so those rows
+    // resolve no path and fall back to the type icon.
+    func resolvedFilePath(_ event: [String: Any]) -> String? {
+        let dest = stringValue(event, "dest")
+        let name = stringValue(event, "name")
+        guard dest.hasPrefix("/"), !name.isEmpty else { return nil }
+        let path = (dest as NSString).appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: path) ? path : nil
+    }
+
+    // Finder-style file-type icon for one event: the real file's
+    // icon when it exists in the guest, else the icon for its
+    // extension's type, else a generic document. Text events (no
+    // file name) use the text-document symbol, images the PNG type
+    // icon.
+    func fileIconView(_ event: [String: Any], size: CGFloat) -> NSView {
+        let view = NSImageView()
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.widthAnchor.constraint(equalToConstant: size).isActive = true
+        view.heightAnchor.constraint(equalToConstant: size).isActive = true
+        if stringValue(event, "kind") == "text" {
+            if let symbol = symbolView("doc.text", pointSize: size * 0.72, tint: .labelColor) {
+                symbol.imageScaling = .scaleProportionallyUpOrDown
+                return symbol
+            }
+        }
+        if let path = resolvedFilePath(event) {
+            view.image = NSWorkspace.shared.icon(forFile: path)
+            return view
+        }
+        let ext = (displayName(event) as NSString).pathExtension.lowercased()
+        if !ext.isEmpty, let uttype = UTType(filenameExtension: ext) {
+            view.image = NSWorkspace.shared.icon(for: uttype)
+        } else if stringValue(event, "kind") == "image" {
+            // Clipboard images journal under the bare name "image".
+            view.image = NSWorkspace.shared.icon(for: UTType.png)
+        } else {
+            view.image = NSWorkspace.shared.icon(for: UTType.data)
+        }
+        return view
+    }
+
+    // Direction glyph as an SF Symbol (down into the guest, up out
+    // of it), red on failed rows like the rest of the row's accents.
+    func directionView(_ event: [String: Any]) -> NSView? {
+        let failed = stringValue(event, "result") != "ok"
+        let name = stringValue(event, "dir") == "h2g"
+            ? "arrow.down.circle" : "arrow.up.circle"
+        return symbolView(name, pointSize: 13, tint: failed ? .systemRed : .secondaryLabelColor)
+    }
+
+    // The trailing method chip: an SF Symbol + the method word,
+    // neutral secondary color, red on failed rows. Nil when the
+    // event names no method (older events render without a chip).
+    func methodChip(_ event: [String: Any]) -> NSView? {
+        let symbol: String
+        let word: String
+        switch normalizedMethod(event) {
+        case "drag": symbol = "hand.draw"; word = "Drag"
+        case "copy": symbol = "doc.on.doc"; word = "Copy"
+        case "typing": symbol = "keyboard"; word = "Typing"
+        default: return nil
+        }
+        let tint: NSColor = stringValue(event, "result") != "ok"
+            ? .systemRed : .secondaryLabelColor
+        let chip = NSStackView()
+        chip.orientation = .horizontal
+        chip.spacing = 3
+        if let icon = symbolView(symbol, pointSize: 11, tint: tint) {
+            chip.addArrangedSubview(icon)
+        }
+        chip.addArrangedSubview(makeLabel(
+            word, font: .systemFont(ofSize: 10.5, weight: .semibold), color: tint))
+        return chip
+    }
+
+    // Pixel dimensions for the meta line: the event's additive
+    // `dim` ("<w>x<h>", recorded by the agent from the PNG header)
+    // first, then an on-disk probe of the resolved file (an image
+    // the agent could not header-read still measures here).
+    func displayDim(_ event: [String: Any]) -> String {
+        let dim = stringValue(event, "dim")
+        if !dim.isEmpty {
+            return dim.replacingOccurrences(of: "x", with: "×")
+        }
+        if let path = resolvedFilePath(event),
+           let image = NSImage(contentsOfFile: path),
+           image.size.width > 0, image.size.height > 0 {
+            return "\(Int(image.size.width))×\(Int(image.size.height))"
+        }
+        return ""
+    }
+
+    // The compact meta line: size · type · dimensions · age ·
+    // destination · outcome, skipping whatever the event lacks.
+    func metaLine(_ event: [String: Any], now: Int) -> String {
+        var parts: [String] = []
+        let bytes = intValue(event, "bytes")
+        if bytes > 0 {
+            parts.append(ByteCountFormatter.string(
+                fromByteCount: Int64(bytes), countStyle: .file))
+        }
+        let kind = stringValue(event, "kind")
+        let ext = (displayName(event) as NSString).pathExtension.uppercased()
+        switch kind {
+        case "text": parts.append("Text")
+        case "image": parts.append(ext.isEmpty ? "Image" : ext)
+        default: parts.append(ext.isEmpty ? "File" : ext)
+        }
+        let dim = displayDim(event)
+        if !dim.isEmpty { parts.append(dim) }
+        parts.append(relativeAge(eventTs: intValue(event, "ts"), now: now))
+        // The additive v1 "dest" field: where the payload landed
+        // (the Finder folder, the frontmost app for a pasteboard
+        // delivery, the host clipboard for g2h). Absent/empty on
+        // events written before destinations were recorded.
+        let dest = stringValue(event, "dest")
+        if !dest.isEmpty {
+            parts.append("→ \(dest)")
+        }
+        // The additive v1 "stage" field: absent on legacy events
+        // (treated as the terminal outcome they always were).
+        let error = stringValue(event, "error")
+        if stringValue(event, "result") != "ok" {
+            parts.append(error.isEmpty ? "failed" : error)
+        } else if stringValue(event, "stage") == "started" {
+            parts.append("starting")
+        } else if stringValue(event, "stage") == "progress" {
+            parts.append("in progress")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    // One journal row: [direction] [file icon] name-over-meta
+    // [method chip]. Indented batch file rows drop the direction,
+    // the chip and some icon size (the batch header carries them).
+    func makeEventRow(
+        _ event: [String: Any], now: Int, indented: Bool, showChip: Bool
+    ) -> NSStackView {
+        let failed = stringValue(event, "result") != "ok"
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 8
+        row.alignment = .centerY
+        if indented {
+            let spacer = NSView()
+            spacer.widthAnchor.constraint(equalToConstant: 22).isActive = true
+            row.addArrangedSubview(spacer)
+        } else if let direction = directionView(event) {
+            direction.widthAnchor.constraint(equalToConstant: 16).isActive = true
+            row.addArrangedSubview(direction)
+        }
+        row.addArrangedSubview(fileIconView(event, size: indented ? 24 : 30))
+
+        let texts = NSStackView()
+        texts.orientation = .vertical
+        texts.spacing = 1
+        let nameLabel = makeLabel(
+            displayName(event), font: .systemFont(ofSize: 12.5), color: .labelColor,
+            lines: 2)
+        texts.addArrangedSubview(nameLabel)
+        texts.addArrangedSubview(makeLabel(
+            metaLine(event, now: now), font: .systemFont(ofSize: 11),
+            color: failed ? .systemRed : .secondaryLabelColor))
+        texts.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(texts)
+
+        if showChip, let chip = methodChip(event) {
+            row.addArrangedSubview(chip)
+        }
+        row.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return row
+    }
+
+    // The summary header of a multi-file batch: stacked-files icon,
+    // "<n> files" title, and the batch totals in the meta line
+    // (size · count · age · destination · outcome) with the
+    // batch's direction and method chip trailing.
+    func makeBatchHeaderRow(
+        count: Int, totalBytes: Int, representative: [String: Any],
+        terminal: [String: Any]?, now: Int
+    ) -> NSStackView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 8
+        row.alignment = .centerY
+        if let direction = directionView(representative) {
+            direction.widthAnchor.constraint(equalToConstant: 16).isActive = true
+            row.addArrangedSubview(direction)
+        }
+        let iconView = NSImageView()
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        if let symbol = symbolView("square.stack.3d.up", pointSize: 20, tint: .labelColor) {
+            iconView.image = symbol.image
+            iconView.contentTintColor = .labelColor
+        } else {
+            iconView.image = NSWorkspace.shared.icon(for: UTType.data)
+        }
+        row.addArrangedSubview(iconView)
+
+        let failed = (terminal.map { stringValue($0, "result") != "ok" } ?? false)
+        let texts = NSStackView()
+        texts.orientation = .vertical
+        texts.spacing = 1
+        texts.addArrangedSubview(makeLabel(
+            "\(count) files", font: .systemFont(ofSize: 12.5, weight: .semibold),
+            color: .labelColor))
+        var parts: [String] = []
+        if totalBytes > 0 {
+            parts.append(ByteCountFormatter.string(
+                fromByteCount: Int64(totalBytes), countStyle: .file))
+        }
+        parts.append(relativeAge(
+            eventTs: intValue(terminal ?? representative, "ts"), now: now))
+        let dest = stringValue(terminal ?? representative, "dest")
+        if !dest.isEmpty {
+            parts.append("→ \(dest)")
+        }
+        if let terminal = terminal {
+            if stringValue(terminal, "result") != "ok" {
+                let error = stringValue(terminal, "error")
+                parts.append(error.isEmpty ? "failed" : error)
+            }
+        } else {
+            // No terminal yet, but the header only renders once
+            // files are progressing — the batch is under way.
+            parts.append("in progress")
+        }
+        texts.addArrangedSubview(makeLabel(
+            parts.joined(separator: " · "), font: .systemFont(ofSize: 11),
+            color: failed ? .systemRed : .secondaryLabelColor))
+        texts.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(texts)
+
+        if let chip = methodChip(terminal ?? representative) {
+            row.addArrangedSubview(chip)
+        }
+        row.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return row
     }
 
     func renderEvents(_ events: [[String: Any]], now: Int) {
@@ -823,69 +1113,108 @@ final class OverlayController: NSObject {
             view.removeFromSuperview()
         }
         emptyEventsLabel.isHidden = !events.isEmpty
-        for event in events.reversed() {
-            let row = NSStackView()
-            row.orientation = .horizontal
-            row.spacing = 6
-            let arrow = stringValue(event, "dir") == "h2g" ? "↓" : "↑"
-            let arrowLabel = makeLabel(
-                arrow, font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
-            var name = stringValue(event, "name")
-            if name.isEmpty {
-                switch stringValue(event, "kind") {
-                case "image": name = "Image"
-                case "files": name = "Files"
-                default: name = "Text"
-                }
-            }
-            let nameLabel = makeLabel(
-                name, font: .systemFont(ofSize: 12), color: .labelColor)
-            nameLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            var meta = ""
-            let bytes = intValue(event, "bytes")
-            if bytes > 0 {
-                meta += ByteCountFormatter.string(
-                    fromByteCount: Int64(bytes), countStyle: .file) + " · "
-            }
-            meta += relativeAge(eventTs: intValue(event, "ts"), now: now)
-            // The additive v1 "dest" field: where the payload
-            // landed (the Finder folder, the frontmost app for a
-            // pasteboard delivery, the host clipboard for g2h).
-            // Absent/empty on events written before destinations
-            // were recorded — those render without it.
-            let dest = stringValue(event, "dest")
-            if !dest.isEmpty {
-                meta += " · → \(dest)"
-            }
-            // The additive v1 "stage" field: absent on legacy events
-            // (treated as the terminal outcome they always were).
+
+        // Partition the ring (oldest first) into display groups: a
+        // files batch is its `started` … `progress`* … `done`
+        // sequence (the agent journals exactly that shape for both
+        // directions, terminal event included); everything else —
+        // text, image stages, legacy done-only events, per-file
+        // rejects — stays a single row. An unterminated batch (a
+        // transfer still running) groups the same way.
+        var groups: [[ [String: Any] ]] = []
+        var current: [[String: Any]] = []
+        for event in events {
+            let kind = stringValue(event, "kind")
             let stage = stringValue(event, "stage")
-            let error = stringValue(event, "error")
-            if stringValue(event, "result") != "ok" {
-                meta += error.isEmpty ? " · failed" : " · \(error)"
-            } else if stage == "started" {
-                meta += " · starting"
-            } else if stage == "progress" {
-                meta += " · in progress"
+            if kind == "files", stage == "started" {
+                if !current.isEmpty {
+                    groups.append(current)
+                }
+                current = [event]
+            } else if !current.isEmpty, kind == "files",
+                      stage == "progress" || stage == "done" {
+                current.append(event)
+                if stage == "done" {
+                    groups.append(current)
+                    current = []
+                }
+            } else {
+                if !current.isEmpty {
+                    groups.append(current)
+                    current = []
+                }
+                groups.append([event])
             }
-            let metaLabel = makeLabel(
-                meta, font: .systemFont(ofSize: 11),
-                color: stringValue(event, "result") == "ok"
-                    ? .secondaryLabelColor : .systemRed)
-            row.addArrangedSubview(arrowLabel)
-            row.addArrangedSubview(nameLabel)
-            row.addArrangedSubview(metaLabel)
-            // The row must span the panel even when its labels are
-            // short-lived debug text: pin trailing meta to the width
-            // by letting the name absorb the slack (hugging above).
-            row.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            eventsStack.addArrangedSubview(row)
         }
-        // Cap the journal viewport: the rows' own height when few,
-        // ~9 rows (165 pt) when full — the rest scrolls under it.
+        if !current.isEmpty {
+            groups.append(current)
+        }
+
+        var renderedRows = 0
+        for group in groups.reversed() {
+            let isBatch = group.count > 1
+                || stringValue(group[0], "stage") == "started"
+            guard isBatch else {
+                eventsStack.addArrangedSubview(
+                    makeEventRow(group[0], now: now, indented: false, showChip: true))
+                renderedRows += 1
+                continue
+            }
+            let progress = group.filter { stringValue($0, "stage") == "progress" }
+            let terminal: [String: Any]? = stringValue(group[group.count - 1], "stage") == "done"
+                && group.count > 1 ? group[group.count - 1] : nil
+            if progress.count == 1, let terminal = terminal {
+                // Single-file batch: one merged row — the file's
+                // own progress event (name, size, dim) carrying the
+                // terminal's dest/outcome/age.
+                var merged = progress[0]
+                merged["dest"] = stringValue(terminal, "dest")
+                if let ts = terminal["ts"] { merged["ts"] = ts }
+                if stringValue(terminal, "result") != "ok" {
+                    merged["result"] = "failed"
+                    merged["error"] = stringValue(terminal, "error")
+                }
+                merged["stage"] = "done"
+                eventsStack.addArrangedSubview(
+                    makeEventRow(merged, now: now, indented: false, showChip: true))
+                renderedRows += 1
+            } else if progress.count == 1 {
+                // Single file still in flight (no terminal yet).
+                eventsStack.addArrangedSubview(
+                    makeEventRow(progress[0], now: now, indented: false, showChip: true))
+                renderedRows += 1
+            } else if progress.isEmpty, let terminal = terminal {
+                // Cancelled/failed before the first file landed:
+                // the terminal row is the only file row there is.
+                eventsStack.addArrangedSubview(
+                    makeEventRow(terminal, now: now, indented: false, showChip: true))
+                renderedRows += 1
+            } else if !progress.isEmpty {
+                let totalBytes = terminal.map { intValue($0, "bytes") }
+                    ?? intValue(group[0], "bytes")
+                eventsStack.addArrangedSubview(makeBatchHeaderRow(
+                    count: progress.count, totalBytes: totalBytes,
+                    representative: group[0], terminal: terminal, now: now))
+                renderedRows += 1
+                for file in progress {
+                    eventsStack.addArrangedSubview(
+                        makeEventRow(file, now: now, indented: true, showChip: false))
+                    renderedRows += 1
+                }
+            } else {
+                // A lone `started` with nothing after it yet.
+                eventsStack.addArrangedSubview(
+                    makeEventRow(group[0], now: now, indented: false, showChip: true))
+                renderedRows += 1
+            }
+        }
+        // Cap the journal viewport: the rows' own height when few
+        // (four Finder rows of ~54 pt), then a fixed cap the rest
+        // scrolls under — the panel stops growing once the journal
+        // holds a screenful, instead of jumping on every new event.
         eventsHeight.constant = events.isEmpty
             ? 0
-            : min(165, CGFloat(events.count) * 18)
+            : min(216, max(54, CGFloat(renderedRows) * 54))
     }
 
     func relativeAge(eventTs: Int, now: Int) -> String {
