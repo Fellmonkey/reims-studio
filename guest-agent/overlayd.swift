@@ -5,7 +5,8 @@
 // light/dark appearance. It shows, from the agent's state snapshot:
 // the bridge/agent health dot, the in-flight transfer (file name,
 // byte progress bar, smoothed speed, working Cancel), the latest
-// clipboard events (direction, kind, name, size, age, outcome, stage)
+// clipboard events (direction, kind, name, size, age, outcome, stage,
+// destination) in a scrollable journal of the last 50
 // and the guest-to-host file counters plus the cached clipboard
 // policy. Byte progress is exact for host-to-guest downloads (the
 // agent stats the .part file); guest-to-host uploads show an
@@ -96,6 +97,8 @@ final class OverlayController: NSObject {
     var transferMetaLabel: NSTextField!
     var transferProgress: NSProgressIndicator!
     var eventsStack: NSStackView!
+    var eventsScroll: NSScrollView!
+    var eventsHeight: NSLayoutConstraint!
     var emptyEventsLabel: NSTextField!
     var countersLabel: NSTextField!
     var policyLabel: NSTextField!
@@ -274,7 +277,24 @@ final class OverlayController: NSObject {
         eventsStack = NSStackView()
         eventsStack.orientation = .vertical
         eventsStack.spacing = 3
-        root.addArrangedSubview(eventsStack)
+        // Scrollable journal: the agent embeds the last 50 events
+        // in its snapshot; the stack lives in a scroll view whose
+        // height renderEvents caps (0 when empty, ~9 rows when
+        // full) so the panel stays compact and the rest of the
+        // journal is a scroll away.
+        let scroll = NSScrollView()
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.documentView = eventsStack
+        eventsStack.translatesAutoresizingMaskIntoConstraints = false
+        eventsStack.widthAnchor.constraint(
+            equalTo: scroll.contentView.widthAnchor).isActive = true
+        eventsScroll = scroll
+        eventsHeight = scroll.heightAnchor.constraint(equalToConstant: 0)
+        eventsHeight.isActive = true
+        root.addArrangedSubview(scroll)
         root.addArrangedSubview(separator())
 
         // Status: guest-to-host counters, policy, last error.
@@ -787,7 +807,7 @@ final class OverlayController: NSObject {
             "\(intValue($0, "ts"))-\(stringValue($0, "dir"))-\(stringValue($0, "kind"))"
                 + "-\(stringValue($0, "name"))-\(stringValue($0, "result"))"
                 + "-\(stringValue($0, "stage"))-\(stringValue($0, "error"))"
-                + "-\(intValue($0, "bytes"))"
+                + "-\(stringValue($0, "dest"))-\(intValue($0, "bytes"))"
         }.joined(separator: "|")
     }
 
@@ -828,6 +848,15 @@ final class OverlayController: NSObject {
                     fromByteCount: Int64(bytes), countStyle: .file) + " · "
             }
             meta += relativeAge(eventTs: intValue(event, "ts"), now: now)
+            // The additive v1 "dest" field: where the payload
+            // landed (the Finder folder, the frontmost app for a
+            // pasteboard delivery, the host clipboard for g2h).
+            // Absent/empty on events written before destinations
+            // were recorded — those render without it.
+            let dest = stringValue(event, "dest")
+            if !dest.isEmpty {
+                meta += " · → \(dest)"
+            }
             // The additive v1 "stage" field: absent on legacy events
             // (treated as the terminal outcome they always were).
             let stage = stringValue(event, "stage")
@@ -852,6 +881,11 @@ final class OverlayController: NSObject {
             row.setContentHuggingPriority(.defaultLow, for: .horizontal)
             eventsStack.addArrangedSubview(row)
         }
+        // Cap the journal viewport: the rows' own height when few,
+        // ~9 rows (165 pt) when full — the rest scrolls under it.
+        eventsHeight.constant = events.isEmpty
+            ? 0
+            : min(165, CGFloat(events.count) * 18)
     }
 
     func relativeAge(eventTs: Int, now: Int) -> String {

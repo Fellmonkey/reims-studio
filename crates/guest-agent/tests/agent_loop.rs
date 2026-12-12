@@ -458,6 +458,10 @@ enum ProxyMode {
     /// agent's state dir part-way through, like the real panel
     /// button would.
     DribbleBytes,
+    /// Accept the first portal upload, read its whole body, then
+    /// close without answering — the ephemeral connect/stall
+    /// shape a live upload can hit; later uploads relay normally.
+    DropFirstUpload,
 }
 
 struct Proxy {
@@ -510,9 +514,11 @@ async fn spawn_proxy(real: SocketAddr, mode: ProxyMode, state_dir: PathBuf) -> P
     let address = listener.local_addr().expect("proxy address");
     let bytes_requests = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&bytes_requests);
+    let upload_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let accept_task = tokio::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {
             let counter = Arc::clone(&counter);
+            let upload_dropped = Arc::clone(&upload_dropped);
             let action_file = state_dir.join("overlay-action.txt");
             tokio::spawn(async move {
                 let Some(request) = proxy_read_request(&mut client).await else {
@@ -528,6 +534,13 @@ async fn spawn_proxy(real: SocketAddr, mode: ProxyMode, state_dir: PathBuf) -> P
                 let is_bytes = path.starts_with("/clipboard/bytes/");
                 if is_bytes {
                     counter.fetch_add(1, Ordering::SeqCst);
+                }
+                if mode == ProxyMode::DropFirstUpload
+                    && path.starts_with("/files/")
+                    && !upload_dropped.swap(true, Ordering::SeqCst)
+                {
+                    let _ = client.shutdown().await;
+                    return;
                 }
                 let Ok(mut upstream) = TcpStream::connect(real).await else {
                     return;
@@ -549,6 +562,9 @@ async fn spawn_proxy(real: SocketAddr, mode: ProxyMode, state_dir: PathBuf) -> P
                     return;
                 }
                 match mode {
+                    ProxyMode::DropFirstUpload => {
+                        let _ = client.write_all(&response).await;
+                    }
                     ProxyMode::TruncateBytes => {
                         let half = head_end + (response.len() - head_end) / 2;
                         let _ = client.write_all(&response[..half]).await;
@@ -1541,6 +1557,245 @@ async fn g2h_docx_with_spaces_cyrillic_and_parens_uploads_byte_identical() {
         .await
         .expect("host-side download");
     assert_eq!(downloaded, bytes, "docx bytes round-trip guest-to-host");
+}
+
+/// Sorted file names directly inside `dir` (non-recursive).
+fn dir_file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("list dir")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn h2g_two_consecutive_files_payloads_are_isolated_on_the_pasteboard_path() {
+    let fixture = fixture().await;
+    let home = fixture_home(&fixture);
+    host_post_files(&fixture, &[("first.txt", b"first-bytes")]).await;
+
+    let fake = Arc::new(FakePasteboard::new());
+    fake.set_frontmost_bundle_id(Some(String::from("com.apple.TextEdit")));
+    let mut agent = agent(&fixture, &fake);
+
+    let outcome = tick_until_200(&mut agent).await;
+    assert_eq!(outcome.lp_status, "200");
+    let staged_first = home.join("ReimsClipboard-1").join("first.txt");
+    assert_eq!(
+        fake.probe().expect("probe").file_paths(),
+        [staged_first.to_string_lossy().into_owned()],
+        "first payload on the pasteboard"
+    );
+
+    // The second payload carries only its own file: the first
+    // payload's staging dir is pruned (only the current dir is
+    // kept) and the pasteboard references nothing of payload 1.
+    host_post_files(&fixture, &[("second.png", b"png-bytes")]).await;
+    let outcome = tick_until_200(&mut agent).await;
+    assert_eq!(outcome.lp_status, "200");
+    let staged_second_dir = home.join("ReimsClipboard-2");
+    let staged_second = staged_second_dir.join("second.png");
+    assert_eq!(
+        fake.probe().expect("probe").file_paths(),
+        [staged_second.to_string_lossy().into_owned()],
+        "second payload replaces the first wholesale, no accumulation"
+    );
+    assert_eq!(
+        dir_file_names(&staged_second_dir),
+        ["second.png"],
+        "staging holds exactly the current payload"
+    );
+    assert!(
+        !home.join("ReimsClipboard-1").exists(),
+        "previous payload staging pruned to only-current"
+    );
+    assert_eq!(agent.counter_sum("typed_files_applied"), 2);
+
+    // The journal records the pasteboard destination (frontmost app).
+    let events = event_lines(&fixture.state_dir);
+    let done = events
+        .iter()
+        .find(|event| {
+            event["dir"] == "h2g"
+                && event["kind"] == "files"
+                && event["name"] == "second.png"
+                && event["stage"] == "done"
+                && event["result"] == "ok"
+        })
+        .expect("second payload done event");
+    assert_eq!(done["dest"], "com.apple.TextEdit");
+}
+
+#[tokio::test]
+async fn h2g_two_consecutive_files_payloads_are_isolated_on_the_finder_path() {
+    let fixture = fixture().await;
+    let home = fixture_home(&fixture);
+    let folder = home.join("FinderTarget");
+    std::fs::create_dir_all(&folder).expect("target folder");
+    host_post_files(&fixture, &[("first.txt", b"first-bytes")]).await;
+
+    let fake = Arc::new(FakePasteboard::new());
+    fake.set_frontmost_bundle_id(Some(String::from("com.apple.finder")));
+    fake.set_finder_folder(Some(folder.clone()));
+    let mut agent = agent(&fixture, &fake);
+
+    let outcome = tick_until_200(&mut agent).await;
+    assert_eq!(outcome.lp_status, "200");
+    assert_eq!(
+        std::fs::read(folder.join("first.txt")).expect("first delivered"),
+        b"first-bytes"
+    );
+    assert!(
+        !home.join("ReimsClipboard-1").exists(),
+        "Finder delivery removes its staging dir"
+    );
+
+    host_post_files(&fixture, &[("second.png", b"png-bytes")]).await;
+    let outcome = tick_until_200(&mut agent).await;
+    assert_eq!(outcome.lp_status, "200");
+    assert_eq!(
+        dir_file_names(&folder),
+        ["first.txt", "second.png"],
+        "the second delivery adds only its own file, no re-delivery of the first"
+    );
+    let staging_leftovers: Vec<String> = std::fs::read_dir(&home)
+        .expect("home")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("ReimsClipboard-"))
+        .collect();
+    assert!(
+        staging_leftovers.is_empty(),
+        "no staging dirs survive Finder deliveries: {staging_leftovers:?}"
+    );
+    assert_eq!(agent.counter_sum("typed_files_applied"), 2);
+
+    // The journal records the Finder folder as the destination.
+    let events = event_lines(&fixture.state_dir);
+    let done = events
+        .iter()
+        .find(|event| {
+            event["dir"] == "h2g"
+                && event["kind"] == "files"
+                && event["name"] == "second.png"
+                && event["stage"] == "done"
+                && event["result"] == "ok"
+        })
+        .expect("second payload done event");
+    assert_eq!(done["dest"], folder.to_string_lossy().into_owned());
+}
+
+#[tokio::test]
+async fn docx_large_with_live_name_round_trips_both_directions() {
+    // The live failure shape: a ~2.7 MiB .docx whose name carries
+    // digits, Cyrillic, spaces and parentheses. 2.7 MiB sits above
+    // the 2 MiB small-upload deadline tier, so the upload takes
+    // the large-transfer path exactly like the live copy did.
+    let fixture = fixture().await;
+    let name = "1797087685-мой отчёт (Copy).docx";
+    let mut bytes = docx_fixture_bytes();
+    bytes.resize(2_700_001, 0xCD);
+
+    // Host -> guest first.
+    host_post_files(&fixture, &[(name, &bytes)]).await;
+    let fake = Arc::new(FakePasteboard::new());
+    fake.set_frontmost_bundle_id(Some(String::from("com.apple.TextEdit")));
+    let mut agent = agent(&fixture, &fake);
+    let outcome = tick_until_200(&mut agent).await;
+    assert_eq!(outcome.lp_status, "200");
+    let staged = fixture_home(&fixture).join("ReimsClipboard-1").join(name);
+    assert_eq!(
+        std::fs::read(&staged).expect("staged large docx"),
+        bytes,
+        "host-to-guest large docx is byte-identical"
+    );
+
+    // Guest -> host with the same name and size class.
+    let scratch = fixture_home(&fixture).join("guest-docs");
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let file = scratch.join(name);
+    std::fs::write(&file, &bytes).expect("guest docx fixture");
+    fake.user_copy_files_filenames(&[file.to_string_lossy().into_owned()]);
+
+    let outcome = agent.tick().await;
+    assert!(outcome.clip_has_files);
+    assert_eq!(agent.counter_sum("guest_files_uploaded"), 1);
+    assert_eq!(agent.counter_sum("guest_files_failed"), 0);
+
+    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
+    let meta = client.fetch_meta().await.expect("bridge meta");
+    assert_eq!(meta.kind, "files");
+    assert_eq!(
+        meta.files,
+        vec![reims_guest_agent::FileMetaWire {
+            name: format!("clip-1-{name}"),
+            size: u64::try_from(bytes.len()).expect("size"),
+        }],
+        "the portal-prefixed large docx registers as one files payload"
+    );
+    let downloaded = client
+        .download_clipboard_file(meta.id, &meta.files[0].name, meta.files[0].size)
+        .await
+        .expect("host-side download");
+    assert_eq!(downloaded, bytes, "guest-to-host large docx round-trips");
+
+    // The journal records the host clipboard as the g2h destination.
+    let events = event_lines(&fixture.state_dir);
+    let done = events
+        .iter()
+        .find(|event| {
+            event["dir"] == "g2h"
+                && event["kind"] == "files"
+                && event["name"] == name
+                && event["stage"] == "done"
+                && event["result"] == "ok"
+        })
+        .expect("g2h done event");
+    assert_eq!(done["dest"], "host clipboard");
+}
+
+#[tokio::test]
+async fn g2h_upload_retries_a_dropped_first_attempt() {
+    // The live .docx failure shape: the portal POST dies in
+    // flight (here the proxy accepts the body then closes without
+    // answering). The upload must retry in place and land, not
+    // surface a single-attempt `upload-failed` to the panel.
+    let fixture = fixture().await;
+    let scratch = fixture_home(&fixture).join("guest-docs");
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let bytes = docx_fixture_bytes();
+    let file = scratch.join("1797087685-___- Copy.docx");
+    std::fs::write(&file, &bytes).expect("docx fixture");
+
+    let proxy = spawn_proxy(
+        fixture.address,
+        ProxyMode::DropFirstUpload,
+        fixture.state_dir.clone(),
+    )
+    .await;
+    let fake = Arc::new(FakePasteboard::new());
+    let mut agent = agent_via(&fixture, &fake, proxy.address);
+    fake.user_copy_files_filenames(&[file.to_string_lossy().into_owned()]);
+
+    let outcome = agent.tick().await;
+    assert!(outcome.clip_has_files);
+    assert_eq!(
+        agent.counter_sum("guest_files_uploaded"),
+        1,
+        "the dropped first attempt retried to success in the same tick"
+    );
+    assert_eq!(agent.counter_sum("guest_files_failed"), 0);
+
+    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
+    let meta = client.fetch_meta().await.expect("bridge meta");
+    assert_eq!(meta.files.len(), 1);
+    let downloaded = client
+        .download_clipboard_file(meta.id, &meta.files[0].name, meta.files[0].size)
+        .await
+        .expect("host-side download");
+    assert_eq!(downloaded, bytes, "retried upload is byte-identical");
 }
 
 #[cfg(unix)]

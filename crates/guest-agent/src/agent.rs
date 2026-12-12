@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod finder;
+mod journal;
 mod share;
 mod staged;
 mod supervision;
@@ -68,6 +69,14 @@ const GUEST_IMAGE_MAX_BYTES: usize = 16_777_216;
 const GUEST_UPLOAD_SMALL_MAX_TIME: Duration = Duration::from_secs(10);
 const GUEST_UPLOAD_LARGE_MAX_TIME: Duration = Duration::from_secs(120);
 const GUEST_UPLOAD_SMALL_LIMIT: u64 = 2_097_152;
+/// The overlay journal ring bound (lines kept in
+/// `overlay-events.jsonl`): the panel's scrollable journal shows
+/// the last ~50 clipboard events with their destinations, so the
+/// ring and the snapshot embed below share this bound.
+const OVERLAY_EVENTS_MAX: usize = 50;
+/// Destination stamped on every guest-to-host journal event: the
+/// payload leaves the guest for the host clipboard.
+const HOST_CLIPBOARD_DEST: &str = "host clipboard";
 
 /// Outcome counters summed into the network report, in the shell
 /// agent's report order (legacy `.count` file plus every `.count.*`
@@ -796,231 +805,16 @@ impl Agent {
     fn guest_note_reject(&mut self, name: &str, bytes: u64, tag: &str) {
         self.bump_counter("guest_files_failed");
         self.overlay_last_error = tag.to_owned();
-        self.overlay_note_event("g2h", "files", name, bytes, "failed", tag, "done");
-    }
-
-    /// Appends one event to the overlay ring (best effort, like the
-    /// shell: visibility must never break the relay), then trims the
-    /// ring to its last 30 lines through a temp plus rename.
-    /// `dir`/`kind` outside `h2g|g2h` / `text|files|image` are
-    /// dropped, a result other than `ok` reads as `failed`, and an
-    /// unknown stage reads as `done` — the shell validations.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the shell overlay_note_event positional contract"
-    )]
-    pub fn overlay_note_event(
-        &self,
-        dir: &str,
-        kind: &str,
-        name: &str,
-        bytes: u64,
-        result: &str,
-        error: &str,
-        stage: &str,
-    ) {
-        if !matches!(dir, "h2g" | "g2h") || !matches!(kind, "text" | "files" | "image") {
-            return;
-        }
-        let result = if result == "ok" { "ok" } else { "failed" };
-        let stage = match stage {
-            "started" | "progress" | "done" => stage,
-            _ => "done",
-        };
-        let line = format!(
-            "{{\"ts\":{},\"dir\":\"{dir}\",\"kind\":\"{kind}\",\"name\":\"{}\",\"bytes\":{bytes},\"result\":\"{result}\",\"error\":\"{}\",\"stage\":\"{stage}\"}}\n",
-            epoch_secs(),
-            json_escape(name),
-            json_escape(error),
+        self.overlay_note_event_dest(
+            "g2h",
+            "files",
+            name,
+            bytes,
+            "failed",
+            tag,
+            "done",
+            HOST_CLIPBOARD_DEST,
         );
-        let events_file = self.state_path("overlay-events.jsonl");
-        let append = (|| -> std::io::Result<()> {
-            use std::io::Write as _;
-            let mut file = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&events_file)?;
-            file.write_all(line.as_bytes())
-        })();
-        if append.is_err() {
-            return;
-        }
-        // Ring bound: keep only the last thirty lines.
-        let Ok(contents) = fs::read_to_string(&events_file) else {
-            return;
-        };
-        let lines: Vec<&str> = contents.lines().collect();
-        let keep = &lines[lines.len().saturating_sub(30)..];
-        let mut trimmed = String::new();
-        for kept in keep {
-            trimmed.push_str(kept);
-            trimmed.push('\n');
-        }
-        let tmp = tmp_path(&events_file);
-        if fs::write(&tmp, trimmed).is_ok() && fs::rename(&tmp, &events_file).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-    }
-
-    /// Records the in-flight transfer (the shell
-    /// `overlay_transfer_set`): `bytes_done` is the current file's
-    /// downloaded count (0 at set time), `total` its expected size
-    /// (0 when unknown). Uploads keep `bytes` at 0 throughout.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the shell overlay_transfer_set positional contract"
-    )]
-    fn overlay_transfer_set(
-        &mut self,
-        dir: &str,
-        kind: &str,
-        name: &str,
-        index: u64,
-        count: u64,
-        bytes_done: u64,
-        total: u64,
-    ) {
-        self.transfer = Some(OverlayTransfer {
-            dir: dir.to_owned(),
-            kind: kind.to_owned(),
-            name: name.to_owned(),
-            index,
-            count,
-            bytes: bytes_done,
-            total,
-        });
-    }
-
-    /// Updates the in-flight transfer's downloaded byte count (the
-    /// shell poll loop's `overlay_transfer_bytes` stat assignment).
-    fn overlay_transfer_set_bytes(&mut self, bytes: u64) {
-        if let Some(transfer) = &mut self.transfer {
-            transfer.bytes = bytes;
-        }
-    }
-
-    /// Clears the in-flight transfer (the shell
-    /// `overlay_transfer_clear`); the next snapshot reads `null`.
-    fn overlay_transfer_clear(&mut self) {
-        self.transfer = None;
-    }
-
-    /// True (and consumes the action file) when the overlay helper
-    /// asked to cancel the in-flight transfer (the shell
-    /// `overlay_take_cancel`): polled by the transfer loops on
-    /// their ~250 ms cadence, so a cancel lands mid-transfer, not
-    /// at tick end.
-    fn overlay_take_cancel(&self) -> bool {
-        let action = self.state_path("overlay-action.txt");
-        if !action.exists() {
-            return false;
-        }
-        let token = read_state_text(&action);
-        let _ = fs::remove_file(&action);
-        token == "cancel"
-    }
-
-    /// Publishes the overlay state snapshot (schema v1) atomically:
-    /// one line to a temp file, renamed over `overlay-state.json`.
-    /// Called once per tick after all clipboard work, and on the
-    /// ~250 ms transfer poll cadence while a transfer runs. The
-    /// embedded `transfer` is the in-flight object or `null` when
-    /// idle.
-    pub fn overlay_write_state(&self) {
-        let lp_status_json = if !self.lp_status.is_empty()
-            && self.lp_status.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            self.lp_status.clone()
-        } else {
-            String::new()
-        };
-        let bit = |on: bool| u32::from(on);
-        let mut events_json = String::new();
-        if let Ok(contents) = fs::read_to_string(self.state_path("overlay-events.jsonl")) {
-            let lines: Vec<&str> = contents.lines().filter(|line| !line.is_empty()).collect();
-            for line in &lines[lines.len().saturating_sub(5)..] {
-                if !events_json.is_empty() {
-                    events_json.push(',');
-                }
-                events_json.push_str(line);
-            }
-        }
-        let transfer_json = match &self.transfer {
-            Some(transfer) => format!(
-                "{{\"dir\":\"{}\",\"kind\":\"{}\",\"name\":\"{}\",\"index\":{},\"count\":{},\"bytes\":{},\"total\":{}}}",
-                json_escape(&transfer.dir),
-                json_escape(&transfer.kind),
-                json_escape(&transfer.name),
-                transfer.index,
-                transfer.count,
-                transfer.bytes,
-                transfer.total,
-            ),
-            None => String::from("null"),
-        };
-        let line = format!(
-            "{{\"v\":1,\"ts\":{},\"agent_pid\":{},\"lp_status\":\"{lp_status_json}\",\"clip_enabled\":{},\"clip_direction\":\"{}\",\"clip_text\":{},\"clip_files\":{},\"clip_images\":{},\"share_mounted\":{},\"last_error\":\"{}\",\"counters\":{{\"guest_files_uploaded\":{},\"guest_files_failed\":{},\"typed_files_applied\":{},\"typed_files_failed\":{},\"typed_image_applied\":{},\"typed_image_failed\":{}}},\"transfer\":{transfer_json},\"events\":[{events_json}]}}\n",
-            epoch_secs(),
-            std::process::id(),
-            bit(self.policy.enabled),
-            json_escape(&self.policy.direction),
-            bit(self.policy.text),
-            bit(self.policy.files),
-            bit(self.policy.images),
-            bit(self
-                .mount_backend
-                .is_mounted(&self.state_path("mount-node")),),
-            json_escape(&self.overlay_last_error),
-            self.counter_sum("guest_files_uploaded"),
-            self.counter_sum("guest_files_failed"),
-            self.counter_sum("typed_files_applied"),
-            self.counter_sum("typed_files_failed"),
-            self.counter_sum("typed_image_applied"),
-            self.counter_sum("typed_image_failed"),
-        );
-        let state_file = self.state_path("overlay-state.json");
-        let tmp = tmp_path(&state_file);
-        if fs::write(&tmp, line).is_ok() && fs::rename(&tmp, &state_file).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-    }
-
-    /// Consumes the overlay helper's action token file, if present
-    /// (read-and-remove; outside a transfer every token is discarded,
-    /// as in the shell tick-end consume).
-    pub fn overlay_consume_action(&self) {
-        let _ = fs::remove_file(self.state_path("overlay-action.txt"));
-    }
-
-    /// Creates `overlay.conf` with the helper defaults when (and
-    /// only when) it does not exist yet, published by hardlink so an
-    /// existing user config always wins the race. Best effort.
-    pub fn overlay_ensure_conf(&self) {
-        let conf_file = self.state_path("overlay.conf");
-        if conf_file.exists() {
-            return;
-        }
-        const CONF: &str = "\
-# Reims overlay panel configuration. overlayd re-reads this
-# file automatically when it changes; invalid values fall
-# back to the defaults shown here.
-# position: top-right | top-left | bottom-right | bottom-left
-position=top-right
-# Seconds after a finished transfer before the panel hides
-# itself; 0 = never autohide.
-autohide_secs=6
-# 1 = clicks pass through the panel background; the action
-# buttons (Open ReimsShare/Cancel/Hide) stay clickable.
-clickthrough=0
-# 1 = show the panel when overlayd starts; 0 = start hidden
-# and only appear on transfers or new clipboard events.
-show_on_start=1
-";
-        let tmp = tmp_path(&conf_file);
-        if fs::write(&tmp, CONF).is_ok() {
-            let _ = fs::hard_link(&tmp, &conf_file);
-            let _ = fs::remove_file(&tmp);
-        }
     }
 
     /// Builds the guest network report body (`name=value` lines):
@@ -1311,7 +1105,7 @@ show_on_start=1
             let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
             return;
         }
-        self.overlay_note_event(
+        self.overlay_note_event_dest(
             "g2h",
             "files",
             &first_upload_base,
@@ -1319,6 +1113,7 @@ show_on_start=1
             "ok",
             "",
             "started",
+            HOST_CLIPBOARD_DEST,
         );
         let upload_count = uploads.len();
         for (index, entry) in uploads.iter().enumerate() {
@@ -1342,12 +1137,38 @@ show_on_start=1
             // Uploads are indeterminate in the panel (sent bytes are
             // unobservable): the callback only republishes state and
             // consumes a cancel token, never the byte count.
-            let result = client
+            //
+            // Transient transport failures (a refused or reset
+            // connect through the slirp gateway, a stall past the
+            // per-read budget while the VM is loaded) retry in
+            // place a few times before the copy is given up to the
+            // 60 s retry backoff: the portal POST is idempotent
+            // (it rewrites the whole file), so re-sending is safe.
+            // A permanent 4xx answer (bad name, oversize body)
+            // never becomes right by retrying and fails at once.
+            let mut result = client
                 .post_file_streaming(&portal_path, &src, max_time, |_sent| {
                     self.overlay_write_state();
                     self.overlay_take_cancel()
                 })
                 .await;
+            for attempt in 1..3_u64 {
+                let transient = match &result {
+                    Err(ExchangeError::Status { status, .. }) => *status >= 500,
+                    Err(_) => true,
+                    Ok(_) => false,
+                };
+                if !transient {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
+                result = client
+                    .post_file_streaming(&portal_path, &src, max_time, |_sent| {
+                        self.overlay_write_state();
+                        self.overlay_take_cancel()
+                    })
+                    .await;
+            }
             match result {
                 Ok(TransferOutcome::Cancelled { .. }) => {
                     self.overlay_transfer_clear();
@@ -1359,7 +1180,7 @@ show_on_start=1
                     return;
                 }
                 Ok(TransferOutcome::Completed { .. }) => {
-                    self.overlay_note_event(
+                    self.overlay_note_event_dest(
                         "g2h",
                         "files",
                         &entry.base,
@@ -1367,6 +1188,7 @@ show_on_start=1
                         "ok",
                         "",
                         "progress",
+                        HOST_CLIPBOARD_DEST,
                     );
                 }
                 Err(_) => {
@@ -1412,7 +1234,7 @@ show_on_start=1
                 for _ in 0..upload_count {
                     self.bump_counter("guest_files_uploaded");
                 }
-                self.overlay_note_event(
+                self.overlay_note_event_dest(
                     "g2h",
                     "files",
                     &first_upload_base,
@@ -1420,6 +1242,7 @@ show_on_start=1
                     "ok",
                     "",
                     "done",
+                    HOST_CLIPBOARD_DEST,
                 );
             }
         }
@@ -1488,7 +1311,7 @@ show_on_start=1
                 // checksum) uploads normally.
                 let _ = fs::write(self.state_path("clipboard-guest-image.hash"), &sig);
                 self.overlay_last_error = String::from("cancelled");
-                self.overlay_note_event(
+                self.overlay_note_event_dest(
                     "g2h",
                     "image",
                     "image",
@@ -1496,17 +1319,27 @@ show_on_start=1
                     "failed",
                     "cancelled",
                     "done",
+                    HOST_CLIPBOARD_DEST,
                 );
             }
             Ok(TransferOutcome::Completed { .. }) => {
                 let _ = fs::write(self.state_path("clipboard-guest-image.hash"), &sig);
                 self.clear_retry_record("clipboard-guest-image.retry", &sig);
-                self.overlay_note_event("g2h", "image", "image", size_u64, "ok", "", "done");
+                self.overlay_note_event_dest(
+                    "g2h",
+                    "image",
+                    "image",
+                    size_u64,
+                    "ok",
+                    "",
+                    "done",
+                    HOST_CLIPBOARD_DEST,
+                );
             }
             Err(_) => {
                 self.record_retry_after("clipboard-guest-image.retry", &sig);
                 self.overlay_last_error = String::from("upload-failed");
-                self.overlay_note_event(
+                self.overlay_note_event_dest(
                     "g2h",
                     "image",
                     "image",
@@ -1514,6 +1347,7 @@ show_on_start=1
                     "failed",
                     "upload-failed",
                     "done",
+                    HOST_CLIPBOARD_DEST,
                 );
             }
         }
@@ -1537,7 +1371,8 @@ show_on_start=1
         }
         self.last.clone_from(&remote);
         self.seen_text.clone_from(&remote);
-        self.overlay_note_event(
+        let dest = self.pasteboard_dest();
+        self.overlay_note_event_dest(
             "h2g",
             "text",
             "",
@@ -1545,6 +1380,7 @@ show_on_start=1
             "ok",
             "",
             "done",
+            &dest,
         );
         *local_clip = self.pbpaste_safe();
         true
@@ -1577,7 +1413,7 @@ show_on_start=1
             Ok(()) => {
                 self.last = local_clip.to_owned();
                 self.seen_text = local_clip.to_owned();
-                self.overlay_note_event(
+                self.overlay_note_event_dest(
                     "g2h",
                     "text",
                     "",
@@ -1585,6 +1421,7 @@ show_on_start=1
                     "ok",
                     "",
                     "done",
+                    HOST_CLIPBOARD_DEST,
                 );
                 true
             }
@@ -1619,7 +1456,8 @@ show_on_start=1
                     if remote != local && self.pasteboard.write_text(&remote, false).is_ok() {
                         self.last.clone_from(&remote);
                         self.seen_text.clone_from(&remote);
-                        self.overlay_note_event(
+                        let dest = self.pasteboard_dest();
+                        self.overlay_note_event_dest(
                             "h2g",
                             "text",
                             "",
@@ -1627,6 +1465,7 @@ show_on_start=1
                             "ok",
                             "",
                             "done",
+                            &dest,
                         );
                     }
                 }
@@ -1685,6 +1524,13 @@ show_on_start=1
             .config
             .home_dir()
             .join(format!("ReimsClipboard-{meta_id}"));
+        // Payload isolation: the staging dir is wiped first, so it
+        // holds exactly this payload's files even when the id is
+        // reused (a bridge restart reassigns ids from 1 over a
+        // guest home that still holds the old session's dirs).
+        // Delivery below always uses `downloaded_paths` — the
+        // payload's own list — never a listing of this directory.
+        let _ = fs::remove_dir_all(&download_dir);
         let _ = fs::create_dir_all(&download_dir);
         let total_file_count = u64::try_from(meta.files.len()).unwrap_or(0);
         let expected_total_bytes: u64 = meta
@@ -1826,13 +1672,27 @@ show_on_start=1
             // from staging. Any failure rolls back to the
             // pasteboard delivery below.
             let mut typed_applied = false;
+            let mut finder_delivered = false;
+            let mut delivery_dest = String::new();
             if let Some(folder) = finder::finder_target_folder(&*self.pasteboard)
                 && finder::deliver_files_to_folder(&downloaded_paths, &folder)
             {
                 let _ = self.pasteboard.restore_flavors(&[]);
+                // The files landed in the Finder folder; nothing
+                // may reference the staging copies any more, so
+                // this payload's staging dir goes away with them
+                // instead of lingering (empty) in the guest home.
+                let _ = fs::remove_dir_all(&download_dir);
+                delivery_dest = folder.to_string_lossy().into_owned();
+                finder_delivered = true;
                 typed_applied = true;
             }
             if !typed_applied {
+                // The pasteboard path keeps its staging files (the
+                // pasteboard references them until the next apply
+                // supersedes it); the journal dest is the
+                // frontmost application at apply time.
+                delivery_dest = self.pasteboard_dest();
                 let write_result = self.pasteboard.write_files(&downloaded_paths);
                 typed_applied = write_result.is_ok();
                 if !typed_applied && self.timeout_write_landed_files(cc_before, &downloaded_paths) {
@@ -1849,10 +1709,19 @@ show_on_start=1
                     meta_id.to_string(),
                 );
                 self.clear_retry_record("clipboard-host-retry", &meta_id.to_string());
-                self.prune_old_clipboard_dirs(&download_dir);
+                // Prune to exactly the live delivery: the
+                // pasteboard path keeps only this payload's dir
+                // (the pasteboard references it), the Finder path
+                // keeps none (its dir is already removed above and
+                // the cleared pasteboard references nothing).
+                if finder_delivered {
+                    self.prune_old_clipboard_dirs(None);
+                } else {
+                    self.prune_old_clipboard_dirs(Some(&download_dir));
+                }
                 if self.client.ack(meta_id).await.is_ok() {
                     self.bump_counter("typed_files_applied");
-                    self.overlay_note_event(
+                    self.overlay_note_event_dest(
                         "h2g",
                         "files",
                         &first_name,
@@ -1860,6 +1729,7 @@ show_on_start=1
                         "ok",
                         "",
                         "done",
+                        &delivery_dest,
                     );
                 }
                 let last = self.pbpaste_safe();
@@ -1867,7 +1737,7 @@ show_on_start=1
                 self.seen_text.clone_from(&last);
             } else {
                 self.note_typed_failure("typed_files_failed", &meta_id.to_string());
-                self.overlay_note_event(
+                self.overlay_note_event_dest(
                     "h2g",
                     "files",
                     &first_name,
@@ -1875,6 +1745,7 @@ show_on_start=1
                     "failed",
                     "apply-failed",
                     "done",
+                    &delivery_dest,
                 );
             }
         } else if file_count > 0 {
@@ -2039,14 +1910,27 @@ show_on_start=1
             if self.client.ack(meta_id).await.is_ok() {
                 self.bump_counter("typed_image_applied");
                 let done_bytes = fs::metadata(&host_png_file).map_or(img_actual, |m| m.len());
-                self.overlay_note_event("h2g", "image", "image", done_bytes, "ok", "", "done");
+                let dest = self.pasteboard_dest();
+                self.overlay_note_event_dest(
+                    "h2g", "image", "image", done_bytes, "ok", "", "done", &dest,
+                );
             }
             let last = self.pbpaste_safe();
             self.last.clone_from(&last);
             self.seen_text.clone_from(&last);
         } else {
             self.note_typed_failure("typed_image_failed", &meta_id.to_string());
-            self.overlay_note_event("h2g", "image", "image", 0, "failed", "apply-failed", "done");
+            let dest = self.pasteboard_dest();
+            self.overlay_note_event_dest(
+                "h2g",
+                "image",
+                "image",
+                0,
+                "failed",
+                "apply-failed",
+                "done",
+                &dest,
+            );
         }
     }
 
@@ -2106,47 +1990,38 @@ show_on_start=1
     }
 
     /// Prunes `~/ReimsClipboard-<id>/` staging dirs after a files
-    /// payload was successfully applied (the shell
-    /// `prune_old_clipboard_dirs`): keeps the just-applied dir plus
-    /// the freshest other dir by mtime (an app may still read the
-    /// previous payload through the file reference it pasted), and
-    /// removes every older real staging dir. Best effort; callers
-    /// invoke this only after a successful apply.
-    fn prune_old_clipboard_dirs(&self, current_dir: &Path) {
+    /// payload was successfully applied: keeps exactly `current`
+    /// (the just-applied pasteboard payload's dir — the pasteboard
+    /// references its files until the next apply supersedes them)
+    /// and removes every other real staging dir; `None` (a Finder
+    /// delivery, whose files landed in the Finder folder and
+    /// whose pasteboard was cleared) removes them all. The older
+    /// keep-current-plus-freshest-other retention let superseded
+    /// generations live on in the guest home (and dirs from
+    /// failed downloads were never pruned at all, since this ran
+    /// only on success). Best effort; callers invoke this only
+    /// after a successful apply.
+    fn prune_old_clipboard_dirs(&self, current_dir: Option<&Path>) {
         let home = self.config.home_dir();
         let Ok(entries) = fs::read_dir(home) else {
             return;
         };
-        let mut dirs: Vec<(u64, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
             if !name.to_string_lossy().starts_with("ReimsClipboard-") {
                 continue;
             }
             let path = entry.path();
+            if current_dir == Some(path.as_path()) {
+                continue;
+            }
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 continue;
             };
             if !metadata.file_type().is_dir() {
                 continue;
             }
-            let mtime = metadata
-                .modified()
-                .ok()
-                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |duration| duration.as_secs());
-            dirs.push((mtime, path));
-        }
-        dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let freshest_other = dirs
-            .iter()
-            .rev()
-            .find(|(_, path)| path != current_dir)
-            .map(|(_, path)| path.clone());
-        for (_, path) in &dirs {
-            if path != current_dir && freshest_other.as_ref() != Some(path) {
-                let _ = fs::remove_dir_all(path);
-            }
+            let _ = fs::remove_dir_all(&path);
         }
     }
 
@@ -2496,7 +2371,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_events_ring_trims_to_thirty_and_state_embeds_last_five() {
+    fn overlay_events_ring_trims_to_fifty_and_state_embeds_them_all() {
         let dir = tempfile::tempdir().expect("temp dir");
         let agent = test_agent(dir.path());
         agent.overlay_note_event("sideways", "files", "x", 1, "ok", "", "done");
@@ -2505,7 +2380,7 @@ mod tests {
             !dir.path().join("overlay-events.jsonl").exists(),
             "invalid dir/kind events are dropped before any file"
         );
-        for i in 0..35 {
+        for i in 0..60 {
             agent.overlay_note_event(
                 "g2h",
                 "files",
@@ -2516,15 +2391,31 @@ mod tests {
                 "progress",
             );
         }
+        agent.overlay_note_event_dest(
+            "h2g",
+            "files",
+            "dropped.txt",
+            10,
+            "ok",
+            "",
+            "done",
+            "/Users/me/Desktop",
+        );
         agent.overlay_note_event("h2g", "text", "", 3, "yes", "", "bogus-stage");
         let events =
             fs::read_to_string(dir.path().join("overlay-events.jsonl")).expect("events ring");
         let lines: Vec<&str> = events.lines().collect();
-        assert_eq!(lines.len(), 30);
-        assert!(lines[0].contains("\"name\":\"file-6\""), "oldest kept");
-        let last = serde_json::from_str::<serde_json::Value>(lines[29]).expect("last event");
+        assert_eq!(lines.len(), 50);
+        assert!(lines[0].contains("\"name\":\"file-12\""), "oldest kept");
+        let with_dest = serde_json::from_str::<serde_json::Value>(lines[48]).expect("dest event");
+        assert_eq!(
+            with_dest["dest"], "/Users/me/Desktop",
+            "additive dest field"
+        );
+        let last = serde_json::from_str::<serde_json::Value>(lines[49]).expect("last event");
         assert_eq!(last["result"], "failed", "non-ok reads as failed");
         assert_eq!(last["stage"], "done", "unknown stage reads as done");
+        assert_eq!(last["dest"], "", "dest present but empty when unknown");
 
         agent.overlay_write_state();
         let raw =
@@ -2546,8 +2437,9 @@ mod tests {
         assert_eq!(state["clip_direction"], "bidirectional");
         assert_eq!(state["transfer"], serde_json::Value::Null);
         let embedded = state["events"].as_array().expect("events array");
-        assert_eq!(embedded.len(), 5);
-        assert_eq!(embedded[4]["kind"], "text");
+        assert_eq!(embedded.len(), 50, "the whole ring rides the snapshot");
+        assert_eq!(embedded[48]["dest"], "/Users/me/Desktop");
+        assert_eq!(embedded[49]["kind"], "text");
     }
 
     #[test]

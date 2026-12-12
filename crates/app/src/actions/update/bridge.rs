@@ -338,6 +338,35 @@ pub(super) fn kick_host_drop(studio: &mut Studio) -> Task<Message> {
         async move {
             tokio::task::spawn_blocking(move || {
                 let tr = crate::i18n::Translator::new(locale);
+                // Payload isolation: the stage dir name derives
+                // from the in-memory drop counter, which restarts
+                // at 1 on every app launch — without the wipe, the
+                // first drop of a new session would re-scan the
+                // previous session's staged files and re-send them
+                // with this drop. Sibling stage dirs from earlier
+                // completed drops go too (this kick only runs with
+                // the send slot free, so no in-flight send still
+                // reads them): the files this drop stages are
+                // exactly the files its payload carries, never a
+                // listing of leftovers.
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                if let Some(parent) = stage_dir.parent()
+                    && let Ok(entries) = std::fs::read_dir(parent)
+                {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path != stage_dir
+                            && path
+                                .file_name()
+                                .is_some_and(|name| name.to_string_lossy().parse::<u64>().is_ok())
+                            && path
+                                .symlink_metadata()
+                                .is_ok_and(|metadata| metadata.is_dir())
+                        {
+                            let _ = std::fs::remove_dir_all(&path);
+                        }
+                    }
+                }
                 let mut first_error: Option<String> = None;
                 for raw in &paths {
                     if let Err(error) =
