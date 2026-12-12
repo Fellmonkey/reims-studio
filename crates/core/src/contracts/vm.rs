@@ -1244,8 +1244,8 @@ pub fn nearest_shape(width: u32, height: u32) -> (u32, u32) {
 /// otherwise the plain `WxH` size. The same spelling serves
 /// `reims-ctl create --resolution` and the check-render device's
 /// `resolution=` property. A resolution whose shape does not fit falls
-/// back to its size here rather than failing validation: the lock is on
-/// by default for fresh installs, and a preset such as 1366x768 must stay
+/// back to its size here rather than failing validation: the lock is a
+/// per-VM setting (off by default), and a preset such as 1366x768 must stay
 /// loadable (the launcher snaps such a window itself instead).
 #[must_use]
 pub fn resolution_setting(

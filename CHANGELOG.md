@@ -20,6 +20,27 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+- Host-drop delivery now targets the real destination: files dropped
+  while Finder is frontmost land directly in its front window folder
+  (or on the Desktop when no Finder window is open); other apps keep
+  the pasteboard path. Every step is visible in the guest overlay
+  journal with its destination.
+- The guest overlay panel is a full transfer journal: file-type icons,
+  compact metadata (size, type, PNG dimensions, age), the destination
+  (Finder folder, frontmost app, host clipboard), the transfer method
+  (Drag / Copy / Typing) and failure reasons; multi-file batches group
+  under one header. The last 50 transfers are kept.
+- Transfers keep original file names in both directions — no timestamp
+  or counter prefixes. Real name collisions take macOS-style
+  ` copy` / ` copy 2` suffixes, and per-payload staging isolation means
+  one transfer can never carry another transfer's files.
+- The host-drop token persists in `host-drop.token` beside
+  `bridge.token`, so restarting the launcher no longer breaks drops
+  from a running engine (existing installs rotate once on upgrade and
+  need one VM restart). Large documents (e.g. multi-MB `.docx`) no
+  longer die at the bridge body cap, and guest uploads retry transient
+  failures instead of failing on the first attempt.
+
 ## [0.5.1] - 2026-12-11
 
 ### Highlights

@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 520" width="1280" height="520" role="img" aria-labelledby="title desc">
+<title id="title">Reims Studio overview 4 of 4: portable, lightweight, yours</title>
+<desc id="desc">One self-contained folder moves between Windows (WHPX) and Linux (KVM) with no installer, registry edits or background services; the native CPU-rendered UI needs no GPU or Electron runtime and idles around 16 MB; seven interface languages including right-to-left Arabic; tray controls, close-to-tray, verified autoupdate with a kill-switch, and a headless CLI in the same binary.</desc>
+<style>
+  .h1{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:27px;letter-spacing:1px;fill:#ECEBE7}
+  .kick{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;letter-spacing:2px;fill:#7FB2F0}
+  .sub{font-family:-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:15px;fill:#9DB4D6}
+  .cardtitle{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:16px;letter-spacing:1.5px}
+  .item{font-family:-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:15px;fill:#C9D2E0}
+  .bb{font-weight:600;fill:#ECEBE7}
+  .code{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;fill:#F2A574}
+  .foot{font-family:-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11.5px;fill:#8A94A6}
+</style>
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#14161C"/><stop offset="1" stop-color="#262B36"/></linearGradient>
+  <radialGradient id="glow" cx="0.15" cy="0.85" r="0.55"><stop offset="0" stop-color="#B75E8C" stop-opacity="0.20"/><stop offset="1" stop-color="#B75E8C" stop-opacity="0"/></radialGradient>
+</defs>
+<rect width="1280" height="520" rx="28" fill="url(#bg)"/>
+<rect width="1280" height="520" rx="28" fill="url(#glow)"/>
+
+<text class="kick" x="48" y="46">REIMS STUDIO · OVERVIEW 4/4</text>
+<text class="h1" x="48" y="82">PORTABLE, LIGHTWEIGHT, YOURS</text>
+<text class="sub" x="48" y="108">A folder you can move anywhere. A UI that leaves the GPU to the guest.</text>
+
+<rect x="48" y="132" width="576" height="176" rx="18" fill="#1D212B" stroke="#3C4250" stroke-width="1.5"/>
+<text class="cardtitle" x="72" y="168" fill="#7FB2F0">ONE FOLDER, ANY PC</text>
+<g class="item">
+  <text x="72" y="202"><tspan fill="#7FB2F0">■ </tspan><tspan>Move the VM folder between Windows (</tspan><tspan class="code">WHPX</tspan><tspan>) and Linux (</tspan><tspan class="code">KVM</tspan><tspan>)</tspan></text>
+  <text x="72" y="238"><tspan fill="#7FB2F0">■ </tspan><tspan>No installer, no registry edits, no background services</tspan></text>
+  <text x="72" y="274"><tspan fill="#7FB2F0">■ </tspan><tspan>The macOS installer comes from Apple — never bundled</tspan></text>
+</g>
+
+<rect x="656" y="132" width="576" height="176" rx="18" fill="#1D212B" stroke="#3C4250" stroke-width="1.5"/>
+<text class="cardtitle" x="680" y="168" fill="#6FD3B5">A UI THAT NEEDS NO GPU</text>
+<g class="item">
+  <text x="680" y="202"><tspan fill="#6FD3B5">■ </tspan><tspan>Rust + iced, CPU-rendered — </tspan><tspan class="bb">~13 MB exe, ~16 MB idle</tspan></text>
+  <text x="680" y="238"><tspan fill="#6FD3B5">■ </tspan><tspan>No Electron, no WebView runtime, no GPU adapter required</tspan></text>
+  <text x="680" y="274"><tspan fill="#6FD3B5">■ </tspan><tspan>Verified on integrated graphics, down to 2 GB RAM hosts</tspan></text>
+</g>
+
+<rect x="48" y="324" width="576" height="176" rx="18" fill="#1D212B" stroke="#3C4250" stroke-width="1.5"/>
+<text class="cardtitle" x="72" y="360" fill="#F2A574">SPEAKS YOUR LANGUAGE</text>
+<g class="item">
+  <text x="72" y="394"><tspan fill="#F2A574">■ </tspan><tspan>Seven interface languages, picked on the welcome screen</tspan></text>
+  <text x="72" y="430"><tspan fill="#F2A574">■ </tspan><tspan>Arabic mirrors right-to-left across the whole UI</tspan></text>
+  <text x="72" y="466"><tspan fill="#F2A574">■ </tspan><tspan>Wizard, Doctor, tray and logs are all localized</tspan></text>
+</g>
+
+<rect x="656" y="324" width="576" height="176" rx="18" fill="#1D212B" stroke="#3C4250" stroke-width="1.5"/>
+<text class="cardtitle" x="680" y="360" fill="#7FB2F0">STAYS OUT OF THE WAY</text>
+<g class="item">
+  <text x="680" y="394"><tspan fill="#7FB2F0">■ </tspan><tspan>Tray Start / Stop / Suspend by VM state; close-to-tray</tspan></text>
+  <text x="680" y="430"><tspan fill="#7FB2F0">■ </tspan><tspan>Verified launcher autoupdate — kill-switch in Settings</tspan></text>
+  <text x="680" y="466"><tspan fill="#7FB2F0">■ </tspan><tspan>Headless CLI is the same binary — </tspan><tspan class="code">--json</tspan><tspan>, pipe to running GUI</tspan></text>
+</g>
+
+<text class="foot" x="1232" y="512" text-anchor="end">Reims Studio · 4/4 Portable by design</text>
+</svg>

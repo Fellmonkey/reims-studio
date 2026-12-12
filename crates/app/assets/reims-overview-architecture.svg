@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 560" width="1280" height="560" role="img" aria-labelledby="title desc">
+<title id="title">Reims Studio overview 1 of 4: how it works</title>
+<desc id="desc">Diagram: on the host, the Studio launcher runs QEMU with reims-vgpu translating macOS Metal to Vulkan on the real GPU. A token-authenticated local bridge carries clipboard sync, host-drop drag and drop and the WebDAV shared folder. Inside macOS, an embedded Rust guest-agent applies the clipboard, delivers dropped files into the front Finder folder or Desktop, shows a transfer journal panel and queues input.</desc>
+<style>
+  .h1{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:27px;letter-spacing:1px;fill:#ECEBE7}
+  .kick{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;letter-spacing:2px;fill:#7FB2F0}
+  .sub{font-family:-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:15px;fill:#9DB4D6}
+  .cardtitle{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:16px;letter-spacing:1.5px}
+  .item{font-family:-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:15px;fill:#C9D2E0}
+  .bb{font-weight:600;fill:#ECEBE7}
+  .arrowlabel{font-family:-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:12.5px;font-weight:600;fill:#9DB4D6}
+  .arrowsub{font-family:-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11.5px;fill:#8A94A6}
+  .code{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;fill:#F2A574}
+</style>
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#14161C"/><stop offset="1" stop-color="#262B36"/></linearGradient>
+  <radialGradient id="glow" cx="0.22" cy="0.15" r="0.55"><stop offset="0" stop-color="#4C6FB1" stop-opacity="0.30"/><stop offset="1" stop-color="#4C6FB1" stop-opacity="0"/></radialGradient>
+  <marker id="arrB" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7FB2F0"/></marker>
+  <marker id="arrM" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6FD3B5"/></marker>
+  <marker id="arrO" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#F2A574"/></marker>
+</defs>
+<rect width="1280" height="560" rx="28" fill="url(#bg)"/>
+<rect width="1280" height="560" rx="28" fill="url(#glow)"/>
+
+<text class="kick" x="48" y="46">REIMS STUDIO · OVERVIEW 1/4</text>
+<text class="h1" x="48" y="82">HOW IT WORKS</text>
+<text class="sub" x="48" y="108">One portable folder runs a GPU-accelerated macOS Tahoe VM. A local bridge wires it to your desktop.</text>
+
+<!-- HOST -->
+<rect x="48" y="132" width="344" height="382" rx="18" fill="#1D212B" stroke="#3C4250" stroke-width="1.5"/>
+<text class="cardtitle" x="72" y="168" fill="#7FB2F0">HOST · WINDOWS / LINUX</text>
+<g class="item">
+  <text x="72" y="214"><tspan fill="#7FB2F0">■ </tspan><tspan class="bb">Studio launcher</tspan><tspan> — native UI, ~13 MB,</tspan></text>
+  <text x="92" y="242"><tspan>~16 MB idle, CPU-rendered (no GPU)</tspan></text>
+  <text x="72" y="282"><tspan fill="#7FB2F0">■ </tspan><tspan class="bb">Doctor</tspan><tspan> checks + guided wizard</tspan></text>
+  <text x="72" y="322"><tspan fill="#7FB2F0">■ </tspan><tspan class="bb">Verified engines</tspan><tspan> — checked before</tspan></text>
+  <text x="92" y="350"><tspan>launch, one-click bundle updates</tspan></text>
+  <text x="72" y="390"><tspan fill="#7FB2F0">■ </tspan><tspan class="bb">QEMU + reims-vgpu</tspan><tspan> — Metal → Vulkan on</tspan></text>
+  <text x="92" y="418"><tspan>your real GPU (SVGA fallback)</tspan></text>
+  <text x="72" y="458"><tspan fill="#7FB2F0">■ </tspan><tspan class="bb">Headless CLI</tspan><tspan> — </tspan><tspan class="code">--cli …</tspan><tspan> with </tspan><tspan class="code">--json</tspan></text>
+</g>
+
+<!-- BRIDGE -->
+<rect x="480" y="132" width="320" height="382" rx="18" fill="#1D212B" stroke="#3C4250" stroke-width="1.5"/>
+<text class="cardtitle" x="504" y="168" fill="#6FD3B5">GUEST BRIDGE</text>
+<g class="item">
+  <text x="504" y="222"><tspan fill="#6FD3B5">■ </tspan><tspan class="bb">Token-authenticated</tspan><tspan> local API</tspan></text>
+  <text x="524" y="252"><tspan>per-VM token · loopback only</tspan></text>
+  <text x="504" y="296"><tspan fill="#6FD3B5">■ </tspan><tspan class="bb">Clipboard channel</tspan><tspan> — policy-gated:</tspan></text>
+  <text x="524" y="326"><tspan>text · files · PNG, both ways</tspan></text>
+  <text x="504" y="370"><tspan fill="#6FD3B5">■ </tspan><tspan class="bb">Host-drop endpoint</tspan><tspan> — drag &amp; drop</tspan></text>
+  <text x="524" y="400"><tspan>from the host window</tspan></text>
+  <text x="504" y="444"><tspan fill="#6FD3B5">■ </tspan><tspan class="bb">Shared folder</tspan><tspan> — WebDAV ~/ReimsShare</tspan></text>
+</g>
+
+<!-- GUEST -->
+<rect x="888" y="132" width="344" height="382" rx="18" fill="#1D212B" stroke="#3C4250" stroke-width="1.5"/>
+<text class="cardtitle" x="912" y="168" fill="#F2A574">GUEST · MACOS TAHOE</text>
+<g class="item">
+  <text x="912" y="214"><tspan fill="#F2A574">■ </tspan><tspan class="bb">Rust guest-agent</tspan><tspan> — embedded in the</tspan></text>
+  <text x="932" y="242"><tspan>launcher, one-click bootstrap</tspan></text>
+  <text x="912" y="286"><tspan fill="#F2A574">■ </tspan><tspan class="bb">Clipboard apply</tspan><tspan> — pasteboard, or into</tspan></text>
+  <text x="932" y="314"><tspan>the front Finder folder / Desktop</tspan></text>
+  <text x="912" y="358"><tspan fill="#F2A574">■ </tspan><tspan class="bb">Overlay panel</tspan><tspan> — transfer journal:</tspan></text>
+  <text x="932" y="386"><tspan>icons · sizes · destinations ·</tspan></text>
+  <text x="932" y="414"><tspan>Drag/Copy/Typing method chips</tspan></text>
+  <text x="912" y="458"><tspan fill="#F2A574">■ </tspan><tspan class="bb">Input queue</tspan><tspan> + window-geometry sync</tspan></text>
+</g>
+
+<line x1="400" y1="252" x2="472" y2="252" stroke="#7FB2F0" stroke-width="2.5" marker-start="url(#arrB)" marker-end="url(#arrB)"/>
+<text class="arrowlabel" x="436" y="240" text-anchor="middle">copy ⇄ paste</text>
+<text class="arrowsub" x="436" y="272" text-anchor="middle">text · files</text>
+<line x1="400" y1="348" x2="472" y2="348" stroke="#7FB2F0" stroke-width="2.5" marker-start="url(#arrB)" marker-end="url(#arrB)"/>
+<text class="arrowlabel" x="436" y="336" text-anchor="middle">drag &amp; drop</text>
+<text class="arrowsub" x="436" y="368" text-anchor="middle">→ folder</text>
+<line x1="808" y1="252" x2="880" y2="252" stroke="#F2A574" stroke-width="2.5" marker-start="url(#arrO)" marker-end="url(#arrO)"/>
+<text class="arrowlabel" x="844" y="240" text-anchor="middle">typed paste</text>
+<text class="arrowsub" x="844" y="272" text-anchor="middle">staged</text>
+<line x1="808" y1="348" x2="880" y2="348" stroke="#6FD3B5" stroke-width="2.5" marker-start="url(#arrM)" marker-end="url(#arrM)"/>
+<text class="arrowlabel" x="844" y="336" text-anchor="middle">input</text>
+<text class="arrowsub" x="844" y="368" text-anchor="middle">key · type</text>
+
+<text class="arrowsub" x="1232" y="538" text-anchor="end">Reims Studio · 1/4 How it works</text>
+</svg>

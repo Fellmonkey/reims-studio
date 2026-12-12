@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 520" width="1280" height="520" role="img" aria-labelledby="title desc">
+<title id="title">Reims Studio overview 3 of 4: wired into your desktop</title>
+<desc id="desc">Guest integration: clipboard sync with per-VM policies (text by default, files and PNG opt-in, original names kept); drag and drop onto the Studio window into the share inbox, or engine host-drop straight into the front Finder folder, Desktop or app, confirmed in the overlay journal; a WebDAV shared folder and port-forward presets with no TAP driver; key remapping, an off-by-default IME bridge and CLI guest input.</desc>
+<style>
+  .h1{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:27px;letter-spacing:1px;fill:#ECEBE7}
+  .kick{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;letter-spacing:2px;fill:#7FB2F0}
+  .sub{font-family:-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:15px;fill:#9DB4D6}
+  .cardtitle{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:16px;letter-spacing:1.5px}
+  .item{font-family:-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:15px;fill:#C9D2E0}
+  .bb{font-weight:600;fill:#ECEBE7}
+  .code{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;fill:#F2A574}
+  .foot{font-family:-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11.5px;fill:#8A94A6}
+</style>
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#14161C"/><stop offset="1" stop-color="#262B36"/></linearGradient>
+  <radialGradient id="glow" cx="0.5" cy="0.1" r="0.6"><stop offset="0" stop-color="#4C6FB1" stop-opacity="0.28"/><stop offset="1" stop-color="#4C6FB1" stop-opacity="0"/></radialGradient>
+</defs>
+<rect width="1280" height="520" rx="28" fill="url(#bg)"/>
+<rect width="1280" height="520" rx="28" fill="url(#glow)"/>
+
+<text class="kick" x="48" y="46">REIMS STUDIO · OVERVIEW 3/4</text>
+<text class="h1" x="48" y="82">WIRED INTO YOUR DESKTOP</text>
+<text class="sub" x="48" y="108">Clipboard, drag &amp; drop, shared files and input — the guest behaves like part of your machine.</text>
+
+<rect x="48" y="132" width="576" height="176" rx="18" fill="#1D212B" stroke="#3C4250" stroke-width="1.5"/>
+<text class="cardtitle" x="72" y="168" fill="#7FB2F0">CLIPBOARD WITH POLICIES</text>
+<g class="item">
+  <text x="72" y="202"><tspan fill="#7FB2F0">■ </tspan><tspan><tspan class="bb">Text on by default</tspan><tspan>; files &amp; PNG images opt-in per VM</tspan></tspan></text>
+  <text x="72" y="238"><tspan fill="#7FB2F0">■ </tspan><tspan>Both directions; </tspan><tspan class="bb">original file names</tspan><tspan> preserved</tspan></text>
+  <text x="72" y="274"><tspan fill="#7FB2F0">■ </tspan><tspan>Collisions get Finder-style </tspan><tspan class="code">copy</tspan><tspan> suffixes — never silent overwrites</tspan></text>
+</g>
+
+<rect x="656" y="132" width="576" height="176" rx="18" fill="#1D212B" stroke="#3C4250" stroke-width="1.5"/>
+<text class="cardtitle" x="680" y="168" fill="#6FD3B5">DRAG &amp; DROP TO THE EXACT PLACE</text>
+<g class="item">
+  <text x="680" y="202"><tspan fill="#6FD3B5">■ </tspan><tspan>Drop on the Studio window → </tspan><tspan class="code">share/incoming</tspan></text>
+  <text x="680" y="238"><tspan fill="#6FD3B5">■ </tspan><tspan>Engine host-drop → </tspan><tspan class="bb">front Finder folder, Desktop or app</tspan></text>
+  <text x="680" y="274"><tspan fill="#6FD3B5">■ </tspan><tspan>The overlay journal confirms method + destination</tspan></text>
+</g>
+
+<rect x="48" y="324" width="576" height="176" rx="18" fill="#1D212B" stroke="#3C4250" stroke-width="1.5"/>
+<text class="cardtitle" x="72" y="360" fill="#F2A574">SHARED FILES, REACHABLE GUEST</text>
+<g class="item">
+  <text x="72" y="394"><tspan fill="#F2A574">■ </tspan><tspan>WebDAV share mounted at </tspan><tspan class="code">~/ReimsShare</tspan><tspan>, plus named folders</tspan></text>
+  <text x="72" y="430"><tspan fill="#F2A574">■ </tspan><tspan>Forwards: SSH </tspan><tspan class="code">127.0.0.1:2222</tspan><tspan> · SMB · Screen Sharing</tspan></text>
+  <text x="72" y="466"><tspan fill="#F2A574">■ </tspan><tspan>No TAP interface, second NIC or host driver</tspan></text>
+</g>
+
+<rect x="656" y="324" width="576" height="176" rx="18" fill="#1D212B" stroke="#3C4250" stroke-width="1.5"/>
+<text class="cardtitle" x="680" y="360" fill="#7FB2F0">INPUT THAT FEELS NATIVE</text>
+<g class="item">
+  <text x="680" y="394"><tspan fill="#7FB2F0">■ </tspan><tspan>Key remap: raw / mac presets + per-chord bindings</tspan></text>
+  <text x="680" y="430"><tspan fill="#7FB2F0">■ </tspan><tspan class="bb">IME bridge</tspan><tspan> (off by default) for CJK, emoji, dictation</tspan></text>
+  <text x="680" y="466"><tspan fill="#7FB2F0">■ </tspan><tspan>CLI sends </tspan><tspan class="code">key / type / click / drag</tspan><tspan> into the guest</tspan></text>
+</g>
+
+<text class="foot" x="1232" y="512" text-anchor="end">Reims Studio · 3/4 Guest integration</text>
+</svg>

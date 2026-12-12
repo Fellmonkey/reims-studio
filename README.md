@@ -30,19 +30,23 @@ Reims Studio is a portable Rust launcher for GPU-accelerated macOS Tahoe on Wind
 
 ## Why Reims Studio?
 
-Our goal is a **predictable, cross-platform macOS VM manager** without runtime bloat:
+Our goal is a **predictable, cross-platform macOS VM manager** without runtime bloat — in four pictures:
 
-- **Cross-platform & truly portable (Windows + Linux):** One self-contained folder—no installer, no registry edits. Move the same VM folder between Windows (`WHPX`) and Linux (`KVM`), or to another PC.
-- **macOS graphics, natively accelerated:** Through metal2vulkan, macOS Metal calls are translated to Vulkan and executed on your actual GPU — apps and games stay smooth instead of crawling through software rendering. No compatible GPU? The built-in `VMware SVGA` safe mode still boots the system, just slower.
-- **Lightweight native UI, no Electron — and no GPU either:** Written in Rust on iced 0.15 with the `vello-cpu` software renderer — no browser runtime, no WebView2, and no GPU adapter required to open the window. Measured idle RAM dropped from 243–250 MB (previous GPU-rendered build) to ~16 MB private bytes, and the Windows executable slimmed from 16 MB to 13 MB. Full-page scrolling is intentionally not smoothed on the software renderer (it felt like swimming); bounded scroll areas stay smooth.
-- **No compilation, ever:** Prebuilt engine bundles (~44 MB Windows / ~39 MB Linux) download from GitHub Releases and are SHA-256 verified before launch — and when your engine's channel publishes a newer build, the dashboard offers it (Master by default; other channels opt-in in Settings).
-- **Built-in Doctor & Safe Fallback:** Checks virtualization, memory, GPU, and Vulkan 1.3 support up front—plus Linux-specific probes like the `libxkbcommon-x11` library and `kvm.ignore_msrs`—offering one-click host fixes and an automatic `VMware SVGA` fallback if your GPU isn't supported yet.
-- **VM lifecycle tools:** Suspend and resume the whole VM (on engines that advertise it), internal disk snapshots (list / create / restore / delete), in-place disk compaction, a live dashboard with VM screen preview, resource meters and logs, and a redacted diagnostics bundle export when something breaks.
-- **Guest integration:** Bidirectional clipboard sync (text, files and PNG images), a shared folder over WebDAV mounted in the guest at `~/ReimsShare` (drag files onto the window to drop them in, plus optional extra named folders), macOS-style key remapping for CLI-sent chords, and one-click guest-tools bootstrap.
-- **Reach the guest from the host network:** Optional port forwards into the guest over user networking — SSH (`127.0.0.1:2222`, this PC only), file sharing and Screen Sharing — no second network card, tap interface or host driver.
-- **Headless CLI:** The whole surface is scriptable without opening the window — `doctor`, `vm start|stop|suspend|resume`, `snapshot …`, `compact`, `shot`, raw `qmp`, guest input (`key`/`type`/`click`/`drag`), with `--json` output. Against a running GUI, commands are served over a per-folder pipe (a second launch focuses the window instead).
-- **Speaks your language:** The full interface — wizard, dashboard, Doctor, tray, logs — renders in English, Russian, Spanish, French, German, Brazilian Portuguese and Arabic (with right-to-left mirroring), picked from the welcome screen.
-- **Stays out of the way:** Verified GitHub autoupdate with progress (kill-switch in Settings), a system tray with Start/Stop/Suspend per VM state and optional close-to-tray, and no background services — everything lives in the portable folder.
+<p align="center">
+  <img src="crates/app/assets/reims-overview-architecture.svg" alt="Overview 1 of 4 — how it works: the Studio launcher (native UI, Doctor checks and guided wizard, checked engines, QEMU + reims-vgpu translating macOS Metal to Vulkan on the real GPU with an SVGA fallback, headless CLI) talks to a token-authenticated guest bridge (policy-gated clipboard channel, host-drop endpoint, WebDAV shared folder, port forwards); inside macOS an embedded Rust guest-agent applies the clipboard (pasteboard or straight into the front Finder folder / Desktop), shows an overlay transfer journal, queues input and supervises the share mount" width="100%">
+</p>
+
+<p align="center">
+  <img src="crates/app/assets/reims-overview-vm.svg" alt="Overview 2 of 4 — the VM, managed end to end: Doctor checks virtualization, RAM, GPU and Vulkan up front (naming missing Linux packages) with one-click fixes and an automatic SVGA fallback; prebuilt SHA-256-verified engine bundles with resumable downloads and dashboard update offers; a Machines page for every VM folder with snapshots and suspend/resume; disk resize and compaction, a live dashboard and redacted diagnostics export" width="100%">
+</p>
+
+<p align="center">
+  <img src="crates/app/assets/reims-overview-guest.svg" alt="Overview 3 of 4 — wired into your desktop: clipboard sync with per-VM policies (text by default, files and PNG opt-in, original names preserved, Finder-style copy suffixes on collisions); drag and drop onto the Studio window into share/incoming or engine host-drop straight into the front Finder folder, Desktop or app, confirmed in the overlay journal; a WebDAV share at ~/ReimsShare plus port-forward presets (SSH 127.0.0.1:2222, SMB, Screen Sharing) with no TAP driver; key remapping, an off-by-default IME bridge and CLI guest input" width="100%">
+</p>
+
+<p align="center">
+  <img src="crates/app/assets/reims-overview-portable.svg" alt="Overview 4 of 4 — portable, lightweight, yours: one folder moves between Windows (WHPX) and Linux (KVM) with no installer, registry edits or background services, and the macOS installer comes from Apple; a Rust/iced CPU-rendered UI at ~13 MB with ~16 MB idle RAM and no Electron/WebView runtime; seven interface languages including right-to-left Arabic; tray controls with close-to-tray, verified autoupdate with a kill-switch, and a headless CLI in the same binary" width="100%">
+</p>
 
 ## Quick Start
 

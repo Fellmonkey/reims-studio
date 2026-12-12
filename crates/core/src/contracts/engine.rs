@@ -61,9 +61,9 @@ impl FromStr for HostOs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
-    /// Stable upstream revision, the default on Linux.
+    /// Stable upstream revision, the default on every host.
     Master,
-    /// Latest WHPX and iGPU fixes, the default on Windows.
+    /// Latest WHPX and iGPU fixes (opt-in).
     Development,
     /// Reviewed local patches applied with `git apply --check` in CI.
     Patched,

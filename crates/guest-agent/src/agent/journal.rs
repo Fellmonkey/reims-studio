@@ -12,7 +12,7 @@ use super::*;
 impl Agent {
     /// Appends one event to the overlay ring (best effort, like the
     /// shell: visibility must never break the relay), then trims the
-    /// ring to its last [`OVERLAY_EVENTS_MAX`] lines through a temp
+    /// ring to its last `OVERLAY_EVENTS_MAX` lines through a temp
     /// plus rename. `dir`/`kind` outside `h2g|g2h` /
     /// `text|files|image` are dropped, a result other than `ok`
     /// reads as `failed`, and an unknown stage reads as `done` —
@@ -40,7 +40,7 @@ impl Agent {
     /// [`Self::overlay_note_event`] with the event's destination:
     /// the Finder folder a host-to-guest files delivery landed in,
     /// the frontmost application a pasteboard delivery targeted,
-    /// or [`HOST_CLIPBOARD_DEST`] for guest-to-host events.
+    /// or `HOST_CLIPBOARD_DEST` for guest-to-host events.
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the shell overlay_note_event positional contract"
