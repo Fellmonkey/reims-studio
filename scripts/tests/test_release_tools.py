@@ -585,8 +585,12 @@ class MergePreviousTests(TempDirTestCase):
         index = {"schema_version": 1, "engines": []}
         self.assertIs(make_index.merge_previous(index, None), index)
 
-    def test_duplicate_previous_entry_fails(self) -> None:
+    def test_duplicate_previous_entry_is_replaced_by_new_build(self) -> None:
+        # Same engine_id in both: the new build wins and the stale entry
+        # from the previous index is discarded (the catalog does not grow).
         older = self._index("20261202T180000Z")
+        old_entry = json.loads(older.read_text(encoding="utf-8"))["engines"][0]
+        self.assertEqual(old_entry["engine_id"], "win64-master-20261202T180000Z")
         index = {
             "schema_version": 1,
             "engines": [
@@ -602,14 +606,37 @@ class MergePreviousTests(TempDirTestCase):
                 }
             ],
         }
-        with self.assertRaises(rt.ReleaseError):
-            make_index.merge_previous(index, older)
+        merged = make_index.merge_previous(index, older)
+        self.assertEqual(len(merged["engines"]), 1)
+        self.assertEqual(merged["engines"][0]["archive_sha256"], "b" * 64)
+        self.assertNotEqual(merged["engines"][0], old_entry)
 
     def test_malformed_previous_index_fails(self) -> None:
         bad = self.tmp / "index-bad.json"
         bad.write_text("{not json", encoding="utf-8")
         with self.assertRaises(rt.ReleaseError):
             make_index.merge_previous({"schema_version": 1, "engines": []}, bad)
+
+    def test_duplicate_within_previous_index_still_fails(self) -> None:
+        # Only a collision with a fresh build is a replacement; a previous
+        # index repeating its own engine id is still malformed.
+        entry = {
+            "engine_id": "win64-master-20261201T120000Z",
+            "os": "windows",
+            "channel": "master",
+            "abi_version": 1,
+            "archive_sha256": "a" * 64,
+            "archive_size": 1,
+            "url": "https://example.test/old.tar.zst",
+            "supported_macos_range": "26.4+",
+        }
+        older = self.tmp / "index-dup.json"
+        older.write_text(
+            json.dumps({"schema_version": 1, "engines": [entry, dict(entry)]}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(rt.ReleaseError):
+            make_index.merge_previous({"schema_version": 1, "engines": []}, older)
 
 
 class ReleaseNotesTests(TempDirTestCase):

@@ -1019,8 +1019,11 @@ pub(crate) fn render_guest_plist(token: &str, bridge_port: u16) -> String {
 /// binary with `--version` (a failure aborts the install with a visible
 /// error before the running agent is touched), only then unloads the
 /// old job, renames everything into place, rewrites the plist binary
-/// path, removes the stale shell-era script and lock files, and loads
-/// the new LaunchAgent. There is no shell or `swiftc` fallback: a
+/// path (guarded: a missing placeholder before the `sed`, or one left
+/// behind after it, aborts loudly instead of silently loading a
+/// LaunchAgent pointing at a nonexistent path), removes the stale
+/// shell-era script and lock files, and loads the new LaunchAgent.
+/// There is no shell or `swiftc` fallback: a
 /// missing binary fails the download/`curl -f` steps loudly.
 pub(crate) fn guest_install_script(token: &str, bridge_port: u16) -> String {
     let shell_token = shell_quote(token);
@@ -1048,7 +1051,15 @@ pub(crate) fn guest_install_script(token: &str, bridge_port: u16) -> String {
          mv \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
          agent_bin=\"$HOME/.local/share/reims/guest-agent\"\n\
          agent_bin_escaped=$(printf '%s' \"$agent_bin\" | sed -e 's/\\\\/\\\\\\\\/g' -e 's/&/\\\\&/g' -e 's/|/\\\\|/g')\n\
+         if ! grep -qF '/usr/local/bin/guest-agent' \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"; then\n\
+         echo \"error: downloaded plist is missing the /usr/local/bin/guest-agent placeholder; installation aborted\" >&2\n\
+         exit 1\n\
+         fi\n\
          sed -i '' \"s|/usr/local/bin/guest-agent|$agent_bin_escaped|\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         if grep -qF '/usr/local/bin/guest-agent' \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"; then\n\
+         echo \"error: failed to rewrite the /usr/local/bin/guest-agent placeholder in the plist; installation aborted\" >&2\n\
+         exit 1\n\
+         fi\n\
          rm -f \"$HOME/.local/bin/reims-clip-agent.sh\" \"$HOME/.local/bin/reims-clip-agent.sh.tmp\"\n\
          rm -f \"$HOME/.local/share/reims/sync.lock\" \"$HOME/.local/share/reims/mount.lock\" \"$HOME/.local/share/reims/sync.lock.trash-\"* \"$HOME/.local/share/reims/mount.lock.trash-\"* \"$HOME/.local/share/reims/sync.lock.reltrash-\"* \"$HOME/.local/share/reims/mount.lock.reltrash-\"*\n\
          rm -rf \"$HOME/.local/share/reims/sync.lock.mutex\" \"$HOME/.local/share/reims/mount.lock.mutex\"\n\
@@ -1442,12 +1453,32 @@ mod tests {
             "mv \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\""
         ));
         assert!(install.contains("sed -i '' \"s|/usr/local/bin/guest-agent|$agent_bin_escaped|\""));
+        // The sed rewrite is guarded on both sides: sed exits 0 when the
+        // placeholder is absent, so without the pre/post grep checks a
+        // plist missing the placeholder would silently load a LaunchAgent
+        // pointing at a nonexistent path.
+        assert!(install.contains(
+            "if ! grep -qF '/usr/local/bin/guest-agent' \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"; then"
+        ));
+        assert!(install.contains(
+            "echo \"error: downloaded plist is missing the /usr/local/bin/guest-agent placeholder; installation aborted\" >&2"
+        ));
+        assert!(install.contains(
+            "if grep -qF '/usr/local/bin/guest-agent' \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"; then"
+        ));
+        assert!(install.contains(
+            "echo \"error: failed to rewrite the /usr/local/bin/guest-agent placeholder in the plist; installation aborted\" >&2"
+        ));
         // The smoke gates the reload: `--version` runs before the old job is
-        // unloaded, and the unload precedes the load.
+        // unloaded, and the unload precedes the load; the sed guards sit
+        // between the smoke check and the load.
         let smoke = install.find("--version").expect("smoke");
         let unload = install.find("launchctl unload").expect("unload");
+        let sed_guard = install
+            .find("failed to rewrite the /usr/local/bin/guest-agent placeholder")
+            .expect("sed post-check");
         let load = install.find("launchctl load").expect("load");
-        assert!(smoke < unload && unload < load);
+        assert!(smoke < unload && unload < sed_guard && sed_guard < load);
         // Stale shell-era artifacts are removed by the install (the rm lines
         // sit between unload and load), and there is no swiftc fallback left.
         assert!(install.contains("rm -f \"$HOME/.local/bin/reims-clip-agent.sh\""));

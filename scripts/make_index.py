@@ -215,11 +215,17 @@ def merge_previous(index: dict[str, Any], previous: Path | None) -> dict[str, An
         raise ReleaseError(f"cannot read previous index {previous}: {error}") from error
     if old.get("schema_version") != 1 or not isinstance(old.get("engines"), list):
         raise ReleaseError(f"unsupported previous index: {previous}")
-    known = {entry["engine_id"] for entry in index["engines"]}
+    fresh = {entry["engine_id"] for entry in index["engines"]}
+    known = set(fresh)
     for entry in old["engines"]:
         if not isinstance(entry, dict) or not isinstance(entry.get("engine_id"), str):
             raise ReleaseError(f"invalid engine entry in {previous}")
         engine_id = entry["engine_id"]
+        if engine_id in fresh:
+            # A build with the same engine id replaces the older entry:
+            # the new build already in the index wins, the stale copy
+            # from the previous index is discarded.
+            continue
         if engine_id in known:
             raise ReleaseError(f"duplicate engine id in previous index: {engine_id}")
         known.add(engine_id)
