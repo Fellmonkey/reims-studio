@@ -1,6 +1,7 @@
 use crate::BridgeConfig;
 use crate::BridgeError;
 use crate::MAX_BODY_BYTES;
+use crate::MAX_CLIPBOARD_FILES_BYTES;
 use crate::MAX_CLIPBOARD_IMAGE_BYTES;
 use crate::MAX_CLIPBOARD_TEXT_BYTES;
 use crate::MAX_HEADER_BYTES;
@@ -350,6 +351,26 @@ async fn unsafe_file_names_are_rejected() {
             "{name} was not rejected: {response}"
         );
     }
+}
+
+/// The buffered-body cap must cover a full-cap *encoded* clipboard
+/// files payload: the launcher posts files as base64 JSON, whose body
+/// is `ceil(decoded/3)*4` plus envelope bytes. Capping the buffered
+/// body at the decoded cap (the old value) 413'd every payload over
+/// ~3/4 of the decoded cap before the handler's own checks ran, while
+/// the launcher's capture legitimately posts up to the full decoded
+/// cap — large binary documents (media-heavy .docx) died there.
+#[test]
+fn buffered_body_cap_covers_a_full_cap_base64_files_payload() {
+    let encoded_full_cap = MAX_CLIPBOARD_FILES_BYTES.div_ceil(3) * 4;
+    assert!(
+        MAX_BODY_BYTES > encoded_full_cap,
+        "cap {MAX_BODY_BYTES} must leave envelope room over the {encoded_full_cap}-byte encoding"
+    );
+    assert!(
+        MAX_BODY_BYTES < encoded_full_cap * 2,
+        "cap {MAX_BODY_BYTES} must stay a bounded multiple of the encoded payload"
+    );
 }
 
 #[tokio::test]

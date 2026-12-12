@@ -82,6 +82,10 @@ impl Pasteboard for SharedPasteboard {
     fn frontmost(&self) -> Result<Option<FrontmostApp>, PasteboardError> {
         self.0.frontmost()
     }
+
+    fn finder_frontmost_folder(&self) -> Result<Option<std::path::PathBuf>, PasteboardError> {
+        self.0.finder_frontmost_folder()
+    }
 }
 
 /// A mount backend that never mounts anything (the tick's mount

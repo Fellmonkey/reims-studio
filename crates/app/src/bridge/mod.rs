@@ -685,6 +685,106 @@ mod tests {
         );
     }
 
+    /// A drop source held open by its owner (the Word-open .docx
+    /// shape: sharing denied on Windows) must fail the copy with the
+    /// named reason — the host-drop handler turns this `Err` into a
+    /// visible error notice — and leave neither a delivered file nor
+    /// a staged `.part` behind.
+    #[cfg(windows)]
+    #[test]
+    fn locked_dropped_docx_fails_visibly_and_leaves_no_partial() {
+        use super::copy_dropped_file;
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("locked.docx");
+        std::fs::write(&source, b"PK\x03\x04word/document.xml").expect("docx bytes");
+        let share = directory.path().join("share");
+
+        // GENERIC_READ with share mode 0 (deny every sharing mode):
+        // the same lock shape an office suite puts on an open
+        // document. Raw access/disposition/attribute bits keep the
+        // fixture free of extra feature gates.
+        let wide: Vec<u16> = source
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(core::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            windows_sys::Win32::Storage::FileSystem::CreateFileW(
+                wide.as_ptr(),
+                0x8000_0000,
+                0,
+                core::ptr::null(),
+                3,
+                0x80,
+                core::ptr::null_mut(),
+            )
+        };
+        assert!(
+            !handle.is_null() && (handle as isize) != -1,
+            "exclusive lock handle"
+        );
+        let result = copy_dropped_file(&source, &share, &tr);
+        // SAFETY: `handle` is the live lock above, closed exactly once.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+        }
+        let error = result.expect_err("a locked drop source must fail the copy");
+        assert!(error.contains("cannot copy"), "{error}");
+        assert!(error.contains("locked.docx"), "{error}");
+        let incoming = share.join("incoming");
+        assert!(
+            !incoming.exists()
+                || std::fs::read_dir(&incoming)
+                    .expect("incoming")
+                    .next()
+                    .is_none(),
+            "no partial delivery left behind"
+        );
+        let staging_root = directory.path().join(".drop-staging");
+        if staging_root.exists() {
+            for entry in std::fs::read_dir(&staging_root)
+                .expect("staging root")
+                .flatten()
+            {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(!name.ends_with(".part"), "no staged .part left: {name}");
+            }
+        }
+    }
+
+    /// Unix twin of the locked-source drop: mode 000 makes the copy
+    /// fail with permission denied, which must surface the same way.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_dropped_file_fails_visibly_and_leaves_no_partial() {
+        use super::copy_dropped_file;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("locked.docx");
+        std::fs::write(&source, b"PK\x03\x04word/document.xml").expect("docx bytes");
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000))
+            .expect("lock the source");
+        let share = directory.path().join("share");
+        let error = copy_dropped_file(&source, &share, &tr)
+            .expect_err("an unreadable drop source must fail the copy");
+        assert!(error.contains("cannot copy"), "{error}");
+        assert!(error.contains("locked.docx"), "{error}");
+        let incoming = share.join("incoming");
+        assert!(
+            !incoming.exists()
+                || std::fs::read_dir(&incoming)
+                    .expect("incoming")
+                    .next()
+                    .is_none(),
+            "no partial delivery left behind"
+        );
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644))
+            .expect("unlock for cleanup");
+    }
+
     // The former total-bytes integration test (three sparse 1.5 GiB
     // files) and the former single-file oversize integration test
     // (`dropped_oversize_file_is_refused_before_copying`, a 2 GiB+1

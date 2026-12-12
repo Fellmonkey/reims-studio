@@ -33,6 +33,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod finder;
 mod share;
 mod staged;
 mod supervision;
@@ -1669,9 +1670,12 @@ show_on_start=1
     /// cancel polling, is renamed into place only at the
     /// meta-advertised size (unknown/0 from an older bridge: curl
     /// success is enough), and only then published to the
-    /// pasteboard as file URLs. A size mismatch or a failed
-    /// download refuses the whole payload before any write, and
-    /// never acks.
+    /// pasteboard as file URLs — unless Finder is frontmost, where
+    /// the batch is delivered straight into its front window's
+    /// folder (see [`finder`]) and the pasteboard is cleared so the
+    /// host's follow-up Cmd+V cannot duplicate the delivery. A size
+    /// mismatch or a failed download refuses the whole payload
+    /// before any write, and never acks.
     async fn apply_typed_files_from_host(&mut self, meta: &ClipboardMetaWire, typed_last_id: u64) {
         let meta_id = meta.id;
         if !self.typed_apply_precheck("files", meta_id, typed_last_id) {
@@ -1815,10 +1819,25 @@ show_on_start=1
             // timeout-after-write can be probed instead of counted
             // as a failure.
             let cc_before = self.pasteboard.probe().ok().map(|probe| probe.change_count);
-            let write_result = self.pasteboard.write_files(&downloaded_paths);
-            let mut typed_applied = write_result.is_ok();
-            if !typed_applied && self.timeout_write_landed_files(cc_before, &downloaded_paths) {
+            // Finder-targeted delivery first: with Finder frontmost
+            // the files land in its front window's folder (or the
+            // Desktop) directly; the cleared pasteboard keeps the
+            // host's follow-up Cmd+V from pasting a second copy
+            // from staging. Any failure rolls back to the
+            // pasteboard delivery below.
+            let mut typed_applied = false;
+            if let Some(folder) = finder::finder_target_folder(&*self.pasteboard)
+                && finder::deliver_files_to_folder(&downloaded_paths, &folder)
+            {
+                let _ = self.pasteboard.restore_flavors(&[]);
                 typed_applied = true;
+            }
+            if !typed_applied {
+                let write_result = self.pasteboard.write_files(&downloaded_paths);
+                typed_applied = write_result.is_ok();
+                if !typed_applied && self.timeout_write_landed_files(cc_before, &downloaded_paths) {
+                    typed_applied = true;
+                }
             }
             self.overlay_transfer_clear();
             if typed_applied {

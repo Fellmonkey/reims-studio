@@ -8,6 +8,7 @@
 //! across calls; callers run on the binary's main thread.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use objc2::AnyThread as _;
 use objc2::ClassType as _;
@@ -21,7 +22,7 @@ use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
 
 use crate::{
     FrontmostApp, Pasteboard, PasteboardError, PasteboardSnapshot, Probe, SnapshotFlavor,
-    has_png_signature, is_promised_flavor,
+    finder_folder_from_script_output, has_png_signature, is_finder_bundle_id, is_promised_flavor,
 };
 
 fn general() -> Retained<NSPasteboard> {
@@ -145,6 +146,70 @@ fn tiff_to_png(tiff: &NSData) -> Option<Vec<u8>> {
         unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties) }?;
     let bytes = data.to_vec();
     has_png_signature(&bytes).then_some(bytes)
+}
+
+/// The Finder front-window folder snippet (the keystroke fallback's
+/// sibling): prints the POSIX path of Finder's front window folder,
+/// or of the Desktop when Finder has no window. It compiles under
+/// the `check-applescripts` workflow's osacompile gate
+/// (`crates/guest-agent/src/finder-frontmost-folder.applescript`).
+/// AppKit exposes no public API for another application's window
+/// folders, so — like the keystroke snippet — this stays a thin
+/// scripted probe behind a bounded spawn.
+const FINDER_FOLDER_SNIPPET: &str = include_str!("finder-frontmost-folder.applescript");
+
+/// The bounded-runner budget of the Finder-folder probe (the shell
+/// `run_osascript_bounded 10` keystroke budget): Finder scripting is
+/// normally sub-second, but a first-run Automation consent prompt
+/// gets the same grace the keystroke fallback allows.
+const FINDER_FOLDER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs the Finder-folder snippet through `osascript` on stdin
+/// (`osascript -`, the keystroke snippet's argv shape) under the
+/// bounded budget and parses its one-line POSIX path answer. Every
+/// failure — spawn error, timeout, non-zero exit, unparsable
+/// output — reads as unresolved (`None`); the caller falls back to
+/// the pasteboard delivery.
+fn run_finder_folder_snippet() -> Option<PathBuf> {
+    use std::io::{Read as _, Write as _};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("osascript")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(FINDER_FOLDER_SNIPPET.as_bytes()).is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= FINDER_FOLDER_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    };
+    let mut output = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut output);
+    }
+    if !status.success() {
+        return None;
+    }
+    finder_folder_from_script_output(&output)
 }
 
 /// The stateless macOS backend; each operation re-acquires the
@@ -362,6 +427,19 @@ impl Pasteboard for MacPasteboard {
             .frontmostApplication()
             .and_then(|app| app.bundleIdentifier())
             .map(|bundle_id| bundle_id.to_string()))
+    }
+
+    fn finder_frontmost_folder(&self) -> Result<Option<PathBuf>, PasteboardError> {
+        // Cheap gate first (the agent gates the same way before
+        // calling): scripting Finder only when it is frontmost
+        // keeps the spawn off every non-Finder delivery.
+        if !self
+            .frontmost_bundle_id()?
+            .is_some_and(|bundle_id| is_finder_bundle_id(&bundle_id))
+        {
+            return Ok(None);
+        }
+        Ok(run_finder_folder_snippet())
     }
 
     fn frontmost(&self) -> Result<Option<FrontmostApp>, PasteboardError> {

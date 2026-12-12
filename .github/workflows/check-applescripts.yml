@@ -1,23 +1,28 @@
 name: Check AppleScript snippets
 
-# The Rust guest agent (crates/guest-agent) keeps ONE AppleScript
-# snippet: the queued-typing keystroke fallback, shipped as a standalone
-# file (src/keystroke.applescript, include_str! and fed to `osascript -`
-# on stdin). There is no AppleScript compiler off macOS, so a syntax
-# error in that snippet would otherwise only surface on a live VM; this
-# job compile-checks it with osacompile on a macOS runner. osacompile is
-# the stock macOS compiler (/usr/bin/osacompile, part of every macOS
-# runner image) and only compiles: `on run` bodies never execute.
+# The Rust guest agent (crates/guest-agent) keeps TWO AppleScript
+# snippets: the queued-typing keystroke fallback and the Finder
+# front-window folder probe (Finder-targeted files delivery),
+# shipped as standalone files (src/keystroke.applescript and
+# src/finder-frontmost-folder.applescript, include_str! and fed to
+# `osascript -` on stdin). There is no AppleScript compiler off
+# macOS, so a syntax error in either snippet would otherwise only
+# surface on a live VM; this job compile-checks both with osacompile
+# on a macOS runner. osacompile is the stock macOS compiler
+# (/usr/bin/osacompile, part of every macOS runner image) and only
+# compiles: `on run` bodies never execute.
 
 on:
   workflow_dispatch:
   push:
     paths:
       - crates/guest-agent/src/keystroke.applescript
+      - crates/guest-agent/src/finder-frontmost-folder.applescript
       - .github/workflows/check-applescripts.yml
   pull_request:
     paths:
       - crates/guest-agent/src/keystroke.applescript
+      - crates/guest-agent/src/finder-frontmost-folder.applescript
       - .github/workflows/check-applescripts.yml
 
 permissions:
@@ -47,4 +52,9 @@ jobs:
             echo "::error file=crates/guest-agent/src/keystroke.applescript,title=keystroke.applescript::crates/guest-agent/src/keystroke.applescript failed to compile; see the osacompile output above"
             exit 1
           fi
-          echo "checked 1 AppleScript snippet(s)"
+          echo "osacompile crates/guest-agent/src/finder-frontmost-folder.applescript"
+          if ! osacompile -l AppleScript -o "applescript-snippets/compiled/finder-frontmost-folder.applescript.scpt" crates/guest-agent/src/finder-frontmost-folder.applescript; then
+            echo "::error file=crates/guest-agent/src/finder-frontmost-folder.applescript,title=finder-frontmost-folder.applescript::crates/guest-agent/src/finder-frontmost-folder.applescript failed to compile; see the osacompile output above"
+            exit 1
+          fi
+          echo "checked 2 AppleScript snippet(s)"

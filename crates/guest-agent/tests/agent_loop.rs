@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use reims_core::contracts::ClipboardPolicy;
 use reims_guest_agent::{
     Agent, AgentConfig, FakePasteboard, MountBackend, Pasteboard, PasteboardError,
-    PasteboardSnapshot, Probe, SAMPLE_PNG_1X1, SnapshotFlavor, file_checksum_bytes,
+    PasteboardSnapshot, Probe, SAMPLE_PNG_1X1, SnapshotFlavor, TickOutcome, file_checksum_bytes,
 };
 use reims_guest_bridge::{BridgeConfig, BridgeError, serve_on};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -75,6 +75,10 @@ impl Pasteboard for SharedPasteboard {
 
     fn frontmost_bundle_id(&self) -> Result<Option<String>, PasteboardError> {
         self.0.frontmost_bundle_id()
+    }
+
+    fn finder_frontmost_folder(&self) -> Result<Option<PathBuf>, PasteboardError> {
+        self.0.finder_frontmost_folder()
     }
 }
 
@@ -1370,6 +1374,212 @@ async fn g2h_policy_files_off_rejects_once_then_uploads_after_enable() {
             .exists(),
         "signature stored after the enabled upload"
     );
+}
+
+/// ZIP-container bytes shaped like a .docx (local-file header magic,
+/// package entry names, binary tail with NUL/0xFF): the clipboard
+/// chains treat file bytes as opaque, so this is the binary shape
+/// that must survive both directions byte-identical.
+fn docx_fixture_bytes() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"PK\x03\x04");
+    bytes.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0]);
+    bytes.extend_from_slice(b"word/document.xml");
+    bytes.extend_from_slice(&[0x00, 0xFF, 0xFE, 0x01, 0x80]);
+    bytes.extend_from_slice("<w:document>отчёт</w:document>".as_bytes());
+    bytes.extend_from_slice(b"PK\x01\x02");
+    bytes.resize(64 * 1024 + 37, 0xAB);
+    bytes
+}
+
+/// First tick can lose the fixture connect race on a loaded host
+/// (lp_status "000"); the next tick is the delivery one.
+async fn tick_until_200(agent: &mut Agent) -> TickOutcome {
+    let mut outcome = agent.tick().await;
+    for _ in 0..4 {
+        if outcome.lp_status == "200" {
+            break;
+        }
+        outcome = agent.tick().await;
+    }
+    outcome
+}
+
+#[tokio::test]
+async fn h2g_docx_delivers_into_finder_front_window_folder() {
+    let fixture = fixture().await;
+    let bytes = docx_fixture_bytes();
+    let name = "отчёт (1).docx";
+    host_post_files(&fixture, &[(name, &bytes)]).await;
+
+    let folder = fixture_home(&fixture).join("FinderTarget");
+    std::fs::create_dir_all(&folder).expect("target folder");
+    let fake = Arc::new(FakePasteboard::new());
+    fake.set_frontmost_bundle_id(Some(String::from("com.apple.finder")));
+    fake.set_finder_folder(Some(folder.clone()));
+    let mut agent = agent(&fixture, &fake);
+
+    let outcome = tick_until_200(&mut agent).await;
+    assert_eq!(outcome.lp_status, "200");
+    assert_eq!(
+        std::fs::read(folder.join(name)).expect("delivered into the Finder folder"),
+        bytes,
+        "the drop lands in the front Finder window's folder, byte-identical"
+    );
+    assert!(
+        fake.probe().expect("probe").file_paths().is_empty(),
+        "pasteboard cleared so the host's follow-up Cmd+V cannot duplicate the delivery"
+    );
+    let staging = fixture_home(&fixture).join("ReimsClipboard-1").join(name);
+    assert!(!staging.exists(), "staging original moved, not left behind");
+    assert_eq!(agent.counter_sum("typed_files_applied"), 1);
+    assert_eq!(
+        std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
+            .expect("host_last_id"),
+        "1",
+        "delivery acked like a pasteboard apply"
+    );
+}
+
+#[tokio::test]
+async fn h2g_files_deliver_to_desktop_when_finder_has_no_window() {
+    let fixture = fixture().await;
+    let bytes = docx_fixture_bytes();
+    let name = "desktop-drop.docx";
+    host_post_files(&fixture, &[(name, &bytes)]).await;
+
+    // The snippet's zero-window answer is the Desktop folder itself.
+    let desktop = fixture_home(&fixture).join("Desktop");
+    std::fs::create_dir_all(&desktop).expect("desktop dir");
+    let fake = Arc::new(FakePasteboard::new());
+    fake.set_frontmost_bundle_id(Some(String::from("com.apple.finder")));
+    fake.set_finder_folder(Some(desktop.clone()));
+    let mut agent = agent(&fixture, &fake);
+
+    let outcome = tick_until_200(&mut agent).await;
+    assert_eq!(outcome.lp_status, "200");
+    assert_eq!(
+        std::fs::read(desktop.join(name)).expect("delivered onto the Desktop"),
+        bytes
+    );
+    assert!(
+        fake.probe().expect("probe").file_paths().is_empty(),
+        "no staging references left for a Cmd+V to paste"
+    );
+    assert_eq!(agent.counter_sum("typed_files_applied"), 1);
+}
+
+#[tokio::test]
+async fn h2g_docx_to_textedit_keeps_the_pasteboard_delivery() {
+    let fixture = fixture().await;
+    let bytes = docx_fixture_bytes();
+    let name = "отчёт (1).docx";
+    host_post_files(&fixture, &[(name, &bytes)]).await;
+
+    // A resolvable Finder folder must be ignored when Finder is not
+    // frontmost: TextEdit receives the pasteboard file references
+    // exactly as before.
+    let folder = fixture_home(&fixture).join("FinderTarget");
+    std::fs::create_dir_all(&folder).expect("target folder");
+    let fake = Arc::new(FakePasteboard::new());
+    fake.set_frontmost_bundle_id(Some(String::from("com.apple.TextEdit")));
+    fake.set_finder_folder(Some(folder.clone()));
+    let mut agent = agent(&fixture, &fake);
+
+    let outcome = tick_until_200(&mut agent).await;
+    assert_eq!(outcome.lp_status, "200");
+    let staged = fixture_home(&fixture).join("ReimsClipboard-1").join(name);
+    assert_eq!(
+        std::fs::read(&staged).expect("staged download"),
+        bytes,
+        "binary docx bytes survive the base64 + download round trip"
+    );
+    assert_eq!(
+        fake.probe().expect("probe").file_paths(),
+        [staged.to_string_lossy().into_owned()],
+        "non-Finder frontmost keeps the pasteboard delivery"
+    );
+    assert_eq!(
+        std::fs::read_dir(&folder).expect("folder").count(),
+        0,
+        "nothing was copied into the Finder folder behind TextEdit's back"
+    );
+    assert_eq!(agent.counter_sum("typed_files_applied"), 1);
+}
+
+#[tokio::test]
+async fn g2h_docx_with_spaces_cyrillic_and_parens_uploads_byte_identical() {
+    let fixture = fixture().await;
+    let scratch = fixture_home(&fixture).join("guest-docs");
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let bytes = docx_fixture_bytes();
+    let file = scratch.join("мой отчёт (final).docx");
+    std::fs::write(&file, &bytes).expect("docx fixture");
+
+    let fake = Arc::new(FakePasteboard::new());
+    let mut agent = agent(&fixture, &fake);
+    fake.user_copy_files_filenames(&[file.to_string_lossy().into_owned()]);
+
+    let outcome = agent.tick().await;
+    assert!(outcome.clip_has_files);
+    assert_eq!(agent.counter_sum("guest_files_uploaded"), 1);
+    assert_eq!(agent.counter_sum("guest_files_failed"), 0);
+
+    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
+    let meta = client.fetch_meta().await.expect("bridge meta");
+    assert_eq!(meta.kind, "files");
+    assert_eq!(
+        meta.files,
+        vec![reims_guest_agent::FileMetaWire {
+            name: String::from("clip-1-мой отчёт (final).docx"),
+            size: u64::try_from(bytes.len()).expect("size"),
+        }],
+        "the portal-prefixed docx name registers as one files payload"
+    );
+    let downloaded = client
+        .download_clipboard_file(meta.id, &meta.files[0].name, meta.files[0].size)
+        .await
+        .expect("host-side download");
+    assert_eq!(downloaded, bytes, "docx bytes round-trip guest-to-host");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn g2h_unreadable_docx_fails_visibly_and_never_registers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture().await;
+    let scratch = fixture_home(&fixture).join("guest-docs");
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let file = scratch.join("locked.docx");
+    std::fs::write(&file, docx_fixture_bytes()).expect("docx fixture");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
+        .expect("lock the source");
+
+    let fake = Arc::new(FakePasteboard::new());
+    let mut agent = agent(&fixture, &fake);
+    fake.user_copy_files_filenames(&[file.to_string_lossy().into_owned()]);
+
+    let outcome = agent.tick().await;
+    assert!(outcome.clip_has_files);
+    assert_eq!(agent.counter_sum("guest_files_failed"), 1);
+    assert_eq!(agent.counter_sum("guest_files_uploaded"), 0);
+    assert_eq!(
+        bridge_stats(&fixture).await["g2h_files"],
+        0,
+        "an unreadable source never becomes a payload"
+    );
+    let events = event_lines(&fixture.state_dir);
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|event| event["error"] == "upload-failed")
+        .collect();
+    assert_eq!(failures.len(), 1, "one visible failure: {events:?}");
+    assert_eq!(failures[0]["name"], "locked.docx");
+    assert_eq!(failures[0]["result"], "failed");
+
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+        .expect("unlock for cleanup");
 }
 
 #[tokio::test]

@@ -433,6 +433,13 @@ fn process_spawning_stays_in_known_modules() {
         // kept as a standalone .applescript under the osacompile
         // gate). Split out of agent.rs for the 2800-line cap.
         "crates/guest-agent/src/agent/staged.rs",
+        // The macOS pasteboard backend owns the one Finder-scripting
+        // spawn: the bounded `osascript -` front-window-folder probe
+        // behind the trait's `finder_frontmost_folder` (the stock
+        // keystroke snippet's sibling, kept as a standalone
+        // .applescript under the same osacompile gate). AppKit has no
+        // public API for another app's window folders.
+        "crates/guest-agent/src/macos.rs",
         // The share module owns the mount machine's spawns (the
         // `mount_webdav` fd-3 credential attempt; listing/probe/
         // unmount go through agent.rs's bounded runner). Split

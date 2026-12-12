@@ -212,6 +212,34 @@ pub struct FrontmostApp {
     pub pid: i64,
 }
 
+/// True when `bundle_id` names Finder (the bundle id `NSWorkspace`
+/// reports for Finder is `com.apple.finder`; the comparison is
+/// case-insensitive so a fixture spelling drift cannot silently
+/// disable Finder-targeted delivery).
+#[must_use]
+pub fn is_finder_bundle_id(bundle_id: &str) -> bool {
+    bundle_id.eq_ignore_ascii_case("com.apple.finder")
+}
+
+/// Parses one `finder-frontmost-folder.applescript` run's stdout into
+/// the resolved folder: the snippet prints exactly one POSIX path
+/// (the front Finder window's folder, or the Desktop when Finder has
+/// no window). Anything else — empty output, an AppleScript error
+/// string, a relative path, extra lines — reads as unresolved
+/// (`None`), and the caller falls back to the pasteboard path.
+#[must_use]
+pub fn finder_folder_from_script_output(text: &str) -> Option<PathBuf> {
+    let path = text.trim();
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path.contains('\n')
+        || path.chars().any(|ch| ch.is_control() && ch != '\t')
+    {
+        return None;
+    }
+    Some(PathBuf::from(path))
+}
+
 /// True for promised (lazy) flavours bound to a live owner process:
 /// the shell snapshot skips `com.apple.pasteboard.promised-*` types
 /// and `NSPromiseContentsPboardType` because a one-shot capture
@@ -353,6 +381,26 @@ pub trait Pasteboard {
             pid: 0,
         }))
     }
+
+    /// The folder a Finder-targeted files delivery should land in:
+    /// the folder of Finder's front window, or the Desktop folder
+    /// when Finder is frontmost with no window (the drop landed on
+    /// the desktop itself). `None` when the frontmost application
+    /// is not Finder ([`is_finder_bundle_id`] on
+    /// [`Pasteboard::frontmost_bundle_id`]) or the folder cannot be
+    /// resolved — the caller then keeps the pasteboard delivery.
+    /// The default serves backends with no Finder scripting surface
+    /// (the fake off its fixture, every non-macOS build); the macOS
+    /// backend resolves it via the bounded AppleScript snippet in
+    /// `finder-frontmost-folder.applescript`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PasteboardError`] when the backend itself fails; an
+    /// unresolved folder is `None`, never an error.
+    fn finder_frontmost_folder(&self) -> Result<Option<PathBuf>, PasteboardError> {
+        Ok(None)
+    }
 }
 
 /// The pasteboard of the platform this binary runs on: the real
@@ -384,6 +432,10 @@ struct FakeInner {
     /// Failure-injection toggles for the staged-paste machine tests.
     snapshot_fails: bool,
     restore_fails: bool,
+    /// The Finder front-window folder fixture (the fake's answer to
+    /// [`Pasteboard::finder_frontmost_folder`], normally paired with
+    /// a `com.apple.finder` frontmost fixture).
+    finder_folder: Option<PathBuf>,
 }
 
 /// The fake's file-path flavour encoding: newline-joined paths, the
@@ -560,6 +612,14 @@ impl FakePasteboard {
         self.lock().frontmost = frontmost;
     }
 
+    /// Sets the Finder front-window folder fixture the fake resolves
+    /// (`None` reads as unresolvable, the snippet-failure case). A
+    /// real desktop drop is fixtured with the Desktop path itself,
+    /// exactly what the macOS snippet prints for a windowless Finder.
+    pub fn set_finder_folder(&self, folder: Option<PathBuf>) {
+        self.lock().finder_folder = folder;
+    }
+
     /// Arms (or clears) snapshot failure injection: while armed,
     /// [`Pasteboard::snapshot_flavors`] refuses without touching the
     /// contents, like a stage that dies before the clear.
@@ -726,6 +786,10 @@ impl Pasteboard for FakePasteboard {
 
     fn frontmost(&self) -> Result<Option<FrontmostApp>, PasteboardError> {
         Ok(self.lock().frontmost.clone())
+    }
+
+    fn finder_frontmost_folder(&self) -> Result<Option<PathBuf>, PasteboardError> {
+        Ok(self.lock().finder_folder.clone())
     }
 }
 
@@ -1026,6 +1090,42 @@ mod tests {
         assert_eq!(app.pid, 4321);
         fake.set_frontmost_bundle_id(None);
         assert_eq!(fake.frontmost().expect("frontmost"), None);
+    }
+
+    #[test]
+    fn finder_bundle_id_matching_and_folder_output_parsing() {
+        assert!(is_finder_bundle_id("com.apple.finder"));
+        assert!(is_finder_bundle_id("com.apple.Finder"));
+        assert!(!is_finder_bundle_id("com.apple.TextEdit"));
+        assert!(!is_finder_bundle_id(""));
+
+        // The snippet prints one POSIX path plus the osascript newline.
+        assert_eq!(
+            finder_folder_from_script_output("/Users/me/My Folder\n"),
+            Some(PathBuf::from("/Users/me/My Folder"))
+        );
+        assert_eq!(
+            finder_folder_from_script_output("/Users/me/отчёт\r\n"),
+            Some(PathBuf::from("/Users/me/отчёт"))
+        );
+        // Error strings, relative paths and multi-line output are
+        // unresolved, never a folder to copy into.
+        for bad in ["", "\n", "missing value", "relative/path\n", "/a\n/b"] {
+            assert_eq!(finder_folder_from_script_output(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn fake_finder_folder_fixture_round_trips() {
+        let fake = FakePasteboard::new();
+        assert_eq!(fake.finder_frontmost_folder().expect("folder"), None);
+        fake.set_finder_folder(Some(PathBuf::from("/Users/me/Desktop")));
+        assert_eq!(
+            fake.finder_frontmost_folder().expect("folder"),
+            Some(PathBuf::from("/Users/me/Desktop"))
+        );
+        fake.set_finder_folder(None);
+        assert_eq!(fake.finder_frontmost_folder().expect("folder"), None);
     }
 
     #[test]

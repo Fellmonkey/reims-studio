@@ -45,8 +45,16 @@ use tokio::sync::Mutex;
 /// clipboard files payload, so a file that fits the clipboard cap can
 /// always travel through the portal (previously the portal stopped at
 /// 64 MiB while clipboard files allowed 128 MiB, silently stranding
-/// files in between).
-pub const MAX_BODY_BYTES: usize = MAX_CLIPBOARD_FILES_BYTES;
+/// files in between). The cap is sized for the *encoded* clipboard
+/// files body, not the decoded one: a full-cap files payload posts as
+/// base64 JSON (`ceil(N/3)*4` chars, plus per-entry JSON overhead), so
+/// capping the buffered body at the decoded cap rejected every payload
+/// over ~3/4 of it at the read gate with a 413 before the handler's own
+/// decoded-size checks ever ran — the launcher's capture legitimately
+/// posts up to the full decoded cap. The 8 MiB slack covers the JSON
+/// envelope and entry names; the handlers' decoded caps stay
+/// authoritative.
+pub const MAX_BODY_BYTES: usize = MAX_CLIPBOARD_FILES_BYTES.div_ceil(3) * 4 + 8 * 1024 * 1024;
 /// Maximum kept length of the guest agent's network report, in characters.
 pub const MAX_NETWORK_REPORT_CHARS: usize = 8192;
 /// Maximum clipboard text payload, in bytes. Larger text is rejected with

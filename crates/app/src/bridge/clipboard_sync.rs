@@ -396,7 +396,13 @@ pub(crate) fn post_typed_clipboard(
         ),
         HostTypedCapture::Unchanged(_) => return Ok(String::new()),
     };
-    let agent = crate::http::loopback_agent(std::time::Duration::from_secs(10));
+    // The body can legitimately reach the bridge's encoded cap
+    // (~171 MiB of base64 for a full-cap files payload), so the post
+    // gets the long-transfer budget instead of the 10 s probe budget:
+    // a global timeout mid-body would strand payloads the bridge is
+    // explicitly sized to accept. The capture contour stays pending
+    // meanwhile, so no second post spawns over it.
+    let agent = crate::http::loopback_agent(std::time::Duration::from_secs(120));
     let url = format!("http://127.0.0.1:{port}/clipboard.json");
     agent
         .post(&url)
