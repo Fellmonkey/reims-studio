@@ -1,4 +1,3 @@
-use framework "AppKit"
 on run
     set winCount to 0
     tell application "Finder"

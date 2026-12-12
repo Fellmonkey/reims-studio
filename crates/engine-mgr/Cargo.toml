@@ -1,6 +1,6 @@
 [package]
 name = "reims-engine-mgr"
-version = "0.5.1"
+version = "0.5.2"
 description = "Engine release selection, SHA256 verification and safe archive unpacking for Reims Studio"
 edition.workspace = true
 rust-version.workspace = true

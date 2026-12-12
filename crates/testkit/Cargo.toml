@@ -1,6 +1,6 @@
 [package]
 name = "reims-testkit"
-version = "0.5.1"
+version = "0.5.2"
 description = "Dev-only fixtures, builders and temporary roots shared by Reims Studio tests"
 edition.workspace = true
 rust-version.workspace = true

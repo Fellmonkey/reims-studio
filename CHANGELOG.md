@@ -20,6 +20,12 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+## [0.5.2] - 2026-12-12
+
+### Highlights
+
+**This version makes host drag & drop land in the actual Finder folder, turns the guest overlay panel into a full transfer journal (icons, metadata, destinations, Drag/Copy/Typing method chips), keeps original file names across transfers, and persists the host-drop token so launcher restarts no longer break drops — while the engine version gate (`min_launcher_version = "0.6.0"`) stays in place until the 0.6.0 launcher.**
+
 - Host-drop delivery now targets the real destination: files dropped
   while Finder is frontmost land directly in its front window folder
   (or on the Desktop when no Finder window is open); other apps keep
@@ -40,6 +46,9 @@ All notable changes to Reims Studio are recorded here. The format follows
   need one VM restart). Large documents (e.g. multi-MB `.docx`) no
   longer die at the bridge body cap, and guest uploads retry transient
   failures instead of failing on the first attempt.
+- The README feature list is now a four-picture overview (how it works,
+  the VM lifecycle, desktop integration, portability); two stale
+  contract comments were corrected along the way.
 
 ## [0.5.1] - 2026-12-11
 

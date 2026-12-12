@@ -1,6 +1,6 @@
 [package]
 name = "reims-guest-agent"
-version = "0.5.1"
+version = "0.5.2"
 description = "Rust guest agent for macOS guests: pasteboard boundary and host/guest clipboard exchange"
 edition.workspace = true
 rust-version.workspace = true

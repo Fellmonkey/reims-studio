@@ -1,6 +1,6 @@
 [package]
 name = "reims-studio"
-version = "0.5.1"
+version = "0.5.2"
 description = "Portable launcher GUI for Reims Studio"
 edition.workspace = true
 rust-version.workspace = true
