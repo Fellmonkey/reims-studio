@@ -11,6 +11,17 @@ name: Build wingeom
 
 on:
   workflow_dispatch:
+  # Callable from release-app.yml: the release workflow stages the
+  # artifact under its release asset name (wingeom-macos-x64) from these
+  # outputs instead of hardcoding the artifact/file names.
+  workflow_call:
+    outputs:
+      artifact_name:
+        description: Name of the uploaded workflow artifact.
+        value: ${{ jobs.build.outputs.artifact_name }}
+      artifact_path:
+        description: Binary inside the artifact, staged by the caller.
+        value: ${{ jobs.build.outputs.artifact_path }}
   push:
     paths:
       - guest-agent/wingeom.swift
@@ -24,6 +35,9 @@ jobs:
     name: Build wingeom (x86_64)
     runs-on: macos-latest
     timeout-minutes: 15
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.name }}
+      artifact_path: ${{ steps.artifact.outputs.path }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -36,8 +50,18 @@ jobs:
           codesign --force --sign - wingeom
           file wingeom
 
+      # Single source for the artifact coordinates: the upload below and
+      # the workflow_call outputs both read this step, so a caller stages
+      # exactly what was uploaded.
+      - name: Declare artifact coordinates
+        id: artifact
+        shell: bash
+        run: |
+          printf 'name=wingeom-x86_64\n' >> "$GITHUB_OUTPUT"
+          printf 'path=wingeom\n' >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: wingeom-x86_64
-          path: wingeom
+          name: ${{ steps.artifact.outputs.name }}
+          path: ${{ steps.artifact.outputs.path }}
           if-no-files-found: error

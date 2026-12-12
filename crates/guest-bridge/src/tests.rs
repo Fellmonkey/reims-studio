@@ -225,7 +225,11 @@ async fn network_report_round_trips_and_needs_the_token() {
     assert!(response.contains("200 OK"), "{response}");
     assert!(response.ends_with("\r\n\r\n"), "{response:?}");
 
-    let report = b"en0=10.0.2.15\ngateway=10.0.2.2\n";
+    // The report is opaque name=value text: keys the bridge does not know
+    // (the agent's own agent_impl/agent_version identity, and any future
+    // key a newer agent may add) must round-trip verbatim.
+    let report =
+        b"en0=10.0.2.15\ngateway=10.0.2.2\nagent_impl=sh\nagent_version=2026.12.12\nfuture_key=whatever\n";
     let mut post = format!(
         "POST /network HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\
          Content-Length: {}\r\n\r\n",
@@ -244,7 +248,9 @@ async fn network_report_round_trips_and_needs_the_token() {
     )
     .await;
     assert!(
-        response.ends_with("en0=10.0.2.15\ngateway=10.0.2.2\n"),
+        response.ends_with(
+            "en0=10.0.2.15\ngateway=10.0.2.2\nagent_impl=sh\nagent_version=2026.12.12\nfuture_key=whatever\n"
+        ),
         "{response:?}"
     );
 

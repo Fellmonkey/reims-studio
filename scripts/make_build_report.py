@@ -21,8 +21,9 @@ toolchain strings.
   merged checksums cover the shipped files, and merges the per-leg fragments
   (``--kind leg-fragment``, one per OS build leg: smoke result only). The
   report itself is a CI artifact (workflow artifact + run summary), not a
-  release asset: the release page carries only the two platform files and
-  ``SHA256SUMS``, which are what the build-provenance attestation signs.
+  release asset: the release page carries the platform files, the guest
+  helpers and ``SHA256SUMS``, which are what the build-provenance
+  attestation signs.
   Verify a downloaded release with ``sha256sum -c SHA256SUMS`` and
   ``gh attestation verify``.
 

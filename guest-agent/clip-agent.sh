@@ -53,6 +53,13 @@ port="${REIMS_BRIDGE_PORT:-8080}"
 max_bytes="${REIMS_CLIPBOARD_MAX_BYTES:-1048576}"
 host="${REIMS_BRIDGE_HOST:-REPLACE_WITH_SLIRP_GATEWAY}"
 url="http://${host}:${port}"
+# Agent identity stamped into every /network report (see report_network):
+# the bridge stores the report verbatim and the launcher only displays it,
+# so these keys ride along for observability across the planned sh -> Rust
+# migration (the Rust agent will send agent_impl=rust with the same keys).
+# Bump agent_version (YYYY.MM.DD) whenever this script changes.
+agent_impl="sh"
+agent_version="2026.12.12"
 # Shared folders live behind canonical symlinks: ~/ReimsShare (and
 # ~/ReimsShare-<id>) point either at a kernel WebDAV mount node (live) or
 # at a plain HTTP-sync directory (fallback). The mount presents the bridge
@@ -732,6 +739,13 @@ report_network() (
   iface=""
   addr=""
   gateway=""
+  # Agent identity first and unconditionally (unlike the counters below,
+  # which are suppressed while zero): every report names the implementation
+  # and revision that produced it.
+  report="${report}agent_impl=${agent_impl}
+"
+  report="${report}agent_version=${agent_version}
+"
   for iface in en0 en1 en2; do
     addr="$(ipconfig getifaddr "$iface" 2>/dev/null || true)"
     if [ -n "$addr" ]; then

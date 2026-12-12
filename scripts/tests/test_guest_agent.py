@@ -653,6 +653,31 @@ class GuestAgentScriptTests(unittest.TestCase):
         self.assertIn('report_last_error="none"', report_seg)
         self.assertIn("tr -dc 'a-z0-9-'", report_seg)
 
+    def test_network_report_carries_agent_identity(self) -> None:
+        # The sh agent stamps its implementation and revision into every
+        # /network report (agent_impl=sh, agent_version=<YYYY.MM.DD>): the
+        # bridge stores the report verbatim and the launcher only displays
+        # it, so the keys ride along for observability across the planned
+        # sh -> Rust migration (the Rust agent will send agent_impl=rust
+        # with the same keys). Both lines are unconditional, unlike the
+        # zero-suppressed counters below them.
+        self.assertRegex(self.text, r'(?m)^agent_impl="sh"$')
+        self.assertRegex(
+            self.text, r'(?m)^agent_version="\d{4}\.\d{2}\.\d{2}"$'
+        )
+        report_at = self.text.index("report_network() (")
+        report_seg = self.text[
+            report_at : self.text.index("# --- Outcome counters", report_at)
+        ]
+        self.assertIn("agent_impl=${agent_impl}", report_seg)
+        self.assertIn("agent_version=${agent_version}", report_seg)
+        # Emitted before the counter loop, so the identity lines are not
+        # gated on any counter being non-zero.
+        self.assertLess(
+            report_seg.index("agent_impl=${agent_impl}"),
+            report_seg.index("for counter_name in"),
+        )
+
     def test_files_apply_prunes_old_clipboard_dirs(self) -> None:
         apply = function_body(self.text, "apply_typed_from_host")
         prune = function_body(self.text, "prune_old_clipboard_dirs")
