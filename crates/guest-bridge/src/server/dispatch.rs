@@ -5,10 +5,11 @@ use reims_core::contracts::is_safe_name;
 use super::clipboard_http;
 use super::manifest;
 use crate::dav::{dispatch_dav, is_dav_path};
-use crate::http::{authorized, base64_encode, respond};
+use crate::http::{authorized, base64_encode, header_value, respond};
 use crate::{
     BridgeError, DropEvent, MAX_ACTIVE_WINDOW_BYTES, MAX_HOST_DROP_BYTES, MAX_HOST_DROP_QUEUE,
-    MAX_INPUT_QUEUE, MAX_INPUT_TEXT_BYTES, MAX_NETWORK_REPORT_CHARS, State,
+    MAX_INPUT_QUEUE, MAX_INPUT_TEXT_BYTES, MAX_NETWORK_REPORT_CHARS, PORTAL_UPLOAD_ID_HEADER,
+    State, parse_portal_upload_id, portal_upload_dir,
 };
 
 /// Decodes and validates one `/files/<name>` portal segment: clients
@@ -223,8 +224,22 @@ pub(super) async fn dispatch(
             let Some(name) = portal_name(&path["/files/".len()..]) else {
                 return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
             };
-            tokio::fs::create_dir_all(&state.share_dir).await?;
-            tokio::fs::write(state.share_dir.join(&name), body).await?;
+            // A guest clipboard batch stamps its upload id: stage the
+            // bytes isolated under `.portal-uploads/<id>/` (the batch
+            // registers from there and the dir is removed then), so a
+            // later batch with the same original name cannot overwrite
+            // this batch's portal copy before it registers — and the
+            // flat share root (host-served files, the guest's mounted
+            // folder) never carries clipboard uploads. No/invalid id:
+            // the legacy flat portal storage.
+            let target_dir = header_value(header, PORTAL_UPLOAD_ID_HEADER)
+                .and_then(parse_portal_upload_id)
+                .map_or_else(
+                    || state.share_dir.clone(),
+                    |id| portal_upload_dir(&state.share_dir, id),
+                );
+            tokio::fs::create_dir_all(&target_dir).await?;
+            tokio::fs::write(target_dir.join(&name), body).await?;
             respond(stream, "204 No Content", "text/plain", b"").await
         }
         _ => respond(stream, "404 Not Found", "text/plain", b"not found").await,

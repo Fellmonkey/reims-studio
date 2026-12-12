@@ -8,7 +8,7 @@ use crate::http::{base64_decode_strict, header_value, respond, respond_extra};
 use crate::{
     BridgeError, ClipboardKind, ClipboardPayload, MAX_CLIPBOARD_FILES_BYTES,
     MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, PASTE_REQUEST_TIMEOUT, State,
-    is_valid_clipboard_name,
+    is_valid_clipboard_name, portal_upload_dir,
 };
 
 fn has_png_signature(bytes: &[u8]) -> bool {
@@ -783,12 +783,18 @@ pub(super) async fn handle_clipboard_image_post(
 /// also accepted), reading every named file from the share directory
 /// into a files payload honoring the same caps as the JSON endpoint.
 /// The payload id is always assigned here (monotonic); the request's
-/// `id=` line is parsed for wire compatibility with older agents but
-/// ignored, and the assigned id is returned as the 200 response body
-/// so newer agents can record exactly the id the host will apply (an
-/// older agent ignores the body — 200 with a body is success to it —
-/// and records its own counter instead, at worst re-downloading its
-/// own files once). Request shapes are unchanged.
+/// `id=` line is ignored *for payload-id assignment* (wire
+/// compatibility with older agents) but now keys the portal staging
+/// dir: a name found under `.portal-uploads/<id>/` is read from there
+/// in preference to the flat share root (per file, so older agents
+/// uploading flat still register), and the staging dir is removed
+/// once the payload registers — the bytes live in the payload from
+/// then on, downloadable by payload id via `/clipboard/bytes/...`.
+/// The assigned id is returned as the 200 response body so newer
+/// agents can record exactly the id the host will apply (an older
+/// agent ignores the body — 200 with a body is success to it — and
+/// records its own counter instead, at worst re-downloading its own
+/// files once). Request shapes are unchanged.
 pub(super) async fn handle_clipboard_from_files(
     stream: &mut TcpStream,
     state: &State,
@@ -837,9 +843,12 @@ pub(super) async fn handle_clipboard_from_files(
             names.push(line.to_string());
         }
     }
-    // The requested id (when present) is deliberately not used: see
-    // the handler doc. It was still validated above (> 0, no dup).
-    let _ = requested_id;
+    // The requested id (when present) keys the portal staging dir
+    // (see the handler doc); it was validated above (> 0, no dup).
+    // Names were validated against `is_valid_clipboard_name` below
+    // before any path join, so the staging lookup inherits the same
+    // single-segment guarantee as the flat read.
+    let staging_dir = requested_id.map(|id| portal_upload_dir(&state.share_dir, id));
     if names.is_empty() {
         return respond(stream, "400 Bad Request", "text/plain", b"no files").await;
     }
@@ -854,7 +863,22 @@ pub(super) async fn handle_clipboard_from_files(
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(names.len());
     let mut total: usize = 0;
     for name in &names {
-        let path = state.share_dir.join(name);
+        // Prefer this batch's isolated portal staging copy; fall back
+        // to the flat share root (older agents, directly-seeded share
+        // files). A staging hit is never silently preferred when it
+        // is not a file: its metadata flows through the same checks.
+        let flat_path = state.share_dir.join(name);
+        let path = match &staging_dir {
+            Some(dir) => {
+                let staged = dir.join(name);
+                if tokio::fs::metadata(&staged).await.is_ok() {
+                    staged
+                } else {
+                    flat_path
+                }
+            }
+            None => flat_path,
+        };
         let metadata = match tokio::fs::metadata(&path).await {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -884,6 +908,21 @@ pub(super) async fn handle_clipboard_from_files(
         }
     }
     let assigned_id = state.clipboard.lock().await.set_files(entries);
+    // The payload now owns the bytes in memory (downloadable by id);
+    // the isolated portal staging copy of this batch has served its
+    // purpose. Best-effort: a leftover dir is harmless — the next
+    // batch with the same upload id overwrites its own files and its
+    // registration cleans up again.
+    if let Some(dir) = &staging_dir {
+        let _ = tokio::fs::remove_dir_all(dir).await;
+        // Drop the now-empty staging root too when this was the last
+        // batch in flight (`remove_dir` fails harmlessly while other
+        // batches still stage), so the share root the guest mounts
+        // never accumulates an empty `.portal-uploads/` husk.
+        if let Some(parent) = dir.parent() {
+            let _ = tokio::fs::remove_dir(parent).await;
+        }
+    }
     count_accepted_post(state, host_origin, ClipboardKind::Files).await;
     respond(
         stream,

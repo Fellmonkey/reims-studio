@@ -98,9 +98,8 @@ pub(crate) fn legacy_aspect_lock_env(config: &VmConfig, shape_supported: bool) -
 /// Environment switches a host-drop-capable engine reads at start: the
 /// loopback URL of the launcher bridge's `POST /host-drop` route (the
 /// engine reports files dropped onto its window there, with the
-/// normalized position) and the per-process token that route requires
-/// (see `crate::bridge::host_drop_token` — a separate secret from the
-/// guest bridge token, which the guest never learns).
+/// normalized position) and the persistent per-VM token that route
+/// requires (see `crate::bridge::host_drop_token`; the guest never learns it).
 pub(crate) const HOST_DROP_URL_ENV: &str = "REIMS_HOST_DROP_URL";
 pub(crate) const HOST_DROP_TOKEN_ENV: &str = "REIMS_HOST_DROP_TOKEN";
 
@@ -470,7 +469,11 @@ impl CtlClient {
                     crate::bridge_port_in(&self.root)
                 ),
             );
-            command.env(HOST_DROP_TOKEN_ENV, crate::host_drop_token());
+            // Same persisted token file `start_bridge` installs.
+            command.env(
+                HOST_DROP_TOKEN_ENV,
+                crate::host_drop_token(&self.root.join("vms").join(name)),
+            );
         }
         let output = command
             .output()

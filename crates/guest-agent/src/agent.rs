@@ -47,8 +47,8 @@ pub use supervision::ShutdownHandle;
 
 use crate::Pasteboard;
 use crate::bridge::{
-    BridgeClient, ClipboardMetaWire, ExchangeError, PolicyHeader, TransferOutcome,
-    is_safe_download_name, percent_encode_segment,
+    BridgeClient, ClipboardMetaWire, ExchangeError, PORTAL_UPLOAD_ID_HEADER, PolicyHeader,
+    TransferOutcome, is_safe_download_name, macos_copy_name, percent_encode_segment,
 };
 
 /// Default legacy-text size cap in bytes (the shell agent's
@@ -180,12 +180,12 @@ fn is_reims_staged_path(home: &Path, path: &str) -> bool {
         .is_some_and(|rest| rest.contains('/'))
 }
 
-/// True when `base` may register under upload `prefix` — the shell
-/// `guest_clip_name_ok` mirror: non-empty, not `.`/`..`, no edge
-/// space, no trailing dot, prefix+basename within 255 bytes, and no
+/// True when `base` may upload/register under its original basename —
+/// the shell `guest_clip_name_ok` mirror: non-empty, not `.`/`..`, no
+/// edge space, no trailing dot, within 255 bytes, and no
 /// separator/reserved/control characters (the perl class
 /// `[/\\:*?"<>|\x00-\x1f\x7f]`). Unicode and internal spaces pass.
-fn guest_clip_name_ok(base: &str, prefix: &str) -> bool {
+fn guest_clip_name_ok(base: &str) -> bool {
     if base.is_empty()
         || base == "."
         || base == ".."
@@ -195,7 +195,7 @@ fn guest_clip_name_ok(base: &str, prefix: &str) -> bool {
     {
         return false;
     }
-    if prefix.len() + base.len() > 255 {
+    if base.len() > 255 {
         return false;
     }
     !base.chars().any(|character| {
@@ -1044,7 +1044,10 @@ impl Agent {
         }
         let guest_counter = read_number_file(&self.state_path("clipboard-guest-counter"), 0);
         let guest_counter_next = guest_counter.saturating_add(1);
-        let prefix = format!("clip-{guest_counter_next}-");
+        // The batch counter rides the portal uploads as the upload id
+        // (bridge-side staging isolation) and the registration's `id=`
+        // line; it never enters the file names themselves, which stay
+        // the original basenames.
         // Pass 2: classify. Permanent per-file problems (folder,
         // missing, unregistrable name) are refused visibly for just
         // that file; the rest of the batch still uploads.
@@ -1068,15 +1071,18 @@ impl Agent {
                 }
                 WorkStatus::Ok => {}
             }
-            if !guest_clip_name_ok(&base, &prefix) {
+            if !guest_clip_name_ok(&base) {
                 self.guest_note_reject(&base, entry.size, "bad-name");
                 continue;
             }
-            let mut upload_name = format!("{prefix}{base}");
-            let mut suffix: u64 = 2;
+            // Original basename; an intra-batch collision (the same
+            // name copied from different folders) takes the macOS
+            // ` copy` / ` copy 2` names instead.
+            let mut upload_name = macos_copy_name(&base, 0);
+            let mut counter = 0u32;
             while used_names.contains(&upload_name) {
-                upload_name = format!("{prefix}{base}-{suffix}");
-                suffix = suffix.saturating_add(1);
+                counter = counter.saturating_add(1);
+                upload_name = macos_copy_name(&base, counter);
             }
             if upload_name.len() > 255 {
                 self.guest_note_reject(&base, entry.size, "bad-name");
@@ -1116,6 +1122,7 @@ impl Agent {
             HOST_CLIPBOARD_DEST,
         );
         let upload_count = uploads.len();
+        let upload_id_text = guest_counter_next.to_string();
         for (index, entry) in uploads.iter().enumerate() {
             self.overlay_transfer_set(
                 "g2h",
@@ -1147,10 +1154,16 @@ impl Agent {
             // A permanent 4xx answer (bad name, oversize body)
             // never becomes right by retrying and fails at once.
             let mut result = client
-                .post_file_streaming(&portal_path, &src, max_time, |_sent| {
-                    self.overlay_write_state();
-                    self.overlay_take_cancel()
-                })
+                .post_file_streaming_with_headers(
+                    &portal_path,
+                    &src,
+                    max_time,
+                    &[(PORTAL_UPLOAD_ID_HEADER, upload_id_text.as_str())],
+                    |_sent| {
+                        self.overlay_write_state();
+                        self.overlay_take_cancel()
+                    },
+                )
                 .await;
             for attempt in 1..3_u64 {
                 let transient = match &result {
@@ -1163,10 +1176,16 @@ impl Agent {
                 }
                 tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
                 result = client
-                    .post_file_streaming(&portal_path, &src, max_time, |_sent| {
-                        self.overlay_write_state();
-                        self.overlay_take_cancel()
-                    })
+                    .post_file_streaming_with_headers(
+                        &portal_path,
+                        &src,
+                        max_time,
+                        &[(PORTAL_UPLOAD_ID_HEADER, upload_id_text.as_str())],
+                        |_sent| {
+                            self.overlay_write_state();
+                            self.overlay_take_cancel()
+                        },
+                    )
                     .await;
             }
             match result {
@@ -2534,22 +2553,22 @@ mod tests {
 
     #[test]
     fn guest_clip_name_ok_mirrors_the_shell_validator() {
-        assert!(guest_clip_name_ok("отчёт (1).pdf", "clip-1-"));
-        assert!(guest_clip_name_ok("a+b#c[d].txt", "clip-12-"));
+        assert!(guest_clip_name_ok("отчёт (1).pdf"));
+        assert!(guest_clip_name_ok("a+b#c[d].txt"));
         for bad in ["", ".", "..", " lead.txt", "trail.txt ", "trail."] {
-            assert!(!guest_clip_name_ok(bad, "clip-1-"), "reject {bad:?}");
+            assert!(!guest_clip_name_ok(bad), "reject {bad:?}");
         }
         for bad_char in [
             '/', '\\', ':', '*', '?', '"', '<', '>', '|', '\t', '\u{1f}', '\u{7f}',
         ] {
             let name = format!("a{bad_char}b.txt");
-            assert!(!guest_clip_name_ok(&name, "clip-1-"), "reject {name:?}");
+            assert!(!guest_clip_name_ok(&name), "reject {name:?}");
         }
-        // prefix + basename byte length over the 255 portal cap.
-        let long_base = "a".repeat(250);
-        assert!(!guest_clip_name_ok(&long_base, "clip-123-"));
-        let fits = "a".repeat(243);
-        assert!(guest_clip_name_ok(&fits, "clip-123-"));
+        // The basename itself against the 255 portal cap (no prefix
+        // rides it any more, so the full 255 bytes are usable).
+        assert!(!guest_clip_name_ok(&"a".repeat(256)));
+        assert!(guest_clip_name_ok(&"a".repeat(255)));
+        assert!(guest_clip_name_ok(&"a".repeat(250)));
     }
 
     #[test]

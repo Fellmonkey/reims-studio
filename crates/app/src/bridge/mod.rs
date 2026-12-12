@@ -35,25 +35,78 @@ use drop_files::{
 use crate::{Message, Studio};
 use iced::Task;
 
-/// The per-process host-drop token: 32 random bytes as 64 lowercase hex
-/// characters, minted once (first call) and stable for the process
-/// lifetime. Both halves of the host-drop handshake read this one
+/// File name of the persistent host-drop token inside a VM's launcher
+/// folder (`vms/<name>/`), beside `bridge.token`.
+pub(crate) const HOST_DROP_TOKEN_FILE: &str = "host-drop.token";
+
+/// Path of a VM's host-drop token file: `host-drop.token` in the
+/// launcher VM folder — the same folder that holds `bridge.token`,
+/// NOT the `reims-ctl/vms/<name>` copy (see `bridge_credentials` in
+/// `actions::update::bridge` for why the distinction matters).
+pub(crate) fn host_drop_token_file(vm_dir: &std::path::Path) -> std::path::PathBuf {
+    vm_dir.join(HOST_DROP_TOKEN_FILE)
+}
+
+/// The file content as a token, when it is one: exactly 64 hex
+/// characters after trimming (surrounding whitespace and hex case are
+/// normalized away). Anything else — empty, truncated, garbage — is
+/// not a token and the caller regenerates it.
+fn valid_host_drop_token(text: &str) -> Option<String> {
+    let token = text.trim();
+    (token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| token.to_ascii_lowercase())
+}
+
+/// A fresh host-drop token: 32 random bytes as 64 lowercase hex
+/// characters.
+fn generate_host_drop_token() -> String {
+    let bytes: [u8; 32] = rand::random();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// The persistent host-drop token for the VM in `vm_dir`: load-or-create
+/// from [`host_drop_token_file`], so the value survives a GUI restart
+/// and an engine started by an earlier launcher process keeps matching
+/// the bridge instead of being answered 401 forever. A missing, empty,
+/// or garbage file is regenerated exactly once and rewritten
+/// atomically (temp + rename via [`crate::fsutil::write_atomic`],
+/// like the other launcher-owned state files); a valid file is only
+/// ever read. Both halves of the host-drop handshake read this one
 /// value — [`start_bridge`] installs it on the bridge config and the
 /// `reims-ctl start` env in `actions::ctl` hands the same secret to
 /// the engine — so the two sides agree without threading the secret
 /// through job structs. It is a separate secret from the guest bridge
 /// token: the guest agent must never learn it, and the engine (which
 /// receives it via env) is the only other holder.
-pub(crate) fn host_drop_token() -> &'static str {
-    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    TOKEN.get_or_init(|| {
-        let bytes: [u8; 32] = rand::random();
-        let mut hex = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            hex.push_str(&format!("{byte:02x}"));
-        }
-        hex
-    })
+///
+/// Persistence is best-effort: if the folder cannot be created or the
+/// file cannot be written, the freshly minted token is still returned
+/// (the bridge and the start env each call separately, so they agree
+/// only when the file could be written — an unwritable VM folder has
+/// bigger problems than host-drop).
+pub(crate) fn host_drop_token(vm_dir: &std::path::Path) -> String {
+    let path = host_drop_token_file(vm_dir);
+    if let Ok(text) = std::fs::read_to_string(&path)
+        && let Some(token) = valid_host_drop_token(&text)
+    {
+        return token;
+    }
+    let token = generate_host_drop_token();
+    let _ = std::fs::create_dir_all(vm_dir);
+    let _ = crate::fsutil::write_atomic(&path, token.as_bytes());
+    // The file wins over the value just minted: a concurrent launcher
+    // or CLI process may have published its own token between our read
+    // and our write, and every caller must converge on what is on disk.
+    if let Ok(text) = std::fs::read_to_string(&path)
+        && let Some(existing) = valid_host_drop_token(&text)
+    {
+        return existing;
+    }
+    token
 }
 
 /// Starts the guest bridge inside the launcher process.
@@ -84,11 +137,13 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
         studio.portable_root.join("share"),
     )
     .with_clipboard_policy(crate::current_clipboard_policy(studio))
-    // The engine host-drop route always carries this process's token;
-    // whether the engine is told the URL at all is the start-time env
-    // gate in `actions::ctl` (capability + `drop_to_guest`), so an
-    // untold engine simply never posts.
-    .with_drop_token(Some(host_drop_token().to_owned()));
+    // The engine host-drop route always carries this VM's persistent
+    // token (the same file the start env in `actions::ctl` hands the
+    // engine, so a GUI restart does not strand a running engine on a
+    // stale secret); whether the engine is told the URL at all is the
+    // start-time env gate in `actions::ctl` (capability +
+    // `drop_to_guest`), so an untold engine simply never posts.
+    .with_drop_token(Some(host_drop_token(&vm_dir)));
     // Keep the shared handle: the policy saver retunes the running
     // bridge through it, and a restart installs a fresh handle here
     // (the old one simply stops mattering with the old bridge).
@@ -263,21 +318,101 @@ mod tests {
         new_incoming_files, parse_guest_activity, safe_clipboard_name, typed_fingerprint,
     };
 
-    #[test]
-    fn host_drop_token_is_stable_and_hex() {
-        use super::host_drop_token;
-
-        let first = host_drop_token();
-        // One value per process: the bridge config and the start env
-        // both read it, so it must never change between calls.
-        assert_eq!(first, host_drop_token());
-        assert_eq!(first.len(), 64, "32 bytes as hex");
+    /// Asserts the token shape both bridge config and start env rely
+    /// on: 32 random bytes rendered as 64 lowercase hex characters.
+    fn assert_host_drop_token_shape(token: &str) {
+        assert_eq!(token.len(), 64, "32 bytes as hex: {token}");
         assert!(
-            first
+            token
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "{first} is not lowercase hex"
+            "{token} is not lowercase hex"
         );
+    }
+
+    #[test]
+    fn host_drop_token_reuses_the_persisted_file_across_loads() {
+        use super::{HOST_DROP_TOKEN_FILE, host_drop_token};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let vm_dir = directory.path().join("vms").join("testvm");
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        // A token file left behind by a previous GUI process (trailing
+        // newline included, as an editor would leave it): two
+        // independent loads — the restarted bridge and the start env —
+        // must hand back exactly it, never a fresh secret.
+        let persisted = "0123456789abcdef".repeat(4);
+        std::fs::write(vm_dir.join(HOST_DROP_TOKEN_FILE), format!("{persisted}\n"))
+            .expect("seed token file");
+
+        assert_eq!(host_drop_token(&vm_dir), persisted);
+        assert_eq!(host_drop_token(&vm_dir), persisted);
+        // A valid file is read-only for this mechanism: never rewritten.
+        assert_eq!(
+            std::fs::read_to_string(vm_dir.join(HOST_DROP_TOKEN_FILE)).expect("read back"),
+            format!("{persisted}\n")
+        );
+    }
+
+    #[test]
+    fn host_drop_token_creates_a_missing_file_once_and_reuses_it() {
+        use super::{HOST_DROP_TOKEN_FILE, host_drop_token};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        // The VM folder itself does not exist yet (first bridge start
+        // or first engine start for this VM): load-or-create makes it.
+        let vm_dir = directory.path().join("vms").join("testvm");
+
+        let first = host_drop_token(&vm_dir);
+        assert_host_drop_token_shape(&first);
+        let path = vm_dir.join(HOST_DROP_TOKEN_FILE);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("token file created"),
+            first,
+            "the minted token is the one on disk"
+        );
+        // The next load (a restarted GUI, or the other handshake half)
+        // reuses the file instead of minting again.
+        assert_eq!(host_drop_token(&vm_dir), first);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("token file"),
+            first,
+            "still the same bytes: created once, then only read"
+        );
+    }
+
+    #[test]
+    fn host_drop_token_regenerates_an_empty_or_garbage_file() {
+        use super::{HOST_DROP_TOKEN_FILE, host_drop_token};
+
+        // Empty, whitespace-only, truncated, and outright garbage all
+        // count as "no usable token": each is replaced by a fresh valid
+        // one, persisted, and then reused like any minted token.
+        for (index, garbage) in ["", "  \n", "abc123", "not-a-token!!"].iter().enumerate() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let vm_dir = directory.path().join("vms").join(format!("testvm{index}"));
+            std::fs::create_dir_all(&vm_dir).expect("vm dir");
+            let path = vm_dir.join(HOST_DROP_TOKEN_FILE);
+            std::fs::write(&path, garbage).expect("seed corrupt token file");
+
+            let regenerated = host_drop_token(&vm_dir);
+            assert_host_drop_token_shape(&regenerated);
+            assert_ne!(
+                regenerated,
+                garbage.trim(),
+                "garbage is not kept as a token"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("rewritten token file"),
+                regenerated,
+                "the regenerated token is persisted"
+            );
+            assert_eq!(
+                host_drop_token(&vm_dir),
+                regenerated,
+                "and reused from then on"
+            );
+        }
     }
 
     #[test]
@@ -348,7 +483,7 @@ mod tests {
         );
         assert_eq!(
             safe_clipboard_name("my notes (final).txt", &mut taken),
-            "my notes _final_.txt-2"
+            "my notes _final_ copy.txt"
         );
         assert_eq!(
             safe_clipboard_name("  padded name.txt  ", &mut taken),
@@ -356,7 +491,7 @@ mod tests {
         );
         assert_eq!(safe_clipboard_name("...hidden", &mut taken), "hidden");
         // Trimming the space exposes a leading dot; the loop strips both.
-        assert_eq!(safe_clipboard_name(" .hidden", &mut taken), "hidden-2");
+        assert_eq!(safe_clipboard_name(" .hidden", &mut taken), "hidden copy");
         assert_eq!(safe_clipboard_name("тест.txt", &mut taken), "____.txt");
         assert_eq!(safe_clipboard_name("", &mut taken), "file");
         // A trailing dot would be stripped by Windows path handling and
@@ -369,7 +504,7 @@ mod tests {
         assert_eq!(safe_clipboard_name(&long, &mut taken).len(), 128);
         let deduped = safe_clipboard_name(&long, &mut taken);
         assert_eq!(deduped.len(), 128);
-        assert!(deduped.ends_with("-2"), "{deduped}");
+        assert!(deduped.ends_with(" copy"), "{deduped}");
         assert!(reims_guest_bridge::is_valid_clipboard_name(&deduped));
     }
 
@@ -456,11 +591,11 @@ mod tests {
         std::fs::create_dir_all(two.parent().expect("parent")).expect("dir two");
         std::fs::write(&one, b"123").expect("file one");
         std::fs::write(&two, b"12345").expect("file two");
-        // Same basename twice: the capture de-duplicates with `-2`, and
+        // Same basename twice: the capture de-duplicates macOS-style, and
         // the expected fingerprint must predict exactly that.
         assert_eq!(
             expected_files_fingerprint(&[one.clone(), two.clone()]),
-            "same.txt:3,same.txt-2:5"
+            "same.txt:3,same copy.txt:5"
         );
         // Missing files are skipped, never fingerprinted.
         assert_eq!(expected_files_fingerprint(&[one]), "same.txt:3");
@@ -659,6 +794,60 @@ mod tests {
             .collect();
         bodies.sort();
         assert_eq!(bodies, ["first-drop-body", "second-drop-body"]);
+        // The destination names are the original plus the macOS collision
+        // name — never a timestamp/prefix invention.
+        let mut names: Vec<String> = std::fs::read_dir(&incoming)
+            .expect("incoming")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["report copy.txt", "report.txt"]);
+    }
+
+    #[test]
+    fn host_drop_staging_keeps_original_names_and_macos_collisions() {
+        use super::copy_dropped_file;
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let directory = tempfile::tempdir().expect("temp dir");
+        // One host drop carrying the same basename from two different
+        // folders (the kick_host_drop shape: sequential copies into one
+        // per-drop stage dir).
+        let mut sources = Vec::new();
+        for (label, body) in [("one", "first"), ("two", "second")] {
+            let source = directory.path().join(label).join("drag test.txt");
+            std::fs::create_dir_all(source.parent().expect("parent")).expect("source dir");
+            std::fs::write(&source, body).expect("source file");
+            sources.push(source);
+        }
+        let stage = directory.path().join("share").join(".host-drop").join("1");
+        for source in &sources {
+            copy_dropped_file(source, &stage, &tr).expect("stage drop");
+        }
+        let staged = super::collect_incoming_files(&stage.join("incoming"));
+        // The collect walk lists in sorted order (` copy` sorts before
+        // `.txt`), so assert by name->body mapping, not position.
+        let mut by_name: Vec<(String, String)> = staged
+            .iter()
+            .map(|path| {
+                (
+                    path.file_name()
+                        .expect("name")
+                        .to_string_lossy()
+                        .into_owned(),
+                    std::fs::read_to_string(path).expect("staged body"),
+                )
+            })
+            .collect();
+        by_name.sort();
+        assert_eq!(
+            by_name,
+            [
+                (String::from("drag test copy.txt"), String::from("second")),
+                (String::from("drag test.txt"), String::from("first")),
+            ],
+            "original name keeps the first file, macOS collision name the second: {staged:?}"
+        );
     }
 
     #[test]

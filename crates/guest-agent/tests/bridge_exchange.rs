@@ -351,12 +351,21 @@ async fn guest_to_host_uploads_and_echo_suppression_holds() {
     .await;
     assert_eq!(status_of(&response), 200);
     assert_eq!(body_of(&response), b"spaced-bytes");
-    // And the portal copy is on the share like every guest upload.
-    assert_eq!(
-        tokio::fs::read(fixture.share.join("данные.bin"))
-            .await
-            .expect("portal file"),
-        [9, 8, 7]
+    // The portal copy is NOT on the flat share root: the batch was
+    // staged isolated bridge-side under its upload id and the staging
+    // dir was removed at registration (the payload owns the bytes).
+    assert!(
+        !fixture.share.join("данные.bin").exists(),
+        "no flat portal copy left in the share root"
+    );
+    assert!(
+        !fixture
+            .share
+            .join(".portal-uploads")
+            .join("3")
+            .join("данные.bin")
+            .exists(),
+        "staging dir cleaned at registration"
     );
 
     // Echo suppression holds for the files payload too.
@@ -366,6 +375,81 @@ async fn guest_to_host_uploads_and_echo_suppression_holds() {
         .expect("files echo poll");
     assert_eq!(outcome, None);
     assert_eq!(pasteboard.probe().expect("probe").change_count, cc_before);
+}
+
+#[tokio::test]
+async fn g2h_two_payloads_same_name_do_not_overwrite_each_other() {
+    // Two consecutive guest payloads carry the same original name:
+    // the second batch's portal upload (staged isolated bridge-side)
+    // must not clobber the first payload's bytes before the host
+    // downloads them by payload id, and neither batch ever lands as a
+    // flat portal copy in the share root.
+    let fixture = fixture().await;
+    let guest = client(&fixture);
+    let mut state = GuestExchangeState::default();
+    let scratch = tempfile::tempdir().expect("guest scratch");
+
+    let first = scratch.path().join("a").join("мой отчёт.txt");
+    tokio::fs::create_dir_all(first.parent().expect("parent a"))
+        .await
+        .expect("dir a");
+    tokio::fs::write(&first, b"payload-one")
+        .await
+        .expect("write first");
+    let first_id = upload_guest_files(&guest, &[first], &mut state)
+        .await
+        .expect("upload first");
+    assert_eq!(first_id, 1);
+
+    // Second batch reaches the portal (isolated staging) but has not
+    // registered yet: payload 1 must still download byte-exact.
+    guest
+        .upload_portal_file_with_upload_id("мой отчёт.txt", b"payload-two", Some(77))
+        .await
+        .expect("portal upload second");
+    assert!(
+        !fixture.share.join("мой отчёт.txt").exists(),
+        "no flat portal copy in the share root"
+    );
+    let response = raw_request(
+        fixture.address,
+        &http_request(
+            "GET",
+            "/clipboard/bytes/1/%D0%BC%D0%BE%D0%B9%20%D0%BE%D1%82%D1%87%D1%91%D1%82.txt",
+            b"",
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(status_of(&response), 200);
+    assert_eq!(
+        body_of(&response),
+        b"payload-one",
+        "first payload intact before its download"
+    );
+
+    // The second batch registers under the same original name with its
+    // own bytes; the first payload remains the download the host took.
+    let second = scratch.path().join("b").join("мой отчёт.txt");
+    tokio::fs::create_dir_all(second.parent().expect("parent b"))
+        .await
+        .expect("dir b");
+    tokio::fs::write(&second, b"payload-two")
+        .await
+        .expect("write second");
+    let second_id = upload_guest_files(&guest, &[second], &mut state)
+        .await
+        .expect("upload second");
+    assert_eq!(second_id, 2);
+    let downloaded = guest
+        .download_clipboard_file(2, "мой отчёт.txt", 11)
+        .await
+        .expect("download second payload");
+    assert_eq!(downloaded, b"payload-two");
+    assert!(
+        !fixture.share.join("мой отчёт.txt").exists(),
+        "still no flat portal copy after registration"
+    );
 }
 
 #[tokio::test]

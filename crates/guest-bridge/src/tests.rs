@@ -2078,6 +2078,109 @@ async fn files_portal_percent_decodes_spaced_names() {
     assert!(response.contains("400 Bad Request"), "got: {response}");
 }
 
+/// One portal POST, optionally stamped with an upload-batch id header.
+fn portal_post(path: &str, body: &[u8], upload_id: Option<u64>) -> Vec<u8> {
+    let stamp = upload_id.map_or_else(String::new, |id| format!("X-Reims-Upload-Id: {id}\r\n"));
+    let mut raw = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nContent-Length: {}\r\n{stamp}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(body);
+    raw
+}
+
+#[tokio::test]
+async fn portal_uploads_are_isolated_per_batch_under_original_names() {
+    let fixture = fixture().await;
+    // A spaced Cyrillic original name, no stamped prefix anywhere.
+    let name = "отчёт (1).pdf";
+    let encoded = crate::percent_encode_segment(name);
+    let staging = fixture.share.join(".portal-uploads");
+
+    // Batch 41 uploads + registers: the payload advertises the
+    // original name, downloads by id, and the staging dir is gone.
+    let response = request(
+        fixture.address,
+        &portal_post(&format!("/files/{encoded}"), b"unicode-one", Some(41)),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    assert!(
+        !fixture.share.join(name).exists(),
+        "isolated staging, never the flat share root"
+    );
+    assert!(
+        staging.join("41").join(name).exists(),
+        "staged under the upload id"
+    );
+    let response = request(
+        fixture.address,
+        &http_request(
+            "POST",
+            "/clipboard/from-files",
+            format!("id=41\nname={name}\n").as_bytes(),
+        ),
+    )
+    .await;
+    assert!(response.contains("200 OK"), "got: {response}");
+    assert_eq!(response_body(response.as_bytes()), b"1");
+    assert!(
+        !staging.join("41").exists(),
+        "staging cleaned at registration"
+    );
+
+    // Batch 42 uploads the same original name but has not registered:
+    // payload 1 still downloads its own bytes by id, untouched.
+    let response = request(
+        fixture.address,
+        &portal_post(&format!("/files/{encoded}"), b"unicode-two", Some(42)),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    let response = request_bytes(
+        fixture.address,
+        &http_request("GET", &format!("/clipboard/bytes/1/{encoded}"), b""),
+    )
+    .await;
+    assert_eq!(
+        response_body(&response),
+        b"unicode-one",
+        "the second batch's portal upload must not clobber payload 1"
+    );
+
+    // Batch 42 registers: payload 2 carries the new bytes under the
+    // same original name; the flat share root stays clean throughout.
+    let response = request(
+        fixture.address,
+        &http_request(
+            "POST",
+            "/clipboard/from-files",
+            format!("id=42\nname={name}\n").as_bytes(),
+        ),
+    )
+    .await;
+    assert!(response.contains("200 OK"), "got: {response}");
+    assert_eq!(response_body(response.as_bytes()), b"2");
+    let response = request(
+        fixture.address,
+        &http_request("GET", "/clipboard/meta", b""),
+    )
+    .await;
+    assert!(
+        response.ends_with(&format!("kind=files\nid=2\nname={name}\nsize=11\n")),
+        "got: {response}"
+    );
+    let response = request_bytes(
+        fixture.address,
+        &http_request("GET", &format!("/clipboard/bytes/2/{encoded}"), b""),
+    )
+    .await;
+    assert_eq!(response_body(&response), b"unicode-two");
+    assert!(!fixture.share.join(name).exists());
+    assert!(!staging.join("42").exists(), "staging cleaned again");
+}
+
 #[tokio::test]
 async fn dav_named_folder_round_trips_with_prefixed_hrefs() {
     let fixture = fixture_with_folders().await;

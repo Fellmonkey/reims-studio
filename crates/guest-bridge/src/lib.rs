@@ -101,6 +101,37 @@ pub enum BridgeError {
     Timeout,
 }
 
+/// Header carrying the guest upload-batch id on `/files` portal POSTs
+/// (case-insensitive, like every header read here). A POST carrying a
+/// valid id (a positive decimal) is staged under
+/// `<share>/.portal-uploads/<id>/<name>` instead of the flat share
+/// root, and the `/clipboard/from-files` registration whose `id=` line
+/// carries the same batch id reads its files back from that staging
+/// dir (falling back to the flat root per file) and removes it once
+/// the payload is registered. The name outside stays the guest's
+/// original basename: isolation between batches is the staging dir,
+/// not a name prefix. A POST without the header keeps the legacy flat
+/// storage (host-served portal files and older agents).
+pub const PORTAL_UPLOAD_ID_HEADER: &str = "x-reims-upload-id";
+
+/// Name of the per-batch portal staging directory inside the share.
+pub(crate) const PORTAL_UPLOADS_DIRNAME: &str = ".portal-uploads";
+
+/// The staging directory of one portal upload batch inside `share_dir`.
+pub(crate) fn portal_upload_dir(share_dir: &std::path::Path, upload_id: u64) -> PathBuf {
+    share_dir
+        .join(PORTAL_UPLOADS_DIRNAME)
+        .join(upload_id.to_string())
+}
+
+/// Parses a portal upload-batch id header value: a positive decimal
+/// that fits `u64` (the canonical `to_string` form keys the staging
+/// dir, so spellings like `007` land in the same dir as `7`).
+pub(crate) fn parse_portal_upload_id(value: &str) -> Option<u64> {
+    let id: u64 = value.trim().parse().ok()?;
+    (id > 0).then_some(id)
+}
+
 /// Returns true for a safe single segment (a shared-folder mount id):
 /// ASCII letters/digits and `._-`, 1 to 128 bytes, and neither `.` nor
 /// `..`. Clipboard file basenames use [`is_valid_clipboard_name`].

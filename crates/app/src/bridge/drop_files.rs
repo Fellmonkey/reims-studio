@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 
-/// Copies one dropped file or folder into `<share>/incoming`, timestamped so
-/// repeated drops of the same name never overwrite each other.
+/// Copies one dropped file or folder into `<share>/incoming` under its
+/// original name. Repeated drops of the same name never overwrite each
+/// other: later arrivals take the macOS collision names (`name copy.ext`,
+/// `name copy 2.ext`, …) — the only renaming a drop ever sees, and only
+/// on an actual conflict.
 ///
 /// The copy is staged *outside* the served share tree (in a
 /// `.drop-staging` sibling of the share directory) and renamed into
@@ -38,9 +41,6 @@ pub(crate) fn copy_dropped_file(
         )
     };
     std::fs::create_dir_all(&incoming).map_err(create_err)?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
     let file_name = source
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -62,7 +62,7 @@ pub(crate) fn copy_dropped_file(
     //
     // Two concurrent drops (spawn_blocking workers) must never share a
     // staging or destination path. Staging names are therefore *reserved*
-    // with `create_dir` in a retry loop (stamp + pid + process counter),
+    // with `create_dir` in a retry loop (pid + process counter),
     // never an exists()-check: the directory this call successfully
     // creates is the only staging path its cleanup may remove. The
     // reserved dir is removed again before the walk so a single-file
@@ -88,10 +88,8 @@ pub(crate) fn copy_dropped_file(
         let mut last_error: Option<std::io::Error> = None;
         for _ in 0..100 {
             let counter = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = staging_root.join(format!(
-                "{stamp}-{}-{counter}-{file_name}",
-                std::process::id()
-            ));
+            let candidate =
+                staging_root.join(format!("{}-{counter}-{file_name}", std::process::id()));
             match std::fs::create_dir(&candidate) {
                 Ok(()) => {
                     reserved = Some(candidate);
@@ -150,8 +148,10 @@ pub(crate) fn copy_dropped_file(
         return Ok(copied_message(0));
     }
     // Reserve the destination by renaming the finished staging tree into
-    // place. A concurrent drop may have landed on our first candidate
-    // meanwhile, so pick the next collision suffix and retry, bounded.
+    // place, under the source's original name. A concurrent drop (or an
+    // earlier drop in the same multi-path host drop) may have landed on
+    // that name meanwhile, so pick the next macOS collision name
+    // (`name copy.ext`, `name copy 2.ext`, …) and retry, bounded.
     // Occupancy is tested with `symlink_metadata`, so even a dangling
     // symlink at a candidate name counts as taken instead of looking
     // free. Directories reserve by rename right after that check
@@ -171,14 +171,14 @@ pub(crate) fn copy_dropped_file(
     // installed in the same instant (last-writer-wins).
     let staging_is_dir = staging.is_dir();
     let occupied = |path: &Path| std::fs::symlink_metadata(path).is_ok();
-    let mut destination = incoming.join(format!("{stamp}-{file_name}"));
-    let mut collision = 2;
+    let mut destination = incoming.join(&file_name);
+    let mut collision: u32 = 1;
     let mut rename_error: Option<std::io::Error> = None;
     let mut placed = false;
-    for _ in 0..100 {
+    for _ in 0..10_000 {
         if occupied(&destination) {
-            destination = incoming.join(format!("{stamp}-{collision}-{file_name}"));
-            collision += 1;
+            destination = incoming.join(macos_copy_name(&file_name, collision));
+            collision = collision.saturating_add(1);
             continue;
         }
         let attempt = if staging_is_dir {
@@ -208,8 +208,8 @@ pub(crate) fn copy_dropped_file(
                 if occupied(&destination) {
                     // Lost the race for this name; try the next suffix.
                     rename_error = Some(error);
-                    destination = incoming.join(format!("{stamp}-{collision}-{file_name}"));
-                    collision += 1;
+                    destination = incoming.join(macos_copy_name(&file_name, collision));
+                    collision = collision.saturating_add(1);
                     continue;
                 }
                 rename_error = Some(error);
@@ -237,6 +237,29 @@ pub(crate) fn copy_dropped_file(
     }
     // The shared staging root stays for the next drop (see above).
     Ok(copied_message(count))
+}
+
+/// The macOS collision name for `file_name` at collision `counter`
+/// (1-based: `name copy.ext`, then `name copy 2.ext`, …), with the
+/// suffix inserted before the final extension — the same convention
+/// the guest's Finder delivery uses. Counter 0 is the name itself.
+pub(super) fn macos_copy_name(file_name: &str, counter: u32) -> String {
+    if counter == 0 {
+        return file_name.to_owned();
+    }
+    let path = Path::new(file_name);
+    let stem = path.file_stem().map_or_else(
+        || file_name.to_owned(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    let extension = path
+        .extension()
+        .map_or_else(String::new, |ext| format!(".{}", ext.to_string_lossy()));
+    if counter == 1 {
+        format!("{stem} copy{extension}")
+    } else {
+        format!("{stem} copy {counter}{extension}")
+    }
 }
 
 /// Bounds for one drop onto the launcher window: a dropped folder must not

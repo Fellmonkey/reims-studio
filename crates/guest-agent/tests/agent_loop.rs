@@ -1252,15 +1252,15 @@ async fn g2h_multifile_dir_rejected_others_upload_and_recopy_resends() {
         meta.files,
         vec![
             reims_guest_agent::FileMetaWire {
-                name: String::from("clip-1-first.txt"),
+                name: String::from("first.txt"),
                 size: 5,
             },
             reims_guest_agent::FileMetaWire {
-                name: String::from("clip-1-данные.bin"),
+                name: String::from("данные.bin"),
                 size: 3,
             },
         ],
-        "portal-prefixed names register as one payload"
+        "original names register as one payload"
     );
     assert_eq!(
         std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
@@ -1305,7 +1305,7 @@ async fn g2h_multifile_dir_rejected_others_upload_and_recopy_resends() {
     assert_eq!(agent.counter_sum("guest_files_uploaded"), 2);
 
     // Re-copying the same files (new changeCount) uploads again
-    // under the next clip-<n> prefix.
+    // under the same original names (the next upload batch).
     fake.user_copy_files_filenames(&copied);
     let outcome = agent.tick().await;
     assert!(outcome.clip_has_files);
@@ -1322,7 +1322,73 @@ async fn g2h_multifile_dir_rejected_others_upload_and_recopy_resends() {
     );
     let meta = client.fetch_meta().await.expect("bridge meta after recopy");
     assert_eq!(meta.id, 2);
-    assert_eq!(meta.files[0].name, "clip-2-first.txt");
+    assert_eq!(meta.files[0].name, "first.txt");
+}
+
+#[tokio::test]
+async fn g2h_intra_batch_same_basename_takes_macos_copy_names() {
+    let fixture = fixture().await;
+    let scratch = fixture_home(&fixture).join("guest-files");
+    // The same basename copied from two different folders in one
+    // pasteboard copy: the upload keeps both files, the second under
+    // the macOS ` copy` name — no stamped prefix anywhere.
+    let first = scratch.join("folder-a").join("отчёт.txt");
+    let second = scratch.join("folder-b").join("отчёт.txt");
+    std::fs::create_dir_all(first.parent().expect("parent a")).expect("dir a");
+    std::fs::create_dir_all(second.parent().expect("parent b")).expect("dir b");
+    std::fs::write(&first, b"first-bytes").expect("first");
+    std::fs::write(&second, b"second-bytes").expect("second");
+
+    let fake = Arc::new(FakePasteboard::new());
+    let mut agent = agent(&fixture, &fake);
+    fake.user_copy_files_filenames(&[
+        first.to_string_lossy().into_owned(),
+        second.to_string_lossy().into_owned(),
+    ]);
+
+    let outcome = agent.tick().await;
+    assert!(outcome.clip_has_files);
+    assert_eq!(agent.counter_sum("guest_files_uploaded"), 2);
+    assert_eq!(agent.counter_sum("guest_files_failed"), 0);
+
+    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
+    let meta = client.fetch_meta().await.expect("bridge meta");
+    assert_eq!(meta.kind, "files");
+    assert_eq!(
+        meta.files,
+        vec![
+            reims_guest_agent::FileMetaWire {
+                name: String::from("отчёт.txt"),
+                size: 11,
+            },
+            reims_guest_agent::FileMetaWire {
+                name: String::from("отчёт copy.txt"),
+                size: 12,
+            },
+        ],
+        "intra-batch collision renames macOS-style, byte-exact names"
+    );
+    // Both payloads' bytes survive under their final names.
+    let first_bytes = client
+        .download_clipboard_file(meta.id, &meta.files[0].name, meta.files[0].size)
+        .await
+        .expect("first download");
+    let second_bytes = client
+        .download_clipboard_file(meta.id, &meta.files[1].name, meta.files[1].size)
+        .await
+        .expect("second download");
+    assert_eq!(first_bytes, b"first-bytes");
+    assert_eq!(second_bytes, b"second-bytes");
+    // The flat share root carries no clipboard portal copies.
+    assert!(
+        !fixture
+            ._root
+            .path()
+            .join("share")
+            .join("отчёт.txt")
+            .exists(),
+        "isolated staging, not the flat share root"
+    );
 }
 
 #[tokio::test]
@@ -1547,10 +1613,10 @@ async fn g2h_docx_with_spaces_cyrillic_and_parens_uploads_byte_identical() {
     assert_eq!(
         meta.files,
         vec![reims_guest_agent::FileMetaWire {
-            name: String::from("clip-1-мой отчёт (final).docx"),
+            name: String::from("мой отчёт (final).docx"),
             size: u64::try_from(bytes.len()).expect("size"),
         }],
-        "the portal-prefixed docx name registers as one files payload"
+        "the original spaced docx name registers as one files payload"
     );
     let downloaded = client
         .download_clipboard_file(meta.id, &meta.files[0].name, meta.files[0].size)
@@ -1730,10 +1796,10 @@ async fn docx_large_with_live_name_round_trips_both_directions() {
     assert_eq!(
         meta.files,
         vec![reims_guest_agent::FileMetaWire {
-            name: format!("clip-1-{name}"),
+            name: name.to_owned(),
             size: u64::try_from(bytes.len()).expect("size"),
         }],
-        "the portal-prefixed large docx registers as one files payload"
+        "the original large docx name registers as one files payload"
     );
     let downloaded = client
         .download_clipboard_file(meta.id, &meta.files[0].name, meta.files[0].size)

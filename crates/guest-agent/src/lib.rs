@@ -61,9 +61,9 @@ pub use agent::{
 };
 pub use bridge::{
     ApplyOutcome, BridgeClient, ClipboardMetaWire, ExchangeError, FileMetaWire, GuestExchangeState,
-    MetaResponse, PolicyHeader, TransferOutcome, apply_files_with_expected, parse_http_date_epoch,
-    percent_encode_path, percent_encode_segment, poll_and_apply, upload_guest_files,
-    upload_guest_image, upload_guest_text, verify_size,
+    MetaResponse, PORTAL_UPLOAD_ID_HEADER, PolicyHeader, TransferOutcome,
+    apply_files_with_expected, parse_http_date_epoch, percent_encode_path, percent_encode_segment,
+    poll_and_apply, upload_guest_files, upload_guest_image, upload_guest_text, verify_size,
 };
 
 use std::path::PathBuf;

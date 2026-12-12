@@ -50,6 +50,51 @@ const UPLOAD_CHUNK: usize = 64 * 1024;
 /// bridge's own header cap).
 const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 
+/// Header carrying the guest upload-batch id on `/files` portal POSTs:
+/// the bridge stores those uploads under `.portal-uploads/<id>/` inside
+/// the share (isolated per batch; the name outside stays the original
+/// basename) and the matching `/clipboard/from-files` registration —
+/// whose `id=` line carries the same batch id — reads them back from
+/// there. Header absent: legacy flat portal storage. The bridge reads
+/// it case-insensitively (see `reims_guest_bridge`'s dispatch).
+pub const PORTAL_UPLOAD_ID_HEADER: &str = "X-Reims-Upload-Id";
+
+/// The macOS collision name for `base` at collision `counter` (0-based:
+/// 0 is the name itself, 1 is `name copy.ext`, 2 is `name copy 2.ext`,
+/// …), with the suffix inserted before the final extension — the same
+/// convention the guest's Finder delivery uses.
+pub(crate) fn macos_copy_name(base: &str, counter: u32) -> String {
+    if counter == 0 {
+        return base.to_owned();
+    }
+    let path = Path::new(base);
+    let stem = path.file_stem().map_or_else(
+        || base.to_owned(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    let extension = path
+        .extension()
+        .map_or_else(String::new, |ext| format!(".{}", ext.to_string_lossy()));
+    if counter == 1 {
+        format!("{stem} copy{extension}")
+    } else {
+        format!("{stem} copy {counter}{extension}")
+    }
+}
+
+/// The first name for `base` not in `used` (the name itself, then the
+/// macOS ` copy` sequence), recorded into `used`.
+pub(crate) fn unique_macos_name(base: &str, used: &mut Vec<String>) -> String {
+    let mut counter = 0u32;
+    let mut candidate = macos_copy_name(base, counter);
+    while used.contains(&candidate) {
+        counter = counter.saturating_add(1);
+        candidate = macos_copy_name(base, counter);
+    }
+    used.push(candidate.clone());
+    candidate
+}
+
 /// One file entry of a `files` clipboard payload as advertised by the
 /// meta endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -851,8 +896,31 @@ impl BridgeClient {
     /// Uploads one file's bytes to the share portal
     /// (`POST /files/<percent-encoded name>`).
     pub async fn upload_portal_file(&self, name: &str, bytes: &[u8]) -> Result<(), ExchangeError> {
+        self.upload_portal_file_with_upload_id(name, bytes, None)
+            .await
+    }
+
+    /// Uploads one file's bytes to the share portal under an explicit
+    /// upload-batch id ([`PORTAL_UPLOAD_ID_HEADER`]): the bridge stages
+    /// the bytes isolated under that id instead of the flat share root,
+    /// so a later batch carrying the same original name cannot
+    /// overwrite this batch's portal copy before it registers (and the
+    /// share root — the host-served files and the guest's mounted
+    /// folder — never carries clipboard uploads at all). The name in
+    /// the path is still the original basename, percent-encoded.
+    pub async fn upload_portal_file_with_upload_id(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        upload_id: Option<u64>,
+    ) -> Result<(), ExchangeError> {
         let path = format!("/files/{}", percent_encode_segment(name));
-        let response = self.request("POST", &path, bytes, &[]).await?;
+        let id_text = upload_id.map(|id| id.to_string());
+        let headers: &[(&str, &str)] = match &id_text {
+            Some(id) => &[(PORTAL_UPLOAD_ID_HEADER, id.as_str())],
+            None => &[],
+        };
+        let response = self.request("POST", &path, bytes, headers).await?;
         response.ensure_success()
     }
 
@@ -1107,7 +1175,23 @@ impl BridgeClient {
         max_time: Duration,
         on_progress: impl FnMut(u64) -> bool,
     ) -> Result<TransferOutcome, ExchangeError> {
-        self.send_file_streaming("POST", path, src, max_time, on_progress)
+        self.post_file_streaming_with_headers(path, src, max_time, &[], on_progress)
+            .await
+    }
+
+    /// [`Self::post_file_streaming`] with extra request headers (the
+    /// clipboard upload stamps its batch id via
+    /// [`PORTAL_UPLOAD_ID_HEADER`] so the bridge stages the bytes
+    /// isolated per batch — see [`Self::upload_portal_file_with_upload_id`]).
+    pub async fn post_file_streaming_with_headers(
+        &self,
+        path: &str,
+        src: &Path,
+        max_time: Duration,
+        extra_headers: &[(&str, &str)],
+        on_progress: impl FnMut(u64) -> bool,
+    ) -> Result<TransferOutcome, ExchangeError> {
+        self.send_file_streaming("POST", path, src, max_time, extra_headers, on_progress)
             .await
     }
 
@@ -1122,7 +1206,7 @@ impl BridgeClient {
         src: &Path,
         max_time: Duration,
     ) -> Result<(), ExchangeError> {
-        self.send_file_streaming("PUT", path, src, max_time, |_| false)
+        self.send_file_streaming("PUT", path, src, max_time, &[], |_| false)
             .await?;
         Ok(())
     }
@@ -1135,15 +1219,20 @@ impl BridgeClient {
         path: &str,
         src: &Path,
         max_time: Duration,
+        extra_headers: &[(&str, &str)],
         mut on_progress: impl FnMut(u64) -> bool,
     ) -> Result<TransferOutcome, ExchangeError> {
         let started = Instant::now();
         let total = tokio::fs::metadata(src).await?.len();
         let mut stream = Self::connect_stream(&self.authority).await?;
-        let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n",
+        let mut request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {total}\r\nConnection: close\r\n",
             self.token
         );
+        for (name, value) in extra_headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
         stream.write_all(request.as_bytes()).await?;
         if on_progress(0) {
             return Ok(TransferOutcome::Cancelled { bytes: 0 });
@@ -1464,8 +1553,11 @@ pub async fn upload_guest_image(
 }
 
 /// Uploads local files guest-to-host: each file's bytes go to the
-/// `/files` portal, then one `/clipboard/from-files` registration
-/// publishes them as a files payload under a server-assigned id,
+/// `/files` portal under its original basename (same-basename files
+/// in one batch take the macOS ` copy` names, never a stamped prefix),
+/// staged bridge-side under one upload-batch id, then one
+/// `/clipboard/from-files` registration — carrying the same batch id
+/// — publishes them as a files payload under a server-assigned id,
 /// which is recorded for echo suppression.
 pub async fn upload_guest_files(
     client: &BridgeClient,
@@ -1477,23 +1569,28 @@ pub async fn upload_guest_files(
             "no files to upload",
         )));
     }
+    // The batch id only keys the bridge-side staging directory (and
+    // rides the registration's `id=` line, which the bridge otherwise
+    // ignores for payload-id assignment): derive it from the last
+    // server id this guest saw so consecutive batches never share a
+    // staging dir.
+    let upload_id = state.host_last_id.saturating_add(1).max(1);
     let mut names: Vec<String> = Vec::with_capacity(paths.len());
     for path in paths {
-        let name = path
+        let base = path
             .file_name()
             .ok_or_else(|| ExchangeError::BadResponse(format!("no file name in {path:?}")))?
             .to_string_lossy()
             .into_owned();
-        if names.contains(&name) {
-            return Err(ExchangeError::BadResponse(format!(
-                "duplicate file name {name:?}"
-            )));
-        }
+        let name = unique_macos_name(&base, &mut names);
         let bytes = tokio::fs::read(path).await?;
-        client.upload_portal_file(&name, &bytes).await?;
-        names.push(name);
+        client
+            .upload_portal_file_with_upload_id(&name, &bytes, Some(upload_id))
+            .await?;
     }
-    let id = client.register_from_files(&names).await?;
+    let id = client
+        .register_from_files_with_requested_id(&names, upload_id)
+        .await?;
     state.host_last_id = id;
     Ok(id)
 }

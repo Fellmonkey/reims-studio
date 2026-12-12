@@ -208,18 +208,40 @@ pub(super) fn safe_clipboard_name(raw: &str, taken: &mut Vec<String>) -> String 
     if cleaned.is_empty() {
         cleaned = String::from("file");
     }
-    let stem = cleaned.clone();
+    // Collision names follow the macOS convention (`name copy.ext`,
+    // `name copy 2.ext`, …): the suffix goes before the extension, and
+    // only ever appears on an actual conflict within this payload.
+    let (stem_part, ext_part) = match cleaned.rfind('.') {
+        Some(index) if index > 0 => (cleaned[..index].to_owned(), cleaned[index..].to_owned()),
+        _ => (cleaned.clone(), String::new()),
+    };
     let mut candidate = cleaned;
-    let mut suffix = 2u32;
+    let mut suffix = 1u32;
     while taken.contains(&candidate) {
+        let suffix_text = if suffix == 1 {
+            String::from(" copy")
+        } else {
+            format!(" copy {suffix}")
+        };
         // The dedup suffix must fit the same 128-byte cap: truncate the
         // stem first, then re-trim a trailing space the cut may expose.
-        let suffix_text = format!("-{suffix}");
-        let mut truncated = stem.clone();
-        truncated.truncate(128usize.saturating_sub(suffix_text.len()));
+        let budget = 128usize
+            .saturating_sub(suffix_text.len())
+            .saturating_sub(ext_part.len());
+        let mut truncated = stem_part.clone();
+        truncated.truncate(budget);
         let truncated = truncated.trim_end_matches(' ').to_owned();
-        candidate = format!("{truncated}{suffix_text}");
-        suffix += 1;
+        candidate = format!("{truncated}{suffix_text}{ext_part}");
+        if candidate.len() > 128 {
+            // The extension alone busts the cap: fall back to a plain
+            // truncation of the whole candidate (still bridge-valid).
+            candidate.truncate(128);
+            candidate = candidate.trim_end_matches([' ', '.']).to_owned();
+            if candidate.is_empty() {
+                candidate = String::from("file");
+            }
+        }
+        suffix = suffix.saturating_add(1);
     }
     debug_assert!(reims_guest_bridge::is_valid_clipboard_name(&candidate));
     taken.push(candidate.clone());

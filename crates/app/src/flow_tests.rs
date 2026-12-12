@@ -90,18 +90,22 @@ fn dropped_files_land_in_the_incoming_folder() {
         .expect("entry")
         .path();
     assert_eq!(std::fs::read(&copied).expect("copied"), b"hello drop");
-    assert!(
-        copied
-            .file_name()
-            .expect("name")
-            .to_string_lossy()
-            .contains("note.txt")
+    // The delivered name is the original basename, byte for byte.
+    assert_eq!(
+        copied.file_name().expect("name").to_string_lossy(),
+        "note.txt"
     );
 
-    // A second drop of the same name never overwrites the first copy.
+    // A second drop of the same name never overwrites the first copy:
+    // it lands under the macOS collision name instead.
     let _ = crate::copy_dropped_file(&source, &share, &tr).expect("second copy");
-    let count = std::fs::read_dir(&incoming).expect("incoming").count();
-    assert_eq!(count, 2);
+    let mut names: Vec<String> = std::fs::read_dir(&incoming)
+        .expect("incoming")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["note copy.txt", "note.txt"]);
     assert!(crate::copy_dropped_file(&directory.path().join("missing.txt"), &share, &tr).is_err());
 }
 
