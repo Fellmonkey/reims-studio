@@ -17,11 +17,13 @@ on:
   push:
     paths:
       - guest-agent/clip-agent.sh
+      - crates/guest-agent/src/keystroke.applescript
       - scripts/ci/extract_applescripts.py
       - .github/workflows/check-applescripts.yml
   pull_request:
     paths:
       - guest-agent/clip-agent.sh
+      - crates/guest-agent/src/keystroke.applescript
       - scripts/ci/extract_applescripts.py
       - .github/workflows/check-applescripts.yml
 
@@ -85,3 +87,21 @@ jobs:
             exit 1
           fi
           exit "${failed}"
+
+      # The Rust guest agent (crates/guest-agent) keeps ONE AppleScript
+      # snippet: the queued-typing keystroke fallback, shipped as a
+      # standalone file (src/keystroke.applescript, include_str! and
+      # fed to `osascript -` on stdin). The extractor above only sees
+      # clip-agent.sh heredocs, so compile this file directly — the
+      # same osacompile gate, no extraction step needed.
+      - name: Compile the guest-agent keystroke snippet
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p applescript-snippets/compiled
+          echo "osacompile crates/guest-agent/src/keystroke.applescript"
+          if ! osacompile -l AppleScript -o "applescript-snippets/compiled/keystroke.applescript.scpt" crates/guest-agent/src/keystroke.applescript; then
+            echo "::error file=crates/guest-agent/src/keystroke.applescript,title=keystroke.applescript::crates/guest-agent/src/keystroke.applescript failed to compile; see the osacompile output above"
+            exit 1
+          fi
+          echo "checked 1 Rust guest-agent AppleScript snippet(s)"

@@ -11,7 +11,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,6 +24,31 @@ use crate::{Pasteboard, PasteboardError, has_png_signature};
 /// far under this; the server-side request timeout is 10 s per read
 /// chunk).
 const REQUEST_BUDGET: Duration = Duration::from_secs(120);
+
+/// Connect timeout of the retrying/`bridge_download_bg` shell helpers
+/// (`--connect-timeout 3`), also the long-transfer budget's connect leg.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Connect timeout of the shell `*_fast` helpers (`--connect-timeout 2`).
+const FAST_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Total deadline of the shell `*_fast` helpers (`--max-time 3`).
+const FAST_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Total deadline of the retrying POST helpers (`--max-time 10`).
+const RETRY_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total attempts of the retrying POST helpers (`--retry 2`).
+const RETRY_ATTEMPTS: u32 = 3;
+/// Total deadline of the background transfers (`bridge_download_bg` /
+/// `bridge_post_file_bg`'s 120 s `--max-time` for large bodies).
+const DOWNLOAD_MAX_TIME: Duration = Duration::from_secs(120);
+/// Poll cadence of the shell `transfer_wait_bg` loop: the overlay
+/// state is republished and the cancel token re-checked on this tick.
+const TRANSFER_POLL: Duration = Duration::from_millis(250);
+/// Body chunk size of a streaming download.
+const DOWNLOAD_CHUNK: usize = 16 * 1024;
+/// Body chunk size of a streaming upload.
+const UPLOAD_CHUNK: usize = 64 * 1024;
+/// Header blocks larger than this are refused as bad responses (the
+/// bridge's own header cap).
+const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 
 /// One file entry of a `files` clipboard payload as advertised by the
 /// meta endpoints.
@@ -116,12 +141,35 @@ impl PolicyHeader {
 /// `304` (no meta), otherwise `meta` carries the current payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaResponse {
+    /// HTTP status of the longpoll answer (200, 304 or — on
+    /// [`BridgeClient::longpoll_meta_full`] — 503).
+    pub status: u16,
     /// True on a `304 Not Modified` answer.
     pub unchanged: bool,
     /// The current payload meta on a `200` answer.
     pub meta: Option<ClipboardMetaWire>,
     /// The parsed `X-Clip-Policy` header, when present.
     pub policy: Option<PolicyHeader>,
+}
+
+/// The outcome of one streaming transfer (`download_to_file`,
+/// `post_file_streaming`, `post_bytes_streaming`): the byte count
+/// moved (downloaded into the `.part`, or sent), and whether the
+/// overlay cancel token interrupted it — the shell `transfer_wait_bg`
+/// return-code shapes (0 completed, 2 cancelled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferOutcome {
+    /// The transfer ran to completion; `bytes` is the body size.
+    Completed {
+        /// Bytes downloaded or sent.
+        bytes: u64,
+    },
+    /// The cancel token fired mid-transfer and the exchange was
+    /// aborted; `bytes` is what had moved by then.
+    Cancelled {
+        /// Bytes downloaded or sent before the cancel.
+        bytes: u64,
+    },
 }
 
 /// Guest-side exchange bookkeeping (the in-memory form of the shell
@@ -268,6 +316,84 @@ pub fn percent_encode_segment(segment: &str) -> String {
     escaped
 }
 
+/// Percent-encodes a relative path for a DAV URL the way the shell
+/// `url_encode_path` does: unreserved bytes (`A-Za-z0-9-._~`) and the
+/// `/` separators pass through, everything else becomes uppercase
+/// `%XX` byte-wise (UTF-8 continuation bytes included).
+#[must_use]
+pub fn percent_encode_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                encoded.push(char::from(byte));
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// Parses an HTTP date (`Wed, 21 Oct 2015 07:28:00 GMT`, the
+/// `getlastmodified` spelling the bridge emits and the shell parses
+/// with `date -j -f "%a, %d %b %Y %H:%M:%S GMT"`) into epoch seconds.
+/// The weekday token is not validated (the shell's date parse reads
+/// it structurally only); any malformed field reads as `None`.
+#[must_use]
+pub fn parse_http_date_epoch(text: &str) -> Option<u64> {
+    let mut fields = text.split_whitespace();
+    let _weekday = fields.next()?;
+    let day: u32 = fields.next()?.parse().ok()?;
+    let month_name = fields.next()?;
+    let month: u32 = match month_name {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = fields.next()?.parse().ok()?;
+    let time = fields.next()?;
+    let _gmt = fields.next()?;
+    let mut time_parts = time.split(':');
+    let hour: u32 = time_parts.next()?.parse().ok()?;
+    let minute: u32 = time_parts.next()?.parse().ok()?;
+    let second: u32 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some()
+        || day == 0
+        || day > 31
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm), proleptic
+    // Gregorian calendar, days since 1970-01-01.
+    let shifted_year = if month <= 2 { year - 1 } else { year };
+    let era = if shifted_year >= 0 {
+        shifted_year
+    } else {
+        shifted_year - 399
+    } / 400;
+    let year_of_era = shifted_year - era * 400;
+    let month_prime = i64::from((month + 9) % 12);
+    let day_of_year = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let epoch =
+        days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
+    u64::try_from(epoch).ok()
+}
+
 /// Verifies downloaded bytes against the meta-advertised size.
 pub fn verify_size(name: &str, expected: u64, actual: usize) -> Result<(), ExchangeError> {
     let actual = u64::try_from(actual).unwrap_or(u64::MAX);
@@ -363,6 +489,29 @@ impl BridgeClient {
         body: &[u8],
         extra_headers: &[(&str, &str)],
     ) -> Result<HttpResponse, ExchangeError> {
+        self.request_timed(
+            method,
+            path,
+            body,
+            extra_headers,
+            CONNECT_TIMEOUT,
+            REQUEST_BUDGET,
+        )
+        .await
+    }
+
+    /// One request with the shell helpers' connect/total timeout split:
+    /// `connect_timeout` bounds only the TCP connect, `total_timeout`
+    /// bounds the whole exchange (connect included).
+    async fn request_timed(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        extra_headers: &[(&str, &str)],
+        connect_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<HttpResponse, ExchangeError> {
         let mut raw = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n",
             self.token,
@@ -374,17 +523,73 @@ impl BridgeClient {
         }
         raw.extend_from_slice(b"\r\n");
         raw.extend_from_slice(body);
+        let authority = self.authority.clone();
         let exchange = async {
-            let mut stream = TcpStream::connect(&self.authority).await?;
+            let mut stream = match timeout(connect_timeout, TcpStream::connect(&authority)).await {
+                Ok(result) => result?,
+                Err(_) => return Err(ExchangeError::Timeout),
+            };
             stream.write_all(&raw).await?;
             let mut response = Vec::new();
             stream.read_to_end(&mut response).await?;
-            Ok::<Vec<u8>, std::io::Error>(response)
+            Ok::<Vec<u8>, ExchangeError>(response)
         };
-        let raw_response = timeout(REQUEST_BUDGET, exchange)
+        let raw_response = timeout(total_timeout, exchange)
             .await
             .map_err(|_| ExchangeError::Timeout)??;
         parse_response(&raw_response)
+    }
+
+    /// The raw foreground meta longpoll, with the shell
+    /// `bridge_longpoll_meta` timeouts (connect 2 s, total
+    /// `wait + 5` s), so the bridge-side wait always expires first.
+    async fn longpoll_http(
+        &self,
+        since: u64,
+        wait_secs: u64,
+    ) -> Result<HttpResponse, ExchangeError> {
+        let path = format!("/clipboard/meta?since={since}&wait={wait_secs}");
+        let total = Duration::from_secs(wait_secs).saturating_add(Duration::from_secs(5));
+        self.request_timed("GET", &path, b"", &[], FAST_CONNECT_TIMEOUT, total)
+            .await
+    }
+
+    /// Maps one longpoll HTTP answer to a [`MetaResponse`]. `503`
+    /// (policy disabled, still carrying the `X-Clip-Policy` header) is
+    /// a successful mapping only when `allow_disabled` is set — the
+    /// agent tick consumes the policy and the status itself; the spike
+    /// exchange API keeps surfacing it as an error status.
+    fn meta_from_response(
+        response: HttpResponse,
+        allow_disabled: bool,
+    ) -> Result<MetaResponse, ExchangeError> {
+        let policy = response
+            .header("x-clip-policy")
+            .and_then(PolicyHeader::parse);
+        match response.status {
+            304 => Ok(MetaResponse {
+                status: response.status,
+                unchanged: true,
+                meta: None,
+                policy,
+            }),
+            200 => Ok(MetaResponse {
+                status: response.status,
+                unchanged: false,
+                meta: Some(parse_meta_body(&response.body)?),
+                policy,
+            }),
+            503 if allow_disabled => Ok(MetaResponse {
+                status: response.status,
+                unchanged: false,
+                meta: None,
+                policy,
+            }),
+            _ => Err(ExchangeError::Status {
+                status: response.status,
+                body: String::from_utf8_lossy(&response.body).trim().to_owned(),
+            }),
+        }
     }
 
     /// One meta longpoll (`GET /clipboard/meta?since=&wait=`): `304`
@@ -396,27 +601,24 @@ impl BridgeClient {
         since: u64,
         wait_secs: u64,
     ) -> Result<MetaResponse, ExchangeError> {
-        let path = format!("/clipboard/meta?since={since}&wait={wait_secs}");
-        let response = self.request("GET", &path, b"", &[]).await?;
-        let policy = response
-            .header("x-clip-policy")
-            .and_then(PolicyHeader::parse);
-        match response.status {
-            304 => Ok(MetaResponse {
-                unchanged: true,
-                meta: None,
-                policy,
-            }),
-            200 => Ok(MetaResponse {
-                unchanged: false,
-                meta: Some(parse_meta_body(&response.body)?),
-                policy,
-            }),
-            _ => Err(ExchangeError::Status {
-                status: response.status,
-                body: String::from_utf8_lossy(&response.body).trim().to_owned(),
-            }),
-        }
+        let response = self.longpoll_http(since, wait_secs).await?;
+        Self::meta_from_response(response, false)
+    }
+
+    /// The agent tick's longpoll: like [`Self::longpoll_meta`], but a
+    /// policy-disabled `503` also maps to a [`MetaResponse`] (status
+    /// 503, parsed policy, no meta) instead of an error, mirroring the
+    /// shell loop which reads the policy header and the status code on
+    /// every answer. Transport failures and other statuses stay
+    /// [`ExchangeError`]s (their [`ExchangeError::status`] carries the
+    /// HTTP code when there is one).
+    pub async fn longpoll_meta_full(
+        &self,
+        since: u64,
+        wait_secs: u64,
+    ) -> Result<MetaResponse, ExchangeError> {
+        let response = self.longpoll_http(since, wait_secs).await?;
+        Self::meta_from_response(response, true)
     }
 
     /// The immediate meta read (`GET /clipboard/meta`, no query):
@@ -427,12 +629,168 @@ impl BridgeClient {
         parse_meta_body(&response.body)
     }
 
-    /// Records `id` as applied (`POST /clipboard/ack`).
+    /// Records `id` as applied (`POST /clipboard/ack`), on the shell
+    /// fast poster (`bridge_post_stdin_fast`: connect 2 s, max 3 s).
     pub async fn ack(&self, id: u64) -> Result<(), ExchangeError> {
         let response = self
-            .request("POST", "/clipboard/ack", id.to_string().as_bytes(), &[])
+            .request_timed(
+                "POST",
+                "/clipboard/ack",
+                id.to_string().as_bytes(),
+                &[],
+                FAST_CONNECT_TIMEOUT,
+                FAST_TOTAL_TIMEOUT,
+            )
             .await?;
         response.ensure_success()
+    }
+
+    /// The legacy plaintext mirror (`GET /clipboard`): the current
+    /// text payload as plain text (empty for files/image payloads and
+    /// the never-set slot), on the shell fast getter (connect 2 s,
+    /// max 3 s).
+    pub async fn get_clipboard_text(&self) -> Result<String, ExchangeError> {
+        let response = self
+            .request_timed(
+                "GET",
+                "/clipboard",
+                b"",
+                &[],
+                FAST_CONNECT_TIMEOUT,
+                FAST_TOTAL_TIMEOUT,
+            )
+            .await?;
+        response.ensure_success()?;
+        Ok(String::from_utf8_lossy(&response.body).into_owned())
+    }
+
+    /// Posts legacy plaintext guest-to-host (`POST /clipboard`, raw
+    /// bytes — not the typed JSON form of [`Self::post_text`]), on the
+    /// shell fast poster (connect 2 s, max 3 s).
+    pub async fn post_legacy_text(&self, text: &str) -> Result<(), ExchangeError> {
+        let response = self
+            .request_timed(
+                "POST",
+                "/clipboard",
+                text.as_bytes(),
+                &[],
+                FAST_CONNECT_TIMEOUT,
+                FAST_TOTAL_TIMEOUT,
+            )
+            .await?;
+        response.ensure_success()
+    }
+
+    /// Posts one guest network report (`POST /network`) with the shell
+    /// retrying poster's classification (`bridge_post_stdin`:
+    /// connect 3 s, max 10 s per attempt, 3 attempts total with a 1 s
+    /// pause between them).
+    pub async fn post_network(&self, report: &str) -> Result<(), ExchangeError> {
+        let mut last_error = ExchangeError::Timeout;
+        for attempt in 0..RETRY_ATTEMPTS {
+            match self
+                .request_timed(
+                    "POST",
+                    "/network",
+                    report.as_bytes(),
+                    &[],
+                    CONNECT_TIMEOUT,
+                    RETRY_TOTAL_TIMEOUT,
+                )
+                .await
+            {
+                Ok(response) => match response.ensure_success() {
+                    Ok(()) => return Ok(()),
+                    Err(error) => last_error = error,
+                },
+                Err(error) => last_error = error,
+            }
+            if attempt + 1 < RETRY_ATTEMPTS {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Posts one active-window report (`POST /active-window`): the
+    /// frontmost identity object or one wingeom JSON window-list
+    /// line, on the shell fast poster's classification
+    /// (`bridge_post_stdin_fast`: connect 2 s, max 3 s, no retries —
+    /// the next cadence/line supersedes a lost report).
+    pub async fn post_active_window(&self, body: &str) -> Result<(), ExchangeError> {
+        let response = self
+            .request_timed(
+                "POST",
+                "/active-window",
+                body.as_bytes(),
+                &[],
+                FAST_CONNECT_TIMEOUT,
+                FAST_TOTAL_TIMEOUT,
+            )
+            .await?;
+        response.ensure_success()
+    }
+
+    /// Drains the queued guest-typing texts (`GET /input/drain`): one
+    /// base64 line per queued text, empty body when the queue is
+    /// empty (the shell `bridge_download_fast` fetch: connect 2 s,
+    /// max 3 s).
+    pub async fn drain_input(&self) -> Result<Vec<u8>, ExchangeError> {
+        let response = self
+            .request_timed(
+                "GET",
+                "/input/drain",
+                b"",
+                &[],
+                FAST_CONNECT_TIMEOUT,
+                FAST_TOTAL_TIMEOUT,
+            )
+            .await?;
+        response.ensure_success()?;
+        Ok(response.body)
+    }
+
+    /// Signals a staged paste (`POST /input/paste` with the paste
+    /// sequence as the body) and holds until the host confirms it or
+    /// the wait expires. Mirrors the shell `bridge_post_paste_signal`
+    /// retrying poster: connect 3 s, max 10 s per attempt, 3 attempts
+    /// with a 1 s pause — but only transport failures and the
+    /// bridge's 504 (paste never confirmed) are retried, where the
+    /// shell's curl `--retry 2` retries exactly the transient set.
+    /// Other HTTP statuses (400 bad seq, 409 another paste pending)
+    /// return at once. The caller classifies `504`/`Timeout` as the
+    /// signal-timeout tag, like the shell's status-file check.
+    pub async fn post_paste_signal(&self, seq: u64) -> Result<(), ExchangeError> {
+        let mut last_error = ExchangeError::Timeout;
+        for attempt in 0..RETRY_ATTEMPTS {
+            match self
+                .request_timed(
+                    "POST",
+                    "/input/paste",
+                    seq.to_string().as_bytes(),
+                    &[],
+                    CONNECT_TIMEOUT,
+                    RETRY_TOTAL_TIMEOUT,
+                )
+                .await
+            {
+                Ok(response) => match response.ensure_success() {
+                    Ok(()) => return Ok(()),
+                    Err(error @ ExchangeError::Status { status: 504, .. }) => {
+                        last_error = error;
+                    }
+                    Err(error) => return Err(error),
+                },
+                Err(error @ (ExchangeError::Io(_) | ExchangeError::Timeout)) => {
+                    last_error = error;
+                }
+                Err(error) => return Err(error),
+            }
+            if attempt + 1 < RETRY_ATTEMPTS {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        Err(last_error)
     }
 
     /// The last acked payload id (`GET /clipboard/ack`).
@@ -523,12 +881,434 @@ impl BridgeClient {
             .parse::<u64>()
             .map_err(|_| ExchangeError::BadResponse(String::from("bad from-files id")))
     }
+
+    /// Registers portal files under an explicit requested id (the
+    /// shell agent's `bridge_post_stdin_body`: connect 3 s, max 10 s
+    /// per attempt, 3 attempts with a 1 s pause), returning the
+    /// bridge-assigned id parsed from the response body the shell
+    /// way: keep only ASCII digits, take the first twenty, and fall
+    /// back to `requested_id` (our own counter) when nothing parses —
+    /// an older bridge answers 204 with an empty body.
+    pub async fn register_from_files_with_requested_id(
+        &self,
+        names: &[String],
+        requested_id: u64,
+    ) -> Result<u64, ExchangeError> {
+        if names.is_empty() {
+            return Err(ExchangeError::BadResponse(String::from(
+                "no files to register",
+            )));
+        }
+        let mut body = format!("id={requested_id}\n");
+        for name in names {
+            body.push_str(&format!("name={name}\n"));
+        }
+        let mut last_error = ExchangeError::Timeout;
+        for attempt in 0..RETRY_ATTEMPTS {
+            match self
+                .request_timed(
+                    "POST",
+                    "/clipboard/from-files",
+                    body.as_bytes(),
+                    &[],
+                    CONNECT_TIMEOUT,
+                    RETRY_TOTAL_TIMEOUT,
+                )
+                .await
+            {
+                Ok(response) => match response.ensure_success() {
+                    Ok(()) => {
+                        let digits: Vec<u8> = response
+                            .body
+                            .iter()
+                            .copied()
+                            .filter(|byte| byte.is_ascii_digit())
+                            .take(20)
+                            .collect();
+                        let text = String::from_utf8_lossy(&digits).into_owned();
+                        return Ok(text.parse::<u64>().unwrap_or(requested_id));
+                    }
+                    Err(error) => last_error = error,
+                },
+                Err(error) => last_error = error,
+            }
+            if attempt + 1 < RETRY_ATTEMPTS {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Opens one bridge connection under the shell background
+    /// helpers' connect timeout (`--connect-timeout 3`).
+    async fn connect_stream(authority: &str) -> Result<TcpStream, ExchangeError> {
+        match timeout(CONNECT_TIMEOUT, TcpStream::connect(authority)).await {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(ExchangeError::Timeout),
+        }
+    }
+
+    /// Reads one upload response to EOF, polling the progress/cancel
+    /// callback every [`TRANSFER_POLL`] while the bridge is silent —
+    /// the tail of the shell `transfer_wait_bg` loop. `sent` is the
+    /// body byte count already written; a cancel here still reports
+    /// [`TransferOutcome::Cancelled`], exactly like killing the curl.
+    async fn read_upload_response<F: FnMut(u64) -> bool>(
+        stream: &mut TcpStream,
+        started: Instant,
+        max_time: Duration,
+        sent: u64,
+        on_progress: &mut F,
+    ) -> Result<TransferOutcome, ExchangeError> {
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        loop {
+            if started.elapsed() > max_time {
+                return Err(ExchangeError::Timeout);
+            }
+            match timeout(TRANSFER_POLL, stream.read(&mut buffer)).await {
+                Err(_) => {
+                    if on_progress(sent) {
+                        return Ok(TransferOutcome::Cancelled { bytes: sent });
+                    }
+                }
+                Ok(result) => {
+                    let count = result?;
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buffer[..count]);
+                }
+            }
+        }
+        let response = parse_response(&raw)?;
+        response.ensure_success()?;
+        Ok(TransferOutcome::Completed { bytes: sent })
+    }
+
+    /// Streams one download (`GET path`) into `dest` — the typed
+    /// apply's `bridge_download_bg` + `transfer_wait_bg` pair:
+    /// connect 3 s, total 120 s, and `on_progress(bytes)` invoked
+    /// with the bytes written so far on the ~250 ms poll cadence
+    /// (and whenever the peer stalls); returning `true` from it
+    /// aborts the transfer as
+    /// [`TransferOutcome::Cancelled`]. The destination is created or
+    /// truncated and flushed on completion, but never renamed: the
+    /// caller moves the `.part` into place only after verifying the
+    /// byte count, exactly like the shell loop.
+    pub async fn download_to_file(
+        &self,
+        path: &str,
+        dest: &Path,
+        mut on_progress: impl FnMut(u64) -> bool,
+    ) -> Result<TransferOutcome, ExchangeError> {
+        let started = Instant::now();
+        let mut stream = Self::connect_stream(&self.authority).await?;
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            self.token
+        );
+        stream.write_all(request.as_bytes()).await?;
+        if on_progress(0) {
+            return Ok(TransferOutcome::Cancelled { bytes: 0 });
+        }
+        // Header block first (the bridge always closes after the
+        // body, and may coalesce the first body bytes into the same
+        // read, which `parse_response` keeps as the response body).
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buffer = [0_u8; DOWNLOAD_CHUNK];
+        let header_end = loop {
+            if started.elapsed() > DOWNLOAD_MAX_TIME {
+                return Err(ExchangeError::Timeout);
+            }
+            match timeout(TRANSFER_POLL, stream.read(&mut buffer)).await {
+                Err(_) => {
+                    if on_progress(0) {
+                        return Ok(TransferOutcome::Cancelled { bytes: 0 });
+                    }
+                }
+                Ok(result) => {
+                    let count = result?;
+                    if count == 0 {
+                        return Err(ExchangeError::BadResponse(String::from(
+                            "response without headers",
+                        )));
+                    }
+                    raw.extend_from_slice(&buffer[..count]);
+                    if let Some(position) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break position;
+                    }
+                    if raw.len() > MAX_RESPONSE_HEADER_BYTES {
+                        return Err(ExchangeError::BadResponse(String::from(
+                            "response headers too large",
+                        )));
+                    }
+                }
+            }
+        };
+        let _ = header_end;
+        let response = parse_response(&raw)?;
+        response.ensure_success()?;
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut file = tokio::fs::File::create(dest).await?;
+        let mut bytes = u64::try_from(response.body.len()).unwrap_or(u64::MAX);
+        if !response.body.is_empty() {
+            file.write_all(&response.body).await?;
+            if on_progress(bytes) {
+                return Ok(TransferOutcome::Cancelled { bytes });
+            }
+        }
+        let mut last_publish = Instant::now();
+        loop {
+            if started.elapsed() > DOWNLOAD_MAX_TIME {
+                return Err(ExchangeError::Timeout);
+            }
+            match timeout(TRANSFER_POLL, stream.read(&mut buffer)).await {
+                Err(_) => {
+                    if on_progress(bytes) {
+                        return Ok(TransferOutcome::Cancelled { bytes });
+                    }
+                }
+                Ok(result) => {
+                    let count = result?;
+                    if count == 0 {
+                        break;
+                    }
+                    file.write_all(&buffer[..count]).await?;
+                    bytes = bytes.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+                    if last_publish.elapsed() >= TRANSFER_POLL {
+                        last_publish = Instant::now();
+                        if on_progress(bytes) {
+                            return Ok(TransferOutcome::Cancelled { bytes });
+                        }
+                    }
+                }
+            }
+        }
+        file.flush().await?;
+        Ok(TransferOutcome::Completed { bytes })
+    }
+
+    /// Streams one local file as a POST body (`bridge_post_file_bg`:
+    /// connect 3 s, `max_time` total — callers scale it from the
+    /// file size). `on_progress(sent)` runs on the ~250 ms cadence
+    /// between chunks; `true` aborts as
+    /// [`TransferOutcome::Cancelled`]. A blocked write is bounded by
+    /// the overall deadline rather than the poll cadence (a partial
+    /// `write_all` cannot be retried without duplicating bytes).
+    pub async fn post_file_streaming(
+        &self,
+        path: &str,
+        src: &Path,
+        max_time: Duration,
+        on_progress: impl FnMut(u64) -> bool,
+    ) -> Result<TransferOutcome, ExchangeError> {
+        self.send_file_streaming("POST", path, src, max_time, on_progress)
+            .await
+    }
+
+    /// Streams one local file as a PUT body to a DAV path (the shell
+    /// `bridge_upload_file`: connect 3 s, 120 s total, no retries —
+    /// the share sync's stable-only retry loop owns re-attempts).
+    /// A non-success answer or a mid-stream failure is an error; the
+    /// caller never trusts a partially uploaded file's state line.
+    pub async fn put_file_streaming(
+        &self,
+        path: &str,
+        src: &Path,
+        max_time: Duration,
+    ) -> Result<(), ExchangeError> {
+        self.send_file_streaming("PUT", path, src, max_time, |_| false)
+            .await?;
+        Ok(())
+    }
+
+    /// Shared streaming file sender behind [`Self::post_file_streaming`]
+    /// and [`Self::put_file_streaming`].
+    async fn send_file_streaming(
+        &self,
+        method: &str,
+        path: &str,
+        src: &Path,
+        max_time: Duration,
+        mut on_progress: impl FnMut(u64) -> bool,
+    ) -> Result<TransferOutcome, ExchangeError> {
+        let started = Instant::now();
+        let total = tokio::fs::metadata(src).await?.len();
+        let mut stream = Self::connect_stream(&self.authority).await?;
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n",
+            self.token
+        );
+        stream.write_all(request.as_bytes()).await?;
+        if on_progress(0) {
+            return Ok(TransferOutcome::Cancelled { bytes: 0 });
+        }
+        let mut file = tokio::fs::File::open(src).await?;
+        let mut sent: u64 = 0;
+        let mut buffer = vec![0_u8; UPLOAD_CHUNK];
+        let mut last_publish = Instant::now();
+        loop {
+            if started.elapsed() > max_time {
+                return Err(ExchangeError::Timeout);
+            }
+            let count = file.read(&mut buffer).await?;
+            if count == 0 {
+                break;
+            }
+            stream.write_all(&buffer[..count]).await?;
+            sent = sent.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+            if last_publish.elapsed() >= TRANSFER_POLL {
+                last_publish = Instant::now();
+                if on_progress(sent) {
+                    return Ok(TransferOutcome::Cancelled { bytes: sent });
+                }
+            }
+        }
+        stream.flush().await?;
+        Self::read_upload_response(&mut stream, started, max_time, sent, &mut on_progress).await
+    }
+
+    /// Streams an in-memory body as a POST (`bridge_post_file_bg`
+    /// over the guest image temp file): same contract as
+    /// [`Self::post_file_streaming`].
+    pub async fn post_bytes_streaming(
+        &self,
+        path: &str,
+        body: &[u8],
+        max_time: Duration,
+        mut on_progress: impl FnMut(u64) -> bool,
+    ) -> Result<TransferOutcome, ExchangeError> {
+        let started = Instant::now();
+        let mut stream = Self::connect_stream(&self.authority).await?;
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.token,
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await?;
+        if on_progress(0) {
+            return Ok(TransferOutcome::Cancelled { bytes: 0 });
+        }
+        let mut sent: u64 = 0;
+        let mut last_publish = Instant::now();
+        for chunk in body.chunks(UPLOAD_CHUNK) {
+            if started.elapsed() > max_time {
+                return Err(ExchangeError::Timeout);
+            }
+            stream.write_all(chunk).await?;
+            sent = sent.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+            if last_publish.elapsed() >= TRANSFER_POLL {
+                last_publish = Instant::now();
+                if on_progress(sent) {
+                    return Ok(TransferOutcome::Cancelled { bytes: sent });
+                }
+            }
+        }
+        stream.flush().await?;
+        Self::read_upload_response(&mut stream, started, max_time, sent, &mut on_progress).await
+    }
+
+    /// GETs `path` with the shell `bridge_download` classification
+    /// (connect 3 s, max 10 s per attempt, 3 attempts with a 1 s
+    /// pause): only the `.reims-folders` fetch and the dav-manifest
+    /// fetch use it — bulk/background work whose callers already run
+    /// off the 1s loop.
+    pub async fn fetch_bytes_retrying(&self, path: &str) -> Result<Vec<u8>, ExchangeError> {
+        let mut last_error = ExchangeError::Timeout;
+        for attempt in 0..RETRY_ATTEMPTS {
+            match self
+                .request_timed("GET", path, b"", &[], CONNECT_TIMEOUT, RETRY_TOTAL_TIMEOUT)
+                .await
+            {
+                Ok(response) => match response.ensure_success() {
+                    Ok(()) => return Ok(response.body),
+                    Err(error) => last_error = error,
+                },
+                Err(error) => last_error = error,
+            }
+            if attempt + 1 < RETRY_ATTEMPTS {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Fetches one root's manifest (`GET /dav-manifest/<id>`, the
+    /// retrying bulk download above): one tab-separated line per
+    /// regular file — base64 relative path, size, mtime epoch.
+    pub async fn fetch_dav_manifest(&self, root_id: &str) -> Result<Vec<u8>, ExchangeError> {
+        let path = format!("/dav-manifest/{}", percent_encode_segment(root_id));
+        self.fetch_bytes_retrying(&path).await
+    }
+
+    /// Fetches the named-folder list (`GET /dav/.reims-folders`, one
+    /// folder id per line), never read through the canonical share
+    /// link (it may point at a wedged mount).
+    pub async fn fetch_folders_list(&self) -> Result<Vec<u8>, ExchangeError> {
+        self.fetch_bytes_retrying("/dav/.reims-folders").await
+    }
+
+    /// Downloads one DAV body to a temp file (`bridge_download_long`:
+    /// connect 3 s, 120 s total, no retries) via the streaming
+    /// downloader; the caller moves the temp into place only after
+    /// its edit-during-transfer checks pass.
+    pub async fn download_dav_to_file(&self, path: &str, dest: &Path) -> Result<(), ExchangeError> {
+        self.download_to_file(path, dest, |_| false).await?;
+        Ok(())
+    }
+
+    /// Deletes one DAV path (`bridge_delete`: connect 3 s, max 10 s,
+    /// no retries).
+    pub async fn dav_delete(&self, path: &str) -> Result<(), ExchangeError> {
+        let response = self
+            .request_timed(
+                "DELETE",
+                path,
+                b"",
+                &[],
+                CONNECT_TIMEOUT,
+                RETRY_TOTAL_TIMEOUT,
+            )
+            .await?;
+        response.ensure_success()
+    }
+
+    /// Reads one DAV path's `getlastmodified` epoch seconds via a
+    /// Depth: 0 PROPFIND (`bridge_propfind` + `remote_mtime_of`:
+    /// connect 3 s, max 10 s). `Ok(None)` when the bridge answers
+    /// without the property or the date does not parse — the share
+    /// sync preserves the previous state line in that case rather
+    /// than inventing remote fields (the shell's sharp edge).
+    pub async fn dav_remote_mtime(&self, path: &str) -> Result<Option<u64>, ExchangeError> {
+        let response = self
+            .request_timed(
+                "PROPFIND",
+                path,
+                b"",
+                &[("Depth", "0")],
+                CONNECT_TIMEOUT,
+                RETRY_TOTAL_TIMEOUT,
+            )
+            .await?;
+        response.ensure_success()?;
+        let xml = String::from_utf8_lossy(&response.body);
+        let date = xml
+            .split("<D:getlastmodified>")
+            .nth(1)
+            .and_then(|rest| rest.split('<').next());
+        Ok(date.and_then(parse_http_date_epoch))
+    }
 }
 
 /// True when `name` is a single safe path segment (the guest-side
 /// mirror of the bridge's basename validation for names it is about
 /// to join onto a download directory).
-fn is_safe_download_name(name: &str) -> bool {
+pub(crate) fn is_safe_download_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
@@ -735,6 +1515,38 @@ mod tests {
             percent_encode_segment("отчёт.txt"),
             "%D0%BE%D1%82%D1%87%D1%91%D1%82.txt"
         );
+    }
+
+    #[test]
+    fn percent_encode_path_keeps_separators_and_encodes_the_rest() {
+        assert_eq!(
+            percent_encode_path("sub dir/отчёт (1).pdf"),
+            "sub%20dir/%D0%BE%D1%82%D1%87%D1%91%D1%82%20%281%29.pdf"
+        );
+        assert_eq!(percent_encode_path("a/b-._~c.txt"), "a/b-._~c.txt");
+        assert_eq!(percent_encode_path("a+b"), "a%2Bb");
+    }
+
+    #[test]
+    fn http_date_parses_the_bridge_spelling_and_rejects_garbage() {
+        // 2015-10-21 07:28:00 GMT is epoch 1445412480 (the RFC 7231
+        // example instant).
+        assert_eq!(
+            parse_http_date_epoch("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(1_445_412_480)
+        );
+        assert_eq!(
+            parse_http_date_epoch("Thu, 01 Jan 1970 00:00:00 GMT"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_http_date_epoch("Sat, 29 Feb 2020 12:00:00 GMT"),
+            Some(1_582_977_600)
+        );
+        assert_eq!(parse_http_date_epoch("garbage"), None);
+        assert_eq!(parse_http_date_epoch("Wed, 21 Foo 2015 07:28:00 GMT"), None);
+        assert_eq!(parse_http_date_epoch("Wed, 21 Oct 2015 25:28:00 GMT"), None);
+        assert_eq!(parse_http_date_epoch(""), None);
     }
 
     #[test]

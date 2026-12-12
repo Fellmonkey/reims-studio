@@ -1,0 +1,659 @@
+//! The staged-paste machine and queued-input drain (phase 2c):
+//! the paste-snap protocol, inject/restore/quarantine, the paste
+//! signal and the keystroke fallback, split out of `agent.rs` to
+//! keep both files reviewable. The `impl Agent` block here can see
+//! the parent module's private state exactly like inline code.
+
+use super::*;
+
+/// The staged-paste hold for a frontmost bundle id (the shell stage
+/// snippet's table): terminals and busy apps read the pasteboard
+/// later than idle text fields, so they hold 1.2 s instead of the
+/// default 1.0 s. The lookup is best-effort — no frontmost app
+/// reads as the default hold.
+pub(super) fn paste_hold_for_bundle(bundle_id: Option<&str>) -> Duration {
+    const TERMINAL_BUNDLE_IDS: [&str; 8] = [
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "org.alacritty",
+        "net.kovidgoyal.kitty",
+        "io.wezfurlong.wezterm",
+        "dev.warp.Warp-Stable",
+        "com.github.wez.wezterm",
+    ];
+    if bundle_id.is_some_and(|id| TERMINAL_BUNDLE_IDS.contains(&id)) {
+        Duration::from_millis(1200)
+    } else {
+        Duration::from_secs(1)
+    }
+}
+
+/// Parses a persisted staged changeCount exactly like the shell
+/// validators: non-empty and digits only, else the value is treated
+/// as unseen (falling back to the next cc source, or to an
+/// unconditional restore).
+fn parse_cc_text(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok()
+}
+
+/// The six-bit value of one standard-alphabet base64 byte.
+fn base64_value(byte: u8) -> Option<u32> {
+    match byte {
+        b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+        b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+        b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Decodes one `/input/drain` base64 line the way the shell's
+/// `base64 -d` consumer does: standard alphabet, padding optional.
+/// `None` for any byte outside the alphabet.
+pub(super) fn base64_decode_line(line: &[u8]) -> Option<Vec<u8>> {
+    let values: Vec<u32> = line
+        .iter()
+        .filter(|&&byte| byte != b'=')
+        .map(|&byte| base64_value(byte))
+        .collect::<Option<Vec<_>>>()?;
+    let mut output = Vec::with_capacity(values.len() * 3 / 4);
+    for chunk in values.chunks(4) {
+        let mut accumulator: u32 = 0;
+        for (index, value) in chunk.iter().enumerate() {
+            accumulator |= value << (18 - 6 * index);
+        }
+        let packed = accumulator.to_be_bytes();
+        output.push(packed[1]);
+        if chunk.len() == 4 || chunk.len() > 2 {
+            output.push(packed[2]);
+        }
+        if chunk.len() == 4 {
+            output.push(packed[3]);
+        }
+    }
+    Some(output)
+}
+
+/// Writes `bytes` to `dest` atomically (temp beside the destination
+/// plus rename, like the shell's `mv` publishes and the AppleScript
+/// `writeToFile:atomically:`): a torn write never reads as a
+/// complete file. False when either step fails.
+fn write_atomic(dest: &Path, bytes: &[u8]) -> bool {
+    let tmp = tmp_path(dest);
+    if fs::write(&tmp, bytes).is_err() {
+        return false;
+    }
+    if fs::rename(&tmp, dest).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// The keystroke-fallback AppleScript snippet (plan variant (a):
+/// the thin snippet stays, CGEvent is not used), byte-identical to
+/// the shell agent's queued-input fallback snippet. It compiles
+/// under the `check-applescripts` workflow's osacompile gate
+/// (`crates/guest-agent/src/keystroke.applescript`).
+pub(super) const KEYSTROKE_SNIPPET: &str = include_str!("../keystroke.applescript");
+
+/// The bounded-runner budget of the shell keystroke fallback
+/// (`run_osascript_bounded 10`).
+const KEYSTROKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs the keystroke fallback snippet through `osascript` on stdin
+/// (`osascript - <text path>`, exactly the shell's argv shape) and
+/// reports whether it answered `ok` — a denied keystroke (missing
+/// Accessibility) must surface as failure so `input_failed` counts
+/// it instead of looking typed. The run is bounded like the shell
+/// `run_bounded` (10 s, then the child is killed).
+fn run_keystroke_snippet(text_path: &Path) -> bool {
+    use std::io::{Read as _, Write as _};
+    use std::process::{Command, Stdio};
+    let mut child = match Command::new("osascript")
+        .arg("-")
+        .arg(text_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(KEYSTROKE_SNIPPET.as_bytes()).is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= KEYSTROKE_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return false,
+        }
+    };
+    let mut output = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut output);
+    }
+    status.success() && output.trim_end_matches(['\r', '\n']) == "ok"
+}
+
+/// One successful staged-paste stage: the pasteboard changeCount
+/// the staged text landed under (persisted as `staged-cc` and the
+/// shell `manifest` cc) and the hold the frontmost bundle id
+/// selects.
+struct StagedPaste {
+    change_count: i64,
+    hold: Duration,
+}
+
+/// The outcome of one [`Agent::restore_paste_snapshot`]: the
+/// snapshot was written back, or the pasteboard had moved on (the
+/// user copied something new after staging) and was left alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreOutcome {
+    Restored,
+    KeptUserCopy,
+}
+
+impl Agent {
+    /// Records a queued-typing outcome tag (the shell
+    /// `set_input_last_error`): sanitized to `[a-z0-9-]`, empty reads
+    /// as `none`, persisted best-effort to `input-last-error` (no
+    /// trailing newline, like the shell `printf`).
+    fn set_input_last_error(&mut self, tag: &str) {
+        let mut sanitized = sanitize_tag(tag);
+        if sanitized.is_empty() {
+            sanitized = String::from("none");
+        }
+        let _ = fs::write(self.state_path("input-last-error"), &sanitized);
+        self.input_last_error = sanitized;
+    }
+
+    /// Sleeps one staged-paste hold (the shell `sleep "$hold_secs"`
+    /// after a confirmed paste signal), or runs the test sleeper.
+    fn sleep_paste_hold(&mut self, hold: Duration) {
+        if let Some(sleeper) = self.hold_sleeper.as_mut() {
+            sleeper(hold);
+        } else {
+            std::thread::sleep(hold);
+        }
+    }
+
+    /// The retained snapshot directory (`paste-snap`).
+    fn paste_snap_dir(&self) -> PathBuf {
+        self.state_path("paste-snap")
+    }
+
+    /// Removes the retained snapshot directory tree (the shell
+    /// `rm -rf "$paste_snap_dir" || true`): best effort, failures
+    /// never break the relay.
+    fn remove_paste_snap(&self) {
+        let _ = fs::remove_dir_all(self.paste_snap_dir());
+    }
+
+    /// Stages one queued text (the shell `stage_paste_snapshot`):
+    /// snapshot every capturable flavour to `snap-<item>-<n>.bin`
+    /// files, persist `manifest.txt` atomically BEFORE the clear,
+    /// write the text at pasteboard level with read-back
+    /// verification and the stealth markers, persist `staged-cc`,
+    /// and pick the hold from the frontmost bundle id. Any failure
+    /// is a plain `Err(())` — the caller branches on the on-disk
+    /// pre-clear markers (`manifest.txt` / `staged-cc`) exactly like
+    /// the shell does.
+    fn stage_paste_snapshot(&self, snap_dir: &Path, text: &str) -> Result<StagedPaste, ()> {
+        let cc_start = self
+            .pasteboard
+            .probe()
+            .map(|probe| probe.change_count)
+            .map_err(|_| ())?;
+        let snapshot = self.pasteboard.snapshot_flavors().map_err(|_| ())?;
+        // Detached flavour bins first (a write failure aborts before
+        // the manifest); the per-item index counts only captured
+        // flavours, like the snippet's `typeIndex`.
+        let mut manifest = String::new();
+        let mut current_item: Option<usize> = None;
+        let mut captured_in_item: usize = 0;
+        for flavor in &snapshot.flavors {
+            if current_item != Some(flavor.item_index) {
+                current_item = Some(flavor.item_index);
+                captured_in_item = 0;
+            }
+            let file_name = format!("snap-{}-{captured_in_item}.bin", flavor.item_index);
+            captured_in_item += 1;
+            if !write_atomic(&snap_dir.join(&file_name), &flavor.data) {
+                return Err(());
+            }
+            manifest.push_str(&format!(
+                "{}\t{}\t{file_name}\n",
+                flavor.item_index, flavor.type_name
+            ));
+        }
+        // A copy landing during the capture invalidates it (the
+        // snippet's post-capture changeCount comparison).
+        let cc_now = self
+            .pasteboard
+            .probe()
+            .map(|probe| probe.change_count)
+            .map_err(|_| ())?;
+        if cc_now != cc_start {
+            return Err(());
+        }
+        // A pasteboard whose every flavour is promised would be
+        // destroyed by staging+restore (an empty manifest restores
+        // empty): refuse before clearing anything.
+        if snapshot.item_count > 0 && snapshot.flavors.is_empty() {
+            return Err(());
+        }
+        // The manifest lands BEFORE the clear, atomically: the type
+        // names exist only in the backend capture, so a kill after
+        // the clear must still find them on disk.
+        if !write_atomic(&snap_dir.join("manifest.txt"), manifest.as_bytes()) {
+            return Err(());
+        }
+        // Stage the text pasteboard-level (never an item +
+        // writeObjects, which silently produced unreadable staged
+        // content in the shell agent's history): plain write, strict
+        // read-back, then the stealth markers (empty strings the
+        // clipboard managers skip), then the final read-back guard
+        // that re-writes the string when a marker disturbed it.
+        // No `staged-cc` exists until every check passed, so a
+        // failure here retains the snapshot for a later restore.
+        self.pasteboard.write_text(text, false).map_err(|_| ())?;
+        if self.pasteboard.text().ok().flatten().as_deref() != Some(text) {
+            return Err(());
+        }
+        self.pasteboard.write_text(text, true).map_err(|_| ())?;
+        let mut guard_resets: usize = 0;
+        loop {
+            if self.pasteboard.text().ok().flatten().as_deref() == Some(text) {
+                break;
+            }
+            if guard_resets >= 2 {
+                return Err(());
+            }
+            self.pasteboard.write_text(text, true).map_err(|_| ())?;
+            guard_resets += 1;
+        }
+        let staged_cc = self
+            .pasteboard
+            .probe()
+            .map(|probe| probe.change_count)
+            .map_err(|_| ())?;
+        // Persisted atomically right after staging: from here on a
+        // kill must find the cc file and retain the snapshot dir
+        // instead of deleting the only copy of the previous
+        // clipboard.
+        if !write_atomic(
+            &snap_dir.join("staged-cc"),
+            staged_cc.to_string().as_bytes(),
+        ) {
+            return Err(());
+        }
+        let hold = paste_hold_for_bundle(
+            self.pasteboard
+                .frontmost_bundle_id()
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        Ok(StagedPaste {
+            change_count: staged_cc,
+            hold,
+        })
+    }
+
+    /// Restores a retained snapshot (the shell
+    /// `restore_paste_snapshot`): `Some(cc)` restores only while the
+    /// pasteboard still holds exactly the staged content,
+    /// `None` restores unconditionally (the failure-only retained
+    /// path, where the snap files are the only copy left). A
+    /// manifest group whose bin files all vanished contributes no
+    /// flavour here (the shell created an empty item for it).
+    fn restore_paste_snapshot(
+        &self,
+        staged_cc: Option<u64>,
+        snap_dir: &Path,
+    ) -> Result<RestoreOutcome, ()> {
+        if let Some(expected) = staged_cc {
+            let current = self
+                .pasteboard
+                .probe()
+                .map(|probe| probe.change_count)
+                .map_err(|_| ())?;
+            if u64::try_from(current).ok() != Some(expected) {
+                return Ok(RestoreOutcome::KeptUserCopy);
+            }
+        }
+        let manifest_text = fs::read_to_string(snap_dir.join("manifest.txt")).unwrap_or_default();
+        let mut flavors: Vec<crate::SnapshotFlavor> = Vec::new();
+        for line in manifest_text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() != 3 {
+                continue;
+            }
+            let Ok(item_index) = parts[0].parse::<usize>() else {
+                continue;
+            };
+            let Ok(data) = fs::read(snap_dir.join(parts[2])) else {
+                continue;
+            };
+            flavors.push(crate::SnapshotFlavor {
+                item_index,
+                type_name: parts[1].to_owned(),
+                data,
+            });
+        }
+        self.pasteboard.restore_flavors(&flavors).map_err(|_| ())?;
+        Ok(RestoreOutcome::Restored)
+    }
+
+    /// Quarantines a wedged retained snapshot (the shell
+    /// `quarantine_wedged_paste_snap`): renames `paste-snap` aside
+    /// to `paste-snap.wedged.<unix-ts>` (with `-1`, `-2`, … suffixes
+    /// on same-second collisions) so a snapshot whose restore keeps
+    /// failing stops blocking every later inject. The wedged dir is
+    /// the only copy of that previous clipboard: preserved for
+    /// manual recovery, pruned to the latest 3 (numeric timestamp
+    /// order, a non-numeric suffix keys as 0 = oldest). Returns
+    /// false only when the rename itself fails; the `input_wedged`
+    /// counter bumps on success.
+    pub(super) fn quarantine_wedged_paste_snap(&self) -> bool {
+        let ts = epoch_secs().to_string();
+        let mut wedged_dir = self.state_path(&format!("paste-snap.wedged.{ts}"));
+        let mut suffix: u64 = 0;
+        while wedged_dir.exists() {
+            suffix += 1;
+            wedged_dir = self.state_path(&format!("paste-snap.wedged.{ts}-{suffix}"));
+        }
+        if fs::rename(self.paste_snap_dir(), &wedged_dir).is_err() {
+            return false;
+        }
+        self.bump_counter("input_wedged");
+        let mut wedged: Vec<(u64, PathBuf)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(self.config.state_dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(suffix) = name.strip_prefix("paste-snap.wedged.") else {
+                    continue;
+                };
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let numeric: String = suffix
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_digit())
+                    .collect();
+                let key = numeric.parse::<u64>().unwrap_or(0);
+                wedged.push((key, entry.path()));
+            }
+        }
+        wedged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if wedged.len() > 3 {
+            for (_, path) in &wedged[..wedged.len() - 3] {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+        true
+    }
+
+    /// Injects one queued text through the staged-paste machine
+    /// (the shell `inject_text_paste`, branch for branch): retained
+    /// snapshot restore-or-quarantine first, fresh stage, shell cc
+    /// persist, `POST /input/paste` signal, hold, conditional
+    /// restore. True only when the signal confirmed — a failed
+    /// post-paste restore does not un-confirm a landed paste (the
+    /// caller must not retry it with the keystroke fallback).
+    async fn inject_text_paste(&mut self, paste_seq: u64, text: &str) -> bool {
+        let snap_dir = self.paste_snap_dir();
+        let manifest_txt = snap_dir.join("manifest.txt");
+        let staged_cc_path = snap_dir.join("staged-cc");
+        // Retention is keyed on the pre-clear markers only.
+        if manifest_txt.exists() || staged_cc_path.exists() {
+            // Persisted cc: the shell `manifest` wins when valid,
+            // else the AS `staged-cc`; no valid cc anywhere means the
+            // unconditional restore.
+            let manifest_cc_path = snap_dir.join("manifest");
+            let mut persisted_cc: Option<u64> = None;
+            if manifest_cc_path.exists() {
+                persisted_cc = parse_cc_text(&read_state_text(&manifest_cc_path));
+            }
+            if persisted_cc.is_none() && staged_cc_path.exists() {
+                persisted_cc = parse_cc_text(&read_state_text(&staged_cc_path));
+            }
+            if manifest_txt.exists() {
+                match self.restore_paste_snapshot(persisted_cc, &snap_dir) {
+                    Ok(_) => {
+                        self.remove_paste_snap();
+                    }
+                    Err(()) => {
+                        self.bump_counter("input_failed");
+                        self.set_input_last_error("restore-failed");
+                        if !self.quarantine_wedged_paste_snap() {
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                // staged-cc without manifest.txt is unrestorable
+                // (the types are gone): drop the dir and proceed
+                // instead of wedging every later inject on it.
+                self.bump_counter("input_failed");
+                self.set_input_last_error("restore-failed");
+                self.remove_paste_snap();
+            }
+        }
+        self.remove_paste_snap();
+        if fs::create_dir_all(&snap_dir).is_err() {
+            self.set_input_last_error("persist-failed");
+            return false;
+        }
+        let staged = match self.stage_paste_snapshot(&snap_dir, text) {
+            Ok(staged) => staged,
+            Err(()) => {
+                self.set_input_last_error("stage-failed");
+                if staged_cc_path.exists() {
+                    // The stage landed but failed afterwards: try an
+                    // immediate conditional restore from the persisted
+                    // cc; retain the dir unless it restored.
+                    let Some(stage_cc) = parse_cc_text(&read_state_text(&staged_cc_path)) else {
+                        return false;
+                    };
+                    if !manifest_txt.exists() {
+                        return false;
+                    }
+                    if matches!(
+                        self.restore_paste_snapshot(Some(stage_cc), &snap_dir),
+                        Ok(RestoreOutcome::Restored)
+                    ) {
+                        self.remove_paste_snap();
+                    }
+                    return false;
+                }
+                if manifest_txt.exists() {
+                    // Past capture, before staged-cc: retain for the
+                    // next inject's restore.
+                    return false;
+                }
+                // Failed before the clear: the pasteboard is
+                // untouched, the dir goes away safely.
+                self.remove_paste_snap();
+                return false;
+            }
+        };
+        let Some(staged_cc) = u64::try_from(staged.change_count).ok() else {
+            self.bump_counter("input_failed");
+            self.set_input_last_error("persist-failed");
+            if !staged_cc_path.exists() && !manifest_txt.exists() {
+                self.remove_paste_snap();
+            }
+            return false;
+        };
+        // The shell cc persist (`manifest`, temp + rename inside the
+        // snap dir) plus the manifest.txt existence verify run
+        // BEFORE the signal: on any failure, restore immediately
+        // this cycle and never signal.
+        let mut persist_failed = !manifest_txt.exists();
+        if !persist_failed {
+            let tmp = snap_dir.join(format!("manifest.tmp-{}", std::process::id()));
+            let persisted = fs::write(&tmp, staged_cc.to_string()).is_ok()
+                && fs::rename(&tmp, snap_dir.join("manifest")).is_ok();
+            if !persisted {
+                persist_failed = true;
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        if persist_failed {
+            self.bump_counter("input_failed");
+            self.set_input_last_error("persist-failed");
+            if manifest_txt.exists()
+                && matches!(
+                    self.restore_paste_snapshot(Some(staged_cc), &snap_dir),
+                    Ok(RestoreOutcome::Restored | RestoreOutcome::KeptUserCopy)
+                )
+            {
+                self.remove_paste_snap();
+            }
+            return false;
+        }
+        // The paste signal: the bridge holds the request until the
+        // host presses the paste chord and confirms. The status
+        // file carries the final attempt's HTTP code (000 on a
+        // transport failure), like the shell's `-w` capture.
+        let status_path = self.state_path("paste-signal.status");
+        let _ = fs::write(&status_path, "");
+        let signal_result = self.client.post_paste_signal(paste_seq).await;
+        let signal_status = match &signal_result {
+            Ok(()) => String::from("200"),
+            Err(error) => error
+                .status()
+                .map_or_else(|| String::from("000"), |code| code.to_string()),
+        };
+        let _ = fs::write(&status_path, &signal_status);
+        let signal_ok = signal_result.is_ok();
+        if signal_ok {
+            self.sleep_paste_hold(staged.hold);
+        } else {
+            // 504 = the bridge held the request and the host never
+            // confirmed; a client timeout is the same question.
+            let tag = match &signal_result {
+                Err(ExchangeError::Status { status: 504, .. } | ExchangeError::Timeout) => {
+                    "signal-timeout"
+                }
+                _ => "signal-failed",
+            };
+            self.set_input_last_error(tag);
+        }
+        let mut restore_failed = false;
+        match self.restore_paste_snapshot(Some(staged_cc), &snap_dir) {
+            Ok(_) => {
+                self.remove_paste_snap();
+            }
+            Err(()) => {
+                // Keep the snapshot dir (with the persisted staged
+                // cc): the next inject retries the restore before
+                // removing anything, quarantining it aside if that
+                // restore fails again.
+                self.bump_counter("input_failed");
+                self.set_input_last_error("restore-failed");
+                restore_failed = true;
+            }
+        }
+        if signal_ok {
+            if !restore_failed {
+                self.set_input_last_error("ok");
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Runs the keystroke fallback for one queued text: the bounded
+    /// `osascript` snippet over the staged text file (or the test
+    /// runner seam). Its verdict decides `input_typed` vs
+    /// `input_failed` — no try wrapper on purpose, a denied
+    /// keystroke must count as failed.
+    fn run_keystroke_fallback(&mut self, text_path: &Path) -> bool {
+        if let Some(runner) = self.keystroke_runner.as_mut() {
+            return runner(text_path);
+        }
+        run_keystroke_snippet(text_path)
+    }
+
+    /// Drains and types the queued host input (the shell
+    /// `type_queued_input`, at its exact tick position after all
+    /// clipboard work): one base64 line per queued text, staged
+    /// inject per element, keystroke fallback when the inject did
+    /// not confirm. An unreachable bridge or an empty drain is a
+    /// no-op.
+    pub(super) async fn type_queued_input(&mut self) {
+        let Ok(body) = self.client.drain_input().await else {
+            return;
+        };
+        let _ = fs::write(self.state_path("input-drain.txt"), &body);
+        if body.is_empty() {
+            return;
+        }
+        let text_file = self.state_path("input-type.txt");
+        for raw_line in body.split(|byte| *byte == b'\n') {
+            let line: &[u8] = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if line.is_empty() {
+                continue;
+            }
+            let decoded = base64_decode_line(line).filter(|bytes| !bytes.is_empty());
+            let Some(decoded) = decoded else {
+                self.bump_counter("input_failed");
+                self.set_input_last_error("decode-failed");
+                continue;
+            };
+            if fs::write(&text_file, &decoded).is_err() {
+                self.bump_counter("input_failed");
+                self.set_input_last_error("decode-failed");
+                continue;
+            }
+            let Ok(text) = String::from_utf8(decoded) else {
+                // Unreachable through the real bridge (its queue is
+                // UTF-8 text); the shell stages it and both the
+                // stage and the fallback fail on the undecodable
+                // bytes instead.
+                self.bump_counter("input_failed");
+                self.set_input_last_error("decode-failed");
+                continue;
+            };
+            let paste_seq =
+                read_number_file(&self.state_path("paste-seq.count"), 0).saturating_add(1);
+            let _ = fs::write(self.state_path("paste-seq.count"), paste_seq.to_string());
+            if self.inject_text_paste(paste_seq, &text).await {
+                self.bump_counter("input_typed");
+                continue;
+            }
+            if self.run_keystroke_fallback(&text_file) {
+                self.bump_counter("input_typed");
+                self.set_input_last_error("ok");
+            } else {
+                self.bump_counter("input_failed");
+                self.set_input_last_error("keystroke-failed");
+            }
+        }
+    }
+}

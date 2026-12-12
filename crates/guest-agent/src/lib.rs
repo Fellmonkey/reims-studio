@@ -1,10 +1,8 @@
-//! Phase-1 spike for the future Rust guest agent: the pasteboard
-//! boundary plus a minimal host/guest clipboard-exchange client.
-//!
-//! This crate is deliberately only the boundary proven by
-//! `.agent/AGENT_REWRITE_PLAN.local.md` spike phase 1 — not the agent
-//! port. The production shell agent (`guest-agent/clip-agent.sh`) and
-//! its install path are untouched.
+//! The future Rust guest agent: the pasteboard boundary plus the
+//! host/guest clipboard exchange and, since phase 2a, the agent tick
+//! loop ([`agent`]) with the shell agent's legacy text path.
+//! The production shell agent (`guest-agent/clip-agent.sh`) and its
+//! install path are untouched until the phase-4 switch.
 //!
 //! # Layout
 //!
@@ -28,21 +26,42 @@
 //!   and image downloads, text/image posts, the `/files` portal and
 //!   `/clipboard/from-files` registration) plus the exchange
 //!   functions that move payloads between a [`Pasteboard`] and the
-//!   real `reims-guest-bridge` server. Phase 2 replaces this with
-//!   the full agent loop; the wire behaviour pinned here (200/304
-//!   longpoll, server-assigned `from-files` ids, size-verified
-//!   downloads before any pasteboard write, `host_last_id` echo
-//!   suppression) is the contract that loop must keep.
+//!   real `reims-guest-bridge` server. The wire behaviour pinned
+//!   here (200/304 longpoll, server-assigned `from-files` ids,
+//!   size-verified downloads before any pasteboard write,
+//!   `host_last_id` echo suppression) is the contract the agent
+//!   loop keeps.
+//! * [`agent`] — phases 2a/2b/2c: the shell agent's tick loop in
+//!   its exact order (longpoll -> detection with guest files/image
+//!   upload -> legacy text -> typed text/files/image apply ->
+//!   queued-input drain with the staged-paste machine -> overlay
+//!   publish), byte-identical state files/counters/overlay channel
+//!   including the in-flight `transfer` section. Phase 2d adds the
+//!   shared-folder roots layout, the mount tick (bounded probe,
+//!   fd-3 `mount_webdav`, mode flips) and the HTTP share-sync
+//!   worker behind the [`MountBackend`] seam and `flock` file
+//!   locks ([`try_acquire_file_lock`]) on the shell's lock files.
+//!   Phase 2e adds the frontmost identity report, the wingeom
+//!   FIFO-lifecycle and overlayd supervision, and signal-driven
+//!   graceful shutdown ([`ShutdownHandle`]) — the last phase-2
+//!   stubs.
 
+pub mod agent;
 pub mod bridge;
 
 #[cfg(target_os = "macos")]
 mod macos;
 
+pub use agent::{
+    Agent, AgentConfig, AgentConfigError, FileLockGuard, MountBackend, RealMountBackend,
+    ShutdownHandle, TickOutcome, file_checksum_bytes, is_mounted, json_escape, posix_cksum,
+    read_number_file, try_acquire_file_lock,
+};
 pub use bridge::{
     ApplyOutcome, BridgeClient, ClipboardMetaWire, ExchangeError, FileMetaWire, GuestExchangeState,
-    MetaResponse, PolicyHeader, apply_files_with_expected, percent_encode_segment, poll_and_apply,
-    upload_guest_files, upload_guest_image, upload_guest_text, verify_size,
+    MetaResponse, PolicyHeader, TransferOutcome, apply_files_with_expected, parse_http_date_epoch,
+    percent_encode_path, percent_encode_segment, poll_and_apply, upload_guest_files,
+    upload_guest_image, upload_guest_text, verify_size,
 };
 
 use std::path::PathBuf;
@@ -146,6 +165,61 @@ impl Probe {
     }
 }
 
+/// One captured pasteboard flavour: the detached `dataForType:` bytes
+/// of one type on one pasteboard item (the shell snapshot's `snap-*`
+/// bin files, one per manifest line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotFlavor {
+    /// Zero-based index of the pasteboard item the flavour came from
+    /// (the manifest's first column; kept across uncapturable items).
+    pub item_index: usize,
+    /// The pasteboard type string (`public.utf8-plain-text`, …).
+    pub type_name: String,
+    /// The flavour's detached data bytes.
+    pub data: Vec<u8>,
+}
+
+/// The result of one [`Pasteboard::snapshot_flavors`] capture: every
+/// capturable flavour plus the total item count (items whose every
+/// flavour was promised/uncapturable stay counted, so the staged
+/// paste machine can refuse to clear a pasteboard it cannot restore,
+/// exactly like the shell stage's `itemIndex > 0` guard).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PasteboardSnapshot {
+    /// Total pasteboard items seen, capturable or not.
+    pub item_count: usize,
+    /// Every captured flavour, in pasteboard item/type order.
+    pub flavors: Vec<SnapshotFlavor>,
+}
+
+/// The frontmost application identity (the shell `report_frontmost`
+/// sample: bundle id, localized name and process id from
+/// `NSWorkspace.frontmostApplication`). A missing bundle/name reads
+/// as empty and a pid of `0` (or below) reads as unknown, exactly as
+/// the shell snippet's missing-value handling leaves them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrontmostApp {
+    /// `bundleIdentifier` of the frontmost application (empty when
+    /// the application has no bundle).
+    pub bundle_id: String,
+    /// `localizedName` of the frontmost application (empty when the
+    /// application reports none).
+    pub name: String,
+    /// `processIdentifier` of the frontmost application (0 when the
+    /// application has no pid).
+    pub pid: i64,
+}
+
+/// True for promised (lazy) flavours bound to a live owner process:
+/// the shell snapshot skips `com.apple.pasteboard.promised-*` types
+/// and `NSPromiseContentsPboardType` because a one-shot capture
+/// cannot detach their data.
+#[must_use]
+pub fn is_promised_flavor(type_name: &str) -> bool {
+    type_name.starts_with("com.apple.pasteboard.promised-")
+        || type_name == "NSPromiseContentsPboardType"
+}
+
 /// The pasteboard boundary. Implementations replace the whole
 /// pasteboard content on every write (the shell agent's
 /// `clearContents` + write pattern), so a write never leaves stale
@@ -230,6 +304,53 @@ pub trait Pasteboard {
     /// no PNG signature or every macOS write path refused them, and
     /// [`PasteboardError::WriteRefused`] when the write is refused.
     fn write_image_png(&self, png: &[u8]) -> Result<(), PasteboardError>;
+
+    /// Captures every capturable flavour as detached bytes (the shell
+    /// staged-paste snapshot): promised/dynamic types are skipped via
+    /// [`is_promised_flavor`] and flavours without data are dropped,
+    /// while the total item count is preserved in the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PasteboardError`] when the backend itself fails.
+    fn snapshot_flavors(&self) -> Result<PasteboardSnapshot, PasteboardError>;
+
+    /// Replaces the pasteboard with the captured `flavors` (the shell
+    /// restore: one `NSPasteboardItem` per consecutive `item_index`
+    /// group, `setData:forType:` per flavour, then `writeObjects:` —
+    /// an empty list clears the pasteboard and writes nothing).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PasteboardError::WriteRefused`] when the backend
+    /// refuses the write.
+    fn restore_flavors(&self, flavors: &[SnapshotFlavor]) -> Result<(), PasteboardError>;
+
+    /// The bundle identifier of the frontmost application
+    /// (`NSWorkspace.frontmostApplication`), when one is reported.
+    /// The staged-paste machine holds longer for terminal bundle ids.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PasteboardError`] when the backend itself fails.
+    fn frontmost_bundle_id(&self) -> Result<Option<String>, PasteboardError>;
+
+    /// The frontmost application identity (bundle id, localized name
+    /// and pid) for the agent's identity report. The default derives
+    /// it from [`Pasteboard::frontmost_bundle_id`] with empty name
+    /// and pid 0; the macOS backend overrides it with the full
+    /// `NSWorkspace` sample and the fake with its fixture field.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PasteboardError`] when the backend itself fails.
+    fn frontmost(&self) -> Result<Option<FrontmostApp>, PasteboardError> {
+        Ok(self.frontmost_bundle_id()?.map(|bundle_id| FrontmostApp {
+            bundle_id,
+            name: String::new(),
+            pid: 0,
+        }))
+    }
 }
 
 /// The pasteboard of the platform this binary runs on: the real
@@ -251,47 +372,65 @@ pub fn system_pasteboard() -> Box<dyn Pasteboard> {
 #[derive(Debug, Default)]
 struct FakeInner {
     change_count: i64,
-    text: Option<String>,
-    stealth: bool,
-    filenames: Vec<String>,
-    url_paths: Vec<String>,
-    png: Vec<u8>,
-    tiff: Vec<u8>,
+    /// The flavour model: one flavour list per pasteboard item, in
+    /// order. Every derived view (text, file paths, image lengths) is
+    /// read back out of these bytes, so snapshot/restore round-trips
+    /// are lossless for the types the fake understands and preserve
+    /// unknown types verbatim.
+    items: Vec<Vec<(String, Vec<u8>)>>,
+    frontmost: Option<FrontmostApp>,
+    /// Failure-injection toggles for the staged-paste machine tests.
+    snapshot_fails: bool,
+    restore_fails: bool,
+}
+
+/// The fake's file-path flavour encoding: newline-joined paths, the
+/// `pbpaste` shape (a path containing a newline is as unrepresentable
+/// here as it is in the shell probe's line protocol).
+fn encode_paths(paths: &[String]) -> Vec<u8> {
+    paths.join("\n").into_bytes()
 }
 
 impl FakeInner {
     /// Replaces every flavour, as a real pasteboard write does.
     fn replace(&mut self) {
-        self.text = None;
-        self.stealth = false;
-        self.filenames.clear();
-        self.url_paths.clear();
-        self.png.clear();
-        self.tiff.clear();
+        self.items.clear();
         self.change_count += 1;
     }
 
+    /// The first item's data for `type_name` (the pasteboard-level
+    /// lookup every reader here performs).
+    fn flavor_data(&self, type_name: &str) -> Option<&[u8]> {
+        self.items.iter().find_map(|item| {
+            item.iter()
+                .find(|(name, _)| name == type_name)
+                .map(|(_, data)| data.as_slice())
+        })
+    }
+
+    fn text(&self) -> Option<String> {
+        self.flavor_data(TYPE_STRING)
+            .and_then(|data| String::from_utf8(data.to_vec()).ok())
+    }
+
+    fn paths_of(&self, type_name: &str) -> Vec<String> {
+        match self.flavor_data(type_name) {
+            Some(data) if !data.is_empty() => String::from_utf8_lossy(data)
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn types(&self) -> Vec<String> {
-        let mut types = Vec::new();
-        if !self.png.is_empty() {
-            types.push(TYPE_PNG.to_owned());
-        }
-        if !self.tiff.is_empty() {
-            types.push(TYPE_TIFF.to_owned());
-        }
-        if self.text.is_some() {
-            types.push(TYPE_STRING.to_owned());
-            if self.stealth {
-                types.push(TYPE_TRANSIENT.to_owned());
-                types.push(TYPE_AUTO_GENERATED.to_owned());
-                types.push(TYPE_CONCEALED.to_owned());
+        let mut types: Vec<String> = Vec::new();
+        for item in &self.items {
+            for (type_name, _) in item {
+                if !types.contains(type_name) {
+                    types.push(type_name.clone());
+                }
             }
-        }
-        if !self.filenames.is_empty() {
-            types.push(TYPE_FILENAMES.to_owned());
-        }
-        if !self.url_paths.is_empty() {
-            types.push(TYPE_FILE_URL.to_owned());
         }
         types
     }
@@ -300,10 +439,10 @@ impl FakeInner {
         Probe {
             change_count: self.change_count,
             types: self.types(),
-            filenames: self.filenames.clone(),
-            url_paths: self.url_paths.clone(),
-            image_png_len: self.png.len(),
-            image_tiff_len: self.tiff.len(),
+            filenames: self.paths_of(TYPE_FILENAMES),
+            url_paths: self.paths_of(TYPE_FILE_URL),
+            image_png_len: self.flavor_data(TYPE_PNG).map_or(0, <[_]>::len),
+            image_tiff_len: self.flavor_data(TYPE_TIFF).map_or(0, <[_]>::len),
         }
     }
 }
@@ -353,7 +492,7 @@ impl FakePasteboard {
     pub fn user_copy_text(&self, text: &str) {
         let mut inner = self.lock();
         inner.replace();
-        inner.text = Some(text.to_owned());
+        inner.items = vec![vec![(TYPE_STRING.to_owned(), text.as_bytes().to_vec())]];
     }
 
     /// Simulates the user copying files that publish the filenames
@@ -361,7 +500,7 @@ impl FakePasteboard {
     pub fn user_copy_files_filenames(&self, paths: &[String]) {
         let mut inner = self.lock();
         inner.replace();
-        inner.filenames = paths.to_vec();
+        inner.items = vec![vec![(TYPE_FILENAMES.to_owned(), encode_paths(paths))]];
     }
 
     /// Simulates the user copying files that publish only NSURL
@@ -369,7 +508,69 @@ impl FakePasteboard {
     pub fn user_copy_files_urls(&self, paths: &[String]) {
         let mut inner = self.lock();
         inner.replace();
-        inner.url_paths = paths.to_vec();
+        inner.items = vec![vec![(TYPE_FILE_URL.to_owned(), encode_paths(paths))]];
+    }
+
+    /// Simulates a file copy as `pbpaste` reads it back: the
+    /// filenames flavour plus the paths joined by newlines as the
+    /// plain text — the shape that forces the legacy text upload's
+    /// `clip_has_files` guard to keep file paths off the wire.
+    pub fn user_copy_files_with_pbpaste_text(&self, paths: &[String]) {
+        let mut inner = self.lock();
+        inner.replace();
+        inner.items = vec![vec![
+            (TYPE_FILENAMES.to_owned(), encode_paths(paths)),
+            (TYPE_STRING.to_owned(), paths.join("\n").into_bytes()),
+        ]];
+    }
+
+    /// Simulates the user copying arbitrary flavours: one
+    /// `(type, bytes)` list per pasteboard item, verbatim (promised
+    /// types included, for snapshot-skip tests).
+    pub fn user_copy_flavors(&self, items: Vec<Vec<(String, Vec<u8>)>>) {
+        let mut inner = self.lock();
+        inner.replace();
+        inner.items = items;
+    }
+
+    /// Sets the frontmost bundle id the fake reports (`None` reads as
+    /// no frontmost application), preserving any fixture name/pid
+    /// already set through [`FakePasteboard::set_frontmost`].
+    pub fn set_frontmost_bundle_id(&self, bundle_id: Option<String>) {
+        let mut inner = self.lock();
+        match (bundle_id, &mut inner.frontmost) {
+            (Some(bundle_id), Some(app)) => app.bundle_id = bundle_id,
+            (Some(bundle_id), None) => {
+                inner.frontmost = Some(FrontmostApp {
+                    bundle_id,
+                    name: String::new(),
+                    pid: 0,
+                });
+            }
+            (None, _) => inner.frontmost = None,
+        }
+    }
+
+    /// Sets the full frontmost fixture the fake reports (`None`
+    /// reads as no frontmost application, the shell snippet's
+    /// missing-value case).
+    pub fn set_frontmost(&self, frontmost: Option<FrontmostApp>) {
+        self.lock().frontmost = frontmost;
+    }
+
+    /// Arms (or clears) snapshot failure injection: while armed,
+    /// [`Pasteboard::snapshot_flavors`] refuses without touching the
+    /// contents, like a stage that dies before the clear.
+    pub fn set_snapshot_fails(&self, fails: bool) {
+        self.lock().snapshot_fails = fails;
+    }
+
+    /// Arms (or clears) restore failure injection: while armed,
+    /// [`Pasteboard::restore_flavors`] refuses without touching the
+    /// contents — the wedge-quarantine tests drive the staged machine
+    /// through a restore that keeps failing.
+    pub fn set_restore_fails(&self, fails: bool) {
+        self.lock().restore_fails = fails;
     }
 
     /// Simulates the user copying a PNG image.
@@ -377,7 +578,18 @@ impl FakePasteboard {
         debug_assert!(has_png_signature(png), "seeded image must be a PNG");
         let mut inner = self.lock();
         inner.replace();
-        inner.png = png.to_vec();
+        inner.items = vec![vec![(TYPE_PNG.to_owned(), png.to_vec())]];
+    }
+
+    /// Simulates the user copying a TIFF-only image (AppKit sources
+    /// that publish no PNG representation): `image_png` stays `None`
+    /// on the fake (it has no bitmap decoder), while on macOS the
+    /// backend re-encodes the same rep to PNG — the agent-level
+    /// capture therefore sees a PNG there and raw TIFF here.
+    pub fn user_copy_image_tiff(&self, tiff: &[u8]) {
+        let mut inner = self.lock();
+        inner.replace();
+        inner.items = vec![vec![(TYPE_TIFF.to_owned(), tiff.to_vec())]];
     }
 }
 
@@ -395,14 +607,21 @@ impl Pasteboard for FakePasteboard {
     }
 
     fn text(&self) -> Result<Option<String>, PasteboardError> {
-        Ok(self.lock().text.clone())
+        Ok(self.lock().text())
     }
 
     fn write_text(&self, text: &str, stealth: bool) -> Result<(), PasteboardError> {
         let mut inner = self.lock();
         inner.replace();
-        inner.text = Some(text.to_owned());
-        inner.stealth = stealth;
+        let mut item = vec![(TYPE_STRING.to_owned(), text.as_bytes().to_vec())];
+        if stealth {
+            // The stealth markers ride the same item with empty
+            // values, exactly as the staged-paste snippet writes them.
+            for marker in [TYPE_TRANSIENT, TYPE_AUTO_GENERATED, TYPE_CONCEALED] {
+                item.push((marker.to_owned(), Vec::new()));
+            }
+        }
+        inner.items = vec![item];
         Ok(())
     }
 
@@ -415,29 +634,23 @@ impl Pasteboard for FakePasteboard {
         // Files written by this backend are NSURL objects, exactly
         // like the macOS `writeObjects:` of NSURLs: they land in the
         // URL source, never the filenames source.
-        inner.url_paths = paths
+        let path_strings: Vec<String> = paths
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
+        inner.items = vec![vec![(
+            TYPE_FILE_URL.to_owned(),
+            encode_paths(&path_strings),
+        )]];
         Ok(())
     }
 
     fn image_png(&self) -> Result<Option<Vec<u8>>, PasteboardError> {
-        let inner = self.lock();
-        Ok(if inner.png.is_empty() {
-            None
-        } else {
-            Some(inner.png.clone())
-        })
+        Ok(self.lock().flavor_data(TYPE_PNG).map(<[u8]>::to_vec))
     }
 
     fn image_tiff(&self) -> Result<Option<Vec<u8>>, PasteboardError> {
-        let inner = self.lock();
-        Ok(if inner.tiff.is_empty() {
-            None
-        } else {
-            Some(inner.tiff.clone())
-        })
+        Ok(self.lock().flavor_data(TYPE_TIFF).map(<[u8]>::to_vec))
     }
 
     fn write_image_png(&self, png: &[u8]) -> Result<(), PasteboardError> {
@@ -446,8 +659,71 @@ impl Pasteboard for FakePasteboard {
         }
         let mut inner = self.lock();
         inner.replace();
-        inner.png = png.to_vec();
+        inner.items = vec![vec![(TYPE_PNG.to_owned(), png.to_vec())]];
         Ok(())
+    }
+
+    fn snapshot_flavors(&self) -> Result<PasteboardSnapshot, PasteboardError> {
+        let inner = self.lock();
+        if inner.snapshot_fails {
+            return Err(PasteboardError::WriteRefused(String::from(
+                "simulated snapshot failure",
+            )));
+        }
+        let mut flavors = Vec::new();
+        for (item_index, item) in inner.items.iter().enumerate() {
+            for (type_name, data) in item {
+                if is_promised_flavor(type_name) {
+                    continue;
+                }
+                flavors.push(SnapshotFlavor {
+                    item_index,
+                    type_name: type_name.clone(),
+                    data: data.clone(),
+                });
+            }
+        }
+        Ok(PasteboardSnapshot {
+            item_count: inner.items.len(),
+            flavors,
+        })
+    }
+
+    fn restore_flavors(&self, flavors: &[SnapshotFlavor]) -> Result<(), PasteboardError> {
+        let mut inner = self.lock();
+        if inner.restore_fails {
+            return Err(PasteboardError::WriteRefused(String::from(
+                "simulated restore failure",
+            )));
+        }
+        inner.replace();
+        // One item per consecutive item_index group, mirroring the
+        // shell restore's manifest grouping.
+        let mut items: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
+        let mut current: Option<usize> = None;
+        for flavor in flavors {
+            if current != Some(flavor.item_index) {
+                items.push(Vec::new());
+                current = Some(flavor.item_index);
+            }
+            if let Some(item) = items.last_mut() {
+                item.push((flavor.type_name.clone(), flavor.data.clone()));
+            }
+        }
+        inner.items = items;
+        Ok(())
+    }
+
+    fn frontmost_bundle_id(&self) -> Result<Option<String>, PasteboardError> {
+        Ok(self
+            .lock()
+            .frontmost
+            .as_ref()
+            .map(|app| app.bundle_id.clone()))
+    }
+
+    fn frontmost(&self) -> Result<Option<FrontmostApp>, PasteboardError> {
+        Ok(self.lock().frontmost.clone())
     }
 }
 
@@ -622,5 +898,144 @@ mod tests {
         assert_eq!(probe.change_count, 3);
         assert!(probe.file_paths().is_empty());
         assert_eq!(probe.types, vec![TYPE_PNG]);
+    }
+
+    #[test]
+    fn snapshot_skips_promised_flavours_but_counts_items() {
+        let fake = FakePasteboard::new();
+        fake.user_copy_flavors(vec![
+            vec![
+                (TYPE_STRING.to_owned(), b"hi".to_vec()),
+                (
+                    "com.apple.pasteboard.promised-file".to_owned(),
+                    b"lazy".to_vec(),
+                ),
+                ("NSPromiseContentsPboardType".to_owned(), b"lazy".to_vec()),
+            ],
+            vec![(TYPE_PNG.to_owned(), SAMPLE_PNG_1X1.to_vec())],
+        ]);
+        let snapshot = fake.snapshot_flavors().expect("snapshot");
+        assert_eq!(snapshot.item_count, 2, "promised-only items still count");
+        assert_eq!(
+            snapshot.flavors,
+            vec![
+                SnapshotFlavor {
+                    item_index: 0,
+                    type_name: TYPE_STRING.to_owned(),
+                    data: b"hi".to_vec(),
+                },
+                SnapshotFlavor {
+                    item_index: 1,
+                    type_name: TYPE_PNG.to_owned(),
+                    data: SAMPLE_PNG_1X1.to_vec(),
+                },
+            ]
+        );
+        assert!(is_promised_flavor("com.apple.pasteboard.promised-x"));
+        assert!(is_promised_flavor("NSPromiseContentsPboardType"));
+        assert!(!is_promised_flavor(TYPE_PNG));
+    }
+
+    #[test]
+    fn restore_flavors_round_trips_files_text_and_image() {
+        // File buffer: the filenames flavour survives a snapshot taken
+        // over a staged text write and a restore afterwards.
+        let fake = FakePasteboard::with_filenames(vec![
+            String::from("/tmp/a.txt"),
+            String::from("/tmp/b.txt"),
+        ]);
+        let snapshot = fake.snapshot_flavors().expect("snapshot");
+        fake.write_text("staged", true).expect("stage");
+        assert_eq!(fake.text().expect("staged text").as_deref(), Some("staged"));
+        fake.restore_flavors(&snapshot.flavors).expect("restore");
+        let probe = fake.probe().expect("probe");
+        assert_eq!(probe.file_paths(), ["/tmp/a.txt", "/tmp/b.txt"]);
+        assert_eq!(fake.text().expect("restored text"), None);
+
+        // Multi-item flavours keep their grouping and unknown types.
+        let fake = FakePasteboard::new();
+        fake.user_copy_flavors(vec![
+            vec![
+                (TYPE_STRING.to_owned(), "keep me".as_bytes().to_vec()),
+                ("com.example.custom".to_owned(), vec![1, 2, 3]),
+            ],
+            vec![(TYPE_PNG.to_owned(), SAMPLE_PNG_1X1.to_vec())],
+        ]);
+        let snapshot = fake.snapshot_flavors().expect("snapshot");
+        fake.user_copy_text("overwrite");
+        fake.restore_flavors(&snapshot.flavors).expect("restore");
+        assert_eq!(fake.text().expect("text").as_deref(), Some("keep me"));
+        assert_eq!(
+            fake.image_png().expect("png").as_deref(),
+            Some(SAMPLE_PNG_1X1.as_slice())
+        );
+        let restored = fake.snapshot_flavors().expect("re-snapshot");
+        assert_eq!(restored.flavors, snapshot.flavors);
+
+        // An empty flavour list clears the pasteboard (the shell's
+        // empty-manifest restore).
+        fake.restore_flavors(&[]).expect("clearing restore");
+        assert_eq!(fake.probe().expect("probe").types, Vec::<String>::new());
+        assert_eq!(fake.snapshot_flavors().expect("snapshot").item_count, 0);
+    }
+
+    #[test]
+    fn restore_failure_injection_leaves_contents_untouched() {
+        let fake = FakePasteboard::new();
+        fake.user_copy_text("staged");
+        fake.set_restore_fails(true);
+        assert!(fake.restore_flavors(&[]).is_err());
+        assert_eq!(fake.text().expect("text").as_deref(), Some("staged"));
+        fake.set_restore_fails(false);
+        fake.restore_flavors(&[]).expect("restore after disarm");
+        assert_eq!(fake.text().expect("text"), None);
+
+        fake.set_snapshot_fails(true);
+        assert!(fake.snapshot_flavors().is_err());
+    }
+
+    #[test]
+    fn fake_frontmost_fixture_carries_name_and_pid() {
+        let fake = FakePasteboard::new();
+        assert_eq!(fake.frontmost().expect("frontmost"), None);
+        fake.set_frontmost(Some(FrontmostApp {
+            bundle_id: String::from("com.apple.Terminal"),
+            name: String::from("Terminal"),
+            pid: 4321,
+        }));
+        assert_eq!(
+            fake.frontmost().expect("frontmost"),
+            Some(FrontmostApp {
+                bundle_id: String::from("com.apple.Terminal"),
+                name: String::from("Terminal"),
+                pid: 4321,
+            })
+        );
+        assert_eq!(
+            fake.frontmost_bundle_id().expect("bundle").as_deref(),
+            Some("com.apple.Terminal")
+        );
+        // The bundle-id setter preserves the fixture name/pid, and
+        // clearing it clears the whole sample.
+        fake.set_frontmost_bundle_id(Some("com.apple.finder".to_owned()));
+        let app = fake.frontmost().expect("frontmost").expect("sample");
+        assert_eq!(app.bundle_id, "com.apple.finder");
+        assert_eq!(app.name, "Terminal");
+        assert_eq!(app.pid, 4321);
+        fake.set_frontmost_bundle_id(None);
+        assert_eq!(fake.frontmost().expect("frontmost"), None);
+    }
+
+    #[test]
+    fn frontmost_bundle_id_defaults_to_none_and_is_settable() {
+        let fake = FakePasteboard::new();
+        assert_eq!(fake.frontmost_bundle_id().expect("frontmost"), None);
+        fake.set_frontmost_bundle_id(Some("com.apple.Terminal".to_owned()));
+        assert_eq!(
+            fake.frontmost_bundle_id().expect("frontmost").as_deref(),
+            Some("com.apple.Terminal")
+        );
+        fake.set_frontmost_bundle_id(None);
+        assert_eq!(fake.frontmost_bundle_id().expect("frontmost"), None);
     }
 }

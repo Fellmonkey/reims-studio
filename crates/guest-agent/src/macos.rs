@@ -15,11 +15,14 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2_app_kit::{
     NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey, NSImage, NSPasteboard,
-    NSPasteboardItem, NSPasteboardType, NSPasteboardWriting,
+    NSPasteboardItem, NSPasteboardType, NSPasteboardWriting, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
 
-use crate::{Pasteboard, PasteboardError, Probe, has_png_signature};
+use crate::{
+    FrontmostApp, Pasteboard, PasteboardError, PasteboardSnapshot, Probe, SnapshotFlavor,
+    has_png_signature, is_promised_flavor,
+};
 
 fn general() -> Retained<NSPasteboard> {
     NSPasteboard::generalPasteboard()
@@ -283,5 +286,101 @@ impl Pasteboard for MacPasteboard {
             return write_objects(&objects);
         }
         Err(PasteboardError::InvalidImage)
+    }
+
+    fn snapshot_flavors(&self) -> Result<PasteboardSnapshot, PasteboardError> {
+        let pasteboard = general();
+        let Some(items) = pasteboard.pasteboardItems() else {
+            return Ok(PasteboardSnapshot::default());
+        };
+        let items = items.to_vec();
+        let mut flavors = Vec::new();
+        for (item_index, item) in items.iter().enumerate() {
+            for ty in item.types().to_vec() {
+                let type_name = ty.to_string();
+                // Promised flavours are bound to a live owner process
+                // and cannot be captured from a one-shot reader — the
+                // shell snapshot skips exactly these types.
+                if is_promised_flavor(&type_name) {
+                    continue;
+                }
+                if let Some(data) = item.dataForType(&ty) {
+                    flavors.push(SnapshotFlavor {
+                        item_index,
+                        type_name,
+                        data: data.to_vec(),
+                    });
+                }
+            }
+        }
+        Ok(PasteboardSnapshot {
+            item_count: items.len(),
+            flavors,
+        })
+    }
+
+    fn restore_flavors(&self, flavors: &[SnapshotFlavor]) -> Result<(), PasteboardError> {
+        // One item per consecutive item_index group, mirroring the
+        // shell restore's manifest walk. `setData:forType:` results
+        // are ignored there too; only the final `writeObjects:` gates
+        // the restore.
+        let mut items: Vec<Retained<NSPasteboardItem>> = Vec::new();
+        let mut current: Option<usize> = None;
+        for flavor in flavors {
+            if current != Some(flavor.item_index) {
+                items.push(NSPasteboardItem::new());
+                current = Some(flavor.item_index);
+            }
+            if let Some(item) = items.last() {
+                let data = NSData::with_bytes(&flavor.data);
+                let ty = NSString::from_str(&flavor.type_name);
+                item.setData_forType(&data, &ty);
+            }
+        }
+        let pasteboard = general();
+        pasteboard.clearContents();
+        if items.is_empty() {
+            return Ok(());
+        }
+        let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
+            .into_iter()
+            .map(ProtocolObject::from_retained)
+            .collect();
+        let array = NSArray::from_retained_slice(&objects);
+        if pasteboard.writeObjects(&array) {
+            Ok(())
+        } else {
+            Err(PasteboardError::WriteRefused(String::from(
+                "restore writeObjects returned false",
+            )))
+        }
+    }
+
+    fn frontmost_bundle_id(&self) -> Result<Option<String>, PasteboardError> {
+        let workspace = NSWorkspace::sharedWorkspace();
+        Ok(workspace
+            .frontmostApplication()
+            .and_then(|app| app.bundleIdentifier())
+            .map(|bundle_id| bundle_id.to_string()))
+    }
+
+    fn frontmost(&self) -> Result<Option<FrontmostApp>, PasteboardError> {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let Some(app) = workspace.frontmostApplication() else {
+            return Ok(None);
+        };
+        // The shell snippet leaves missing bundle/name as empty
+        // strings and an unparseable pid as 0; `processIdentifier`
+        // reports -1 for an application without a pid, which the
+        // agent's report formatter sanitizes the same way.
+        Ok(Some(FrontmostApp {
+            bundle_id: app
+                .bundleIdentifier()
+                .map_or_else(String::new, |bundle_id| bundle_id.to_string()),
+            name: app
+                .localizedName()
+                .map_or_else(String::new, |name| name.to_string()),
+            pid: i64::from(app.processIdentifier()),
+        }))
     }
 }

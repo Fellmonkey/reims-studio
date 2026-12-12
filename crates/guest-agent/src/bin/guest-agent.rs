@@ -1,4 +1,12 @@
-//! `guest-agent` — phase-1 spike binary (no agent loop yet).
+//! `guest-agent` — phase-1 spike modes plus the phase-2a/2b agent
+//! loop.
+//!
+//! * `--agent` — the agent tick loop (legacy text sync plus typed
+//!   files/image sync in both directions; the later subsystems are
+//!   positional stubs). Configuration comes
+//!   from the environment exactly like the shell agent
+//!   (`REIMS_BRIDGE_TOKEN` required, host/port/max-bytes optional).
+//!   Not wired into the guest install yet (phase 4).
 //!
 //! Hidden validation modes for the orchestrator's live-VM checks:
 //!
@@ -13,23 +21,54 @@
 //!   stage passed. On non-macOS the fake in-memory backend runs the
 //!   same round-trips (`backend=fake-memory` says so).
 //! * `--version` / `--help` — smoke and usage. Anything else is a
-//!   usage error (exit 2); there is no agent loop in the spike.
+//!   usage error (exit 2).
 
 use std::path::PathBuf;
 
-use reims_guest_agent::{Pasteboard, SAMPLE_PNG_1X1, has_png_signature, system_pasteboard};
+use reims_guest_agent::{
+    Agent, AgentConfig, Pasteboard, SAMPLE_PNG_1X1, has_png_signature, system_pasteboard,
+};
 
 const USAGE: &str = "\
-guest-agent (phase-1 pasteboard spike)
+guest-agent (pasteboard spike + phase-2a/2b agent loop)
 
 USAGE:
+  guest-agent --agent        run the agent tick loop (typed sync)
   guest-agent --probe-once   print one pasteboard probe (key=value lines)
   guest-agent --selftest     text/files/image write+read-back round-trips
-  guest-agent --version      print the spike version
+  guest-agent --version      print the version
   guest-agent --help         print this usage
 
-There is no agent loop in the spike; unknown modes are usage errors.
+Unknown modes are usage errors.
 ";
+
+/// `--agent`: build the loop from the environment and run it until
+/// Ctrl-C. A missing bridge token is a startup failure (exit 1),
+/// mirroring the shell agent's required-variable abort.
+fn run_agent() -> i32 {
+    let config = match AgentConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("guest-agent: {error}");
+            return 1;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("guest-agent: cannot start the agent runtime: {error}");
+            return 1;
+        }
+    };
+    runtime.block_on(async {
+        let mut agent = Agent::new(config, system_pasteboard());
+        agent.run().await;
+    });
+    0
+}
 
 fn probe_once(pasteboard: &dyn Pasteboard) -> i32 {
     match pasteboard.probe() {
@@ -164,9 +203,10 @@ fn main() {
             0
         }
         ["--version"] => {
-            println!("guest-agent {} (phase-1 spike)", env!("CARGO_PKG_VERSION"));
+            println!("guest-agent {}", env!("CARGO_PKG_VERSION"));
             0
         }
+        ["--agent"] => run_agent(),
         ["--probe-once"] => probe_once(pasteboard.as_ref()),
         ["--selftest"] => selftest(pasteboard.as_ref()),
         _ => {

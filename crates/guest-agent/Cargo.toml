@@ -11,7 +11,8 @@ repository.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+# `signal` for the agent loop's Ctrl-C shutdown (cfg-gated unix/windows).
+tokio = { workspace = true, features = ["signal"] }
 
 # macOS pasteboard backend only (phase-1 spike, cfg-gated). The crate
 # still builds and tests everywhere: off macOS the backend is an

@@ -423,6 +423,26 @@ fn process_spawning_stays_in_known_modules() {
         "crates/clip-tool/src/main.rs",
         "crates/clip-tool/src/wayland.rs",
         "crates/clip-tool/src/x11/daemon.rs",
+        // The guest agent's network report shells out to the same
+        // short-lived macOS probes the shell agent used (ipconfig,
+        // route, mount); they remain subprocesses by design.
+        "crates/guest-agent/src/agent.rs",
+        // The staged-paste module owns the one remaining subprocess
+        // of the queued-typing flow: the bounded `osascript -`
+        // keystroke-fallback spawn (the shell agent's snippet 07,
+        // kept as a standalone .applescript under the osacompile
+        // gate). Split out of agent.rs for the 2800-line cap.
+        "crates/guest-agent/src/agent/staged.rs",
+        // The share module owns the mount machine's spawns (the
+        // `mount_webdav` fd-3 credential attempt; listing/probe/
+        // unmount go through agent.rs's bounded runner). Split
+        // out of agent.rs for the same line cap.
+        "crates/guest-agent/src/agent/share.rs",
+        // The supervision module owns the resident helpers' spawns
+        // (phase 2e: the wingeom FIFO helper + reader thread, the
+        // overlayd spawn, and the `ps`/`mkfifo` liveness probes).
+        // Split out of agent.rs for the same line cap.
+        "crates/guest-agent/src/agent/supervision.rs",
     ];
     let bad = offenders(&root, &files, "Command::new(", ALLOWLIST);
     assert!(
