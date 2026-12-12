@@ -1,30 +1,23 @@
 name: Check AppleScript snippets
 
-# Every AppleScript snippet embedded in guest-agent/clip-agent.sh is a
-# heredoc fed to osascript through run_osascript_bounded. The Python
-# contract tests cannot compile those snippets (there is no AppleScript
-# compiler off macOS), so syntax errors like the old
-# `probeData's length()` or the FileURL bookmark iteration only
-# surfaced on a live VM. This job extracts the snippets and
-# compile-checks each one with osacompile on a macOS runner, so a
-# broken heredoc fails CI with its source lines before anyone boots a
-# guest. osacompile is the stock macOS compiler (/usr/bin/osacompile,
-# part of every macOS runner image) and only compiles: `on run` bodies
-# never execute.
+# The Rust guest agent (crates/guest-agent) keeps ONE AppleScript
+# snippet: the queued-typing keystroke fallback, shipped as a standalone
+# file (src/keystroke.applescript, include_str! and fed to `osascript -`
+# on stdin). There is no AppleScript compiler off macOS, so a syntax
+# error in that snippet would otherwise only surface on a live VM; this
+# job compile-checks it with osacompile on a macOS runner. osacompile is
+# the stock macOS compiler (/usr/bin/osacompile, part of every macOS
+# runner image) and only compiles: `on run` bodies never execute.
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - guest-agent/clip-agent.sh
       - crates/guest-agent/src/keystroke.applescript
-      - scripts/ci/extract_applescripts.py
       - .github/workflows/check-applescripts.yml
   pull_request:
     paths:
-      - guest-agent/clip-agent.sh
       - crates/guest-agent/src/keystroke.applescript
-      - scripts/ci/extract_applescripts.py
       - .github/workflows/check-applescripts.yml
 
 permissions:
@@ -32,7 +25,7 @@ permissions:
 
 jobs:
   compile-applescripts:
-    name: Compile embedded AppleScript snippets
+    name: Compile the guest-agent keystroke snippet
     runs-on: macos-latest
     timeout-minutes: 10
     steps:
@@ -40,19 +33,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Extract AppleScript snippets
+      - name: Compile the keystroke snippet with osacompile
         shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/ci/extract_applescripts.py \
-            guest-agent/clip-agent.sh applescript-snippets
-          cat applescript-snippets/manifest.json
-
-      - name: Compile snippets with osacompile
-        shell: bash
-        # No `set -e`: every snippet is compiled so one run reports all
-        # failures, each annotated with the snippet name and the source
-        # lines recorded in manifest.tsv by the extractor.
         run: |
           set -uo pipefail
           if ! command -v osacompile >/dev/null 2>&1; then
@@ -60,48 +42,9 @@ jobs:
             exit 1
           fi
           mkdir -p applescript-snippets/compiled
-          checked=0
-          failed=0
-          for snippet in applescript-snippets/snippet-*.applescript; do
-            [ -e "${snippet}" ] || continue
-            checked=$((checked + 1))
-            name="$(basename "${snippet}")"
-            row="$(awk -F '\t' -v f="${name}" '$1 == f {print; exit}' applescript-snippets/manifest.tsv)"
-            if [ -z "${row}" ]; then
-              echo "::error::no manifest.tsv row for ${name}"
-              failed=1
-              continue
-            fi
-            src_start="$(printf '%s\n' "${row}" | cut -f3)"
-            src_end="$(printf '%s\n' "${row}" | cut -f4)"
-            echo "osacompile ${name} (guest-agent/clip-agent.sh:${src_start}-${src_end})"
-            if ! osacompile -l AppleScript -o "applescript-snippets/compiled/${name}.scpt" "${snippet}"; then
-              echo "::error file=guest-agent/clip-agent.sh,line=${src_start},title=${name}::${name} failed to compile (source lines ${src_start}-${src_end}); see manifest.json above"
-              failed=1
-            fi
-          done
-          echo "checked ${checked} AppleScript snippet(s)"
-          cat applescript-snippets/manifest.json
-          if [ "${checked}" -eq 0 ]; then
-            echo "::error::no AppleScript snippets were extracted"
-            exit 1
-          fi
-          exit "${failed}"
-
-      # The Rust guest agent (crates/guest-agent) keeps ONE AppleScript
-      # snippet: the queued-typing keystroke fallback, shipped as a
-      # standalone file (src/keystroke.applescript, include_str! and
-      # fed to `osascript -` on stdin). The extractor above only sees
-      # clip-agent.sh heredocs, so compile this file directly — the
-      # same osacompile gate, no extraction step needed.
-      - name: Compile the guest-agent keystroke snippet
-        shell: bash
-        run: |
-          set -uo pipefail
-          mkdir -p applescript-snippets/compiled
           echo "osacompile crates/guest-agent/src/keystroke.applescript"
           if ! osacompile -l AppleScript -o "applescript-snippets/compiled/keystroke.applescript.scpt" crates/guest-agent/src/keystroke.applescript; then
             echo "::error file=crates/guest-agent/src/keystroke.applescript,title=keystroke.applescript::crates/guest-agent/src/keystroke.applescript failed to compile; see the osacompile output above"
             exit 1
           fi
-          echo "checked 1 Rust guest-agent AppleScript snippet(s)"
+          echo "checked 1 AppleScript snippet(s)"

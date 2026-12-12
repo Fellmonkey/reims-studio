@@ -3,7 +3,8 @@
 //! directions (2b), ported behind the crate's [`Pasteboard`] trait.
 //!
 //! The tick order, markers, state files, counters and overlay channel
-//! mirror `guest-agent/clip-agent.sh` (the source of truth) exactly:
+//! mirror the former shell agent (`guest-agent/clip-agent.sh`, deleted
+//! in phase 4) exactly:
 //! foreground longpoll -> cadence jobs -> guest detection and upload
 //! (`sync_guest_typed`: files win over image) -> legacy host text
 //! apply -> legacy guest text upload -> typed apply (text, files,
@@ -2408,20 +2409,20 @@ mod tests {
 
     #[test]
     fn keystroke_snippet_is_the_shell_fallback_verbatim() {
-        assert!(KEYSTROKE_SNIPPET.starts_with("use framework \"AppKit\"\n"));
+        // Normalize first: a Windows checkout may deliver CRLF despite
+        // the eol=lf gitattributes pin if the file predates it.
+        let snippet = KEYSTROKE_SNIPPET.replace("\r\n", "\n");
+        assert!(snippet.starts_with("use framework \"AppKit\"\n"));
+        assert!(snippet.contains("on run argv"), "argv contract: {snippet}");
         assert!(
-            KEYSTROKE_SNIPPET.contains("on run argv"),
-            "argv contract: {KEYSTROKE_SNIPPET}"
+            snippet.contains("tell application \"System Events\" to keystroke typeText"),
+            "the System Events keystroke line: {snippet}"
         );
         assert!(
-            KEYSTROKE_SNIPPET.contains("tell application \"System Events\" to keystroke typeText"),
-            "the System Events keystroke line: {KEYSTROKE_SNIPPET}"
+            snippet.contains("dataWithContentsOfFile:(item 1 of argv)"),
+            "reads the staged text file: {snippet}"
         );
-        assert!(
-            KEYSTROKE_SNIPPET.contains("dataWithContentsOfFile:(item 1 of argv)"),
-            "reads the staged text file: {KEYSTROKE_SNIPPET}"
-        );
-        assert!(KEYSTROKE_SNIPPET.trim_end().ends_with("end run"));
+        assert!(snippet.trim_end().ends_with("end run"));
     }
 
     #[test]

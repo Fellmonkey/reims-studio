@@ -36,7 +36,6 @@ use crate::is_udif_dmg;
 use crate::kexts_in_order;
 use crate::load_vm_config;
 use crate::preflight_input;
-use crate::prepare_guest_agent;
 use crate::prepare_installer_sync;
 use crate::run_with_progress;
 use crate::save_settings;
@@ -821,75 +820,6 @@ fn a_blank_screen_dump_never_replaces_the_last_preview() {
 }
 
 #[test]
-fn guest_scripts_use_the_qemu_default_gateway() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    prepare_guest_agent(directory.path(), "token-123", "8080").expect("prepare guest agent");
-    let share = directory.path().join("share");
-    let install = std::fs::read_to_string(share.join("install.sh")).expect("install.sh");
-    let agent = std::fs::read_to_string(share.join("clip-agent.sh")).expect("clip-agent.sh");
-    let plist = std::fs::read_to_string(share.join("reims-clip-agent.plist")).expect("plist");
-    // Guest shells choke on CR: a Windows checkout must not leak CRLF through.
-    assert!(!install.contains('\r'));
-    assert!(!agent.contains('\r'));
-    assert!(!plist.contains('\r'));
-    assert!(install.contains("http://10.0.2.2:8080"));
-    assert!(agent.contains(":-10.0.2.2}"));
-    assert!(agent.contains("/dav\""));
-    assert!(!install.contains("10.222.0.2"));
-    assert!(!agent.contains("10.222.0.2"));
-    assert!(!agent.contains("REPLACE_WITH_SLIRP_GATEWAY"));
-    // /usr/local/bin is not writable for a standard macOS user: the agent
-    // installs into the home directory and the plist is rewritten to match.
-    // Atomic install: downloads land on .tmp siblings, then move into place.
-    assert!(install.contains("-o \"$HOME/.local/bin/reims-clip-agent.sh.tmp\""));
-    assert!(install.contains("-o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\""));
-    assert!(install.contains(
-        "mv \"$HOME/.local/bin/reims-clip-agent.sh.tmp\" \"$HOME/.local/bin/reims-clip-agent.sh\""
-    ));
-    assert!(install.contains(
-        "mv \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\""
-    ));
-    assert!(
-        install.contains("sed -i '' \"s|/usr/local/bin/reims-clip-agent.sh|$agent_bin_escaped|\"")
-    );
-    assert!(install.contains("--connect-timeout 5 --max-time 30 --retry 2 --retry-delay 1"));
-    assert!(!install.contains("-o /usr/local/bin"));
-    // O4: install seeds overlay.conf defaults, create-if-absent only.
-    assert!(install.contains("[ -f \"$HOME/.local/share/reims/overlay.conf\" ] || printf 'position=top-right\\nautohide_secs=6\\nclickthrough=0\\nshow_on_start=1\\n' > \"$HOME/.local/share/reims/overlay.conf\""));
-}
-
-/// A hostile bridge token (shell + XML metacharacters) must reach
-/// install.sh only single-quoted and the plist only XML-escaped — never
-/// bare, where it would break the script or the plist structure.
-#[test]
-fn guest_agent_escapes_a_hostile_token() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let hostile = "tok'en<&>|\\$`x`";
-    prepare_guest_agent(directory.path(), hostile, "8080").expect("prepare guest agent");
-    let share = directory.path().join("share");
-    let install = std::fs::read_to_string(share.join("install.sh")).expect("install.sh");
-    let plist = std::fs::read_to_string(share.join("reims-clip-agent.plist")).expect("plist");
-    let quoted = crate::vm::shell_quote(hostile);
-    assert!(
-        install.contains(&format!("token={quoted}")),
-        "install.sh must carry the single-quoted token:\n{install}"
-    );
-    assert!(
-        !install.contains(&format!("token={hostile}")),
-        "the bare hostile token must not appear in install.sh"
-    );
-    let escaped = crate::vm::xml_escape(hostile);
-    assert!(
-        plist.contains(&escaped),
-        "plist must carry the XML-escaped token:\n{plist}"
-    );
-    assert!(
-        !plist.contains(hostile),
-        "the bare hostile token must not appear in the plist"
-    );
-}
-
-#[test]
 fn portable_env_sets_home_for_bundled_tools() {
     let root = Path::new("C:/ReimsStudio");
     let mut command = Command::new("reims-util");
@@ -1618,7 +1548,20 @@ fn vm_step_writes_vm_and_token() {
     // The real app finishes this on a worker task; drive it synchronously
     // here so the test does not need a iced runtime.
     let job = vm_create_job(&studio).expect("vm job");
-    let config = create_vm(&job).expect("vm created");
+    let config = match create_vm(&job) {
+        Ok(config) => config,
+        Err(error) => {
+            // A build without the embedded guest binaries (the empty
+            // placeholders staged in dev builds) refuses VM creation at
+            // the guest-agent staging step with the explicit error.
+            assert!(crate::vm::GUEST_AGENT_BIN.is_empty(), "{error}");
+            assert!(
+                error.to_string().contains("not bundled in this build"),
+                "{error}"
+            );
+            return;
+        }
+    };
     // The real app runs this follow-up write off the UI thread after creation.
     crate::apply_host_settings_sync(directory.path(), &config.name).expect("host settings");
     let _ = update(&mut studio, Message::VmCreated(Ok((config, None))));
@@ -1717,7 +1660,20 @@ fn real_engine_setup_to_vm() {
     // Configure -> create the VM with the real bundle (firmware + qemu-img).
     let _ = update(&mut studio, Message::SetupNext);
     let job = vm_create_job(&studio).expect("vm job");
-    let config = create_vm(&job).expect("vm created");
+    let config = match create_vm(&job) {
+        Ok(config) => config,
+        Err(error) => {
+            // A build without the embedded guest binaries (the empty
+            // placeholders staged in dev builds) refuses VM creation at
+            // the guest-agent staging step with the explicit error.
+            assert!(crate::vm::GUEST_AGENT_BIN.is_empty(), "{error}");
+            assert!(
+                error.to_string().contains("not bundled in this build"),
+                "{error}"
+            );
+            return;
+        }
+    };
     // The real app runs this follow-up write off the UI thread after creation.
     crate::apply_host_settings_sync(&studio.portable_root, &config.name).expect("host settings");
     let _ = update(&mut studio, Message::VmCreated(Ok((config, None))));

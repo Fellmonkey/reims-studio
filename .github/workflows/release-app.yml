@@ -86,9 +86,32 @@ jobs:
         shell: bash
         run: cargo semver-checks check-release -p reims-core
 
+  # The macOS guest binaries (guest_agent, wingeom, overlayd), built on
+  # macOS runners via their reusable build workflows. They run FIRST:
+  # the windows/linux launcher legs above download these artifacts into
+  # crates/app/assets-prebuilt/ and embed them into the launcher exe via
+  # include_bytes! (build.rs), so a portable folder is self-contained and
+  # share/ is populated by prepare_guest_agent from the embedded bytes.
+  # They are NOT release assets of their own (no SHA256SUMS sidecar
+  # entries; the launcher exe checksum covers everything embedded).
+  guest_agent:
+    name: Build guest-agent
+    needs: [prepare, verify]
+    uses: ./.github/workflows/build-guest-agent.yml
+
+  wingeom:
+    name: Build wingeom helper
+    needs: [prepare, verify]
+    uses: ./.github/workflows/build-wingeom.yml
+
+  overlayd:
+    name: Build overlayd helper
+    needs: [prepare, verify]
+    uses: ./.github/workflows/build-overlay.yml
+
   build:
     name: Build ${{ matrix.suffix }}
-    needs: [prepare, verify]
+    needs: [prepare, verify, guest_agent, wingeom, overlayd]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -107,6 +130,43 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      # The guest binaries are embedded into the launcher exe (build.rs
+      # stages crates/app/assets-prebuilt/ into OUT_DIR for include_bytes!),
+      # so each leg downloads the macOS build artifacts first. The exe
+      # checksum in SHA256SUMS covers everything embedded; there are no
+      # separate helper/agent release assets.
+      - name: Collect the guest-agent binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.guest_agent.outputs.artifact_name }}
+          path: guest-assets/guest-agent
+
+      - name: Collect the wingeom helper
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.wingeom.outputs.artifact_name }}
+          path: guest-assets/wingeom
+
+      - name: Collect the overlayd helper
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.overlayd.outputs.artifact_name }}
+          path: guest-assets/overlayd
+
+      - name: Stage the guest binaries for embedding
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p crates/app/assets-prebuilt
+          cp "guest-assets/guest-agent/${{ needs.guest_agent.outputs.artifact_path }}" crates/app/assets-prebuilt/guest-agent
+          cp "guest-assets/wingeom/${{ needs.wingeom.outputs.artifact_path }}" crates/app/assets-prebuilt/wingeom
+          cp "guest-assets/overlayd/${{ needs.overlayd.outputs.artifact_path }}" crates/app/assets-prebuilt/overlayd
+          rm -rf guest-assets
+          test -s crates/app/assets-prebuilt/guest-agent
+          test -s crates/app/assets-prebuilt/wingeom
+          test -s crates/app/assets-prebuilt/overlayd
+          ls -l crates/app/assets-prebuilt
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -131,8 +191,10 @@ jobs:
           if [ "$suffix" = "windows-x64" ]; then binary="$binary.exe"; fi
           cp "$binary" "dist/reims-studio-$suffix"
           # The release page carries exactly one launcher file per platform
-          # plus SHA256SUMS (the guest helpers are staged separately by the
-          # publish job); everything else is either internal to the Linux
+          # plus SHA256SUMS; the guest binaries travel inside the launcher
+          # exe (embedded at build time from assets-prebuilt/), so they are
+          # not release assets of their own. Everything else is internal to
+          # the Linux
           # tarball (layer, license texts) or travels inside the engine
           # bundle (the GPU-selection layer, which the launcher loads from
           # the engine's bin/), so no loose side files are staged here.
@@ -241,23 +303,9 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # Guest helpers, built on macOS runners via their reusable build
-  # workflows and shipped as separate release assets (wingeom-macos-x64,
-  # overlayd-macos-x64) staged by the publish job. Previously they had to
-  # be downloaded manually into the portable folder.
-  wingeom:
-    name: Build wingeom helper
-    needs: [prepare, verify]
-    uses: ./.github/workflows/build-wingeom.yml
-
-  overlayd:
-    name: Build overlayd helper
-    needs: [prepare, verify]
-    uses: ./.github/workflows/build-overlay.yml
-
   publish:
     name: Publish the release
-    needs: [prepare, verify, build, wingeom, overlayd]
+    needs: [prepare, verify, build]
     # The only job with write access. Build legs stay read-only, so upstream
     # build steps and their toolcaches never hold a publishing token.
     environment: release
@@ -289,30 +337,6 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # The guest helpers arrive as their own one-binary artifacts; stage
-      # each under its release asset name so the release page, the merged
-      # SHA256SUMS and the attestation cover them like every other asset.
-      - name: Collect the wingeom helper
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.wingeom.outputs.artifact_name }}
-          path: helpers/wingeom
-
-      - name: Collect the overlayd helper
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.overlayd.outputs.artifact_name }}
-          path: helpers/overlayd
-
-      - name: Stage the guest helpers as release assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp "helpers/wingeom/${{ needs.wingeom.outputs.artifact_path }}" dist/wingeom-macos-x64
-          cp "helpers/overlayd/${{ needs.overlayd.outputs.artifact_path }}" dist/overlayd-macos-x64
-          chmod +x dist/wingeom-macos-x64 dist/overlayd-macos-x64
-          rm -rf helpers
-
       - name: Collect the report fragments
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -322,15 +346,13 @@ jobs:
 
       # One merged SHA256SUMS is the only checksum asset on the release page;
       # the per-leg files were merge inputs and are deleted before upload.
-      # The guest helpers have no OS build leg of their own, so their
-      # entries are appended here: make_build_report.py refuses any shipped
-      # file the merged manifest does not cover.
+      # The guest binaries are embedded in the launcher exes, so the two
+      # platform files are the whole manifest.
       - name: Merge the checksums
         shell: bash
         run: |
           set -euo pipefail
           cat dist/SHA256SUMS-windows-x64 dist/SHA256SUMS-linux-x64 > dist/SHA256SUMS
-          (cd dist && sha256sum wingeom-macos-x64 overlayd-macos-x64) >> dist/SHA256SUMS
           rm -f dist/SHA256SUMS-windows-x64 dist/SHA256SUMS-linux-x64
           cat dist/SHA256SUMS
 
@@ -375,7 +397,7 @@ jobs:
           cat RELEASE_NOTES.tmp
 
       # The build report is a CI artifact, not a release asset: the release
-      # page stays the platform files, the guest helpers and SHA256SUMS. The report
+      # page stays the platform files and SHA256SUMS. The report
       # is the same changes/links as the release notes, nothing else.
       # Verification still happens here (checksums recomputed against the
       # merged SHA256SUMS, so a corrupted collect step fails the release;

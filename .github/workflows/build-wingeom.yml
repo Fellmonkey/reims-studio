@@ -3,17 +3,18 @@ name: Build wingeom
 # The guest window-geometry helper (guest-agent/wingeom.swift) must be an
 # x86_64 Mach-O: the macOS guests this launcher drives are Intel under
 # QEMU and cannot run arm64 binaries. GitHub's macOS runners are arm64,
-# so swiftc cross-compiles with -target. Download the artifact and drop
-# the binary next to share/wingeom.swift in the portable folder; the
-# guest installer prefers a served prebuilt binary and only falls back
-# to compiling with a guest-local swiftc. Run manually, or on pushes
-# touching the helper source.
+# so swiftc cross-compiles with -target. The binary is embedded into
+# the launcher exe at build time (release-app.yml downloads this
+# artifact into crates/app/assets-prebuilt/ before the launcher builds;
+# the guest installer fetches it from the bridge /files/ channel). Run
+# manually, or on pushes touching the helper source.
 
 on:
   workflow_dispatch:
   # Callable from release-app.yml: the release workflow stages the
-  # artifact under its release asset name (wingeom-macos-x64) from these
-  # outputs instead of hardcoding the artifact/file names.
+  # artifact into crates/app/assets-prebuilt/ (for embedding into the
+  # launcher exe) from these outputs instead of hardcoding the
+  # artifact/file names.
   workflow_call:
     outputs:
       artifact_name:

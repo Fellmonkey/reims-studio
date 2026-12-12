@@ -7,3 +7,4 @@ guest-agent/*.plist text eol=lf
 # when a Windows checkout has core.autocrlf=true.
 *.sh text eol=lf
 *.py text eol=lf
+*.applescript text eol=lf

@@ -136,9 +136,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      # guest-agent/clip-agent.sh is a POSIX sh script for the guest (run
-      # via /bin/sh by launchd); it is parsed and linted here like every
-      # other script — scripts/tests/test_guest_agent.py pins its contract.
+      # The remaining shell scripts are host-side POSIX sh helpers; the
+      # guest agent itself is a compiled Rust binary (crates/guest-agent)
+      # covered by the Rust gates, not by this parse/lint pass.
       - name: Parse every shell script
         shell: bash
         run: |

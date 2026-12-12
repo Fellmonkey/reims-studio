@@ -1,8 +1,10 @@
-//! The future Rust guest agent: the pasteboard boundary plus the
-//! host/guest clipboard exchange and, since phase 2a, the agent tick
-//! loop ([`agent`]) with the shell agent's legacy text path.
-//! The production shell agent (`guest-agent/clip-agent.sh`) and its
-//! install path are untouched until the phase-4 switch.
+//! The Rust guest agent: the pasteboard boundary plus the
+//! host/guest clipboard exchange and the agent tick loop ([`agent`])
+//! with its legacy text path. Since phase 4 this binary is the
+//! production guest agent — the launcher embeds the prebuilt x86_64
+//! binary and serves it to the guest over the bridge `/files/` channel
+//! (the former shell agent is deleted; rollback is reinstalling the
+//! previous launcher release).
 //!
 //! # Layout
 //!

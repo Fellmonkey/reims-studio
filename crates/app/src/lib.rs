@@ -102,6 +102,8 @@ pub(crate) use state::{
     Page, PendingResizeView, SetupStep, SnapshotConfirm, Stage, Studio, TICKS_TO_CLEAR_SENTINEL,
     VmConfirm, VmCreateJob, finish_action, selected,
 };
+#[cfg(test)]
+pub(crate) use vm::kexts_in_order;
 pub(crate) use vm::{
     VmRestartError, VmRestartJob, VmRestartOutcome, VmResumeJob, VmStartJob, adopted_vm_started_at,
     apply_host_settings_sync, count_windowed_vms, create_vm, engine_ready,
@@ -113,8 +115,6 @@ pub(crate) use vm::{
     suspend_expectation, tool_version, vm_create_job, vm_is_running, vm_qmp_socket,
     vm_start_job_for_entry,
 };
-#[cfg(test)]
-pub(crate) use vm::{kexts_in_order, prepare_guest_agent};
 pub(crate) use vm_delete::{VmDeleteError, VmDeleteOutcome, delete_vm_sync};
 
 #[cfg(test)]

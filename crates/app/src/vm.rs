@@ -951,9 +951,32 @@ pub(crate) fn kexts_in_order(
 
 pub(crate) const GUEST_AGENT_PLIST: &str =
     include_str!("../../../guest-agent/reims-clip-agent.plist");
-pub(crate) const GUEST_AGENT_SCRIPT: &str = include_str!("../../../guest-agent/clip-agent.sh");
-pub(crate) const GUEST_WINGEOM_SOURCE: &str = include_str!("../../../guest-agent/wingeom.swift");
-pub(crate) const GUEST_OVERLAYD_SOURCE: &str = include_str!("../../../guest-agent/overlayd.swift");
+
+/// Prebuilt x86_64 macOS guest binaries, embedded into the launcher at
+/// build time from `crates/app/assets-prebuilt/` (staged by `build.rs`;
+/// the release pipeline downloads the macOS build artifacts there before
+/// building the launcher, so the launcher `.exe` checksum covers them).
+/// An empty slice means this build was compiled without the staged
+/// artifacts (a plain dev build): `prepare_guest_agent` then refuses with
+/// a clear error instead of serving nothing.
+pub(crate) const GUEST_AGENT_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guest-agent"));
+pub(crate) const GUEST_WINGEOM_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wingeom"));
+pub(crate) const GUEST_OVERLAYD_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlayd"));
+
+/// Names of the embedded guest binaries that are empty in this build.
+fn missing_guest_binaries() -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if GUEST_AGENT_BIN.is_empty() {
+        missing.push("guest-agent");
+    }
+    if GUEST_WINGEOM_BIN.is_empty() {
+        missing.push("wingeom");
+    }
+    if GUEST_OVERLAYD_BIN.is_empty() {
+        missing.push("overlayd");
+    }
+    missing
+}
 
 /// Single-quotes `value` for a POSIX shell script; delegates to the
 /// canonical [`crate::args::shell_quote_str`] so the quoting idiom
@@ -971,68 +994,64 @@ pub(crate) fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Writes the guest agent files into the bridge's share folder. The guest
-/// fetches them over the existing HTTP bridge (the bundled QEMU has no 9p).
-pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult<()> {
-    // The port is interpolated into a shell script and a plist: parse it
-    // to the numeric value actually used, never trust the raw text.
-    let bridge_port: u16 = bridge_port.trim().parse().map_err(|error| {
-        AppError::Invalid(format!("invalid bridge port '{bridge_port}': {error}"))
-    })?;
-    let token = token.trim();
-    let plist_token = xml_escape(token);
-    let shell_token = shell_quote(token);
-    let share = root.join("share");
-    std::fs::create_dir_all(&share).map_err(AppError::io)?;
-    // The guest runs these with zsh/launchd, which choke on CRLF: a Windows
-    // checkout (or `text=auto`) would otherwise embed CRs via include_str.
-    let agent = GUEST_AGENT_SCRIPT
-        .replace("REPLACE_WITH_SLIRP_GATEWAY", constants::SLIRP_GATEWAY)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    let plist = GUEST_AGENT_PLIST
+/// Renders the LaunchAgent plist for the guest: the bridge token and the
+/// SLIRP gateway are substituted into the template's environment and the
+/// bridge port replaces the template's `8080`. The `ProgramArguments`
+/// binary path keeps the `/usr/local/bin/guest-agent` placeholder: the
+/// guest home is unknown on the host, so the install script rewrites it
+/// to the absolute `$HOME/.local/share/reims/guest-agent` (the same
+/// sed mechanic the shell agent used).
+pub(crate) fn render_guest_plist(token: &str, bridge_port: u16) -> String {
+    GUEST_AGENT_PLIST
         .replace("\r\n", "\n")
         .replace('\r', "\n")
-        .replace("REPLACE_WITH_GENERATED_TOKEN", &plist_token)
+        .replace("REPLACE_WITH_GENERATED_TOKEN", &xml_escape(token))
+        .replace("REPLACE_WITH_SLIRP_GATEWAY", constants::SLIRP_GATEWAY)
         .replace(
             &format!("<string>{}</string>", constants::DEFAULT_BRIDGE_PORT),
             &format!("<string>{bridge_port}</string>"),
-        );
-    let wingeom = GUEST_WINGEOM_SOURCE
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    let overlayd = GUEST_OVERLAYD_SOURCE
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+        )
+}
+
+/// Builds the guest-side install script served as `share/install.sh`.
+/// It downloads the embedded binaries and the plist from the bridge
+/// `/files/` channel into `.tmp` siblings, smoke-checks the agent
+/// binary with `--version` (a failure aborts the install with a visible
+/// error before the running agent is touched), only then unloads the
+/// old job, renames everything into place, rewrites the plist binary
+/// path, removes the stale shell-era script and lock files, and loads
+/// the new LaunchAgent. There is no shell or `swiftc` fallback: a
+/// missing binary fails the download/`curl -f` steps loudly.
+pub(crate) fn guest_install_script(token: &str, bridge_port: u16) -> String {
+    let shell_token = shell_quote(token);
     let gateway = constants::SLIRP_GATEWAY;
     let curl_opts = "--connect-timeout 5 --max-time 30 --retry 2 --retry-delay 1";
-    let install = format!(
+    format!(
         "#!/bin/sh\n\
          set -eu\n\
          base=http://{gateway}:{bridge_port}\n\
          token={shell_token}\n\
          mkdir -p \"$HOME/Library/LaunchAgents\" \"$HOME/.local/bin\" \"$HOME/.local/share/reims\"\n\
-         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/clip-agent.sh\" -o \"$HOME/.local/bin/reims-clip-agent.sh.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/guest-agent\" -o \"$HOME/.local/share/reims/guest-agent.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/wingeom\" -o \"$HOME/.local/share/reims/wingeom.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/overlayd\" -o \"$HOME/.local/share/reims/overlayd.tmp\"\n\
          curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/reims-clip-agent.plist\" -o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\"\n\
+         chmod +x \"$HOME/.local/share/reims/guest-agent.tmp\" \"$HOME/.local/share/reims/wingeom.tmp\" \"$HOME/.local/share/reims/overlayd.tmp\"\n\
+         if ! \"$HOME/.local/share/reims/guest-agent.tmp\" --version >/dev/null 2>&1; then\n\
+         echo \"error: downloaded guest-agent binary failed its --version smoke check; installation aborted\" >&2\n\
+         exit 1\n\
+         fi\n\
          launchctl unload \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\" 2>/dev/null || true\n\
-         mv \"$HOME/.local/bin/reims-clip-agent.sh.tmp\" \"$HOME/.local/bin/reims-clip-agent.sh\"\n\
+         mv \"$HOME/.local/share/reims/guest-agent.tmp\" \"$HOME/.local/share/reims/guest-agent\"\n\
+         mv \"$HOME/.local/share/reims/wingeom.tmp\" \"$HOME/.local/share/reims/wingeom\"\n\
+         mv \"$HOME/.local/share/reims/overlayd.tmp\" \"$HOME/.local/share/reims/overlayd\"\n\
          mv \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
-         agent_bin=\"$HOME/.local/bin/reims-clip-agent.sh\"\n\
+         agent_bin=\"$HOME/.local/share/reims/guest-agent\"\n\
          agent_bin_escaped=$(printf '%s' \"$agent_bin\" | sed -e 's/\\\\/\\\\\\\\/g' -e 's/&/\\\\&/g' -e 's/|/\\\\|/g')\n\
-         sed -i '' \"s|/usr/local/bin/reims-clip-agent.sh|$agent_bin_escaped|\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
-         chmod +x \"$HOME/.local/bin/reims-clip-agent.sh\"\n\
-         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/wingeom.swift\" -o \"$HOME/.local/share/reims/wingeom.swift\" 2>/dev/null || true\n\
-         if curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/wingeom\" -o \"$HOME/.local/share/reims/wingeom\" 2>/dev/null; then\n\
-         chmod +x \"$HOME/.local/share/reims/wingeom\" 2>/dev/null || true\n\
-         elif command -v swiftc >/dev/null 2>&1 && [ -s \"$HOME/.local/share/reims/wingeom.swift\" ]; then\n\
-         ( swiftc -O \"$HOME/.local/share/reims/wingeom.swift\" -o \"$HOME/.local/share/reims/wingeom\" >/dev/null 2>&1 || true ) &\n\
-         fi\n\
-         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/overlayd.swift\" -o \"$HOME/.local/share/reims/overlayd.swift\" 2>/dev/null || true\n\
-         if curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/overlayd\" -o \"$HOME/.local/share/reims/overlayd\" 2>/dev/null; then\n\
-         chmod +x \"$HOME/.local/share/reims/overlayd\" 2>/dev/null || true\n\
-         elif command -v swiftc >/dev/null 2>&1 && [ -s \"$HOME/.local/share/reims/overlayd.swift\" ]; then\n\
-         ( swiftc -O \"$HOME/.local/share/reims/overlayd.swift\" -o \"$HOME/.local/share/reims/overlayd\" >/dev/null 2>&1 || true ) &\n\
-         fi\n\
+         sed -i '' \"s|/usr/local/bin/guest-agent|$agent_bin_escaped|\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         rm -f \"$HOME/.local/bin/reims-clip-agent.sh\" \"$HOME/.local/bin/reims-clip-agent.sh.tmp\"\n\
+         rm -f \"$HOME/.local/share/reims/sync.lock\" \"$HOME/.local/share/reims/mount.lock\" \"$HOME/.local/share/reims/sync.lock.trash-\"* \"$HOME/.local/share/reims/mount.lock.trash-\"* \"$HOME/.local/share/reims/sync.lock.reltrash-\"* \"$HOME/.local/share/reims/mount.lock.reltrash-\"*\n\
+         rm -rf \"$HOME/.local/share/reims/sync.lock.mutex\" \"$HOME/.local/share/reims/mount.lock.mutex\"\n\
          [ -f \"$HOME/.local/share/reims/overlay.conf\" ] || printf 'position=top-right\\nautohide_secs=6\\nclickthrough=0\\nshow_on_start=1\\n' > \"$HOME/.local/share/reims/overlay.conf\" || true\n\
          if curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/ssh-pubkey.txt\" -o \"$HOME/.local/share/reims/ssh-pubkey.txt\" 2>/dev/null && [ -s \"$HOME/.local/share/reims/ssh-pubkey.txt\" ]; then\n\
          mkdir -p \"$HOME/.ssh\" && chmod 700 \"$HOME/.ssh\"\n\
@@ -1041,15 +1060,47 @@ pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -
          fi\n\
          launchctl load \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
          echo 'Reims clipboard agent installed.'\n"
-    );
+    )
+}
+
+/// Writes the guest agent files into the bridge's share folder. The guest
+/// fetches them over the existing HTTP bridge (the bundled QEMU has no 9p):
+/// the embedded binaries, the rendered plist and the generated install
+/// script. A build without the embedded binaries (empty `include_bytes!`
+/// placeholders from `build.rs`) is refused here with a clear error.
+pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult<()> {
+    // The port is interpolated into a shell script and a plist: parse it
+    // to the numeric value actually used, never trust the raw text.
+    let bridge_port: u16 = bridge_port.trim().parse().map_err(|error| {
+        AppError::Invalid(format!("invalid bridge port '{bridge_port}': {error}"))
+    })?;
+    let token = token.trim();
+    let missing = missing_guest_binaries();
+    if !missing.is_empty() {
+        return Err(AppError::Invalid(format!(
+            "guest binaries not bundled in this build: {}. \
+             Use a release launcher build (the binaries are embedded at \
+             build time), or place them in crates/app/assets-prebuilt/ \
+             and rebuild.",
+            missing.join(", ")
+        )));
+    }
+    let share = root.join("share");
+    std::fs::create_dir_all(&share).map_err(AppError::io)?;
+    let plist = render_guest_plist(token, bridge_port);
+    let install = guest_install_script(token, bridge_port);
     for (name, content) in [
         ("reims-clip-agent.plist", plist.as_str()),
-        ("clip-agent.sh", agent.as_str()),
         ("install.sh", install.as_str()),
-        ("wingeom.swift", wingeom.as_str()),
-        ("overlayd.swift", overlayd.as_str()),
     ] {
         std::fs::write(share.join(name), content).map_err(AppError::io)?;
+    }
+    for (name, bytes) in [
+        ("guest-agent", GUEST_AGENT_BIN),
+        ("wingeom", GUEST_WINGEOM_BIN),
+        ("overlayd", GUEST_OVERLAYD_BIN),
+    ] {
+        std::fs::write(share.join(name), bytes).map_err(AppError::io)?;
     }
     Ok(())
 }
@@ -1345,9 +1396,126 @@ pub(crate) fn render_command(studio: &Studio) -> AppResult<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GuestForward, VmConfig, VmForm, preset_forwards, shell_quote, vm_config, xml_escape,
+        GUEST_AGENT_BIN, GuestForward, VmConfig, VmForm, guest_install_script, prepare_guest_agent,
+        preset_forwards, render_guest_plist, shell_quote, vm_config, xml_escape,
     };
     use reims_core::prelude::KeymapConfig;
+
+    #[test]
+    fn guest_scripts_use_the_qemu_default_gateway() {
+        // The install script and plist are pure renderings (token/port in,
+        // text out), so their shapes stay pinned even in dev builds whose
+        // embedded guest binaries are empty placeholders; prepare_guest_agent
+        // itself refuses those builds (see the embed test below).
+        let install = guest_install_script("token-123", 8080);
+        let plist = render_guest_plist("token-123", 8080);
+        // Guest shells choke on CR: a Windows checkout must not leak CRLF through.
+        assert!(!install.contains('\r'));
+        assert!(!plist.contains('\r'));
+        assert!(install.contains("http://10.0.2.2:8080"));
+        assert!(plist.contains("<string>10.0.2.2</string>"));
+        assert!(!install.contains("10.222.0.2"));
+        assert!(!plist.contains("REPLACE_WITH_SLIRP_GATEWAY"));
+        assert!(!plist.contains("REPLACE_WITH_GENERATED_TOKEN"));
+        // The plist runs the embedded binary directly; the guest install
+        // rewrites the placeholder path to the absolute guest path via sed.
+        assert!(plist.contains("<string>/usr/local/bin/guest-agent</string>"));
+        assert!(plist.contains("<string>--agent</string>"));
+        // Atomic install: the three binaries and the plist download onto .tmp
+        // siblings, the agent is smoke-checked, and only then does anything
+        // move into place and the LaunchAgent reload.
+        assert!(install.contains("-o \"$HOME/.local/share/reims/guest-agent.tmp\""));
+        assert!(install.contains("-o \"$HOME/.local/share/reims/wingeom.tmp\""));
+        assert!(install.contains("-o \"$HOME/.local/share/reims/overlayd.tmp\""));
+        assert!(install.contains("-o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\""));
+        assert!(install.contains("\"$HOME/.local/share/reims/guest-agent.tmp\" --version"));
+        assert!(install.contains(
+            "mv \"$HOME/.local/share/reims/guest-agent.tmp\" \"$HOME/.local/share/reims/guest-agent\""
+        ));
+        assert!(install.contains(
+            "mv \"$HOME/.local/share/reims/wingeom.tmp\" \"$HOME/.local/share/reims/wingeom\""
+        ));
+        assert!(install.contains(
+            "mv \"$HOME/.local/share/reims/overlayd.tmp\" \"$HOME/.local/share/reims/overlayd\""
+        ));
+        assert!(install.contains(
+            "mv \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\""
+        ));
+        assert!(install.contains("sed -i '' \"s|/usr/local/bin/guest-agent|$agent_bin_escaped|\""));
+        // The smoke gates the reload: `--version` runs before the old job is
+        // unloaded, and the unload precedes the load.
+        let smoke = install.find("--version").expect("smoke");
+        let unload = install.find("launchctl unload").expect("unload");
+        let load = install.find("launchctl load").expect("load");
+        assert!(smoke < unload && unload < load);
+        // Stale shell-era artifacts are removed by the install (the rm lines
+        // sit between unload and load), and there is no swiftc fallback left.
+        assert!(install.contains("rm -f \"$HOME/.local/bin/reims-clip-agent.sh\""));
+        assert!(install.contains("\"$HOME/.local/share/reims/sync.lock\""));
+        assert!(install.contains("\"$HOME/.local/share/reims/mount.lock\""));
+        assert!(!install.contains("swiftc"));
+        assert!(install.contains("--connect-timeout 5 --max-time 30 --retry 2 --retry-delay 1"));
+        assert!(!install.contains("-o /usr/local/bin"));
+        // O4: install seeds overlay.conf defaults, create-if-absent only.
+        assert!(install.contains("[ -f \"$HOME/.local/share/reims/overlay.conf\" ] || printf 'position=top-right\\nautohide_secs=6\\nclickthrough=0\\nshow_on_start=1\\n' > \"$HOME/.local/share/reims/overlay.conf\""));
+    }
+
+    /// A hostile bridge token (shell + XML metacharacters) must reach
+    /// install.sh only single-quoted and the plist only XML-escaped — never
+    /// bare, where it would break the script or the plist structure.
+    #[test]
+    fn guest_agent_escapes_a_hostile_token() {
+        let hostile = "tok'en<&>|\\$`x`";
+        let install = guest_install_script(hostile, 8080);
+        let plist = render_guest_plist(hostile, 8080);
+        let quoted = shell_quote(hostile);
+        assert!(
+            install.contains(&format!("token={quoted}")),
+            "install.sh must carry the single-quoted token:\n{install}"
+        );
+        assert!(
+            !install.contains(&format!("token={hostile}")),
+            "the bare hostile token must not appear in install.sh"
+        );
+        let escaped = xml_escape(hostile);
+        assert!(
+            plist.contains(&escaped),
+            "plist must carry the XML-escaped token:\n{plist}"
+        );
+        assert!(
+            !plist.contains(hostile),
+            "the bare hostile token must not appear in the plist"
+        );
+    }
+
+    /// A build without the embedded guest binaries (plain dev build: the
+    /// empty placeholders `build.rs` stages when `assets-prebuilt/` has no
+    /// artifacts) must refuse to prepare a guest with a clear error naming
+    /// what is missing, instead of serving an empty share. With the binaries
+    /// staged, prepare writes all three (and no shell-era artifacts).
+    #[test]
+    fn prepare_guest_agent_requires_embedded_binaries() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let result = prepare_guest_agent(directory.path(), "token-123", "8080");
+        if GUEST_AGENT_BIN.is_empty() {
+            let error = result.expect_err("empty embed must be refused");
+            assert!(
+                error.to_string().contains("not bundled"),
+                "refusal must be explicit: {error}"
+            );
+            assert!(!directory.path().join("share").join("guest-agent").exists());
+        } else {
+            result.expect("embedded binaries");
+            let share = directory.path().join("share");
+            for name in ["guest-agent", "wingeom", "overlayd"] {
+                let bytes = std::fs::read(share.join(name)).expect("binary in share");
+                assert!(!bytes.is_empty(), "{name} must be written non-empty");
+            }
+            assert!(!share.join("clip-agent.sh").exists());
+            assert!(share.join("install.sh").is_file());
+            assert!(share.join("reims-clip-agent.plist").is_file());
+        }
+    }
 
     fn form_with_disk(disk_size_gib: &str) -> VmForm<'_> {
         VmForm {

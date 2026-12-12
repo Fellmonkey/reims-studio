@@ -1,0 +1,85 @@
+name: Build guest-agent
+
+# The Rust guest agent (crates/guest-agent) must be an x86_64 Mach-O:
+# the macOS guests this launcher drives are Intel under QEMU and cannot
+# run arm64 binaries. GitHub's macOS runners are arm64, hence the
+# explicit cross target (same constraint as build-overlay.yml /
+# build-wingeom.yml). The binary is embedded into the launcher at build
+# time via include_bytes! (release-app.yml downloads this artifact into
+# crates/app/assets-prebuilt/ before the windows/linux launcher builds).
+# Run manually, or on pushes touching the crate or its dependency lock.
+
+on:
+  workflow_dispatch:
+  # Callable from release-app.yml: the release workflow stages the
+  # artifact into crates/app/assets-prebuilt/ from these outputs instead
+  # of hardcoding the artifact/file names.
+  workflow_call:
+    outputs:
+      artifact_name:
+        description: Name of the uploaded workflow artifact.
+        value: ${{ jobs.build.outputs.artifact_name }}
+      artifact_path:
+        description: Binary inside the artifact, staged by the caller.
+        value: ${{ jobs.build.outputs.artifact_path }}
+  push:
+    paths:
+      - crates/guest-agent/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/build-guest-agent.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build guest-agent (x86_64)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.name }}
+      artifact_path: ${{ steps.artifact.outputs.path }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain with target
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          cache: false
+          components: rustfmt, clippy, rust-src
+          target: x86_64-apple-darwin
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Keep the cross target in its own cache, as in rust-gates.
+          key: x86_64-apple-darwin
+
+      - name: Build the guest-agent binary for x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p reims-guest-agent \
+            --bin guest-agent --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/guest-agent guest-agent
+          codesign --force --sign - guest-agent
+          file guest-agent
+
+      # Single source for the artifact coordinates: the upload below and
+      # the workflow_call outputs both read this step, so a caller stages
+      # exactly what was uploaded.
+      - name: Declare artifact coordinates
+        id: artifact
+        shell: bash
+        run: |
+          printf 'name=guest-agent-x86_64\n' >> "$GITHUB_OUTPUT"
+          printf 'path=guest-agent\n' >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: ${{ steps.artifact.outputs.path }}
+          if-no-files-found: error

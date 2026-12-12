@@ -20,6 +20,9 @@ target/
 *.local.md
 
 # --- Runtime / portable artifacts ---
+# Prebuilt x86_64 macOS guest binaries staged by the release pipeline and
+# embedded into the launcher by crates/app/build.rs (never committed).
+/crates/app/assets-prebuilt/
 portable.flag
 ui_booting.flag
 /engines/

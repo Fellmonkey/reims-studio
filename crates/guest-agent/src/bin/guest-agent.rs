@@ -1,12 +1,13 @@
-//! `guest-agent` — phase-1 spike modes plus the phase-2a/2b agent
-//! loop.
+//! `guest-agent` — the production guest agent binary plus the
+//! phase-1 validation modes.
 //!
 //! * `--agent` — the agent tick loop (legacy text sync plus typed
-//!   files/image sync in both directions; the later subsystems are
-//!   positional stubs). Configuration comes
-//!   from the environment exactly like the shell agent
-//!   (`REIMS_BRIDGE_TOKEN` required, host/port/max-bytes optional).
-//!   Not wired into the guest install yet (phase 4).
+//!   files/image sync in both directions, share sync/mounts under
+//!   flock, helper supervision). Configuration comes from the
+//!   environment (`REIMS_BRIDGE_TOKEN` required, host/port/max-bytes
+//!   optional), set by the LaunchAgent plist. Since phase 4 the
+//!   launcher embeds this binary and the guest install runs it as the
+//!   clipboard agent.
 //!
 //! Hidden validation modes for the orchestrator's live-VM checks:
 //!
@@ -30,7 +31,7 @@ use reims_guest_agent::{
 };
 
 const USAGE: &str = "\
-guest-agent (pasteboard spike + phase-2a/2b agent loop)
+guest-agent (Reims guest clipboard agent)
 
 USAGE:
   guest-agent --agent        run the agent tick loop (typed sync)

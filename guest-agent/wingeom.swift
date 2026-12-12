@@ -3,7 +3,7 @@
 // Prints one JSON line every 250 ms listing the on-screen windows
 // front-to-back (CGWindowList order): id, owner pid, app name, and bounds
 // in Quartz coordinates (top-left origin), plus the frontmost pid and the
-// main display size. The shell agent forwards each line to the bridge.
+// main display size. The guest agent forwards each line to the bridge.
 //
 // No TCC grant is required for this shape: bounds/pid/number/layer are
 // populated without Screen Recording; only window titles are withheld
@@ -11,9 +11,10 @@
 // "sr" field reports whether Screen Recording happens to be granted, for
 // diagnostics only.
 //
-// Built at install time when swiftc is available (see prepare_guest_agent
-// in the launcher); the agent simply skips this helper when no binary
-// exists and falls back to identity-only frontmost reports.
+// Built in CI as an x86_64 binary (see build-wingeom.yml), embedded into
+// the launcher and served from /files/wingeom; the agent simply skips
+// this helper when no binary exists and falls back to identity-only
+// frontmost reports.
 
 import AppKit
 import CoreGraphics

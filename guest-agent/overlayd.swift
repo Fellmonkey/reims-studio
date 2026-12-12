@@ -21,17 +21,17 @@
 // consumes the file once per tick. "Open ReimsShare" and "Hide" are
 // helper-local and need no round trip.
 //
-// Lifecycle mirrors wingeom exactly (see maybe_start_overlay in
-// clip-agent.sh): the agent spawns us directly with REIMS_AGENT_PID set
-// to the main agent shell's pid, and we exit as soon as the agent is
+// Lifecycle mirrors wingeom exactly (see maybe_start_overlay in the
+// guest agent): the agent spawns us directly with REIMS_AGENT_PID set
+// to the main agent's pid, and we exit as soon as the agent is
 // gone — reparented to pid 1, or kill(agentPid, 0) failing. No TCC
 // grant is needed to create windows or read JSON files in the home
 // directory, just as wingeom needs none for CGWindowList.
 //
 // Built like wingeom: prebuilt x86_64 in CI (see build-overlay.yml),
-// ad-hoc codesigned, served from /files/overlayd; the guest installer
-// falls back to a background swiftc build when no prebuilt binary is
-// present. Target macos14: only APIs available there are used.
+// ad-hoc codesigned, embedded into the launcher and served from
+// /files/overlayd; there is no guest-side swiftc fallback. Target
+// macos14: only APIs available there are used.
 //
 // Configuration (O4): ~/.local/share/reims/overlay.conf, key=value
 // lines ("#" comments and blank lines ignored), read at startup and
