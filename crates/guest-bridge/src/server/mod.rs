@@ -17,8 +17,8 @@ use tokio::time::timeout;
 use crate::dav::{handle_dav_put, is_dav_path};
 use crate::http::{find_headers, header_value, parse_request_line, respond};
 use crate::{
-    BridgeConfig, BridgeError, ClipboardState, MAX_BODY_BYTES, MAX_HEADER_BYTES, REQUEST_TIMEOUT,
-    State,
+    BridgeConfig, BridgeError, ClipboardState, MAX_HEADER_BYTES, REQUEST_TIMEOUT, State,
+    buffered_body_cap,
 };
 
 async fn handle_connection(mut stream: TcpStream, state: Arc<State>) -> Result<(), BridgeError> {
@@ -105,7 +105,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<State>) -> Result<(
     }
     // An oversized body is refused before a single byte of it is buffered:
     // silently truncating it would corrupt uploads and hide the failure.
-    if content_length > MAX_BODY_BYTES {
+    // The cap derives from the live clipboard policy snapshot, so a
+    // raised limit reaches its handler instead of dying at this gate
+    // (and a lowered one tightens the gate with it); at the default
+    // limits it is exactly `MAX_BODY_BYTES`. The handlers' decoded
+    // caps stay authoritative for clipboard payloads — this gate only
+    // bounds what gets buffered.
+    let body_cap = buffered_body_cap(&state.clipboard_policy_snapshot().limits);
+    if content_length > body_cap {
         respond(
             &mut stream,
             "413 Payload Too Large",
@@ -114,7 +121,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<State>) -> Result<(
         )
         .await?;
         return Err(BridgeError::InvalidRequest(format!(
-            "body of {content_length} bytes exceeds {MAX_BODY_BYTES}"
+            "body of {content_length} bytes exceeds {body_cap}"
         )));
     }
 

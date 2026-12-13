@@ -23,6 +23,8 @@ mod http;
 mod server;
 
 #[cfg(test)]
+mod clipboard_limits_tests;
+#[cfg(test)]
 mod clipboard_method_tests;
 #[cfg(test)]
 mod host_drop_tests;
@@ -38,11 +40,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use reims_core::contracts::ClipboardPolicy;
+use reims_core::contracts::{ClipboardLimits, ClipboardPolicy};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-/// Maximum accepted request body for buffered (non-DAV) uploads: the
+/// Slack over the largest encoded clipboard payload the buffered-body
+/// gate accepts: covers the JSON envelope and entry names around the
+/// base64 body (see [`MAX_BODY_BYTES`]).
+const BODY_ENVELOPE_SLACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum accepted request body for buffered (non-DAV) uploads at the
+/// default clipboard policy limits: the
 /// `/files` portal and the clipboard routes share this one cap with the
 /// clipboard files payload, so a file that fits the clipboard cap can
 /// always travel through the portal (previously the portal stopped at
@@ -55,17 +63,51 @@ use tokio::sync::Mutex;
 /// decoded-size checks ever ran — the launcher's capture legitimately
 /// posts up to the full decoded cap. The 8 MiB slack covers the JSON
 /// envelope and entry names; the handlers' decoded caps stay
-/// authoritative.
-pub const MAX_BODY_BYTES: usize = MAX_CLIPBOARD_FILES_BYTES.div_ceil(3) * 4 + 8 * 1024 * 1024;
+/// authoritative. The runtime gate derives its cap from the live
+/// policy through [`buffered_body_cap`], which returns exactly this
+/// value at the default limits.
+pub const MAX_BODY_BYTES: usize =
+    MAX_CLIPBOARD_FILES_BYTES.div_ceil(3) * 4 + BODY_ENVELOPE_SLACK_BYTES;
 /// Maximum kept length of the guest agent's network report, in characters.
 pub const MAX_NETWORK_REPORT_CHARS: usize = 8192;
-/// Maximum clipboard text payload, in bytes. Larger text is rejected with
-/// `413`, never truncated.
+/// Default clipboard text payload cap, in bytes, at the default policy
+/// limits. Larger text is rejected with `413`, never truncated; the
+/// handlers enforce the live policy's `max_text_bytes`, which equals
+/// this value at the defaults.
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = reims_core::contracts::DEFAULT_CLIPBOARD_TEXT_BYTES;
-/// Maximum clipboard image (PNG) payload, in bytes, after decoding.
+/// Default clipboard image (PNG) payload cap, in bytes after decoding,
+/// at the default policy limits (the handlers enforce the live
+/// policy's `max_image_bytes`).
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = reims_core::contracts::DEFAULT_CLIPBOARD_IMAGE_BYTES;
-/// Maximum total decoded clipboard files payload, in bytes.
+/// Default total decoded clipboard files payload cap, in bytes, at the
+/// default policy limits (the handlers enforce the live policy's
+/// `max_files_bytes`).
 pub const MAX_CLIPBOARD_FILES_BYTES: usize = reims_core::contracts::DEFAULT_CLIPBOARD_FILES_BYTES;
+
+/// A policy byte cap as `usize`, saturating at `usize::MAX` where the
+/// cap does not fit: validated policy ranges keep real caps far below
+/// that on every supported target, and saturation keeps a hand-built
+/// out-of-range policy from wrapping to a deceptively small cap.
+pub(crate) fn cap_to_usize(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// The buffered-body cap for one set of policy limits: the largest
+/// encoded clipboard payload the limits admit — base64 files and image
+/// bodies (`ceil(N/3)*4`) and the raw text body — plus the envelope
+/// slack, so any payload a handler would accept at these limits also
+/// passes the read gate (a raised limit must not die there first),
+/// while a lowered limit tightens the gate with it. At the default
+/// limits this is exactly [`MAX_BODY_BYTES`]: the files encoding
+/// dominates the other two, and the slack is the same.
+#[must_use]
+pub fn buffered_body_cap(limits: &ClipboardLimits) -> usize {
+    let encoded = |value: u64| cap_to_usize(value).div_ceil(3).saturating_mul(4);
+    encoded(limits.max_files_bytes)
+        .max(encoded(limits.max_image_bytes))
+        .max(cap_to_usize(limits.max_text_bytes))
+        .saturating_add(BODY_ENVELOPE_SLACK_BYTES)
+}
 /// Maximum text queued for guest-side typing (`/input/type`), in bytes.
 pub const MAX_INPUT_TEXT_BYTES: usize = 64 * 1024;
 /// Maximum queued typing entries awaiting the guest agent's next drain.
@@ -525,8 +567,9 @@ pub(crate) enum ClipboardPayload {
     Files {
         /// Monotonic payload id.
         id: u64,
-        /// `(safe basename, decoded bytes)` pairs, at most
-        /// [`MAX_CLIPBOARD_FILES_BYTES`] in total.
+        /// `(safe basename, decoded bytes)` pairs, at most the posting
+        /// policy's files cap in total (the default is
+        /// [`MAX_CLIPBOARD_FILES_BYTES`]).
         entries: Vec<(String, Vec<u8>)>,
         /// How the payload arrived, when the poster named one.
         method: Option<ClipboardMethod>,
@@ -535,8 +578,9 @@ pub(crate) enum ClipboardPayload {
     Image {
         /// Monotonic payload id.
         id: u64,
-        /// PNG bytes (signature already checked), at most
-        /// [`MAX_CLIPBOARD_IMAGE_BYTES`].
+        /// PNG bytes (signature already checked), at most the posting
+        /// policy's image cap (the default is
+        /// [`MAX_CLIPBOARD_IMAGE_BYTES`]).
         png: Vec<u8>,
         /// How the payload arrived, when the poster named one.
         method: Option<ClipboardMethod>,
@@ -891,6 +935,19 @@ struct State {
     clipboard_policy: Arc<RwLock<ClipboardPolicy>>,
     /// Clipboard traffic counters (counts only, never payload content).
     clipboard_stats: Mutex<ClipboardStats>,
+}
+
+impl State {
+    /// A snapshot of the live clipboard policy behind the shared
+    /// handle: handlers copy it once per request and enforce that one
+    /// generation (direction, kind toggles and byte limits alike), so
+    /// a live retune mid-request cannot mix two policies.
+    pub(crate) fn clipboard_policy_snapshot(&self) -> ClipboardPolicy {
+        *self
+            .clipboard_policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 /// Bookkeeping for the staged-paste handshake: the sequence the agent is

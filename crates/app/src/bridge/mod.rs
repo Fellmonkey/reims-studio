@@ -220,9 +220,14 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     // Refresh the served guest-agent files on every bridge start, so a VM
     // created by an older launcher picks up the current agent script the
     // next time its bootstrap runs — not only at creation time.
-    if let Err(error) =
-        crate::vm::prepare_guest_agent(&studio.portable_root, token.trim(), &port.to_string())
-    {
+    if let Err(error) = crate::vm::prepare_guest_agent(
+        &studio.portable_root,
+        token.trim(),
+        &port.to_string(),
+        crate::current_clipboard_policy(studio)
+            .limits
+            .max_text_bytes,
+    ) {
         studio.push_log(
             studio
                 .locale
@@ -609,17 +614,21 @@ mod tests {
         std::fs::write(&two, b"12345").expect("file two");
         // Same basename twice: the capture de-duplicates macOS-style, and
         // the expected fingerprint must predict exactly that.
+        let default_cap = reims_guest_bridge::MAX_CLIPBOARD_FILES_BYTES as u64;
         assert_eq!(
-            expected_files_fingerprint(&[one.clone(), two.clone()]),
+            expected_files_fingerprint(&[one.clone(), two.clone()], default_cap),
             "same.txt:3,same copy.txt:5"
         );
         // Missing files are skipped, never fingerprinted.
-        assert_eq!(expected_files_fingerprint(&[one]), "same.txt:3");
         assert_eq!(
-            expected_files_fingerprint(&[directory.path().join("missing.txt")]),
+            expected_files_fingerprint(&[one], default_cap),
+            "same.txt:3"
+        );
+        assert_eq!(
+            expected_files_fingerprint(&[directory.path().join("missing.txt")], default_cap),
             ""
         );
-        assert_eq!(expected_files_fingerprint(&[]), "");
+        assert_eq!(expected_files_fingerprint(&[], default_cap), "");
     }
 
     #[test]

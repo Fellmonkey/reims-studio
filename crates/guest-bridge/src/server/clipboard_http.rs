@@ -6,9 +6,8 @@ use reims_core::contracts::ClipboardPolicy;
 
 use crate::http::{base64_decode_strict, header_value, respond, respond_extra};
 use crate::{
-    BridgeError, ClipboardKind, ClipboardMethod, ClipboardPayload, MAX_CLIPBOARD_FILES_BYTES,
-    MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, PASTE_REQUEST_TIMEOUT, State,
-    is_valid_clipboard_name, portal_upload_dir,
+    BridgeError, ClipboardKind, ClipboardMethod, ClipboardPayload, PASTE_REQUEST_TIMEOUT, State,
+    cap_to_usize, is_valid_clipboard_name, portal_upload_dir,
 };
 
 fn has_png_signature(bytes: &[u8]) -> bool {
@@ -114,10 +113,7 @@ async fn wait_for_paste_done(state: &State, seq: u64) -> bool {
 
 /// A snapshot of the live clipboard policy behind the shared handle.
 fn policy_snapshot(state: &State) -> ClipboardPolicy {
-    *state
-        .clipboard_policy
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    state.clipboard_policy_snapshot()
 }
 
 async fn count_policy_error(state: &State) {
@@ -267,12 +263,12 @@ pub(super) async fn handle_clipboard_post(
     body: &[u8],
     request_header: &str,
 ) -> Result<(), BridgeError> {
-    let Some((_, host_origin)) =
+    let Some((policy, host_origin)) =
         ensure_write_allowed(stream, state, request_header, ClipboardKind::Text).await?
     else {
         return Ok(());
     };
-    if body.len() > MAX_CLIPBOARD_TEXT_BYTES {
+    if body.len() > cap_to_usize(policy.limits.max_text_bytes) {
         return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
     }
     let text = String::from_utf8_lossy(body).into_owned();
@@ -455,7 +451,7 @@ pub(super) async fn handle_clipboard_json_post(
             return respond(stream, "400 Bad Request", "text/plain", b"bad json").await;
         }
     };
-    let Some((_, host_origin)) =
+    let Some((policy, host_origin)) =
         ensure_write_allowed(stream, state, request_header, post.kind).await?
     else {
         return Ok(());
@@ -464,12 +460,17 @@ pub(super) async fn handle_clipboard_json_post(
     // (with the `drop` alias normalized to `drag`) is kept on the
     // payload for the meta endpoints, anything else reads as absent.
     let method = post.method.as_deref().and_then(ClipboardMethod::from_wire);
+    // Per-kind decoded caps from this request's policy snapshot (the
+    // defaults at a default policy — see the `MAX_CLIPBOARD_*` consts).
+    let text_cap = cap_to_usize(policy.limits.max_text_bytes);
+    let files_cap = cap_to_usize(policy.limits.max_files_bytes);
+    let image_cap = cap_to_usize(policy.limits.max_image_bytes);
     match post.kind {
         ClipboardKind::Text => {
             let Some(text) = post.text else {
                 return respond(stream, "400 Bad Request", "text/plain", b"missing text").await;
             };
-            if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            if text.len() > text_cap {
                 return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
             }
             state
@@ -495,7 +496,7 @@ pub(super) async fn handle_clipboard_json_post(
                     return respond(stream, "400 Bad Request", "text/plain", b"duplicate name")
                         .await;
                 }
-                if base64_len_exceeds(file.data_base64.len(), MAX_CLIPBOARD_FILES_BYTES - total) {
+                if base64_len_exceeds(file.data_base64.len(), files_cap - total) {
                     return respond(stream, "413 Payload Too Large", "text/plain", b"too large")
                         .await;
                 }
@@ -503,7 +504,7 @@ pub(super) async fn handle_clipboard_json_post(
                     return respond(stream, "400 Bad Request", "text/plain", b"bad base64").await;
                 };
                 total = total.saturating_add(bytes.len());
-                if total > MAX_CLIPBOARD_FILES_BYTES {
+                if total > files_cap {
                     return respond(stream, "413 Payload Too Large", "text/plain", b"too large")
                         .await;
                 }
@@ -519,13 +520,13 @@ pub(super) async fn handle_clipboard_json_post(
             let Some(png_base64) = post.png_base64 else {
                 return respond(stream, "400 Bad Request", "text/plain", b"missing image").await;
             };
-            if base64_len_exceeds(png_base64.len(), MAX_CLIPBOARD_IMAGE_BYTES) {
+            if base64_len_exceeds(png_base64.len(), image_cap) {
                 return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
             }
             let Some(png) = base64_decode_strict(&png_base64) else {
                 return respond(stream, "400 Bad Request", "text/plain", b"bad base64").await;
             };
-            if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+            if png.len() > image_cap {
                 return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
             }
             if !has_png_signature(&png) {
@@ -801,12 +802,12 @@ pub(super) async fn handle_clipboard_image_post(
     body: &[u8],
     request_header: &str,
 ) -> Result<(), BridgeError> {
-    let Some((_, host_origin)) =
+    let Some((policy, host_origin)) =
         ensure_write_allowed(stream, state, request_header, ClipboardKind::Image).await?
     else {
         return Ok(());
     };
-    if body.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+    if body.len() > cap_to_usize(policy.limits.max_image_bytes) {
         return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
     }
     if !has_png_signature(body) {
@@ -840,7 +841,7 @@ pub(super) async fn handle_clipboard_from_files(
     body: &[u8],
     request_header: &str,
 ) -> Result<(), BridgeError> {
-    let Some((_, host_origin)) =
+    let Some((policy, host_origin)) =
         ensure_write_allowed(stream, state, request_header, ClipboardKind::Files).await?
     else {
         return Ok(());
@@ -928,13 +929,13 @@ pub(super) async fn handle_clipboard_from_files(
         if !metadata.is_file() {
             return respond(stream, "404 Not Found", "text/plain", b"not found").await;
         }
-        if (total as u64).saturating_add(metadata.len()) > MAX_CLIPBOARD_FILES_BYTES as u64 {
+        if (total as u64).saturating_add(metadata.len()) > policy.limits.max_files_bytes {
             return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
         }
         match tokio::fs::read(&path).await {
             Ok(bytes) => {
                 total = total.saturating_add(bytes.len());
-                if total > MAX_CLIPBOARD_FILES_BYTES {
+                if total > cap_to_usize(policy.limits.max_files_bytes) {
                     return respond(stream, "413 Payload Too Large", "text/plain", b"too large")
                         .await;
                 }

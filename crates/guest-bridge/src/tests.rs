@@ -47,7 +47,7 @@ async fn fixture_with_folders() -> Fixture {
 
 /// A fixture serving one explicit clipboard policy; the returned handle
 /// is the same `Arc` the running bridge reads, for live retunes.
-async fn fixture_with_policy(
+pub(crate) async fn fixture_with_policy(
     policy: reims_core::contracts::ClipboardPolicy,
 ) -> (
     Fixture,

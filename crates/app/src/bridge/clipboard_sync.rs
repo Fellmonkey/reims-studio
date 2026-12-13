@@ -276,14 +276,15 @@ fn files_fingerprint<'a>(entries: impl Iterator<Item = (&'a str, u64)>) -> Strin
 
 /// The fingerprint the host capture will stamp for `paths` *if* it posts
 /// them: the same per-file and total caps [`capture_typed_clipboard`]
-/// applies (a file over the bridge cap, or one that would push the total
-/// over it, is skipped there — and here — in list order), with bridge-safe
+/// applies at `max_files_bytes` (the effective policy's files limit —
+/// a file over it, or one that would push the total over it, is skipped
+/// there — and here — in list order), with bridge-safe
 /// de-duplicated basenames. The frontmost-app send compares the posted
 /// fingerprint against this to learn that its files really reached the
 /// bridge, instead of trusting a timer. An empty result means nothing in
 /// the list is syncable at all.
-pub(crate) fn expected_files_fingerprint(paths: &[PathBuf]) -> String {
-    let cap = reims_guest_bridge::MAX_CLIPBOARD_FILES_BYTES as u64;
+pub(crate) fn expected_files_fingerprint(paths: &[PathBuf], max_files_bytes: u64) -> String {
+    let cap = max_files_bytes;
     let mut taken: Vec<String> = Vec::new();
     let mut total: u64 = 0;
     let mut entries: Vec<(String, u64)> = Vec::new();
@@ -313,10 +314,56 @@ pub(crate) fn image_fingerprint(size: u64) -> String {
     format!("image:{size}")
 }
 
+/// Reads `paths` into `(safe basename, bytes)` capture entries under
+/// the policy files cap `max_files_bytes`: a file over the cap — alone
+/// or cumulatively — is skipped in list order, exactly as
+/// [`expected_files_fingerprint`] predicts. Read/metadata IO failures
+/// are retryable (the file may still be settling, and the next tick can
+/// succeed), so they report through the returned flag; permanent skips
+/// (not a file, over a size cap) are *spent* — the same clipboard
+/// content will never become syncable, so retrying on every tick would
+/// re-read the same dead paths forever.
+fn capture_files_with_cap(
+    paths: &[PathBuf],
+    max_files_bytes: u64,
+) -> (Vec<(String, Vec<u8>)>, bool) {
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut taken: Vec<String> = Vec::new();
+    let mut total: u64 = 0;
+    let mut any_read_failure = false;
+    for path in paths {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            any_read_failure = true;
+            continue;
+        };
+        if !metadata.is_file()
+            || metadata.len() > max_files_bytes
+            || total.saturating_add(metadata.len()) > max_files_bytes
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            any_read_failure = true;
+            continue;
+        };
+        let raw_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("file"));
+        let name = safe_clipboard_name(&raw_name, &mut taken);
+        total = total.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        entries.push((name, bytes));
+    }
+    (entries, any_read_failure)
+}
+
 /// Captures typed (files/image) host clipboard content when its sequence
 /// changed. Blocking; call on a worker. `policy` gates each branch: when
 /// neither files nor images may travel host-to-guest the sequence is not
-/// even probed (on Linux that probe spawns the clip-tool helper).
+/// even probed (on Linux that probe spawns the clip-tool helper). The
+/// byte caps are the policy's own limits (`max_files_bytes` /
+/// `max_image_bytes`), so a retuned limit applies to the very next
+/// capture.
 pub(crate) fn capture_typed_clipboard(
     last_sequence: u32,
     policy: &ClipboardPolicy,
@@ -336,39 +383,8 @@ pub(crate) fn capture_typed_clipboard(
         None
     };
     if let Some(paths) = clipboard_paths {
-        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut taken: Vec<String> = Vec::new();
-        let mut total: u64 = 0;
-        // Read/metadata IO failures are retryable: the file may still be
-        // settling (or briefly locked) and the next tick can succeed.
-        // Permanent skips (not a file, over a size cap) are *spent*: the
-        // same clipboard content will never become syncable, so retrying
-        // on every tick would re-read the same dead paths forever.
-        let mut any_read_failure = false;
-        for path in &paths {
-            let Ok(metadata) = std::fs::metadata(path) else {
-                any_read_failure = true;
-                continue;
-            };
-            if !metadata.is_file()
-                || metadata.len() > reims_guest_bridge::MAX_CLIPBOARD_FILES_BYTES as u64
-                || total.saturating_add(metadata.len())
-                    > reims_guest_bridge::MAX_CLIPBOARD_FILES_BYTES as u64
-            {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(path) else {
-                any_read_failure = true;
-                continue;
-            };
-            let raw_name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| String::from("file"));
-            let name = safe_clipboard_name(&raw_name, &mut taken);
-            total += bytes.len() as u64;
-            entries.push((name, bytes));
-        }
+        let (entries, any_read_failure) =
+            capture_files_with_cap(&paths, policy.limits.max_files_bytes);
         if !entries.is_empty() {
             return HostTypedCapture::Files { sequence, entries };
         }
@@ -384,7 +400,7 @@ pub(crate) fn capture_typed_clipboard(
     if policy.allows_host_to_guest(ClipKind::Image)
         && let Some(png) = reims_platform::read_clipboard_image_png()
         && !png.is_empty()
-        && png.len() <= reims_guest_bridge::MAX_CLIPBOARD_IMAGE_BYTES
+        && u64::try_from(png.len()).unwrap_or(u64::MAX) <= policy.limits.max_image_bytes
     {
         return HostTypedCapture::Image { sequence, png };
     }
@@ -758,8 +774,9 @@ pub(crate) fn guest_typed_clipboard(
 #[cfg(test)]
 mod tests {
     use super::{
-        HostTypedCapture, absolutize_paths, cleanup_clipboard_guest_at_start,
-        cleanup_stale_payload_dirs, method_for_capture, typed_payload_json,
+        HostTypedCapture, absolutize_paths, capture_files_with_cap,
+        cleanup_clipboard_guest_at_start, cleanup_stale_payload_dirs, expected_files_fingerprint,
+        method_for_capture, typed_payload_json,
     };
     use reims_guest_bridge::ClipboardMethod;
     use std::path::{Path, PathBuf};
@@ -873,6 +890,49 @@ mod tests {
             method_for_capture(&HostTypedCapture::Unchanged(3), Some(&drop_pending), None),
             ClipboardMethod::Copy,
             "an unchanged round posts nothing and decides copy"
+        );
+    }
+
+    /// The host capture and its fingerprint prediction enforce the
+    /// policy files cap passed in, not the historical bridge default:
+    /// a lowered cap spends over-cap files (no retryable failure), a
+    /// cumulative cap keeps only the files that fit in list order, and
+    /// a raised cap admits a file the default cap would have spent.
+    #[test]
+    fn capture_files_and_expected_fingerprint_follow_the_policy_cap() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let a = directory.path().join("a.txt");
+        let b = directory.path().join("b.txt");
+        std::fs::write(&a, b"12345").expect("a.txt");
+        std::fs::write(&b, b"12345").expect("b.txt");
+        let paths = vec![a, b];
+
+        // Lowered below each file: both spent, nothing captured.
+        let (entries, any_read_failure) = capture_files_with_cap(&paths, 4);
+        assert!(entries.is_empty(), "over-cap files are spent: {entries:?}");
+        assert!(!any_read_failure, "a spent skip is not retryable");
+        assert_eq!(expected_files_fingerprint(&paths, 4), "");
+
+        // Cumulative cap: only the first file fits.
+        let (entries, _) = capture_files_with_cap(&paths, 9);
+        assert_eq!(entries, vec![(String::from("a.txt"), b"12345".to_vec())]);
+        assert_eq!(expected_files_fingerprint(&paths, 9), "a.txt:5");
+
+        // Raised past the old default admits a sparse over-default
+        // file to the fingerprint (metadata only — no 128 MiB read):
+        // at the default cap the same file is spent.
+        let default_cap = reims_guest_bridge::MAX_CLIPBOARD_FILES_BYTES as u64;
+        let big = directory.path().join("big.bin");
+        let file = std::fs::File::create(&big).expect("big.bin");
+        file.set_len(default_cap + 1).expect("sparse length");
+        drop(file);
+        assert_eq!(
+            expected_files_fingerprint(std::slice::from_ref(&big), default_cap),
+            ""
+        );
+        assert_eq!(
+            expected_files_fingerprint(&[big], default_cap + 1),
+            format!("big.bin:{}", default_cap + 1)
         );
     }
 

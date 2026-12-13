@@ -898,7 +898,14 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         job.locale,
         job.disk_import.is_none(),
     )?;
-    prepare_guest_agent(&job.root, &job.token, &job.bridge_port)?;
+    prepare_guest_agent(
+        &job.root,
+        &job.token,
+        &job.bridge_port,
+        reims_core::contracts::effective_clipboard_policy(&config)
+            .limits
+            .max_text_bytes,
+    )?;
     Ok(config)
 }
 
@@ -1004,13 +1011,22 @@ pub(crate) fn xml_escape(value: &str) -> String {
 
 /// Renders the LaunchAgent plist for the guest: the bridge token and the
 /// SLIRP gateway are substituted into the template's environment and the
-/// bridge port replaces the template's `8080`. The `ProgramArguments`
+/// bridge port replaces the template's `8080`. A non-default clipboard
+/// text limit rides along as `REIMS_CLIPBOARD_MAX_BYTES` (the guest
+/// agent's legacy-text cap), inserted right after the port entry — the
+/// template itself carries no such entry, and at the default limit the
+/// rendered plist stays byte-identical to the historical form. The
+/// `ProgramArguments`
 /// binary path keeps the `/usr/local/bin/guest-agent` placeholder: the
 /// guest home is unknown on the host, so the install script rewrites it
 /// to the absolute `$HOME/.local/share/reims/guest-agent` (the same
 /// sed mechanic the shell agent used).
-pub(crate) fn render_guest_plist(token: &str, bridge_port: u16) -> String {
-    GUEST_AGENT_PLIST
+pub(crate) fn render_guest_plist(
+    token: &str,
+    bridge_port: u16,
+    clipboard_text_max_bytes: u64,
+) -> String {
+    let plist = GUEST_AGENT_PLIST
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace("REPLACE_WITH_GENERATED_TOKEN", &xml_escape(token))
@@ -1018,7 +1034,22 @@ pub(crate) fn render_guest_plist(token: &str, bridge_port: u16) -> String {
         .replace(
             &format!("<string>{}</string>", constants::DEFAULT_BRIDGE_PORT),
             &format!("<string>{bridge_port}</string>"),
+        );
+    const DEFAULT_TEXT_MAX_BYTES: u64 = reims_core::contracts::DEFAULT_CLIPBOARD_TEXT_BYTES as u64;
+    if clipboard_text_max_bytes == DEFAULT_TEXT_MAX_BYTES {
+        plist
+    } else {
+        // The port entry is the insertion anchor: it is unique in the
+        // template, and the XML-escaped token above cannot contain a
+        // literal `<string>…</string>` spelling. The value is decimal
+        // digits only, so it needs no escaping.
+        plist.replace(
+            &format!("<string>{bridge_port}</string>"),
+            &format!(
+                "<string>{bridge_port}</string>\n    <key>REIMS_CLIPBOARD_MAX_BYTES</key>\n    <string>{clipboard_text_max_bytes}</string>"
+            ),
         )
+    }
 }
 
 /// Builds the guest-side install script served as `share/install.sh`.
@@ -1085,9 +1116,18 @@ pub(crate) fn guest_install_script(token: &str, bridge_port: u16) -> String {
 /// Writes the guest agent files into the bridge's share folder. The guest
 /// fetches them over the existing HTTP bridge (the bundled QEMU has no 9p):
 /// the embedded binaries, the rendered plist and the generated install
-/// script. A build without the embedded binaries (empty `include_bytes!`
+/// script. `clipboard_text_max_bytes` is the VM policy's text limit:
+/// a non-default value reaches the installed agent as
+/// `REIMS_CLIPBOARD_MAX_BYTES` in the plist (see
+/// [`render_guest_plist`]), so a reinstall picks up the current cap.
+/// A build without the embedded binaries (empty `include_bytes!`
 /// placeholders from `build.rs`) is refused here with a clear error.
-pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -> AppResult<()> {
+pub(crate) fn prepare_guest_agent(
+    root: &Path,
+    token: &str,
+    bridge_port: &str,
+    clipboard_text_max_bytes: u64,
+) -> AppResult<()> {
     // The port is interpolated into a shell script and a plist: parse it
     // to the numeric value actually used, never trust the raw text.
     let bridge_port: u16 = bridge_port.trim().parse().map_err(|error| {
@@ -1106,7 +1146,7 @@ pub(crate) fn prepare_guest_agent(root: &Path, token: &str, bridge_port: &str) -
     }
     let share = root.join("share");
     std::fs::create_dir_all(&share).map_err(AppError::io)?;
-    let plist = render_guest_plist(token, bridge_port);
+    let plist = render_guest_plist(token, bridge_port, clipboard_text_max_bytes);
     let install = guest_install_script(token, bridge_port);
     for (name, content) in [
         ("reims-clip-agent.plist", plist.as_str()),
@@ -1478,12 +1518,16 @@ mod tests {
         // embedded guest binaries are empty placeholders; prepare_guest_agent
         // itself refuses those builds (see the embed test below).
         let install = guest_install_script("token-123", 8080);
-        let plist = render_guest_plist("token-123", 8080);
+        let plist = render_guest_plist("token-123", 8080, 1_048_576);
         // Guest shells choke on CR: a Windows checkout must not leak CRLF through.
         assert!(!install.contains('\r'));
         assert!(!plist.contains('\r'));
         assert!(install.contains("http://10.0.2.2:8080"));
         assert!(plist.contains("<string>10.0.2.2</string>"));
+        assert!(
+            !plist.contains("REIMS_CLIPBOARD_MAX_BYTES"),
+            "the default text cap keeps the historical plist byte-identical"
+        );
         assert!(!install.contains("10.222.0.2"));
         assert!(!plist.contains("REPLACE_WITH_SLIRP_GATEWAY"));
         assert!(!plist.contains("REPLACE_WITH_GENERATED_TOKEN"));
@@ -1557,7 +1601,7 @@ mod tests {
     fn guest_agent_escapes_a_hostile_token() {
         let hostile = "tok'en<&>|\\$`x`";
         let install = guest_install_script(hostile, 8080);
-        let plist = render_guest_plist(hostile, 8080);
+        let plist = render_guest_plist(hostile, 8080, 1_048_576);
         let quoted = shell_quote(hostile);
         assert!(
             install.contains(&format!("token={quoted}")),
@@ -1578,6 +1622,25 @@ mod tests {
         );
     }
 
+    /// A non-default policy text limit reaches the installed guest
+    /// agent as `REIMS_CLIPBOARD_MAX_BYTES` right after the port entry,
+    /// in both directions (raised and lowered); the default renders
+    /// the historical plist with no such entry.
+    #[test]
+    fn guest_plist_carries_a_nondefault_text_cap_only() {
+        for cap in [2 * 1024 * 1024_u64, 1024] {
+            let plist = render_guest_plist("token-123", 8091, cap);
+            let entry = format!(
+                "<string>8091</string>\n    <key>REIMS_CLIPBOARD_MAX_BYTES</key>\n    <string>{cap}</string>"
+            );
+            assert!(plist.contains(&entry), "plist:\n{plist}");
+            assert!(!plist.contains('\r'));
+        }
+        let default_plist = render_guest_plist("token-123", 8091, 1_048_576);
+        assert!(!default_plist.contains("REIMS_CLIPBOARD_MAX_BYTES"));
+        assert!(default_plist.contains("<string>8091</string>"));
+    }
+
     /// A build without the embedded guest binaries (plain dev build: the
     /// empty placeholders `build.rs` stages when `assets-prebuilt/` has no
     /// artifacts) must refuse to prepare a guest with a clear error naming
@@ -1586,7 +1649,7 @@ mod tests {
     #[test]
     fn prepare_guest_agent_requires_embedded_binaries() {
         let directory = tempfile::tempdir().expect("temp dir");
-        let result = prepare_guest_agent(directory.path(), "token-123", "8080");
+        let result = prepare_guest_agent(directory.path(), "token-123", "8080", 1_048_576);
         if GUEST_AGENT_BIN.is_empty() {
             let error = result.expect_err("empty embed must be refused");
             assert!(

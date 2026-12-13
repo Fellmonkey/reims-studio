@@ -288,7 +288,11 @@ fn start_frontmost_send(
     } else {
         reims_guest_bridge::ClipboardMethod::Copy
     };
-    crate::frontmost_clipboard_write_task(files, pre_click)
+    crate::frontmost_clipboard_write_task(
+        files,
+        pre_click,
+        current_clipboard_policy(studio).limits.max_files_bytes,
+    )
 }
 
 /// The absolute-tablet click point for one engine drop report, in
@@ -832,7 +836,12 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     Notice::error(studio.locale.tr("act-guest-agent-reinstall-no-port"));
                 return Task::none();
             };
-            match crate::vm::prepare_guest_agent(&studio.portable_root, &token, &port.to_string()) {
+            match crate::vm::prepare_guest_agent(
+                &studio.portable_root,
+                &token,
+                &port.to_string(),
+                current_clipboard_policy(studio).limits.max_text_bytes,
+            ) {
                 Err(error) => {
                     let text = studio
                         .locale

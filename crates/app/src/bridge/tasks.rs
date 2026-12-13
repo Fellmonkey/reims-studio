@@ -513,14 +513,17 @@ pub(crate) fn guest_paste_send_task(
 /// Puts `files` on the host clipboard on a worker thread (the platform
 /// write shells out to the clip-tool helper on Linux, so it must never
 /// run on the UI thread) and, on success, reports the files together with
-/// the fingerprint the capture contour will stamp once it posts them.
-/// The caller arms its pending frontmost paste from that fingerprint.
+/// the fingerprint the capture contour will stamp once it posts them
+/// (predicted under the effective policy's `max_files_bytes`, the cap
+/// the capture itself enforces). The caller arms its pending frontmost
+/// paste from that fingerprint.
 /// `pre_click` (an absolute tablet point) rides along untouched: the
 /// sends that carry one are host drops, whose press task clicks the drop
 /// point before the paste chord (see [`frontmost_paste_press_task`]).
 pub(crate) fn frontmost_clipboard_write_task(
     files: Vec<PathBuf>,
     pre_click: Option<(u32, u32)>,
+    max_files_bytes: u64,
 ) -> Task<Message> {
     Task::perform(
         async move {
@@ -528,7 +531,8 @@ pub(crate) fn frontmost_clipboard_write_task(
                 if !reims_platform::write_clipboard_files(&files) {
                     return Err(String::from("host clipboard write failed"));
                 }
-                let fingerprint = super::clipboard_sync::expected_files_fingerprint(&files);
+                let fingerprint =
+                    super::clipboard_sync::expected_files_fingerprint(&files, max_files_bytes);
                 Ok((files, fingerprint, pre_click))
             })
             .await
