@@ -1,0 +1,609 @@
+//! Management-network relay between two AF_UNIX chardevs.
+//!
+//! Port of Go `guesttools/management.go`, simplified for the MVP: peer
+//! authorization is a caller-supplied predicate (the default accepts any
+//! connection to the per-VM socket in its closed directory; the full
+//! PID/image/pidfile authorization from Go is a follow-up). The relay
+//! forwards guest-bound frames from the output chardev to the input
+//! chardev after stripping DHCP options that would publish a default
+//! route, DNS, search domains or a WPAD proxy on the management link.
+//! Frames arriving before the input side connects are buffered (32 max),
+//! mirroring the Go startup-race mitigation.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::unix_sock::{StreamRead, StreamWrite, UnixListener, UnixStream};
+use crate::{Error, read_stream_frame};
+
+const MAX_EARLY_FRAMES: usize = 32;
+const MAX_PENDING: usize = 16;
+const ACCEPT_POLL: Duration = Duration::from_millis(10);
+
+/// Decides whether a just-accepted peer may use the relay.
+pub type PeerAuthorizer = Arc<dyn Fn(&UnixStream) -> bool + Send + Sync>;
+
+/// Default MVP authorization: the socket lives in a per-VM closed
+/// directory, so any AF_UNIX peer that can connect is the VM's chardev.
+fn accept_any_peer() -> PeerAuthorizer {
+    Arc::new(|_| true)
+}
+
+struct RelayCore {
+    closed: AtomicBool,
+    pending: AtomicUsize,
+    authorizer: PeerAuthorizer,
+    out_conn: Mutex<Option<Arc<UnixStream>>>,
+    in_conn: Mutex<Option<Arc<UnixStream>>>,
+    early_frames: Mutex<Vec<Vec<u8>>>,
+    write_mu: Mutex<()>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// Relay between the QEMU management chardevs (`out` → guest, `in` ← guest).
+pub struct ManagementRelay {
+    core: Arc<RelayCore>,
+    out_listener: Option<Arc<UnixListener>>,
+    in_listener: Option<Arc<UnixListener>>,
+    accept_handles: Vec<JoinHandle<()>>,
+    out_sock: PathBuf,
+    in_sock: PathBuf,
+    join_on_close: bool,
+}
+
+impl ManagementRelay {
+    /// Opens a relay with the default (closed-directory) authorization.
+    pub fn open(out_sock: &Path, in_sock: &Path) -> Result<Self, Error> {
+        Self::open_with_authorizer(out_sock, in_sock, accept_any_peer())
+    }
+
+    /// Opens a relay with an explicit peer authorizer.
+    pub fn open_with_authorizer(
+        out_sock: &Path,
+        in_sock: &Path,
+        authorizer: PeerAuthorizer,
+    ) -> Result<Self, Error> {
+        crate::require_unix_endpoint(out_sock, 0)?;
+        crate::require_unix_endpoint(in_sock, 0)?;
+        if out_sock == in_sock {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "management out/in socket paths must differ",
+            )));
+        }
+        let out_listener = Arc::new(bind_endpoint(out_sock)?);
+        let in_listener = Arc::new(bind_endpoint(in_sock)?);
+        let core = Arc::new(RelayCore {
+            closed: AtomicBool::new(false),
+            pending: AtomicUsize::new(0),
+            authorizer,
+            out_conn: Mutex::new(None),
+            in_conn: Mutex::new(None),
+            early_frames: Mutex::new(Vec::new()),
+            write_mu: Mutex::new(()),
+            threads: Mutex::new(Vec::new()),
+        });
+        let mut relay = Self {
+            core: Arc::clone(&core),
+            out_listener: Some(out_listener),
+            in_listener: Some(in_listener),
+            accept_handles: Vec::new(),
+            out_sock: out_sock.to_path_buf(),
+            in_sock: in_sock.to_path_buf(),
+            join_on_close: true,
+        };
+        relay.spawn_accept_loops();
+        Ok(relay)
+    }
+
+    /// The output socket path.
+    pub fn out_sock(&self) -> &Path {
+        &self.out_sock
+    }
+
+    /// The input socket path.
+    pub fn in_sock(&self) -> &Path {
+        &self.in_sock
+    }
+
+    fn spawn_accept_loops(&mut self) {
+        let (Some(out), Some(inn)) = (
+            self.out_listener.as_ref().map(Arc::clone),
+            self.in_listener.as_ref().map(Arc::clone),
+        ) else {
+            return;
+        };
+        let _ = out.set_nonblocking(true);
+        let _ = inn.set_nonblocking(true);
+        let core_out = Arc::clone(&self.core);
+        self.accept_handles.push(std::thread::spawn(move || {
+            accept_loop(&core_out, &out, serve_output);
+        }));
+        let core_in = Arc::clone(&self.core);
+        self.accept_handles.push(std::thread::spawn(move || {
+            accept_loop(&core_in, &inn, serve_input);
+        }));
+    }
+
+    /// Closes listeners and connections and joins the relay threads.
+    pub fn close(&mut self) {
+        if !self.join_on_close {
+            return;
+        }
+        self.join_on_close = false;
+        self.core.closed.store(true, Ordering::SeqCst);
+        if let Some(stream) = self
+            .core
+            .out_conn
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned())
+        {
+            let _ = stream.shutdown_both();
+        }
+        if let Some(stream) = self
+            .core
+            .in_conn
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned())
+        {
+            let _ = stream.shutdown_both();
+        }
+        self.out_listener.take();
+        self.in_listener.take();
+        // Join accept loops first: afterwards no new serve threads can be
+        // pushed, so draining the serve list terminates.
+        for handle in self.accept_handles.drain(..) {
+            let _ = handle.join();
+        }
+        if let Ok(mut threads) = self.core.threads.lock() {
+            for handle in threads.drain(..) {
+                let _ = handle.join();
+            }
+        }
+        if let Ok(mut early) = self.core.early_frames.lock() {
+            early.clear();
+        }
+    }
+}
+
+impl Drop for ManagementRelay {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn bind_endpoint(path: &Path) -> Result<UnixListener, Error> {
+    crate::unix_sock::check_socket_path(path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(UnixListener::bind(path)?)
+}
+
+type ServeFn = fn(&Arc<RelayCore>, UnixStream);
+
+fn accept_loop(core: &Arc<RelayCore>, listener: &UnixListener, serve: ServeFn) {
+    while !core.closed.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok(conn) => {
+                if core.pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
+                    core.pending.fetch_sub(1, Ordering::SeqCst);
+                    drop(conn);
+                    continue;
+                }
+                let core_clone = Arc::clone(core);
+                let handle = std::thread::spawn(move || {
+                    serve(&core_clone, conn);
+                    core_clone.pending.fetch_sub(1, Ordering::SeqCst);
+                });
+                if let Ok(mut threads) = core.threads.lock() {
+                    threads.push(handle);
+                } else {
+                    let _ = handle.join();
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(ACCEPT_POLL);
+            }
+            Err(_) => {
+                if core.closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(ACCEPT_POLL);
+            }
+        }
+    }
+}
+
+fn claim(
+    core: &Arc<RelayCore>,
+    slot: &Mutex<Option<Arc<UnixStream>>>,
+    stream: &UnixStream,
+) -> bool {
+    let Ok(mut guard) = slot.lock() else {
+        return false;
+    };
+    if core.closed.load(Ordering::SeqCst) || guard.is_some() {
+        return false;
+    }
+    match stream.try_clone() {
+        Ok(clone) => {
+            *guard = Some(Arc::new(clone));
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn serve_output(core: &Arc<RelayCore>, conn: UnixStream) {
+    if !(core.authorizer)(&conn) {
+        return;
+    }
+    if !claim(core, &core.out_conn, &conn) {
+        return;
+    }
+    forward(core, &conn);
+    // The slot can only hold our own claim here: claim() requires an empty
+    // slot, so no other serve thread can have replaced it while we ran.
+    clear_slot(&core.out_conn);
+}
+
+fn serve_input(core: &Arc<RelayCore>, conn: UnixStream) {
+    if !(core.authorizer)(&conn) {
+        return;
+    }
+    if !claim(core, &core.in_conn, &conn) {
+        return;
+    }
+    let queued: Vec<Vec<u8>> = core
+        .early_frames
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default();
+    for packet in &queued {
+        if !write_packet(core, &conn, packet) {
+            break;
+        }
+    }
+    // The input side only receives; drain whatever arrives until EOF
+    // (mirrors io.Copy(io.Discard) in Go).
+    let mut sink = [0u8; 4096];
+    loop {
+        match conn.read_some(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    clear_slot(&core.in_conn);
+}
+
+fn clear_slot(slot: &Mutex<Option<Arc<UnixStream>>>) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = None;
+    }
+}
+
+fn forward(core: &Arc<RelayCore>, conn: &UnixStream) {
+    loop {
+        let Some(mut frame) = read_stream_frame(conn).unwrap_or_default() else {
+            return;
+        };
+        strip_management_routes(&mut frame);
+        let mut packet = Vec::with_capacity(4 + frame.len());
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "frame length was validated <= 65536 by read_stream_frame"
+        )]
+        let len = frame.len() as u32;
+        packet.extend_from_slice(&len.to_be_bytes());
+        packet.extend_from_slice(&frame);
+
+        let target: Option<Arc<UnixStream>> = core
+            .in_conn
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone));
+        if target.is_none() {
+            if core.closed.load(Ordering::SeqCst) {
+                continue;
+            }
+            if let Ok(mut early) = core.early_frames.lock()
+                && early.len() < MAX_EARLY_FRAMES
+            {
+                early.push(packet);
+            }
+            continue;
+        }
+        if let Some(target) = target {
+            let _ = write_packet(core, &target, &packet);
+        }
+    }
+}
+
+fn write_packet(core: &Arc<RelayCore>, target: &UnixStream, packet: &[u8]) -> bool {
+    let Ok(_guard) = core.write_mu.lock() else {
+        return false;
+    };
+    let _ = target.set_write_timeout(Some(Duration::from_secs(3)));
+    match target.write_all(packet) {
+        Ok(()) => true,
+        Err(_) => {
+            let _ = target.shutdown_both();
+            false
+        }
+    }
+}
+
+/// Removes DHCP routing/discovery options from a DHCP Offer/ACK frame.
+///
+/// Options 3 (router), 6 (DNS), 15 (domain), 119 (domain search),
+/// 121/249 (classless routes) and 252 (WPAD) are zeroed in place; the UDP
+/// checksum is zeroed afterwards (IPv4 UDP permits a zero checksum and the
+/// lengths do not change). Non-DHCP frames pass through untouched.
+pub fn strip_management_routes(frame: &mut [u8]) {
+    /// Strip set: router, DNS, domain, search, classless routes, WPAD.
+    const STRIP: [u8; 7] = [3, 6, 15, 119, 121, 249, 252];
+    if frame.len() < 14 || u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 {
+        return;
+    }
+    let ip = &mut frame[14..];
+    if ip.len() < 20 || ip[0] >> 4 != 4 || ip[9] != 17 {
+        return;
+    }
+    let frag = u16::from_be_bytes([ip[6], ip[7]]);
+    if frag & 0x3fff != 0 {
+        return;
+    }
+    let header = usize::from(ip[0] & 15) * 4;
+    if header < 20 || ip.len() < header + 8 {
+        return;
+    }
+    let udp_len_at = header + 4;
+    let length = usize::from(u16::from_be_bytes([ip[udp_len_at], ip[udp_len_at + 1]]));
+    if length < 248 || length > ip.len() - header {
+        return;
+    }
+    if u16::from_be_bytes([ip[header], ip[header + 1]]) != 67
+        || u16::from_be_bytes([ip[header + 2], ip[header + 3]]) != 68
+    {
+        return;
+    }
+    let payload_start = header + 8;
+    let payload_end = header + length;
+    if ip[payload_start] != 2
+        || u32::from_be_bytes([
+            ip[payload_start + 236],
+            ip[payload_start + 237],
+            ip[payload_start + 238],
+            ip[payload_start + 239],
+        ]) != 0x6382_5363
+    {
+        return;
+    }
+    let mut changed = false;
+    let mut p = payload_start + 240;
+    while p < payload_end {
+        let start = p;
+        let option = ip[p];
+        p += 1;
+        if option == 255 {
+            break;
+        }
+        if option == 0 {
+            continue;
+        }
+        if p >= payload_end {
+            return;
+        }
+        let n = usize::from(ip[p]);
+        p += 1;
+        if p + n > payload_end {
+            return;
+        }
+        if STRIP.contains(&option) {
+            ip[start..p + n].fill(0);
+            changed = true;
+        }
+        p += n;
+    }
+    if changed {
+        ip[header + 6] = 0;
+        ip[header + 7] = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::write_stream_frame;
+    use std::io::{self as std_io, Read, Write};
+
+    fn build_dhcp_frame(options: &[u8]) -> Vec<u8> {
+        let dhcp_len = 240 + options.len();
+        let udp_len = 8 + dhcp_len;
+        let ip_len = 20 + udp_len;
+        let mut frame = vec![0u8; 14 + ip_len];
+        frame[0..6].copy_from_slice(&[0xff; 6]);
+        frame[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let ip = &mut frame[14..];
+        ip[0] = 0x45;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test frame lengths fit u16 by construction"
+        )]
+        let ip_len_u16 = ip_len as u16;
+        ip[2..4].copy_from_slice(&ip_len_u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 17;
+        ip[12..16].copy_from_slice(&[10, 0, 2, 2]);
+        ip[16..20].copy_from_slice(&[10, 0, 2, 15]);
+        let udp = &mut ip[20..];
+        udp[0..2].copy_from_slice(&67u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&68u16.to_be_bytes());
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test frame lengths fit u16 by construction"
+        )]
+        let udp_len_u16 = udp_len as u16;
+        udp[4..6].copy_from_slice(&udp_len_u16.to_be_bytes());
+        udp[6..8].copy_from_slice(&0x1234u16.to_be_bytes());
+        let dhcp = &mut udp[8..];
+        dhcp[0] = 2;
+        dhcp[1] = 1;
+        dhcp[2] = 6;
+        dhcp[16..20].copy_from_slice(&[10, 0, 2, 15]);
+        dhcp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        dhcp[240..].copy_from_slice(options);
+        frame
+    }
+
+    fn option_codes(frame: &[u8]) -> Vec<u8> {
+        let opts = &frame[14 + 20 + 8 + 240..];
+        let mut codes = Vec::new();
+        let mut i = 0;
+        while i < opts.len() {
+            let code = opts[i];
+            if code == 0 {
+                i += 1;
+                continue;
+            }
+            if code == 255 || i + 1 >= opts.len() {
+                break;
+            }
+            let n = usize::from(opts[i + 1]);
+            codes.push(code);
+            i += 2 + n;
+        }
+        codes
+    }
+
+    #[test]
+    fn strip_offer_options_and_zero_checksum() {
+        let options: &[u8] = &[
+            53, 1, 5, // ACK (keep)
+            1, 4, 255, 255, 255, 0, // mask (keep)
+            3, 4, 10, 0, 2, 2, // router (strip)
+            6, 4, 10, 0, 2, 3, // DNS (strip)
+            15, 4, b't', b'e', b's', b't', // domain (strip)
+            51, 4, 0, 0, 14, 16, // lease (keep)
+            54, 4, 10, 0, 2, 2, // server id (keep)
+            119, 3, 1, b'a', 0, // search (strip)
+            121, 5, 0, 10, 0, 2, 2, // classless route (strip)
+            249, 5, 0, 10, 0, 2, 2, // MS classless route (strip)
+            252, 4, b'h', b't', b't', b'p', // WPAD (strip)
+            255,
+        ];
+        let mut frame = build_dhcp_frame(options);
+        let original = frame.clone();
+        strip_management_routes(&mut frame);
+        assert_ne!(frame, original, "route options must be stripped");
+        assert_eq!(option_codes(&frame), vec![53, 1, 51, 54]);
+        let udp_checksum = u16::from_be_bytes([frame[14 + 20 + 6], frame[14 + 20 + 7]]);
+        assert_eq!(
+            udp_checksum, 0,
+            "UDP checksum must be zeroed after rewriting"
+        );
+
+        let mut short = vec![1u8, 2, 3, 4];
+        let short_copy = short.clone();
+        strip_management_routes(&mut short);
+        assert_eq!(short, short_copy, "short frames pass through unchanged");
+    }
+
+    struct Pipe(Mutex<std::io::Cursor<Vec<u8>>>);
+
+    impl StreamRead for Pipe {
+        fn read_some(&self, buf: &mut [u8]) -> std_io::Result<usize> {
+            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.read(buf)
+        }
+    }
+
+    impl StreamWrite for Pipe {
+        fn write_some(&self, buf: &[u8]) -> std_io::Result<usize> {
+            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.write(buf)
+        }
+    }
+
+    #[test]
+    fn relay_buffers_early_dhcp_and_rejects_rogue_peer() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let out_sock = dir.path().join("o.sock");
+        let in_sock = dir.path().join("i.sock");
+        let allow = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&allow);
+        let authorizer: PeerAuthorizer = Arc::new(move |_| flag.load(Ordering::SeqCst));
+        let mut relay = ManagementRelay::open_with_authorizer(&out_sock, &in_sock, authorizer)
+            .unwrap_or_else(|e| panic!("relay open: {e}"));
+
+        // Rogue peer on the out socket is closed without delivering frames.
+        let rogue = UnixStream::connect(&out_sock).unwrap_or_else(|e| panic!("{e}"));
+        let _ = write_stream_frame(&rogue, b"rogue-frame");
+        rogue
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut probe = [0u8; 1];
+        let read = rogue.read_some(&mut probe);
+        let closed = read.is_err() || read.as_ref().unwrap_or(&0) == &0;
+        assert!(closed, "rogue must be closed, read result was {read:?}");
+        drop(rogue);
+
+        // Authorized out peer connects before in peer; early DHCP is buffered.
+        allow.store(true, Ordering::SeqCst);
+        let out_conn = UnixStream::connect(&out_sock).unwrap_or_else(|e| panic!("{e}"));
+        let dhcp = build_dhcp_frame(&[
+            53, 1, 2, // OFFER
+            1, 4, 255, 255, 255, 0, 3, 4, 10, 0, 2, 2, // router (must be stripped)
+            6, 4, 10, 0, 2, 3, // DNS (must be stripped)
+            255,
+        ]);
+        write_stream_frame(&out_conn, &dhcp).unwrap_or_else(|e| panic!("{e}"));
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Rogue on the in socket must not steal the buffered frame.
+        allow.store(false, Ordering::SeqCst);
+        let rogue_in = UnixStream::connect(&in_sock).unwrap_or_else(|e| panic!("{e}"));
+        let stolen = read_stream_frame(&rogue_in);
+        assert!(
+            !matches!(stolen, Ok(Some(_))),
+            "rogue in peer must not receive buffered frame: {stolen:?}"
+        );
+        drop(rogue_in);
+
+        // Authorized in peer receives the buffered, route-stripped frame.
+        allow.store(true, Ordering::SeqCst);
+        let in_conn = UnixStream::connect(&in_sock).unwrap_or_else(|e| panic!("{e}"));
+        in_conn
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let got = read_stream_frame(&in_conn).unwrap_or_else(|e| panic!("{e}"));
+        let got = got.unwrap_or_else(|| panic!("expected buffered frame"));
+        assert_eq!(option_codes(&got), vec![53, 1]);
+
+        drop(in_conn);
+        drop(out_conn);
+        relay.close();
+    }
+
+    #[test]
+    fn relay_framing_round_trips_through_pipe() {
+        let pipe = Pipe(Mutex::new(std::io::Cursor::new(Vec::new())));
+        let payload = b"hello stream!!"; // 14 bytes: the minimum valid frame
+        write_stream_frame(&pipe, payload).unwrap_or_else(|e| panic!("{e}"));
+        let mut guard = pipe.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_position(0);
+        drop(guard);
+        let back = read_stream_frame(&pipe).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(back.as_deref(), Some(payload.as_slice()));
+    }
+}

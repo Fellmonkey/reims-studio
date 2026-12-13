@@ -1,0 +1,790 @@
+//! Minimal AF_UNIX stream transport shared by the bridge and the relay.
+//!
+//! Rust std does not expose `UnixListener`/`UnixStream` on Windows yet
+//! (`std::os::windows::net` is unstable), and tokio's unix types are
+//! Unix-only, so on Windows this module talks to `ws2_32` through direct
+//! `extern` declarations. That keeps `windows-sys` out of this crate: the
+//! workspace architecture gate confines the `windows-sys` bindings to the
+//! platform layer, while FFI in this crate stays in its dedicated modules.
+//!
+//! On Unix the same surface is backed by `std::os::unix::net`. Methods take
+//! `&self` (not `&mut self`) so read and write handles can be shared between
+//! threads; the bridge keeps separate read/write handles obtained via
+//! [`UnixStream::try_clone`] so a blocking read on one handle never stalls
+//! writes on the other.
+
+#[cfg(windows)]
+use std::ffi::OsStr;
+use std::io;
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Minimum read side of an AF_UNIX stream.
+pub trait StreamRead {
+    /// Reads some bytes; `Ok(0)` means EOF.
+    fn read_some(&self, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+/// Minimum write side of an AF_UNIX stream.
+pub trait StreamWrite {
+    /// Writes some bytes, returning how many were accepted.
+    fn write_some(&self, buf: &[u8]) -> io::Result<usize>;
+    /// Writes every byte or returns an error.
+    fn write_all(&self, mut buf: &[u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let n = self.write_some(buf)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            buf = &buf[n..];
+        }
+        Ok(())
+    }
+}
+
+impl<T: StreamRead + ?Sized> StreamRead for &T {
+    fn read_some(&self, buf: &mut [u8]) -> io::Result<usize> {
+        (**self).read_some(buf)
+    }
+}
+
+impl<T: StreamWrite + ?Sized> StreamWrite for &T {
+    fn write_some(&self, buf: &[u8]) -> io::Result<usize> {
+        (**self).write_some(buf)
+    }
+}
+
+#[cfg(unix)]
+mod imp {
+    use super::{Duration, Path, StreamRead, StreamWrite, io};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::Mutex;
+
+    /// AF_UNIX listener (Unix backend).
+    pub struct UnixListener {
+        inner: std::os::unix::net::UnixListener,
+    }
+
+    /// AF_UNIX stream (Unix backend).
+    pub struct UnixStream {
+        inner: Mutex<std::os::unix::net::UnixStream>,
+    }
+
+    impl UnixListener {
+        /// Binds a listener at `path`, removing a stale socket file first.
+        pub fn bind(path: &Path) -> io::Result<Self> {
+            let _ = std::fs::remove_file(path);
+            Ok(Self {
+                inner: std::os::unix::net::UnixListener::bind(path)?,
+            })
+        }
+
+        /// Accepts one connection (blocking unless set non-blocking).
+        pub fn accept(&self) -> io::Result<UnixStream> {
+            Ok(UnixStream {
+                inner: Mutex::new(self.inner.accept()?.0),
+            })
+        }
+
+        /// Toggles non-blocking mode.
+        pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+            self.inner.set_nonblocking(nonblocking)
+        }
+    }
+
+    impl UnixStream {
+        /// Connects to the AF_UNIX socket at `path`.
+        pub fn connect(path: &Path) -> io::Result<Self> {
+            Ok(Self {
+                inner: Mutex::new(std::os::unix::net::UnixStream::connect(path)?),
+            })
+        }
+
+        /// Duplicates the handle; the clone reads/writes independently.
+        pub fn try_clone(&self) -> io::Result<Self> {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream lock poisoned"))?;
+            Ok(Self {
+                inner: Mutex::new(guard.try_clone()?),
+            })
+        }
+
+        /// Shuts down both directions, waking any blocked peer operation.
+        pub fn shutdown_both(&self) -> io::Result<()> {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream lock poisoned"))?;
+            guard
+                .shutdown(std::net::Shutdown::Both)
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::NotConnected => io::Error::new(io::ErrorKind::NotConnected, e),
+                    _ => e,
+                })
+        }
+
+        /// Sets the write timeout applied to subsequent writes.
+        pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream lock poisoned"))?;
+            guard.set_write_timeout(timeout)
+        }
+    }
+
+    impl StreamRead for UnixStream {
+        fn read_some(&self, buf: &mut [u8]) -> io::Result<usize> {
+            use std::io::Read;
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream lock poisoned"))?;
+            guard.read(buf)
+        }
+    }
+
+    impl StreamWrite for UnixStream {
+        fn write_some(&self, buf: &[u8]) -> io::Result<usize> {
+            use std::io::Write;
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream lock poisoned"))?;
+            guard.write(buf)
+        }
+    }
+
+    /// Validates that `path` fits the platform AF_UNIX address limits.
+    /// The bound is the shared `reims_core::units::MAX_UNIX_SOCKET_PATH`
+    /// (103 off Windows): the app layer places sockets against the same
+    /// limit, so this backend no longer accepts the fuller 107-byte
+    /// `sun_path` the raw syscall would allow.
+    pub fn check_path(path: &Path) -> io::Result<()> {
+        if path.as_os_str().as_bytes().len() > reims_core::units::MAX_UNIX_SOCKET_PATH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AF_UNIX socket path too long",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::{Duration, Path, PathBuf, StreamRead, StreamWrite, io};
+    use std::sync::OnceLock;
+    use std::time::SystemTime;
+
+    const AF_UNIX: i32 = 1;
+    const SOCK_STREAM: i32 = 1;
+    const INVALID_SOCKET: usize = usize::MAX;
+    const SOCKET_ERROR: i32 = -1;
+    const SD_BOTH: i32 = 2;
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_SNDTIMEO: i32 = 0x1005;
+    const FIONBIO: u32 = 0x8004_667e;
+    const WSAEWOULDBLOCK: i32 = 10035;
+    const FROM_PROTOCOL_INFO: i32 = -1;
+
+    #[link(name = "ws2_32")]
+    #[expect(
+        unsafe_code,
+        reason = "Winsock FFI declarations: called only with validated handles and live buffers from the wrappers below"
+    )]
+    unsafe extern "system" {
+        fn WSAStartup(version_requested: u16, data: *mut u8) -> i32;
+        fn socket(domain: i32, ty: i32, protocol: i32) -> usize;
+        fn bind(sock: usize, name: *const u8, namelen: i32) -> i32;
+        fn listen(sock: usize, backlog: i32) -> i32;
+        fn accept(sock: usize, addr: *mut u8, addrlen: *mut i32) -> usize;
+        fn connect(sock: usize, name: *const u8, namelen: i32) -> i32;
+        fn recv(sock: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
+        fn send(sock: usize, buf: *const u8, len: i32, flags: i32) -> i32;
+        fn closesocket(sock: usize) -> i32;
+        fn shutdown(sock: usize, how: i32) -> i32;
+        fn setsockopt(sock: usize, level: i32, optname: i32, optval: *const u8, optlen: i32)
+        -> i32;
+        fn ioctlsocket(sock: usize, cmd: u32, argp: *mut u32) -> i32;
+        fn WSAGetLastError() -> i32;
+        fn WSADuplicateSocketW(sock: usize, process_id: u32, info: *mut u8) -> i32;
+        fn WSASocketW(
+            from_protocol: i32,
+            address_family: i32,
+            ty: i32,
+            protocol_info: *const u8,
+            group: u32,
+            flags: u32,
+        ) -> usize;
+    }
+
+    #[link(name = "kernel32")]
+    #[expect(
+        unsafe_code,
+        reason = "Winsock FFI declarations: called only with validated handles and live buffers from the wrappers below"
+    )]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Winsock FFI: WSAStartup loads ws2_32 once per process; the zeroed WSADATA buffer outlives the call"
+    )]
+    fn ensure_winsock() -> io::Result<()> {
+        static READY: OnceLock<io::Result<()>> = OnceLock::new();
+        READY
+            .get_or_init(|| unsafe {
+                // SAFETY: `data` is a 512-byte zeroed buffer; the SDK only
+                // writes WSADATA (398 bytes) into it during the call.
+                let mut data = [0u8; 512];
+                let rc = WSAStartup(0x0202, data.as_mut_ptr());
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::from_raw_os_error(rc))
+                }
+            })
+            .as_ref()
+            .map_err(|e| io::Error::new(e.kind(), e.to_string()))
+            .copied()
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Winsock FFI: error code comes from WSAGetLastError immediately after the failing call"
+    )]
+    fn last_error() -> io::Error {
+        // SAFETY: plain getter with no pointer arguments.
+        let code = unsafe { WSAGetLastError() };
+        if code == WSAEWOULDBLOCK {
+            io::Error::new(io::ErrorKind::WouldBlock, "winsock would block")
+        } else {
+            io::Error::from_raw_os_error(code)
+        }
+    }
+
+    fn sockaddr_un(path: &Path) -> io::Result<([u8; 110], i32)> {
+        // Winsock AF_UNIX consumes the path as bytes; UTF-8 matches what the
+        // Go implementation passes for the same socket files.
+        let owned = super::os_str_bytes(path.as_os_str());
+        let bytes: &[u8] = &owned;
+        // Shared bound: 107 usable bytes of the 108-byte `sockaddr_un`
+        // on Windows (the Unix arm uses the same shared constant's
+        // 103-byte value, matching the app layer's placements).
+        if bytes.len() > reims_core::units::MAX_UNIX_SOCKET_PATH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AF_UNIX socket path too long for sockaddr_un (108 bytes)",
+            ));
+        }
+        let mut addr = [0u8; 110];
+        addr[0..2].copy_from_slice(&1u16.to_ne_bytes());
+        addr[2..2 + bytes.len()].copy_from_slice(bytes);
+        // Bounded by the byte-limit check above, so the conversion cannot fail
+        // in practice; fall back to the full struct size defensively.
+        let len = i32::try_from(2 + bytes.len() + 1).unwrap_or(110);
+        Ok((addr, len))
+    }
+
+    /// AF_UNIX listener (Windows/Winsock backend).
+    pub struct UnixListener {
+        sock: usize,
+        path: PathBuf,
+        identity: Option<(SystemTime, u64)>,
+    }
+
+    /// AF_UNIX stream (Windows/Winsock backend).
+    pub struct UnixStream {
+        sock: usize,
+    }
+
+    impl UnixListener {
+        /// Binds a listener at `path`, removing a stale socket file first.
+        #[expect(
+            unsafe_code,
+            reason = "Winsock FFI: sockaddr_un buffer is fully initialized and outlives bind/listen"
+        )]
+        pub fn bind(path: &Path) -> io::Result<Self> {
+            ensure_winsock()?;
+            let _ = std::fs::remove_file(path);
+            let (addr, len) = sockaddr_un(path)?;
+            // SAFETY: `addr` outlives both calls; on failure the socket is
+            // closed before returning so no dangling handle escapes.
+            unsafe {
+                let sock = socket(AF_UNIX, SOCK_STREAM, 0);
+                if sock == INVALID_SOCKET {
+                    return Err(last_error());
+                }
+                if bind(sock, addr.as_ptr(), len) == SOCKET_ERROR {
+                    let err = last_error();
+                    closesocket(sock);
+                    return Err(err);
+                }
+                if listen(sock, 16) == SOCKET_ERROR {
+                    let err = last_error();
+                    closesocket(sock);
+                    return Err(err);
+                }
+                let identity = std::fs::metadata(path)
+                    .ok()
+                    .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+                Ok(Self {
+                    sock,
+                    path: path.to_path_buf(),
+                    identity,
+                })
+            }
+        }
+
+        /// Accepts one connection (blocking unless set non-blocking).
+        #[expect(
+            unsafe_code,
+            reason = "Winsock FFI: accept is called with null address outputs; the returned socket is validated before wrapping"
+        )]
+        pub fn accept(&self) -> io::Result<UnixStream> {
+            // SAFETY: null outputs are documented as allowed by accept().
+            let sock = unsafe { accept(self.sock, std::ptr::null_mut(), std::ptr::null_mut()) };
+            if sock == INVALID_SOCKET {
+                return Err(last_error());
+            }
+            Ok(UnixStream { sock })
+        }
+
+        /// Toggles non-blocking mode via `ioctlsocket(FIONBIO)`.
+        #[expect(
+            unsafe_code,
+            reason = "Winsock FFI: the u32 mode word outlives the call and FIONBIO reads exactly one u32"
+        )]
+        pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+            let mut mode: u32 = u32::from(nonblocking);
+            // SAFETY: `mode` is a live, aligned u32 for the duration of the call.
+            let rc = unsafe { ioctlsocket(self.sock, FIONBIO, &mut mode) };
+            if rc == SOCKET_ERROR {
+                return Err(last_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for UnixListener {
+        #[expect(
+            unsafe_code,
+            reason = "Winsock FFI: this listener owns the socket exclusively and closes it once in drop"
+        )]
+        fn drop(&mut self) {
+            // SAFETY: `sock` is owned by this listener and never shared; the
+            // socket file is removed only when its (mtime, len) identity
+            // still matches what bind() observed, so a replacement endpoint
+            // created by a newer bridge is never unlinked (mirrors the Go
+            // UnixListener close semantics).
+            unsafe {
+                closesocket(self.sock);
+            }
+            self.sock = INVALID_SOCKET;
+            let still_ours = match (self.identity, std::fs::metadata(&self.path)) {
+                (Some((time, len)), Ok(meta)) => {
+                    meta.modified().is_ok_and(|t| t == time) && meta.len() == len
+                }
+                _ => false,
+            };
+            if still_ours {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    impl UnixStream {
+        /// Connects to the AF_UNIX socket at `path`.
+        #[expect(
+            unsafe_code,
+            reason = "Winsock FFI: sockaddr_un buffer outlives connect(); failures close the socket"
+        )]
+        pub fn connect(path: &Path) -> io::Result<Self> {
+            ensure_winsock()?;
+            let (addr, len) = sockaddr_un(path)?;
+            // SAFETY: `addr` outlives the call; the socket is closed on error.
+            unsafe {
+                let sock = socket(AF_UNIX, SOCK_STREAM, 0);
+                if sock == INVALID_SOCKET {
+                    return Err(last_error());
+                }
+                if connect(sock, addr.as_ptr(), len) == SOCKET_ERROR {
+                    let err = last_error();
+                    closesocket(sock);
+                    return Err(err);
+                }
+                Ok(Self { sock })
+            }
+        }
+
+        /// Duplicates the socket via `WSADuplicateSocketW`; the clone is an
+        /// independent handle for the opposite direction.
+        #[expect(
+            unsafe_code,
+            reason = "Winsock FFI: the 704-byte protocol-info buffer exceeds WSAPROTOCOL_INFOW (700 bytes) and both derived handles are closed independently"
+        )]
+        pub fn try_clone(&self) -> io::Result<Self> {
+            // SAFETY: buffer is zeroed and large enough for the documented
+            // struct; GetCurrentProcessId has no pointer arguments.
+            unsafe {
+                let mut info = [0u64; 88];
+                let pid = GetCurrentProcessId();
+                if WSADuplicateSocketW(self.sock, pid, info.as_mut_ptr().cast::<u8>())
+                    == SOCKET_ERROR
+                {
+                    return Err(last_error());
+                }
+                let sock = WSASocketW(
+                    FROM_PROTOCOL_INFO,
+                    FROM_PROTOCOL_INFO,
+                    FROM_PROTOCOL_INFO,
+                    info.as_ptr().cast::<u8>(),
+                    0,
+                    0,
+                );
+                if sock == INVALID_SOCKET {
+                    return Err(last_error());
+                }
+                Ok(Self { sock })
+            }
+        }
+
+        /// Shuts down both directions, waking any blocked peer operation.
+        #[expect(
+            unsafe_code,
+            reason = "Winsock FFI: shutdown takes only the owned socket integer after validation at construction"
+        )]
+        pub fn shutdown_both(&self) -> io::Result<()> {
+            // SAFETY: `sock` was validated when the handle was created.
+            let rc = unsafe { shutdown(self.sock, SD_BOTH) };
+            if rc == SOCKET_ERROR {
+                return Err(last_error());
+            }
+            Ok(())
+        }
+
+        /// Sets `SO_SNDTIMEO`; the DWORD is passed by value copy.
+        #[expect(
+            unsafe_code,
+            reason = "Winsock FFI: SO_SNDTIMEO takes a DWORD millisecond count copied by the kernel during setsockopt"
+        )]
+        pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            let millis: u32 =
+                timeout.map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX));
+            // SAFETY: `millis` outlives the call; optlen matches its size.
+            let rc = unsafe {
+                setsockopt(
+                    self.sock,
+                    SOL_SOCKET,
+                    SO_SNDTIMEO,
+                    (&raw const millis).cast::<u8>(),
+                    4, // sizeof(DWORD)
+                )
+            };
+            if rc == SOCKET_ERROR {
+                return Err(last_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for UnixStream {
+        #[expect(
+            unsafe_code,
+            reason = "Winsock FFI: this handle owns the socket exclusively (duplicates own theirs) and closes it once in drop"
+        )]
+        fn drop(&mut self) {
+            if self.sock != INVALID_SOCKET {
+                // SAFETY: this handle owns the socket exclusively; duplicates
+                // made by try_clone own their own duplicated handles.
+                unsafe {
+                    closesocket(self.sock);
+                }
+                self.sock = INVALID_SOCKET;
+            }
+        }
+    }
+
+    impl StreamRead for UnixStream {
+        #[expect(
+            unsafe_code,
+            clippy::cast_sign_loss,
+            reason = "Winsock recv count is validated non-negative before conversion; the buffer outlives the call"
+        )]
+        fn read_some(&self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let want = i32::try_from(buf.len().min(65_536)).unwrap_or(i32::MAX);
+            // SAFETY: `buf` is live and writable for `want` bytes during the call.
+            let n = unsafe { recv(self.sock, buf.as_mut_ptr(), want, 0) };
+            if n == SOCKET_ERROR {
+                return Err(last_error());
+            }
+            if n == 0 {
+                return Ok(0);
+            }
+            Ok(n as usize)
+        }
+    }
+
+    impl StreamWrite for UnixStream {
+        #[expect(
+            unsafe_code,
+            clippy::cast_sign_loss,
+            reason = "Winsock send count is validated non-negative before conversion; the buffer outlives the call"
+        )]
+        fn write_some(&self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let want = i32::try_from(buf.len().min(65_536)).unwrap_or(i32::MAX);
+            // SAFETY: `buf` is live and readable for `want` bytes during the call.
+            let n = unsafe { send(self.sock, buf.as_ptr(), want, 0) };
+            if n == SOCKET_ERROR {
+                return Err(last_error());
+            }
+            Ok(n as usize)
+        }
+    }
+
+    /// Validates that `path` fits the platform AF_UNIX address limits.
+    pub fn check_path(path: &Path) -> io::Result<()> {
+        let _ = sockaddr_un(path)?;
+        Ok(())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod imp {
+    use super::{Duration, Path, StreamRead, StreamWrite, io};
+
+    /// AF_UNIX listener (unsupported platform).
+    pub struct UnixListener;
+
+    /// AF_UNIX stream (unsupported platform).
+    pub struct UnixStream;
+
+    impl UnixListener {
+        /// Always fails: no AF_UNIX transport on this platform.
+        pub fn bind(_path: &Path) -> io::Result<Self> {
+            Err(unsupported())
+        }
+        /// Always fails: no AF_UNIX transport on this platform.
+        pub fn accept(&self) -> io::Result<UnixStream> {
+            Err(unsupported())
+        }
+        /// Always fails: no AF_UNIX transport on this platform.
+        pub fn set_nonblocking(&self, _nonblocking: bool) -> io::Result<()> {
+            Err(unsupported())
+        }
+    }
+
+    impl UnixStream {
+        /// Always fails: no AF_UNIX transport on this platform.
+        pub fn connect(_path: &Path) -> io::Result<Self> {
+            Err(unsupported())
+        }
+        /// Always fails: no AF_UNIX transport on this platform.
+        pub fn try_clone(&self) -> io::Result<Self> {
+            Err(unsupported())
+        }
+        /// Always fails: no AF_UNIX transport on this platform.
+        pub fn shutdown_both(&self) -> io::Result<()> {
+            Err(unsupported())
+        }
+        /// Always fails: no AF_UNIX transport on this platform.
+        pub fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+            Err(unsupported())
+        }
+    }
+
+    impl StreamRead for UnixStream {
+        fn read_some(&self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(unsupported())
+        }
+    }
+
+    impl StreamWrite for UnixStream {
+        fn write_some(&self, _buf: &[u8]) -> io::Result<usize> {
+            Err(unsupported())
+        }
+    }
+
+    /// Validates that `path` fits the platform AF_UNIX address limits.
+    pub fn check_path(_path: &Path) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    fn unsupported() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "AF_UNIX sockets are not available on this platform",
+        )
+    }
+}
+
+/// AF_UNIX listener.
+pub use imp::UnixListener;
+/// AF_UNIX stream.
+pub use imp::UnixStream;
+
+/// Validates that `path` fits the platform AF_UNIX address limits, per
+/// the shared `reims_core::units::MAX_UNIX_SOCKET_PATH` bound (108-byte
+/// Windows `sockaddr_un` with terminator; the app layer's 103-byte
+/// bound on Unix).
+pub fn check_socket_path(path: &Path) -> io::Result<()> {
+    imp::check_path(path)
+}
+
+/// UTF-8 bytes of a path for Winsock `sockaddr_un` (Windows backend only).
+#[cfg(windows)]
+pub(crate) fn os_str_bytes(value: &OsStr) -> Vec<u8> {
+    value.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StreamRead, StreamWrite, UnixListener, UnixStream, check_socket_path};
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// A connected (client, accepted-server) pair over a tempdir
+    /// socket, plus the listener that produced the server side. The
+    /// client connects on its own thread because `accept` blocks.
+    fn connected_pair(dir: &Path) -> (UnixListener, UnixStream, UnixStream) {
+        let path = dir.join("pair.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let connect_path = path.clone();
+        let client = std::thread::spawn(move || UnixStream::connect(&connect_path))
+            .join()
+            .expect("connect thread")
+            .expect("connect");
+        let server = listener.accept().expect("accept");
+        (listener, client, server)
+    }
+
+    fn read_exact(stream: &UnixStream, buf: &mut [u8]) {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let n = stream.read_some(&mut buf[filled..]).expect("read");
+            assert!(
+                n > 0,
+                "unexpected EOF after {filled} of {} bytes",
+                buf.len()
+            );
+            filled += n;
+        }
+    }
+
+    /// The shared path bound is enforced identically by both
+    /// backends: at the limit passes, one byte over fails.
+    #[test]
+    fn socket_path_limit_is_the_shared_constant() {
+        let max = reims_core::units::MAX_UNIX_SOCKET_PATH;
+        let at_limit_text = "a".repeat(max);
+        let at_limit = Path::new(&at_limit_text);
+        let over_limit_text = "a".repeat(max + 1);
+        let over_limit = Path::new(&over_limit_text);
+        check_socket_path(at_limit).expect("path at the limit fits");
+        let err = check_socket_path(over_limit).expect_err("path over the limit must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+    }
+
+    #[test]
+    fn bind_connect_round_trip_and_try_clone() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (_listener, client, server) = connected_pair(dir.path());
+
+        // Client -> server bytes (through the original handle).
+        client.write_all(b"ping").expect("client write");
+        let mut buf = [0u8; 4];
+        read_exact(&server, &mut buf);
+        assert_eq!(&buf, b"ping");
+
+        // Server -> client bytes through a try_clone'd handle: the
+        // clone is an independent handle for the opposite direction.
+        let server_write = server.try_clone().expect("try_clone");
+        server_write.write_all(b"pong!").expect("clone write");
+        let mut buf = [0u8; 5];
+        read_exact(&client, &mut buf);
+        assert_eq!(&buf, b"pong!");
+    }
+
+    #[test]
+    fn shutdown_both_wakes_the_peer_with_eof() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (_listener, client, server) = connected_pair(dir.path());
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("client timeout");
+        let reader = server.try_clone().expect("clone reader");
+        let peer = std::thread::spawn(move || {
+            let mut buf = [0u8; 8];
+            reader.read_some(&mut buf)
+        });
+        // Give the reader a moment to block, then shut the client
+        // down: the blocked read must return (EOF), not hang.
+        std::thread::sleep(Duration::from_millis(50));
+        client.shutdown_both().expect("shutdown");
+        let n = peer
+            .join()
+            .expect("reader thread")
+            .expect("read after shutdown");
+        assert_eq!(n, 0, "peer read returns EOF after shutdown_both");
+    }
+
+    #[test]
+    fn write_to_a_stalled_peer_times_out() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (_listener, client, _server) = connected_pair(dir.path());
+        // The server never reads: fill the send buffer until the
+        // per-write timeout fires instead of blocking forever.
+        client
+            .set_write_timeout(Some(Duration::from_millis(150)))
+            .expect("set timeout");
+        let chunk = [0x5au8; 65_536];
+        let mut written = 0usize;
+        let outcome = loop {
+            match client.write_some(&chunk) {
+                Ok(0) => break Err(std::io::ErrorKind::WriteZero),
+                Ok(n) => {
+                    written += n;
+                    if written > 64 * 1024 * 1024 {
+                        break Ok(());
+                    }
+                }
+                Err(error) => break Err(error.kind()),
+            }
+        };
+        assert!(
+            matches!(
+                outcome,
+                Err(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+            ),
+            "stalled write must fail with a timeout kind, got {outcome:?} after {written} bytes"
+        );
+    }
+
+    #[test]
+    fn nonblocking_accept_would_block_until_a_client_comes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("nb.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let err = match listener.accept() {
+            Ok(_) => panic!("accept with no client must not block"),
+            Err(error) => error,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+    }
+}
