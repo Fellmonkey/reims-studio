@@ -66,12 +66,12 @@ pub(crate) use boot::needs_fast_tick;
 #[cfg(test)]
 pub(crate) use boot::tick_interval;
 pub(crate) use bridge::{
-    GuestTypedClipboard, HostTypedCapture, copy_dropped_file, current_clipboard_policy,
-    frontmost_clipboard_write_task, frontmost_paste_press_task, guest_clipboard_stats_task,
-    guest_network_task, guest_paste_pending_task, guest_paste_send_task,
-    guest_typed_clipboard_task, host_drop_token, host_typed_capture_task, method_for_capture,
-    post_clipboard, reset_bridge_session, start_bridge, stop_bridge, type_bootstrap_into_guest,
-    typed_clipboard_post_task,
+    GuestAgentState, GuestTypedClipboard, HostTypedCapture, copy_dropped_file,
+    current_clipboard_policy, frontmost_clipboard_write_task, frontmost_paste_press_task,
+    guest_agent_state, guest_clipboard_stats_task, guest_network_task, guest_paste_pending_task,
+    guest_paste_send_task, guest_typed_clipboard_task, host_drop_token, host_typed_capture_task,
+    method_for_capture, post_clipboard, reset_bridge_session, start_bridge, stop_bridge,
+    type_bootstrap_into_guest, typed_clipboard_post_task,
 };
 pub(crate) use diagnose::{
     apply_doctor_fix, apply_fix_task, apply_post_install, diagnose, finish_doctor, run_doctor,

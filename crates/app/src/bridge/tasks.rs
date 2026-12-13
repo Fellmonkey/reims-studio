@@ -174,6 +174,71 @@ pub(crate) fn guest_network_task(
     )
 }
 
+/// What the guest agent's last network report proves about the agent
+/// running in the guest, judged against the version embedded in this
+/// launcher build ([`crate::vm::GUEST_AGENT_EXPECTED_VERSION`]).
+///
+/// Derived fresh from the stored report on every read — never stored
+/// itself — so a successful reinstall clears an `Outdated` badge with the
+/// next report that names the expected version, no manual reset anywhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GuestAgentState {
+    /// No report yet (VM stopped, bridge not started, or the agent has
+    /// never reported): nothing is proven either way.
+    Unknown,
+    /// The report names the Rust agent at the expected version.
+    Current,
+    /// The report names the Rust agent at a different version: the guest
+    /// still runs the install from an older launcher build.
+    Outdated {
+        /// The version the guest reported, trimmed.
+        reported: String,
+    },
+    /// A report exists but does not prove a versioned Rust agent: the
+    /// legacy shell agent (`agent_impl` absent or not `rust`), or a Rust
+    /// report whose version is missing/empty. The Rust agent emits
+    /// `agent_impl=rust` and `agent_version=<crate version>`
+    /// unconditionally, so a versionless report can only be a pre-version
+    /// build or a malformed one — either way it names no version an
+    /// `Outdated` badge could show, and the remedy (reinstall) is the
+    /// same. Folding it into `Legacy` keeps `Current` reserved for
+    /// positive proof: `agent_impl=rust` **and** a non-empty version
+    /// equal to the expected one.
+    Legacy,
+}
+
+/// Judges the guest agent from its last network report (`name=value`
+/// lines): the first `agent_impl`/`agent_version` lines win, keys and
+/// values are trimmed, and the version comparison is plain string
+/// equality — release versions are the whole contract, no semver range
+/// guessing. A blank report counts as no report, matching the
+/// `GuestNetworkRead` handler, which never stores an empty one.
+#[must_use]
+pub(crate) fn guest_agent_state(report: Option<&str>, expected_version: &str) -> GuestAgentState {
+    let Some(report) = report.filter(|report| !report.trim().is_empty()) else {
+        return GuestAgentState::Unknown;
+    };
+    let field = |name: &str| {
+        report.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == name).then(|| value.trim())
+        })
+    };
+    if field("agent_impl") != Some("rust") {
+        return GuestAgentState::Legacy;
+    }
+    match field("agent_version") {
+        Some(version) if !version.is_empty() && version == expected_version.trim() => {
+            GuestAgentState::Current
+        }
+        Some(version) if !version.is_empty() => GuestAgentState::Outdated {
+            reported: version.to_owned(),
+        },
+        // `agent_impl=rust` with a missing or empty version: see `Legacy`.
+        _ => GuestAgentState::Legacy,
+    }
+}
+
 /// The parsed core of the guest agent's active-window report: which
 /// app is frontmost in the guest and how many windows it reported.
 /// `window_count` is `None` for identity-mode reports (frontmost app
@@ -547,8 +612,127 @@ pub(crate) fn host_drop_events_task(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_guest_paste_pending, parse_host_drop_events};
+    use super::{
+        GuestAgentState, guest_agent_state, parse_guest_paste_pending, parse_host_drop_events,
+    };
     use crate::i18n::Locale;
+
+    #[test]
+    fn guest_agent_state_without_a_report_is_unknown() {
+        assert_eq!(guest_agent_state(None, "0.5.2"), GuestAgentState::Unknown);
+        assert_eq!(
+            guest_agent_state(Some(""), "0.5.2"),
+            GuestAgentState::Unknown
+        );
+        assert_eq!(
+            guest_agent_state(Some("  \n "), "0.5.2"),
+            GuestAgentState::Unknown,
+            "a blank report is no report (the read handler never stores one)"
+        );
+    }
+
+    #[test]
+    fn guest_agent_state_current_needs_rust_and_the_expected_version() {
+        let report = "agent_impl=rust\nagent_version=0.5.2\nen0=10.0.2.15\n";
+        assert_eq!(
+            guest_agent_state(Some(report), "0.5.2"),
+            GuestAgentState::Current
+        );
+        // Whitespace around keys/values and the expected version is trimmed.
+        assert_eq!(
+            guest_agent_state(
+                Some("agent_impl = rust \nagent_version= 0.5.2 \n"),
+                " 0.5.2 "
+            ),
+            GuestAgentState::Current
+        );
+    }
+
+    #[test]
+    fn guest_agent_state_rust_at_another_version_is_outdated() {
+        // The live shape after a launcher update: the guest still runs the
+        // 0.5.1 install while this build embeds 0.5.2.
+        let report = "agent_impl=rust\nagent_version=0.5.1\nen0=10.0.2.15\n";
+        assert_eq!(
+            guest_agent_state(Some(report), "0.5.2"),
+            GuestAgentState::Outdated {
+                reported: String::from("0.5.1")
+            }
+        );
+        // A newer guest version against an older launcher is outdated too:
+        // equality is the whole contract, in both directions.
+        assert_eq!(
+            guest_agent_state(Some("agent_impl=rust\nagent_version=9.9.9\n"), "0.5.2"),
+            GuestAgentState::Outdated {
+                reported: String::from("9.9.9")
+            }
+        );
+    }
+
+    #[test]
+    fn guest_agent_state_without_rust_identity_is_legacy() {
+        // The legacy shell agent's report shape: counters and addresses,
+        // no implementation identity at all.
+        assert_eq!(
+            guest_agent_state(Some("en0=10.0.2.15\ngateway=10.0.2.2\n"), "0.5.2"),
+            GuestAgentState::Legacy
+        );
+        assert_eq!(
+            guest_agent_state(Some("agent_impl=sh\nagent_version=2026.12.12\n"), "0.5.2"),
+            GuestAgentState::Legacy,
+            "a matching-looking version under a non-rust identity proves nothing"
+        );
+        assert_eq!(
+            guest_agent_state(Some("agent_impl=Rust\nagent_version=0.5.2\n"), "0.5.2"),
+            GuestAgentState::Legacy,
+            "the identity tag is exact: only the emitted `rust` counts"
+        );
+    }
+
+    #[test]
+    fn guest_agent_state_rust_with_empty_version_is_legacy_not_current() {
+        // A versionless Rust report cannot prove currency, and an empty
+        // `Outdated { reported: "" }` would badge a version that does not
+        // exist; it folds into Legacy, whose remedy is the same reinstall.
+        for report in [
+            "agent_impl=rust\n",
+            "agent_impl=rust\nagent_version=\n",
+            "agent_impl=rust\nagent_version=  \n",
+        ] {
+            assert_eq!(
+                guest_agent_state(Some(report), "0.5.2"),
+                GuestAgentState::Legacy,
+                "{report:?}"
+            );
+        }
+        // A non-empty but unrecognisable version is a plain mismatch, not
+        // legacy: the report names a version, it just is not this build's.
+        assert_eq!(
+            guest_agent_state(Some("agent_impl=rust\nagent_version=0.5.2x\n"), "0.5.2"),
+            GuestAgentState::Outdated {
+                reported: String::from("0.5.2x")
+            }
+        );
+    }
+
+    #[test]
+    fn guest_agent_state_recomputes_from_the_next_report() {
+        // Requirement: after a reinstall the badge clears by itself when
+        // the reinstalled agent reports the expected version — the state
+        // is a pure function of the latest report, with no reset anywhere.
+        let outdated = "agent_impl=rust\nagent_version=0.5.1\n";
+        assert_eq!(
+            guest_agent_state(Some(outdated), "0.5.2"),
+            GuestAgentState::Outdated {
+                reported: String::from("0.5.1")
+            }
+        );
+        let reinstalled = "agent_impl=rust\nagent_version=0.5.2\n";
+        assert_eq!(
+            guest_agent_state(Some(reinstalled), "0.5.2"),
+            GuestAgentState::Current
+        );
+    }
 
     #[test]
     fn host_drop_events_parse_the_drained_array() {

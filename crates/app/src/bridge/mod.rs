@@ -13,11 +13,11 @@ pub(crate) use clipboard_sync::{
 };
 pub(crate) use drop_files::{collect_incoming_files, copy_dropped_file, new_incoming_files};
 pub(crate) use tasks::{
-    FrontmostWrittenPayload, GuestActivity, PasteSendResult, frontmost_clipboard_write_task,
-    frontmost_paste_press_task, guest_active_window_task, guest_clipboard_stats_task,
-    guest_network_task, guest_paste_pending_task, guest_paste_send_task,
-    guest_typed_clipboard_task, host_drop_events_task, host_typed_capture_task,
-    parse_guest_activity, typed_clipboard_post_task,
+    FrontmostWrittenPayload, GuestActivity, GuestAgentState, PasteSendResult,
+    frontmost_clipboard_write_task, frontmost_paste_press_task, guest_active_window_task,
+    guest_agent_state, guest_clipboard_stats_task, guest_network_task, guest_paste_pending_task,
+    guest_paste_send_task, guest_typed_clipboard_task, host_drop_events_task,
+    host_typed_capture_task, parse_guest_activity, typed_clipboard_post_task,
 };
 pub(crate) use typing::type_bootstrap_into_guest;
 

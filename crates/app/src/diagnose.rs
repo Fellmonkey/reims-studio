@@ -48,9 +48,17 @@ pub(crate) fn run_doctor(studio: &mut Studio) -> Task<Message> {
     );
     let root = studio.portable_root.clone();
     let ram = studio.form.ram.clone();
+    // The guest-agent finding rides the live bridge state at run time: a
+    // Doctor rerun while the VM runs can see an outdated install, while
+    // the boot-time run (no report yet) stays silent — see
+    // `guest_agent_finding`.
+    let agent_state = crate::guest_agent_state(
+        studio.bridge.network_report.as_deref(),
+        crate::vm::GUEST_AGENT_EXPECTED_VERSION,
+    );
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || diagnose(&root, &ram)).await {
+            match tokio::task::spawn_blocking(move || diagnose(&root, &ram, agent_state)).await {
                 Ok(report) => Ok(report),
                 Err(error) => Err(format!("doctor task failed: {error}")),
             }
@@ -62,7 +70,11 @@ pub(crate) fn run_doctor(studio: &mut Studio) -> Task<Message> {
 #[cfg(test)]
 pub(crate) fn diagnose_into(studio: &mut Studio) {
     studio.pending_action = Some(Job::start(ActionKind::Doctor));
-    let diagnosis = diagnose(&studio.portable_root, &studio.form.ram);
+    let agent_state = crate::guest_agent_state(
+        studio.bridge.network_report.as_deref(),
+        crate::vm::GUEST_AGENT_EXPECTED_VERSION,
+    );
+    let diagnosis = diagnose(&studio.portable_root, &studio.form.ram, agent_state);
     finish_doctor(studio, Ok(diagnosis));
 }
 
@@ -203,7 +215,7 @@ pub(crate) fn preflight_input(
 
 /// Collects real host facts, probes every ICD manifest, then adds the
 /// bundle's own checks. Returns the GPU choice along with the report.
-pub(crate) fn diagnose(root: &Path, ram: &str) -> Diagnosis {
+pub(crate) fn diagnose(root: &Path, ram: &str, agent_state: crate::GuestAgentState) -> Diagnosis {
     let os = HostOs::current();
     let engine = cli::check(root, cli::Mode::Check);
     let tools = engine.as_ref().ok().map(|value| value.engine_id.clone());
@@ -369,6 +381,9 @@ pub(crate) fn diagnose(root: &Path, ram: &str) -> Diagnosis {
             ),
         });
     }
+    if let Some(finding) = guest_agent_finding(agent_state) {
+        report.findings.push(finding);
+    }
     Diagnosis {
         report,
         gpus: gpu.gpus,
@@ -478,6 +493,55 @@ pub(crate) fn apply_post_install(studio: &mut Studio) -> AppResult<()> {
     Ok(())
 }
 
+/// The Doctor's guest-agent finding, from the agent state derived at run
+/// time (see `run_doctor`).
+///
+/// `Unknown` yields no finding at all, on purpose: the guest-agent state
+/// is not a host fact this probe can collect — it exists only while a VM
+/// runs and its bridge holds a report (the boot-time Doctor run, the
+/// common case, always sees `Unknown`, as does every stopped VM, whose
+/// report is cleared with the bridge). Warning there would fire on every
+/// healthy install and train users to ignore Doctor. The dashboard badge
+/// covers the live case; a Doctor rerun while the VM runs surfaces the
+/// warning here. `Current` follows the existing pattern of the
+/// bundle checks (`engine`, `qemu`, `reims-util`): an `Ok` row.
+fn guest_agent_finding(state: crate::GuestAgentState) -> Option<Finding> {
+    let expected = crate::vm::GUEST_AGENT_EXPECTED_VERSION;
+    match state {
+        crate::GuestAgentState::Unknown => None,
+        crate::GuestAgentState::Current => Some(Finding {
+            code: "guest-agent",
+            level: Level::Ok,
+            variant: "",
+            params: vec![(String::from("version"), expected.to_owned())],
+            message: format!("Guest agent reports the current version ({expected})."),
+        }),
+        crate::GuestAgentState::Outdated { reported } => Some(Finding {
+            code: "guest-agent",
+            level: Level::Warning,
+            variant: "outdated",
+            params: vec![
+                (String::from("reported"), reported.clone()),
+                (String::from("expected"), expected.to_owned()),
+            ],
+            message: format!(
+                "Guest agent is outdated: guest reports {reported}, launcher has \
+                 {expected}. Reinstall it from Guest tools on the dashboard."
+            ),
+        }),
+        crate::GuestAgentState::Legacy => Some(Finding {
+            code: "guest-agent",
+            level: Level::Warning,
+            variant: "legacy",
+            params: vec![(String::from("expected"), expected.to_owned())],
+            message: format!(
+                "Guest agent is the legacy shell build, not this launcher's Rust \
+                 agent ({expected}). Reinstall it from Guest tools on the dashboard."
+            ),
+        }),
+    }
+}
+
 /// The Doctor's suspend finding, from the same facts the suspend path gates on.
 ///
 /// Exactness is never table-driven: where capture-replay is safe is measured by the
@@ -527,8 +591,70 @@ fn suspend_finding(supports: bool, capture_override: Option<&str>, gpu_probed: b
 
 #[cfg(test)]
 mod tests {
+    use super::guest_agent_finding;
     use super::suspend_finding;
+    use crate::GuestAgentState;
     use reims_platform::Level;
+
+    #[test]
+    fn guest_agent_unknown_yields_no_doctor_finding() {
+        // A stopped VM (or a boot-time Doctor run before any report) is
+        // the normal state, not a problem: no row, no warning spam.
+        assert_eq!(guest_agent_finding(GuestAgentState::Unknown), None);
+    }
+
+    #[test]
+    fn guest_agent_outdated_and_legacy_warn_with_the_reinstall_action() {
+        let expected = crate::vm::GUEST_AGENT_EXPECTED_VERSION;
+        let outdated = guest_agent_finding(GuestAgentState::Outdated {
+            reported: String::from("0.5.1"),
+        })
+        .expect("outdated warns");
+        assert_eq!(outdated.code, "guest-agent");
+        assert_eq!(outdated.level, Level::Warning);
+        assert_eq!(outdated.variant, "outdated");
+        assert!(
+            outdated.message.contains("0.5.1") && outdated.message.contains(expected),
+            "{}",
+            outdated.message
+        );
+        assert!(
+            outdated.message.contains("Reinstall"),
+            "the finding names the remedy: {}",
+            outdated.message
+        );
+        assert_eq!(
+            outdated.params,
+            vec![
+                (String::from("reported"), String::from("0.5.1")),
+                (String::from("expected"), expected.to_owned()),
+            ]
+        );
+
+        let legacy = guest_agent_finding(GuestAgentState::Legacy).expect("legacy warns");
+        assert_eq!(legacy.code, "guest-agent");
+        assert_eq!(legacy.level, Level::Warning);
+        assert_eq!(legacy.variant, "legacy");
+        assert!(
+            legacy.message.contains("legacy") && legacy.message.contains("Reinstall"),
+            "{}",
+            legacy.message
+        );
+    }
+
+    #[test]
+    fn guest_agent_current_is_an_ok_row() {
+        let expected = crate::vm::GUEST_AGENT_EXPECTED_VERSION;
+        let current = guest_agent_finding(GuestAgentState::Current).expect("current reports ok");
+        assert_eq!(current.code, "guest-agent");
+        assert_eq!(current.level, Level::Ok);
+        assert_eq!(current.variant, "");
+        assert!(current.message.contains(expected), "{}", current.message);
+        assert_eq!(
+            current.params,
+            vec![(String::from("version"), expected.to_owned())]
+        );
+    }
 
     #[test]
     fn suspend_needs_an_engine_that_advertises_it() {

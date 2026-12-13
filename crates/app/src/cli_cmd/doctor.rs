@@ -9,7 +9,9 @@ pub(super) fn doctor_outcome(root: &Path) -> CmdOutcome {
         |_| reims_core::contracts::DEFAULT_RAM_MIB.to_string(),
         |config| config.ram_mib.to_string(),
     );
-    let diagnosis = crate::diagnose(root, &ram);
+    // A CLI process never holds a bridge session, so it cannot know the
+    // guest-agent state: `Unknown` (no finding) is the honest answer here.
+    let diagnosis = crate::diagnose(root, &ram, crate::GuestAgentState::Unknown);
     let (blockers, warnings, passed) = diagnosis.report.counts();
     let findings: Vec<Value> = diagnosis
         .report

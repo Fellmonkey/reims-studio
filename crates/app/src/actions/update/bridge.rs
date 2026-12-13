@@ -821,6 +821,42 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             Task::none()
         }
         Message::ClipboardWritten => Task::none(),
+        Message::ReinstallGuestAgent => {
+            // Semi-automatic reinstall for an outdated/legacy guest agent:
+            // refresh the embedded binaries in `share/` first (the same
+            // `prepare_guest_agent` the bridge start runs, so the copy
+            // below can never serve a stale install), then put the
+            // bootstrap command on the host clipboard and instruct the
+            // user to paste it into the guest Terminal. Deliberately no
+            // auto-typing (neither the QMP Spotlight path nor the agent's
+            // `/input/type` queue): both type into whatever has focus,
+            // which is exactly what a reinstall must not gamble on.
+            let Some((port, token)) = bridge_credentials(studio) else {
+                studio.status =
+                    Notice::error(studio.locale.tr("act-guest-agent-reinstall-no-port"));
+                return Task::none();
+            };
+            match crate::vm::prepare_guest_agent(&studio.portable_root, &token, &port.to_string()) {
+                Err(error) => {
+                    let text = studio
+                        .locale
+                        .tr_error("act-guest-agent-reinstall-failed", error.to_string());
+                    studio.status = Notice::error(text.clone());
+                    studio.push_log(text);
+                    Task::none()
+                }
+                Ok(()) => {
+                    let text = studio.locale.tr("act-guest-agent-reinstall-copied");
+                    studio.status = Notice::info(text.clone());
+                    studio.push_log(text);
+                    let command = format!(
+                        "curl -fsS http://{}:{port}/bootstrap | sh",
+                        crate::constants::SLIRP_GATEWAY
+                    );
+                    clipboard::write(command).map(|_| Message::ClipboardWritten)
+                }
+            }
+        }
         Message::TypeGuestSetup => {
             if !studio.vm.launched {
                 studio.status = Notice::error(studio.locale.tr("act-start-vm-first-typing"));

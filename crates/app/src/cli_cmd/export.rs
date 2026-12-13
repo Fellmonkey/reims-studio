@@ -20,7 +20,9 @@ pub(super) fn export_outcome(root: &Path, args: &[String]) -> CmdOutcome {
         || crate::DEFAULT_RAM_MIB.to_string(),
         |config| config.ram_mib.to_string(),
     );
-    let diagnosis = crate::diagnose(root, &ram);
+    // As in the CLI doctor: no bridge session in this process, so the
+    // guest-agent state is honestly `Unknown` (no finding).
+    let diagnosis = crate::diagnose(root, &ram, crate::GuestAgentState::Unknown);
     let findings = crate::diagnostics::format_doctor_findings(&diagnosis.report.findings);
     let config_json = config
         .as_ref()

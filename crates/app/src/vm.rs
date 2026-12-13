@@ -963,6 +963,14 @@ pub(crate) const GUEST_AGENT_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR")
 pub(crate) const GUEST_WINGEOM_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wingeom"));
 pub(crate) const GUEST_OVERLAYD_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlayd"));
 
+/// Version the guest agent is expected to report when it runs the binary
+/// embedded in this build: the app crate's own version. Release builds bump
+/// the app and `guest-agent` crates together, so a report naming any other
+/// version (`agent_version=<crate version>`, emitted unconditionally by the
+/// Rust agent) means the guest still runs an older install — autoupdate of
+/// the guest agent does not exist, only a bootstrap reinstall.
+pub(crate) const GUEST_AGENT_EXPECTED_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Names of the embedded guest binaries that are empty in this build.
 fn missing_guest_binaries() -> Vec<&'static str> {
     let mut missing = Vec::new();

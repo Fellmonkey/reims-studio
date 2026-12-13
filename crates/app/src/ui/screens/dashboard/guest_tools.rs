@@ -126,6 +126,20 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let ime_needs_agent =
         studio.form.ime_bridge && studio.vm.launched && !studio.bridge.agent_active;
     let ime_hint = !studio.form.ime_bridge && studio.vm.launched && studio.bridge.agent_active;
+    // Guest-agent currency, derived from the last network report every
+    // render: an outdated/legacy install badges with a reinstall button
+    // beside it, a current or unknown agent shows nothing. After a
+    // reinstall the badge clears itself when the new agent's report
+    // arrives — there is no stored state to reset.
+    let agent_state = crate::guest_agent_state(
+        studio.bridge.network_report.as_deref(),
+        crate::vm::GUEST_AGENT_EXPECTED_VERSION,
+    );
+    let agent_badge = format::guest_agent_badge(
+        &agent_state,
+        crate::vm::GUEST_AGENT_EXPECTED_VERSION,
+        &tr.translator,
+    );
     let network = network_editor(studio, theme);
     let body: Ui<'a> = column![
         row![
@@ -136,6 +150,18 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .wrap(),
         t::muted(theme, tr.tr("dash-tools-clipboard")),
         clipboard_status,
+        format::maybe(agent_badge.map(|(text, tone)| {
+            row![
+                t::badge(text, tone),
+                t::secondary_enabled(
+                    tr.tr("dash-agent-reinstall"),
+                    studio.vm.launched.then_some(Message::ReinstallGuestAgent),
+                ),
+            ]
+            .spacing(tokens::GAP_XS)
+            .wrap()
+            ._boxed()
+        })),
         format::maybe(ime_active.then(|| {
             row![
                 t::badge(tr.tr("dash-ime-active"), t::Tone::Success),

@@ -368,6 +368,11 @@ pub(crate) enum Message {
     TypeGuestSetup,
     /// Result of typing the bootstrap command into the guest.
     GuestSetupTyped(Result<(), String>),
+    /// Reinstall the guest agent for an outdated/legacy install: refresh
+    /// the embedded binaries in `share/`, copy the bootstrap command to
+    /// the host clipboard and tell the user to paste it into the guest
+    /// Terminal by hand (no blind auto-typing — focus is not guaranteed).
+    ReinstallGuestAgent,
     /// A file was dropped onto the launcher window.
     FileDropped(PathBuf),
     /// Result of copying a dropped file into the shared folder.

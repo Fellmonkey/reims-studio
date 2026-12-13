@@ -2181,6 +2181,23 @@ fn guest_reports_prove_the_agent_active() {
     assert!(!studio.bridge.agent_active);
 }
 
+#[test]
+fn reinstall_guest_agent_without_a_valid_bridge_port_refuses_honestly() {
+    // No valid bridge port = no bootstrap URL to copy: say so instead of
+    // copying a dead command. (Prepare/copy success depends on the embed,
+    // so those branches stay with the pure state/badge/Doctor tests.)
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.form.bridge_port = String::from("not-a-port");
+    let _ = update(&mut studio, Message::ReinstallGuestAgent);
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert!(
+        studio.status.text.contains("Bridge port is invalid"),
+        "{}",
+        studio.status.text
+    );
+}
+
 /// A finished-export payload fixture for the routing table below.
 fn diagnostics_export_fixture() -> crate::DiagnosticsDialogData {
     crate::DiagnosticsDialogData {
@@ -2309,6 +2326,7 @@ fn every_message() -> Vec<Message> {
         Message::ClipboardWritten,
         Message::TypeGuestSetup,
         Message::GuestSetupTyped(Ok(())),
+        Message::ReinstallGuestAgent,
         Message::FileDropped(std::path::PathBuf::from("C:/dropped.txt")),
         Message::FilesDropped(Ok(String::from("copied"))),
         Message::SendIncomingToGuest,
@@ -2677,6 +2695,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ClipboardWritten
         | Message::TypeGuestSetup
         | Message::GuestSetupTyped(_)
+        | Message::ReinstallGuestAgent
         | Message::FileDropped(_)
         | Message::FilesDropped(_)
         | Message::SendIncomingToGuest

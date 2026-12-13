@@ -281,6 +281,10 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
                 .map(|report| report.findings.clone());
             let app_log = studio.logs.page(0, studio.logs.len());
             let vm_name = studio.vm_name.clone();
+            let agent_state = crate::guest_agent_state(
+                studio.bridge.network_report.as_deref(),
+                crate::vm::GUEST_AGENT_EXPECTED_VERSION,
+            );
             // File reads, redaction and ZIP building run on a blocking
             // worker, never inside the UI update tick.
             Task::perform(
@@ -301,7 +305,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
                                         || crate::DEFAULT_RAM_MIB.to_string(),
                                         |config| config.ram_mib.to_string(),
                                     );
-                                    crate::diagnose(&root, &ram).report.findings
+                                    crate::diagnose(&root, &ram, agent_state).report.findings
                                 }
                             };
                             let findings = all_findings

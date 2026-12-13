@@ -275,6 +275,7 @@ fn domain(message: &Message) -> Domain {
         | Message::ClipboardWritten
         | Message::TypeGuestSetup
         | Message::GuestSetupTyped(_)
+        | Message::ReinstallGuestAgent
         | Message::FileDropped(_)
         | Message::FilesDropped(_)
         | Message::SendIncomingToGuest

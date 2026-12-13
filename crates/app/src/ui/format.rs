@@ -6,6 +6,7 @@
 
 use reims_platform::PreflightReport;
 
+use crate::GuestAgentState;
 use crate::InstallerState;
 use crate::i18n::Translator;
 use crate::ui::element::Ui;
@@ -63,6 +64,34 @@ pub(crate) fn badge_for(installer: &InstallerState, tr: &Translator) -> (String,
     }
 }
 
+/// Badge text and tone for the guest agent's currency, or `None` when the
+/// agent is current or unknown — a healthy agent earns no badge, so the
+/// absence itself is the success signal (and a reinstall clears the badge
+/// by making the next report `Current`, never by a manual reset).
+pub(crate) fn guest_agent_badge(
+    state: &GuestAgentState,
+    expected_version: &str,
+    tr: &Translator,
+) -> Option<(String, Tone)> {
+    match state {
+        GuestAgentState::Outdated { reported } => Some((
+            tr.format_args(
+                "dash-agent-outdated",
+                Some(&crate::i18n::make_args([
+                    ("reported", crate::i18n::owned_arg(reported.clone())),
+                    (
+                        "expected",
+                        crate::i18n::owned_arg(expected_version.trim().to_owned()),
+                    ),
+                ])),
+            ),
+            Tone::Warning,
+        )),
+        GuestAgentState::Legacy => Some((tr.format("dash-agent-legacy"), Tone::Warning)),
+        GuestAgentState::Current | GuestAgentState::Unknown => None,
+    }
+}
+
 /// Renders an optional slot, keeping the layout when it is absent.
 pub(crate) fn maybe<'a>(element: Option<Ui<'a>>) -> Ui<'a> {
     element.unwrap_or_else(widgets::placeholder)
@@ -71,9 +100,11 @@ pub(crate) fn maybe<'a>(element: Option<Ui<'a>>) -> Ui<'a> {
 #[cfg(test)]
 mod tests {
     use super::bytes;
+    use crate::GuestAgentState;
     use crate::InstallerState;
     use crate::ui::element::Ui;
     use crate::ui::format::badge_for;
+    use crate::ui::format::guest_agent_badge;
     use crate::ui::format::maybe;
     use crate::ui::format::verdict;
     use crate::ui::theme::Tone;
@@ -143,6 +174,40 @@ mod tests {
         assert_eq!(
             badge_for(&InstallerState::Failed(String::from("bad image")), &tr),
             (String::from("Installer: bad image"), Tone::Error)
+        );
+    }
+
+    #[test]
+    fn guest_agent_badge_names_both_versions_only_when_outdated() {
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        assert_eq!(
+            guest_agent_badge(
+                &GuestAgentState::Outdated {
+                    reported: String::from("0.5.1")
+                },
+                "0.5.2",
+                &tr
+            ),
+            Some((
+                String::from("Guest agent outdated: guest reports 0.5.1, launcher has 0.5.2"),
+                Tone::Warning
+            ))
+        );
+        assert_eq!(
+            guest_agent_badge(&GuestAgentState::Legacy, "0.5.2", &tr),
+            Some((
+                String::from("Guest agent is the legacy shell build"),
+                Tone::Warning
+            ))
+        );
+        // Current and Unknown render no badge at all.
+        assert_eq!(
+            guest_agent_badge(&GuestAgentState::Current, "0.5.2", &tr),
+            None
+        );
+        assert_eq!(
+            guest_agent_badge(&GuestAgentState::Unknown, "0.5.2", &tr),
+            None
         );
     }
 
