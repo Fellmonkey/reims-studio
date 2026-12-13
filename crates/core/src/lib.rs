@@ -31,13 +31,16 @@ pub use error::IoError;
 pub mod prelude {
     pub use crate::contracts::IoError;
     pub use crate::contracts::{
-        Channel, ClipKind, ClipboardDirection, ClipboardLimits, ClipboardPolicy, ContractError,
-        CpuVendor, DiskBus, EngineIndex, EngineManifest, EngineRelease, ForwardBind,
-        ForwardProtocol, GraphicsMode, GuestForward, HostOs, HostProfile, KeyBinding, KeymapConfig,
-        KeymapPreset, ModTarget, Resolution, SHAPE_STEP_MAX, Settings, SharedFolder,
-        SignatureCatalog, SmbiosConfig, Validate, VmConfig, effective_clipboard_policy,
-        effective_resolution, is_sha256, load_json, load_toml, nearest_shape, parse_json,
-        parse_toml, reduced_ratio, resolution_setting, shape_step,
+        AutoInstallConfig, AutoInstallMode, Channel, ClipKind, ClipboardDirection, ClipboardLimits,
+        ClipboardPolicy, ContractError, CpuVendor, DEFAULT_DOH_ENDPOINT, DEFAULT_GUEST_LANG,
+        DiskBus, DiskCache, DiskKind, DnsConfig, DnsMode, EngineIndex, EngineManifest,
+        EngineRelease, ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, HostOs,
+        HostProfile, KeyBinding, KeymapConfig, KeymapPreset, ModTarget, NetworkConfig, NetworkMode,
+        ProvisionAppearance, ProvisionState, Resolution, SHAPE_STEP_MAX, Settings, SharedFolder,
+        SignatureCatalog, SmbiosConfig, StoredProvision, Validate, VmConfig,
+        effective_clipboard_policy, effective_dns_config, effective_network_config,
+        effective_resolution, is_raw_device_path, is_sha256, load_json, load_toml, nearest_shape,
+        parse_json, parse_toml, reduced_ratio, resolution_setting, shape_step,
     };
     pub use crate::log::LogBuffer;
     pub use crate::units::{

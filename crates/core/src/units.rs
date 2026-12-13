@@ -17,6 +17,22 @@ pub const MONTH_ABBR: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+/// Longest usable AF_UNIX socket path on this host, in bytes: Windows
+/// `sockaddr_un.sun_path` holds 108 bytes including the NUL terminator
+/// (107 usable), while Unix `sun_path` is 108 bytes on Linux with the
+/// QEMU/app layers keeping 4 bytes of headroom (103) — the app layer's
+/// bound, shared here so every socket placement (QMP, packetbridge,
+/// the bridge crate's own `check_socket_path`) agrees on one limit
+/// instead of restating 107/103 per call site. The packetbridge Unix
+/// backend historically allowed 107; it now uses this same 103 bound
+/// so a path the app layer produces is never longer than the bridge
+/// accepts, and vice versa.
+#[cfg(windows)]
+pub const MAX_UNIX_SOCKET_PATH: usize = 107;
+/// See the Windows arm: the shared AF_UNIX path bound off Windows.
+#[cfg(not(windows))]
+pub const MAX_UNIX_SOCKET_PATH: usize = 103;
+
 /// Days since 1970-01-01 to a proleptic Gregorian `(year, month, day)`
 /// (Hinnant's algorithm). Callers own the time-of-day split.
 pub fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
@@ -76,6 +92,77 @@ pub fn fnv1a_update(mut state: u64, bytes: &[u8]) -> u64 {
     state
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut index = 0u32;
+    while index < 256 {
+        let mut entry = index;
+        let mut bit = 0;
+        while bit < 8 {
+            entry = if entry & 1 != 0 {
+                0xEDB8_8320 ^ (entry >> 1)
+            } else {
+                entry >> 1
+            };
+            bit += 1;
+        }
+        table[index as usize] = entry;
+        index += 1;
+    }
+    table
+};
+
+/// CRC-32 (IEEE, polynomial `0xEDB88320`) of `bytes`, table-driven: the
+/// canonical checksum behind the diagnostics ZIP writer, GPT/HFS+
+/// checksums and the gzip trailer, so every caller agrees byte-for-byte.
+/// `crc32_ieee(b"123456789")` is `0xCBF4_3926`.
+#[must_use]
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        let index = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = CRC32_TABLE[index] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// Percent-encodes `input` byte-wise: RFC 3986 unreserved bytes
+/// (`A-Za-z0-9-._~`) plus every byte in `extra` pass through, everything
+/// else becomes uppercase `%XX` (UTF-8 continuation bytes included).
+fn percent_encode_bytes(input: &str, extra: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if matches!(
+            byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
+        ) || extra.contains(&byte)
+        {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
+}
+
+/// Percent-encodes one URL path segment: RFC 3986 unreserved bytes pass
+/// through, everything else (spaces and `/` included) becomes `%XX`.
+#[must_use]
+pub fn percent_encode_segment(segment: &str) -> String {
+    percent_encode_bytes(segment, &[])
+}
+
+/// Percent-encodes a path for a `file:` URI: unreserved bytes plus the
+/// `/` and `:` separators (the authority/path spelling of the URI) pass
+/// through, everything else becomes `%XX`.
+#[must_use]
+pub fn percent_encode_path(path: &str) -> String {
+    percent_encode_bytes(path, b"/:")
+}
+
 /// Splits Unix `seconds` into `(days since 1970-01-01, seconds of day)`,
 /// with the second component always in `0..86_400`.
 ///
@@ -127,6 +214,9 @@ mod tests {
     use crate::units::GIB;
     use crate::units::KIB;
     use crate::units::MIB;
+    use crate::units::crc32_ieee;
+    use crate::units::percent_encode_path;
+    use crate::units::percent_encode_segment;
     #[test]
     fn formats_every_unit_boundary() {
         assert_eq!(size(0), "0 B");
@@ -173,6 +263,48 @@ mod tests {
         assert_eq!(split_unix(1_700_000_000), (19_675, 80_000));
         let (days, _) = split_unix(1_700_000_000);
         assert_eq!(civil_from_days(days), (2023, 11, 14));
+    }
+
+    #[test]
+    fn unix_socket_path_limit_matches_the_platform() {
+        #[cfg(windows)]
+        assert_eq!(crate::units::MAX_UNIX_SOCKET_PATH, 107);
+        #[cfg(not(windows))]
+        assert_eq!(crate::units::MAX_UNIX_SOCKET_PATH, 103);
+    }
+
+    #[test]
+    fn crc32_ieee_matches_the_published_vectors() {
+        assert_eq!(crc32_ieee(b""), 0);
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(
+            crc32_ieee(b"The quick brown fox jumps over the lazy dog"),
+            0x414F_A339
+        );
+    }
+
+    #[test]
+    fn percent_encode_segment_keeps_only_unreserved_bytes() {
+        assert_eq!(
+            percent_encode_segment("clip-2-guest spaced.txt"),
+            "clip-2-guest%20spaced.txt"
+        );
+        assert_eq!(percent_encode_segment("a+b/c"), "a%2Bb%2Fc");
+        assert_eq!(percent_encode_segment("plain-._~"), "plain-._~");
+        assert_eq!(
+            percent_encode_segment("отчёт.txt"),
+            "%D0%BE%D1%82%D1%87%D1%91%D1%82.txt"
+        );
+    }
+
+    #[test]
+    fn percent_encode_path_keeps_separators_and_encodes_the_rest() {
+        assert_eq!(
+            percent_encode_path("file:///My Docs/a:b+c.txt"),
+            "file:///My%20Docs/a:b%2Bc.txt"
+        );
+        assert_eq!(percent_encode_path("a/b-._~c.txt"), "a/b-._~c.txt");
+        assert_eq!(percent_encode_path("a+b"), "a%2Bb");
     }
 
     #[test]

@@ -28,13 +28,16 @@ pub use io::{
 pub use settings::Settings;
 pub use signatures::{CrashSignature, Severity, SignatureCatalog};
 pub use vm::{
-    CLIPBOARD_FILES_BYTES_RANGE, CLIPBOARD_IMAGE_BYTES_RANGE, CLIPBOARD_TEXT_BYTES_RANGE, ClipKind,
-    ClipboardDirection, ClipboardLimits, ClipboardPolicy, CpuVendor, DEFAULT_CLIPBOARD_FILES_BYTES,
-    DEFAULT_CLIPBOARD_IMAGE_BYTES, DEFAULT_CLIPBOARD_TEXT_BYTES, DiskBus, ForwardBind,
-    ForwardProtocol, GraphicsMode, GuestForward, HiDpi, HostProfile, KeyBinding, KeymapConfig,
-    KeymapPreset, ModTarget, Resolution, SHAPE_STEP_MAX, SharedFolder, SmbiosConfig, UsbDevice,
-    VmBackend, VmConfig, effective_clipboard_policy, effective_resolution, nearest_shape,
-    reduced_ratio, resolution_setting, shape_step,
+    AutoInstallConfig, AutoInstallMode, CLIPBOARD_FILES_BYTES_RANGE, CLIPBOARD_IMAGE_BYTES_RANGE,
+    CLIPBOARD_TEXT_BYTES_RANGE, ClipKind, ClipboardDirection, ClipboardLimits, ClipboardPolicy,
+    CpuVendor, DEFAULT_CLIPBOARD_FILES_BYTES, DEFAULT_CLIPBOARD_IMAGE_BYTES,
+    DEFAULT_CLIPBOARD_TEXT_BYTES, DEFAULT_DOH_ENDPOINT, DEFAULT_GUEST_LANG, DiskBus, DiskCache,
+    DiskKind, DnsConfig, DnsMode, ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, HiDpi,
+    HostProfile, KeyBinding, KeymapConfig, KeymapPreset, ModTarget, NetworkConfig, NetworkMode,
+    ProvisionAppearance, ProvisionState, Resolution, SHAPE_STEP_MAX, SharedFolder, SmbiosConfig,
+    StoredProvision, UsbDevice, VmBackend, VmConfig, effective_clipboard_policy,
+    effective_dns_config, effective_network_config, effective_resolution, is_raw_device_path,
+    nearest_shape, reduced_ratio, resolution_setting, shape_step,
 };
 
 /// Schema version of `manifest.json`.

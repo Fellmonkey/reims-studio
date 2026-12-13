@@ -1,0 +1,1242 @@
+use std::path::Path;
+
+use crate::contracts::{
+    ContractError, DEFAULT_DISK_SIZE_GIB, DISK_SIZE_GIB_RANGE, ForwardBind, ForwardProtocol,
+    GraphicsMode, GuestForward, NetworkConfig, NetworkMode, RAM_MIB_RANGE, RESOLUTION_HEIGHT_RANGE,
+    RESOLUTION_WIDTH_RANGE, Resolution, SCAN_POLICY_RUNTIME, VCPU_RANGE, Validate, VmConfig,
+    effective_network_config, parse_toml,
+};
+
+fn assert_invalid(
+    result: Result<(), ContractError>,
+    expected_field: &'static str,
+    expected_reason: &str,
+) {
+    match result {
+        Err(ContractError::Invalid { field, reason }) => {
+            assert_eq!(field, expected_field);
+            assert_eq!(reason, expected_reason);
+        }
+        other => panic!(
+            "expected Invalid {{ field: {expected_field:?}, reason: {expected_reason:?} }}, got {other:?}"
+        ),
+    }
+}
+
+#[test]
+fn vm_config_rejects_out_of_range_values() {
+    fn with(mutate: impl FnOnce(&mut VmConfig)) -> VmConfig {
+        let mut config = VmConfig::new("macos-tahoe");
+        mutate(&mut config);
+        config
+    }
+
+    let cases = [
+        (
+            "ram_mib",
+            with(|config| config.ram_mib = RAM_MIB_RANGE.start() - 1),
+        ),
+        (
+            "disk_size_gib",
+            with(|config| config.disk_size_gib = DISK_SIZE_GIB_RANGE.start() - 1),
+        ),
+        (
+            "disk_size_gib",
+            with(|config| config.disk_size_gib = DISK_SIZE_GIB_RANGE.end() + 1),
+        ),
+        (
+            "vcpus",
+            with(|config| config.vcpus = VCPU_RANGE.start() - 1),
+        ),
+        (
+            "resolution",
+            with(|config| config.resolution.height = RESOLUTION_HEIGHT_RANGE.start() - 1),
+        ),
+        (
+            "mac",
+            with(|config| config.mac = String::from("52:54:00:11:22")),
+        ),
+        (
+            "scan_policy",
+            with(|config| config.scan_policy = SCAN_POLICY_RUNTIME + 1),
+        ),
+    ];
+    for (expected, config) in cases {
+        match config.validate() {
+            Err(ContractError::Invalid { field, .. }) => assert_eq!(field, expected),
+            other => panic!("expected Invalid {{ field: {expected:?} }}, got {other:?}"),
+        }
+    }
+}
+
+/// Disk size: absent reads as the default (128 GiB) and the default is
+/// not serialized; a non-default size round-trips under its key.
+#[test]
+fn vm_config_disk_size_defaults_and_round_trips() {
+    let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+         disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+         audio = true\nverbose = false\nhidpi = \"1x\"\n\
+         mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+         [resolution]\nwidth = 1920\nheight = 1080\n";
+    let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed.disk_size_gib, DEFAULT_DISK_SIZE_GIB);
+    assert_eq!(parsed.disk_size_gib, 128);
+
+    let plain = VmConfig::new("macos-tahoe");
+    assert_eq!(plain.disk_size_gib, 128);
+    let raw = toml::to_string(&plain).expect("serialize vm config");
+    assert!(!raw.contains("disk_size_gib"), "{raw}");
+
+    let mut config = VmConfig::new("macos-tahoe");
+    config.disk_size_gib = 64;
+    config.validate().expect("64 GiB disk is valid");
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("disk_size_gib = 64"), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+
+    for bad in [31, 16385] {
+        let mut config = VmConfig::new("macos-tahoe");
+        config.disk_size_gib = bad;
+        assert_invalid(
+            config.validate(),
+            "disk_size_gib",
+            "expected 32..=16384 GiB",
+        );
+    }
+}
+
+#[test]
+fn vm_config_round_trips_through_toml() {
+    let config = VmConfig::new("macos-tahoe");
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+}
+
+/// A keymap a VM was given is saved and read back under its
+/// `[keymap]` table; the default keymap writes nothing, and a
+/// `vm.toml` predating the field reads as the raw preset.
+#[test]
+fn vm_config_keymap_round_trips_and_defaults() {
+    use crate::contracts::{KeymapConfig, KeymapPreset, ModTarget};
+
+    let mut config = VmConfig::new("macos-tahoe");
+    config.keymap = KeymapConfig::macos();
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("keymap"), "{raw}");
+    assert!(raw.contains("ctrl = \"meta\""), "{raw}");
+    assert!(raw.contains("super = \"meta\""), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+    assert!(parsed.keymap.is_macos());
+    assert_eq!(parsed.keymap.preset(), KeymapPreset::Mac);
+
+    let plain = VmConfig::new("macos-tahoe");
+    let raw = toml::to_string(&plain).expect("serialize vm config");
+    assert!(!raw.contains("keymap"), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed.keymap, KeymapConfig::default());
+    assert_eq!(parsed.keymap.preset(), KeymapPreset::Raw);
+
+    let mut custom = KeymapConfig::raw();
+    custom.alt = ModTarget::Ctrl;
+    assert_eq!(custom.preset(), KeymapPreset::Custom);
+    assert_eq!(
+        KeymapConfig::from_preset_name(" MAC ").expect("preset name"),
+        KeymapConfig::macos()
+    );
+    assert!(KeymapConfig::from_preset_name("bogus").is_err());
+}
+
+#[test]
+fn vm_config_display_and_share_fields_default_and_round_trip() {
+    use crate::contracts::{GraphicsMode, SharedFolder, effective_resolution};
+
+    // A config written before these fields existed reads with every
+    // opt-in off, and serializes back without naming them.
+    let plain = VmConfig::new("macos-tahoe");
+    let raw = toml::to_string(&plain).expect("serialize vm config");
+    for absent in [
+        "lock_aspect_ratio",
+        "auto_resolution",
+        "target_display",
+        "borderless",
+        "ime_bridge",
+        "clipboard_files",
+        "shared_folders",
+    ] {
+        assert!(!raw.contains(absent), "{absent} leaked into {raw}");
+    }
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, plain);
+
+    let mut config = VmConfig::new("macos-tahoe");
+    config.lock_aspect_ratio = true;
+    config.auto_resolution = true;
+    config.target_display = Some(String::from("\\\\.\\DISPLAY2"));
+    config.borderless = true;
+    config.ime_bridge = true;
+    config.clipboard_files = true;
+    config.shared_folders = vec![SharedFolder {
+        id: String::from("docs"),
+        path: String::from("shared/docs"),
+        writable: false,
+    }];
+    config.validate().expect("valid display/share config");
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+
+    // The reserved default mount and escaping paths are refused.
+    let mut bad = config.clone();
+    bad.shared_folders[0].id = String::from("share");
+    assert!(bad.validate().is_err());
+    bad.shared_folders[0].id = String::from("docs");
+    bad.shared_folders[0].path = String::from("../outside");
+    assert!(bad.validate().is_err());
+    bad.shared_folders[0].path = String::from("C:/abs");
+    assert!(bad.validate().is_err());
+    bad.shared_folders.push(SharedFolder {
+        id: String::from("docs"),
+        path: String::from("shared/other"),
+        writable: true,
+    });
+    bad.shared_folders[0].path = String::from("shared/docs");
+    assert!(bad.validate().is_err());
+
+    // Effective resolution: stored unless auto-sized, capped in safe mode.
+    assert_eq!(
+        effective_resolution(&plain, Some((3840, 2160))),
+        plain.resolution
+    );
+    assert_eq!(
+        effective_resolution(&config, Some((3840, 2160))),
+        Resolution {
+            width: 3840,
+            height: 2160
+        }
+    );
+    assert_eq!(effective_resolution(&config, None), config.resolution);
+    let mut safe = config.clone();
+    safe.graphics = GraphicsMode::SvgaSafe;
+    assert_eq!(
+        effective_resolution(&safe, Some((3840, 2160))),
+        Resolution {
+            width: 1920,
+            height: 1080
+        }
+    );
+    assert_eq!(GraphicsMode::SvgaSafe.ctl_value(), Some("vmware-svga"));
+    assert_eq!(GraphicsMode::Reims.ctl_value(), Some("reims-vgpu"));
+    assert_eq!(GraphicsMode::Lavapipe.ctl_value(), None);
+    assert!(GraphicsMode::Reims.supports_aspect_lock());
+    assert!(!GraphicsMode::SvgaSafe.supports_aspect_lock());
+}
+
+/// Shift targets and whole-chord bindings round-trip; a `[keymap]`
+/// table carrying only bindings loads with every modifier row at its
+/// raw default, and a bindings-carrying macOS keymap reads Custom.
+#[test]
+fn vm_config_keymap_bindings_and_shift_round_trip() {
+    use crate::contracts::{KeyBinding, KeymapConfig, KeymapPreset, ModTarget};
+
+    let mut config = VmConfig::new("macos-tahoe");
+    config.keymap = KeymapConfig {
+        shift: ModTarget::None,
+        bindings: vec![KeyBinding {
+            host: String::from("alt+space"),
+            guest: String::from("cmd+space"),
+        }],
+        ..KeymapConfig::raw()
+    };
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("shift = \"none\""), "{raw}");
+    assert!(raw.contains("alt+space"), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+    assert_eq!(parsed.keymap.preset(), KeymapPreset::Custom);
+
+    let mut with_binding = KeymapConfig::macos();
+    with_binding.bindings.push(KeyBinding {
+        host: String::from("ctrl+w"),
+        guest: String::from("cmd+w"),
+    });
+    assert!(!with_binding.is_macos());
+    assert_eq!(with_binding.preset(), KeymapPreset::Custom);
+
+    let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+         disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+         audio = true\nverbose = false\nhidpi = \"1x\"\n\
+         mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+         [resolution]\nwidth = 1920\nheight = 1080\n\n\
+         [keymap]\nshift = \"none\"\n\n\
+         [[keymap.bindings]]\nhost = \"alt+tab\"\nguest = \"cmd+tab\"\n";
+    let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed.keymap.ctrl, ModTarget::Ctrl);
+    assert_eq!(parsed.keymap.alt, ModTarget::Alt);
+    assert_eq!(parsed.keymap.super_key, ModTarget::Meta);
+    assert_eq!(parsed.keymap.shift, ModTarget::None);
+    assert_eq!(parsed.keymap.bindings.len(), 1);
+    assert_eq!(parsed.keymap.bindings[0].host, "alt+tab");
+    assert_eq!(parsed.keymap.bindings[0].guest, "cmd+tab");
+}
+
+/// Forwards a VM was given are saved and read back, spell themselves as QEMU's
+/// `hostfwd`, and defaults ride along; a config without any saves none of them.
+#[test]
+fn vm_config_forwards_round_trip_and_spell_as_hostfwd() {
+    let mut config = VmConfig::new("macos-tahoe");
+    config.forwards = vec![
+        GuestForward::ssh_loopback(),
+        GuestForward::smb_lan(),
+        GuestForward {
+            guest_addr: Some(String::from("10.0.2.15")),
+            ..GuestForward::screen_sharing_lan()
+        },
+    ];
+    config.forwards[2].bind = ForwardBind::Loopback;
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("forwards"), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+    let spellings: Vec<String> = config.forwards.iter().map(GuestForward::hostfwd).collect();
+    assert_eq!(
+        spellings,
+        [
+            "tcp:127.0.0.1:2222-:22",
+            "tcp:0.0.0.0:1445-:445",
+            "tcp:127.0.0.1:5900-10.0.2.15:5900",
+        ]
+    );
+
+    let plain = VmConfig::new("macos-tahoe");
+    let raw = toml::to_string(&plain).expect("serialize vm config");
+    assert!(!raw.contains("forwards"), "{raw}");
+}
+
+/// A forward with a port of 0, a guest address that is no IPv4 address, and one
+/// host port under one protocol forwarded twice are refused; the same port under
+/// the other protocol is another forward.
+#[test]
+fn vm_config_refuses_bad_forwards() {
+    let mut config = VmConfig::new("macos-tahoe");
+    config.forwards = vec![GuestForward {
+        host_port: 0,
+        ..GuestForward::ssh_loopback()
+    }];
+    assert_invalid(config.validate(), "forwards.host_port", "must not be 0");
+
+    let mut config = VmConfig::new("macos-tahoe");
+    config.forwards = vec![GuestForward {
+        guest_addr: Some(String::from("not-an-ip")),
+        ..GuestForward::ssh_loopback()
+    }];
+    assert_invalid(
+        config.validate(),
+        "forwards.guest_addr",
+        "expected an IPv4 address",
+    );
+
+    let mut config = VmConfig::new("macos-tahoe");
+    config.forwards = vec![GuestForward::smb_lan(), GuestForward::smb_lan()];
+    assert_invalid(
+        config.validate(),
+        "forwards",
+        "one host port under one protocol may be forwarded only once",
+    );
+
+    let mut config = VmConfig::new("macos-tahoe");
+    config.forwards = vec![
+        GuestForward::smb_lan(),
+        GuestForward {
+            protocol: ForwardProtocol::Udp,
+            guest_port: 1445,
+            ..GuestForward::smb_lan()
+        },
+    ];
+    config.validate().expect("tcp and udp may share a port");
+}
+
+/// Displays: absent reads as 1 and 1 is not serialized; 2..=4
+/// round-trip; 0 and 5 are refused; Safe Mode with more than one is
+/// refused while the accelerated and diagnostic modes accept them.
+#[test]
+fn vm_config_displays_default_round_trip_and_validate() {
+    use crate::contracts::DISPLAYS_RANGE;
+
+    let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+         disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+         audio = true\nverbose = false\nhidpi = \"1x\"\n\
+         mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+         [resolution]\nwidth = 1920\nheight = 1080\n";
+    let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed.displays, 1, "absent displays reads as one");
+
+    let plain = VmConfig::new("macos-tahoe");
+    let raw = toml::to_string(&plain).expect("serialize vm config");
+    assert!(!raw.contains("displays"), "{raw}");
+
+    for n in 2..=4 {
+        let mut config = VmConfig::new("macos-tahoe");
+        config.displays = n;
+        config.validate().expect("2..=4 displays are valid");
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        assert!(raw.contains(&format!("displays = {n}")), "{raw}");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        assert_eq!(parsed, config);
+    }
+
+    for bad in [DISPLAYS_RANGE.start() - 1, DISPLAYS_RANGE.end() + 1] {
+        let mut config = VmConfig::new("macos-tahoe");
+        config.displays = bad;
+        assert_invalid(config.validate(), "displays", "expected 1..=4");
+    }
+
+    let mut safe = VmConfig::new("macos-tahoe");
+    safe.graphics = GraphicsMode::SvgaSafe;
+    safe.displays = 2;
+    assert_invalid(
+        safe.validate(),
+        "displays",
+        "Safe Mode (VMware SVGA) has one display; more displays take the \
+         reims-vgpu device",
+    );
+    safe.displays = 1;
+    safe.validate()
+        .expect("Safe Mode with one display is valid");
+
+    let mut lavapipe = VmConfig::new("macos-tahoe");
+    lavapipe.graphics = GraphicsMode::Lavapipe;
+    lavapipe.displays = 4;
+    lavapipe
+        .validate()
+        .expect("Lavapipe accepts several displays");
+}
+
+#[test]
+fn safe_mode_rejects_large_resolution() {
+    let mut config = VmConfig::new("macos-tahoe");
+    config.graphics = GraphicsMode::SvgaSafe;
+    config.resolution = Resolution {
+        width: 2560,
+        height: 1440,
+    };
+    assert!(config.validate().is_err());
+}
+
+/// The named range constants must keep the wording users already saw.
+#[test]
+fn vm_config_reports_the_named_ranges() {
+    let mut config = VmConfig::new("macos-tahoe");
+    config.ram_mib = RAM_MIB_RANGE.end() + 1;
+    assert_invalid(config.validate(), "ram_mib", "expected 2048..=262144 MiB");
+
+    let mut config = VmConfig::new("macos-tahoe");
+    config.vcpus = VCPU_RANGE.end() + 1;
+    assert_invalid(config.validate(), "vcpus", "expected 1..=64");
+
+    let mut config = VmConfig::new("macos-tahoe");
+    config.scan_policy = 0;
+    assert_invalid(
+        config.validate(),
+        "scan_policy",
+        "expected 983811 or 983299",
+    );
+
+    let mut config = VmConfig::new("macos-tahoe");
+    config.resolution = Resolution {
+        width: RESOLUTION_WIDTH_RANGE.end() + 1,
+        height: Resolution::default().height,
+    };
+    assert_invalid(config.validate(), "resolution", "resolution out of range");
+}
+
+/// The shape arithmetic mirrors upstream reims-vgpu (geometry.rs /
+/// reims-ctl's vm.rs): steps of the reduced ratio, the 256px bound,
+/// and the nearest shape inside it.
+#[test]
+fn shape_steps_and_nearest_shapes_match_upstream() {
+    use crate::contracts::{SHAPE_STEP_MAX, nearest_shape, reduced_ratio, shape_step};
+
+    assert_eq!(reduced_ratio(1920, 1080), (16, 9));
+    assert_eq!(reduced_ratio(1366, 768), (683, 384));
+    assert_eq!(reduced_ratio(3440, 1440), (43, 18));
+    assert_eq!(reduced_ratio(0, 1080), (0, 1080));
+
+    for (width, height, step) in [
+        (16, 9, (32, 18)),
+        (32, 18, (32, 18)),
+        (16, 10, (16, 10)),
+        (4, 3, (16, 12)),
+        (43, 18, (688, 288)),
+        (3440, 1440, (688, 288)),
+        (9, 16, (144, 256)),
+    ] {
+        assert_eq!(shape_step(width, height), step, "{width}:{height}");
+    }
+    assert!(shape_step(43, 18).0 > SHAPE_STEP_MAX);
+    assert!(shape_step(683, 384).0 > SHAPE_STEP_MAX);
+    assert_eq!(shape_step(9, 16).1, SHAPE_STEP_MAX);
+
+    assert_eq!(nearest_shape(43, 18), (12, 5));
+    assert_eq!(nearest_shape(683, 384), (16, 9));
+    assert_eq!(nearest_shape(16, 9), (16, 9));
+}
+
+/// The resolution setting is the reduced shape only when lock, mode
+/// support, engine support and the step bound all hold; every other
+/// combination spells the plain size.
+#[test]
+fn resolution_setting_shapes_only_locked_supported_fitting_sizes() {
+    use crate::contracts::resolution_setting;
+
+    let at = |width, height| Resolution { width, height };
+    for (resolution, expected) in [
+        (at(1920, 1080), "16:9"),
+        (at(2560, 1440), "16:9"),
+        (at(3840, 2160), "16:9"),
+        (at(1080, 1920), "9:16"),
+        (at(3440, 1440), "3440x1440"),
+        (at(1366, 768), "1366x768"),
+    ] {
+        assert_eq!(
+            resolution_setting(resolution, true, true, true),
+            expected,
+            "{resolution:?}"
+        );
+    }
+    // Unlocked, an unsupported mode, or a pre-shape engine: plain size.
+    assert_eq!(
+        resolution_setting(at(1920, 1080), false, true, true),
+        "1920x1080"
+    );
+    assert_eq!(
+        resolution_setting(at(1920, 1080), true, false, true),
+        "1920x1080"
+    );
+    assert_eq!(
+        resolution_setting(at(1920, 1080), true, true, false),
+        "1920x1080"
+    );
+}
+
+/// The policy table: enabled × direction × kind toggle, both ways.
+#[test]
+fn clipboard_policy_allows_table() {
+    use crate::contracts::{ClipKind, ClipboardDirection, ClipboardPolicy};
+
+    let kinds = [ClipKind::Text, ClipKind::Files, ClipKind::Image];
+    let all_on = |direction| ClipboardPolicy {
+        direction,
+        sync_files: true,
+        sync_images: true,
+        ..ClipboardPolicy::default()
+    };
+    for kind in kinds {
+        let policy = all_on(ClipboardDirection::Bidirectional);
+        assert!(policy.allows_host_to_guest(kind), "{kind:?}");
+        assert!(policy.allows_guest_to_host(kind), "{kind:?}");
+
+        let policy = all_on(ClipboardDirection::HostToGuest);
+        assert!(policy.allows_host_to_guest(kind), "{kind:?}");
+        assert!(!policy.allows_guest_to_host(kind), "{kind:?}");
+
+        let policy = all_on(ClipboardDirection::GuestToHost);
+        assert!(!policy.allows_host_to_guest(kind), "{kind:?}");
+        assert!(policy.allows_guest_to_host(kind), "{kind:?}");
+
+        let mut policy = all_on(ClipboardDirection::Bidirectional);
+        policy.enabled = false;
+        assert!(!policy.allows_host_to_guest(kind), "{kind:?}");
+        assert!(!policy.allows_guest_to_host(kind), "{kind:?}");
+    }
+    // Each kind toggle gates only its own kind.
+    let mut policy = all_on(ClipboardDirection::Bidirectional);
+    policy.sync_files = false;
+    assert!(policy.allows_host_to_guest(ClipKind::Text));
+    assert!(!policy.allows_host_to_guest(ClipKind::Files));
+    assert!(policy.allows_host_to_guest(ClipKind::Image));
+    policy.sync_text = false;
+    assert!(!policy.allows_guest_to_host(ClipKind::Text));
+    assert!(policy.allows_guest_to_host(ClipKind::Image));
+    policy.sync_images = false;
+    assert!(!policy.allows_any_host_to_guest());
+    assert!(!policy.allows_any_guest_to_host());
+}
+
+/// Migration: legacy `clipboard_files` derives files+images when on
+/// and the historical text-only policy when off or absent; a stored
+/// `[clipboard]` always wins, and the text-only default writes no
+/// table at all.
+#[test]
+fn vm_config_clipboard_policy_migration_and_round_trip() {
+    use crate::contracts::{
+        ClipboardDirection, ClipboardLimits, ClipboardPolicy, effective_clipboard_policy,
+    };
+
+    // Neither field present: the historical text-only behaviour.
+    let plain = VmConfig::new("macos-tahoe");
+    let policy = effective_clipboard_policy(&plain);
+    assert!(policy.enabled);
+    assert_eq!(policy.direction, ClipboardDirection::Bidirectional);
+    assert!(policy.sync_text && !policy.sync_files && !policy.sync_images);
+    let raw = toml::to_string(&plain).expect("serialize vm config");
+    assert!(!raw.contains("clipboard_files"), "{raw}");
+    assert!(!raw.contains("[clipboard]"), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse");
+    assert_eq!(parsed, plain);
+
+    // Legacy bool on: files and images derive on, still no table.
+    let mut legacy = VmConfig::new("macos-tahoe");
+    legacy.clipboard_files = true;
+    let policy = effective_clipboard_policy(&legacy);
+    assert!(policy.sync_text && policy.sync_files && policy.sync_images);
+    let raw = toml::to_string(&legacy).expect("serialize vm config");
+    assert!(raw.contains("clipboard_files = true"), "{raw}");
+    assert!(!raw.contains("[clipboard]"), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse");
+    assert_eq!(parsed, legacy);
+
+    // A stored policy wins over the legacy bool, round-trips under
+    // `[clipboard]`, and setting it clears the bool (migration).
+    let stored_policy = ClipboardPolicy {
+        direction: ClipboardDirection::GuestToHost,
+        sync_images: true,
+        limits: ClipboardLimits {
+            max_text_bytes: 2048,
+            ..ClipboardLimits::default()
+        },
+        ..ClipboardPolicy::default()
+    };
+    let mut config = VmConfig::new("macos-tahoe");
+    config.clipboard_files = true;
+    config.set_clipboard_policy(stored_policy);
+    assert!(!config.clipboard_files, "the setter clears the legacy bool");
+    assert_eq!(effective_clipboard_policy(&config), stored_policy);
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("[clipboard]"), "{raw}");
+    assert!(raw.contains("direction = \"guest_to_host\""), "{raw}");
+    assert!(raw.contains("[clipboard.limits]"), "{raw}");
+    assert!(raw.contains("max_text_bytes = 2048"), "{raw}");
+    assert!(!raw.contains("clipboard_files"), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse");
+    assert_eq!(parsed, config);
+    assert_eq!(effective_clipboard_policy(&parsed), stored_policy);
+
+    // Setting the derived-default policy back stores nothing.
+    config.set_clipboard_policy(ClipboardPolicy::text_only());
+    assert!(config.clipboard.is_none());
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(!raw.contains("[clipboard]"), "{raw}");
+    assert_eq!(
+        effective_clipboard_policy(&config),
+        ClipboardPolicy::text_only()
+    );
+
+    // A stored table carrying only some keys loads the rest at their
+    // defaults, like `[keymap]`.
+    let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+         disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+         audio = true\nverbose = false\nhidpi = \"1x\"\n\
+         mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+         [resolution]\nwidth = 1920\nheight = 1080\n\n\
+         [clipboard]\nenabled = false\n";
+    let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse");
+    let policy = effective_clipboard_policy(&parsed);
+    assert!(!policy.enabled);
+    assert!(policy.sync_text && !policy.sync_files && !policy.sync_images);
+
+    // An unknown direction spelling is refused at parse time.
+    let bad = raw.replace("enabled = false", "direction = \"sideways\"");
+    assert!(parse_toml::<VmConfig>(&bad, Path::new("vm.toml")).is_err());
+}
+
+/// Limit ranges are validated against the stored policy, and the
+/// header spelling the bridge stamps matches the agent's parser.
+#[test]
+fn vm_config_clipboard_limits_validate_and_header_spells() {
+    use crate::contracts::{ClipboardPolicy, effective_clipboard_policy};
+
+    fn assert_policy_invalid(field: &'static str, mutate: impl FnOnce(&mut ClipboardPolicy)) {
+        let mut policy = ClipboardPolicy::from_legacy_files_enabled(true);
+        mutate(&mut policy);
+        let mut config = VmConfig::new("macos-tahoe");
+        config.set_clipboard_policy(policy);
+        match config.validate() {
+            Err(ContractError::Invalid { field: got, .. }) => assert_eq!(got, field),
+            other => panic!("expected Invalid {field:?}, got {other:?}"),
+        }
+    }
+    assert_policy_invalid("clipboard.limits.max_text_bytes", |policy| {
+        policy.limits.max_text_bytes = 1;
+    });
+    assert_policy_invalid("clipboard.limits.max_image_bytes", |policy| {
+        policy.limits.max_image_bytes = 65 * 1024 * 1024;
+    });
+    assert_policy_invalid("clipboard.limits.max_files_bytes", |policy| {
+        policy.limits.max_files_bytes = 513 * 1024 * 1024;
+    });
+
+    let mut config = VmConfig::new("macos-tahoe");
+    // The range edges themselves are accepted.
+    let mut policy = ClipboardPolicy::default();
+    policy.limits.max_text_bytes = 1024;
+    policy.limits.max_image_bytes = 1024 * 1024;
+    policy.limits.max_files_bytes = 512 * 1024 * 1024;
+    config.set_clipboard_policy(policy);
+    config.validate().expect("range edges are valid");
+
+    let header_policy = ClipboardPolicy {
+        sync_images: true,
+        ..ClipboardPolicy::default()
+    };
+    assert_eq!(
+        header_policy.header_value(),
+        "enabled=1;dir=bidirectional;text=1;files=0;images=1"
+    );
+    assert!(effective_clipboard_policy(&config).sync_text);
+}
+
+/// Autoinstall: absent reads as off and writes nothing (old files
+/// unchanged); a stored `[autoinstall]` round-trips, with the default
+/// guest language skipped; the not-yet-available full mode and an
+/// unaccepted license are refused at validation.
+#[test]
+fn vm_config_autoinstall_defaults_round_trip_and_validate() {
+    use crate::contracts::{AutoInstallConfig, AutoInstallMode};
+
+    // A `vm.toml` written before the field existed reads as off.
+    let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+         disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+         audio = true\nverbose = false\nhidpi = \"1x\"\n\
+         mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+         [resolution]\nwidth = 1920\nheight = 1080\n";
+    let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed.autoinstall, None);
+
+    // Off writes nothing into the file.
+    let plain = VmConfig::new("macos-tahoe");
+    let raw = toml::to_string(&plain).expect("serialize vm config");
+    assert!(!raw.contains("autoinstall"), "{raw}");
+
+    // On: the table round-trips; `en-US` is the default and is not
+    // serialized inside it, while the mode and the acceptance are.
+    let mut config = VmConfig::new("macos-tahoe");
+    config.autoinstall = Some(AutoInstallConfig::recovery_only());
+    config.validate().expect("recovery-only config is valid");
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("[autoinstall]"), "{raw}");
+    assert!(raw.contains("mode = \"recovery_only\""), "{raw}");
+    assert!(raw.contains("sla_accepted = true"), "{raw}");
+    assert!(!raw.contains("guest_lang"), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+    assert_eq!(
+        parsed.autoinstall.expect("stored").guest_lang,
+        crate::contracts::DEFAULT_GUEST_LANG
+    );
+
+    // A named language is stored and read back.
+    let mut config = VmConfig::new("macos-tahoe");
+    config.autoinstall = Some(AutoInstallConfig {
+        guest_lang: String::from("ru-RU"),
+        ..AutoInstallConfig::recovery_only()
+    });
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("guest_lang = \"ru-RU\""), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+
+    // The reserved full mode and an unaccepted license do not validate.
+    let mut bad = VmConfig::new("macos-tahoe");
+    bad.autoinstall = Some(AutoInstallConfig {
+        mode: AutoInstallMode::Full,
+        ..AutoInstallConfig::recovery_only()
+    });
+    assert_invalid(
+        bad.validate(),
+        "autoinstall.mode",
+        "only recovery_only is available in this release",
+    );
+
+    let mut bad = VmConfig::new("macos-tahoe");
+    bad.autoinstall = Some(AutoInstallConfig {
+        sla_accepted: false,
+        ..AutoInstallConfig::recovery_only()
+    });
+    assert_invalid(
+        bad.validate(),
+        "autoinstall.sla_accepted",
+        "unattended install needs Apple's license terms accepted first",
+    );
+
+    let mut bad = VmConfig::new("macos-tahoe");
+    bad.autoinstall = Some(AutoInstallConfig {
+        guest_lang: String::new(),
+        ..AutoInstallConfig::recovery_only()
+    });
+    assert_invalid(
+        bad.validate(),
+        "autoinstall.guest_lang",
+        "must be a language tag or omitted",
+    );
+}
+
+/// Provision: absent reads as off and writes nothing (old files
+/// unchanged); a stored `[provision]` round-trips with its appearance
+/// and state spellings; a bad account, an empty full name, or an
+/// unaccepted license is refused at validation. No password field
+/// exists, so none can serialize.
+#[test]
+fn vm_config_provision_defaults_round_trip_and_validate() {
+    use crate::contracts::{ProvisionAppearance, ProvisionState, StoredProvision};
+
+    // A `vm.toml` written before the field existed reads as off.
+    let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+         disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+         audio = true\nverbose = false\nhidpi = \"1x\"\n\
+         mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+         [resolution]\nwidth = 1920\nheight = 1080\n";
+    let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed.provision, None);
+
+    // Off writes nothing into the file.
+    let plain = VmConfig::new("macos-tahoe");
+    let raw = toml::to_string(&plain).expect("serialize vm config");
+    assert!(!raw.contains("provision"), "{raw}");
+
+    // On: the table round-trips byte-in-spirit, with no secret fields.
+    let mut config = VmConfig::new("macos-tahoe");
+    config.provision = Some(StoredProvision {
+        full_name: String::from("Reims Test User"),
+        account_name: String::from("reimstest"),
+        appearance: ProvisionAppearance::Dark,
+        sla_accepted: true,
+        state: ProvisionState::Staged,
+    });
+    config.validate().expect("provision config is valid");
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("[provision]"), "{raw}");
+    assert!(raw.contains("full_name = \"Reims Test User\""), "{raw}");
+    assert!(raw.contains("account_name = \"reimstest\""), "{raw}");
+    assert!(raw.contains("appearance = \"dark\""), "{raw}");
+    assert!(raw.contains("sla_accepted = true"), "{raw}");
+    assert!(raw.contains("state = \"staged\""), "{raw}");
+    assert!(!raw.contains("password"), "{raw}");
+    assert!(!raw.contains("hash"), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+
+    // Defaults inside the table: an omitted appearance/state reads Auto/Staged.
+    let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+         disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+         audio = true\nverbose = false\nhidpi = \"1x\"\n\
+         mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+         [resolution]\nwidth = 1920\nheight = 1080\n\n\
+         [provision]\nfull_name = \"A B\"\naccount_name = \"ab\"\nsla_accepted = true\n";
+    let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+    let stored = parsed.provision.expect("stored provision");
+    assert_eq!(stored.appearance, ProvisionAppearance::Auto);
+    assert_eq!(stored.state, ProvisionState::Staged);
+
+    // Unknown fields inside the table are refused (deny_unknown_fields),
+    // so a stray password can never be smuggled into vm.toml.
+    let raw = raw.replace(
+        "sla_accepted = true",
+        "sla_accepted = true\npassword = \"x\"",
+    );
+    assert!(parse_toml::<VmConfig>(&raw, Path::new("vm.toml")).is_err());
+
+    // Bad shapes do not validate.
+    for (stored, field) in [
+        (
+            StoredProvision {
+                full_name: String::new(),
+                ..config.provision.clone().expect("provision")
+            },
+            "provision.full_name",
+        ),
+        (
+            StoredProvision {
+                account_name: String::from("1bad"),
+                ..config.provision.clone().expect("provision")
+            },
+            "provision.account_name",
+        ),
+        (
+            StoredProvision {
+                account_name: String::from("Bad Name"),
+                ..config.provision.clone().expect("provision")
+            },
+            "provision.account_name",
+        ),
+        (
+            StoredProvision {
+                sla_accepted: false,
+                ..config.provision.clone().expect("provision")
+            },
+            "provision.sla_accepted",
+        ),
+    ] {
+        let mut bad = VmConfig::new("macos-tahoe");
+        bad.provision = Some(stored);
+        let error = bad.validate().expect_err("invalid provision refused");
+        assert!(error.to_string().contains(field), "{field}: {error}");
+    }
+    assert_eq!(ProvisionAppearance::Auto.as_str(), "auto");
+    assert_eq!(ProvisionAppearance::Light.as_str(), "light");
+    assert_eq!(ProvisionAppearance::Dark.as_str(), "dark");
+    assert_eq!(ProvisionState::Applied.as_str(), "applied");
+    assert_eq!(ProvisionState::Wiped.as_str(), "wiped");
+}
+
+/// Host DNS: absent reads as off and writes nothing (old files
+/// unchanged); a stored `[dns]` round-trips with the default
+/// endpoint skipped; a DoH endpoint must be plain https with a host
+/// and no userinfo/fragment, while other modes never validate it.
+#[test]
+fn vm_config_dns_defaults_round_trip_and_validate() {
+    use crate::contracts::{DEFAULT_DOH_ENDPOINT, DnsConfig, DnsMode, effective_dns_config};
+
+    // A `vm.toml` written before the field existed reads as off.
+    let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+         disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+         audio = true\nverbose = false\nhidpi = \"1x\"\n\
+         mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+         [resolution]\nwidth = 1920\nheight = 1080\n";
+    let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed.dns, None);
+    assert_eq!(effective_dns_config(&parsed), DnsConfig::off());
+    assert_eq!(effective_dns_config(&parsed).mode, DnsMode::Off);
+    assert_eq!(DnsMode::Off.as_str(), "off");
+    assert_eq!(DnsMode::System.as_str(), "system");
+    assert_eq!(DnsMode::Doh.as_str(), "doh");
+
+    // Off — absent or explicitly the default — writes nothing.
+    let plain = VmConfig::new("macos-tahoe");
+    let raw = toml::to_string(&plain).expect("serialize vm config");
+    assert!(!raw.contains("dns"), "{raw}");
+    let mut explicit = VmConfig::new("macos-tahoe");
+    explicit.set_dns_config(DnsConfig::off());
+    assert_eq!(explicit.dns, None);
+    let raw = toml::to_string(&explicit).expect("serialize vm config");
+    assert!(!raw.contains("dns"), "{raw}");
+
+    // DoH at the default endpoint: the table round-trips and the
+    // endpoint is not serialized inside it.
+    let mut config = VmConfig::new("macos-tahoe");
+    config.dns = Some(DnsConfig {
+        mode: DnsMode::Doh,
+        endpoint: String::from(DEFAULT_DOH_ENDPOINT),
+    });
+    config.validate().expect("default DoH endpoint is valid");
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("[dns]"), "{raw}");
+    assert!(raw.contains("mode = \"doh\""), "{raw}");
+    assert!(!raw.contains("endpoint"), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+    assert_eq!(effective_dns_config(&parsed).endpoint, DEFAULT_DOH_ENDPOINT);
+
+    // A custom endpoint is stored and read back.
+    let mut config = VmConfig::new("macos-tahoe");
+    config.dns = Some(DnsConfig {
+        mode: DnsMode::Doh,
+        endpoint: String::from("https://dns.example.net:8443/query"),
+    });
+    config.validate().expect("custom DoH endpoint is valid");
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(
+        raw.contains("endpoint = \"https://dns.example.net:8443/query\""),
+        "{raw}"
+    );
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+
+    // System mode round-trips and never validates the endpoint.
+    let mut config = VmConfig::new("macos-tahoe");
+    config.dns = Some(DnsConfig {
+        mode: DnsMode::System,
+        endpoint: String::from("not a url at all"),
+    });
+    config.validate().expect("system mode ignores the endpoint");
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("mode = \"system\""), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+
+    // Under DoH, http, userinfo, fragment and empty-host endpoints
+    // are refused.
+    for (endpoint, reason) in [
+        (
+            "http://dns.example.net/query",
+            "expected an https:// endpoint",
+        ),
+        ("dns.example.net/query", "expected an https:// endpoint"),
+        (
+            "https://user@dns.example.net/query",
+            "must not contain userinfo",
+        ),
+        (
+            "https://user:pass@dns.example.net/query",
+            "must not contain userinfo",
+        ),
+        (
+            "https://dns.example.net/query#frag",
+            "must not contain a fragment",
+        ),
+        ("https:///query", "host must not be empty"),
+        ("https://", "host must not be empty"),
+        ("https://:8443/query", "host must not be empty"),
+        ("https://[]/query", "host must not be empty"),
+    ] {
+        let mut bad = VmConfig::new("macos-tahoe");
+        bad.dns = Some(DnsConfig {
+            mode: DnsMode::Doh,
+            endpoint: String::from(endpoint),
+        });
+        assert_invalid(bad.validate(), "dns.endpoint", reason);
+    }
+
+    // An IPv6-literal host is fine.
+    let mut config = VmConfig::new("macos-tahoe");
+    config.dns = Some(DnsConfig {
+        mode: DnsMode::Doh,
+        endpoint: String::from("https://[2001:db8::1]/query"),
+    });
+    config.validate().expect("IPv6 DoH host is valid");
+}
+
+/// Disk cache / extended-L2 preference / raw kind: absent from old
+/// files and from a default VM's serialization (byte-for-byte), and
+/// round-tripping when set; the raw kind and its device path must
+/// name each other and the path must spell a device.
+#[test]
+fn vm_config_disk_cache_kind_and_raw_path_round_trip_and_validate() {
+    use crate::contracts::{DiskCache, DiskKind, is_raw_device_path};
+
+    // A `vm.toml` written before these fields existed reads defaults.
+    let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+         disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+         audio = true\nverbose = false\nhidpi = \"1x\"\n\
+         mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+         [resolution]\nwidth = 1920\nheight = 1080\n";
+    let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed.disk_cache, DiskCache::Default);
+    assert!(!parsed.disk_extended_l2);
+    assert_eq!(parsed.disk_kind, DiskKind::Image);
+    assert_eq!(parsed.raw_disk_path, None);
+
+    // Defaults write nothing at all.
+    let plain = VmConfig::new("macos-tahoe");
+    let raw = toml::to_string(&plain).expect("serialize vm config");
+    for absent in [
+        "disk_cache",
+        "disk_extended_l2",
+        "disk_kind",
+        "raw_disk_path",
+    ] {
+        assert!(!raw.contains(absent), "{absent} leaked into {raw}");
+    }
+
+    // Spellings: stored, ctl and QEMU values agree with the contract.
+    assert_eq!(DiskCache::Default.as_str(), "default");
+    assert_eq!(DiskCache::Writeback.ctl_value(), "writeback");
+    assert_eq!(DiskCache::None.qemu_value(), "none");
+    assert_eq!(DiskCache::Unsafe.qemu_value(), "unsafe");
+    assert_eq!(DiskCache::Default.qemu_value(), "writeback");
+    assert_eq!(DiskKind::Raw.as_str(), "raw");
+
+    // Non-default cache and the L2 preference round-trip.
+    let mut config = VmConfig::new("macos-tahoe");
+    config.disk_cache = DiskCache::None;
+    config.disk_extended_l2 = true;
+    config.validate().expect("cache/l2 config is valid");
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("disk_cache = \"none\""), "{raw}");
+    assert!(raw.contains("disk_extended_l2 = true"), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+
+    // Raw passthrough round-trips with its device path.
+    let mut config = VmConfig::new("macos-tahoe");
+    config.disk_kind = DiskKind::Raw;
+    config.raw_disk_path = Some(String::from(r"\\.\PhysicalDrive2"));
+    config.validate().expect("raw config is valid");
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("disk_kind = \"raw\""), "{raw}");
+    assert!(raw.contains(r"PhysicalDrive2"), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+
+    // The validate matrix: raw without a path, image with a path, and
+    // a path that spells no device are all refused on raw_disk_path.
+    let mut bad = VmConfig::new("macos-tahoe");
+    bad.disk_kind = DiskKind::Raw;
+    assert_invalid(
+        bad.validate(),
+        "raw_disk_path",
+        "a raw disk needs its device path",
+    );
+
+    let mut bad = VmConfig::new("macos-tahoe");
+    bad.raw_disk_path = Some(String::from(r"\\.\PhysicalDrive2"));
+    assert_invalid(
+        bad.validate(),
+        "raw_disk_path",
+        "a device path is only valid for a raw disk (disk_kind = \"raw\")",
+    );
+
+    for path in [r"C:\disks\disk.raw", "disk.qcow2", "", "  "] {
+        let mut bad = VmConfig::new("macos-tahoe");
+        bad.disk_kind = DiskKind::Raw;
+        bad.raw_disk_path = Some(String::from(path));
+        match bad.validate() {
+            Err(ContractError::Invalid { field, .. }) => assert_eq!(field, "raw_disk_path"),
+            other => panic!("expected Invalid raw_disk_path for {path:?}, got {other:?}"),
+        }
+    }
+
+    // Device spellings the matcher accepts (both hosts, both separators).
+    for path in [
+        r"\\.\PhysicalDrive0",
+        r"\\.\physicaldrive3",
+        r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\",
+        r"\\.\HarddiskVolume1",
+        r"\\.\Harddisk0Partition2",
+        r"\\?\Harddisk12Partition34",
+        "//./PhysicalDrive1",
+        "/dev/sdb",
+        "/dev/nvme0n1p2",
+        "/dev/disk/by-id/ata-example",
+    ] {
+        assert!(is_raw_device_path(path), "{path}");
+    }
+    for path in [
+        r"C:\Users\me\disks\old.vmdk",
+        "disk.qcow2",
+        r"C:\PhysicalDrive0-backup\disk.raw",
+        r"\\.\HarddiskPartition2",
+        r"\\.\Harddisk0Partition",
+        "/dev/",
+        "",
+    ] {
+        assert!(!is_raw_device_path(path), "{path}");
+    }
+}
+
+/// Guest networking: absent reads as NAT and a NAT default VM writes no
+/// `[network]` table (byte-for-byte); bridge/off round-trip; bridge
+/// without an uplink, forwards outside NAT and a malformed management
+/// MAC are refused by validation.
+#[test]
+fn vm_config_network_round_trips_and_validates() {
+    // A `vm.toml` written before the field existed reads as NAT.
+    let raw = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+         disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+         audio = true\nverbose = false\nhidpi = \"1x\"\n\
+         mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+         [resolution]\nwidth = 1920\nheight = 1080\n";
+    let parsed: VmConfig = parse_toml(raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed.network, None);
+    assert_eq!(effective_network_config(&parsed), NetworkConfig::nat());
+    assert_eq!(NetworkMode::Nat.as_str(), "nat");
+    assert_eq!(NetworkMode::Bridge.as_str(), "bridge");
+    assert_eq!(NetworkMode::Off.as_str(), "off");
+
+    // The default VM serializes with no network table at all, and the
+    // setter collapses the NAT default back to absent.
+    let plain = VmConfig::new("macos-tahoe");
+    assert_eq!(plain.network, None);
+    let raw = toml::to_string(&plain).expect("serialize vm config");
+    assert!(!raw.contains("[network]"), "{raw}");
+    let mut config = VmConfig::new("macos-tahoe");
+    config.set_network_config(NetworkConfig::nat());
+    assert_eq!(config.network, None);
+
+    // A bridge config round-trips under its table.
+    let mut config = VmConfig::new("macos-tahoe");
+    config.set_network_config(NetworkConfig {
+        mode: NetworkMode::Bridge,
+        uplink_guid: Some(String::from("{12345678-9abc-def0-1122-334455667788}")),
+        uplink_name: Some(String::from("Ethernet")),
+        mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+    });
+    config.validate().expect("bridge config is valid");
+    let raw = toml::to_string(&config).expect("serialize vm config");
+    assert!(raw.contains("[network]"), "{raw}");
+    assert!(raw.contains("mode = \"bridge\""), "{raw}");
+    assert!(raw.contains("uplink_guid"), "{raw}");
+    assert!(raw.contains("mgmt_mac = \"52:54:00:aa:bb:cc\""), "{raw}");
+    let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+    assert_eq!(parsed, config);
+    assert_eq!(effective_network_config(&parsed).mode, NetworkMode::Bridge);
+
+    // Off needs no uplink and may still carry a management MAC.
+    let mut off = VmConfig::new("macos-tahoe");
+    off.set_network_config(NetworkConfig {
+        mode: NetworkMode::Off,
+        uplink_guid: None,
+        uplink_name: None,
+        mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+    });
+    off.validate().expect("off config is valid");
+
+    // Bridge without an uplink (or with a blank one) is refused.
+    for guid in [None, Some(String::new()), Some(String::from("  "))] {
+        let mut bad = VmConfig::new("macos-tahoe");
+        bad.set_network_config(NetworkConfig {
+            mode: NetworkMode::Bridge,
+            uplink_guid: guid,
+            uplink_name: None,
+            mgmt_mac: None,
+        });
+        assert_invalid(
+            bad.validate(),
+            "network.uplink_guid",
+            "bridge mode needs an uplink adapter GUID",
+        );
+    }
+
+    // Forwards exist only under NAT: bridge and off refuse them.
+    for mode in [NetworkMode::Bridge, NetworkMode::Off] {
+        let mut bad = VmConfig::new("macos-tahoe");
+        bad.set_network_config(NetworkConfig {
+            mode,
+            uplink_guid: Some(String::from("{12345678-9abc-def0-1122-334455667788}")),
+            uplink_name: None,
+            mgmt_mac: None,
+        });
+        bad.forwards = vec![GuestForward::ssh_loopback()];
+        assert_invalid(
+            bad.validate(),
+            "forwards",
+            "forwards require NAT user networking (network.mode = \"nat\")",
+        );
+    }
+
+    // A malformed management MAC is refused wherever it sits.
+    let mut bad = VmConfig::new("macos-tahoe");
+    bad.set_network_config(NetworkConfig {
+        mode: NetworkMode::Off,
+        uplink_guid: None,
+        uplink_name: None,
+        mgmt_mac: Some(String::from("52:54:00:aa:bb")),
+    });
+    assert_invalid(
+        bad.validate(),
+        "network.mgmt_mac",
+        "expected six hex byte pairs",
+    );
+
+    // Unknown keys inside `[network]` are refused (deny_unknown_fields).
+    let raw_bad = format!("{raw}\n[bogus]\nx = 1\n");
+    assert!(parse_toml::<VmConfig>(&raw_bad, Path::new("vm.toml")).is_err());
+    let raw_bad_net = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+         disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+         audio = true\nverbose = false\nhidpi = \"1x\"\n\
+         mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\
+         [resolution]\nwidth = 1920\nheight = 1080\n[network]\nmode = \"bridge\"\nnope = 1\n";
+    assert!(parse_toml::<VmConfig>(raw_bad_net, Path::new("vm.toml")).is_err());
+}

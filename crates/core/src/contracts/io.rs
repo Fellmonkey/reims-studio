@@ -320,6 +320,39 @@ pub fn is_mac_address(value: &str) -> bool {
     parts.len() == 6 && parts.iter().all(|part| is_hex_id(part, 2))
 }
 
+/// Failure to parse a MAC address with [`parse_mac_address`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum MacAddressError {
+    /// The text is not six one- or two-digit hexadecimal bytes (after
+    /// trimming and folding `-` separators to `:`).
+    #[error("invalid MAC address")]
+    Invalid,
+}
+
+/// Parses a MAC address (`52:54:00:11:22:33` or `52-54-00-11-22-33`):
+/// surrounding whitespace is trimmed, `-` separators fold to `:`, and
+/// each of the six parts must be one or two hexadecimal digits.
+///
+/// # Errors
+///
+/// Returns [`MacAddressError::Invalid`] when the part count is not six,
+/// a part is empty or longer than two digits, or a part is not hex.
+pub fn parse_mac_address(value: &str) -> Result<[u8; 6], MacAddressError> {
+    let normalized = value.trim().replace('-', ":");
+    let parts: Vec<&str> = normalized.split(':').collect();
+    if parts.len() != 6 {
+        return Err(MacAddressError::Invalid);
+    }
+    let mut mac = [0u8; 6];
+    for (slot, part) in mac.iter_mut().zip(parts.iter()) {
+        if part.is_empty() || part.len() > 2 {
+            return Err(MacAddressError::Invalid);
+        }
+        *slot = u8::from_str_radix(part, 16).map_err(|_| MacAddressError::Invalid)?;
+    }
+    Ok(mac)
+}
+
 pub(crate) fn check_schema(
     value: u32,
     expected: u32,
@@ -341,7 +374,10 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use super::{ContractError, is_mac_address, is_safe_name, is_safe_relative_path, is_sha256};
+    use super::{
+        ContractError, MacAddressError, is_mac_address, is_safe_name, is_safe_relative_path,
+        is_sha256, parse_mac_address,
+    };
 
     fn sha(letter: char) -> String {
         letter.to_string().repeat(64)
@@ -467,6 +503,32 @@ mod tests {
             "files",
             "firmware/OVMF_CODE.fd has no SHA256 digest",
         );
+    }
+
+    #[test]
+    fn parse_mac_address_accepts_colon_dash_trim_and_short_parts() {
+        let expected = [0x52, 0x54, 0, 0x11, 0x22, 0x33];
+        assert_eq!(parse_mac_address("52:54:00:11:22:33"), Ok(expected));
+        assert_eq!(parse_mac_address("52-54-00-11-22-33"), Ok(expected));
+        assert_eq!(parse_mac_address(" 52:54:00:11:22:33 "), Ok(expected));
+        assert_eq!(
+            parse_mac_address("5:4:0:1:2:3"),
+            Ok([0x05, 0x04, 0, 0x01, 0x02, 0x03])
+        );
+        for invalid in [
+            "52:54:00:11:22",
+            "52:54:00:11:22:33:44",
+            "zz:54:00:11:22:33",
+            "052:54:00:11:22:33",
+            "52::00:11:22:33",
+            "",
+        ] {
+            assert_eq!(
+                parse_mac_address(invalid),
+                Err(MacAddressError::Invalid),
+                "{invalid:?}"
+            );
+        }
     }
 
     #[test]
