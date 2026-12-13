@@ -1,0 +1,365 @@
+//! Agent configuration and small state-file utilities: the
+//! numeric state-file reader, JSON escaping and the name/path
+//! validators, the cached clipboard [`ClipPolicy`], and
+//! [`AgentConfig`] built from the environment exactly like the
+//! shell agent. Split out of the former single-file agent
+//! module for the workspace source-files line cap; the parent
+//! module (agent/mod.rs) re-exports the public surface, so
+//! every crate::agent path is unchanged.
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use super::DEFAULT_MAX_BYTES;
+use crate::bridge::PolicyHeader;
+
+/// Reads the numeric contents of a state file: the plain non-negative
+/// integer in `path`, or `default` when the file is missing or holds
+/// anything else (the shell `read_number_file`). One trailing CR/LF
+/// pair is tolerated; every file this agent writes itself is digits
+/// with no newline, byte-identical to the shell forms.
+#[must_use]
+pub fn read_number_file(path: &Path, default: u64) -> u64 {
+    let Ok(bytes) = fs::read(path) else {
+        return default;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim_end_matches(['\r', '\n']);
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return default;
+    }
+    text.bytes().fold(0u64, |value, byte| {
+        value
+            .saturating_mul(10)
+            .saturating_add(u64::from(byte - b'0'))
+    })
+}
+
+/// Escapes one string for embedding in a JSON string exactly like the
+/// shell `json_escape`: backslash, quote, tab, CR and LF are escaped;
+/// other control characters are stripped; everything else (including
+/// non-ASCII) passes through unchanged.
+#[must_use]
+pub fn json_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\t' => escaped.push_str("\\t"),
+            '\r' => escaped.push_str("\\r"),
+            '\n' => escaped.push_str("\\n"),
+            ch if ch.is_control() => {}
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// Sanitizes an error tag to `[a-z0-9-]` (the shell `tr -dc` filter
+/// used for `input_last_error`).
+pub(super) fn sanitize_tag(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || *ch == '-')
+        .collect()
+}
+
+/// Reads a small state text file the way a shell `$(cat ...)`
+/// capture does: trailing CR/LF characters are stripped (command
+/// substitution drops trailing newlines) and a missing or unreadable
+/// file reads as empty.
+pub(super) fn read_state_text(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .trim_end_matches(['\r', '\n'])
+        .to_owned()
+}
+
+/// The final path segment of a probe path string (the shell
+/// `${path##*/}`; backslashes are segment separators here too so
+/// Windows test paths basename the same way).
+pub(super) fn path_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// True when `path` names a file staged by a host-to-guest files
+/// apply (`$HOME/ReimsClipboard-<id>/<name>`, the echo filter): the
+/// home-relative prefix plus at least one further segment.
+pub(super) fn is_reims_staged_path(home: &Path, path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let home_normalized = home.to_string_lossy().replace('\\', "/");
+    let prefix = format!("{home_normalized}/ReimsClipboard-");
+    normalized
+        .strip_prefix(&prefix)
+        .is_some_and(|rest| rest.contains('/'))
+}
+
+/// True when `base` may upload/register under its original basename —
+/// the shell `guest_clip_name_ok` mirror: non-empty, not `.`/`..`, no
+/// edge space, no trailing dot, within 255 bytes, and no
+/// separator/reserved/control characters (the perl class
+/// `[/\\:*?"<>|\x00-\x1f\x7f]`). Unicode and internal spaces pass.
+pub(super) fn guest_clip_name_ok(base: &str) -> bool {
+    if base.is_empty()
+        || base == "."
+        || base == ".."
+        || base.starts_with(' ')
+        || base.ends_with(' ')
+        || base.ends_with('.')
+    {
+        return false;
+    }
+    if base.len() > 255 {
+        return false;
+    }
+    !base.chars().any(|character| {
+        matches!(
+            character,
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\u{0}'..='\u{1f}' | '\u{7f}'
+        )
+    })
+}
+
+/// The cached clipboard policy from the bridge's `X-Clip-Policy`
+/// header. Until the first longpoll answer the defaults allow
+/// everything — exactly the shell agent's pre-policy behaviour.
+#[derive(Debug, Clone)]
+pub(super) struct ClipPolicy {
+    pub(super) enabled: bool,
+    pub(super) direction: String,
+    pub(super) text: bool,
+    pub(super) files: bool,
+    pub(super) images: bool,
+}
+
+impl Default for ClipPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            direction: String::from("bidirectional"),
+            text: true,
+            files: true,
+            images: true,
+        }
+    }
+}
+
+impl ClipPolicy {
+    pub(super) fn apply(&mut self, header: &PolicyHeader) {
+        self.enabled = header.enabled;
+        self.direction.clone_from(&header.direction);
+        self.text = header.text;
+        self.files = header.files;
+        self.images = header.images;
+    }
+
+    fn syncs(&self, kind: &str) -> bool {
+        match kind {
+            "text" => self.text,
+            "files" => self.files,
+            "image" => self.images,
+            _ => false,
+        }
+    }
+
+    /// The shell `guest_upload_allowed`: master switch, a
+    /// guest-to-host-capable direction, and the kind's sync bit.
+    pub(super) fn guest_upload_allowed(&self, kind: &str) -> bool {
+        self.enabled
+            && matches!(self.direction.as_str(), "bidirectional" | "guest_to_host")
+            && self.syncs(kind)
+    }
+
+    /// The shell `host_apply_allowed`: the mirror image.
+    pub(super) fn host_apply_allowed(&self, kind: &str) -> bool {
+        self.enabled
+            && matches!(self.direction.as_str(), "bidirectional" | "host_to_guest")
+            && self.syncs(kind)
+    }
+}
+
+/// Agent configuration: bridge authority/token, the state directory
+/// and the legacy-text size cap — the shell agent's env surface
+/// (`REIMS_BRIDGE_TOKEN` required, `REIMS_BRIDGE_HOST` /
+/// `REIMS_BRIDGE_PORT` with the slirp-gateway defaults,
+/// `REIMS_CLIPBOARD_MAX_BYTES`), plus
+/// `REIMS_AGENT_STATE_DIR` overriding the default
+/// `~/.local/share/reims` state dir (the test/fixture knob; the
+/// shell agent hardcodes `$HOME/.local/share/reims`).
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub(super) authority: String,
+    pub(super) token: String,
+    state_dir: PathBuf,
+    home_dir: PathBuf,
+    pub(super) max_bytes: usize,
+    pub(super) longpoll_wait_secs: u64,
+}
+
+/// The user's home directory from the environment (`HOME`, then
+/// `USERPROFILE`), or `.` when neither is set.
+fn env_home_dir() -> PathBuf {
+    for name in ["HOME", "USERPROFILE"] {
+        if let Some(value) = std::env::var_os(name)
+            && !value.is_empty()
+        {
+            return PathBuf::from(value);
+        }
+    }
+    PathBuf::from(".")
+}
+
+/// Derives the home directory for a state dir passed to
+/// [`AgentConfig::new`]: the production layout keeps state at
+/// `$HOME/.local/share/reims`, so the ancestor three levels up is
+/// home; test fixtures keep state one level under their root
+/// (`<root>/state`), whose parent is the fixture home the
+/// `ReimsClipboard-*` staging dirs must share. (`from_env` uses the
+/// real `$HOME` outright.)
+fn derive_home_dir(state_dir: &Path) -> PathBuf {
+    let production_layout = state_dir.file_name().is_some_and(|name| name == "reims")
+        && state_dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "share")
+        && state_dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == ".local");
+    if production_layout
+        && let Some(home) = state_dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+        && !home.as_os_str().is_empty()
+    {
+        return home.to_path_buf();
+    }
+    if let Some(parent) = state_dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.to_path_buf();
+    }
+    env_home_dir()
+}
+
+/// Failures of [`AgentConfig::from_env`].
+#[derive(Debug, thiserror::Error)]
+pub enum AgentConfigError {
+    /// `REIMS_BRIDGE_TOKEN` is unset or empty (the shell agent's
+    /// `${REIMS_BRIDGE_TOKEN:?...}` startup requirement).
+    #[error("REIMS_BRIDGE_TOKEN is required")]
+    MissingToken,
+}
+
+impl AgentConfig {
+    /// Builds a config for `authority` (`host:port`) and `token`,
+    /// with the shell defaults for cap and longpoll wait.
+    #[must_use]
+    pub fn new(
+        authority: impl Into<String>,
+        token: impl Into<String>,
+        state_dir: impl Into<PathBuf>,
+    ) -> Self {
+        let state_dir = state_dir.into();
+        let home_dir = derive_home_dir(&state_dir);
+        Self {
+            authority: authority.into(),
+            token: token.into(),
+            state_dir,
+            home_dir,
+            max_bytes: DEFAULT_MAX_BYTES,
+            longpoll_wait_secs: 1,
+        }
+    }
+
+    /// Builds a config for a loopback `addr` (tests and fixtures).
+    #[must_use]
+    pub fn loopback(
+        addr: SocketAddr,
+        token: impl Into<String>,
+        state_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self::new(addr.to_string(), token, state_dir)
+    }
+
+    /// Reads the configuration from the environment, as the shell
+    /// agent does at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentConfigError::MissingToken`] when
+    /// `REIMS_BRIDGE_TOKEN` is unset or empty.
+    pub fn from_env() -> Result<Self, AgentConfigError> {
+        let token = std::env::var("REIMS_BRIDGE_TOKEN")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or(AgentConfigError::MissingToken)?;
+        let non_empty = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let port = non_empty("REIMS_BRIDGE_PORT").unwrap_or_else(|| String::from("8080"));
+        let host = non_empty("REIMS_BRIDGE_HOST")
+            .unwrap_or_else(|| String::from("REPLACE_WITH_SLIRP_GATEWAY"));
+        let max_bytes = non_empty("REIMS_CLIPBOARD_MAX_BYTES")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MAX_BYTES);
+        let state_dir = match std::env::var_os("REIMS_AGENT_STATE_DIR") {
+            Some(value) if !value.is_empty() => PathBuf::from(value),
+            _ => match std::env::var_os("HOME") {
+                Some(home) if !home.is_empty() => PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("reims"),
+                _ => PathBuf::from(".local/share/reims"),
+            },
+        };
+        let home_dir = env_home_dir();
+        Ok(Self {
+            authority: format!("{host}:{port}"),
+            token,
+            state_dir,
+            home_dir,
+            max_bytes,
+            longpoll_wait_secs: 1,
+        })
+    }
+
+    /// Overrides the legacy-text size cap in bytes.
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Overrides the longpoll wait in seconds (the shell tick waits
+    /// 1 s; tests shorten it).
+    #[must_use]
+    pub fn with_longpoll_wait_secs(mut self, wait_secs: u64) -> Self {
+        self.longpoll_wait_secs = wait_secs;
+        self
+    }
+
+    /// The state directory every state file lives under.
+    #[must_use]
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Overrides the home directory the `ReimsClipboard-<id>`
+    /// staging dirs live under (derived from the state dir layout;
+    /// `$HOME` itself in the production layout).
+    #[must_use]
+    pub fn with_home_dir(mut self, home_dir: impl Into<PathBuf>) -> Self {
+        self.home_dir = home_dir.into();
+        self
+    }
+
+    /// The home directory every `ReimsClipboard-<id>` staging dir
+    /// lives under.
+    #[must_use]
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
+    }
+}

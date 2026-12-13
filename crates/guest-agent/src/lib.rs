@@ -50,6 +50,7 @@
 
 pub mod agent;
 pub mod bridge;
+pub mod dns_proxy;
 
 #[cfg(target_os = "macos")]
 mod macos;

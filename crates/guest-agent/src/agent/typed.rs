@@ -1,0 +1,942 @@
+//! Typed clipboard exchange (phase 2b): the guest-to-host files
+//! upload and the host-to-guest typed files/image applies, with
+//! their shared precheck, the timeout-after-write probes and the
+//! staging-dir pruning. Split out of the former single-file
+//! agent module for the workspace source-files line cap; these
+//! stay impl Agent methods in a sibling module, so field and
+//! helper access is unchanged. The guest-to-host image upload
+//! and the typed text apply stay in the parent module.
+
+use super::*;
+
+impl Agent {
+    /// Uploads every file on the guest pasteboard to the bridge file
+    /// portal and registers them as ONE files payload (the shell
+    /// `sync_guest_files`). `change_count` is the pasteboard count
+    /// at detection: the dedup signature covers cc + each
+    /// `path|size|mtime`, so re-copying the same unchanged file (new
+    /// cc) uploads again. Files staged under
+    /// `~/ReimsClipboard-*` (our own host-applied payloads) are
+    /// never re-uploaded.
+    pub(super) async fn sync_guest_files(&mut self, change_count: u64, paths: &[String]) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum WorkStatus {
+            Ok,
+            Dir,
+            Missing,
+        }
+        struct WorkEntry {
+            path: String,
+            size: u64,
+            status: WorkStatus,
+            echo: bool,
+        }
+        struct UploadEntry {
+            path: String,
+            size: u64,
+            base: String,
+            upload_name: String,
+        }
+
+        let home = self.config.home_dir().to_path_buf();
+        let count = paths.len();
+        // Pass 1: signature + per-file status.
+        let mut sig_input = format!("cc={change_count}");
+        let mut total_size: u64 = 0;
+        let mut first_name = String::new();
+        let mut all_echo = true;
+        let mut work: Vec<WorkEntry> = Vec::new();
+        for path_text in paths {
+            if path_text.is_empty() {
+                continue;
+            }
+            let echo = is_reims_staged_path(&home, path_text);
+            if !echo {
+                all_echo = false;
+                if first_name.is_empty() {
+                    first_name = path_basename(path_text).to_owned();
+                }
+            }
+            let metadata = fs::metadata(path_text);
+            let (size, status) = match &metadata {
+                Ok(metadata) if metadata.is_file() => {
+                    let mtime = metadata
+                        .modified()
+                        .ok()
+                        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |duration| duration.as_secs());
+                    sig_input.push_str(&format!("{path_text}|{}|{mtime}", metadata.len()));
+                    (metadata.len(), WorkStatus::Ok)
+                }
+                Ok(metadata) if metadata.is_dir() => {
+                    sig_input.push_str(&format!("{path_text}|dir"));
+                    (0, WorkStatus::Dir)
+                }
+                _ => {
+                    sig_input.push_str(&format!("{path_text}|missing"));
+                    (0, WorkStatus::Missing)
+                }
+            };
+            if status == WorkStatus::Ok {
+                total_size = total_size.saturating_add(size);
+            }
+            work.push(WorkEntry {
+                path: path_text.clone(),
+                size,
+                status,
+                echo,
+            });
+        }
+        let sig = cksum_signature(&sig_input);
+        if read_state_text(&self.state_path("clipboard-guest-files.hash")) == sig {
+            return;
+        }
+        if all_echo {
+            let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
+            return;
+        }
+        if count > GUEST_FILES_MAX_COUNT {
+            let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
+            self.guest_note_reject(&first_name, total_size, "too-many-files");
+            return;
+        }
+        // Policy gate: refuse ONCE per pasteboard copy (the reject
+        // marker), leaving the signature unstored so enabling files
+        // uploads this same copy on a later tick.
+        if !self.policy.guest_upload_allowed("files") {
+            let marker = format!("{sig}|policy-files-off");
+            if read_state_text(&self.state_path("clipboard-guest-files.reject")) != marker {
+                let _ = fs::write(self.state_path("clipboard-guest-files.reject"), &marker);
+                self.guest_note_reject(&first_name, total_size, "policy-files-off");
+            }
+            return;
+        }
+        if self.retry_backed_off("clipboard-guest-files.retry", &sig) {
+            return;
+        }
+        let guest_counter = read_number_file(&self.state_path("clipboard-guest-counter"), 0);
+        let guest_counter_next = guest_counter.saturating_add(1);
+        // The batch counter rides the portal uploads as the upload id
+        // (bridge-side staging isolation) and the registration's `id=`
+        // line; it never enters the file names themselves, which stay
+        // the original basenames.
+        // Pass 2: classify. Permanent per-file problems (folder,
+        // missing, unregistrable name) are refused visibly for just
+        // that file; the rest of the batch still uploads.
+        let mut uploads: Vec<UploadEntry> = Vec::new();
+        let mut used_names: Vec<String> = Vec::new();
+        let mut upload_bytes_total: u64 = 0;
+        let mut first_upload_base = String::new();
+        let mut first_upload_path = String::new();
+        for entry in &work {
+            if entry.echo {
+                continue;
+            }
+            let base = path_basename(&entry.path).to_owned();
+            match entry.status {
+                WorkStatus::Dir => {
+                    self.guest_note_reject(&base, 0, "is-dir");
+                    continue;
+                }
+                WorkStatus::Missing => {
+                    self.guest_note_reject(&base, 0, "missing");
+                    continue;
+                }
+                WorkStatus::Ok => {}
+            }
+            if !guest_clip_name_ok(&base) {
+                self.guest_note_reject(&base, entry.size, "bad-name");
+                continue;
+            }
+            // Original basename; an intra-batch collision (the same
+            // name copied from different folders) takes the macOS
+            // ` copy` / ` copy 2` names instead.
+            let mut upload_name = macos_copy_name(&base, 0);
+            let mut counter = 0u32;
+            while used_names.contains(&upload_name) {
+                counter = counter.saturating_add(1);
+                upload_name = macos_copy_name(&base, counter);
+            }
+            if upload_name.len() > 255 {
+                self.guest_note_reject(&base, entry.size, "bad-name");
+                continue;
+            }
+            used_names.push(upload_name.clone());
+            if first_upload_base.is_empty() {
+                first_upload_base.clone_from(&base);
+                first_upload_path.clone_from(&entry.path);
+            }
+            upload_bytes_total = upload_bytes_total.saturating_add(entry.size);
+            uploads.push(UploadEntry {
+                path: entry.path.clone(),
+                size: entry.size,
+                base,
+                upload_name,
+            });
+        }
+        if uploads.is_empty() {
+            // Everything was permanently refused (or echoed): this
+            // copy is handled; a re-copy (new cc) re-evaluates.
+            let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
+            return;
+        }
+        if upload_bytes_total > GUEST_FILES_MAX_TOTAL_BYTES {
+            self.guest_note_reject(&first_upload_base, upload_bytes_total, "too-large");
+            let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
+            return;
+        }
+        self.overlay_note_event_full(
+            "g2h",
+            "files",
+            &first_upload_base,
+            upload_bytes_total,
+            "ok",
+            "",
+            "started",
+            HOST_CLIPBOARD_DEST,
+            "copy",
+            "",
+        );
+        let upload_count = uploads.len();
+        let upload_id_text = guest_counter_next.to_string();
+        for (index, entry) in uploads.iter().enumerate() {
+            self.overlay_transfer_set(
+                "g2h",
+                "files",
+                &entry.base,
+                u64::try_from(index + 1).unwrap_or(0),
+                u64::try_from(upload_count).unwrap_or(0),
+                0,
+                entry.size,
+            );
+            let max_time = if entry.size <= GUEST_UPLOAD_SMALL_LIMIT {
+                GUEST_UPLOAD_SMALL_MAX_TIME
+            } else {
+                GUEST_UPLOAD_LARGE_MAX_TIME
+            };
+            let client = self.client.clone();
+            let portal_path = format!("/files/{}", percent_encode_segment(&entry.upload_name));
+            let src = PathBuf::from(&entry.path);
+            // Uploads are indeterminate in the panel (sent bytes are
+            // unobservable): the callback only republishes state and
+            // consumes a cancel token, never the byte count.
+            //
+            // Transient transport failures (a refused or reset
+            // connect through the slirp gateway, a stall past the
+            // per-read budget while the VM is loaded) retry in
+            // place a few times before the copy is given up to the
+            // 60 s retry backoff: the portal POST is idempotent
+            // (it rewrites the whole file), so re-sending is safe.
+            // A permanent 4xx answer (bad name, oversize body)
+            // never becomes right by retrying and fails at once.
+            let mut result = client
+                .post_file_streaming_with_headers(
+                    &portal_path,
+                    &src,
+                    max_time,
+                    &[(PORTAL_UPLOAD_ID_HEADER, upload_id_text.as_str())],
+                    |_sent| {
+                        self.overlay_write_state();
+                        self.overlay_take_cancel()
+                    },
+                )
+                .await;
+            for attempt in 1..3_u64 {
+                let transient = match &result {
+                    Err(ExchangeError::Status { status, .. }) => *status >= 500,
+                    Err(_) => true,
+                    Ok(_) => false,
+                };
+                if !transient {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
+                result = client
+                    .post_file_streaming_with_headers(
+                        &portal_path,
+                        &src,
+                        max_time,
+                        &[(PORTAL_UPLOAD_ID_HEADER, upload_id_text.as_str())],
+                        |_sent| {
+                            self.overlay_write_state();
+                            self.overlay_take_cancel()
+                        },
+                    )
+                    .await;
+            }
+            match result {
+                Ok(TransferOutcome::Cancelled { .. }) => {
+                    self.overlay_transfer_clear();
+                    // Cancelled copy: store its signature so the same
+                    // pasteboard content is not resent unprompted; a
+                    // re-copy (new cc) sends.
+                    let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
+                    self.guest_note_reject(&entry.base, entry.size, "cancelled");
+                    return;
+                }
+                Ok(TransferOutcome::Completed { .. }) => {
+                    let dim = journal::png_dimensions_of_file(Path::new(&entry.path));
+                    self.overlay_note_event_full(
+                        "g2h",
+                        "files",
+                        &entry.base,
+                        entry.size,
+                        "ok",
+                        "",
+                        "progress",
+                        HOST_CLIPBOARD_DEST,
+                        "copy",
+                        &dim,
+                    );
+                }
+                Err(_) => {
+                    self.overlay_transfer_clear();
+                    self.record_retry_after("clipboard-guest-files.retry", &sig);
+                    self.guest_note_reject(&entry.base, entry.size, "upload-failed");
+                    return;
+                }
+            }
+        }
+        self.overlay_transfer_clear();
+        // Register once for the whole batch. The id= line keeps the
+        // request shape older bridges expect; the bridge assigns the
+        // real id and returns it in the body (fallback: our counter).
+        let names: Vec<String> = uploads
+            .iter()
+            .map(|entry| entry.upload_name.clone())
+            .collect();
+        let client = self.client.clone();
+        match client
+            .register_from_files_with_requested_id(&names, guest_counter_next)
+            .await
+        {
+            Err(_) => {
+                self.record_retry_after("clipboard-guest-files.retry", &sig);
+                self.guest_note_reject(&first_upload_base, upload_bytes_total, "register-failed");
+            }
+            Ok(server_id) => {
+                self.clear_retry_record("clipboard-guest-files.retry", &sig);
+                let _ = fs::write(
+                    self.state_path("clipboard-guest-counter"),
+                    guest_counter_next.to_string(),
+                );
+                // This payload originated here; record the
+                // bridge-assigned id as already applied so the
+                // host-to-guest step does not download the same
+                // files back.
+                let _ = fs::write(
+                    self.state_path("clipboard-host-last-id"),
+                    server_id.to_string(),
+                );
+                let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
+                for _ in 0..upload_count {
+                    self.bump_counter("guest_files_uploaded");
+                }
+                let dim = journal::png_dimensions_of_file(Path::new(&first_upload_path));
+                self.overlay_note_event_full(
+                    "g2h",
+                    "files",
+                    &first_upload_base,
+                    upload_bytes_total,
+                    "ok",
+                    "",
+                    "done",
+                    HOST_CLIPBOARD_DEST,
+                    "copy",
+                    &dim,
+                );
+            }
+        }
+    }
+
+    /// Shared typed-apply pre-checks for files/image (the head of
+    /// each shell branch): policy gate, the once-per-id dedup
+    /// against `clipboard-host-last-id`, the user-cancelled marker
+    /// (a cancelled payload is not silently re-downloaded; a new
+    /// host post is), and the 60 s retry gate — which records the
+    /// attempt before any download, so a failed/wedged apply cannot
+    /// re-run every tick.
+    fn typed_apply_precheck(&self, kind: &str, meta_id: u64, typed_last_id: u64) -> bool {
+        if !self.policy.host_apply_allowed(kind) || meta_id == typed_last_id {
+            return false;
+        }
+        if read_state_text(&self.state_path("clipboard-host-cancelled")) == meta_id.to_string() {
+            return false;
+        }
+        self.retry_gate("clipboard-host-retry", &meta_id.to_string())
+    }
+
+    /// The typed files apply (the shell `apply_typed_from_host`
+    /// files branch): each file downloads into
+    /// `~/ReimsClipboard-<id>/<name>.part` with overlay progress and
+    /// cancel polling, is renamed into place only at the
+    /// meta-advertised size (unknown/0 from an older bridge: curl
+    /// success is enough), and only then published to the
+    /// pasteboard as file URLs — unless Finder is frontmost, where
+    /// the batch is delivered straight into its front window's
+    /// folder (see [`finder`]) and the pasteboard is cleared so the
+    /// host's follow-up Cmd+V cannot duplicate the delivery. A size
+    /// mismatch or a failed download refuses the whole payload
+    /// before any write, and never acks.
+    pub(super) async fn apply_typed_files_from_host(
+        &mut self,
+        meta: &ClipboardMetaWire,
+        typed_last_id: u64,
+    ) {
+        let meta_id = meta.id;
+        if !self.typed_apply_precheck("files", meta_id, typed_last_id) {
+            return;
+        }
+        let method = journal::meta_method(meta);
+        let download_dir = self
+            .config
+            .home_dir()
+            .join(format!("ReimsClipboard-{meta_id}"));
+        // Payload isolation: the staging dir is wiped first, so it
+        // holds exactly this payload's files even when the id is
+        // reused (a bridge restart reassigns ids from 1 over a
+        // guest home that still holds the old session's dirs).
+        // Delivery below always uses `downloaded_paths` — the
+        // payload's own list — never a listing of this directory.
+        let _ = fs::remove_dir_all(&download_dir);
+        let _ = fs::create_dir_all(&download_dir);
+        let total_file_count = u64::try_from(meta.files.len()).unwrap_or(0);
+        let expected_total_bytes: u64 = meta
+            .files
+            .iter()
+            .fold(0_u64, |sum, file| sum.saturating_add(file.size));
+        let first_name = meta
+            .files
+            .first()
+            .map_or_else(String::new, |file| file.name.clone());
+        let mut download_ok = true;
+        let mut file_count: u64 = 0;
+        let mut dl_bytes_done: u64 = 0;
+        let mut downloaded_paths: Vec<PathBuf> = Vec::new();
+        let mut started = false;
+        let mut cancelled = false;
+        let mut cancelled_bytes: u64 = 0;
+        let mut cancelled_name = String::new();
+        let mut first_dim = String::new();
+        for file in &meta.files {
+            let dl_expected = file.size;
+            if !is_safe_download_name(&file.name) {
+                download_ok = false;
+                continue;
+            }
+            file_count = file_count.saturating_add(1);
+            let dl_path = download_dir.join(&file.name);
+            let mut part_os = dl_path.as_os_str().to_owned();
+            part_os.push(".part");
+            let dl_part = PathBuf::from(part_os);
+            let _ = fs::remove_file(&dl_part);
+            if !started {
+                started = true;
+                self.overlay_note_event_full(
+                    "h2g",
+                    "files",
+                    &file.name,
+                    expected_total_bytes,
+                    "ok",
+                    "",
+                    "started",
+                    "",
+                    method,
+                    "",
+                );
+            }
+            self.overlay_transfer_set(
+                "h2g",
+                "files",
+                &file.name,
+                file_count,
+                total_file_count,
+                0,
+                dl_expected,
+            );
+            let client = self.client.clone();
+            let bytes_path = format!(
+                "/clipboard/bytes/{meta_id}/{}",
+                percent_encode_segment(&file.name)
+            );
+            let result = client
+                .download_to_file(&bytes_path, &dl_part, |bytes| {
+                    self.overlay_transfer_set_bytes(bytes);
+                    self.overlay_write_state();
+                    self.overlay_take_cancel()
+                })
+                .await;
+            match result {
+                Ok(TransferOutcome::Cancelled { bytes }) => {
+                    cancelled = true;
+                    cancelled_bytes = bytes;
+                    cancelled_name.clone_from(&file.name);
+                    let _ = fs::remove_file(&dl_part);
+                    break;
+                }
+                Ok(TransferOutcome::Completed { bytes }) => {
+                    let dl_actual = fs::metadata(&dl_part).map_or(bytes, |m| m.len());
+                    if dl_expected > 0 && dl_actual != dl_expected {
+                        download_ok = false;
+                        let _ = fs::remove_file(&dl_part);
+                        continue;
+                    }
+                    if fs::rename(&dl_part, &dl_path).is_err() {
+                        download_ok = false;
+                        continue;
+                    }
+                    dl_bytes_done = dl_bytes_done.saturating_add(dl_actual);
+                    let dim = journal::png_dimensions_of_file(&dl_path);
+                    if first_dim.is_empty() {
+                        first_dim.clone_from(&dim);
+                    }
+                    downloaded_paths.push(dl_path);
+                    self.overlay_note_event_full(
+                        "h2g", "files", &file.name, dl_actual, "ok", "", "progress", "", method,
+                        &dim,
+                    );
+                }
+                Err(_) => {
+                    download_ok = false;
+                    let _ = fs::remove_file(&dl_part);
+                    continue;
+                }
+            }
+        }
+        self.overlay_transfer_clear();
+        if cancelled {
+            // User cancelled: nothing from this payload reaches the
+            // pasteboard; the cancelled-id marker keeps later ticks
+            // from re-downloading it until the host posts a new id.
+            let _ = fs::write(
+                self.state_path("clipboard-host-cancelled"),
+                meta_id.to_string(),
+            );
+            self.note_typed_failure("typed_files_failed", &meta_id.to_string());
+            self.overlay_last_error = String::from("cancelled");
+            self.overlay_note_event_full(
+                "h2g",
+                "files",
+                &cancelled_name,
+                cancelled_bytes,
+                "failed",
+                "cancelled",
+                "done",
+                "",
+                method,
+                "",
+            );
+            return;
+        }
+        if download_ok && file_count > 0 {
+            // Applying phase: keep the panel honest while the
+            // probe+write below run (download bytes are complete).
+            self.overlay_transfer_set(
+                "h2g",
+                "files",
+                &first_name,
+                file_count,
+                total_file_count,
+                dl_bytes_done,
+                expected_total_bytes,
+            );
+            self.overlay_write_state();
+            // Capture the changeCount before applying so a
+            // timeout-after-write can be probed instead of counted
+            // as a failure.
+            let cc_before = self.pasteboard.probe().ok().map(|probe| probe.change_count);
+            // Finder-targeted delivery first: with Finder frontmost
+            // the files land in its front window's folder (or the
+            // Desktop) directly; the cleared pasteboard keeps the
+            // host's follow-up Cmd+V from pasting a second copy
+            // from staging. Any failure rolls back to the
+            // pasteboard delivery below.
+            let mut typed_applied = false;
+            let mut finder_delivered = false;
+            let mut delivery_dest = String::new();
+            if let Some(folder) = finder::finder_target_folder(&*self.pasteboard)
+                && finder::deliver_files_to_folder(&downloaded_paths, &folder)
+            {
+                let _ = self.pasteboard.restore_flavors(&[]);
+                // The files landed in the Finder folder; nothing
+                // may reference the staging copies any more, so
+                // this payload's staging dir goes away with them
+                // instead of lingering (empty) in the guest home.
+                let _ = fs::remove_dir_all(&download_dir);
+                delivery_dest = folder.to_string_lossy().into_owned();
+                finder_delivered = true;
+                typed_applied = true;
+            }
+            if !typed_applied {
+                // The pasteboard path keeps its staging files (the
+                // pasteboard references them until the next apply
+                // supersedes it); the journal dest is the
+                // frontmost application at apply time.
+                delivery_dest = self.pasteboard_dest();
+                let write_result = self.pasteboard.write_files(&downloaded_paths);
+                typed_applied = write_result.is_ok();
+                if !typed_applied && self.timeout_write_landed_files(cc_before, &downloaded_paths) {
+                    typed_applied = true;
+                }
+            }
+            self.overlay_transfer_clear();
+            if typed_applied {
+                // Record before the ack: an ack failure must never
+                // re-apply this payload and clobber copies the user
+                // made meanwhile.
+                let _ = fs::write(
+                    self.state_path("clipboard-host-last-id"),
+                    meta_id.to_string(),
+                );
+                self.clear_retry_record("clipboard-host-retry", &meta_id.to_string());
+                // Prune to exactly the live delivery: the
+                // pasteboard path keeps only this payload's dir
+                // (the pasteboard references it), the Finder path
+                // keeps none (its dir is already removed above and
+                // the cleared pasteboard references nothing).
+                if finder_delivered {
+                    self.prune_old_clipboard_dirs(None);
+                } else {
+                    self.prune_old_clipboard_dirs(Some(&download_dir));
+                }
+                if self.client.ack(meta_id).await.is_ok() {
+                    self.bump_counter("typed_files_applied");
+                    self.overlay_note_event_full(
+                        "h2g",
+                        "files",
+                        &first_name,
+                        dl_bytes_done,
+                        "ok",
+                        "",
+                        "done",
+                        &delivery_dest,
+                        method,
+                        &first_dim,
+                    );
+                }
+                let last = self.pbpaste_safe();
+                self.last.clone_from(&last);
+                self.seen_text.clone_from(&last);
+            } else {
+                self.note_typed_failure("typed_files_failed", &meta_id.to_string());
+                self.overlay_note_event_full(
+                    "h2g",
+                    "files",
+                    &first_name,
+                    dl_bytes_done,
+                    "failed",
+                    "apply-failed",
+                    "done",
+                    &delivery_dest,
+                    method,
+                    &first_dim,
+                );
+            }
+        } else if file_count > 0 {
+            self.note_typed_failure("typed_files_failed", &meta_id.to_string());
+            self.overlay_note_event_full(
+                "h2g",
+                "files",
+                &first_name,
+                dl_bytes_done,
+                "failed",
+                "download-failed",
+                "done",
+                "",
+                method,
+                &first_dim,
+            );
+        }
+    }
+
+    /// The typed image apply (the shell `apply_typed_from_host`
+    /// image branch): background `.part` download with the same
+    /// progress/cancel polling, renamed only at the meta `size=`
+    /// byte count, written to the pasteboard, echo-hash seeded so
+    /// capturing it back is not uploaded as a new payload, then
+    /// acked. Bytes identical to the last guest upload are our own
+    /// payload coming back — ack and record, never re-apply.
+    pub(super) async fn apply_typed_image_from_host(
+        &mut self,
+        meta: &ClipboardMetaWire,
+        typed_last_id: u64,
+    ) {
+        let meta_id = meta.id;
+        if !self.typed_apply_precheck("image", meta_id, typed_last_id) {
+            return;
+        }
+        let method = journal::meta_method(meta);
+        let host_png_file = self.state_path("clipboard-host.png");
+        let mut part_os = host_png_file.as_os_str().to_owned();
+        part_os.push(".part");
+        let img_part = PathBuf::from(part_os);
+        let _ = fs::remove_file(&img_part);
+        let meta_size = meta.size.unwrap_or(0);
+        self.overlay_transfer_set("h2g", "image", "image", 1, 1, 0, meta_size);
+        self.overlay_note_event_full(
+            "h2g", "image", "image", meta_size, "ok", "", "started", "", method, "",
+        );
+        let client = self.client.clone();
+        let result = client
+            .download_to_file("/clipboard/image", &img_part, |bytes| {
+                self.overlay_transfer_set_bytes(bytes);
+                self.overlay_write_state();
+                self.overlay_take_cancel()
+            })
+            .await;
+        self.overlay_transfer_clear();
+        let downloaded_bytes = match result {
+            Ok(TransferOutcome::Cancelled { bytes }) => {
+                let _ = fs::remove_file(&img_part);
+                let _ = fs::write(
+                    self.state_path("clipboard-host-cancelled"),
+                    meta_id.to_string(),
+                );
+                self.note_typed_failure("typed_image_failed", &meta_id.to_string());
+                self.overlay_last_error = String::from("cancelled");
+                self.overlay_note_event_full(
+                    "h2g",
+                    "image",
+                    "image",
+                    bytes,
+                    "failed",
+                    "cancelled",
+                    "done",
+                    "",
+                    method,
+                    "",
+                );
+                return;
+            }
+            Ok(TransferOutcome::Completed { bytes }) => bytes,
+            Err(_) => {
+                let _ = fs::remove_file(&img_part);
+                self.note_typed_failure("typed_image_failed", &meta_id.to_string());
+                self.overlay_note_event_full(
+                    "h2g",
+                    "image",
+                    "image",
+                    0,
+                    "failed",
+                    "download-failed",
+                    "done",
+                    "",
+                    method,
+                    "",
+                );
+                return;
+            }
+        };
+        let img_actual = fs::metadata(&img_part).map_or(downloaded_bytes, |m| m.len());
+        if meta_size > 0 && img_actual != meta_size {
+            let dim = journal::png_dimensions_of_file(&img_part);
+            let _ = fs::remove_file(&img_part);
+            self.note_typed_failure("typed_image_failed", &meta_id.to_string());
+            self.overlay_note_event_full(
+                "h2g",
+                "image",
+                "image",
+                img_actual,
+                "failed",
+                "download-failed",
+                "done",
+                "",
+                method,
+                &dim,
+            );
+            return;
+        }
+        if fs::rename(&img_part, &host_png_file).is_err() {
+            self.note_typed_failure("typed_image_failed", &meta_id.to_string());
+            let dim = journal::png_dimensions_of_file(&img_part);
+            self.overlay_note_event_full(
+                "h2g",
+                "image",
+                "image",
+                img_actual,
+                "failed",
+                "download-failed",
+                "done",
+                "",
+                method,
+                &dim,
+            );
+            return;
+        }
+        let dim = journal::png_dimensions_of_file(&host_png_file);
+        self.overlay_note_event_full(
+            "h2g", "image", "image", img_actual, "ok", "", "progress", "", method, &dim,
+        );
+        let host_png_bytes = fs::read(&host_png_file).unwrap_or_default();
+        // An unreadable/empty download has no checksum (the shell
+        // `file_checksum` prints nothing when the file cannot be
+        // read), so it can neither echo-match nor seed the hash.
+        let host_png_sum = if host_png_bytes.is_empty() {
+            String::new()
+        } else {
+            file_checksum_bytes(&host_png_bytes)
+        };
+        // Own echo: bytes identical to the last guest upload are our
+        // own payload coming back — ack and record, never re-apply.
+        if !host_png_sum.is_empty()
+            && host_png_sum == read_state_text(&self.state_path("clipboard-guest-image.hash"))
+        {
+            let _ = fs::write(
+                self.state_path("clipboard-host-last-id"),
+                meta_id.to_string(),
+            );
+            self.clear_retry_record("clipboard-host-retry", &meta_id.to_string());
+            let _ = self.client.ack(meta_id).await;
+            return;
+        }
+        // Capture the changeCount before applying (timeout-after-write
+        // probe below, as in the files branch).
+        let cc_before = self.pasteboard.probe().ok().map(|probe| probe.change_count);
+        let write_result = self.pasteboard.write_image_png(&host_png_bytes);
+        let mut typed_applied = write_result.is_ok();
+        if !typed_applied && self.timeout_write_landed_image(cc_before, &host_png_sum) {
+            typed_applied = true;
+        }
+        if typed_applied {
+            // Record before the ack (see the files branch): an ack
+            // failure must not cause a re-apply over interim user
+            // copies.
+            let _ = fs::write(
+                self.state_path("clipboard-host-last-id"),
+                meta_id.to_string(),
+            );
+            self.clear_retry_record("clipboard-host-retry", &meta_id.to_string());
+            let applied_bytes = fs::read(&host_png_file).unwrap_or_default();
+            let applied_sum = if applied_bytes.is_empty() {
+                String::new()
+            } else {
+                file_checksum_bytes(&applied_bytes)
+            };
+            if !applied_sum.is_empty() {
+                // Seed the guest-to-host image hash with the bytes
+                // just applied so capturing this same pasteboard
+                // image is not uploaded straight back.
+                let _ = fs::write(self.state_path("clipboard-guest-image.hash"), &applied_sum);
+            }
+            if self.client.ack(meta_id).await.is_ok() {
+                self.bump_counter("typed_image_applied");
+                let done_bytes = fs::metadata(&host_png_file).map_or(img_actual, |m| m.len());
+                let dest = self.pasteboard_dest();
+                let dim = journal::png_dimensions(&applied_bytes);
+                self.overlay_note_event_full(
+                    "h2g", "image", "image", done_bytes, "ok", "", "done", &dest, method, &dim,
+                );
+            }
+            let last = self.pbpaste_safe();
+            self.last.clone_from(&last);
+            self.seen_text.clone_from(&last);
+        } else {
+            self.note_typed_failure("typed_image_failed", &meta_id.to_string());
+            let dest = self.pasteboard_dest();
+            let dim = journal::png_dimensions(&host_png_bytes);
+            self.overlay_note_event_full(
+                "h2g",
+                "image",
+                "image",
+                0,
+                "failed",
+                "apply-failed",
+                "done",
+                &dest,
+                method,
+                &dim,
+            );
+        }
+    }
+
+    /// Decides whether a timed-out typed files write actually
+    /// landed (the shell `timeout_write_landed` files shape): the
+    /// changeCount captured before the write must have moved AND
+    /// the pasteboard path SET must equal the expected downloaded
+    /// set — a different file copy made meanwhile must not read as
+    /// landed.
+    fn timeout_write_landed_files(
+        &self,
+        cc_before: Option<i64>,
+        expected_paths: &[PathBuf],
+    ) -> bool {
+        let Some(before) = cc_before.filter(|cc| *cc >= 0) else {
+            return false;
+        };
+        let Ok(probe) = self.pasteboard.probe() else {
+            return false;
+        };
+        if probe.change_count < 0 || probe.change_count == before {
+            return false;
+        }
+        let mut expected: Vec<String> = expected_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        expected.sort();
+        let mut actual: Vec<String> = probe.file_paths().to_vec();
+        actual.sort();
+        expected == actual
+    }
+
+    /// The image shape of `timeout_write_landed`: the changeCount
+    /// must have moved AND the pasteboard image bytes (through the
+    /// trait's probe-temp equivalent, `image_png`) must checksum
+    /// exactly like the downloaded host PNG. Same conservative
+    /// limitation as the shell: a re-encoded representation whose
+    /// bytes differ reads as NOT landed.
+    fn timeout_write_landed_image(&self, cc_before: Option<i64>, expected_sum: &str) -> bool {
+        if expected_sum.is_empty() {
+            return false;
+        }
+        let Some(before) = cc_before.filter(|cc| *cc >= 0) else {
+            return false;
+        };
+        let Ok(probe) = self.pasteboard.probe() else {
+            return false;
+        };
+        if probe.change_count < 0 || probe.change_count == before {
+            return false;
+        }
+        match self.pasteboard.image_png() {
+            Ok(Some(bytes)) if !bytes.is_empty() => file_checksum_bytes(&bytes) == expected_sum,
+            _ => false,
+        }
+    }
+
+    /// Prunes `~/ReimsClipboard-<id>/` staging dirs after a files
+    /// payload was successfully applied: keeps exactly `current`
+    /// (the just-applied pasteboard payload's dir — the pasteboard
+    /// references its files until the next apply supersedes them)
+    /// and removes every other real staging dir; `None` (a Finder
+    /// delivery, whose files landed in the Finder folder and
+    /// whose pasteboard was cleared) removes them all. The older
+    /// keep-current-plus-freshest-other retention let superseded
+    /// generations live on in the guest home (and dirs from
+    /// failed downloads were never pruned at all, since this ran
+    /// only on success). Best effort; callers invoke this only
+    /// after a successful apply.
+    fn prune_old_clipboard_dirs(&self, current_dir: Option<&Path>) {
+        let home = self.config.home_dir();
+        let Ok(entries) = fs::read_dir(home) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("ReimsClipboard-") {
+                continue;
+            }
+            let path = entry.path();
+            if current_dir == Some(path.as_path()) {
+                continue;
+            }
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.file_type().is_dir() {
+                continue;
+            }
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}

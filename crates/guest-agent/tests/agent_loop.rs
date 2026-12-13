@@ -22,7 +22,7 @@ use reims_guest_agent::{
 };
 use reims_guest_bridge::{BridgeConfig, BridgeError, serve_on};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 /// Delegating pasteboard so a test keeps a handle to the fake after
 /// the agent takes ownership of the trait object.
@@ -247,8 +247,9 @@ async fn fixture_with_policy(policy: Option<ClipboardPolicy>) -> Fixture {
     let share = root.path().join("share");
     let state_dir = root.path().join("state");
     std::fs::create_dir_all(&state_dir).expect("state dir");
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("address");
+    let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+        .await
+        .expect("bind");
     let mut config = BridgeConfig::new(0, "secret", share);
     if let Some(policy) = policy {
         config = config.with_clipboard_policy(policy);
@@ -524,8 +525,9 @@ async fn proxy_read_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
 
 async fn spawn_proxy(real: SocketAddr, mode: ProxyMode, state_dir: PathBuf) -> Proxy {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
-    let address = listener.local_addr().expect("proxy address");
+    let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+        .await
+        .expect("proxy bind");
     let bytes_requests = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&bytes_requests);
     let upload_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));

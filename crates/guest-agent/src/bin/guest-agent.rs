@@ -11,6 +11,9 @@
 //!
 //! Hidden validation modes for the orchestrator's live-VM checks:
 //!
+//! * `--dns-proxy` — the host-DNS proxy daemon on 127.0.0.1:53
+//!   (see [`reims_guest_agent::dns_proxy`]; supervised by its own
+//!   LaunchDaemon, never by the clipboard agent).
 //! * `--probe-once` — one pasteboard probe as `key=value` lines:
 //!   backend, change count, every advertised type, file paths from
 //!   both the `NSFilenamesPboardType` and the NSURL source (plus the
@@ -26,6 +29,7 @@
 
 use std::path::PathBuf;
 
+use reims_guest_agent::dns_proxy::{DnsProxyConfig, run as run_dns_proxy_srv};
 use reims_guest_agent::{
     Agent, AgentConfig, Pasteboard, SAMPLE_PNG_1X1, has_png_signature, system_pasteboard,
 };
@@ -34,6 +38,7 @@ const USAGE: &str = "\
 guest-agent (Reims guest clipboard agent)
 
 USAGE:
+  guest-agent --dns-proxy    run the guest DNS proxy on 127.0.0.1:53 (root daemon)
   guest-agent --agent        run the agent tick loop (typed sync)
   guest-agent --probe-once   print one pasteboard probe (key=value lines)
   guest-agent --selftest     text/files/image write+read-back round-trips
@@ -69,6 +74,37 @@ fn run_agent() -> i32 {
         agent.run().await;
     });
     0
+}
+
+/// `--dns-proxy`: run the host-DNS proxy daemon until killed. A bad
+/// config (missing/malformed token, unreadable conf file) is a loud
+/// startup failure (exit 1) so the LaunchDaemon reports it instead
+/// of silently serving nothing.
+fn run_dns_proxy() -> i32 {
+    let config = match DnsProxyConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("guest-agent dns-proxy: {error}");
+            return 1;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("guest-agent dns-proxy: unable to start the runtime: {error}");
+            return 1;
+        }
+    };
+    match runtime.block_on(run_dns_proxy_srv(config)) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("guest-agent dns-proxy: {error}");
+            1
+        }
+    }
 }
 
 fn probe_once(pasteboard: &dyn Pasteboard) -> i32 {
@@ -208,6 +244,7 @@ fn main() {
             0
         }
         ["--agent"] => run_agent(),
+        ["--dns-proxy"] => run_dns_proxy(),
         ["--probe-once"] => probe_once(pasteboard.as_ref()),
         ["--selftest"] => selftest(pasteboard.as_ref()),
         _ => {

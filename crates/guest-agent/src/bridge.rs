@@ -770,6 +770,31 @@ impl BridgeClient {
         Err(last_error)
     }
 
+    /// Forwards one raw DNS wire query to the host bridge
+    /// (`POST /dns-query`, `application/dns-message` both ways) and
+    /// returns the raw wire answer: the DNS proxy's upstream leg
+    /// (see [`crate::dns_proxy`]). The exchange budget is the proxy's
+    /// 5 s upstream timeout (connect 2 s, total 5 s); any non-2xx —
+    /// 403 DNS off, 503 no resolver — surfaces as a status error the
+    /// proxy answers locally with SERVFAIL.
+    pub async fn post_dns_query(&self, query: &[u8]) -> Result<Vec<u8>, ExchangeError> {
+        let response = self
+            .request_timed(
+                "POST",
+                "/dns-query",
+                query,
+                &[
+                    ("Content-Type", "application/dns-message"),
+                    ("Accept", "application/dns-message"),
+                ],
+                FAST_CONNECT_TIMEOUT,
+                Duration::from_secs(5),
+            )
+            .await?;
+        response.ensure_success()?;
+        Ok(response.body)
+    }
+
     /// Posts one active-window report (`POST /active-window`): the
     /// frontmost identity object or one wingeom JSON window-list
     /// line, on the shell fast poster's classification
