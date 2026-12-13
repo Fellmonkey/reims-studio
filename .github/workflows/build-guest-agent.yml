@@ -85,6 +85,117 @@ jobs:
           cp target/x86_64-apple-darwin/release/guest-agent guest-agent
           file guest-agent
 
+      # Pin the Mach-O LC_UUID to a constant before signing (both the
+      # stable-certificate and ad-hoc branches below): NECP/LNP tracks
+      # the Local Network grant by the main executable's LC_UUID, which
+      # otherwise changes on every build. The pinned value is part of
+      # the grant identity. NEVER change — LNP grant identity.
+      - name: Pin guest-agent LC_UUID (LNP grant identity)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import struct
+          import sys
+          import uuid
+
+          BINARY = "guest-agent"
+          # NEVER change — LNP grant identity
+          PINNED_UUID = "342a820f-e6ea-4d10-9157-dadc85982f50"
+          LC_UUID = 0x1B
+          MH_MAGIC_64 = 0xFEEDFACF
+          HEADER_SIZE = 32
+
+          def fail(message):
+              print(f"::error::{message}", flush=True)
+              sys.exit(1)
+
+          try:
+              EXPECTED = uuid.UUID(PINNED_UUID).bytes
+          except ValueError as exc:
+              fail(f"Invalid pinned LC_UUID constant {PINNED_UUID!r}: {exc}")
+          if len(EXPECTED) != 16:
+              fail(f"Pinned LC_UUID constant {PINNED_UUID!r} is not 16 bytes.")
+
+          # The build step's `cp ... guest-agent` lands the Mach-O inside
+          # the repo's guest-agent/ directory (codesign signs the directory
+          # as a bundle), so the file to pin is one level down.
+          if os.path.isdir(BINARY):
+              BINARY = os.path.join(BINARY, "guest-agent")
+          if not os.path.isfile(BINARY):
+              fail(f"Pinned binary not found at {BINARY!r}.")
+          print(f"Pinning LC_UUID in {BINARY}", flush=True)
+
+          def find_uuid_offsets(data):
+              if len(data) < HEADER_SIZE:
+                  fail(f"{BINARY} is too small ({len(data)} bytes) to be a Mach-O 64-bit binary.")
+              magic = struct.unpack_from("<I", data, 0)[0]
+              if magic != MH_MAGIC_64:
+                  fail(
+                      f"{BINARY} is not a little-endian Mach-O 64-bit binary "
+                      f"(magic 0x{magic:08x}, expected 0x{MH_MAGIC_64:08x} / MH_MAGIC_64)."
+                  )
+              ncmds, sizeofcmds = struct.unpack_from("<II", data, 16)
+              commands_end = HEADER_SIZE + sizeofcmds
+              if commands_end > len(data):
+                  fail(
+                      f"{BINARY} load commands end at offset {commands_end}, "
+                      f"beyond end of file ({len(data)} bytes)."
+                  )
+              offsets = []
+              offset = HEADER_SIZE
+              for i in range(ncmds):
+                  if offset + 8 > commands_end:
+                      fail(f"Load command {i} at offset {offset} overruns sizeofcmds ({sizeofcmds} bytes).")
+                  cmd, cmdsize = struct.unpack_from("<II", data, offset)
+                  if cmdsize < 8:
+                      fail(f"Load command {i} at offset {offset} has invalid cmdsize {cmdsize}.")
+                  if offset + cmdsize > commands_end:
+                      fail(f"Load command {i} at offset {offset} with cmdsize {cmdsize} overruns sizeofcmds ({sizeofcmds} bytes).")
+                  if cmd == LC_UUID:
+                      if cmdsize != 24:
+                          fail(f"LC_UUID at offset {offset} has cmdsize {cmdsize}, expected 24.")
+                      offsets.append(offset + 8)
+                  offset += cmdsize
+              return offsets
+
+          try:
+              with open(BINARY, "rb") as f:
+                  data = bytearray(f.read())
+          except OSError as exc:
+              fail(f"Cannot read {BINARY}: {exc}")
+
+          offsets = find_uuid_offsets(data)
+          if len(offsets) == 0:
+              fail(f"LC_UUID load command not found in {BINARY}; refusing to sign an unpinned binary.")
+          if len(offsets) > 1:
+              fail(f"Found {len(offsets)} LC_UUID load commands in {BINARY}, expected exactly one.")
+          uuid_offset = offsets[0]
+          data[uuid_offset:uuid_offset + 16] = EXPECTED
+          try:
+              with open(BINARY, "wb") as f:
+                  f.write(data)
+          except OSError as exc:
+              fail(f"Cannot write pinned {BINARY}: {exc}")
+
+          try:
+              with open(BINARY, "rb") as f:
+                  reread = f.read()
+          except OSError as exc:
+              fail(f"Cannot re-read pinned {BINARY}: {exc}")
+          reread_offsets = find_uuid_offsets(reread)
+          if len(reread_offsets) != 1 or reread_offsets[0] != uuid_offset:
+              fail(f"LC_UUID location changed after pinning {BINARY}: before offset {uuid_offset}, after offsets {reread_offsets}.")
+          actual = reread[uuid_offset:uuid_offset + 16]
+          if actual != EXPECTED:
+              fail(
+                  f"LC_UUID pin verification failed for {BINARY}: "
+                  f"got {uuid.UUID(bytes=actual)}, expected {PINNED_UUID}."
+              )
+          print(f"Pinned LC_UUID of {BINARY} to {PINNED_UUID} at offset {uuid_offset} (NEVER change — LNP grant identity).")
+          PY
+
       # Stable signing: sign with the self-signed "Reims Studio Code
       # Signing" certificate (repository secrets below) and a fixed
       # identifier, so the Designated Requirement stays stable across
