@@ -819,6 +819,32 @@ class MakeManifestCliTests(TempDirTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("min_launcher_version", result.stderr)
 
+    def test_capabilities_are_deduplicated_sorted_and_optional(self) -> None:
+        # The workflow unions channel contributions (vm-suspend from the
+        # snapshot forks, host-drop from every bundle) into repeated
+        # --capability flags; the manifest carries the sorted set, and
+        # no flag at all keeps the pre-capability shape byte-for-byte.
+        bundle = self._bundle()
+        output = self.tmp / "manifest.json"
+        result = run_script(
+            "make_manifest.py",
+            *self._manifest_args(
+                bundle,
+                output,
+                "--capability", "vm-suspend",
+                "--capability", "host-drop",
+                "--capability", "vm-suspend",
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["capabilities"], ["host-drop", "vm-suspend"])
+
+        result = run_script("make_manifest.py", *self._manifest_args(bundle, output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(output.read_text(encoding="utf-8"))
+        self.assertNotIn("capabilities", manifest)
+
     def test_manifest_allows_missing_video_prop(self) -> None:
         # Newer engines have no video-disable property; the manifest must
         # serialize it as null and still validate against the Rust contract.

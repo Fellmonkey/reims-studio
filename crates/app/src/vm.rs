@@ -272,8 +272,10 @@ fn engine_has_capability(root: &Path, engine_id: &str, capability: &str) -> bool
 
 /// Whether an engine bundle advertises live migration in its manifest.
 ///
-/// Current engine builds block migration in the graphics device; only builds
-/// carrying the `vm-suspend` capability can save and restore guest state.
+/// Master/development fork builds carry `vm-suspend` (device-snapshot
+/// QEMU plus gated capture-replay); patched steelbrain builds do not,
+/// because their graphics device blocks migration. Exactness is decided
+/// by the engine's capture-replay probe at VM start.
 pub(crate) fn engine_supports_suspend(root: &Path, engine_id: &str) -> bool {
     engine_has_capability(root, engine_id, "vm-suspend")
 }
@@ -403,6 +405,14 @@ pub(crate) fn stop_failed_incoming(
 pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
     let client = CtlClient::at(&job.root, &job.engine_id);
     let dir = crate::actions::ctl::ctl_vm_dir(&job.root, &job.name);
+    let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, &job.name);
+    // An interrupted suspend can have completed its migration without
+    // sealing (live source in postmigrate, tmp snapshot, pending marker
+    // kept): reconcile that first — seal + quit the source, or surface
+    // the honest failed/unknown/missing outcome — instead of letting
+    // the validation below dead-end as "no suspend snapshot found"
+    // next to the live postmigrate QEMU.
+    suspend::reconcile_completed_suspend(&socket, &dir, &job.expected)?;
     let (state, media) = suspend::validate_suspend(&dir, &job.expected)?;
     let mut original_args = read_extra_args(&dir.join("vm.toml"));
     // A registration that lost its `-L` firmware path (an earlier resume
@@ -452,7 +462,6 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let start_result = client.start(&job.name, set_legacy_aspect_lock_env);
     let restore_result = client.set_extra_args(&job.name, &original_args);
-    let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, &job.name);
     let tr = crate::i18n::Translator::new(job.locale);
     // A failed cleanup never replaces the primary resume error; when both
     // the QMP quit and the `reims-ctl stop` fallback fail, its detail is

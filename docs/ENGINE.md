@@ -25,13 +25,54 @@ set the variable to move a pin without editing the workflow.
 
 The master and development channels depart from the steelbrain pins in
 exactly one way: they build the Fellmonkey device-snapshot forks (library
-snapshot API plus the QEMU VMState/WHPX suspend support) and advertise
-the `vm-suspend` manifest capability, so suspend ships in the default
-channel while the upstream PRs are in review
-(steelbrain/reims-vgpu#230, steelbrain/reims-vgpu#236,
-steelbrain/qemu-reims-vgpu#30; steelbrain/metal2vulkan#32/#33 merged).
-Patched keeps the pins above. When the upstream PRs land, drop the
-fork-pointing steps and restore the steelbrain pins as the defaults.
+snapshot API plus the QEMU VMState/WHPX suspend support; currently the
+Fellmonkey `reims-vgpu` fork — upstream master plus the gated
+capture-replay metal2vulkan pin and rt capture restore — with the merged
+steelbrain QEMU) so suspend ships in the default channel while the
+upstream PRs are in review (steelbrain/reims-vgpu#230,
+steelbrain/reims-vgpu#236, steelbrain/qemu-reims-vgpu#30;
+steelbrain/metal2vulkan#32/#33 merged). Patched keeps the pins above.
+When the gated capture surface lands upstream, drop the fork-pointing
+steps and restore the steelbrain pins as the defaults.
+
+Manifest `capabilities` by channel and target (the launcher reads the
+installed bundle's `manifest.json`; the published index does not carry
+this list):
+
+| Channel | `win64` | `linux64` |
+|---|---|---|
+| `master` | `host-drop`, `vm-suspend` | `host-drop`, `vm-suspend` |
+| `development` | `host-drop`, `vm-suspend` | `host-drop`, `vm-suspend` |
+| `patched` | `host-drop` | `host-drop` |
+
+- `host-drop` is the drop-report handler in the engine window: at start a
+  capable bundle receives `REIMS_HOST_DROP_URL`/`REIMS_HOST_DROP_TOKEN`
+  and POSTs files dropped onto its window to the launcher bridge. Every
+  build on both platforms ships that handler, so every channel advertises
+  it.
+- `vm-suspend` is advertised only where the device-snapshot support
+  actually ships — the master/development fork builds above (QEMU
+  VMState/WHPX suspend plus gated capture-replay). The `patched` channel
+  keeps the steelbrain pins, whose graphics device blocks migration, so
+  it advertises no `vm-suspend` and suspend stays unavailable there.
+- Advertising `vm-suspend` declares that support; it does not decide
+  exactness on a given GPU/host. At VM start the engine runs its own
+  empirical capture-replay probe (five guarded copies) and keeps
+  capture-replay only where it copies exactly. The launcher's Doctor
+  `vm-suspend` finding reports only the probe's preconditions (capability
+  advertised, GPU probed, no `METAL2VULKAN_CAPTURE_REPLAY` override); the
+  probe at start is what decides.
+
+Plumbing: for master/development, `point-snapshot-forks` writes
+`ENGINE_CAPABILITIES=vm-suspend` to `$GITHUB_ENV`; each manifest step in
+`build-engines.yml` then unions `host-drop` onto it
+(`${ENGINE_CAPABILITIES:+$ENGINE_CAPABILITIES }host-drop`), and
+`generate-manifest.sh` splits the result into repeated `--capability`
+flags for `make_manifest.py`, which deduplicates and sorts. On `patched`
+the variable is unset, so the union is `host-drop` alone. A manifest step
+must never set `ENGINE_CAPABILITIES` in its own `env:` — a step env entry
+shadows `$GITHUB_ENV` and silently dropped `vm-suspend` from every
+master/development manifest, leaving `host-drop` as the only capability.
 
 Always prefer a 40-character SHA. A branch name is accepted, but the workflow
 then stores the resolved SHA in `build-state.json` for the next changelog range.
@@ -236,6 +277,7 @@ export GITHUB_OUTPUT="$(mktemp)"
 export VIDEO_PROP=video-disable        # optional, from collect-bundle's output
 export BINARY_SUFFIX=""                # ".exe" on Windows, empty on Linux
 export QEMU_REF_WINDOWS=<sha>
+export ENGINE_CAPABILITIES="host-drop" # add vm-suspend only for a snapshot-fork checkout (master/development in CI)
 
 bash scripts/ci/clone-upstream.sh
 # install the distro packages listed in .github/workflows/build-engines.yml

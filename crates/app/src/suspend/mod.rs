@@ -22,7 +22,14 @@
 //! `query-migrate` (completed → seal and quit, failed → resume the guest,
 //! still unknown → leave the VM paused and say so) instead of guessing with
 //! `cont` or `quit`. A marker left by an interrupted attempt is reconciled
-//! the same way at the next suspend.
+//! the same way at the next suspend. Outcome polling rides out read
+//! timeouts and dropped connections by dropping the (desynced) connection
+//! and reconnecting within a bounded budget, and reads `query-status` as
+//! a second proof: a VM in `postmigrate` completed its migration even
+//! when every `query-migrate` reply was lost to a timeout. The same
+//! reconciliation runs before a resume, so a completed-but-unsealed
+//! migration is sealed (snapshot file + postmigrate → suspended) instead
+//! of dead-ending as "no suspend snapshot found" next to a live source.
 
 mod format;
 mod media;
@@ -41,10 +48,13 @@ pub(crate) use media::attached_files;
 use media::{media_path_is_absolute, parse_attached_files};
 #[cfg(test)]
 use migrate::{
-    ContOutcome, MigrateStatus, MigrationFailureAction, cont_outcome, friendly_migration_error,
-    migrate_permille, migration_failure_action,
+    ContOutcome, MigrateStatus, MigrationFailureAction, MigrationOutcome,
+    classify_migration_outcome, cont_outcome, friendly_migration_error, migrate_permille,
+    migration_failure_action,
 };
-pub(crate) use migrate::{quit_vm, resume_from_file, suspend_to_file};
+pub(crate) use migrate::{
+    discard_suspend_state, quit_vm, reconcile_completed_suspend, resume_from_file, suspend_to_file,
+};
 
 /// File name of the mapped-ram migration snapshot inside the VM directory.
 pub(crate) const STATE_FILE: &str = "suspend.vmstate";
@@ -123,8 +133,10 @@ struct PendingSuspend {
 mod tests {
     use crate::fsutil::sibling_path;
     use crate::suspend::META_FILE;
+    use crate::suspend::MigrationOutcome;
     use crate::suspend::STATE_FILE;
     use crate::suspend::SuspendExpectation;
+    use crate::suspend::classify_migration_outcome;
     use crate::suspend::clear_pending;
     use crate::suspend::cont_outcome;
     use crate::suspend::format_unix_label;
@@ -137,6 +149,7 @@ mod tests {
     use crate::suspend::parse_attached_files;
     use crate::suspend::read_pending;
     use crate::suspend::read_suspend_info;
+    use crate::suspend::reconcile_completed_suspend;
     use crate::suspend::remove_suspend_state;
     use crate::suspend::seal_suspend;
     use crate::suspend::state_path;
@@ -605,6 +618,334 @@ mod tests {
     }
 
     #[test]
+    fn query_migrate_read_drop_then_postmigrate_still_seals() {
+        // The live incident, replayed: the migration completes on the
+        // first connection but the `query-migrate` read drops (the read
+        // timeout/os-error-10060 shape) instead of delivering `completed`.
+        // The wait poll must drop the desynced connection, reconnect, and
+        // recognise `postmigrate` on the new one — not fail the suspend
+        // with the outcome unknown.
+        let _session_lock = crate::qmp::lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let expected = expectation(dir);
+        let disk = dir.join("disk.qcow2");
+        std::fs::write(&disk, b"disk").expect("disk");
+        let socket = dir.join("qmp.sock");
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("qmp listener");
+        let server_disk = disk.clone();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for connection in 0..2 {
+                let (stream, _) = listener.accept().expect("accept");
+                let disk = server_disk.clone();
+                requests.extend(crate::qmp::serve_fake_qmp(stream, move |request, _captured| {
+                    let command = request["execute"].as_str().expect("command name");
+                    match command {
+                        "query-block" => crate::qmp::FakeAction::Reply(serde_json::json!({
+                            "return": [{"device": "disk", "inserted": {"image": {"filename": disk.to_string_lossy()}}}]
+                        })),
+                        "query-status" => {
+                            if connection == 1 {
+                                crate::qmp::FakeAction::Reply(serde_json::json!({
+                                    "return": {"status": "postmigrate", "running": false}
+                                }))
+                            } else {
+                                crate::qmp::FakeAction::AutoReply
+                            }
+                        }
+                        "query-migrate" => {
+                            if connection == 0 {
+                                crate::qmp::FakeAction::DropWithoutReply
+                            } else {
+                                crate::qmp::FakeAction::Reply(serde_json::json!({
+                                    "return": {"status": "active", "ram": {"total": 1000, "remaining": 0}}
+                                }))
+                            }
+                        }
+                        "migrate" => {
+                            let filename = request["arguments"]["channels"][0]["addr"]["filename"]
+                                .as_str()
+                                .expect("channel filename");
+                            std::fs::write(filename, b"vmstate").expect("write state");
+                            crate::qmp::FakeAction::Reply(serde_json::json!({"return": {}}))
+                        }
+                        "quit" => crate::qmp::FakeAction::ReplyThenClose(
+                            serde_json::json!({"return": {}}),
+                        ),
+                        _ => crate::qmp::FakeAction::Reply(serde_json::json!({"return": {}})),
+                    }
+                }));
+            }
+            requests
+        });
+        let progress = std::sync::atomic::AtomicU64::new(0);
+        let info = suspend_to_file(&socket, dir, &expected, &progress).expect("suspend");
+        let requests = server.join().expect("server thread");
+        let executed = executed_names(&requests);
+        assert_eq!(info.vmstate_size, 7);
+        assert!(has_suspend_state(dir));
+        assert!(read_pending(dir).expect("readable").is_none());
+        assert_eq!(
+            executed.as_slice(),
+            [
+                "qmp_capabilities",
+                "query-block",
+                "stop",
+                "query-status",
+                "migrate-set-capabilities",
+                "migrate-set-parameters",
+                "migrate-set-parameters",
+                "migrate",
+                "query-migrate",
+                "qmp_capabilities",
+                "query-migrate",
+                "query-status",
+                "quit",
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_reconcile_after_dropped_poll_seals_the_pending_snapshot() {
+        // Suspend was interrupted after dispatch: pending marker and tmp
+        // snapshot on disk, first poll read drops, second connection
+        // reports postmigrate. Resume reconciliation must seal + quit
+        // instead of answering "no suspend snapshot found".
+        let _session_lock = crate::qmp::lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let expected = expectation(dir);
+        let disk = dir.join("disk.qcow2");
+        std::fs::write(&disk, b"disk").expect("disk");
+        let media = vec![disk.to_string_lossy().replace('\\', "/")];
+        std::fs::write(sibling_path(&state_path(dir), "tmp"), b"vmstate").expect("tmp state");
+        write_pending(dir, &media).expect("write pending");
+        let socket = dir.join("qmp.sock");
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("qmp listener");
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for connection in 0..2 {
+                let (stream, _) = listener.accept().expect("accept");
+                requests.extend(crate::qmp::serve_fake_qmp(stream, move |request, _captured| {
+                    let command = request["execute"].as_str().expect("command name");
+                    match command {
+                        "query-migrate" => {
+                            if connection == 0 {
+                                crate::qmp::FakeAction::DropWithoutReply
+                            } else {
+                                crate::qmp::FakeAction::Reply(serde_json::json!({
+                                    "return": {"status": "active", "ram": {"total": 1000, "remaining": 0}}
+                                }))
+                            }
+                        }
+                        "query-status" => crate::qmp::FakeAction::Reply(serde_json::json!({
+                            "return": {"status": "postmigrate", "running": false}
+                        })),
+                        "quit" => crate::qmp::FakeAction::ReplyThenClose(
+                            serde_json::json!({"return": {}}),
+                        ),
+                        _ => crate::qmp::FakeAction::Reply(serde_json::json!({"return": {}})),
+                    }
+                }));
+            }
+            requests
+        });
+        let info = reconcile_completed_suspend(&socket, dir, &expected)
+            .expect("reconcile")
+            .expect("sealed during reconcile");
+        let requests = server.join().expect("server thread");
+        assert_eq!(info.vmstate_size, 7);
+        assert_eq!(info.media, media);
+        assert!(has_suspend_state(dir));
+        assert!(read_pending(dir).expect("readable").is_none());
+        assert_eq!(
+            executed_names(&requests).as_slice(),
+            [
+                "qmp_capabilities",
+                "query-migrate",
+                "qmp_capabilities",
+                "query-migrate",
+                "query-status",
+                "quit",
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_reconcile_postmigrate_without_marker_seals_from_live_media() {
+        // No pending marker survived, but the tmp snapshot is on disk and
+        // the source sits in postmigrate: the media list comes from the
+        // live QEMU's `query-block`, then sealing proceeds normally.
+        let _session_lock = crate::qmp::lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let expected = expectation(dir);
+        let disk = dir.join("disk.qcow2");
+        std::fs::write(&disk, b"disk").expect("disk");
+        std::fs::write(sibling_path(&state_path(dir), "tmp"), b"vmstate").expect("tmp state");
+        let socket = dir.join("qmp.sock");
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("qmp listener");
+        let server_disk = disk.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            crate::qmp::serve_fake_qmp(stream, move |request, _captured| {
+                let command = request["execute"].as_str().expect("command name");
+                match command {
+                    "query-migrate" => crate::qmp::FakeAction::Reply(serde_json::json!({
+                        "return": {"status": "active", "ram": {"total": 1000, "remaining": 0}}
+                    })),
+                    "query-status" => crate::qmp::FakeAction::Reply(serde_json::json!({
+                        "return": {"status": "postmigrate", "running": false}
+                    })),
+                    "query-block" => crate::qmp::FakeAction::Reply(serde_json::json!({
+                        "return": [{"device": "disk", "inserted": {"image": {"filename": server_disk.to_string_lossy()}}}]
+                    })),
+                    "quit" => {
+                        crate::qmp::FakeAction::ReplyThenClose(serde_json::json!({"return": {}}))
+                    }
+                    _ => crate::qmp::FakeAction::Reply(serde_json::json!({"return": {}})),
+                }
+            })
+        });
+        let info = reconcile_completed_suspend(&socket, dir, &expected)
+            .expect("reconcile")
+            .expect("sealed during reconcile");
+        let requests = server.join().expect("server thread");
+        assert_eq!(info.media, [disk.to_string_lossy().replace('\\', "/")]);
+        assert!(has_suspend_state(dir));
+        assert_eq!(
+            executed_names(&requests).as_slice(),
+            [
+                "qmp_capabilities",
+                "query-migrate",
+                "query-status",
+                "query-block",
+                "quit",
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_reconcile_completed_without_snapshot_file_quits_and_reports_missing() {
+        let _session_lock = crate::qmp::lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let expected = expectation(dir);
+        let disk = dir.join("disk.qcow2");
+        std::fs::write(&disk, b"disk").expect("disk");
+        write_pending(dir, &[disk.to_string_lossy().replace('\\', "/")]).expect("write pending");
+        let socket = dir.join("qmp.sock");
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("qmp listener");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            crate::qmp::serve_fake_qmp(stream, move |request, _captured| {
+                let command = request["execute"].as_str().expect("command name");
+                match command {
+                    "query-migrate" => crate::qmp::FakeAction::Reply(serde_json::json!({
+                        "return": {"status": "completed", "ram": {"total": 1000, "remaining": 0}}
+                    })),
+                    "quit" => {
+                        crate::qmp::FakeAction::ReplyThenClose(serde_json::json!({"return": {}}))
+                    }
+                    _ => crate::qmp::FakeAction::Reply(serde_json::json!({"return": {}})),
+                }
+            })
+        });
+        let error = reconcile_completed_suspend(&socket, dir, &expected)
+            .expect_err("a missing snapshot must surface");
+        let requests = server.join().expect("server thread");
+        assert!(error.contains("snapshot file is missing"), "{error}");
+        assert!(read_pending(dir).expect("readable").is_none());
+        assert_eq!(
+            executed_names(&requests).as_slice(),
+            ["qmp_capabilities", "query-migrate", "quit"]
+        );
+    }
+
+    #[test]
+    fn resume_reconcile_with_dead_qemu_leaves_a_sealed_pair_alone() {
+        // The normal resume shape: sealed pair, no live QEMU. The probe
+        // must conclude "nothing to reconcile" without touching the pair.
+        let _session_lock = crate::qmp::lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let expected = expectation(dir);
+        let socket = dir.join("no-such-qmp.sock");
+        assert!(
+            reconcile_completed_suspend(&socket, dir, &expected)
+                .expect("reconcile")
+                .is_none()
+        );
+        let tmp_state = sibling_path(&state_path(dir), "tmp");
+        std::fs::write(&tmp_state, b"vmstate-bytes").expect("state tmp");
+        seal_suspend(dir, &tmp_state, &["C:/vm/disk.qcow2".to_owned()], &expected).expect("seal");
+        assert!(
+            reconcile_completed_suspend(&socket, dir, &expected)
+                .expect("reconcile")
+                .is_none()
+        );
+        assert!(validate_suspend(dir, &expected).is_ok());
+        // A stale pending marker beside the sealed pair (killed between
+        // publishing metadata and clearing the journal) must not block
+        // the resume either: with no live QEMU to poll, reconciliation
+        // falls through to validation of the pair.
+        write_pending(dir, &["C:/vm/disk.qcow2".to_owned()]).expect("write pending");
+        assert!(
+            reconcile_completed_suspend(&socket, dir, &expected)
+                .expect("reconcile")
+                .is_none()
+        );
+        assert!(validate_suspend(dir, &expected).is_ok());
+    }
+
+    #[test]
+    fn reconcile_pending_seals_from_the_published_state_when_the_tmp_is_gone() {
+        // A first seal renamed the tmp state into place and died before
+        // publishing metadata: the published file (not the missing tmp)
+        // is the snapshot to seal on the next suspend.
+        let _session_lock = crate::qmp::lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let expected = expectation(dir);
+        let disk = dir.join("disk.qcow2");
+        std::fs::write(&disk, b"disk").expect("disk");
+        std::fs::write(state_path(dir), b"already-published").expect("published state");
+        write_pending(dir, &[disk.to_string_lossy().replace('\\', "/")]).expect("write pending");
+        let socket = dir.join("qmp.sock");
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("qmp listener");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            crate::qmp::serve_fake_qmp(stream, move |request, _captured| {
+                let command = request["execute"].as_str().expect("command name");
+                match command {
+                    "query-migrate" => crate::qmp::FakeAction::Reply(serde_json::json!({
+                        "return": {"status": "completed", "ram": {"total": 1000, "remaining": 0}}
+                    })),
+                    "quit" => {
+                        crate::qmp::FakeAction::ReplyThenClose(serde_json::json!({"return": {}}))
+                    }
+                    _ => crate::qmp::FakeAction::Reply(serde_json::json!({"return": {}})),
+                }
+            })
+        });
+        let progress = std::sync::atomic::AtomicU64::new(0);
+        let info = suspend_to_file(&socket, dir, &expected, &progress).expect("suspend");
+        let requests = server.join().expect("server thread");
+        assert_eq!(info.vmstate_size, 17);
+        assert_eq!(
+            std::fs::read(state_path(dir)).expect("state intact"),
+            b"already-published"
+        );
+        assert!(has_suspend_state(dir));
+        assert!(read_pending(dir).expect("readable").is_none());
+        assert_eq!(
+            executed_names(&requests).as_slice(),
+            ["qmp_capabilities", "query-migrate", "quit"]
+        );
+    }
+
+    #[test]
     fn removing_suspend_state_clears_the_pair() {
         let directory = tempfile::tempdir().expect("temp dir");
         let dir = directory.path();
@@ -638,6 +979,139 @@ mod tests {
             );
         }
         assert_eq!(migration_failure_action(None), LeavePaused);
+    }
+
+    #[test]
+    fn migration_outcome_completed_from_migrate_status() {
+        use crate::suspend::MigrateStatus;
+        assert_eq!(
+            classify_migration_outcome(Some(MigrateStatus::Completed), Some("paused"), true),
+            MigrationOutcome::Completed
+        );
+        assert_eq!(
+            classify_migration_outcome(Some(MigrateStatus::Completed), Some("postmigrate"), true),
+            MigrationOutcome::Completed
+        );
+    }
+
+    #[test]
+    fn migration_outcome_failed_from_migrate_status() {
+        use crate::suspend::MigrateStatus;
+        for status in ["failed", "cancelled", "canceled", "blocked"] {
+            assert_eq!(
+                classify_migration_outcome(
+                    Some(MigrateStatus::from_label(status)),
+                    Some("paused"),
+                    true
+                ),
+                MigrationOutcome::Failed,
+                "{status}"
+            );
+        }
+        // `none` is its own outcome: the wait poll rides through it, a
+        // reconcile poll maps it to Failed (see poll_migration_outcome).
+        assert_eq!(
+            classify_migration_outcome(
+                Some(MigrateStatus::from_label("none")),
+                Some("paused"),
+                true
+            ),
+            MigrationOutcome::NoMigration
+        );
+    }
+
+    #[test]
+    fn timeout_then_postmigrate_reconciles_as_completed() {
+        use crate::suspend::MigrateStatus;
+        // The live incident: the migration completed (QEMU in
+        // postmigrate) but the `query-migrate` read timed out, so the
+        // migrate evidence is unreadable (`None`). Postmigrate alone
+        // must still classify as completed when the file is on disk.
+        assert_eq!(
+            classify_migration_outcome(None, Some("postmigrate"), true),
+            MigrationOutcome::Completed
+        );
+        // Same proof when the migrate read succeeded but only reports a
+        // still-active/unknown label from before the switchover.
+        for status in [MigrateStatus::Active, MigrateStatus::Unknown] {
+            assert_eq!(
+                classify_migration_outcome(Some(status), Some("postmigrate"), true),
+                MigrationOutcome::Completed,
+                "{status:?}"
+            );
+        }
+        assert_eq!(
+            classify_migration_outcome(
+                Some(MigrateStatus::from_label("none")),
+                Some("postmigrate"),
+                true
+            ),
+            MigrationOutcome::Completed
+        );
+    }
+
+    #[test]
+    fn migration_outcome_still_running_and_unknown() {
+        use crate::suspend::MigrateStatus;
+        for status in ["setup", "active", "pre-switchover", "device"] {
+            assert_eq!(
+                classify_migration_outcome(
+                    Some(MigrateStatus::from_label(status)),
+                    Some("paused"),
+                    true
+                ),
+                MigrationOutcome::StillRunning,
+                "{status}"
+            );
+        }
+        // Unreadable migrate state without postmigrate proof, and
+        // unknown labels, stay unknown — never guessed either way.
+        assert_eq!(
+            classify_migration_outcome(None, None, true),
+            MigrationOutcome::Unknown
+        );
+        assert_eq!(
+            classify_migration_outcome(None, Some("running"), true),
+            MigrationOutcome::Unknown
+        );
+        assert_eq!(
+            classify_migration_outcome(None, Some("paused"), true),
+            MigrationOutcome::Unknown
+        );
+        assert_eq!(
+            classify_migration_outcome(Some(MigrateStatus::Unknown), Some("paused"), true),
+            MigrationOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn migration_outcome_completed_without_snapshot_file_is_missing() {
+        use crate::suspend::MigrateStatus;
+        assert_eq!(
+            classify_migration_outcome(Some(MigrateStatus::Completed), Some("postmigrate"), false),
+            MigrationOutcome::CompletedMissingSnapshot
+        );
+        // Even the timeout-then-postmigrate proof must not be sealed
+        // when the file it would seal does not exist.
+        assert_eq!(
+            classify_migration_outcome(None, Some("postmigrate"), false),
+            MigrationOutcome::CompletedMissingSnapshot
+        );
+        assert_eq!(
+            classify_migration_outcome(Some(MigrateStatus::Active), Some("postmigrate"), false),
+            MigrationOutcome::CompletedMissingSnapshot
+        );
+    }
+
+    #[test]
+    fn removing_suspend_state_also_clears_the_pending_marker() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        write_pending(dir, &[String::from("disk.qcow2")]).expect("write pending");
+        std::fs::write(sibling_path(&state_path(dir), "tmp"), b"vmstate").expect("tmp state");
+        remove_suspend_state(dir).expect("remove");
+        assert!(read_pending(dir).expect("readable").is_none());
+        assert!(!sibling_path(&state_path(dir), "tmp").exists());
     }
 
     #[test]

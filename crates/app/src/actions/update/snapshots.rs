@@ -228,7 +228,8 @@ pub(super) fn on_discard_suspend(studio: &mut Studio) -> Task<Message> {
         return Task::none();
     }
     let dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
-    match crate::suspend::remove_suspend_state(&dir) {
+    let socket = vm_qmp_socket(studio);
+    match crate::suspend::discard_suspend_state(&socket, &dir) {
         Ok(()) => {
             studio.suspend.info = None;
             studio.vm.launch_error = None;

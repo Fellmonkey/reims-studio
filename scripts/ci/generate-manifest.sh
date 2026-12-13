@@ -51,8 +51,10 @@ fi
 if [ -n "${VA_DRIVER:-}" ]; then
   args+=(--va-driver-name "$VA_DRIVER" --va-drivers-relpath vaapi)
 fi
-# Space-separated advertised capabilities (for example "vm-suspend"); empty
-# keeps the manifest byte-identical to builds that advertise nothing.
+# Space-separated advertised capabilities (for example "host-drop
+# vm-suspend"); the workflow unions channel contributions into this one
+# variable. Empty keeps the manifest byte-identical to builds that
+# advertise nothing. make_manifest.py deduplicates and sorts the list.
 for capability in ${ENGINE_CAPABILITIES:-}; do
   args+=(--capability "$capability")
 done

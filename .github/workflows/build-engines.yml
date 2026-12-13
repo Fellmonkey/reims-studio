@@ -353,6 +353,13 @@ jobs:
             & $mt -nologo -manifest scripts/app.manifest "-outputresource:$($exe.FullName);#1"
           }
 
+      # Capabilities are a UNION, never a replacement. ENGINE_CAPABILITIES
+      # arrives via $GITHUB_ENV from point-snapshot-forks (vm-suspend on
+      # master/development, unset on patched) and this step adds host-drop,
+      # the drop-report handler in the engine window every Windows bundle
+      # ships. Do NOT set ENGINE_CAPABILITIES in this step's env: a step
+      # env entry shadows $GITHUB_ENV and silently dropped vm-suspend
+      # from every master/development manifest (host-drop alone survived).
       - name: Generate manifest.json
         shell: msys2 {0}
         env:
@@ -361,8 +368,9 @@ jobs:
           ENGINE_PREFIX: win64
           VIDEO_PROP: ${{ steps.collect.outputs.video_prop }}
           VA_DRIVER: ${{ steps.collect.outputs.va_driver }}
-          ENGINE_CAPABILITIES: host-drop
-        run: bash scripts/ci/generate-manifest.sh
+        run: |
+          export ENGINE_CAPABILITIES="${ENGINE_CAPABILITIES:+$ENGINE_CAPABILITIES }host-drop"
+          bash scripts/ci/generate-manifest.sh
 
       - name: Pack the archive
         shell: msys2 {0}
@@ -489,13 +497,18 @@ jobs:
           TARGET: x86_64-unknown-linux-gnu
         run: bash scripts/ci/build-layer.sh
 
+      # Same capability union as the Windows leg (see the comment there):
+      # $GITHUB_ENV contributes vm-suspend on master/development (unset on
+      # patched), this step adds host-drop, and ENGINE_CAPABILITIES must
+      # never be set in the step env or it shadows $GITHUB_ENV.
       - name: Generate manifest.json
         env:
           OS_NAME: linux
           ENGINE_PREFIX: linux64
           VIDEO_PROP: ${{ steps.collect.outputs.video_prop }}
-          ENGINE_CAPABILITIES: host-drop
-        run: bash scripts/ci/generate-manifest.sh
+        run: |
+          export ENGINE_CAPABILITIES="${ENGINE_CAPABILITIES:+$ENGINE_CAPABILITIES }host-drop"
+          bash scripts/ci/generate-manifest.sh
 
       - name: Pack the archive
         env:

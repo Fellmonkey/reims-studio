@@ -62,6 +62,17 @@ pub(super) fn non_empty(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
+/// Whether a migration snapshot file exists at all — the staged
+/// `suspend.vmstate.tmp` a migration streams into, or the published
+/// `suspend.vmstate` sealing renamed it to — regardless of whether the
+/// metadata half of the pair was published yet. Outcome classification
+/// needs this separately from [`has_suspend_state`]: a completed
+/// migration whose sealing was interrupted has the file but no pair.
+pub(super) fn snapshot_file_present(dir: &Path) -> bool {
+    let state = state_path(dir);
+    non_empty(&state) || non_empty(&sibling_path(&state, "tmp"))
+}
+
 /// Returns the usable `(state, metadata)` pair of a directory, including a
 /// staged pair whose publication was interrupted after the state was synced.
 pub(crate) fn suspend_files(dir: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -99,7 +110,10 @@ pub(crate) fn read_suspend_info(dir: &Path) -> Option<SuspendInfo> {
     Some(info)
 }
 
-/// Deletes the snapshot, its metadata and any staged leftovers of `dir`.
+/// Deletes the snapshot, its metadata, any staged leftovers and the
+/// pending marker of `dir`: discarding is the deliberate abandonment of
+/// every suspend trace, journal included, so a later suspend starts
+/// clean instead of reconciling against a discarded attempt.
 ///
 /// # Errors
 ///
@@ -107,12 +121,15 @@ pub(crate) fn read_suspend_info(dir: &Path) -> Option<SuspendInfo> {
 pub(crate) fn remove_suspend_state(dir: &Path) -> Result<(), String> {
     let state = state_path(dir);
     let meta = meta_path(dir);
+    let pending = pending_path(dir);
     let mut first_error: Option<String> = None;
     for path in [
         meta.clone(),
         sibling_path(&meta, "tmp"),
         state.clone(),
         sibling_path(&state, "tmp"),
+        pending.clone(),
+        sibling_path(&pending, "tmp"),
     ] {
         match std::fs::remove_file(&path) {
             Ok(()) => {}

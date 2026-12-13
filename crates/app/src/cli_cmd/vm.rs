@@ -439,7 +439,10 @@ pub(super) fn vm_resume_outcome(root: &Path) -> CmdOutcome {
 
 pub(super) fn vm_discard_suspend_outcome(root: &Path) -> CmdOutcome {
     let dir = crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM);
-    match crate::suspend::remove_suspend_state(&dir) {
+    let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, reims_engine_mgr::DEFAULT_VM);
+    // Live-aware: a postmigrate source is quit first, a still-running
+    // migration refuses the discard until it settles.
+    match crate::suspend::discard_suspend_state(&socket, &dir) {
         Ok(()) => CmdOutcome::ok(
             json!({ "discarded": true }),
             String::from("Suspend snapshot discarded."),

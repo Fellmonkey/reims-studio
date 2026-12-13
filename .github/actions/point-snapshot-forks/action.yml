@@ -1,9 +1,13 @@
 name: Point master/development at the snapshot forks
 description: >-
   Re-point the engine source variables at the Fellmonkey device-snapshot
-  forks and enable the vm-suspend capability for the master and development
-  channels. The calling step keeps its own `if:` channel guard; this action
-  only writes the variables to $GITHUB_ENV for the steps that follow.
+  forks and contribute the vm-suspend capability for the master and
+  development channels. The calling step keeps its own `if:` channel guard;
+  this action only writes the variables to $GITHUB_ENV for the steps that
+  follow. ENGINE_CAPABILITIES is additive: the build-engines.yml manifest
+  steps union it with host-drop, so no later step may set
+  ENGINE_CAPABILITIES in its own env (that would shadow $GITHUB_ENV and
+  drop vm-suspend again).
 
 # The fork repositories/revisions are workflow-level env vars in
 # build-engines.yml; they are passed in as inputs (mapped back to the same
