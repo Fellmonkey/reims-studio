@@ -20,6 +20,12 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+## [0.5.3] - 2026-12-13
+
+### Highlights
+
+**This version stabilises the guest-agent identity (stable signing + pinned LC_UUID — macOS permission prompts no longer repeat on agent updates), restores suspend end-to-end (engine manifests advertise `vm-suspend` alongside `host-drop` again and suspend polling survives QMP timeouts), flags outdated guest agents in the dashboard and Doctor, and finally gives every `vm.toml`-only setting a proper control, with clipboard limits enforced by the bridge — while the engine version gate (`min_launcher_version = "0.6.0"`) stays in place until the 0.6.0 launcher.**
+
 - The dashboard now flags an outdated guest agent (its reported
   version vs the embedded one) with a one-click reinstall from
   Guest Tools, and Doctor reports the same state as a finding.
