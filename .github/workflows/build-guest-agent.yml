@@ -15,6 +15,24 @@ on:
   # artifact into crates/app/assets-prebuilt/ from these outputs instead
   # of hardcoding the artifact/file names.
   workflow_call:
+    inputs:
+      require_stable_signing:
+        description: >-
+          Fail instead of falling back to ad-hoc signing when the stable
+          signing certificate is unavailable. Release builds set this to
+          true; standalone push/dispatch runs default to false.
+        required: false
+        default: false
+        type: boolean
+    # Optional: the caller (release-app.yml) passes the repository secrets
+    # with `secrets: inherit`. On standalone push/dispatch runs the same
+    # secrets are read directly from the secrets context in the import
+    # step below, so both trigger modes can sign stably when they exist.
+    secrets:
+      MACOS_SIGN_CERT_P12_B64:
+        required: false
+      MACOS_SIGN_CERT_PASSWORD:
+        required: false
     outputs:
       artifact_name:
         description: Name of the uploaded workflow artifact.
@@ -65,8 +83,88 @@ jobs:
           cargo build --release --locked -p reims-guest-agent \
             --bin guest-agent --target x86_64-apple-darwin
           cp target/x86_64-apple-darwin/release/guest-agent guest-agent
-          codesign --force --sign - guest-agent
           file guest-agent
+
+      # Stable signing: sign with the self-signed "Reims Studio Code
+      # Signing" certificate (repository secrets below) and a fixed
+      # identifier, so the Designated Requirement stays stable across
+      # builds and macOS TCC grants survive updates. The secrets are
+      # available both on standalone push/dispatch runs (secrets context)
+      # and via workflow_call when the caller passes them (release-app.yml
+      # uses `secrets: inherit`); the values are never printed.
+      - name: Import stable signing certificate (if provided)
+        id: import-signing-cert
+        shell: bash
+        env:
+          CERT_B64: ${{ secrets.MACOS_SIGN_CERT_P12_B64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_SIGN_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CERT_B64:-}" ]; then
+            echo "No MACOS_SIGN_CERT_P12_B64 secret available; skipping certificate import."
+            echo "The signing step will fall back to ad-hoc signing, or fail if require_stable_signing is true."
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/reims-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/reims-signing.p12"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32 | tr -d '\n')"
+          trap 'rm -f "$CERT_PATH"' EXIT
+          printf '%s' "$CERT_B64" | tr -d ' \t\r\n' | openssl base64 -d -A -out "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security default-keychain -s "$KEYCHAIN_PATH"
+          security set-keychain-settings -t 3600 -l "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+          trap - EXIT
+          printf 'keychain_path=%s\n' "$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+          echo "Imported the stable signing certificate into a temporary keychain."
+
+      - name: Sign guest-agent (stable identity if certificate available)
+        shell: bash
+        env:
+          REQUIRE_STABLE_SIGNING: ${{ inputs.require_stable_signing || 'false' }}
+          SIGN_KEYCHAIN: ${{ steps.import-signing-cert.outputs.keychain_path }}
+        run: |
+          set -euo pipefail
+          BINARY="guest-agent"
+          # Fixed identifier — NEVER change: it is part of the stable
+          # Designated Requirement TCC grants are keyed on.
+          IDENTIFIER="studio.reims.guest-agent"
+          CERT_NAME="Reims Studio Code Signing"
+          signed_with_cert=false
+          # No -v: a self-signed identity is not shown as valid with -v.
+          if [ -n "${SIGN_KEYCHAIN:-}" ]; then
+            identities="$(security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null || true)"
+          else
+            identities="$(security find-identity -p codesigning 2>/dev/null || true)"
+          fi
+          if printf '%s\n' "$identities" | grep -Fq "$CERT_NAME"; then
+            echo "Signing $BINARY with stable certificate '$CERT_NAME' (identifier: $IDENTIFIER)"
+            if [ -n "${SIGN_KEYCHAIN:-}" ]; then
+              codesign --force --sign "$CERT_NAME" --identifier "$IDENTIFIER" --keychain "$SIGN_KEYCHAIN" "$BINARY"
+            else
+              codesign --force --sign "$CERT_NAME" --identifier "$IDENTIFIER" "$BINARY"
+            fi
+            signed_with_cert=true
+          elif [ "${REQUIRE_STABLE_SIGNING:-false}" = "true" ]; then
+            echo "::error::require_stable_signing is true but certificate '$CERT_NAME' was not found. Check that MACOS_SIGN_CERT_P12_B64 / MACOS_SIGN_CERT_PASSWORD are set and passed by the caller (release-app.yml uses 'secrets: inherit'). Refusing to fall back to ad-hoc signing on the release path."
+            exit 1
+          else
+            echo "::warning::No stable signing certificate found; falling back to ad-hoc signing for $BINARY. Its Designated Requirement is tied to this build's cdhash, so macOS TCC prompts (Local Network / Network Volumes) may reappear after every update."
+            codesign --force --sign - "$BINARY"
+          fi
+          codesign --verify --strict "$BINARY"
+          echo "Designated Requirement for $BINARY:"
+          DR_OUTPUT="$(codesign -d -r- "$BINARY" 2>&1 || true)"
+          echo "$DR_OUTPUT"
+          if [ "$signed_with_cert" = "true" ] && printf '%s\n' "$DR_OUTPUT" | grep -q 'cdhash'; then
+            echo "::error::Stable-signed $BINARY still has a cdhash-based Designated Requirement; the stable signature did not take effect."
+            exit 1
+          fi
+          file "$BINARY"
 
       # Single source for the artifact coordinates: the upload below and
       # the workflow_call outputs both read this step, so a caller stages

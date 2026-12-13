@@ -60,7 +60,7 @@ fn run_agent() -> i32 {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("guest-agent: cannot start the agent runtime: {error}");
+            eprintln!("guest-agent: failed to start the agent runtime: {error}");
             return 1;
         }
     };

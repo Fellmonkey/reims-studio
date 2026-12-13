@@ -98,16 +98,25 @@ jobs:
     name: Build guest-agent
     needs: [prepare, verify]
     uses: ./.github/workflows/build-guest-agent.yml
+    with:
+      require_stable_signing: true
+    secrets: inherit
 
   wingeom:
     name: Build wingeom helper
     needs: [prepare, verify]
     uses: ./.github/workflows/build-wingeom.yml
+    with:
+      require_stable_signing: true
+    secrets: inherit
 
   overlayd:
     name: Build overlayd helper
     needs: [prepare, verify]
     uses: ./.github/workflows/build-overlay.yml
+    with:
+      require_stable_signing: true
+    secrets: inherit
 
   build:
     name: Build ${{ matrix.suffix }}
