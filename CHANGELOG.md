@@ -20,6 +20,30 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+- The dashboard now flags an outdated guest agent (its reported
+  version vs the embedded one) with a one-click reinstall from
+  Guest Tools, and Doctor reports the same state as a finding.
+- Doctor completion toasts summarise warnings and call out findings
+  that are new since the previous run, with a Review action.
+  Saving a different bridge port warns that the installed guest
+  agent keeps the old port until guest tools are reinstalled;
+  a saved lavapipe graphics mode is shown as lavapipe, and a
+  partially failing multi-file drop reports the failed names
+  instead of losing them silently.
+- Settings that lived only in `vm.toml` gained controls: clipboard
+  limits (now enforced by the bridge, not just stored), a shared
+  folders editor, target display, verbose, MAC address and
+  persistent USB devices.
+- Guest binaries are now signed with a stable certificate identity
+  and a pinned LC_UUID, so macOS permission prompts (Local Network,
+  network volumes) no longer repeat on every guest-agent update —
+  live-verified across consecutive signed builds.
+- Engine manifests advertise `vm-suspend` alongside `host-drop`
+  again (master/development), and suspend outcome polling survives
+  QMP read timeouts: a completed migration into postmigrate state
+  reconciles on the next suspend/resume instead of losing the
+  snapshot marker.
+
 ## [0.5.2] - 2026-12-12
 
 ### Highlights

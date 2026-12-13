@@ -100,6 +100,10 @@ Reims Studio does not distribute any Apple files; installers are downloaded dire
 
 Technical architecture, engine builds, and troubleshooting live in [docs](docs/README.md). Changes are tracked in the [Changelog](CHANGELOG.md).
 
+## Spread the word
+
+If Reims Studio proved useful, the most helpful thing you can do is tell someone: post about it, recommend it to a friend wrestling with a macOS VM, or star the repo so others stumble onto it. There is no marketing budget here — word of mouth is the whole thing. Thank you!
+
 ## Acknowledgments
 
 Built on top of [**reims-vgpu**](https://github.com/steelbrain/reims-vgpu) and [**metal2vulkan**](https://github.com/steelbrain/metal2vulkan) by steelbrain, alongside **QEMU** and **OpenCore**.
