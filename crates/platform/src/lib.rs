@@ -26,6 +26,11 @@
 //!     gpu_select: String::new(),
 //!     gpu_ids: None,
 //!     gpu_driver_file: None,
+//!     bridge_socket: None,
+//!     tap_ifname: None,
+//!     mgmt_out_socket: None,
+//!     mgmt_in_socket: None,
+//!     provision_image: None,
 //! };
 //! let command = adapter.build(&spec)?;
 //! println!("{} {}", command.program, command.args.join(" "));
@@ -40,6 +45,7 @@ pub mod autostart;
 // crate reaches through these module paths, so they stay `pub(crate)`.
 pub(crate) mod clipboard;
 pub mod cpu;
+pub mod dns;
 pub(crate) mod fullscreen;
 pub(crate) mod guest_window;
 pub(crate) mod hotkey;
@@ -48,8 +54,10 @@ pub(crate) mod ime_hook;
 pub mod main_window;
 pub mod metrics;
 pub(crate) mod monitors;
+pub mod mounts;
 pub mod preflight;
 pub(crate) mod proc;
+pub mod raw_disks;
 
 pub use adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
 pub use autostart::apply_autostart;
@@ -62,6 +70,7 @@ pub use clipboard::{
     write_clipboard_png,
 };
 pub use cpu::{AffinityMode, AffinityPlan, CpuTopology, tune_qemu_process};
+pub use dns::{host_dns_servers, ordered_dns_servers, parse_resolv_conf, probe_host_dns_servers};
 pub use fullscreen::{FullscreenError, WindowRect};
 pub use guest_window::{
     GuestWindowHandle, client_size, find_guest_window, forget_saved_window_style, is_fullscreen,
@@ -82,8 +91,12 @@ pub use monitors::{
     MonitorInfo, ResolutionAdvice, enumerate_monitors, pick_target_monitor, recommend_resolution,
 };
 pub use preflight::{
-    AudioInput, Finding, GpuInput, GpuSelection, HostInput, Level, LinuxInput, PreflightDoctor,
-    PreflightInput, PreflightReport, VulkanInput, WhpxState, available_memory_mib,
+    AudioInput, Finding, GpuInput, GpuSelection, HostInput, Level, LinuxInput, NetworkInput,
+    PreflightDoctor, PreflightInput, PreflightReport, VulkanInput, WhpxState, available_memory_mib,
     map_count_target,
 };
-pub use proc::{find_executable, run_bounded_output};
+pub use proc::{
+    elevation_helper, find_executable, powershell_single_quoted, run_bounded_output,
+    run_bounded_output_env, run_bounded_output_path,
+};
+pub use raw_disks::{RawDiskCandidate, RawDisksError, list_raw_disks};

@@ -95,6 +95,31 @@ pub struct VmSpec {
     pub gpu_ids: Option<(u16, u16)>,
     /// ICD manifest of that GPU, needed when two devices share their IDs.
     pub gpu_driver_file: Option<String>,
+    /// AF_UNIX socket path of the bridge-mode main chardev (the QEMU
+    /// `stream` netdev endpoint `reims-packetbridge` listens on). Required
+    /// under [`NetworkMode::Bridge`](reims_core::contracts::NetworkMode::Bridge)
+    /// unless `tap_ifname` is set (the Linux kernel-TAP path, which has
+    /// no chardev), ignored under NAT/off.
+    pub bridge_socket: Option<String>,
+    /// Kernel TAP interface name for the Linux bridge path
+    /// (`tap,ifname=<tap>,script=no,downscript=no`). When set (and
+    /// non-empty) under bridge mode it replaces the `stream` chardev
+    /// main netdev entirely; `bridge_socket` is then ignored. Empty is
+    /// refused; ignored under NAT/off.
+    pub tap_ifname: Option<String>,
+    /// AF_UNIX socket path of the management relay's output chardev
+    /// (management NIC TX, `filter-redirector queue=tx`). Required under
+    /// bridge/off modes, ignored under NAT.
+    pub mgmt_out_socket: Option<String>,
+    /// AF_UNIX socket path of the management relay's input chardev
+    /// (frames injected toward the guest, `filter-redirector queue=rx`).
+    /// Required under bridge/off modes, ignored under NAT.
+    pub mgmt_in_socket: Option<String>,
+    /// REIMSPROV provisioning image path relative to the VM folder,
+    /// attached read-only as USB storage when present. Mirrors the live
+    /// start's extra-args merge (`id=reimsprov` drive + `usb-storage`
+    /// device on `xhci.0`) so the `--check` render matches reality.
+    pub provision_image: Option<String>,
 }
 
 /// Fully rendered QEMU invocation.
@@ -182,6 +207,17 @@ impl EngineAdapter {
                 "installer image path must not be empty",
             )));
         }
+        if spec.provision_image.as_deref().is_some_and(str::is_empty) {
+            return Err(AdapterError::InvalidSpec(String::from(
+                "provision image path must not be empty",
+            )));
+        }
+        // The bridge/off renderings are chardev-shaped: without the
+        // socket paths (and, for the management NIC, its MAC) the
+        // command could not be built honestly, so refuse it here
+        // instead of emitting half a network.
+        let network = reims_core::contracts::effective_network_config(&spec.vm);
+        let network_args = network_socket_args(spec, &network)?;
 
         let engine = format!("../../engines/{}", spec.engine_id);
         let binary = if spec.os == HostOs::Windows {
@@ -268,11 +304,7 @@ impl EngineAdapter {
             pair(&mut args, "-device", "ide-hd,bus=sata.1,drive=installer");
         }
 
-        pair(
-            &mut args,
-            "-drive",
-            "if=none,id=disk0,format=qcow2,file=disk.qcow2,discard=unmap,detect-zeroes=unmap,aio=threads,cache=writeback",
-        );
+        pair(&mut args, "-drive", system_drive_arg(&spec.vm));
         pair(
             &mut args,
             "-device",
@@ -285,19 +317,35 @@ impl EngineAdapter {
 
         pair(&mut args, "-device", graphics_device(spec, &engine));
 
-        pair(
-            &mut args,
-            "-device",
-            format!(
-                "virtio-net-pci,addr=0x4,netdev=net0,ctrl_vq=off,mac={},romfile=",
-                spec.vm.mac
-            ),
-        );
-        let mut netdev = format!("user,id=net0,{SLIRP_NETWORK}");
-        for forward in &spec.vm.forwards {
-            netdev.push_str(&format!(",hostfwd={}", forward.hostfwd()));
+        // Guest networking by mode: NAT keeps the historical SLIRP
+        // device/netdev pair byte-for-byte (the goldens pin it);
+        // bridge/off render the owned-fragment shape the live path
+        // registers through `reims-ctl set --extra-args` (a `stream`
+        // netdev on the packetbridge socket for the main NIC, plus the
+        // management pair the relay strips DHCP routes on).
+        match network.mode {
+            reims_core::contracts::NetworkMode::Nat => {
+                pair(
+                    &mut args,
+                    "-device",
+                    format!(
+                        "virtio-net-pci,addr=0x4,netdev=net0,ctrl_vq=off,mac={},romfile=",
+                        spec.vm.mac
+                    ),
+                );
+                let mut netdev = format!("user,id=net0,{SLIRP_NETWORK}");
+                for forward in &spec.vm.forwards {
+                    netdev.push_str(&format!(",hostfwd={}", forward.hostfwd()));
+                }
+                pair(&mut args, "-netdev", netdev);
+            }
+            reims_core::contracts::NetworkMode::Bridge
+            | reims_core::contracts::NetworkMode::Off => {
+                for (flag, value) in network_args {
+                    pair(&mut args, flag, value);
+                }
+            }
         }
-        pair(&mut args, "-netdev", netdev);
 
         pair(
             &mut args,
@@ -315,6 +363,16 @@ impl EngineAdapter {
                     device.vid, device.pid
                 ),
             );
+        }
+
+        // REIMSPROV: the read-only offline-provisioning disk on the USB
+        // bus, spelled by [`provision_usb_args`] exactly like the live
+        // start's merged extra args so `--check` parity holds.
+        if let Some(image) = &spec.provision_image {
+            let mut tokens = provision_usb_args(image).into_iter();
+            while let (Some(flag), Some(value)) = (tokens.next(), tokens.next()) {
+                pair(&mut args, &flag, value);
+            }
         }
 
         if spec.vm.audio {
@@ -346,6 +404,160 @@ impl EngineAdapter {
             env: environment(spec, &engine),
             working_dir: format!("vms/{}", spec.vm.name),
         })
+    }
+}
+
+/// The REIMSPROV provisioning-disk QEMU tokens for `path`: the
+/// read-only `-drive`/`-device usb-storage` pair on `xhci.0`, with
+/// Windows backslashes folded to forward slashes and every comma in
+/// the path doubled (QEMU drive-syntax escaping). This is the single
+/// spelling both the adapter's `--check` render and the live start's
+/// merged extra args use, so the two can never drift.
+#[must_use]
+pub fn provision_usb_args(path: &str) -> Vec<String> {
+    let escaped = path.replace('\\', "/").replace(',', ",,");
+    vec![
+        String::from("-drive"),
+        format!("id=reimsprov,if=none,format=raw,readonly=on,file={escaped}"),
+        String::from("-device"),
+        String::from("usb-storage,id=reimsprov-dev,drive=reimsprov,bus=xhci.0"),
+    ]
+}
+
+/// The QEMU argument pairs for the bridge/off network modes (empty for
+/// NAT, whose historical rendering stays inline in [`EngineAdapter::build`]).
+///
+/// Bridge renders the main NIC as a `stream` netdev on the packetbridge
+/// chardev at the usual `addr=0x4` with the configured MAC (or, when
+/// `tap_ifname` is set, as a kernel TAP netdev with the same id), then the
+/// management pair; off renders only the management pair. The management
+/// NIC is a second `virtio-net-pci` on a `user` netdev (`ipv6=off`), with
+/// two `filter-redirector` objects splitting its TX (`queue=tx`, toward
+/// the relay's output socket) from frames injected toward the guest
+/// (`queue=rx`, from the relay's input socket) — the shape the relay in
+/// `reims-packetbridge` serves and the live registration stamps into
+/// `extra_args`. Missing socket paths or management MAC refuse the spec:
+/// a half-rendered network must never reach QEMU.
+fn network_socket_args(
+    spec: &VmSpec,
+    network: &reims_core::contracts::NetworkConfig,
+) -> Result<Vec<(&'static str, String)>, AdapterError> {
+    use reims_core::contracts::NetworkMode;
+
+    if matches!(network.mode, NetworkMode::Nat) {
+        return Ok(Vec::new());
+    }
+    let mgmt_mac = network.mgmt_mac.as_deref().filter(|mac| !mac.is_empty());
+    let (Some(mgmt_out), Some(mgmt_in), Some(mgmt_mac)) = (
+        spec.mgmt_out_socket
+            .as_deref()
+            .filter(|path| !path.is_empty()),
+        spec.mgmt_in_socket
+            .as_deref()
+            .filter(|path| !path.is_empty()),
+        mgmt_mac,
+    ) else {
+        return Err(AdapterError::InvalidSpec(String::from(
+            "bridge/off network modes need mgmt socket paths and a mgmt_mac",
+        )));
+    };
+    let mut pairs: Vec<(&'static str, String)> = Vec::new();
+    if matches!(network.mode, NetworkMode::Bridge) {
+        // Linux renders the main NIC as a kernel TAP netdev (the guest
+        // sits on the host bridge through the TAP device; no userspace
+        // hub or chardev exists on that path). The netdev id stays
+        // `reimsbridge0` so owned-fragment staleness and stripping
+        // recognize it exactly like the stream shape. An explicitly
+        // empty tap name refuses instead of falling back silently.
+        match spec.tap_ifname.as_deref() {
+            Some("") => {
+                return Err(AdapterError::InvalidSpec(String::from(
+                    "bridge network mode tap ifname must not be empty",
+                )));
+            }
+            Some(tap_ifname) => {
+                pairs.push((
+                    "-netdev",
+                    format!("tap,ifname={tap_ifname},script=no,downscript=no,id=reimsbridge0"),
+                ));
+            }
+            None => {
+                let Some(bridge_socket) = spec
+                    .bridge_socket
+                    .as_deref()
+                    .filter(|path| !path.is_empty())
+                else {
+                    return Err(AdapterError::InvalidSpec(String::from(
+                        "bridge network mode needs a bridge socket path",
+                    )));
+                };
+                pairs.push((
+                    "-chardev",
+                    format!("socket,id=reimsbridge0-chardev,path={bridge_socket}"),
+                ));
+                pairs.push((
+                    "-netdev",
+                    String::from("stream,id=reimsbridge0,chardev=reimsbridge0-chardev"),
+                ));
+            }
+        }
+        pairs.push((
+            "-device",
+            format!(
+                "virtio-net-pci,addr=0x4,netdev=reimsbridge0,ctrl_vq=off,mac={},romfile=",
+                spec.vm.mac
+            ),
+        ));
+    }
+    pairs.push((
+        "-chardev",
+        format!("socket,id=reimstools-out-chardev,path={mgmt_out}"),
+    ));
+    pairs.push((
+        "-chardev",
+        format!("socket,id=reimstools-in-chardev,path={mgmt_in}"),
+    ));
+    pairs.push(("-netdev", String::from("user,id=reimstools-net,ipv6=off")));
+    pairs.push((
+        "-device",
+        format!("virtio-net-pci,netdev=reimstools-net,mac={mgmt_mac},romfile="),
+    ));
+    pairs.push((
+        "-object",
+        String::from(
+            "filter-redirector,id=reimstools-filter-tx,netdev=reimstools-net,\
+             chardev=reimstools-out-chardev,queue=tx",
+        ),
+    ));
+    pairs.push((
+        "-object",
+        String::from(
+            "filter-redirector,id=reimstools-filter-rx,netdev=reimstools-net,\
+             chardev=reimstools-in-chardev,queue=rx",
+        ),
+    ));
+    Ok(pairs)
+}
+
+/// The system-disk `-drive` argument: the launcher-owned qcow2 image, or
+/// — for a raw-passthrough VM — the stored host device as
+/// `format=host_device`. The cache mode rides from the stored
+/// configuration ([`reims_core::contracts::DiskCache::qemu_value`]); the
+/// default spells the historical `writeback`, so a default VM's drive
+/// line is unchanged byte-for-byte. `aio=threads` is kept in every case.
+fn system_drive_arg(vm: &VmConfig) -> String {
+    let cache = vm.disk_cache.qemu_value();
+    if vm.disk_kind == reims_core::contracts::DiskKind::Raw {
+        let device = vm.raw_disk_path.as_deref().unwrap_or_default();
+        format!(
+            "if=none,id=disk0,format=host_device,file={device},discard=unmap,\
+             detect-zeroes=unmap,aio=threads,cache={cache}"
+        )
+    } else {
+        format!(
+            "if=none,id=disk0,format=qcow2,file=disk.qcow2,discard=unmap,\
+             detect-zeroes=unmap,aio=threads,cache={cache}"
+        )
     }
 }
 
@@ -541,6 +753,11 @@ mod tests {
             gpu_select: String::new(),
             gpu_ids: None,
             gpu_driver_file: None,
+            bridge_socket: None,
+            tap_ifname: None,
+            mgmt_out_socket: None,
+            mgmt_in_socket: None,
+            provision_image: None,
         }
     }
 
@@ -838,6 +1055,102 @@ mod tests {
         ));
     }
 
+    /// The disk cache rides from the stored config, and the default
+    /// spells the historical drive line byte-for-byte (the goldens).
+    #[test]
+    fn disk_cache_modes_spell_into_the_drive_line() {
+        use reims_core::contracts::{DiskCache, DiskKind};
+
+        let adapter = EngineAdapter::for_abi(1).expect("adapter");
+        let drive = |mutate: &dyn Fn(&mut VmConfig)| -> String {
+            let mut input = spec(HostOs::Linux, GraphicsMode::Reims);
+            mutate(&mut input.vm);
+            let command = adapter.build(&input).expect("command");
+            command
+                .args
+                .iter()
+                .find(|arg| arg.contains("id=disk0"))
+                .expect("system drive")
+                .clone()
+        };
+
+        assert_eq!(
+            drive(&|_| {}),
+            "if=none,id=disk0,format=qcow2,file=disk.qcow2,discard=unmap,\
+             detect-zeroes=unmap,aio=threads,cache=writeback"
+        );
+        assert!(drive(&|vm| vm.disk_cache = DiskCache::Writeback).ends_with("cache=writeback"));
+        assert!(drive(&|vm| vm.disk_cache = DiskCache::None).ends_with("cache=none"));
+        assert!(drive(&|vm| vm.disk_cache = DiskCache::Unsafe).ends_with("cache=unsafe"));
+
+        // Raw passthrough: the host device, host_device format, same cache.
+        let raw = drive(&|vm| {
+            vm.disk_kind = DiskKind::Raw;
+            vm.raw_disk_path = Some(String::from(r"\\.\PhysicalDrive2"));
+        });
+        assert_eq!(
+            raw,
+            r"if=none,id=disk0,format=host_device,file=\\.\PhysicalDrive2,discard=unmap,detect-zeroes=unmap,aio=threads,cache=writeback"
+        );
+        let raw_none = drive(&|vm| {
+            vm.disk_kind = DiskKind::Raw;
+            vm.raw_disk_path = Some(String::from("/dev/sdb"));
+            vm.disk_cache = DiskCache::None;
+        });
+        assert!(
+            raw_none.contains("format=host_device,file=/dev/sdb")
+                && raw_none.ends_with("cache=none"),
+            "{raw_none}"
+        );
+    }
+
+    /// REIMSPROV parity: a staged provision image renders the exact
+    /// drive/device pair the live start merges into extra args, after
+    /// the xhci bus exists; absent renders nothing, empty is refused.
+    #[test]
+    fn provision_image_renders_usb_storage_after_xhci() {
+        let adapter = EngineAdapter::for_abi(1).expect("adapter");
+        let mut input = spec(HostOs::Windows, GraphicsMode::Reims);
+        input.provision_image = Some(String::from(".reims-studio-provision.img"));
+        let command = adapter.build(&input).expect("provision command");
+        let drive_at = command
+            .args
+            .iter()
+            .position(|arg| arg.contains("id=reimsprov,"))
+            .expect("provision drive");
+        assert_eq!(
+            command.args[drive_at],
+            "id=reimsprov,if=none,format=raw,readonly=on,file=.reims-studio-provision.img"
+        );
+        assert_eq!(command.args[drive_at - 1], "-drive");
+        assert_eq!(
+            command.args[drive_at + 2],
+            "usb-storage,id=reimsprov-dev,drive=reimsprov,bus=xhci.0"
+        );
+        assert_eq!(command.args[drive_at + 1], "-device");
+        let xhci_at = command
+            .args
+            .iter()
+            .position(|arg| arg.contains("qemu-xhci"))
+            .expect("xhci");
+        assert!(drive_at > xhci_at, "provision drive follows the xhci bus");
+
+        let plain = adapter
+            .build(&spec(HostOs::Windows, GraphicsMode::Reims))
+            .expect("plain command");
+        assert!(
+            !has_arg(&plain, "reimsprov"),
+            "no provision args when absent"
+        );
+
+        let mut empty = input;
+        empty.provision_image = Some(String::new());
+        assert!(matches!(
+            adapter.build(&empty),
+            Err(AdapterError::InvalidSpec(message)) if message.contains("provision")
+        ));
+    }
+
     #[test]
     fn hidpi_reaches_the_graphics_device() {
         let mut input = spec(HostOs::Linux, GraphicsMode::Reims);
@@ -845,5 +1158,170 @@ mod tests {
         let adapter = EngineAdapter::for_abi(1).expect("adapter");
         let command = adapter.build(&input).expect("command");
         assert!(has_arg(&command, ",hidpi=2x"));
+    }
+
+    /// Bridge mode: the main NIC becomes a `stream` netdev on the
+    /// packetbridge chardev at the usual slot, the management pair
+    /// follows, and no SLIRP main netdev (or its forwards) survives —
+    /// the contract already forbids forwards outside NAT.
+    #[test]
+    fn bridge_mode_renders_stream_main_and_management_pair() {
+        use reims_core::contracts::{NetworkConfig, NetworkMode};
+
+        let mut input = spec(HostOs::Windows, GraphicsMode::Reims);
+        input.vm.set_network_config(NetworkConfig {
+            mode: NetworkMode::Bridge,
+            uplink_guid: Some(String::from("{12345678-9abc-def0-1122-334455667788}")),
+            uplink_name: Some(String::from("Ethernet")),
+            mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+        });
+        input.bridge_socket = Some(String::from("/tmp/vm/bridge.sock"));
+        input.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
+        input.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt-in.sock"));
+        let adapter = EngineAdapter::for_abi(1).expect("adapter");
+        let command = adapter.build(&input).expect("bridge command");
+        assert!(has_arg(
+            &command,
+            "socket,id=reimsbridge0-chardev,path=/tmp/vm/bridge.sock"
+        ));
+        assert!(has_arg(
+            &command,
+            "stream,id=reimsbridge0,chardev=reimsbridge0-chardev"
+        ));
+        assert!(has_arg(
+            &command,
+            "virtio-net-pci,addr=0x4,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33"
+        ));
+        assert!(has_arg(&command, "user,id=reimstools-net,ipv6=off"));
+        assert!(has_arg(
+            &command,
+            "virtio-net-pci,netdev=reimstools-net,mac=52:54:00:aa:bb:cc,romfile="
+        ));
+        assert!(has_arg(
+            &command,
+            "filter-redirector,id=reimstools-filter-tx,netdev=reimstools-net,chardev=reimstools-out-chardev,queue=tx"
+        ));
+        assert!(has_arg(
+            &command,
+            "filter-redirector,id=reimstools-filter-rx,netdev=reimstools-net,chardev=reimstools-in-chardev,queue=rx"
+        ));
+        assert!(
+            !has_arg(&command, "host=10.0.2.2"),
+            "no SLIRP main netdev under bridge: {:?}",
+            command.args
+        );
+        assert!(
+            !has_arg(&command, "netdev=net0"),
+            "the NAT device must not survive under bridge: {:?}",
+            command.args
+        );
+
+        // Missing socket paths or management MAC refuse the spec.
+        let mut no_socket = input.clone();
+        no_socket.bridge_socket = None;
+        assert!(matches!(
+            adapter.build(&no_socket),
+            Err(AdapterError::InvalidSpec(message)) if message.contains("bridge socket")
+        ));
+        let mut no_mac = input;
+        no_mac.vm.network.as_mut().expect("bridge config").mgmt_mac = None;
+        assert!(matches!(
+            adapter.build(&no_mac),
+            Err(AdapterError::InvalidSpec(message)) if message.contains("mgmt")
+        ));
+    }
+
+    /// Linux bridge mode with a TAP name: the main NIC is the kernel
+    /// `tap` netdev under the same owned id (so stale/strip detection
+    /// keeps working), with no stream chardev at all; the management
+    /// pair still follows. An empty tap name refuses, and a tap name
+    /// wins over a bridge socket when both are set.
+    #[test]
+    fn linux_bridge_mode_renders_tap_main_without_stream() {
+        use reims_core::contracts::{NetworkConfig, NetworkMode};
+
+        let mut input = spec(HostOs::Linux, GraphicsMode::Reims);
+        input.vm.set_network_config(NetworkConfig {
+            mode: NetworkMode::Bridge,
+            uplink_guid: Some(String::from("eth0")),
+            uplink_name: Some(String::from("eth0")),
+            mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+        });
+        input.tap_ifname = Some(String::from("reims-maco-4c16"));
+        input.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
+        input.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt-in.sock"));
+        let adapter = EngineAdapter::for_abi(1).expect("adapter");
+        let command = adapter.build(&input).expect("linux bridge command");
+        assert!(has_arg(
+            &command,
+            "tap,ifname=reims-maco-4c16,script=no,downscript=no,id=reimsbridge0"
+        ));
+        assert!(has_arg(
+            &command,
+            "virtio-net-pci,addr=0x4,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33"
+        ));
+        assert!(has_arg(&command, "user,id=reimstools-net,ipv6=off"));
+        assert!(
+            !has_arg(&command, "stream,id=reimsbridge0"),
+            "no stream netdev on the TAP path: {:?}",
+            command.args
+        );
+        assert!(
+            !has_arg(&command, "reimsbridge0-chardev"),
+            "no bridge chardev on the TAP path: {:?}",
+            command.args
+        );
+        assert!(
+            !command.args.iter().any(|arg| arg.contains("bridge.sock")),
+            "no socket path leaks into the TAP render: {:?}",
+            command.args
+        );
+
+        // Tap wins over a stray bridge socket; empty refuses.
+        let mut both = input.clone();
+        both.bridge_socket = Some(String::from("/tmp/vm/bridge.sock"));
+        let command = adapter.build(&both).expect("tap wins over socket");
+        assert!(has_arg(&command, "tap,ifname=reims-maco-4c16"));
+        assert!(!has_arg(&command, "bridge.sock"));
+
+        let mut empty = input;
+        empty.tap_ifname = Some(String::new());
+        assert!(matches!(
+            adapter.build(&empty),
+            Err(AdapterError::InvalidSpec(message)) if message.contains("tap")
+        ));
+    }
+
+    /// Off mode: no main NIC at all, only the management pair.
+    #[test]
+    fn off_mode_renders_only_the_management_pair() {
+        use reims_core::contracts::{NetworkConfig, NetworkMode};
+
+        let mut input = spec(HostOs::Linux, GraphicsMode::Reims);
+        input.vm.set_network_config(NetworkConfig {
+            mode: NetworkMode::Off,
+            uplink_guid: None,
+            uplink_name: None,
+            mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+        });
+        input.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
+        input.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt-in.sock"));
+        let adapter = EngineAdapter::for_abi(1).expect("adapter");
+        let command = adapter.build(&input).expect("off command");
+        assert!(has_arg(&command, "user,id=reimstools-net,ipv6=off"));
+        assert!(has_arg(
+            &command,
+            "netdev=reimstools-net,mac=52:54:00:aa:bb:cc"
+        ));
+        assert!(
+            !has_arg(&command, "reimsbridge0"),
+            "off mode has no main bridge: {:?}",
+            command.args
+        );
+        assert!(
+            !has_arg(&command, "netdev=net0"),
+            "off mode has no NAT device: {:?}",
+            command.args
+        );
     }
 }

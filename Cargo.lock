@@ -3764,6 +3764,7 @@ dependencies = [
  "objc2-foundation",
  "reims-core",
  "reims-guest-bridge",
+ "reims-testkit",
  "serde",
  "serde_json",
  "tempfile",
@@ -3776,11 +3777,21 @@ name = "reims-guest-bridge"
 version = "0.5.3"
 dependencies = [
  "reims-core",
+ "reims-testkit",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "reims-packetbridge"
+version = "0.5.3"
+dependencies = [
+ "reims-core",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3791,6 +3802,7 @@ dependencies = [
  "proptest",
  "reims-core",
  "reims-testkit",
+ "serde_json",
  "sysinfo",
  "thiserror 2.0.21",
  "windows-sys 0.101.0",
@@ -3814,12 +3826,14 @@ dependencies = [
  "reims-core",
  "reims-engine-mgr",
  "reims-guest-bridge",
+ "reims-packetbridge",
  "reims-platform",
  "reims-testkit",
  "resvg 0.50.0",
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "shadcn-iced",
  "sys-locale",
  "tempfile",
@@ -3842,6 +3856,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "toml",
 ]
 

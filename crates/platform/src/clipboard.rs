@@ -642,26 +642,7 @@ mod linux_clipboard {
     /// Percent-encodes every byte except unreserved characters, `/`,
     /// and `:` (the authority/path separators of a `file:` URI).
     fn percent_encode_path(path: &str) -> String {
-        let mut encoded = String::with_capacity(path.len());
-        for byte in path.bytes() {
-            match byte {
-                b'A'..=b'Z'
-                | b'a'..=b'z'
-                | b'0'..=b'9'
-                | b'-'
-                | b'.'
-                | b'_'
-                | b'~'
-                | b'/'
-                | b':' => {
-                    encoded.push(byte as char);
-                }
-                _ => {
-                    encoded.push_str(&format!("%{byte:02X}"));
-                }
-            }
-        }
-        encoded
+        reims_core::units::percent_encode_path(path)
     }
 
     /// Decodes `%XX` escapes; invalid escapes stay literal. The decoded
@@ -1878,6 +1859,9 @@ mod tests {
         reason = "live probe asserts via expect and mutates env (edition 2024)"
     )]
     fn linux_clipboard_sequence_tracks_stub_content() {
+        // Serializes against any other env-mutating test in this
+        // binary: REIMS_CLIP_TOOL is process-global.
+        let _env_lock = reims_testkit::lock_for_test();
         use std::os::unix::fs::PermissionsExt;
 
         let dir =

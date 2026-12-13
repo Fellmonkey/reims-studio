@@ -930,15 +930,23 @@ mod tests {
         }
     }
 
-    /// A dead pid can never be tuned; on Linux that is a reported line,
-    /// not an error — `taskset` is absent/nonzero-tolerant here exactly
-    /// like the Windows per-step failures. The report keeps the
-    /// scheduler-managed wording for the unapplied placement.
-    #[cfg(not(windows))]
+    /// A dead pid can never be tuned; that is a reported line, not an
+    /// error, on every host — Linux `taskset` failures and the Windows
+    /// `OpenProcess` failures are per-step failures reported in the
+    /// returned text exactly alike. The report keeps the
+    /// scheduler-managed wording for the unapplied placement (Linux
+    /// says so outright; Windows says affinity was left to / failed
+    /// through the scheduler path).
     #[test]
-    fn tune_with_dead_pid_is_ok_and_scheduler_managed_on_linux() {
+    fn tune_with_dead_pid_is_reported_not_fatal() {
         let report = super::tune_qemu_process(u32::MAX, 4).expect("dead-pid tuning is non-fatal");
         assert!(report.contains("host:"), "{report}");
+        #[cfg(windows)]
+        assert!(
+            report.contains("OpenProcess") || report.contains("scheduler"),
+            "{report}"
+        );
+        #[cfg(not(windows))]
         assert!(report.contains("scheduler-managed"), "{report}");
     }
 

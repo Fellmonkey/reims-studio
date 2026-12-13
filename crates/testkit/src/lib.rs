@@ -31,9 +31,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::io::Read;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use reims_core::contracts::{
     Channel, EngineIndex, EngineManifest, EngineRelease, HostOs, INDEX_SCHEMA_VERSION,
@@ -119,6 +121,201 @@ pub fn write_tree(root: &Path, spec: &[(&str, &str)]) -> io::Result<()> {
         write_file(&root.join(relative), contents)?;
     }
     Ok(())
+}
+
+/// Writes an executable shim named `name` inside `dir` and returns
+/// the path written: the Windows body as a `.cmd` batch file (an
+/// existing `.cmd`/`.bat`/`.exe` suffix is kept) on Windows, the Unix
+/// body as a `0o755` file elsewhere. This is the one place the
+/// per-test `write_script`/`make_executable` copies live, so a test
+/// that fakes `qemu-img`/`reims-ctl` states both bodies once instead
+/// of restating the extension and permission dance per call site.
+///
+/// Note the Windows limit: a `.cmd` shim only stands in where the
+/// production code resolves the tool by the shim's own path (an
+/// explicitly passed tool path). Where production resolves
+/// `qemu-img.exe` inside a bundle, no batch file can occupy that
+/// name — such tests stay Unix-only (see the `vm import` e2e test).
+///
+/// # Panics
+///
+/// Panics if the shim cannot be written or made executable.
+pub fn write_executable(dir: &Path, name: &str, win_body: &str, unix_body: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let _ = unix_body;
+        let file_name =
+            if name.ends_with(".cmd") || name.ends_with(".bat") || name.ends_with(".exe") {
+                name.to_owned()
+            } else {
+                format!("{name}.cmd")
+            };
+        let path = dir.join(file_name);
+        write_file(&path, win_body).expect("write executable shim");
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win_body;
+        let path = dir.join(name);
+        write_file(&path, unix_body).expect("write executable shim");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&path).expect("shim metadata").permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).expect("shim mode");
+        }
+        path
+    }
+}
+
+/// Creates a symlink `src` -> `dst` (a directory symlink when `src`
+/// is a directory, a file symlink otherwise), returning whether it
+/// was created. `false` means the host refused both the symlink and
+/// (for directories on Windows) a junction — on Windows without
+/// Developer Mode or elevation a file symlink is normally refused,
+/// but a directory junction needs no privilege, so directory links
+/// still get created for real on such hosts — and the caller skips
+/// its symlink assertions instead of failing (the
+/// `provision/lifecycle` tests' pattern, shared here).
+pub fn make_symlink(src: &Path, dst: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        if src.is_dir() {
+            if std::os::windows::fs::symlink_dir(src, dst).is_ok() {
+                return true;
+            }
+            // Junction fallback: `mklink /J` needs no Developer Mode
+            // or elevation, unlike a directory symlink, so a refused
+            // symlink on a plain Windows host still yields a real
+            // directory link (which `symlink_metadata` reports as a
+            // symlink) instead of a silent skip in the caller.
+            let created = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(dst)
+                .arg(src)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            matches!(created, Ok(status) if status.success()) && dst.symlink_metadata().is_ok()
+        } else {
+            std::os::windows::fs::symlink_file(src, dst).is_ok()
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (src, dst);
+        false
+    }
+}
+
+/// Serializes tests that mutate process-global state (environment
+/// variables such as `PATH` or `REIMS_CLIP_TOOL`): tests in one
+/// binary run on parallel threads, so two env-mutating tests racing
+/// would observe each other's values. Mirrors the QMP session lock
+/// pattern (`crate::qmp::lock_for_test` in the app crate): a static
+/// mutex plus a poison-recovering guard, so one panicking holder
+/// does not cascade into every later test.
+pub static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Takes [`TEST_LOCK`], recovering from poison so one panicking
+/// env-mutating test does not cascade into every later one.
+pub fn lock_for_test() -> MutexGuard<'static, ()> {
+    TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Binds a loopback [`tokio::net::TcpListener`] on an ephemeral port
+/// (`("127.0.0.1", 0)`), retrying on `AddrInUse`.
+///
+/// Binding port 0 cannot collide with a fixed test port, but on
+/// Windows a burst of parallel loopback binds can still transiently
+/// fail with `AddrInUse` while the ephemeral range churns; retrying
+/// a few times with a small pause turns that flake into a pass
+/// instead of migrating call sites off port 0.
+///
+/// # Errors
+///
+/// Returns the first non-`AddrInUse` bind error immediately, or the
+/// last `AddrInUse` error after the retry budget is exhausted.
+pub async fn bind_ephemeral_with_retry() -> io::Result<tokio::net::TcpListener> {
+    Ok(bind_ephemeral_with_retry_addr().await?.0)
+}
+
+/// [`bind_ephemeral_with_retry`], returning the listener together
+/// with its bound loopback address.
+///
+/// # Errors
+///
+/// Returns the first non-`AddrInUse` bind error immediately, or the
+/// last `AddrInUse` error after the retry budget is exhausted.
+pub async fn bind_ephemeral_with_retry_addr() -> io::Result<(tokio::net::TcpListener, SocketAddr)> {
+    const ATTEMPTS: u32 = 20;
+    let mut last_error: Option<io::Error> = None;
+    for attempt in 0..ATTEMPTS {
+        match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
+            Ok(listener) => {
+                let address = listener.local_addr()?;
+                return Ok((listener, address));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && attempt + 1 < ATTEMPTS => {
+                last_error = Some(error);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "ephemeral loopback bind exhausted its retries",
+        )
+    }))
+}
+
+/// Connects a [`tokio::net::TcpStream`] to `address`, retrying on
+/// `AddrInUse`.
+///
+/// Under parallel loopback load, a client's connect can fail with
+/// `AddrInUse` on Windows: the kernel's ephemeral source-port pick
+/// collides with a `TIME_WAIT` tuple left by an earlier test.
+/// Retrying picks a fresh source port, which turns that flake into
+/// a pass; any other error (notably `ConnectionRefused` from a
+/// server that is really down) still fails immediately.
+///
+/// # Errors
+///
+/// Returns the first non-`AddrInUse` connect error immediately, or
+/// the last `AddrInUse` error after the retry budget is exhausted.
+pub async fn connect_with_retry(address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
+    // AddrInUse fails instantly (the kernel refuses the ephemeral
+    // pick), so a generous attempt count costs at most ~1s of 10ms
+    // pauses and only on the flake path — the 20-attempt budget was
+    // exhausted under full-workspace parallel loopback churn.
+    const ATTEMPTS: u32 = 100;
+    let mut last_error: Option<io::Error> = None;
+    for attempt in 0..ATTEMPTS {
+        match tokio::net::TcpStream::connect(address).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && attempt + 1 < ATTEMPTS => {
+                last_error = Some(error);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "loopback connect exhausted its retries",
+        )
+    }))
 }
 
 /// Returns the workspace root at or above `manifest_dir`.
@@ -398,6 +595,96 @@ mod tests {
             "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
         );
         assert_eq!(sha256("abc").len(), 64);
+    }
+
+    #[test]
+    fn executable_shims_and_symlinks_follow_the_host_rules() {
+        let root = temp_root();
+        let dir = root.path();
+        let shim = crate::write_executable(
+            dir,
+            "fake-tool",
+            "@echo off\r\necho from-cmd\r\n",
+            "#!/bin/sh\necho from-sh\n",
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            shim.file_name().and_then(|n| n.to_str()),
+            Some("fake-tool.cmd")
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(shim.file_name().and_then(|n| n.to_str()), Some("fake-tool"));
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&shim).expect("shim meta").permissions().mode();
+            assert_ne!(mode & 0o111, 0, "unix shim must be executable");
+        }
+        let output = std::process::Command::new(&shim)
+            .output()
+            .expect("run shim");
+        assert!(output.status.success(), "shim run failed: {output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        #[cfg(windows)]
+        assert!(text.contains("from-cmd"), "{text}");
+        #[cfg(not(windows))]
+        assert!(text.contains("from-sh"), "{text}");
+
+        // Symlink creation may be refused (Windows without privilege):
+        // the helper reports that instead of panicking, and a created
+        // link resolves to the target's bytes.
+        root.write("real.txt", b"payload");
+        let link = root.join("link.txt");
+        if crate::make_symlink(&root.join("real.txt"), &link) {
+            assert_eq!(fs::read(&link).expect("linked bytes"), b"payload");
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_ephemeral_with_retry_binds_a_loopback_port() {
+        let (listener, address) = crate::bind_ephemeral_with_retry_addr()
+            .await
+            .expect("ephemeral bind");
+        assert_eq!(address.ip(), std::net::IpAddr::from([127, 0, 0, 1]));
+        assert_ne!(address.port(), 0, "the kernel picked a real port");
+        assert_eq!(
+            listener.local_addr().expect("listener addr"),
+            address,
+            "the returned address is the listener's own"
+        );
+        let via_retry = crate::connect_with_retry(address)
+            .await
+            .expect("connect through the retry helper");
+        drop(via_retry);
+        let second = crate::bind_ephemeral_with_retry()
+            .await
+            .expect("listener-only bind");
+        let second_addr = second.local_addr().expect("second addr");
+        assert_ne!(second_addr.port(), 0);
+        assert_ne!(second_addr, address, "ephemeral ports are unique");
+    }
+
+    #[test]
+    fn directory_links_resolve_through_the_helper() {
+        // On Windows without Developer Mode the directory may arrive
+        // as a junction instead of a symlink; either way a created
+        // link must resolve to the target's bytes, and a refused
+        // link is reported (never a panic).
+        let root = temp_root();
+        root.write("realdir/inner.txt", b"payload");
+        let link = root.join("linkdir");
+        if crate::make_symlink(&root.join("realdir"), &link) {
+            assert_eq!(
+                fs::read(link.join("inner.txt")).expect("linked bytes"),
+                b"payload"
+            );
+            assert!(
+                link.symlink_metadata()
+                    .expect("link metadata")
+                    .file_type()
+                    .is_symlink(),
+                "a created directory link (symlink or junction) reads as a symlink"
+            );
+        }
     }
 
     #[test]

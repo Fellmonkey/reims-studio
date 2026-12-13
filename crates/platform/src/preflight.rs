@@ -5,8 +5,8 @@
 //! ```
 //! use reims_core::contracts::{CpuVendor, HostOs};
 //! use reims_platform::preflight::{
-//!     AudioInput, GpuInput, HostInput, LinuxInput, PreflightDoctor, PreflightInput, VulkanInput,
-//!     WhpxState,
+//!     AudioInput, GpuInput, HostInput, LinuxInput, NetworkInput, PreflightDoctor, PreflightInput,
+//!     VulkanInput, WhpxState,
 //! };
 //!
 //! let input = PreflightInput {
@@ -56,6 +56,13 @@
 //!         audio_enabled: true,
 //!         sound_output: Some(true),
 //!         sound_input: Some(true),
+//!     },
+//!     network: NetworkInput {
+//!         npcap_available: Some(true),
+//!         linux_iproute2: Some(true),
+//!         linux_tun_device: Some(true),
+//!         linux_bridge_present: Some(true),
+//!         linux_bridge_vms: 0,
 //!     },
 //! };
 //! let report = PreflightDoctor.check(&input);
@@ -187,6 +194,8 @@ pub struct PreflightInput {
     pub gpu: GpuInput,
     /// Guest audio setting and the host's audio devices.
     pub audio: AudioInput,
+    /// Packetbridge networking facts (Npcap on Windows).
+    pub network: NetworkInput,
 }
 
 /// Machine-wide host facts that every check may need.
@@ -313,6 +322,41 @@ pub struct AudioInput {
     pub sound_input: Option<bool>,
 }
 
+/// Packetbridge networking facts. The bridge mode forwards guest frames
+/// through Npcap capture on a physical uplink, so the Windows-only
+/// `npcap` rule judges it; every other mode (NAT, off) runs without it,
+/// which is why a missing Npcap only warns here — the bridge *plan*
+/// refuses at VM start instead of the Doctor blocking every VM.
+///
+/// On Linux bridge mode instead attaches the guest NIC to a kernel TAP
+/// device on a host bridge, so the `bridge-linux` rule judges the TAP
+/// prerequisites (iproute2, `/dev/net/tun`, a bridge interface). That
+/// rule only speaks when at least one stored VM actually uses bridge
+/// mode (`linux_bridge_vms > 0`, supplied by the app layer, which owns
+/// the VM list): a NAT-only Linux host is never warned about bridges
+/// it does not use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkInput {
+    /// Whether Npcap binaries are installed (`wpcap.dll`/`Packet.dll`
+    /// under `System32\Npcap`). `None` when no probe could tell (a
+    /// non-Windows host never asks), which warns as unknown rather than
+    /// inventing either answer.
+    pub npcap_available: Option<bool>,
+    /// Whether iproute2's `ip` command is on `PATH` (Linux TAP path).
+    /// `None` off Linux / when unprobed, which counts as missing.
+    pub linux_iproute2: Option<bool>,
+    /// Whether `/dev/net/tun` exists (Linux TAP path). `None` off
+    /// Linux / when unprobed, which counts as missing.
+    pub linux_tun_device: Option<bool>,
+    /// Whether any kernel bridge interface exists (the shared
+    /// `reimsbr0` or a user bridge the VM selected as uplink). `None`
+    /// off Linux / when unprobed, which counts as missing.
+    pub linux_bridge_present: Option<bool>,
+    /// How many stored VMs run in bridge mode (the app layer's count;
+    /// `0` outside a real diagnose run, which keeps the rule silent).
+    pub linux_bridge_vms: usize,
+}
+
 /// Result of all Pre-Flight checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreflightReport {
@@ -393,10 +437,21 @@ const COMMON_RULES: &[Rule] = &[
 ];
 
 /// Rules that only Windows runs.
-const WINDOWS_RULES: &[Rule] = &[whpx_rule, hyperv_hypervisor_rule, whpx_reset_rule];
+const WINDOWS_RULES: &[Rule] = &[
+    whpx_rule,
+    hyperv_hypervisor_rule,
+    whpx_reset_rule,
+    npcap_rule,
+];
 
 /// Rules that only Linux runs: the kernel and its device nodes.
-const LINUX_RULES: &[Rule] = &[kernel_rule, kvm_rule, kvm_ignore_msrs_rule, udmabuf_rule];
+const LINUX_RULES: &[Rule] = &[
+    kernel_rule,
+    kvm_rule,
+    kvm_ignore_msrs_rule,
+    udmabuf_rule,
+    bridge_linux_rule,
+];
 
 /// Renderer and GPU visibility rules, run on every host after the OS block.
 const RENDER_RULES: &[Rule] = &[color_depth_rule, vulkan_rule];
@@ -632,6 +687,84 @@ fn probe_whpx_reset_partition() -> bool {
 #[cfg(not(windows))]
 fn probe_whpx_reset_partition() -> bool {
     true
+}
+
+/// Npcap backs bridge networking mode only: NAT and off VMs run fine
+/// without it, so its absence is a Warning here, never a Blocker — the
+/// bridge plan refuses at VM start with the actionable message. Like
+/// [`whpx_reset_rule`], a present Npcap stays silent (no Ok row), so a
+/// healthy host's finding order is unchanged. `None` (the probe could
+/// not tell) warns as unknown rather than inventing installed/missing.
+fn npcap_rule(input: &PreflightInput, context: &mut CheckContext) {
+    if input.host.os != HostOs::Windows {
+        return;
+    }
+    match input.network.npcap_available {
+        Some(true) => {}
+        Some(false) => context.push(Finding::keyed(
+            "npcap",
+            Level::Warning,
+            "missing",
+            "Npcap is not installed: bridge networking mode is unavailable \
+             (NAT and off modes are unaffected). Install Npcap to bridge a \
+             guest to a physical uplink.",
+            Vec::new(),
+        )),
+        None => context.push(Finding::keyed(
+            "npcap",
+            Level::Warning,
+            "unknown",
+            "Npcap presence could not be verified: bridge networking mode \
+             may be unavailable. NAT and off modes are unaffected.",
+            Vec::new(),
+        )),
+    }
+}
+
+/// Linux bridge networking runs the guest NIC over a kernel TAP device
+/// attached to a host bridge — no capture stack, hence no `npcap` rule
+/// here. The path still needs host prerequisites: iproute2 (`ip`), the
+/// `/dev/net/tun` device, and a bridge interface to attach to (the
+/// shared `reimsbr0` the `bridge-prepare` fix creates, or a bridge the
+/// user picked as uplink). Like the Npcap warning this never blocks
+/// (NAT/off VMs start fine — the bridge start itself refuses with the
+/// actionable sentence), and it stays silent when every prerequisite
+/// is present, exactly like a present Npcap. It also stays silent when
+/// no stored VM uses bridge mode (`linux_bridge_vms == 0`): warning a
+/// NAT-only host about bridges it never asked for would be noise.
+fn bridge_linux_rule(input: &PreflightInput, context: &mut CheckContext) {
+    let count = input.network.linux_bridge_vms;
+    if count == 0 {
+        return;
+    }
+    let mut missing: Vec<&'static str> = Vec::new();
+    if input.network.linux_iproute2 != Some(true) {
+        missing.push("iproute2 (ip command)");
+    }
+    if input.network.linux_tun_device != Some(true) {
+        missing.push("/dev/net/tun device");
+    }
+    if input.network.linux_bridge_present != Some(true) {
+        missing.push("a bridge interface (the bridge-prepare fix creates reimsbr0)");
+    }
+    if missing.is_empty() {
+        return;
+    }
+    let missing_text = missing.join(", ");
+    context.push(Finding::keyed(
+        "bridge-linux",
+        Level::Warning,
+        "missing",
+        format!(
+            "{count} VM(s) use bridge networking, but Linux TAP bridge prerequisites \
+             are missing: {missing_text}. NAT and off modes work; apply the \
+             bridge-prepare fix or install the missing pieces.",
+        ),
+        vec![
+            (String::from("count"), count.to_string()),
+            (String::from("missing"), missing_text),
+        ],
+    ));
 }
 
 fn color_depth_rule(input: &PreflightInput, context: &mut CheckContext) {
@@ -1220,6 +1353,7 @@ mod tests {
     use crate::HostInput;
     use crate::Level;
     use crate::LinuxInput;
+    use crate::NetworkInput;
     use crate::PreflightDoctor;
     use crate::PreflightInput;
     use crate::PreflightReport;
@@ -1278,6 +1412,13 @@ mod tests {
                 audio_enabled: true,
                 sound_output: Some(true),
                 sound_input: Some(true),
+            },
+            network: NetworkInput {
+                npcap_available: Some(true),
+                linux_iproute2: Some(true),
+                linux_tun_device: Some(true),
+                linux_bridge_present: Some(true),
+                linux_bridge_vms: 0,
             },
         }
     }
@@ -1901,6 +2042,13 @@ mod tests {
                 sound_output: Some(true),
                 sound_input: Some(true),
             },
+            network: NetworkInput {
+                npcap_available: Some(true),
+                linux_iproute2: Some(true),
+                linux_tun_device: Some(true),
+                linux_bridge_present: Some(true),
+                linux_bridge_vms: 0,
+            },
         };
         let report = PreflightDoctor.check(&grouped);
         assert_eq!(report, PreflightDoctor.check(&input(HostOs::Linux)));
@@ -2039,6 +2187,158 @@ mod tests {
         assert_eq!(finding.level, Level::Warning);
         assert!(finding.message.contains("1.2.154"), "{}", finding.message);
         assert!(finding.message.contains("1.3"), "{}", finding.message);
+    }
+
+    /// Npcap backs bridge mode only: missing or unknown warns on Windows
+    /// (never blocks — NAT/off VMs must still start), present stays
+    /// silent like the WHPX-reset note, and Linux never reports it.
+    #[test]
+    fn npcap_missing_warns_on_windows_without_blocking() {
+        let mut missing = input(HostOs::Windows);
+        missing.network.npcap_available = Some(false);
+        let report = PreflightDoctor.check(&missing);
+        assert_eq!(level_of(&report, "npcap"), Some(Level::Warning));
+        assert!(
+            !report.has_blocker(),
+            "missing Npcap must not block NAT VMs"
+        );
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == "npcap")
+            .expect("npcap finding");
+        assert_eq!(finding.variant, "missing");
+        assert!(
+            finding.message.contains("Npcap is not installed"),
+            "{}",
+            finding.message
+        );
+
+        let mut unknown = input(HostOs::Windows);
+        unknown.network.npcap_available = None;
+        let report = PreflightDoctor.check(&unknown);
+        assert_eq!(level_of(&report, "npcap"), Some(Level::Warning));
+        assert!(!report.has_blocker());
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .find(|finding| finding.code == "npcap")
+                .expect("npcap unknown finding")
+                .variant,
+            "unknown"
+        );
+
+        // Present: silent, so the pinned healthy-host order stands.
+        let present = PreflightDoctor.check(&input(HostOs::Windows));
+        assert_eq!(level_of(&present, "npcap"), None);
+
+        // Linux: Npcap is a Windows capture stack; the rule stays silent
+        // whatever the injected fact says.
+        for available in [Some(true), Some(false), None] {
+            let mut linux = input(HostOs::Linux);
+            linux.network.npcap_available = available;
+            let report = PreflightDoctor.check(&linux);
+            assert_eq!(
+                level_of(&report, "npcap"),
+                None,
+                "Linux must not report npcap ({available:?})"
+            );
+        }
+    }
+
+    /// Linux TAP bridge prerequisites: silent without bridge VMs or
+    /// when everything is present; one Warning naming every missing
+    /// piece (never a blocker — NAT/off still start); Windows never
+    /// reports it.
+    #[test]
+    fn bridge_linux_rule_warns_only_for_bridge_vms_with_missing_prerequisites() {
+        let ready = |input: &mut PreflightInput| {
+            input.network.linux_bridge_vms = 2;
+            input.network.linux_iproute2 = Some(true);
+            input.network.linux_tun_device = Some(true);
+            input.network.linux_bridge_present = Some(true);
+        };
+
+        // No bridge VM: silent even with everything missing.
+        let mut no_bridge_vm = input(HostOs::Linux);
+        no_bridge_vm.network.linux_iproute2 = Some(false);
+        no_bridge_vm.network.linux_tun_device = Some(false);
+        no_bridge_vm.network.linux_bridge_present = Some(false);
+        assert_eq!(
+            level_of(&PreflightDoctor.check(&no_bridge_vm), "bridge-linux"),
+            None
+        );
+
+        // Bridge VMs + every prerequisite present: silent (like a
+        // present Npcap on Windows).
+        let mut all_ready = input(HostOs::Linux);
+        ready(&mut all_ready);
+        assert_eq!(
+            level_of(&PreflightDoctor.check(&all_ready), "bridge-linux"),
+            None
+        );
+
+        // Bridge VMs + no bridge interface: the actionable warning.
+        let mut no_bridge = input(HostOs::Linux);
+        ready(&mut no_bridge);
+        no_bridge.network.linux_bridge_present = Some(false);
+        let report = PreflightDoctor.check(&no_bridge);
+        assert!(
+            !report.has_blocker(),
+            "missing bridge must not block NAT VMs"
+        );
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == "bridge-linux")
+            .expect("bridge-linux finding");
+        assert_eq!(finding.level, Level::Warning);
+        assert_eq!(finding.variant, "missing");
+        assert!(
+            finding.message.contains("2 VM(s)") && finding.message.contains("reimsbr0"),
+            "{}",
+            finding.message
+        );
+        assert_eq!(
+            finding.params,
+            vec![
+                (String::from("count"), String::from("2")),
+                (
+                    String::from("missing"),
+                    String::from("a bridge interface (the bridge-prepare fix creates reimsbr0)")
+                ),
+            ]
+        );
+
+        // Everything missing (including unprobed None): all three named.
+        let mut bare = input(HostOs::Linux);
+        bare.network.linux_bridge_vms = 1;
+        bare.network.linux_iproute2 = None;
+        bare.network.linux_tun_device = Some(false);
+        bare.network.linux_bridge_present = None;
+        let report = PreflightDoctor.check(&bare);
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == "bridge-linux")
+            .expect("bridge-linux finding");
+        assert!(finding.message.contains("iproute2"), "{}", finding.message);
+        assert!(
+            finding.message.contains("/dev/net/tun"),
+            "{}",
+            finding.message
+        );
+        assert!(finding.message.contains("reimsbr0"), "{}", finding.message);
+
+        // Windows: the Linux rule never runs, whatever the facts say.
+        let mut windows = input(HostOs::Windows);
+        ready(&mut windows);
+        windows.network.linux_bridge_present = Some(false);
+        assert_eq!(
+            level_of(&PreflightDoctor.check(&windows), "bridge-linux"),
+            None
+        );
     }
 
     /// The first surface of the feature: 1.3 is a green check.

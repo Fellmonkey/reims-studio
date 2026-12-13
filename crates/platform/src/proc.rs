@@ -6,6 +6,7 @@
 //! worker forever: on expiry the child is killed and reaped and the
 //! caller keeps its no-tool fallback answer.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// First executable named in `names` found on `PATH`, checking each name
@@ -45,6 +46,27 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Single-quotes `value` for PowerShell: embedded single quotes are
+/// doubled, the one escape a single-quoted PowerShell string has.
+/// The one spelling every PowerShell-quoting caller shares (autostart
+/// shortcut creation, the update installer script).
+#[must_use]
+pub fn powershell_single_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// The desktop elevation helper name: `pkexec` when one is on `PATH`,
+/// else `sudo` (the graphical-prompt preference every elevated Linux
+/// caller shares, instead of each open-coding the fallback).
+#[must_use]
+pub fn elevation_helper() -> &'static str {
+    if find_executable(&["pkexec"]).is_some() {
+        "pkexec"
+    } else {
+        "sudo"
+    }
+}
+
 /// Runs `program args...` capturing stdout/stderr, bounded by `timeout`:
 /// on expiry the child is killed and reaped and `None` is returned. Pipe
 /// reads run on helper threads reporting through channels, so a child
@@ -55,6 +77,53 @@ pub fn is_executable_file(path: &Path) -> bool {
 pub fn run_bounded_output(
     program: &str,
     args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
+    run_bounded_output_inner(Path::new(program), &owned, &[], &[], timeout)
+}
+
+/// [`run_bounded_output`] for a program named by path (a bundled tool
+/// binary, a resolved helper path): same bound and pipe discipline,
+/// with native `OsStr` arguments so non-UTF-8 paths reach the tool
+/// byte-for-byte.
+pub fn run_bounded_output_path(
+    program: &Path,
+    args: &[impl AsRef<OsStr>],
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    let owned: Vec<OsString> = args.iter().map(|arg| arg.as_ref().to_os_string()).collect();
+    run_bounded_output_inner(program, &owned, &[], &[], timeout)
+}
+
+/// [`run_bounded_output_path`] with explicit environment adjustments:
+/// `sets` are applied on top of the inherited environment (after the
+/// always-stripped clip-tool daemonize vars), `removes` name variables
+/// to unset (a caller that must not inherit e.g. a loader filter).
+pub fn run_bounded_output_env(
+    program: &Path,
+    args: &[impl AsRef<OsStr>],
+    sets: &[(impl AsRef<OsStr>, impl AsRef<OsStr>)],
+    removes: &[impl AsRef<OsStr>],
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    let owned_args: Vec<OsString> = args.iter().map(|arg| arg.as_ref().to_os_string()).collect();
+    let owned_sets: Vec<(OsString, OsString)> = sets
+        .iter()
+        .map(|(key, value)| (key.as_ref().to_os_string(), value.as_ref().to_os_string()))
+        .collect();
+    let owned_removes: Vec<OsString> = removes
+        .iter()
+        .map(|key| key.as_ref().to_os_string())
+        .collect();
+    run_bounded_output_inner(program, &owned_args, &owned_sets, &owned_removes, timeout)
+}
+
+fn run_bounded_output_inner(
+    program: &Path,
+    args: &[OsString],
+    env_sets: &[(OsString, OsString)],
+    env_removes: &[OsString],
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
     use std::io::Read;
@@ -72,6 +141,12 @@ pub fn run_bounded_output(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in env_sets {
+        command.env(key, value);
+    }
+    for key in env_removes {
+        command.env_remove(key);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -320,6 +395,10 @@ mod tests {
         reason = "edition 2024 makes env mutation unsafe; PATH is restored before assertions"
     )]
     fn find_executable_searches_name_major_over_path() {
+        // Serializes against any other env-mutating test in this
+        // binary: PATH is process-global, so a parallel test must
+        // never observe (or restore over) this test's stub PATH.
+        let _env_lock = reims_testkit::lock_for_test();
         // `beta` sits in the FIRST PATH entry, `alpha` only in the second:
         // name-major order means `alpha` (names[0]) still wins when both
         // are asked for.
@@ -359,5 +438,23 @@ mod tests {
         assert_eq!(missing, None);
         let _ = std::fs::remove_dir_all(&first_dir);
         let _ = std::fs::remove_dir_all(&second_dir);
+    }
+
+    #[test]
+    fn powershell_single_quoted_doubles_embedded_quotes() {
+        use super::powershell_single_quoted;
+        assert_eq!(powershell_single_quoted("a'b"), "'a''b'");
+        assert_eq!(powershell_single_quoted("plain"), "'plain'");
+        assert_eq!(powershell_single_quoted(""), "''");
+    }
+
+    #[test]
+    fn elevation_helper_names_a_known_helper() {
+        use super::elevation_helper;
+        assert!(
+            matches!(elevation_helper(), "pkexec" | "sudo"),
+            "{}",
+            elevation_helper()
+        );
     }
 }

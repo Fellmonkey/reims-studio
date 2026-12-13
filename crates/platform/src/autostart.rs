@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::time::Duration;
 
+use crate::proc::powershell_single_quoted;
+
 /// How long the Windows shortcut creation may take before it is killed
 /// and reported as an error. PowerShell cold start is seconds at worst.
 #[cfg(windows)]
@@ -60,12 +62,6 @@ pub fn apply_autostart(enabled: bool, exe: &Path, workdir: &Path) -> Result<(), 
             "launch at login is not supported on this platform",
         ))
     }
-}
-
-/// Single-quotes `value` for PowerShell: embedded single quotes are
-/// doubled, the one escape a single-quoted PowerShell string has.
-fn powershell_single_quoted(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 /// The per-user Startup shortcut path under an `%APPDATA%` root.

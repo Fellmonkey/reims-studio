@@ -11,7 +11,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use reims_core::contracts::{
-    Channel, DiskBus, EngineManifest, GraphicsMode, GuestForward, HiDpi, HostOs, VmConfig,
+    Channel, DiskBus, EngineManifest, GraphicsMode, GuestForward, HiDpi, HostOs, NetworkConfig,
+    NetworkMode, VmConfig,
 };
 use reims_platform::adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
 
@@ -50,6 +51,11 @@ fn spec(
         gpu_select: String::new(),
         gpu_ids: None,
         gpu_driver_file: None,
+        bridge_socket: None,
+        tap_ifname: None,
+        mgmt_out_socket: None,
+        mgmt_in_socket: None,
+        provision_image: None,
     }
 }
 
@@ -83,6 +89,7 @@ struct Case {
     installer: bool,
     forwards: bool,
     lock_aspect: bool,
+    network: NetworkMode,
 }
 
 const CASES: &[Case] = &[
@@ -95,6 +102,7 @@ const CASES: &[Case] = &[
         installer: true,
         forwards: false,
         lock_aspect: false,
+        network: NetworkMode::Nat,
     },
     Case {
         name: "linux-svga-sata-noaudio",
@@ -105,6 +113,7 @@ const CASES: &[Case] = &[
         installer: false,
         forwards: false,
         lock_aspect: false,
+        network: NetworkMode::Nat,
     },
     Case {
         name: "linux-lavapipe-nvme-audio",
@@ -115,6 +124,7 @@ const CASES: &[Case] = &[
         installer: false,
         forwards: false,
         lock_aspect: false,
+        network: NetworkMode::Nat,
     },
     Case {
         name: "windows-reims-nvme-audio-installer",
@@ -125,6 +135,7 @@ const CASES: &[Case] = &[
         installer: true,
         forwards: false,
         lock_aspect: false,
+        network: NetworkMode::Nat,
     },
     Case {
         name: "windows-svga-nvme-noaudio",
@@ -135,6 +146,7 @@ const CASES: &[Case] = &[
         installer: false,
         forwards: false,
         lock_aspect: false,
+        network: NetworkMode::Nat,
     },
     Case {
         name: "windows-lavapipe-sata-audio",
@@ -145,6 +157,7 @@ const CASES: &[Case] = &[
         installer: false,
         forwards: false,
         lock_aspect: false,
+        network: NetworkMode::Nat,
     },
     Case {
         name: "linux-reims-nvme-audio-forwards",
@@ -155,6 +168,7 @@ const CASES: &[Case] = &[
         installer: false,
         forwards: true,
         lock_aspect: false,
+        network: NetworkMode::Nat,
     },
     Case {
         name: "windows-reims-nvme-audio-forwards",
@@ -165,6 +179,7 @@ const CASES: &[Case] = &[
         installer: false,
         forwards: true,
         lock_aspect: false,
+        network: NetworkMode::Nat,
     },
     // Locked: the device carries the reduced shape (`resolution=16:9`)
     // and no legacy aspect-lock env var, unlike the unlocked installer
@@ -178,6 +193,45 @@ const CASES: &[Case] = &[
         installer: true,
         forwards: false,
         lock_aspect: true,
+        network: NetworkMode::Nat,
+    },
+    // Bridge: `stream` main netdev on the packetbridge socket at the
+    // usual slot, plus the management pair; no SLIRP main netdev.
+    Case {
+        name: "windows-reims-nvme-audio-bridge",
+        os: HostOs::Windows,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+        forwards: false,
+        lock_aspect: false,
+        network: NetworkMode::Bridge,
+    },
+    // Linux bridge: kernel TAP main netdev (no stream chardev) under
+    // the same owned id, plus the management pair.
+    Case {
+        name: "linux-reims-nvme-audio-bridge",
+        os: HostOs::Linux,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+        forwards: false,
+        lock_aspect: false,
+        network: NetworkMode::Bridge,
+    },
+    // Off: no main NIC at all, only the management pair.
+    Case {
+        name: "linux-reims-nvme-audio-netoff",
+        os: HostOs::Linux,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+        forwards: false,
+        lock_aspect: false,
+        network: NetworkMode::Off,
     },
 ];
 
@@ -195,6 +249,23 @@ fn built(case: &Case) -> CommandSpec {
         spec.vm.forwards = vec![GuestForward::ssh_loopback(), GuestForward::smb_lan()];
     }
     spec.vm.lock_aspect_ratio = case.lock_aspect;
+    if case.network != NetworkMode::Nat {
+        spec.vm.set_network_config(NetworkConfig {
+            mode: case.network,
+            uplink_guid: Some(String::from("{12345678-9abc-def0-1122-334455667788}")),
+            uplink_name: Some(String::from("Ethernet")),
+            mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+        });
+        spec.bridge_socket = Some(String::from("/tmp/vm/bridge.sock"));
+        // The Linux bridge case renders the TAP path: `built` derives
+        // the deterministic tap name for the fixture VM
+        // (`reims-maco-4c16` is `tap_ifname_for("macos-tahoe")`).
+        if case.os == HostOs::Linux && case.network == NetworkMode::Bridge {
+            spec.tap_ifname = Some(String::from("reims-maco-4c16"));
+        }
+        spec.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
+        spec.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt-in.sock"));
+    }
     adapter.build(&spec).expect("command")
 }
 
@@ -225,6 +296,27 @@ fn bless() {
         let path = fixture_dir().join(format!("{}.txt", case.name));
         std::fs::write(path, render(&built(case))).expect("write snapshot");
     }
+}
+
+/// REIMSPROV golden: the provision pair renders after the USB devices
+/// (mirrors the windows installer case plus exactly one drive/device
+/// pair); the other snapshots are unchanged because their specs carry
+/// no provision image.
+#[test]
+fn provision_snapshot_matches_golden() {
+    let mut input = spec(
+        HostOs::Windows,
+        GraphicsMode::Reims,
+        DiskBus::Nvme,
+        true,
+        true,
+    );
+    input.provision_image = Some(String::from(".reims-studio-provision.img"));
+    let adapter = EngineAdapter::for_abi(1).expect("adapter");
+    let command = adapter.build(&input).expect("provision command");
+    let raw = std::fs::read_to_string(fixture_dir().join("windows-reims-nvme-audio-provision.txt"))
+        .expect("provision golden");
+    assert_eq!(render(&command), raw.replace("\r\n", "\n"));
 }
 
 #[test]
