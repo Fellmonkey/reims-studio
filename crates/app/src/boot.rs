@@ -671,6 +671,9 @@ pub(crate) fn boot_from(
         seed_audio,
         seed_graphics,
         seed_disk_bus,
+        seed_verbose,
+        seed_mac,
+        seed_target_display,
     ) = vm_config.as_ref().map_or(
         (
             true,
@@ -687,6 +690,9 @@ pub(crate) fn boot_from(
             true,
             reims_core::prelude::GraphicsMode::Reims,
             reims_core::prelude::DiskBus::Nvme,
+            false,
+            String::from("52:54:00:11:22:33"),
+            String::new(),
         ),
         |config| {
             (
@@ -704,9 +710,18 @@ pub(crate) fn boot_from(
                 config.audio,
                 config.graphics,
                 config.disk_bus,
+                config.verbose,
+                config.mac.clone(),
+                config.target_display.clone().unwrap_or_default(),
             )
         },
     );
+    // Clipboard limit drafts are the seeded policy's byte caps shown in
+    // whole MiB (the card's input unit; the contract range is bytes).
+    let mib = |bytes: u64| (bytes / (1024 * 1024)).to_string();
+    let seed_limit_text_mib = mib(seed_clipboard.limits.max_text_bytes);
+    let seed_limit_image_mib = mib(seed_clipboard.limits.max_image_bytes);
+    let seed_limit_files_mib = mib(seed_clipboard.limits.max_files_bytes);
     let mut studio = Studio {
         portable_root,
         sentinel,
@@ -756,6 +771,16 @@ pub(crate) fn boot_from(
             drop_to_guest: seed_drop_to_guest,
             ime_bridge: seed_ime_bridge,
             clipboard: seed_clipboard,
+            clipboard_limit_text_mib: seed_limit_text_mib,
+            clipboard_limit_image_mib: seed_limit_image_mib,
+            clipboard_limit_files_mib: seed_limit_files_mib,
+            verbose: seed_verbose,
+            mac: seed_mac,
+            usb_draft: String::new(),
+            target_display: seed_target_display,
+            shared_folder_id_draft: String::new(),
+            shared_folder_path_draft: String::new(),
+            shared_folder_writable_draft: true,
             audio: seed_audio,
             graphics: seed_graphics,
             disk_bus: seed_disk_bus,
@@ -892,6 +917,10 @@ pub(crate) fn boot_from(
         doctor: DoctorUiState {
             report: None,
             warning_signature: None,
+            // The previous completed run's finding ids, persisted in
+            // `ui_settings.toml`: the first toast of this session can
+            // already tell new warnings from known ones.
+            previous_finding_ids: prefs.doctor_finding_ids.clone(),
             ran_at: None,
             busy: false,
             fixes: Vec::new(),

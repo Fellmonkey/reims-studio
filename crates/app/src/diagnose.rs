@@ -18,6 +18,7 @@ use crate::set_vm_settings;
 use crate::state::Job;
 use crate::tool_version;
 use crate::ui::theme::Notice;
+use crate::ui::toast::Kind as ToastKind;
 use iced::Task;
 use reims_core::prelude::HostOs;
 use reims_engine_mgr::Tool;
@@ -93,6 +94,15 @@ pub(crate) fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, Strin
                 }
                 _ => None,
             };
+            // Diff against the previous completed run while the
+            // report is still ours to borrow (the summary decides
+            // the completion toast below; the ids become the next
+            // run's baseline).
+            let summary = doctor_summary(
+                studio.doctor.previous_finding_ids.as_deref(),
+                &diagnosis.report,
+            );
+            let current_ids = non_ok_finding_ids(&diagnosis.report);
             studio.doctor.ran_at = Some(std::time::Instant::now());
             studio.doctor.report = Some(diagnosis.report);
             studio.gpu.gpus = diagnosis.gpus;
@@ -105,8 +115,41 @@ pub(crate) fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, Strin
             studio.metrics.cpu_physical = diagnosis.physical_cpus;
             studio.metrics.screen_native = diagnosis.screen_resolution;
             studio.logs.push(studio.locale.tr("act-doctor-done-log"));
-            finish_action(studio, ActionKind::Doctor, ActionResult::Succeeded);
+            // The completion toast carries the summary when this run
+            // has anything to report (see `doctor_summary`): the
+            // ordinary finish toast is replaced by a warning/error
+            // toast naming the blocker/warning counts, what is new
+            // since the last completed run, and a Review action to
+            // the results. An unchanged or clean run keeps the
+            // ordinary informational completion toast.
+            let elapsed = studio
+                .pending_action
+                .as_ref()
+                .map_or(0, |job| job.elapsed_ms());
+            let toast_id = finish_action(studio, ActionKind::Doctor, ActionResult::Succeeded);
+            if let Some(summary) = &summary {
+                studio.toasts.dismiss(toast_id);
+                let kind = if summary.blockers > 0 {
+                    ToastKind::Error
+                } else {
+                    ToastKind::Warning
+                };
+                studio.toasts.push_with_action(
+                    doctor_summary_title(studio, summary),
+                    Some(doctor_summary_description(studio, summary, elapsed)),
+                    kind,
+                    studio.locale.tr("toast-action-review"),
+                    Message::Stage(doctor_results_stage(studio)),
+                );
+            }
             studio.status = Notice::info(studio.locale.tr("act-doctor-complete"));
+            // The completed run becomes the diff baseline for the
+            // next one, in memory and on disk (best effort: a failed
+            // prefs write leaves the in-memory baseline correct for
+            // this session and the next completed run retries).
+            studio.doctor.previous_finding_ids = Some(current_ids);
+            let prefs = crate::actions::current_ui_prefs(studio);
+            let _ = crate::ui::save_ui_prefs(&studio.portable_root, &prefs);
         }
         Err(error) => {
             studio.doctor.report = None;
@@ -413,6 +456,169 @@ pub(crate) fn warning_signature(report: &PreflightReport) -> Option<String> {
     Some(codes.join("|"))
 }
 
+/// The stable id of one finding for the persisted Doctor baseline:
+/// its `code`, qualified by `variant` where the producer words the
+/// same code several ways (the WHPX blockers, the guest-agent
+/// states, ...). Two runs report "the same" finding iff their ids
+/// match; a variant change is a genuinely new finding, while a mere
+/// rewording of `message`/`params` is not.
+pub(crate) fn finding_id(finding: &Finding) -> String {
+    if finding.variant.is_empty() {
+        finding.code.to_owned()
+    } else {
+        format!("{}:{}", finding.code, finding.variant)
+    }
+}
+
+/// Ids of a report's non-passing findings, in report order,
+/// deduplicated (a producer emitting the same check twice must not
+/// look like two findings to the diff).
+pub(crate) fn non_ok_finding_ids(report: &PreflightReport) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for finding in &report.findings {
+        if finding.level == Level::Ok {
+            continue;
+        }
+        let id = finding_id(finding);
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// What the Doctor completion toast must say beyond the ordinary
+/// "checks complete" line, when the run has anything to report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DoctorSummary {
+    /// Blocking findings in this run.
+    pub blockers: usize,
+    /// Warning findings in this run.
+    pub warnings: usize,
+    /// Findings whose id was absent from the previous completed run
+    /// (always 0 on a first run: there is no baseline to be new
+    /// against, and the toast must not claim otherwise).
+    pub new_count: usize,
+    /// The first new finding in report order, for the toast's
+    /// "first: ..." line; `None` when nothing is new.
+    pub first_new: Option<Finding>,
+}
+
+/// The completion-toast summary for a finished run, or `None` for
+/// the ordinary informational toast: a clean run, or a run whose
+/// non-passing set is exactly the previous completed run's (text
+/// unchanged). A first run (`previous: None`) and a run where
+/// findings only disappeared both summarize with counts and no
+/// "new" claim — only ids the baseline never held count as new.
+pub(crate) fn doctor_summary(
+    previous: Option<&[String]>,
+    report: &PreflightReport,
+) -> Option<DoctorSummary> {
+    let (blockers, warnings, _) = report.counts();
+    if blockers + warnings == 0 {
+        return None;
+    }
+    let summary = |new_ids: Vec<String>| {
+        let first_new = report
+            .findings
+            .iter()
+            .find(|finding| finding.level != Level::Ok && new_ids.contains(&finding_id(finding)))
+            .cloned();
+        Some(DoctorSummary {
+            blockers,
+            warnings,
+            new_count: new_ids.len(),
+            first_new,
+        })
+    };
+    let Some(previous) = previous else {
+        return summary(Vec::new());
+    };
+    let current = non_ok_finding_ids(report);
+    let new_ids: Vec<String> = current
+        .iter()
+        .filter(|id| !previous.contains(*id))
+        .cloned()
+        .collect();
+    if new_ids.is_empty() {
+        // Nothing new: identical set (order/duplicates aside) keeps
+        // the ordinary toast; a shrunk set still summarizes the
+        // remaining counts so the toast never hides live issues.
+        let mut before = previous.to_vec();
+        before.sort();
+        before.dedup();
+        let mut now = current;
+        now.sort();
+        if before == now {
+            return None;
+        }
+    }
+    summary(new_ids)
+}
+
+/// The summary toast's title: the blocker/warning counts in the
+/// same wording as the Doctor card (`doctor-blockers` /
+/// `doctor-warnings`, pluralized by Fluent).
+fn doctor_summary_title(studio: &Studio, summary: &DoctorSummary) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if summary.blockers > 0 {
+        parts.push(studio.locale.tr_count(
+            "doctor-blockers",
+            u64::try_from(summary.blockers).unwrap_or(u64::MAX),
+        ));
+    }
+    if summary.warnings > 0 {
+        parts.push(studio.locale.tr_count(
+            "doctor-warnings",
+            u64::try_from(summary.warnings).unwrap_or(u64::MAX),
+        ));
+    }
+    parts.join(" · ")
+}
+
+/// The summary toast's description: the new findings with the first
+/// one's localized cause, or — when nothing is new (first run, or
+/// findings only disappeared) — the run's duration, exactly the
+/// line the ordinary completion toast would have carried.
+fn doctor_summary_description(
+    studio: &Studio,
+    summary: &DoctorSummary,
+    elapsed_ms: u128,
+) -> String {
+    if summary.new_count > 0
+        && let Some(first_new) = &summary.first_new
+    {
+        let cause = crate::ui::doctor::localized_message(first_new, &studio.locale.translator);
+        return studio.locale.translator.format_args(
+            "act-doctor-new-first",
+            Some(&crate::i18n::make_args([
+                (
+                    "count",
+                    crate::i18n::num_arg(u64::try_from(summary.new_count).unwrap_or(u64::MAX)),
+                ),
+                ("cause", crate::i18n::owned_arg(cause)),
+            ])),
+        );
+    }
+    studio.locale.tr_args(
+        "act-completed-in",
+        &crate::i18n::make_args([(
+            "ms",
+            crate::i18n::num_arg(u64::try_from(elapsed_ms).unwrap_or(u64::MAX)),
+        )]),
+    )
+}
+
+/// Where the summary toast's Review action leads: the Doctor step
+/// while the setup wizard is up, the Settings page's Doctor card
+/// afterwards (the only two places results render).
+fn doctor_results_stage(studio: &Studio) -> crate::Page {
+    match studio.stage {
+        crate::Page::Setup(_) => crate::Page::Setup(crate::SetupStep::Doctor),
+        _ => crate::Page::Settings,
+    }
+}
+
 /// Runs an elevated fix off the UI thread. The UAC/pkexec prompt can wait for
 /// the user indefinitely; blocking `update()` on it froze the whole app.
 pub(crate) fn apply_fix_task(
@@ -702,5 +908,116 @@ mod tests {
             suspend_finding(true, Some("anything-else"), true).level,
             Level::Ok
         );
+    }
+
+    fn report_with(findings: Vec<reims_platform::Finding>) -> reims_platform::PreflightReport {
+        reims_platform::PreflightReport {
+            findings,
+            disable_video_decode: false,
+            allow_wgpu: true,
+            gpu_selection: reims_platform::GpuSelection::Default,
+        }
+    }
+
+    fn finding(code: &'static str, variant: &'static str, level: Level) -> reims_platform::Finding {
+        reims_platform::Finding {
+            code,
+            level,
+            variant,
+            params: Vec::new(),
+            message: format!("{code} message"),
+        }
+    }
+
+    #[test]
+    fn finding_id_qualifies_the_variant_and_ids_skip_ok_rows() {
+        assert_eq!(
+            super::finding_id(&finding("gpu", "", Level::Warning)),
+            "gpu"
+        );
+        assert_eq!(
+            super::finding_id(&finding("gpu", "icd-none", Level::Warning)),
+            "gpu:icd-none"
+        );
+        let report = report_with(vec![
+            finding("engine", "", Level::Ok),
+            finding("gpu", "icd-none", Level::Warning),
+            finding("gpu", "icd-none", Level::Warning),
+            finding("vm-memory", "", Level::Warning),
+        ]);
+        assert_eq!(
+            super::non_ok_finding_ids(&report),
+            vec![String::from("gpu:icd-none"), String::from("vm-memory")]
+        );
+    }
+
+    #[test]
+    fn doctor_summary_first_run_reports_counts_without_new() {
+        // No baseline (first run after the update that learned the
+        // persisted ids): counts only, never a "new" claim.
+        let report = report_with(vec![
+            finding("virtualization", "", Level::Blocker),
+            finding("gpu", "", Level::Warning),
+            finding("engine", "", Level::Ok),
+        ]);
+        let summary = super::doctor_summary(None, &report).expect("issues summarize");
+        assert_eq!(summary.blockers, 1);
+        assert_eq!(summary.warnings, 1);
+        assert_eq!(summary.new_count, 0);
+        assert!(summary.first_new.is_none());
+    }
+
+    #[test]
+    fn doctor_summary_names_only_ids_absent_from_the_baseline() {
+        let report = report_with(vec![
+            finding("gpu", "", Level::Warning),
+            finding("vm-memory", "", Level::Warning),
+            finding("guest-agent", "legacy", Level::Warning),
+        ]);
+        let previous = vec![String::from("gpu")];
+        let summary =
+            super::doctor_summary(Some(&previous), &report).expect("new findings summarize");
+        assert_eq!(summary.warnings, 3);
+        assert_eq!(summary.new_count, 2);
+        assert_eq!(
+            summary.first_new.as_ref().map(|finding| finding.code),
+            Some("vm-memory"),
+            "the first new finding in report order is named"
+        );
+
+        // A clean previous run (persisted empty baseline) makes
+        // every current issue new.
+        let summary = super::doctor_summary(Some(&[]), &report).expect("issues summarize");
+        assert_eq!(summary.new_count, 3);
+    }
+
+    #[test]
+    fn doctor_summary_is_ordinary_when_the_set_is_unchanged() {
+        let report = report_with(vec![
+            finding("gpu", "", Level::Warning),
+            finding("vm-memory", "", Level::Warning),
+        ]);
+        // Same ids, different order (producer order is not part of
+        // the identity): no summary, the ordinary toast stands.
+        let previous = vec![String::from("vm-memory"), String::from("gpu")];
+        assert_eq!(super::doctor_summary(Some(&previous), &report), None);
+    }
+
+    #[test]
+    fn doctor_summary_counts_without_new_when_findings_disappeared() {
+        let report = report_with(vec![finding("gpu", "", Level::Warning)]);
+        let previous = vec![String::from("gpu"), String::from("vm-memory")];
+        let summary =
+            super::doctor_summary(Some(&previous), &report).expect("live issue summarizes");
+        assert_eq!(summary.warnings, 1);
+        assert_eq!(summary.new_count, 0);
+        assert!(summary.first_new.is_none());
+    }
+
+    #[test]
+    fn doctor_summary_is_none_when_clean() {
+        let report = report_with(vec![finding("engine", "", Level::Ok)]);
+        assert_eq!(super::doctor_summary(None, &report), None);
+        assert_eq!(super::doctor_summary(Some(&[]), &report), None);
     }
 }

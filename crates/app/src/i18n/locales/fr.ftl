@@ -784,6 +784,8 @@ fix-restart-detail = Redémarrez pour que les nouveaux réglages de l'hôte pren
 
 toast-done = { $label } — terminé
 toast-failed = { $label } — échec
+toast-action-review = Voir
+toast-action-reinstall = Réinstaller
 act-completed-in = Terminé en { $ms } ms
 
 # --- Tray ---
@@ -948,12 +950,14 @@ cfg-disk-controller-ahci = SATA (AHCI)
 settings-vm-graphics = Graphismes
 settings-vm-graphics-reims = reims-vgpu (accéléré)
 settings-vm-graphics-svga = VMware SVGA (mode sans échec)
+settings-vm-graphics-lavapipe = Lavapipe (diagnostic)
+settings-vm-graphics-lavapipe-note = Lavapipe est un mode de diagnostic enregistré dans vm.toml. Il ne peut pas être sélectionné ici : reims-ctl n'a pas de valeur graphique pour lui, la VM démarrée utilise donc le périphérique par défaut du moteur. Choisissez Reims ou le mode sans échec pour changer le mode enregistré.
 settings-vm-resolution = Résolution
 settings-vm-audio = Audio (périphériques sonores)
 settings-vm-audio-note = Deux périphériques sonores virtio : un haut-parleur et un microphone. S'applique au prochain démarrage.
 settings-vm-auto-setup-note = Tape le démarrage des outils invités au premier démarrage du système installé. S'applique au prochain démarrage.
 settings-vm-next-start = Les changements s'appliquent au prochain démarrage. Le contrôleur de disque ne peut changer que sans installateur attaché.
-settings-shared-default = Seul le dossier ReimsShare par défaut est partagé. Ajoutez des dossiers dans la section `shared_folders` du fichier vm.toml.
+settings-shared-default = Seul le dossier ReimsShare par défaut est partagé.
 settings-shared-readonly = lecture seule
 act-display-saved = Réglages d'affichage enregistrés
 act-display-saved-log = Réglages d'affichage enregistrés dans vm.toml.
@@ -1210,6 +1214,11 @@ act-checking-title = Vérification de cet ordinateur
 act-checking-desc = Vérification de l'hôte, du GPU et des outils installés
 act-doctor-done-log = Vérifications Pre-Flight terminées avec les vérifications de l'hôte
 act-doctor-complete = Vérifications de l'hôte terminées. Consultez les résultats ci-dessous.
+act-doctor-new-first =
+    { $count ->
+        [one] 1 nouveau problème : { $cause }
+       *[other] { $count } nouveaux problèmes. Premier : { $cause }
+    }
 act-no-autofix-virtualization = Activez VT-x ou AMD-V dans la configuration du micrologiciel (BIOS/UEFI), enregistrez et redémarrez. Cela ne peut pas être modifié depuis Windows.
 act-no-autofix-vulkan = Installez l'environnement d'exécution Vulkan pour le pilote de votre GPU (ou les outils du SDK Vulkan pour le diagnostic). Un GPU est nécessaire pour la fenêtre du système invité.
 act-no-autofix-generic = Ce constat n'a pas de correctif automatique ; suivez sa description.
@@ -1389,7 +1398,13 @@ act-typing-failed = Impossible de saisir dans le système invité (détails dans
 act-bootstrap-typing-failed-log = la saisie de la séquence d'initialisation du système invité a échoué : { $error }
 act-drop-copy-failed = Impossible de copier le fichier déposé : { $error }
 act-drop-copy-failed-log = la copie du fichier déposé a échoué : { $error }
+act-drop-stage-partial =
+    { $count ->
+        [one] 1 fichier déposé n'a pas été livré
+       *[other] { $count } fichiers déposés n'ont pas été livrés
+    }
 act-bridge-port-invalid-log = pont du système invité non démarré : port du pont invalide
+act-bridge-port-agent-stale = L'agent invité utilise toujours le port { $old } tant que les outils invités ne sont pas réinstallés
 act-bridge-started-log = service de pont du système invité démarré dans le processus du lanceur
 act-files-copied =
     { $count ->
@@ -1555,3 +1570,43 @@ clip-body-failed = le contenu du presse-papiers transmis par le pont a échoué 
 clip-network-read-failed = la lecture réseau via le pont a échoué : { $error }
 clip-network-body-failed = le contenu reçu via le réseau du pont a échoué : { $error }
 snap-op-failed = qemu-img snapshot { $flag } a échoué : { $detail }
+# VM settings fields: clipboard limits, shared folders, target
+# display, verbose boot, MAC address and USB passthrough.
+settings-clipboard-limit-text = Taille maximale du texte (Mio)
+settings-clipboard-limit-image = Taille maximale de l'image (Mio)
+settings-clipboard-limit-files = Taille maximale des fichiers (Mio)
+settings-clipboard-limits-save = Enregistrer les limites de taille
+settings-clipboard-limits-max = Les limites sont vérifiées par rapport aux plages de la politique enregistrée à l'enregistrement (texte jusqu'à { $text } Mio, images jusqu'à { $image } Mio, fichiers jusqu'à { $files } Mio) et s'appliquent immédiatement.
+vm-invalid-clipboard-limit = limite de taille du presse-papiers invalide : { $error }
+vm-invalid-clipboard-limit-overflow = la limite de taille du presse-papiers est trop grande
+settings-shared-id = Id. du dossier
+settings-shared-path = Chemin dans le dossier portable
+settings-shared-writable = Accessible en écriture pour l'invité
+settings-shared-add = Ajouter le dossier
+settings-shared-note = Les chemins sont relatifs au dossier portable et doivent y rester. Les modifications s'appliquent au prochain démarrage.
+act-vm-shared-saved = Dossiers partagés enregistrés — ils s'appliquent au prochain démarrage.
+act-vm-shared-saved-log = Dossiers partagés enregistrés dans vm.toml.
+act-vm-shared-not-saved = Impossible d'enregistrer les dossiers partagés : { $error }
+settings-display-target = Affichage cible (facultatif)
+settings-display-target-placeholder = Affichage principal
+settings-display-target-save = Enregistrer l'affichage cible
+settings-display-target-note = Vide suit l'affichage principal ; utilisé avec la résolution automatique au prochain démarrage.
+settings-vm-verbose = Démarrage détaillé
+settings-vm-verbose-note = Ajoute -v au démarrage de l'invité pour voir les premiers messages de démarrage. S'applique au prochain démarrage.
+act-vm-verbose-saved = Réglage de démarrage détaillé enregistré — il s'applique au prochain démarrage.
+act-vm-verbose-saved-log = Réglage de démarrage détaillé enregistré dans vm.toml.
+act-vm-verbose-not-saved = Impossible d'enregistrer le réglage de démarrage détaillé : { $error }
+settings-vm-mac = Adresse MAC
+settings-vm-mac-note = Six paires d'octets hexadécimaux, par exemple 52:54:00:11:22:33. S'applique au prochain démarrage.
+settings-vm-save-mac = Enregistrer l'adresse MAC
+act-vm-mac-saved = Adresse MAC enregistrée — elle s'applique au prochain démarrage.
+act-vm-mac-saved-log = Adresse MAC enregistrée dans vm.toml.
+act-vm-mac-not-saved = Impossible d'enregistrer l'adresse MAC : { $error }
+settings-vm-usb-title = Périphériques USB (transfert)
+settings-vm-usb-none = Aucun périphérique USB n'est transféré.
+settings-vm-usb-device = Périphérique USB (VID:PID)
+settings-vm-usb-add = Ajouter le périphérique
+settings-vm-usb-note = Id. du fabricant et du produit en quatre chiffres hexadécimaux chacun, par exemple 1234:5678. S'applique au prochain démarrage.
+act-vm-usb-saved = Périphériques USB enregistrés — ils s'appliquent au prochain démarrage.
+act-vm-usb-saved-log = Périphériques USB enregistrés dans vm.toml.
+act-vm-usb-not-saved = Impossible d'enregistrer les périphériques USB : { $error }

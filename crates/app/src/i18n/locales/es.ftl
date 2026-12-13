@@ -780,6 +780,8 @@ fix-restart-detail = Reinicia para que los nuevos ajustes del equipo anfitrión 
 
 toast-done = { $label } — hecho
 toast-failed = { $label } — falló
+toast-action-review = Revisar
+toast-action-reinstall = Reinstalar
 act-completed-in = Completado en { $ms } ms
 
 # --- Tray ---
@@ -944,12 +946,14 @@ cfg-disk-controller-ahci = SATA (AHCI)
 settings-vm-graphics = Gráficos
 settings-vm-graphics-reims = reims-vgpu (acelerado)
 settings-vm-graphics-svga = VMware SVGA (modo seguro)
+settings-vm-graphics-lavapipe = Lavapipe (diagnóstico)
+settings-vm-graphics-lavapipe-note = Lavapipe es un modo de diagnóstico guardado en vm.toml. No se puede seleccionar aquí: reims-ctl no tiene un valor de gráficos para él, por lo que la VM iniciada usa el dispositivo predeterminado del motor. Elige Reims o Modo seguro para cambiar el modo guardado.
 settings-vm-resolution = Resolución
 settings-vm-audio = Audio (dispositivos de sonido)
 settings-vm-audio-note = Dos dispositivos de sonido virtio: un altavoz y un micrófono. Se aplica en el siguiente inicio.
 settings-vm-auto-setup-note = Escribe el arranque de las herramientas del invitado en el primer inicio del sistema instalado. Se aplica en el siguiente inicio.
 settings-vm-next-start = Los cambios se aplican en el siguiente inicio. La controladora de disco solo puede cambiarse sin un instalador conectado.
-settings-shared-default = Solo se comparte la carpeta ReimsShare predeterminada. Añade carpetas al parámetro `shared_folders` del archivo vm.toml.
+settings-shared-default = Solo se comparte la carpeta ReimsShare predeterminada.
 settings-shared-readonly = solo lectura
 act-display-saved = Ajustes de pantalla guardados
 act-display-saved-log = Ajustes de pantalla guardados en vm.toml.
@@ -1206,6 +1210,11 @@ act-checking-title = Comprobando este equipo
 act-checking-desc = Comprobando el equipo, la GPU y las herramientas instaladas
 act-doctor-done-log = Comprobaciones Pre-Flight completadas con las comprobaciones del equipo
 act-doctor-complete = Comprobaciones del equipo completas. Revisa los resultados más abajo.
+act-doctor-new-first =
+    { $count ->
+        [one] 1 hallazgo nuevo: { $cause }
+       *[other] { $count } hallazgos nuevos. Primero: { $cause }
+    }
 act-no-autofix-virtualization = Activa VT-x o AMD-V en la configuración del firmware del equipo (BIOS/UEFI), guarda y reinicia. Esto no se puede cambiar desde Windows.
 act-no-autofix-vulkan = Instala el entorno de ejecución de Vulkan para el controlador de tu GPU (o las herramientas del SDK de Vulkan para diagnóstico). Se necesita una GPU para la ventana del sistema invitado.
 act-no-autofix-generic = Este hallazgo no tiene corrección automática; sigue su descripción.
@@ -1385,7 +1394,13 @@ act-typing-failed = No se pudo escribir en el sistema invitado (detalles en el r
 act-bootstrap-typing-failed-log = falló la introducción de la secuencia inicial del sistema invitado: { $error }
 act-drop-copy-failed = No se pudo copiar el archivo soltado: { $error }
 act-drop-copy-failed-log = la copia del archivo soltado falló: { $error }
+act-drop-stage-partial =
+    { $count ->
+        [one] 1 archivo soltado no se entregó
+       *[other] { $count } archivos soltados no se entregaron
+    }
 act-bridge-port-invalid-log = puente del sistema invitado no iniciado: puerto del puente no válido
+act-bridge-port-agent-stale = El agente invitado sigue usando el puerto { $old } hasta que se reinstalen las herramientas del invitado
 act-bridge-started-log = servicio de puente del sistema invitado iniciado en el proceso del lanzador
 act-files-copied =
     { $count ->
@@ -1551,3 +1566,43 @@ clip-body-failed = falló el contenido del portapapeles transmitido por el puent
 clip-network-read-failed = falló la lectura de red del puente: { $error }
 clip-network-body-failed = falló el contenido recibido por red a través del puente: { $error }
 snap-op-failed = qemu-img snapshot { $flag } falló: { $detail }
+# VM settings fields: clipboard limits, shared folders, target
+# display, verbose boot, MAC address and USB passthrough.
+settings-clipboard-limit-text = Tamaño máximo de texto (MiB)
+settings-clipboard-limit-image = Tamaño máximo de imagen (MiB)
+settings-clipboard-limit-files = Tamaño máximo de archivos (MiB)
+settings-clipboard-limits-save = Guardar límites de tamaño
+settings-clipboard-limits-max = Los límites se comprueban con los rangos de la política guardada al guardar (texto hasta { $text } MiB, imágenes hasta { $image } MiB, archivos hasta { $files } MiB) y se aplican de inmediato.
+vm-invalid-clipboard-limit = límite de tamaño del portapapeles no válido: { $error }
+vm-invalid-clipboard-limit-overflow = el límite de tamaño del portapapeles es demasiado grande
+settings-shared-id = Id. de la carpeta
+settings-shared-path = Ruta dentro de la carpeta portable
+settings-shared-writable = Escribible para el invitado
+settings-shared-add = Añadir carpeta
+settings-shared-note = Las rutas son relativas a la carpeta portable y deben permanecer dentro de ella. Los cambios se aplican en el próximo inicio.
+act-vm-shared-saved = Carpetas compartidas guardadas: se aplican en el próximo inicio.
+act-vm-shared-saved-log = Carpetas compartidas guardadas en vm.toml.
+act-vm-shared-not-saved = No se pudieron guardar las carpetas compartidas: { $error }
+settings-display-target = Pantalla de destino (opcional)
+settings-display-target-placeholder = Pantalla principal
+settings-display-target-save = Guardar pantalla de destino
+settings-display-target-note = Vacío sigue la pantalla principal; se usa con la resolución automática en el próximo inicio.
+settings-vm-verbose = Arranque detallado
+settings-vm-verbose-note = Añade -v al arranque del invitado para ver los mensajes iniciales. Se aplica en el próximo inicio.
+act-vm-verbose-saved = Ajuste de arranque detallado guardado: se aplica en el próximo inicio.
+act-vm-verbose-saved-log = Ajuste de arranque detallado guardado en vm.toml.
+act-vm-verbose-not-saved = No se pudo guardar el ajuste de arranque detallado: { $error }
+settings-vm-mac = Dirección MAC
+settings-vm-mac-note = Seis pares de bytes hexadecimales, por ejemplo 52:54:00:11:22:33. Se aplica en el próximo inicio.
+settings-vm-save-mac = Guardar dirección MAC
+act-vm-mac-saved = Dirección MAC guardada: se aplica en el próximo inicio.
+act-vm-mac-saved-log = Dirección MAC guardada en vm.toml.
+act-vm-mac-not-saved = No se pudo guardar la dirección MAC: { $error }
+settings-vm-usb-title = Dispositivos USB (paso directo)
+settings-vm-usb-none = No se pasan dispositivos USB.
+settings-vm-usb-device = Dispositivo USB (VID:PID)
+settings-vm-usb-add = Añadir dispositivo
+settings-vm-usb-note = Id. de fabricante y producto con cuatro dígitos hexadecimales cada uno, por ejemplo 1234:5678. Se aplica en el próximo inicio.
+act-vm-usb-saved = Dispositivos USB guardados: se aplican en el próximo inicio.
+act-vm-usb-saved-log = Dispositivos USB guardados en vm.toml.
+act-vm-usb-not-saved = No se pudieron guardar los dispositivos USB: { $error }

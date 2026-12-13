@@ -8,5 +8,5 @@ mod update;
 
 pub(crate) use ctl::{CtlClient, CtlReplyKind};
 pub(crate) use update::{
-    engine_catalogs_task, evaluate_engine_update, list_snapshots_task, update,
+    current_ui_prefs, engine_catalogs_task, evaluate_engine_update, list_snapshots_task, update,
 };

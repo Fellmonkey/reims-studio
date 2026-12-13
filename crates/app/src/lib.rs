@@ -81,8 +81,8 @@ pub(crate) use installer::{
     apply_catalog, open_path, open_url, prepare_installer_task, start_install,
 };
 pub(crate) use settings::{
-    apply_edit, bridge_port_in, can_continue, doctor_report_for_setup, progress_detail,
-    save_settings, setup_succeeded,
+    apply_edit, bridge_port_agent_warning, bridge_port_in, can_continue, doctor_report_for_setup,
+    effective_guest_agent_port, progress_detail, save_settings, setup_succeeded,
 };
 // Items reached from crate root only by tests (`use super::*` in `flow_tests` and
 // `provision_tests`); their home modules keep them `pub(crate)` for all builds.
@@ -110,10 +110,10 @@ pub(crate) use vm::{
     engine_supports_host_drop, engine_supports_suspend, load_vm_config, provision_vm,
     read_vm_config, render_command, restart_vm_sync, resume_vm_sync, set_vm_audio,
     set_vm_auto_guest_setup, set_vm_clipboard_policy, set_vm_disk_bus, set_vm_disk_size,
-    set_vm_display_settings, set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_resolution,
-    set_vm_settings, set_vm_sizing, start_disk_import_task, start_vm_sync, start_vm_task,
-    suspend_expectation, tool_version, vm_create_job, vm_is_running, vm_qmp_socket,
-    vm_start_job_for_entry,
+    set_vm_display_settings, set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_mac,
+    set_vm_resolution, set_vm_settings, set_vm_shared_folders, set_vm_sizing, set_vm_usb_devices,
+    set_vm_verbose, start_disk_import_task, start_vm_sync, start_vm_task, suspend_expectation,
+    tool_version, vm_create_job, vm_is_running, vm_qmp_socket, vm_start_job_for_entry,
 };
 pub(crate) use vm_delete::{VmDeleteError, VmDeleteOutcome, delete_vm_sync};
 

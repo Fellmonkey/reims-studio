@@ -48,6 +48,14 @@ pub(crate) fn apply_edit(studio: &mut Studio, field: Field, value: String) {
         Field::InstallerSource => studio.installer.source = value,
         Field::SnapshotName => studio.snapshots.name = value,
         Field::ResizeSize => studio.snapshots.resize_draft = value,
+        Field::ClipboardLimitText => studio.form.clipboard_limit_text_mib = value,
+        Field::ClipboardLimitImage => studio.form.clipboard_limit_image_mib = value,
+        Field::ClipboardLimitFiles => studio.form.clipboard_limit_files_mib = value,
+        Field::Mac => studio.form.mac = value,
+        Field::UsbDraft => studio.form.usb_draft = value,
+        Field::TargetDisplay => studio.form.target_display = value,
+        Field::SharedFolderId => studio.form.shared_folder_id_draft = value,
+        Field::SharedFolderPath => studio.form.shared_folder_path_draft = value,
     }
 }
 
@@ -206,6 +214,48 @@ pub(crate) fn bridge_port_in(root: &std::path::Path) -> u16 {
     )
 }
 
+/// The bridge port the guest-agent plist in `share/` was last
+/// rendered with, when one is there to read.
+///
+/// This is the most honest host-side source for "the port the
+/// installed guest agent still uses": `prepare_guest_agent` renders
+/// exactly this plist (and is re-run at every bridge start), and the
+/// guest pulls exactly this file when guest tools are (re)installed
+/// — so the port in it is the port the agent boots with until the
+/// next reinstall, whatever `settings.toml` has said since. The
+/// agent's own copy inside the guest is not readable from the host.
+pub(crate) fn guest_agent_port_in(root: &std::path::Path) -> Option<u16> {
+    let plist = std::fs::read_to_string(root.join("share").join("reims-clip-agent.plist")).ok()?;
+    parse_guest_agent_port(&plist)
+}
+
+/// Extracts the `REIMS_BRIDGE_PORT` value from a rendered guest
+/// plist: the `<string>` element right after the key.
+pub(crate) fn parse_guest_agent_port(plist: &str) -> Option<u16> {
+    let after_key = plist.split_once("<key>REIMS_BRIDGE_PORT</key>")?.1;
+    let start = after_key.find("<string>")? + "<string>".len();
+    let rest = &after_key[start..];
+    rest[..rest.find("</string>")?].trim().parse().ok()
+}
+
+/// The port the installed guest agent effectively still uses: the
+/// `share/` plist's port when one was rendered, else the bridge
+/// port the settings file held before the pending save (what the
+/// bridge served — and the agent was installed against — most
+/// recently). The settings fallback covers a portable root whose
+/// share was never rendered by this build.
+pub(crate) fn effective_guest_agent_port(root: &std::path::Path) -> u16 {
+    guest_agent_port_in(root).unwrap_or_else(|| bridge_port_in(root))
+}
+
+/// Whether saving `new_port` strands the installed guest agent on
+/// another port: `Some(old)` (the port it keeps using until guest
+/// tools are reinstalled) when the save changes the effective port,
+/// `None` when they match and no warning is owed.
+pub(crate) fn bridge_port_agent_warning(effective_agent_port: u16, new_port: u16) -> Option<u16> {
+    (effective_agent_port != new_port).then_some(effective_agent_port)
+}
+
 pub(crate) fn save_settings(studio: &Studio) -> AppResult<()> {
     let ports = Ports::parse(&studio.form.bridge_port, &studio.form.qmp_port)?;
     let mut settings = StudioSettings::for_host(HostOs::current());
@@ -240,4 +290,125 @@ pub(crate) fn progress_detail(done: u64, total: u64, tr: &crate::i18n::Translato
             )
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        bridge_port_agent_warning, effective_guest_agent_port, guest_agent_port_in,
+        parse_guest_agent_port,
+    };
+
+    const PLIST_18080: &str = "<plist><dict>\
+        <key>REIMS_BRIDGE_PORT</key>\n<string>18080</string>\
+        </dict></plist>";
+
+    #[test]
+    fn guest_plist_port_parses_the_rendered_value() {
+        assert_eq!(parse_guest_agent_port(PLIST_18080), Some(18080));
+        assert_eq!(parse_guest_agent_port("no key here"), None);
+        assert_eq!(
+            parse_guest_agent_port("<key>REIMS_BRIDGE_PORT</key><string>nope</string>"),
+            None
+        );
+        assert_eq!(parse_guest_agent_port("<key>REIMS_BRIDGE_PORT</key>"), None);
+    }
+
+    #[test]
+    fn effective_agent_port_prefers_the_share_plist_over_settings() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 9090\nqmp_port = 4444\n",
+        )
+        .expect("settings fixture");
+        // No rendered plist yet: the previous settings value is the
+        // effective port.
+        assert_eq!(guest_agent_port_in(root), None);
+        assert_eq!(effective_guest_agent_port(root), 9090);
+
+        // Once rendered, the plist wins — including over a settings
+        // file changed since (the agent still boots with the plist's
+        // port until it reinstalls).
+        std::fs::create_dir_all(root.join("share")).expect("share dir");
+        std::fs::write(root.join("share/reims-clip-agent.plist"), PLIST_18080)
+            .expect("plist fixture");
+        assert_eq!(guest_agent_port_in(root), Some(18080));
+        assert_eq!(effective_guest_agent_port(root), 18080);
+    }
+
+    #[test]
+    fn bridge_port_warning_fires_only_when_the_save_changes_the_port() {
+        assert_eq!(bridge_port_agent_warning(8080, 8080), None);
+        assert_eq!(bridge_port_agent_warning(8080, 18080), Some(8080));
+        assert_eq!(bridge_port_agent_warning(18080, 8080), Some(18080));
+    }
+
+    /// Writes a `share/` guest plist rendered with `port`, the file
+    /// the installed guest agent pulls its bridge port from.
+    fn write_share_plist(root: &std::path::Path, port: u16) {
+        let share = root.join("share");
+        std::fs::create_dir_all(&share).expect("share dir");
+        std::fs::write(
+            share.join("reims-clip-agent.plist"),
+            format!("<key>REIMS_BRIDGE_PORT</key>\n<string>{port}</string>"),
+        )
+        .expect("plist fixture");
+    }
+
+    #[test]
+    fn saving_a_new_bridge_port_warns_the_agent_still_uses_the_old_one() {
+        use crate::test_support::boot_with_root;
+        use crate::ui::theme::Tone;
+        use crate::{Message, update};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        write_share_plist(directory.path(), 8080);
+        studio.form.bridge_port = String::from("18080");
+
+        let _ = update(&mut studio, Message::SaveSettings);
+
+        assert_eq!(studio.status.tone, Tone::Success);
+        let toast = studio
+            .toasts
+            .items()
+            .iter()
+            .find(|toast| toast.title.contains("still uses port 8080"))
+            .expect("stale-port warning toast");
+        assert_eq!(toast.kind, crate::ui::toast::Kind::Warning);
+        let (label, message) = toast.action.as_ref().expect("reinstall action");
+        assert_eq!(label, "Reinstall");
+        assert!(matches!(message, Message::ReinstallGuestAgent));
+        // The save itself still lands with the new port.
+        let raw = std::fs::read_to_string(directory.path().join("settings.toml"))
+            .expect("saved settings");
+        assert!(raw.contains("bridge_port = 18080"), "{raw}");
+    }
+
+    #[test]
+    fn saving_the_same_bridge_port_pops_no_stale_warning() {
+        use crate::test_support::boot_with_root;
+        use crate::ui::theme::Tone;
+        use crate::{Message, update};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        write_share_plist(directory.path(), 8080);
+        studio.form.bridge_port = String::from("8080");
+
+        let _ = update(&mut studio, Message::SaveSettings);
+
+        assert_eq!(studio.status.tone, Tone::Success);
+        assert!(
+            studio
+                .toasts
+                .items()
+                .iter()
+                .all(|toast| toast.action.is_none()),
+            "matching ports owe no warning: {:?}",
+            studio.toasts.items()
+        );
+    }
 }

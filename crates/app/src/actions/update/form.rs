@@ -8,8 +8,8 @@ use crate::ui::toast::Kind as ToastKind;
 use crate::{
     InstallerKind, Message, Studio, apply_edit, current_clipboard_policy, save_settings,
     set_vm_audio, set_vm_auto_guest_setup, set_vm_clipboard_policy, set_vm_disk_bus,
-    set_vm_display_settings, set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_resolution,
-    set_vm_sizing,
+    set_vm_display_settings, set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_mac,
+    set_vm_resolution, set_vm_shared_folders, set_vm_sizing, set_vm_usb_devices, set_vm_verbose,
 };
 use reims_core::contracts::DISPLAYS_RANGE;
 use reims_core::prelude::{
@@ -32,22 +32,28 @@ use reims_core::prelude::{
 ///   start), audio (`ctl_audio_stale`), forwards
 ///   (`ctl_forwards_match`), automatic guest setup (the tick reads it
 ///   once per boot, so a change after that one shot — agent answered
-///   or already tried — waits for the next boot), and the installer
+///   or already tried — waits for the next boot), verbose boot, the
+///   MAC address, USB passthrough and additional shared folders
+///   (registration/start facts), and the installer
 ///   attachment/`scan_policy` from `set_vm_settings` (stale on an
 ///   installer mismatch). A successful save of one of these while the
 ///   VM runs pops the `act-applies-next-start` toast.
 /// - `Immediate` — applied to the running VM at once: the clipboard
-///   policy (the bridge's shared handle is retuned in
-///   `set_vm_clipboard_policy`), the keymap and its bindings (read
-///   from `vm.toml` per CLI `key` invocation), borderless (the tick
-///   applies it to the guest window) and the IME bridge (its hook
-///   installs/unloads in the handler). The fullscreen-hotkey
-///   preferences are launcher-wide UI prefs, never a VM fact. No toast.
+///   policy including its size limits (the bridge's shared handle is
+///   retuned in `set_vm_clipboard_policy` and re-read per request),
+///   the keymap and its bindings (read from `vm.toml` per CLI `key`
+///   invocation), borderless (the tick applies it to the guest
+///   window) and the IME bridge (its hook installs/unloads in the
+///   handler). The fullscreen-hotkey preferences are launcher-wide UI
+///   prefs, never a VM fact. No toast.
 ///
-/// `hidpi` and `target_display` have no form saver: `hidpi` is derived
-/// from the target monitor in `resolved_for_start` (so it rides
-/// auto-resolution above), and `target_display` only picks that
-/// monitor — both are start-time facts with no edit point to announce.
+/// The remaining saved facts are also `NextStart`: verbose boot and
+/// the MAC address are registration/start facts, USB passthrough is
+/// attached at registration, additional shared folders are mounted
+/// when the bridge is rebuilt at start, and `target_display` only
+/// picks the monitor `resolved_for_start` reads at start (it rides
+/// the display-settings bundle). `hidpi` still has no form saver: it
+/// is derived from that target monitor at start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SaveTiming {
     Immediate,
@@ -79,6 +85,32 @@ fn current_forwards(studio: &mut Studio) -> Vec<GuestForward> {
         .vm_config
         .as_ref()
         .map(|config| config.forwards.clone())
+        .unwrap_or_default()
+}
+
+/// The shared folders the cached VM config currently holds, loading it
+/// first when the editor reaches them before anything else did.
+fn current_shared_folders(studio: &mut Studio) -> Vec<reims_core::prelude::SharedFolder> {
+    if studio.vm_config.is_none() {
+        studio.vm_config = crate::load_vm_config(&studio.portable_root, &studio.vm_name.clone());
+    }
+    studio
+        .vm_config
+        .as_ref()
+        .map(|config| config.shared_folders.clone())
+        .unwrap_or_default()
+}
+
+/// The USB devices the cached VM config currently holds, loaded first
+/// like [`current_shared_folders`] when needed.
+fn current_usb_devices(studio: &mut Studio) -> Vec<reims_core::contracts::UsbDevice> {
+    if studio.vm_config.is_none() {
+        studio.vm_config = crate::load_vm_config(&studio.portable_root, &studio.vm_name.clone());
+    }
+    studio
+        .vm_config
+        .as_ref()
+        .map(|config| config.usb_devices.clone())
         .unwrap_or_default()
 }
 
@@ -494,6 +526,41 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
             );
             Task::none()
         }
+        Message::ToggleVmVerbose(on) => {
+            studio.form.verbose = on;
+            if studio.vm_config.is_some() {
+                let result = set_vm_verbose(studio, on);
+                announce_vm_save(
+                    studio,
+                    result,
+                    "act-vm-verbose-saved",
+                    "act-vm-verbose-saved-log",
+                    "act-vm-verbose-not-saved",
+                    SaveTiming::NextStart,
+                );
+            }
+            Task::none()
+        }
+        Message::SaveVmMac => {
+            let mac = studio.form.mac.trim().to_owned();
+            let result = set_vm_mac(studio, mac);
+            announce_vm_save(
+                studio,
+                result,
+                "act-vm-mac-saved",
+                "act-vm-mac-saved-log",
+                "act-vm-mac-not-saved",
+                SaveTiming::NextStart,
+            );
+            Task::none()
+        }
+        Message::SaveTargetDisplay => {
+            // The display bundle saver persists the target (empty =
+            // unset) alongside the toggles; the pick itself happens
+            // at the next start, like auto-resolution.
+            apply_display_settings(studio, SaveTiming::NextStart);
+            Task::none()
+        }
         Message::ToggleLockAspect(on) => {
             studio.form.lock_aspect_ratio = on;
             apply_display_settings(studio, SaveTiming::NextStart);
@@ -619,6 +686,61 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
             let mut policy = current_clipboard_policy(studio);
             policy.sync_images = on;
             apply_clipboard_policy(studio, policy);
+            Task::none()
+        }
+        Message::SaveClipboardLimits => {
+            // Drafts are whole MiB; the conversion to bytes is exact
+            // and the contract ranges (single source of truth, in
+            // `ClipboardLimits::validate`) refuse out-of-range saves
+            // through the policy saver without writing.
+            const MIB: u64 = 1024 * 1024;
+            let parse_mib = |value: &str| -> crate::AppResult<u64> {
+                value.trim().parse::<u64>().map_err(|error| {
+                    crate::AppError::Invalid(
+                        studio
+                            .locale
+                            .tr_error("vm-invalid-clipboard-limit", error.to_string()),
+                    )
+                })
+            };
+            let result = (|| -> crate::AppResult<reims_core::prelude::ClipboardPolicy> {
+                let mut policy = current_clipboard_policy(studio);
+                policy.limits.max_text_bytes = parse_mib(&studio.form.clipboard_limit_text_mib)?
+                    .checked_mul(MIB)
+                    .ok_or_else(|| {
+                        crate::AppError::Invalid(
+                            studio.locale.tr("vm-invalid-clipboard-limit-overflow"),
+                        )
+                    })?;
+                policy.limits.max_image_bytes = parse_mib(&studio.form.clipboard_limit_image_mib)?
+                    .checked_mul(MIB)
+                    .ok_or_else(|| {
+                        crate::AppError::Invalid(
+                            studio.locale.tr("vm-invalid-clipboard-limit-overflow"),
+                        )
+                    })?;
+                policy.limits.max_files_bytes = parse_mib(&studio.form.clipboard_limit_files_mib)?
+                    .checked_mul(MIB)
+                    .ok_or_else(|| {
+                        crate::AppError::Invalid(
+                            studio.locale.tr("vm-invalid-clipboard-limit-overflow"),
+                        )
+                    })?;
+                Ok(policy)
+            })();
+            match result {
+                Ok(policy) => apply_clipboard_policy(studio, policy),
+                Err(error) => {
+                    announce_vm_save(
+                        studio,
+                        Err(error),
+                        "act-clipboard-policy-saved",
+                        "act-clipboard-policy-saved-log",
+                        "act-clipboard-policy-not-saved",
+                        SaveTiming::Immediate,
+                    );
+                }
+            }
             Task::none()
         }
         Message::SetKeymapPreset(preset) => {
@@ -781,7 +903,99 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::ToggleSharedFolderWritable(on) => {
+            studio.form.shared_folder_writable_draft = on;
+            Task::none()
+        }
+        Message::AddSharedFolder => {
+            let mut folders = current_shared_folders(studio);
+            folders.push(reims_core::prelude::SharedFolder {
+                id: studio.form.shared_folder_id_draft.trim().to_owned(),
+                path: studio.form.shared_folder_path_draft.trim().to_owned(),
+                writable: studio.form.shared_folder_writable_draft,
+            });
+            let result = set_vm_shared_folders(studio, folders);
+            let saved = result.is_ok();
+            announce_vm_save(
+                studio,
+                result,
+                "act-vm-shared-saved",
+                "act-vm-shared-saved-log",
+                "act-vm-shared-not-saved",
+                SaveTiming::NextStart,
+            );
+            if saved {
+                studio.form.shared_folder_id_draft.clear();
+                studio.form.shared_folder_path_draft.clear();
+            }
+            Task::none()
+        }
+        Message::RemoveSharedFolder(index) => {
+            let mut folders = current_shared_folders(studio);
+            if folders.get(index).is_some() {
+                folders.remove(index);
+                let result = set_vm_shared_folders(studio, folders);
+                announce_vm_save(
+                    studio,
+                    result,
+                    "act-vm-shared-saved",
+                    "act-vm-shared-saved-log",
+                    "act-vm-shared-not-saved",
+                    SaveTiming::NextStart,
+                );
+            }
+            Task::none()
+        }
+        Message::AddUsbDevice => {
+            // The draft spells `VID:PID`; both halves go to the saver
+            // verbatim (trimmed) so the contract's four-hex-digit
+            // check stays the one validator — a missing colon yields
+            // an empty product id, which it refuses the same way.
+            let draft = studio.form.usb_draft.trim().to_owned();
+            let (vid, pid) = match draft.split_once(':') {
+                Some((vid, pid)) => (vid.trim().to_owned(), pid.trim().to_owned()),
+                None => (draft, String::new()),
+            };
+            let mut devices = current_usb_devices(studio);
+            devices.push(reims_core::contracts::UsbDevice { vid, pid });
+            let result = set_vm_usb_devices(studio, devices);
+            let saved = result.is_ok();
+            announce_vm_save(
+                studio,
+                result,
+                "act-vm-usb-saved",
+                "act-vm-usb-saved-log",
+                "act-vm-usb-not-saved",
+                SaveTiming::NextStart,
+            );
+            if saved {
+                studio.form.usb_draft.clear();
+            }
+            Task::none()
+        }
+        Message::RemoveUsbDevice(index) => {
+            let mut devices = current_usb_devices(studio);
+            if devices.get(index).is_some() {
+                devices.remove(index);
+                let result = set_vm_usb_devices(studio, devices);
+                announce_vm_save(
+                    studio,
+                    result,
+                    "act-vm-usb-saved",
+                    "act-vm-usb-saved-log",
+                    "act-vm-usb-not-saved",
+                    SaveTiming::NextStart,
+                );
+            }
+            Task::none()
+        }
         Message::SaveSettings => {
+            // The installed guest agent keeps the port from the
+            // last rendered `share/` plist (see
+            // `effective_guest_agent_port`) until guest tools are
+            // reinstalled — capture it before the save overwrites
+            // the settings value it must be compared against.
+            let agent_port = crate::effective_guest_agent_port(&studio.portable_root);
             match save_settings(studio) {
                 Ok(()) => {
                     studio.status = Notice::success(studio.locale.tr("act-settings-saved-status"));
@@ -791,6 +1005,26 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
                         None,
                         ToastKind::Success,
                     );
+                    let new_port = studio.form.bridge_port.trim().parse::<u16>().ok();
+                    if let Some(old) =
+                        new_port.and_then(|new| crate::bridge_port_agent_warning(agent_port, new))
+                    {
+                        let text = studio.locale.tr_args(
+                            "act-bridge-port-agent-stale",
+                            &crate::i18n::make_args([(
+                                "old",
+                                crate::i18n::num_arg(u64::from(old)),
+                            )]),
+                        );
+                        studio.push_log(text.clone());
+                        studio.toasts.push_with_action(
+                            text,
+                            None,
+                            ToastKind::Warning,
+                            studio.locale.tr("toast-action-reinstall"),
+                            Message::ReinstallGuestAgent,
+                        );
+                    }
                 }
                 Err(error) => {
                     studio.status = Notice::error(studio.locale.tr_args(

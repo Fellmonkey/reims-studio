@@ -207,6 +207,12 @@ pub(crate) struct GpuUiState {
 pub(crate) struct DoctorUiState {
     pub(crate) report: Option<PreflightReport>,
     pub(crate) warning_signature: Option<String>,
+    /// Finding ids of the last completed Doctor run's non-passing
+    /// findings, seeded from `ui_settings.toml` at boot and updated
+    /// (and re-persisted) by every completed run: the completion
+    /// toast diffs against it to call out genuinely new warnings.
+    /// `None` means no run has completed yet (first-run semantics).
+    pub(crate) previous_finding_ids: Option<Vec<String>>,
     /// Time of the last completed Doctor run, for the Settings card.
     pub(crate) ran_at: Option<std::time::Instant>,
     /// Whether the background host check is running right now.

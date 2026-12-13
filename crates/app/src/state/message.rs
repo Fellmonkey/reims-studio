@@ -104,6 +104,30 @@ pub(crate) enum Message {
     /// Save the RAM/vCPU fields of the Settings VM card into the saved
     /// config (validation refuses without writing).
     SaveVmSizing,
+    /// Set whether verbose boot (`-v`) is enabled; persisted at once
+    /// when a VM already exists (Settings), form-only otherwise.
+    ToggleVmVerbose(bool),
+    /// Save the MAC address field of the Settings VM card into the
+    /// saved config (the contract's format check refuses without
+    /// writing).
+    SaveVmMac,
+    /// Save the target-display field of the Settings display card
+    /// into the saved config (empty means unset).
+    SaveTargetDisplay,
+    /// Save the clipboard size-limit fields (MiB) of the Settings
+    /// clipboard card into the saved policy (the contract ranges
+    /// validate without writing on a refusal).
+    SaveClipboardLimits,
+    /// Set whether the new-shared-folder draft is guest-writable.
+    ToggleSharedFolderWritable(bool),
+    /// Add the drafted shared folder to the saved VM config.
+    AddSharedFolder,
+    /// Remove the shared folder at this index from the saved config.
+    RemoveSharedFolder(usize),
+    /// Add the drafted `VID:PID` USB device to the saved VM config.
+    AddUsbDevice,
+    /// Remove the USB device at this index from the saved config.
+    RemoveUsbDevice(usize),
     /// Set how many displays the guest has (1 to 4).
     SetDisplays(u32),
     /// Resolve the guest resolution from the target display at every start.
@@ -397,15 +421,18 @@ pub(crate) enum Message {
     /// files and pastes them into the guest frontmost app.
     HostDropEvents(Result<Vec<reims_guest_bridge::DropEvent>, String>),
     /// Result of staging one host drop's files into
-    /// `share/.host-drop/<id>/`: `Ok` carries the staged file paths;
-    /// `pre_click` is the absolute-tablet point to click before the
-    /// paste chord (`Some` only for drops inside the display image).
+    /// `share/.host-drop/<id>/`: `Ok` carries the staged files plus
+    /// any per-file staging failures (a partial batch still
+    /// delivers its valid files and reports the rest); `pre_click`
+    /// is the absolute-tablet point to click before the paste chord
+    /// (`Some` only for drops inside the display image).
     HostDropStaged {
         /// Absolute-tablet click armed for the press, when the drop
         /// landed inside the display image.
         pre_click: Option<(u32, u32)>,
-        /// Staging outcome: staged paths, or why staging failed.
-        result: Result<Vec<PathBuf>, String>,
+        /// Staging outcome: staged drop (files + failures), or why
+        /// staging failed as a whole.
+        result: Result<crate::bridge::StagedDrop, String>,
     },
     /// Result of writing frontmost-send files to the host clipboard:
     /// `Ok` carries the files, the fingerprint the capture contour

@@ -33,6 +33,8 @@ use reims_core::prelude::KeymapPreset;
 use reims_core::prelude::ModTarget;
 use shadcn_iced::theme::{Accent, BaseColor, Radius};
 
+mod vm_editors;
+
 /// Renders the settings screen.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     t::scroll_box_dir(
@@ -1022,38 +1024,13 @@ fn ports<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     )
 }
 
-/// Guest display: aspect lock, auto-resolution, borderless window, plus
-/// the read-only list of additional shared folders from `vm.toml`
-/// (edited there, like other VM settings). The clipboard policy has its
-/// own card beside this one ([`clipboard_card`]).
+/// Guest display: aspect lock, auto-resolution (with its optional
+/// target display), borderless window, plus the editor for the
+/// additional shared folders in `vm.toml` ([`vm_editors`]). The
+/// clipboard policy has its own card beside this one
+/// ([`clipboard_card`]).
 pub(crate) fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
-    let shared_lines = studio.vm_config.as_ref().map_or_else(
-        || tr.tr("settings-shared-default"),
-        |config| {
-            if config.shared_folders.is_empty() {
-                tr.tr("settings-shared-default")
-            } else {
-                config
-                    .shared_folders
-                    .iter()
-                    .map(|folder| {
-                        if folder.writable {
-                            format!("{} — {}", folder.id, folder.path)
-                        } else {
-                            format!(
-                                "{} — {} ({})",
-                                folder.id,
-                                folder.path,
-                                tr.tr("settings-shared-readonly")
-                            )
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-        },
-    );
     t::card_headed(
         studio.locale.rtl(),
         tr.tr("settings-display-eyebrow"),
@@ -1093,6 +1070,27 @@ pub(crate) fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 Message::ToggleAutoResolution,
                 "cfg-display-auto-res-note",
             ),
+            column![
+                field(
+                    studio.locale.rtl(),
+                    tr.tr("settings-display-target"),
+                    &studio.form.target_display,
+                    tr.tr("settings-display-target-placeholder"),
+                    |value| Message::Edit(Field::TargetDisplay, value),
+                ),
+                row![
+                    t::secondary(
+                        tr.tr("settings-display-target-save"),
+                        Message::SaveTargetDisplay,
+                    ),
+                    t::muted(theme, tr.tr("settings-display-target-note")),
+                ]
+                .spacing(tokens::GAP_SM)
+                .align_y(iced::Alignment::Center)
+                .wrap(),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed(),
             t::divider(),
             toggle_row(
                 studio,
@@ -1149,8 +1147,7 @@ pub(crate) fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .spacing(tokens::GAP_SM)
             ._boxed(),
             t::divider(),
-            t::body(theme, tr.tr("settings-shared-title")),
-            t::muted(theme, shared_lines),
+            vm_editors::shared_folders_section(studio, theme),
         ]
         .spacing(tokens::GAP_MD)
         ._boxed(),
@@ -1226,14 +1223,127 @@ pub(crate) fn clipboard_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
                 Message::ToggleClipboardSyncImages,
                 "cfg-clipboard-images-note",
             ),
+            t::divider(),
+            column![
+                field(
+                    studio.locale.rtl(),
+                    tr.tr("settings-clipboard-limit-text"),
+                    &studio.form.clipboard_limit_text_mib,
+                    mib_placeholder(reims_core::contracts::DEFAULT_CLIPBOARD_TEXT_BYTES),
+                    |value| Message::Edit(Field::ClipboardLimitText, value),
+                ),
+                field(
+                    studio.locale.rtl(),
+                    tr.tr("settings-clipboard-limit-image"),
+                    &studio.form.clipboard_limit_image_mib,
+                    mib_placeholder(reims_core::contracts::DEFAULT_CLIPBOARD_IMAGE_BYTES),
+                    |value| Message::Edit(Field::ClipboardLimitImage, value),
+                ),
+                field(
+                    studio.locale.rtl(),
+                    tr.tr("settings-clipboard-limit-files"),
+                    &studio.form.clipboard_limit_files_mib,
+                    mib_placeholder(reims_core::contracts::DEFAULT_CLIPBOARD_FILES_BYTES),
+                    |value| Message::Edit(Field::ClipboardLimitFiles, value),
+                ),
+                t::muted(theme, clipboard_limits_note(studio)),
+                t::secondary(
+                    tr.tr("settings-clipboard-limits-save"),
+                    Message::SaveClipboardLimits,
+                ),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed(),
         ]
         .spacing(tokens::GAP_MD)
         ._boxed(),
     )
 }
 
+/// A byte count from the clipboard contract shown in whole MiB (the
+/// card's input unit).
+fn mib_placeholder(bytes: usize) -> String {
+    (bytes / (1024 * 1024)).to_string()
+}
+
+/// The clipboard-limits note, with the accepted maxima read from the
+/// contract ranges (MiB) so the card never duplicates the numbers the
+/// stored policy validates against.
+fn clipboard_limits_note(studio: &Studio) -> String {
+    const MIB: u64 = 1024 * 1024;
+    studio.locale.tr_args(
+        "settings-clipboard-limits-max",
+        &crate::i18n::make_args([
+            (
+                "text",
+                crate::i18n::num_arg(reims_core::contracts::CLIPBOARD_TEXT_BYTES_RANGE.end() / MIB),
+            ),
+            (
+                "image",
+                crate::i18n::num_arg(
+                    reims_core::contracts::CLIPBOARD_IMAGE_BYTES_RANGE.end() / MIB,
+                ),
+            ),
+            (
+                "files",
+                crate::i18n::num_arg(
+                    reims_core::contracts::CLIPBOARD_FILES_BYTES_RANGE.end() / MIB,
+                ),
+            ),
+        ]),
+    )
+}
+
+/// One option of the graphics selector: its mode, label key and
+/// whether the user may pick it here.
+///
+/// `Lavapipe` is deliberately not selectable: it has no `reims-ctl
+/// --graphics` value ([`GraphicsMode::ctl_value`] is `None` — a
+/// launcher-side diagnostic render for the adapter's `--check`
+/// path), and the `reims-ctl start` env does not force
+/// `VK_LOADER_DRIVERS_SELECT=lavapipe`, so a VM saved with it starts
+/// on the engine's default device regardless. Offering it as a
+/// choice would promise a mode the engine never receives. It still
+/// gets a (disabled) tab so a saved `graphics = "lavapipe"` reads
+/// as lavapipe instead of being masked as the accelerated mode;
+/// picking either enabled tab moves the saved mode there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GraphicsOption {
+    mode: GraphicsMode,
+    label_key: &'static str,
+    selectable: bool,
+}
+
+/// The graphics selector's options in tab order: the two modes the
+/// engine accepts end to end, then lavapipe as a disabled
+/// current-value indicator.
+const GRAPHICS_OPTIONS: [GraphicsOption; 3] = [
+    GraphicsOption {
+        mode: GraphicsMode::Reims,
+        label_key: "settings-vm-graphics-reims",
+        selectable: true,
+    },
+    GraphicsOption {
+        mode: GraphicsMode::SvgaSafe,
+        label_key: "settings-vm-graphics-svga",
+        selectable: true,
+    },
+    GraphicsOption {
+        mode: GraphicsMode::Lavapipe,
+        label_key: "settings-vm-graphics-lavapipe",
+        selectable: false,
+    },
+];
+
+/// The value the selector highlights: the saved mode verbatim —
+/// including lavapipe, never masked as another mode's tab.
+fn graphics_selector_value(current: GraphicsMode) -> GraphicsMode {
+    current
+}
+
 /// The VM's sizing and devices: RAM/vCPUs, disk controller, graphics,
-/// resolution, audio and automatic guest setup. Every control saves
+/// resolution, audio, automatic guest setup, verbose boot, MAC
+/// address and USB passthrough. Every control saves
 /// into `vm.toml` at once (the savers in `form.rs`) and applies at the
 /// next start, where the stale-registration check re-registers what
 /// changed; until a VM exists the same form values ride creation.
@@ -1248,6 +1358,22 @@ pub(crate) fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     for width in crate::ui::screens::setup::configure::RESOLUTIONS {
         resolution_select = resolution_select.option(String::from(width), (*width).to_owned());
     }
+    // Built directly (not via `enum_tabs`) so the lavapipe tab can
+    // be disabled: selectable modes are pressable tabs, lavapipe is
+    // a visible-but-unpickable current-value indicator (see
+    // `GRAPHICS_OPTIONS`).
+    let mut graphics_tabs = shadcn_iced::tabs::tabs(
+        graphics_selector_value(studio.form.graphics),
+        Message::SetVmGraphics,
+    );
+    for option in GRAPHICS_OPTIONS {
+        graphics_tabs = if option.selectable {
+            graphics_tabs.tab(option.mode, tr.tr(option.label_key))
+        } else {
+            graphics_tabs.disabled_tab(option.mode, tr.tr(option.label_key))
+        };
+    }
+    let graphics_selector: Ui<'a> = graphics_tabs.into();
     t::card_headed(
         studio.locale.rtl(),
         tr.tr("settings-vm-eyebrow"),
@@ -1289,23 +1415,8 @@ pub(crate) fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ._boxed(),
             column![
                 t::muted(theme, tr.tr("settings-vm-graphics")),
-                enum_tabs(
-                    vec![
-                        tr.tr("settings-vm-graphics-reims"),
-                        tr.tr("settings-vm-graphics-svga"),
-                    ],
-                    // Lavapipe (a diagnostic render) is never offered here;
-                    // a saved Lavapipe shows as the accelerated mode.
-                    match studio.form.graphics {
-                        GraphicsMode::SvgaSafe => GraphicsMode::SvgaSafe,
-                        _ => GraphicsMode::Reims,
-                    },
-                    |index| match index {
-                        0 => GraphicsMode::Reims,
-                        _ => GraphicsMode::SvgaSafe,
-                    },
-                    Message::SetVmGraphics,
-                ),
+                graphics_selector,
+                t::muted(theme, tr.tr("settings-vm-graphics-lavapipe-note")),
             ]
             .spacing(tokens::GAP_XS)
             ._boxed(),
@@ -1326,6 +1437,33 @@ pub(crate) fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 Message::ToggleAutoGuestSetup,
                 "settings-vm-auto-setup-note",
             ),
+            toggle_row(
+                studio,
+                theme,
+                "settings-vm-verbose",
+                studio.form.verbose,
+                Message::ToggleVmVerbose,
+                "settings-vm-verbose-note",
+            ),
+            column![
+                field(
+                    studio.locale.rtl(),
+                    tr.tr("settings-vm-mac"),
+                    &studio.form.mac,
+                    "52:54:00:11:22:33",
+                    |value| Message::Edit(Field::Mac, value),
+                ),
+                row![
+                    t::secondary(tr.tr("settings-vm-save-mac"), Message::SaveVmMac),
+                    t::muted(theme, tr.tr("settings-vm-mac-note")),
+                ]
+                .spacing(tokens::GAP_SM)
+                .align_y(iced::Alignment::Center)
+                .wrap(),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed(),
+            vm_editors::usb_devices_section(studio, theme),
             t::muted(theme, tr.tr("settings-vm-next-start")),
         ]
         .spacing(tokens::GAP_MD)
@@ -1387,6 +1525,8 @@ fn ago(instant: Option<Instant>, tr: &crate::i18n::Translator) -> String {
 #[cfg(test)]
 mod tests {
     use crate::ui::screens::settings::ago;
+    use crate::ui::screens::settings::{GRAPHICS_OPTIONS, GraphicsOption, graphics_selector_value};
+    use reims_core::prelude::GraphicsMode;
     use reims_platform::Level;
     use std::time::Instant;
 
@@ -1427,5 +1567,53 @@ mod tests {
         };
         let (blockers, warnings, passed) = report.counts();
         assert_eq!((blockers, warnings, passed), (0, 1, 0));
+    }
+
+    #[test]
+    fn graphics_selector_never_masks_lavapipe_as_reims() {
+        // The highlighted value is the saved mode verbatim: a saved
+        // lavapipe highlights the lavapipe tab, not Reims.
+        for mode in [
+            GraphicsMode::Reims,
+            GraphicsMode::SvgaSafe,
+            GraphicsMode::Lavapipe,
+        ] {
+            assert_eq!(graphics_selector_value(mode), mode, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn graphics_options_offer_only_the_modes_the_engine_accepts() {
+        let modes: Vec<GraphicsMode> = GRAPHICS_OPTIONS
+            .iter()
+            .map(|option: &GraphicsOption| option.mode)
+            .collect();
+        assert_eq!(
+            modes,
+            vec![
+                GraphicsMode::Reims,
+                GraphicsMode::SvgaSafe,
+                GraphicsMode::Lavapipe
+            ]
+        );
+        // Exactly the two modes with a `reims-ctl --graphics` value
+        // are selectable; lavapipe (no ctl value) is indicator-only.
+        let selectable: Vec<GraphicsMode> = GRAPHICS_OPTIONS
+            .iter()
+            .filter(|option| option.selectable)
+            .map(|option| option.mode)
+            .collect();
+        assert_eq!(
+            selectable,
+            vec![GraphicsMode::Reims, GraphicsMode::SvgaSafe]
+        );
+        for option in &GRAPHICS_OPTIONS {
+            assert_eq!(
+                option.selectable,
+                option.mode.ctl_value().is_some(),
+                "{:?} selectable iff the engine accepts it end to end",
+                option.mode
+            );
+        }
     }
 }

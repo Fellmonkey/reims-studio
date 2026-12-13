@@ -142,6 +142,22 @@ pub(crate) enum Field {
     SnapshotName,
     /// Target size in the disk-resize dialog (`256G` or `+64G`).
     ResizeSize,
+    /// Clipboard text size limit in MiB (Settings clipboard card).
+    ClipboardLimitText,
+    /// Clipboard image size limit in MiB (Settings clipboard card).
+    ClipboardLimitImage,
+    /// Clipboard files size limit in MiB (Settings clipboard card).
+    ClipboardLimitFiles,
+    /// Guest MAC address (Settings machine card).
+    Mac,
+    /// New USB passthrough draft (`VID:PID`, Settings machine card).
+    UsbDraft,
+    /// Target display name (Settings display card; empty = unset).
+    TargetDisplay,
+    /// New shared folder's id (Settings display card).
+    SharedFolderId,
+    /// New shared folder's portable-relative path (display card).
+    SharedFolderPath,
 }
 
 /// One host modifier row of the keymap settings: which physical key group

@@ -1313,6 +1313,12 @@ pub(crate) fn set_vm_display_settings(studio: &mut Studio) -> AppResult<()> {
     let borderless = studio.form.borderless;
     let drop_to_guest = studio.form.drop_to_guest;
     let ime_bridge = studio.form.ime_bridge;
+    // An empty (or whitespace-only) target means "follow the primary
+    // display": stored as unset, never as an empty name the contract
+    // would refuse. The trimmed spelling is what the start-time
+    // monitor pick compares against.
+    let target_display = studio.form.target_display.trim();
+    let target_display = (!target_display.is_empty()).then(|| target_display.to_owned());
     update_saved_config(studio, |config| {
         config.lock_aspect_ratio = lock_aspect_ratio;
         config.displays = displays;
@@ -1320,6 +1326,7 @@ pub(crate) fn set_vm_display_settings(studio: &mut Studio) -> AppResult<()> {
         config.borderless = borderless;
         config.drop_to_guest = drop_to_guest;
         config.ime_bridge = ime_bridge;
+        config.target_display = target_display.clone();
     })
 }
 
@@ -1404,6 +1411,50 @@ pub(crate) fn set_vm_auto_guest_setup(studio: &mut Studio, on: bool) -> AppResul
 pub(crate) fn set_vm_resolution(studio: &mut Studio, resolution: Resolution) -> AppResult<()> {
     update_saved_config(studio, |config| {
         config.resolution = resolution;
+    })
+}
+
+/// Replaces the VM's verbose-boot (`-v`) choice and saves it. Applies
+/// at the next start: the flag is a start-time guest-kernel argument.
+pub(crate) fn set_vm_verbose(studio: &mut Studio, verbose: bool) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.verbose = verbose;
+    })
+}
+
+/// Replaces the VM's guest MAC address and saves it (validated with
+/// the whole config: six hex byte pairs, or nothing is written).
+/// Applies at the next start, where registration passes `--mac` from
+/// the saved config to a fresh registration.
+pub(crate) fn set_vm_mac(studio: &mut Studio, mac: String) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.mac = mac;
+    })
+}
+
+/// Replaces the VM's additional shared folders and saves them
+/// (validated with the whole config: safe ids other than the reserved
+/// `share`, portable-relative paths, unique ids). Applies at the next
+/// start, where the bridge is rebuilt with the folder mounts and the
+/// `.reims-folders` manifest the guest agent mounts from.
+pub(crate) fn set_vm_shared_folders(
+    studio: &mut Studio,
+    folders: Vec<reims_core::prelude::SharedFolder>,
+) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.shared_folders = folders;
+    })
+}
+
+/// Replaces the VM's USB passthrough devices and saves them
+/// (validated with the whole config: four hex digits per id). Applies
+/// at the next start, where the devices are attached at registration.
+pub(crate) fn set_vm_usb_devices(
+    studio: &mut Studio,
+    devices: Vec<reims_core::contracts::UsbDevice>,
+) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.usb_devices = devices;
     })
 }
 

@@ -67,7 +67,7 @@ pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
 /// The persisted appearance preferences exactly as the studio holds them:
 /// the single builder every toggle handler saves through, so one toggle
 /// can never silently reset another preference to its default.
-fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
+pub(crate) fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
     crate::ui::UiPrefs {
         mode: studio.theme.mode,
         follow_system: studio.theme.follow_system,
@@ -83,6 +83,7 @@ fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
         log_height_px: Some(crate::ui::clamp_log_height(studio.logs_ui.height_px)),
         fullscreen_hotkey_enabled: studio.fullscreen_hotkey.enabled,
         fullscreen_hotkey: studio.fullscreen_hotkey.saved_chord.clone(),
+        doctor_finding_ids: studio.doctor.previous_finding_ids.clone(),
     }
 }
 
@@ -301,6 +302,15 @@ fn domain(message: &Message) -> Domain {
         | Message::SetVmDiskBus(_)
         | Message::SetVmResolution(_)
         | Message::SaveVmSizing
+        | Message::ToggleVmVerbose(_)
+        | Message::SaveVmMac
+        | Message::SaveTargetDisplay
+        | Message::SaveClipboardLimits
+        | Message::ToggleSharedFolderWritable(_)
+        | Message::AddSharedFolder
+        | Message::RemoveSharedFolder(_)
+        | Message::AddUsbDevice
+        | Message::RemoveUsbDevice(_)
         | Message::ToggleLockAspect(_)
         | Message::SetDisplays(_)
         | Message::ToggleAutoResolution(_)
@@ -332,5 +342,9 @@ fn domain(message: &Message) -> Domain {
     }
 }
 
+#[cfg(test)]
+mod form_vm_tests;
+#[cfg(test)]
+mod message_routing_tests;
 #[cfg(test)]
 mod tests;

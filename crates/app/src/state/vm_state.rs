@@ -50,6 +50,31 @@ pub(crate) struct VmFormState {
     /// seeded from the saved VM's effective policy at boot — the whole
     /// policy rides the form like the keymap does.
     pub(crate) clipboard: ClipboardPolicy,
+    /// Clipboard size-limit drafts in MiB, as typed in the Settings
+    /// clipboard card; the Save button converts them to bytes and
+    /// persists them into the policy (the contract ranges validate).
+    pub(crate) clipboard_limit_text_mib: String,
+    pub(crate) clipboard_limit_image_mib: String,
+    pub(crate) clipboard_limit_files_mib: String,
+    /// Whether verbose boot (`-v`) is enabled (seeded from the saved
+    /// config; the Settings machine card toggles it).
+    pub(crate) verbose: bool,
+    /// Guest MAC address as typed in the Settings machine card
+    /// (seeded from the saved config; the Save button persists it).
+    pub(crate) mac: String,
+    /// Additional USB passthrough draft (`VID:PID`) as typed in the
+    /// Settings machine card; the saved list itself lives in the VM
+    /// config, like the forwards list does.
+    pub(crate) usb_draft: String,
+    /// Target display name as typed in the Settings display card
+    /// (empty = follow the primary display; seeded from the saved
+    /// config, persisted by the display-settings saver).
+    pub(crate) target_display: String,
+    /// New-shared-folder draft as typed: id, portable-relative path
+    /// and guest writability; the saved list lives in the VM config.
+    pub(crate) shared_folder_id_draft: String,
+    pub(crate) shared_folder_path_draft: String,
+    pub(crate) shared_folder_writable_draft: bool,
     /// Whether the VM gets sound devices (seeded from the saved config;
     /// the Settings card toggles it, the wizard keeps the default).
     pub(crate) audio: bool,

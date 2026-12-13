@@ -780,6 +780,8 @@ fix-restart-detail = Restart so the new host settings take effect.
 
 toast-done = { $label } done
 toast-failed = { $label } failed
+toast-action-review = Review
+toast-action-reinstall = Reinstall
 act-completed-in = Completed in { $ms } ms
 
 # --- Tray ---
@@ -944,12 +946,14 @@ cfg-disk-controller-ahci = SATA (AHCI)
 settings-vm-graphics = Graphics
 settings-vm-graphics-reims = reims-vgpu (accelerated)
 settings-vm-graphics-svga = VMware SVGA (Safe Mode)
+settings-vm-graphics-lavapipe = Lavapipe (diagnostic)
+settings-vm-graphics-lavapipe-note = Lavapipe is a diagnostic mode stored in vm.toml. It cannot be selected here: reims-ctl has no graphics value for it, so a started VM uses the engine's default device. Choose Reims or Safe Mode to change the saved mode.
 settings-vm-resolution = Resolution
 settings-vm-audio = Audio (sound devices)
 settings-vm-audio-note = Two virtio sound devices: a speaker and a microphone. Applies at the next start.
 settings-vm-auto-setup-note = Types the guest-tools bootstrap into the guest at the installed system's first start. Applies at the next start.
 settings-vm-next-start = Changes apply at the next start. The disk controller can only change while no installer is attached.
-settings-shared-default = Only the default ReimsShare folder is shared. Add folders under `shared_folders` in vm.toml.
+settings-shared-default = Only the default ReimsShare folder is shared.
 settings-shared-readonly = read-only
 act-display-saved = Display settings saved
 act-display-saved-log = Display settings saved to vm.toml.
@@ -1206,6 +1210,11 @@ act-checking-title = Checking this PC
 act-checking-desc = Probing the host, GPU and installed tools
 act-doctor-done-log = Pre-Flight checks completed with host probes
 act-doctor-complete = Host checks complete. Review the results below.
+act-doctor-new-first =
+    { $count ->
+        [one] 1 new finding: { $cause }
+       *[other] { $count } new findings. First: { $cause }
+    }
 act-no-autofix-virtualization = Enable VT-x or AMD-V in the PC's firmware (BIOS/UEFI) setup, save and restart. This cannot be changed from Windows.
 act-no-autofix-vulkan = Install your GPU driver's Vulkan runtime (or the Vulkan SDK tools for diagnostics). A GPU is required for the guest's window.
 act-no-autofix-generic = This finding has no automatic fix; follow its description.
@@ -1377,7 +1386,13 @@ act-typing-failed = Could not type into the guest (details in the launcher log).
 act-bootstrap-typing-failed-log = guest bootstrap typing failed: { $error }
 act-drop-copy-failed = Could not copy the dropped file: { $error }
 act-drop-copy-failed-log = drop copy failed: { $error }
+act-drop-stage-partial =
+    { $count ->
+        [one] 1 dropped file was not delivered
+       *[other] { $count } dropped files were not delivered
+    }
 act-bridge-port-invalid-log = guest bridge not started: bridge port is invalid
+act-bridge-port-agent-stale = Guest agent still uses port { $old } until guest tools are reinstalled
 act-bridge-started-log = guest bridge service started in the launcher process
 act-files-copied =
     { $count ->
@@ -1539,3 +1554,43 @@ clip-body-failed = bridge clipboard body failed: { $error }
 clip-network-read-failed = bridge network read failed: { $error }
 clip-network-body-failed = bridge network body failed: { $error }
 snap-op-failed = qemu-img snapshot { $flag } failed: { $detail }
+# VM settings fields: clipboard limits, shared folders, target
+# display, verbose boot, MAC address and USB passthrough.
+settings-clipboard-limit-text = Maximum text size (MiB)
+settings-clipboard-limit-image = Maximum image size (MiB)
+settings-clipboard-limit-files = Maximum files size (MiB)
+settings-clipboard-limits-save = Save size limits
+settings-clipboard-limits-max = Caps are validated against the stored policy ranges on save (text up to { $text } MiB, images up to { $image } MiB, files up to { $files } MiB) and apply right away.
+vm-invalid-clipboard-limit = invalid clipboard size limit: { $error }
+vm-invalid-clipboard-limit-overflow = clipboard size limit is too large
+settings-shared-id = Folder id
+settings-shared-path = Path inside the portable folder
+settings-shared-writable = Writable for the guest
+settings-shared-add = Add folder
+settings-shared-note = Paths are relative to the portable folder and must stay inside it. Changes apply at the next start.
+act-vm-shared-saved = Shared folders saved — they apply at the next start.
+act-vm-shared-saved-log = Shared folders saved to vm.toml.
+act-vm-shared-not-saved = Could not save shared folders: { $error }
+settings-display-target = Target display (optional)
+settings-display-target-placeholder = Primary display
+settings-display-target-save = Save target display
+settings-display-target-note = Empty follows the primary display; used with automatic resolution at the next start.
+settings-vm-verbose = Verbose boot
+settings-vm-verbose-note = Adds -v to the guest boot so early boot messages are visible. Applies at the next start.
+act-vm-verbose-saved = Verbose boot setting saved — it applies at the next start.
+act-vm-verbose-saved-log = Verbose boot setting saved to vm.toml.
+act-vm-verbose-not-saved = Could not save the verbose boot setting: { $error }
+settings-vm-mac = MAC address
+settings-vm-mac-note = Six hex byte pairs, for example 52:54:00:11:22:33. Applies at the next start.
+settings-vm-save-mac = Save MAC address
+act-vm-mac-saved = MAC address saved — it applies at the next start.
+act-vm-mac-saved-log = MAC address saved to vm.toml.
+act-vm-mac-not-saved = Could not save the MAC address: { $error }
+settings-vm-usb-title = USB devices (passthrough)
+settings-vm-usb-none = No USB devices are passed through.
+settings-vm-usb-device = USB device (VID:PID)
+settings-vm-usb-add = Add device
+settings-vm-usb-note = Vendor and product ids as four hex digits each, for example 1234:5678. Applies at the next start.
+act-vm-usb-saved = USB devices saved — they apply at the next start.
+act-vm-usb-saved-log = USB devices saved to vm.toml.
+act-vm-usb-not-saved = Could not save USB devices: { $error }

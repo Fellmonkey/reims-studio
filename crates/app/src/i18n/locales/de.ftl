@@ -784,6 +784,8 @@ fix-restart-detail = Starten Sie neu, damit die neuen Einstellungen des Wirtsyst
 
 toast-done = { $label } — erledigt
 toast-failed = { $label } — fehlgeschlagen
+toast-action-review = Prüfen
+toast-action-reinstall = Neu installieren
 act-completed-in = In { $ms } ms abgeschlossen
 
 # --- Tray ---
@@ -948,12 +950,14 @@ cfg-disk-controller-ahci = SATA (AHCI)
 settings-vm-graphics = Grafik
 settings-vm-graphics-reims = reims-vgpu (beschleunigt)
 settings-vm-graphics-svga = VMware SVGA (Abgesicherter Modus)
+settings-vm-graphics-lavapipe = Lavapipe (Diagnose)
+settings-vm-graphics-lavapipe-note = Lavapipe ist ein Diagnosemodus, der in vm.toml gespeichert ist. Er kann hier nicht ausgewählt werden: reims-ctl hat keinen Graphics-Wert dafür, daher startet die VM mit dem Standardgerät der Engine. Wählen Sie Reims oder Safe Mode, um den gespeicherten Modus zu ändern.
 settings-vm-resolution = Auflösung
 settings-vm-audio = Audio (Soundgeräte)
 settings-vm-audio-note = Zwei virtio-Soundgeräte: ein Lautsprecher und ein Mikrofon. Gilt ab dem nächsten Start.
 settings-vm-auto-setup-note = Tippt den Bootstrap der Gasttools beim ersten Start des installierten Systems in den Gast. Gilt ab dem nächsten Start.
 settings-vm-next-start = Änderungen gelten ab dem nächsten Start. Der Festplattencontroller kann nur bei nicht angehängtem Installationsprogramm geändert werden.
-settings-shared-default = Nur der Standardordner ReimsShare ist freigegeben. Fügen Sie Ordner im Abschnitt `shared_folders` in der Datei vm.toml hinzu.
+settings-shared-default = Nur der Standardordner ReimsShare ist freigegeben.
 settings-shared-readonly = schreibgeschützt
 act-display-saved = Anzeigeeinstellungen gespeichert
 act-display-saved-log = Anzeigeeinstellungen in vm.toml gespeichert.
@@ -1210,6 +1214,11 @@ act-checking-title = Dieser PC wird geprüft
 act-checking-desc = Wirtsystem, GPU und installierte Werkzeuge werden geprüft
 act-doctor-done-log = Die Pre-Flight-Prüfungen mit den Wirtsystemdaten sind abgeschlossen
 act-doctor-complete = Die Prüfungen des Wirtsystems sind abgeschlossen. Prüfen Sie die Ergebnisse unten.
+act-doctor-new-first =
+    { $count ->
+        [one] 1 neuer Befund: { $cause }
+       *[other] { $count } neue Befunde. Erster: { $cause }
+    }
 act-no-autofix-virtualization = Aktivieren Sie VT-x oder AMD-V in der PC-Firmware (BIOS/UEFI), speichern und starten Sie neu. Das lässt sich aus Windows nicht ändern.
 act-no-autofix-vulkan = Installieren Sie die Vulkan-Laufzeitumgebung für den Treiber Ihrer GPU (oder die Werkzeuge des Vulkan-SDK zur Diagnose). Eine GPU ist für das Fenster des Gasts nötig.
 act-no-autofix-generic = Dieser Befund hat keine automatische Korrektur; folgen Sie seiner Beschreibung.
@@ -1389,7 +1398,13 @@ act-typing-failed = Die Eingabe in den Gast ist fehlgeschlagen (Details im Progr
 act-bootstrap-typing-failed-log = Die Eingabe der Startsequenz des Gasts ist fehlgeschlagen: { $error }
 act-drop-copy-failed = Die abgelegte Datei konnte nicht kopiert werden: { $error }
 act-drop-copy-failed-log = Das Kopieren der abgelegten Datei ist fehlgeschlagen: { $error }
+act-drop-stage-partial =
+    { $count ->
+        [one] 1 abgelegte Datei wurde nicht zugestellt
+       *[other] { $count } abgelegte Dateien wurden nicht zugestellt
+    }
 act-bridge-port-invalid-log = Die Brücke zum Gast wurde nicht gestartet: Der Port der Brücke ist ungültig
+act-bridge-port-agent-stale = Gast-Agent verwendet weiterhin Port { $old }, bis die Gast-Tools neu installiert werden
 act-bridge-started-log = Der Brückendienst für den Gast wurde im Prozess des Programms gestartet
 act-files-copied =
     { $count ->
@@ -1555,3 +1570,43 @@ clip-body-failed = Der Inhalt der über die Brücke übertragenen Zwischenablage
 clip-network-read-failed = Das Lesen über das Brückennetzwerk ist fehlgeschlagen: { $error }
 clip-network-body-failed = Der über das Brückennetzwerk übertragene Inhalt konnte nicht gelesen werden: { $error }
 snap-op-failed = qemu-img snapshot { $flag } ist fehlgeschlagen: { $detail }
+# VM settings fields: clipboard limits, shared folders, target
+# display, verbose boot, MAC address and USB passthrough.
+settings-clipboard-limit-text = Maximale Textgröße (MiB)
+settings-clipboard-limit-image = Maximale Bildgröße (MiB)
+settings-clipboard-limit-files = Maximale Dateigröße (MiB)
+settings-clipboard-limits-save = Größenlimits speichern
+settings-clipboard-limits-max = Die Limits werden beim Speichern gegen die Bereiche der gespeicherten Richtlinie geprüft (Text bis { $text } MiB, Bilder bis { $image } MiB, Dateien bis { $files } MiB) und gelten sofort.
+vm-invalid-clipboard-limit = ungültiges Größenlimit der Zwischenablage: { $error }
+vm-invalid-clipboard-limit-overflow = Das Größenlimit der Zwischenablage ist zu groß
+settings-shared-id = Ordner-ID
+settings-shared-path = Pfad innerhalb des portablen Ordners
+settings-shared-writable = Für den Gast beschreibbar
+settings-shared-add = Ordner hinzufügen
+settings-shared-note = Pfade sind relativ zum portablen Ordner und müssen darin bleiben. Änderungen gelten ab dem nächsten Start.
+act-vm-shared-saved = Freigegebene Ordner gespeichert — sie gelten ab dem nächsten Start.
+act-vm-shared-saved-log = Freigegebene Ordner in vm.toml gespeichert.
+act-vm-shared-not-saved = Freigegebene Ordner konnten nicht gespeichert werden: { $error }
+settings-display-target = Zielanzeige (optional)
+settings-display-target-placeholder = Primäranzeige
+settings-display-target-save = Zielanzeige speichern
+settings-display-target-note = Leer folgt der Primäranzeige; wird mit der automatischen Auflösung ab dem nächsten Start verwendet.
+settings-vm-verbose = Ausführlicher Boot
+settings-vm-verbose-note = Fügt -v zum Gast-Boot hinzu, sodass frühe Boot-Meldungen sichtbar sind. Gilt ab dem nächsten Start.
+act-vm-verbose-saved = Einstellung für ausführlichen Boot gespeichert — sie gilt ab dem nächsten Start.
+act-vm-verbose-saved-log = Einstellung für ausführlichen Boot in vm.toml gespeichert.
+act-vm-verbose-not-saved = Die Einstellung für ausführlichen Boot konnte nicht gespeichert werden: { $error }
+settings-vm-mac = MAC-Adresse
+settings-vm-mac-note = Sechs hexadezimale Bytepaare, zum Beispiel 52:54:00:11:22:33. Gilt ab dem nächsten Start.
+settings-vm-save-mac = MAC-Adresse speichern
+act-vm-mac-saved = MAC-Adresse gespeichert — sie gilt ab dem nächsten Start.
+act-vm-mac-saved-log = MAC-Adresse in vm.toml gespeichert.
+act-vm-mac-not-saved = Die MAC-Adresse konnte nicht gespeichert werden: { $error }
+settings-vm-usb-title = USB-Geräte (Durchreichung)
+settings-vm-usb-none = Es werden keine USB-Geräte durchgereicht.
+settings-vm-usb-device = USB-Gerät (VID:PID)
+settings-vm-usb-add = Gerät hinzufügen
+settings-vm-usb-note = Hersteller- und Produkt-IDs mit je vier Hexadezimalziffern, zum Beispiel 1234:5678. Gilt ab dem nächsten Start.
+act-vm-usb-saved = USB-Geräte gespeichert — sie gelten ab dem nächsten Start.
+act-vm-usb-saved-log = USB-Geräte in vm.toml gespeichert.
+act-vm-usb-not-saved = USB-Geräte konnten nicht gespeichert werden: { $error }

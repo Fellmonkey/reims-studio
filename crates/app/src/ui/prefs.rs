@@ -53,6 +53,13 @@ pub struct UiPrefs {
     /// The fullscreen chord as typed (`Ctrl+Shift+F`), or the default
     /// when the stored value does not parse.
     pub fullscreen_hotkey: String,
+    /// Finding ids (`code` or `code:variant`) of the last *completed*
+    /// Doctor run's non-passing findings, or `None` when no Doctor run
+    /// has completed yet (a prefs file written before this setting
+    /// existed, or before the first run). The next run diffs against
+    /// this list to tell genuinely new warnings from the ones already
+    /// known; `Some(vec![])` means the last completed run was clean.
+    pub doctor_finding_ids: Option<Vec<String>>,
 }
 
 /// Smallest persisted log pane height.
@@ -89,6 +96,7 @@ impl Default for UiPrefs {
             log_height_px: None,
             fullscreen_hotkey_enabled: false,
             fullscreen_hotkey: String::from(reims_platform::DEFAULT_FULLSCREEN_HOTKEY),
+            doctor_finding_ids: None,
         }
     }
 }
@@ -111,6 +119,9 @@ struct UiPreferences {
     log_height_px: Option<f32>,
     fullscreen_hotkey_enabled: Option<bool>,
     fullscreen_hotkey: Option<String>,
+    /// Absent (pre-setting files, or no completed Doctor run yet)
+    /// reads as `None` — the next completed run is a first run.
+    doctor_finding_ids: Option<Vec<String>>,
 }
 
 /// Engine channels in subscription order: the canonical order the
@@ -181,6 +192,7 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         log_height_px: None,
         fullscreen_hotkey_enabled: None,
         fullscreen_hotkey: None,
+        doctor_finding_ids: None,
     });
     let (mode, follow_system) = match stored.theme.as_deref() {
         Some("light") => (Mode::Light, false),
@@ -259,6 +271,11 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         log_height_px: stored.log_height_px.map(clamp_log_height),
         fullscreen_hotkey_enabled,
         fullscreen_hotkey,
+        // Absent key (file predates the setting, no run completed
+        // yet) stays `None`: the first completed run after this
+        // update reports counts only, never "new". Present-but-empty
+        // is a real previous clean run and stays `Some(vec![])`.
+        doctor_finding_ids: stored.doctor_finding_ids,
     }
 }
 
@@ -297,10 +314,23 @@ pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), Stri
         .fullscreen_hotkey
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
+    // Same rule as the language/log lines: no completed Doctor run
+    // yet stores no key, so the file (and the first-run semantics)
+    // stay exactly as they were before the setting existed.
+    let doctor_ids_line = match &prefs.doctor_finding_ids {
+        Some(ids) => {
+            let quoted: Vec<String> = ids
+                .iter()
+                .map(|id| format!("\"{}\"", id.replace('\\', "\\\\").replace('"', "\\\"")))
+                .collect();
+            format!("doctor_finding_ids = [{}]\n", quoted.join(", "))
+        }
+        None => String::new(),
+    };
     crate::fsutil::write_atomic(
         &root.join("ui_settings.toml"),
         format!(
-            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_hide = {}\nautostart_app = {}\nautostart_vm = {}\nengine_update_channels = \"{}\"\n{language_line}{log_height_line}fullscreen_hotkey_enabled = {}\nfullscreen_hotkey = \"{chord_escaped}\"\n",
+            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_hide = {}\nautostart_app = {}\nautostart_vm = {}\nengine_update_channels = \"{}\"\n{language_line}{log_height_line}fullscreen_hotkey_enabled = {}\nfullscreen_hotkey = \"{chord_escaped}\"\n{doctor_ids_line}",
             prefs.base.name(),
             prefs.radius.to_string().to_lowercase(),
             prefs.autoupdate,
@@ -624,5 +654,59 @@ mod tests {
                 "{invalid:?} must load as the default chord"
             );
         }
+    }
+
+    #[test]
+    fn doctor_finding_ids_default_none_round_trip_when_present() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let settings = directory.path().join("ui_settings.toml");
+        // Absent from a pre-existing file (written before the setting
+        // existed, or before any Doctor run completed): the next
+        // completed run is a first run.
+        std::fs::write(&settings, "theme = \"dark\"\n").expect("write fixture");
+        assert_eq!(load_ui_prefs(directory.path()).doctor_finding_ids, None);
+
+        // A completed run's ids round-trip, `code:variant` included.
+        let ran = UiPrefs {
+            follow_system: false,
+            doctor_finding_ids: Some(vec![
+                String::from("gpu:icd-none"),
+                String::from("vm-memory"),
+            ]),
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &ran).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(
+            raw.contains("doctor_finding_ids = [\"gpu:icd-none\", \"vm-memory\"]"),
+            "{raw}"
+        );
+        assert_eq!(load_ui_prefs(directory.path()), ran);
+
+        // A clean completed run persists the empty list, which must
+        // stay distinct from "no run yet": a warning after it *is* new.
+        let clean = UiPrefs {
+            follow_system: false,
+            doctor_finding_ids: Some(Vec::new()),
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &clean).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(raw.contains("doctor_finding_ids = []"), "{raw}");
+        assert_eq!(
+            load_ui_prefs(directory.path()).doctor_finding_ids,
+            Some(Vec::new())
+        );
+
+        // Back to `None` the key disappears again (default prefs keep
+        // the pre-setting file shape byte for byte).
+        let never = UiPrefs {
+            follow_system: false,
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &never).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(!raw.contains("doctor_finding_ids"), "{raw}");
+        assert_eq!(load_ui_prefs(directory.path()), never);
     }
 }

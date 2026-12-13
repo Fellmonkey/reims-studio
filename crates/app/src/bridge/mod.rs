@@ -11,7 +11,11 @@ pub(crate) use clipboard_sync::{
     GuestTypedClipboard, HostTypedCapture, claim_paste, confirm_paste_done, method_for_capture,
     new_paste_claim_token, post_clipboard,
 };
-pub(crate) use drop_files::{collect_incoming_files, copy_dropped_file, new_incoming_files};
+#[cfg(test)]
+pub(crate) use drop_files::DroppedFileFailure;
+pub(crate) use drop_files::{
+    StagedDrop, collect_incoming_files, copy_dropped_file, new_incoming_files, stage_dropped_files,
+};
 pub(crate) use tasks::{
     FrontmostWrittenPayload, GuestActivity, GuestAgentState, PasteSendResult,
     frontmost_clipboard_write_task, frontmost_paste_press_task, guest_active_window_task,
@@ -20,6 +24,17 @@ pub(crate) use tasks::{
     host_typed_capture_task, parse_guest_activity, typed_clipboard_post_task,
 };
 pub(crate) use typing::type_bootstrap_into_guest;
+
+/// A staged host drop with the given files and no per-file
+/// failures (the pre-failure payload shape older handler tests
+/// were written against).
+#[cfg(test)]
+pub(crate) fn staged_drop(files: Vec<std::path::PathBuf>) -> StagedDrop {
+    StagedDrop {
+        files,
+        failures: Vec::new(),
+    }
+}
 
 #[cfg(test)]
 use clipboard_sync::safe_clipboard_name;
@@ -722,6 +737,104 @@ mod tests {
         let share = directory.path().join("share");
         let error = copy_dropped_file(&source, &share, &tr).expect_err("too many files");
         assert!(error.contains("too many files"), "{error}");
+    }
+
+    #[test]
+    fn mixed_drop_stages_the_valid_file_and_returns_the_failure() {
+        use super::stage_dropped_files;
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("report.txt");
+        std::fs::write(&source, b"hello").expect("source file");
+        let missing = directory.path().join("gone.txt");
+        let stage_dir = directory.path().join("stage");
+
+        let outcome = stage_dropped_files(
+            &[source.display().to_string(), missing.display().to_string()],
+            &stage_dir,
+            &tr,
+        );
+
+        // The payload carries exactly the staged valid file...
+        assert_eq!(
+            outcome.files,
+            vec![stage_dir.join("incoming").join("report.txt")]
+        );
+        // ...and the missing one comes back as a named failure
+        // instead of vanishing from the batch.
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(outcome.failures[0].name, "gone.txt");
+        assert!(
+            outcome.failures[0].error.contains("gone.txt"),
+            "{}",
+            outcome.failures[0].error
+        );
+    }
+
+    #[test]
+    fn all_valid_drop_stages_everything_without_failures() {
+        use super::stage_dropped_files;
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut paths = Vec::new();
+        for name in ["a.txt", "b.txt"] {
+            let source = directory.path().join(name);
+            std::fs::write(&source, b"x").expect("source file");
+            paths.push(source.display().to_string());
+        }
+        let stage_dir = directory.path().join("stage");
+
+        let outcome = stage_dropped_files(&paths, &stage_dir, &tr);
+
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        assert_eq!(outcome.files.len(), 2, "{:?}", outcome.files);
+    }
+
+    #[test]
+    fn host_drop_partial_stage_delivers_and_warns_about_the_failure() {
+        use crate::Message;
+        use crate::test_support::host_drop_ready_studio;
+        use crate::update;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = host_drop_ready_studio(directory.path());
+        let _ = update(
+            &mut studio,
+            Message::HostDropStaged {
+                pre_click: None,
+                result: Ok(crate::bridge::StagedDrop {
+                    files: vec![std::path::PathBuf::from(
+                        "share/.host-drop/1/incoming/report.txt",
+                    )],
+                    failures: vec![crate::bridge::DroppedFileFailure {
+                        name: String::from("gone.txt"),
+                        error: String::from("gone.txt no longer exists"),
+                    }],
+                }),
+            },
+        );
+        // The valid file still sends...
+        assert!(
+            studio.bridge.frontmost_write_pending,
+            "a partial batch delivers its staged files"
+        );
+        // ...and the failure is not silent: a warning toast naming
+        // it plus a log line carrying the reason.
+        let toast = studio
+            .toasts
+            .items()
+            .iter()
+            .find(|toast| toast.description.as_deref() == Some("gone.txt"))
+            .expect("partial-failure warning toast");
+        assert_eq!(toast.kind, crate::ui::toast::Kind::Warning);
+        assert!(toast.title.contains("was not delivered"), "{}", toast.title);
+        assert!(
+            studio
+                .logs
+                .entries()
+                .any(|(line, _)| line.contains("gone.txt")),
+            "the failure is logged"
+        );
     }
 
     #[test]

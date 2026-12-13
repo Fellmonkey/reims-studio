@@ -784,6 +784,8 @@ fix-restart-detail = Reinicie para que as novas configurações do anfitrião en
 
 toast-done = { $label } — concluído
 toast-failed = { $label } — falhou
+toast-action-review = Revisar
+toast-action-reinstall = Reinstalar
 act-completed-in = Concluído em { $ms } ms
 
 # --- Tray ---
@@ -948,12 +950,14 @@ cfg-disk-controller-ahci = SATA (AHCI)
 settings-vm-graphics = Gráficos
 settings-vm-graphics-reims = reims-vgpu (acelerado)
 settings-vm-graphics-svga = VMware SVGA (modo seguro)
+settings-vm-graphics-lavapipe = Lavapipe (diagnóstico)
+settings-vm-graphics-lavapipe-note = Lavapipe é um modo de diagnóstico salvo em vm.toml. Ele não pode ser selecionado aqui: o reims-ctl não tem um valor de gráficos para ele, então a VM iniciada usa o dispositivo padrão do mecanismo. Escolha Reims ou Modo seguro para alterar o modo salvo.
 settings-vm-resolution = Resolução
 settings-vm-audio = Áudio (dispositivos de som)
 settings-vm-audio-note = Dois dispositivos de som virtio: um alto-falante e um microfone. Aplica-se na próxima inicialização.
 settings-vm-auto-setup-note = Digita a inicialização das ferramentas do convidado na primeira inicialização do sistema instalado. Aplica-se na próxima inicialização.
 settings-vm-next-start = As alterações se aplicam na próxima inicialização. O controlador de disco só pode mudar sem um instalador anexado.
-settings-shared-default = Apenas a pasta padrão ReimsShare é compartilhada. Adicione pastas ao parâmetro `shared_folders` do arquivo vm.toml.
+settings-shared-default = Apenas a pasta padrão ReimsShare é compartilhada.
 settings-shared-readonly = somente leitura
 act-display-saved = Configurações de tela salvas
 act-display-saved-log = Configurações de tela salvas no arquivo vm.toml.
@@ -1210,6 +1214,11 @@ act-checking-title = Verificando este PC
 act-checking-desc = Verificando o anfitrião, a GPU e as ferramentas instaladas
 act-doctor-done-log = Verificações Pre-Flight concluídas com as verificações do anfitrião
 act-doctor-complete = Verificações do anfitrião concluídas. Revise os resultados mais abaixo.
+act-doctor-new-first =
+    { $count ->
+        [one] 1 novo problema: { $cause }
+       *[other] { $count } novos problemas. Primeiro: { $cause }
+    }
 act-no-autofix-virtualization = Ative VT-x ou AMD-V no firmware do PC (BIOS/UEFI), salve e reinicie. Isso não pode ser alterado no Windows.
 act-no-autofix-vulkan = Instale o ambiente de execução Vulkan para o driver da sua GPU (ou as ferramentas do SDK Vulkan para diagnóstico). Uma GPU é necessária para a janela do sistema convidado.
 act-no-autofix-generic = Este problema não tem correção automática; siga sua descrição.
@@ -1389,7 +1398,13 @@ act-typing-failed = Não foi possível digitar no sistema convidado (detalhes no
 act-bootstrap-typing-failed-log = falhou a digitação da sequência inicial do sistema convidado: { $error }
 act-drop-copy-failed = Não foi possível copiar o arquivo arrastado: { $error }
 act-drop-copy-failed-log = falhou a cópia do arquivo arrastado: { $error }
+act-drop-stage-partial =
+    { $count ->
+        [one] 1 arquivo solto não foi entregue
+       *[other] { $count } arquivos soltos não foram entregues
+    }
 act-bridge-port-invalid-log = ponte do sistema convidado não iniciada: porta da ponte inválida
+act-bridge-port-agent-stale = O agente convidado ainda usa a porta { $old } até que as ferramentas do convidado sejam reinstaladas
 act-bridge-started-log = serviço de ponte do sistema convidado iniciado no processo do programa
 act-files-copied =
     { $count ->
@@ -1555,3 +1570,43 @@ clip-body-failed = o conteúdo da área de transferência transmitido pela ponte
 clip-network-read-failed = falhou a leitura de rede pela ponte: { $error }
 clip-network-body-failed = falhou o conteúdo recebido pela rede através da ponte: { $error }
 snap-op-failed = qemu-img snapshot { $flag } falhou: { $detail }
+# VM settings fields: clipboard limits, shared folders, target
+# display, verbose boot, MAC address and USB passthrough.
+settings-clipboard-limit-text = Tamanho máximo de texto (MiB)
+settings-clipboard-limit-image = Tamanho máximo de imagem (MiB)
+settings-clipboard-limit-files = Tamanho máximo de arquivos (MiB)
+settings-clipboard-limits-save = Salvar limites de tamanho
+settings-clipboard-limits-max = Os limites são verificados nos intervalos da política salva ao salvar (texto até { $text } MiB, imagens até { $image } MiB, arquivos até { $files } MiB) e são aplicados imediatamente.
+vm-invalid-clipboard-limit = limite de tamanho da área de transferência inválido: { $error }
+vm-invalid-clipboard-limit-overflow = o limite de tamanho da área de transferência é grande demais
+settings-shared-id = Id da pasta
+settings-shared-path = Caminho dentro da pasta portátil
+settings-shared-writable = Gravável pelo convidado
+settings-shared-add = Adicionar pasta
+settings-shared-note = Os caminhos são relativos à pasta portátil e devem permanecer nela. As alterações valem a partir da próxima inicialização.
+act-vm-shared-saved = Pastas compartilhadas salvas — valem a partir da próxima inicialização.
+act-vm-shared-saved-log = Pastas compartilhadas salvas em vm.toml.
+act-vm-shared-not-saved = Não foi possível salvar as pastas compartilhadas: { $error }
+settings-display-target = Tela de destino (opcional)
+settings-display-target-placeholder = Tela principal
+settings-display-target-save = Salvar tela de destino
+settings-display-target-note = Vazio segue a tela principal; usado com a resolução automática na próxima inicialização.
+settings-vm-verbose = Inicialização detalhada
+settings-vm-verbose-note = Adiciona -v à inicialização do convidado para ver as mensagens iniciais. Vale a partir da próxima inicialização.
+act-vm-verbose-saved = Configuração de inicialização detalhada salva — vale a partir da próxima inicialização.
+act-vm-verbose-saved-log = Configuração de inicialização detalhada salva em vm.toml.
+act-vm-verbose-not-saved = Não foi possível salvar a configuração de inicialização detalhada: { $error }
+settings-vm-mac = Endereço MAC
+settings-vm-mac-note = Seis pares de bytes hexadecimais, por exemplo 52:54:00:11:22:33. Vale a partir da próxima inicialização.
+settings-vm-save-mac = Salvar endereço MAC
+act-vm-mac-saved = Endereço MAC salvo — vale a partir da próxima inicialização.
+act-vm-mac-saved-log = Endereço MAC salvo em vm.toml.
+act-vm-mac-not-saved = Não foi possível salvar o endereço MAC: { $error }
+settings-vm-usb-title = Dispositivos USB (passagem)
+settings-vm-usb-none = Nenhum dispositivo USB é passado.
+settings-vm-usb-device = Dispositivo USB (VID:PID)
+settings-vm-usb-add = Adicionar dispositivo
+settings-vm-usb-note = IDs de fabricante e produto com quatro dígitos hexadecimais cada, por exemplo 1234:5678. Vale a partir da próxima inicialização.
+act-vm-usb-saved = Dispositivos USB salvos — valem a partir da próxima inicialização.
+act-vm-usb-saved-log = Dispositivos USB salvos em vm.toml.
+act-vm-usb-not-saved = Não foi possível salvar os dispositivos USB: { $error }

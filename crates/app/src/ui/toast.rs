@@ -130,6 +130,10 @@ pub enum Kind {
     Success,
     /// An octagon for a failed action.
     Error,
+    /// A triangle alert for a warning the user should act on (the work
+    /// itself succeeded or is still fine). Mirrors the stock shadcn
+    /// `Warning` toast kind.
+    Warning,
     /// Loading toasts never expire. The rotating glyph is part of the title
     /// and description, advanced by `Message::AnimationTick` in `main.rs`.
     Loading,
@@ -141,6 +145,7 @@ impl Kind {
             Kind::Default => None,
             Kind::Success => Some(lucide::CIRCLE_CHECK),
             Kind::Error => Some(lucide::OCTAGON_X),
+            Kind::Warning => Some(lucide::TRIANGLE_ALERT),
             Kind::Loading => Some(lucide::LOADER_CIRCLE),
         }
     }
@@ -157,6 +162,12 @@ pub struct Toast {
     pub description: Option<String>,
     /// Icon and expiry policy.
     pub kind: Kind,
+    /// Optional action button: a label and the message its press
+    /// publishes (mirrors the stock shadcn toast's `action`). The press
+    /// publishes through the toaster's `Action::Publish`; the toast
+    /// itself then expires on its own timer like any other.
+    /// `pub(crate)`: `Message` itself is crate-private.
+    pub(crate) action: Option<(String, Message)>,
 }
 
 impl Toast {
@@ -167,6 +178,7 @@ impl Toast {
             title: title.into(),
             description: None,
             kind: Kind::Default,
+            action: None,
         }
     }
 
@@ -212,12 +224,37 @@ impl Store {
         description: Option<String>,
         kind: Kind,
     ) -> u64 {
+        self.push_inner(title, description, kind, None)
+    }
+
+    /// Pushes a toast with an action button and returns its id. The
+    /// button publishes `message` when pressed (see the `action`
+    /// field on [`Toast`]).
+    pub(crate) fn push_with_action(
+        &mut self,
+        title: impl Into<String>,
+        description: Option<String>,
+        kind: Kind,
+        label: impl Into<String>,
+        message: Message,
+    ) -> u64 {
+        self.push_inner(title, description, kind, Some((label.into(), message)))
+    }
+
+    fn push_inner(
+        &mut self,
+        title: impl Into<String>,
+        description: Option<String>,
+        kind: Kind,
+        action: Option<(String, Message)>,
+    ) -> u64 {
         self.seq += 1;
         let id = self.seq;
         let mut toast = Toast::new(id, title).kind(kind);
         if let Some(description) = description {
             toast = toast.description(description);
         }
+        toast.action = action;
         self.items.push(toast);
         // Bound the queue (see MAX_LIVE_TOASTS): drop the oldest toast
         // that is not the tracked busy spinner until the cap holds.
@@ -431,17 +468,37 @@ fn view<'a>(
         .on_press(Action::Dismiss);
 
     let close: Element<'_, Action<Message>> = close.into();
-    let row: Element<'_, Action<Message>> = if rtl {
-        Row::with_children(vec![close, body, icon])
-            .spacing(tokens::GAP_LG)
-            .align_y(Alignment::Center)
-            ._boxed()
+    // The optional action button (stock shadcn placement: between the
+    // body and the close control, mirrored in RTL). Its press publishes
+    // the stored app message through the stack (`Action::Publish`).
+    let action: Option<Element<'_, Action<Message>>> =
+        toast.action.as_ref().map(|(label, message)| {
+            button::button(label.clone())
+                .variant(button::Variant::Outline)
+                .size(button::Size::Sm)
+                .on_press(Action::Publish(message.clone()))
+                .into()
+        });
+    let mut children: Vec<Element<'_, Action<Message>>> = Vec::new();
+    if rtl {
+        children.push(close);
+        if let Some(action) = action {
+            children.push(action);
+        }
+        children.push(body);
+        children.push(icon);
     } else {
-        Row::with_children(vec![icon, body, close])
-            .spacing(tokens::GAP_LG)
-            .align_y(Alignment::Center)
-            ._boxed()
-    };
+        children.push(icon);
+        children.push(body);
+        if let Some(action) = action {
+            children.push(action);
+        }
+        children.push(close);
+    }
+    let row: Element<'_, Action<Message>> = Row::with_children(children)
+        .spacing(tokens::GAP_LG)
+        .align_y(Alignment::Center)
+        ._boxed();
     let content = container(row)
         .padding(tokens::TOAST_PADDING)
         .width(Length::Fill)
@@ -558,7 +615,7 @@ mod tests {
 
     #[test]
     fn duration_depends_on_kind() {
-        for kind in [Kind::Default, Kind::Success, Kind::Error] {
+        for kind in [Kind::Default, Kind::Success, Kind::Error, Kind::Warning] {
             assert_eq!(
                 duration(kind),
                 Some(crate::constants::TOAST_LIFETIME),
@@ -622,6 +679,31 @@ mod tests {
             "the oldest surviving success toast is dropped next"
         );
         assert_eq!(store.items().last().expect("newest toast").id, last_extra);
+    }
+
+    #[test]
+    fn push_with_action_carries_the_label_and_message() {
+        let mut store = Store::default();
+        let plain = store.push("Saved", None, Kind::Success);
+        assert!(store.items()[0].action.is_none());
+        let id = store.push_with_action(
+            "Guest agent still uses port 8080",
+            None,
+            Kind::Warning,
+            "Reinstall",
+            crate::Message::ReinstallGuestAgent,
+        );
+        let toast = store
+            .items()
+            .iter()
+            .find(|toast| toast.id == id)
+            .expect("action toast");
+        assert_eq!(toast.kind, Kind::Warning);
+        let (label, message) = toast.action.as_ref().expect("action");
+        assert_eq!(label, "Reinstall");
+        assert!(matches!(message, crate::Message::ReinstallGuestAgent));
+        // The plain push before it is untouched.
+        assert_eq!(store.items()[0].id, plain);
     }
 
     #[test]

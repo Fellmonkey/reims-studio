@@ -864,6 +864,8 @@ fix-restart-detail = أعد التشغيل لتدخل إعدادات المضي�
 
 toast-done = { $label } — تم
 toast-failed = { $label } — فشل
+toast-action-review = مراجعة
+toast-action-reinstall = إعادة التثبيت
 act-completed-in = اكتمل في { $ms } مللي ثانية
 
 # --- Tray ---
@@ -1032,12 +1034,14 @@ cfg-disk-controller-ahci = SATA (AHCI)
 settings-vm-graphics = الرسوميات
 settings-vm-graphics-reims = reims-vgpu (مسرَّع)
 settings-vm-graphics-svga = VMware SVGA (الوضع الآمن)
+settings-vm-graphics-lavapipe = Lavapipe (تشخيص)
+settings-vm-graphics-lavapipe-note = Lavapipe وضع تشخيصي مخزّن في vm.toml. لا يمكن اختياره هنا: لا توجد له قيمة رسوميات في reims-ctl، لذا يستخدم الجهاز الافتراضي للمحرك عند بدء الجهاز الافتراضي. اختر Reims أو الوضع الآمن لتغيير الوضع المحفوظ.
 settings-vm-resolution = الدقة
 settings-vm-audio = الصوت (أجهزة الصوت)
 settings-vm-audio-note = جهازا صوت virtio: مكبر صوت وميكروفون. يُطبَّق عند بدء التشغيل التالي.
 settings-vm-auto-setup-note = يكتب إقلاع أدوات الضيف عند أول تشغيل للنظام المثبت. يُطبَّق عند بدء التشغيل التالي.
 settings-vm-next-start = تُطبَّق التغييرات عند بدء التشغيل التالي. لا يمكن تغيير متحكم القرص إلا دون مثبت مرفق.
-settings-shared-default = يُشارَك مجلد ReimsShare الافتراضي فقط. أضف مجلدات ضمن قسم `shared_folders` في ملف vm.toml.
+settings-shared-default = يُشارَك مجلد ReimsShare الافتراضي فقط.
 settings-shared-readonly = للقراءة فقط
 act-display-saved = تم حفظ إعدادات العرض
 act-display-saved-log = تم حفظ إعدادات العرض في vm.toml.
@@ -1294,6 +1298,14 @@ act-checking-title = جارٍ فحص هذا الجهاز
 act-checking-desc = فحص المضيف ووحدة GPU والأدوات المثبتة
 act-doctor-done-log = اكتملت فحوصات Pre-Flight مع فحوصات المضيف
 act-doctor-complete = اكتملت فحوصات المضيف. راجع النتائج في الأسفل.
+act-doctor-new-first =
+    { $count ->
+        [one] مشكلة جديدة واحدة: { $cause }
+        [two] مشكلتان جديدتان: { $cause }
+        [few] { $count } مشكلات جديدة. الأولى: { $cause }
+        [many] { $count } مشكلة جديدة. الأولى: { $cause }
+       *[other] { $count } مشكلات جديدة. الأولى: { $cause }
+    }
 act-no-autofix-virtualization = فعّل VT-x أو AMD-V في إعدادات البرنامج الثابت (BIOS/UEFI)، احفظ وأعد التشغيل. لا يمكن تغيير ذلك من Windows.
 act-no-autofix-vulkan = ثبّت بيئة تشغيل Vulkan لبرنامج تشغيل وحدة GPU (أو أدوات حزمة Vulkan SDK للتشخيص). يلزم توفر وحدة GPU لنافذة نظام الضيف.
 act-no-autofix-generic = لا يوجد إصلاح تلقائي لهذه المشكلة المكتشفة؛ اتبع وصفها.
@@ -1484,7 +1496,16 @@ act-typing-failed = تعذّر الكتابة في نظام الضيف (التف
 act-bootstrap-typing-failed-log = فشلت كتابة تسلسل تهيئة نظام الضيف: { $error }
 act-drop-copy-failed = تعذّر نسخ الملف المُفلت: { $error }
 act-drop-copy-failed-log = فشل نسخ الملف المُفلت: { $error }
+act-drop-stage-partial =
+    { $count ->
+        [one] لم يُسلَّم ملف مُفلت واحد
+        [two] لم يُسلَّم ملفان مُفلتان
+        [few] لم تُسلَّم { $count } ملفات مُفلتة
+        [many] لم يُسلَّم { $count } ملفًا مُفلتًا
+       *[other] لم يُسلَّم { $count } ملف مُفلت
+    }
 act-bridge-port-invalid-log = لم يبدأ جسر نظام الضيف: منفذ الجسر غير صالح
+act-bridge-port-agent-stale = ما يزال وكيل الضيف يستخدم المنفذ { $old } حتى تُعاد تثبيت أدوات الضيف
 act-bridge-started-log = بدأت خدمة جسر نظام الضيف في عملية البرنامج
 act-files-copied =
     { $count ->
@@ -1663,3 +1684,43 @@ clip-body-failed = فشل محتوى الحافظة المنقول عبر الج
 clip-network-read-failed = فشلت قراءة الشبكة عبر الجسر: { $error }
 clip-network-body-failed = فشل محتوى الشبكة المنقول عبر الجسر: { $error }
 snap-op-failed = فشل qemu-img snapshot { $flag }: { $detail }
+# VM settings fields: clipboard limits, shared folders, target
+# display, verbose boot, MAC address and USB passthrough.
+settings-clipboard-limit-text = الحد الأقصى لحجم النص (MiB)
+settings-clipboard-limit-image = الحد الأقصى لحجم الصورة (MiB)
+settings-clipboard-limit-files = الحد الأقصى لحجم الملفات (MiB)
+settings-clipboard-limits-save = حفظ حدود الحجم
+settings-clipboard-limits-max = تُتحقق الحدود من نطاقات السياسة المخزنة عند الحفظ (النص حتى { $text } MiB والصور حتى { $image } MiB والملفات حتى { $files } MiB) وتُطبق فورًا.
+vm-invalid-clipboard-limit = حد حجم غير صالح للحافظة: { $error }
+vm-invalid-clipboard-limit-overflow = حد حجم الحافظة كبير جدًا
+settings-shared-id = معرّف المجلد
+settings-shared-path = المسار داخل المجلد القابل للنقل
+settings-shared-writable = قابل للكتابة للضيف
+settings-shared-add = إضافة مجلد
+settings-shared-note = المسارات نسبية إلى المجلد القابل للنقل ويجب أن تبقى داخله. تُطبق التغييرات عند بدء التشغيل التالي.
+act-vm-shared-saved = حُفظت المجلدات المشتركة — تُطبق عند بدء التشغيل التالي.
+act-vm-shared-saved-log = حُفظت المجلدات المشتركة في vm.toml.
+act-vm-shared-not-saved = تعذر حفظ المجلدات المشتركة: { $error }
+settings-display-target = شاشة الهدف (اختياري)
+settings-display-target-placeholder = الشاشة الرئيسية
+settings-display-target-save = حفظ شاشة الهدف
+settings-display-target-note = الخالي يتبع الشاشة الرئيسية؛ يُستخدم مع الدقة التلقائية عند بدء التشغيل التالي.
+settings-vm-verbose = إقلاع مفصّل
+settings-vm-verbose-note = يضيف -v إلى إقلاع الضيف لعرض رسائل الإقلاع الأولى. يُطبق عند بدء التشغيل التالي.
+act-vm-verbose-saved = حُفظ إعداد الإقلاع المفصّل — يُطبق عند بدء التشغيل التالي.
+act-vm-verbose-saved-log = حُفظ إعداد الإقلاع المفصّل في vm.toml.
+act-vm-verbose-not-saved = تعذر حفظ إعداد الإقلاع المفصّل: { $error }
+settings-vm-mac = عنوان MAC
+settings-vm-mac-note = ستة أزواج من البايتات السداسية العشرية، على سبيل المثال 52:54:00:11:22:33. يُطبق عند بدء التشغيل التالي.
+settings-vm-save-mac = حفظ عنوان MAC
+act-vm-mac-saved = حُفظ عنوان MAC — يُطبق عند بدء التشغيل التالي.
+act-vm-mac-saved-log = حُفظ عنوان MAC في vm.toml.
+act-vm-mac-not-saved = تعذر حفظ عنوان MAC: { $error }
+settings-vm-usb-title = أجهزة USB (تمرير)
+settings-vm-usb-none = لا تُمرَّر أجهزة USB.
+settings-vm-usb-device = جهاز USB (VID:PID)
+settings-vm-usb-add = إضافة جهاز
+settings-vm-usb-note = معرفات الشركة المصنعة والمنتج بأربعة أرقام سداسية عشرية لكل منهما، على سبيل المثال 1234:5678. يُطبق عند بدء التشغيل التالي.
+act-vm-usb-saved = حُفظت أجهزة USB — تُطبق عند بدء التشغيل التالي.
+act-vm-usb-saved-log = حُفظت أجهزة USB في vm.toml.
+act-vm-usb-not-saved = تعذر حفظ أجهزة USB: { $error }

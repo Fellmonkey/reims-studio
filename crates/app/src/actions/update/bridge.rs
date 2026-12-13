@@ -5,6 +5,7 @@ use iced::{Task, clipboard};
 use reims_core::prelude::{ClipKind, ClipboardPolicy};
 
 use crate::ui::theme::Notice;
+use crate::ui::toast::Kind as ToastKind;
 use crate::{Message, Studio, current_clipboard_policy, post_clipboard};
 
 /// Credentials of the in-process bridge for the current VM.
@@ -377,26 +378,21 @@ pub(super) fn kick_host_drop(studio: &mut Studio) -> Task<Message> {
                         }
                     }
                 }
-                let mut first_error: Option<String> = None;
-                for raw in &paths {
-                    if let Err(error) =
-                        crate::copy_dropped_file(std::path::Path::new(raw), &stage_dir, &tr)
-                        && first_error.is_none()
-                    {
-                        first_error = Some(error);
-                    }
-                }
-                let staged = crate::bridge::collect_incoming_files(&stage_dir.join("incoming"));
-                // Proceed on any staged file; only a fully empty stage
-                // is an error (the first copy failure when there was
-                // one, else an empty `Ok` the handler reads as "no
-                // files survived staging").
-                if staged.is_empty()
-                    && let Some(error) = first_error
+                // Per-file staging: one failed path must neither
+                // strand the rest of the batch nor vanish — the
+                // outcome carries both halves back to the handler.
+                let outcome = crate::bridge::stage_dropped_files(&paths, &stage_dir, &tr);
+                // Proceed on any staged file; only a fully empty
+                // stage with failures is an error (the first copy
+                // failure, as before: the handler's error notice is
+                // the whole report for a total failure, so no
+                // partial-failure toast is owed there).
+                if outcome.files.is_empty()
+                    && let Some(first) = outcome.failures.first()
                 {
-                    return Err(error);
+                    return Err(first.error.clone());
                 }
-                Ok(staged)
+                Ok(outcome)
             })
             .await
             .unwrap_or_else(|error| Err(format!("host drop stage task failed: {error}")))
@@ -1009,11 +1005,40 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     studio.push_log(text);
                     kick_host_drop(studio)
                 }
-                Ok(files) if files.is_empty() => {
+                Ok(outcome) if outcome.files.is_empty() => {
                     studio.status = Notice::error(studio.locale.tr("act-frontmost-no-files"));
                     kick_host_drop(studio)
                 }
-                Ok(files) => {
+                Ok(outcome) => {
+                    // A partial batch delivers its staged files as
+                    // usual, but the failures are reported — a
+                    // warning toast naming them plus one log line
+                    // per failure — instead of being silently
+                    // dropped from the drop.
+                    if !outcome.failures.is_empty() {
+                        for failure in &outcome.failures {
+                            studio.push_log(
+                                studio
+                                    .locale
+                                    .tr_error("act-drop-copy-failed-log", failure.error.clone()),
+                            );
+                        }
+                        let names = outcome
+                            .failures
+                            .iter()
+                            .map(|failure| failure.name.clone())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        studio.toasts.push(
+                            studio.locale.tr_count(
+                                "act-drop-stage-partial",
+                                u64::try_from(outcome.failures.len()).unwrap_or(u64::MAX),
+                            ),
+                            Some(names),
+                            ToastKind::Warning,
+                        );
+                    }
+                    let files = outcome.files;
                     // The host-drop kick: this send's payload posts
                     // as `drag` (see `start_frontmost_send`).
                     let task = start_frontmost_send(studio, files, pre_click, true);
