@@ -19,6 +19,9 @@ use std::io;
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Minimum read side of an AF_UNIX stream.
@@ -644,6 +647,89 @@ pub use imp::UnixStream;
 /// bound on Unix).
 pub fn check_socket_path(path: &Path) -> io::Result<()> {
     imp::check_path(path)
+}
+
+/// The accept-loop state both long-lived loops (guest bridge, management
+/// relay) share: a closed flag and a pending-connection counter. The
+/// serve-thread sink is passed to [`accept_loop`] directly because each
+/// caller owns it differently (bridge-side field vs relay core).
+pub trait AcceptState: Send + Sync + 'static {
+    /// Whether the listener owner has closed the loop.
+    fn accept_closed(&self) -> &AtomicBool;
+    /// Connections accepted but not yet fully served; incremented before
+    /// the serve thread spawns and decremented when it returns, capped
+    /// at the caller's `max_pending`.
+    fn accept_pending(&self) -> &AtomicUsize;
+}
+
+/// The one accept loop for the bridge and the relay: poll `listener`
+/// (callers set it non-blocking) until `state` closes, spawn one serve
+/// thread per admitted connection, and park the thread handle in
+/// `threads` for the owner to join at close. Semantics both callers had
+/// before the dedup, preserved exactly:
+///
+/// * the pending counter is incremented on accept and connections beyond
+///   `max_pending` are dropped immediately (counter rolled back);
+/// * `WouldBlock` and other transient accept errors sleep 10 ms, except
+///   that an error observed after close breaks the loop;
+/// * if the thread sink lock is poisoned, the serve thread is joined
+///   inline instead of being parked.
+pub fn accept_loop<S, F>(
+    state: &Arc<S>,
+    listener: &UnixListener,
+    max_pending: usize,
+    threads: &Mutex<Vec<JoinHandle<()>>>,
+    serve: F,
+) where
+    S: AcceptState,
+    F: Fn(&Arc<S>, UnixStream) + Send + Sync + 'static,
+{
+    let serve = Arc::new(serve);
+    while !state.accept_closed().load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok(conn) => {
+                if state.accept_pending().fetch_add(1, Ordering::SeqCst) >= max_pending {
+                    state.accept_pending().fetch_sub(1, Ordering::SeqCst);
+                    drop(conn);
+                    continue;
+                }
+                let state_clone = Arc::clone(state);
+                let serve_clone = Arc::clone(&serve);
+                let handle = std::thread::spawn(move || {
+                    serve_clone(&state_clone, conn);
+                    state_clone.accept_pending().fetch_sub(1, Ordering::SeqCst);
+                });
+                if let Ok(mut parked) = threads.lock() {
+                    parked.push(handle);
+                } else {
+                    let _ = handle.join();
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                if state.accept_closed().load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// Binds a listener at `path`: validates the AF_UNIX path bound, creates
+/// the parent directory when the path has one, then binds (the backend
+/// removes a stale socket file first). The shared spelling of the
+/// bridge's and the relay's endpoint setup.
+pub fn bind_listener(path: &Path) -> io::Result<UnixListener> {
+    check_socket_path(path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    UnixListener::bind(path)
 }
 
 /// UTF-8 bytes of a path for Winsock `sockaddr_un` (Windows backend only).

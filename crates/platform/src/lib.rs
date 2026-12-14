@@ -59,6 +59,7 @@ pub mod paths;
 pub mod preflight;
 pub(crate) mod proc;
 pub mod raw_disks;
+pub mod session;
 
 pub use adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
 pub use autostart::apply_autostart;
@@ -67,8 +68,8 @@ pub use main_window::{hide_main_window, main_window_hide_supported, show_main_wi
 // rgba_to_dib) stay module-internal: nothing outside this crate uses them,
 // and a crate-root re-export would be dead surface.
 pub use clipboard::{
-    clipboard_sequence, read_clipboard_files, read_clipboard_image_png, write_clipboard_files,
-    write_clipboard_png,
+    bundled_clip_tool_resolved, clipboard_sequence, read_clipboard_files, read_clipboard_image_png,
+    write_clipboard_files, write_clipboard_png,
 };
 pub use cpu::{AffinityMode, AffinityPlan, CpuTopology, tune_qemu_process};
 pub use dns::{host_dns_servers, ordered_dns_servers, parse_resolv_conf, probe_host_dns_servers};
@@ -97,7 +98,13 @@ pub use preflight::{
     map_count_target,
 };
 pub use proc::{
-    elevation_helper, find_executable, powershell_single_quoted, run_bounded_output,
-    run_bounded_output_env, run_bounded_output_path,
+    elevation_helper, find_executable, is_executable_file, powershell_single_quoted,
+    run_bounded_output, run_bounded_output_env, run_bounded_output_path,
 };
+#[cfg(target_os = "linux")]
+pub(crate) mod x11;
 pub use raw_disks::{RawDiskCandidate, RawDisksError, list_raw_disks};
+pub use session::{
+    FULLSCREEN_HOTKEY_SUPPORTED, IME_BRIDGE_SUPPORTED, guest_window_session_is_wayland,
+    guest_window_session_is_wayland_live,
+};

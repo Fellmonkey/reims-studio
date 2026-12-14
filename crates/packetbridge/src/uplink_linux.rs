@@ -21,19 +21,11 @@ use crate::{Error, LinuxBridgePrerequisites, ResolvedUplink};
 /// The TUN/TAP device node the kernel bridge path opens through QEMU.
 pub const TUN_DEVICE: &str = "/dev/net/tun";
 
-/// Whether `path` is an executable file (any execute bit on Unix,
-/// mere file existence elsewhere — the fixture-friendly reading).
+/// Whether `path` is an executable file: delegates to the shared
+/// `reims_core::fsutil` probe (any execute bit on Unix, mere file
+/// existence elsewhere — the fixture-friendly reading).
 fn is_executable_file(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
+    reims_core::fsutil::is_executable_file(path)
 }
 
 /// Whether an executable named `ip` sits in any of `dirs`. Pure over

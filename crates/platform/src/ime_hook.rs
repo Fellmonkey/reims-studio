@@ -24,7 +24,9 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+#[cfg(any(windows, test))]
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Env switch for the probe log (`REIMS_STUDIO_IME_PROBE=1`).
@@ -40,7 +42,7 @@ const PROBE_MIN_INTERVAL: Duration = Duration::from_secs(2);
 const UNIT_CHANNEL_CAPACITY: usize = 512;
 /// Coalescer flush timer: a phrase is emitted this long after the
 /// last code unit of a burst (mirrors the Go coalescer's 40 ms).
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const COALESCE_FLUSH_DELAY: Duration = Duration::from_millis(40);
 
 /// Whether a `VK_PACKET` event for foreground pid `foreground_pid`
@@ -137,7 +139,7 @@ impl ImeProbeCounters {
             return;
         };
         let now = Instant::now();
-        let mut last = lock_unpoisoned(&self.last_write);
+        let mut last = crate::proc::lock_unpoisoned(&self.last_write);
         if last.is_some_and(|written| now.duration_since(written) < PROBE_MIN_INTERVAL) {
             return;
         }
@@ -220,13 +222,55 @@ fn probe_log_path() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
-/// Locks `mutex`, recovering the inner value from a poisoned lock:
-/// the guarded data is an `Instant`/channel slot whose invariants a
-/// panicking holder cannot break beyond reuse.
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// The coalescer worker: owns the flush timer via `recv_timeout`
+/// (each received unit restarts the window), drains the channel on
+/// disconnect, and flushes a final phrase on the way out. Lives in
+/// this facade (not the Windows hook file) so the channel discipline
+/// is fake-channel tested on every host; only the Windows hook
+/// spawns it in production.
+#[cfg(any(windows, test))]
+pub(crate) fn coalesce_loop(
+    rx: Receiver<ImeHookEvent>,
+    out: Sender<ImeHookEvent>,
+    probe: Arc<ImeProbeCounters>,
+) {
+    use crate::ime_coalesce::ImeCoalescer;
+
+    fn emit(phrase: Option<(u32, String)>, out: &Sender<ImeHookEvent>, probe: &ImeProbeCounters) {
+        if let Some((_, text)) = phrase {
+            probe.coalesce_flushes.fetch_add(1, Ordering::Relaxed);
+            probe
+                .runes_total
+                .fetch_add(text.chars().count() as u64, Ordering::Relaxed);
+            probe.maybe_write();
+            let _ = out.send(ImeHookEvent::Phrase(text));
+        }
+    }
+
+    let mut coalescer = ImeCoalescer::new();
+    loop {
+        match rx.recv_timeout(COALESCE_FLUSH_DELAY) {
+            Ok(ImeHookEvent::Unit(pid, unit)) => {
+                emit(coalescer.push(pid, unit), &out, &probe);
+            }
+            // Phrases are produced here, never received.
+            Ok(ImeHookEvent::Phrase(_)) => {}
+            Err(RecvTimeoutError::Timeout) => emit(coalescer.flush(), &out, &probe),
+            Err(RecvTimeoutError::Disconnected) => {
+                // Drain whatever is still queued, then final-flush.
+                while let Ok(event) = rx.try_recv() {
+                    match event {
+                        ImeHookEvent::Unit(pid, unit) => {
+                            emit(coalescer.push(pid, unit), &out, &probe);
+                        }
+                        ImeHookEvent::Phrase(_) => {}
+                    }
+                }
+                emit(coalescer.flush(), &out, &probe);
+                break;
+            }
+        }
+    }
 }
 
 /// The Windows hook thread; see `ime_hook_windows.rs`.
@@ -419,6 +463,61 @@ mod tests {
         assert!(!snapshot.enabled);
         assert!(snapshot.agent_active);
         assert_eq!(snapshot.target_pid, 777);
+    }
+
+    /// Fake-channel discipline for the coalescer worker (here, not
+    /// the Windows hook file, so it runs on every host): a burst
+    /// flushes after the idle window with the sender still open, and
+    /// disconnect drains + final-flushes what is left; probe
+    /// counters track both flushes.
+    #[test]
+    fn coalesce_loop_flushes_on_idle_and_disconnect() {
+        use super::{ImeHookEvent, coalesce_loop};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (unit_tx, unit_rx) = std::sync::mpsc::channel();
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let probe = Arc::new(ImeProbeCounters::new());
+        let worker_probe = probe.clone();
+        let worker = std::thread::spawn(move || coalesce_loop(unit_rx, out_tx, worker_probe));
+
+        let next_phrase = |label: &str| {
+            out_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|error| panic!("{label}: {error}"))
+        };
+
+        // A stray Phrase on the unit channel is ignored.
+        unit_tx
+            .send(ImeHookEvent::Phrase(String::from("bogus")))
+            .expect("unit send");
+        unit_tx
+            .send(ImeHookEvent::Unit(7, u16::from(b'a')))
+            .expect("unit send");
+        unit_tx
+            .send(ImeHookEvent::Unit(7, u16::from(b'b')))
+            .expect("unit send");
+        // Idle flush (sender still open): the burst arrives whole.
+        assert_eq!(
+            next_phrase("idle flush"),
+            ImeHookEvent::Phrase(String::from("ab"))
+        );
+
+        // Disconnect final-flush: trailing units drain, then flush.
+        unit_tx
+            .send(ImeHookEvent::Unit(7, u16::from(b'c')))
+            .expect("unit send");
+        drop(unit_tx);
+        assert_eq!(
+            next_phrase("disconnect flush"),
+            ImeHookEvent::Phrase(String::from("c"))
+        );
+        worker.join().expect("coalescer worker exits");
+
+        let snapshot = probe.snapshot();
+        assert_eq!(snapshot.coalesce_flushes, 2);
+        assert_eq!(snapshot.runes_total, 3);
     }
 
     #[test]

@@ -90,14 +90,32 @@ pub fn filesystem_at(path: &Path) -> Option<String> {
 /// on the volume, so the root alone is passed.
 #[cfg(windows)]
 fn volume_root_wide(path: &Path) -> Option<Vec<u16>> {
-    use std::os::windows::ffi::OsStrExt as _;
+    let cwd = std::env::current_dir().ok()?;
+    volume_root_wide_str(&path.to_string_lossy(), &cwd.to_string_lossy())
+}
 
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
+/// Pure core of [`volume_root_wide`] over text: `path` and the
+/// injected `cwd` are taken as strings (forward slashes normalized),
+/// so the drive/UNC spelling rules are table-tested on every host —
+/// a relative `path` resolves against `cwd`, a rooted one (drive
+/// letter, UNC, or root-relative `\...`) stands alone, and an empty
+/// `cwd` with a relative `path` names no volume. The Windows caller
+/// passes the real current directory.
+#[cfg(any(windows, test))]
+fn volume_root_wide_str(path: &str, cwd: &str) -> Option<Vec<u16>> {
+    let path = path.replace('/', "\\");
+    let cwd = cwd.replace('/', "\\");
+    let bytes = path.as_bytes();
+    let rooted = path.starts_with('\\')
+        || (bytes.first().is_some_and(|byte| byte.is_ascii_alphabetic())
+            && bytes.get(1) == Some(&b':'));
+    let text = if rooted {
+        path
+    } else if cwd.is_empty() {
+        return None;
     } else {
-        std::env::current_dir().ok()?.join(path)
+        format!("{}\\{}", cwd.trim_end_matches('\\'), path)
     };
-    let text = absolute.to_string_lossy().replace('/', "\\");
     let root: String = if let Some(unc) = text.strip_prefix("\\\\") {
         // `\\server\share\...` — the root is server + share.
         let mut parts = unc.split('\\').filter(|part| !part.is_empty());
@@ -112,7 +130,7 @@ fn volume_root_wide(path: &Path) -> Option<Vec<u16>> {
         }
         format!("{}:\\", *drive as char)
     };
-    let mut wide: Vec<u16> = std::ffi::OsStr::new(&root).encode_wide().collect();
+    let mut wide: Vec<u16> = root.encode_utf16().collect();
     wide.push(0);
     Some(wide)
 }
@@ -275,5 +293,43 @@ tmpfs /run tmpfs rw,nosuid 0 0
                 .expect("drive letter")
         );
         assert_eq!(spell(&relative), expected);
+    }
+
+    /// The pure text core (both the drive and UNC legs, on every
+    /// host) with the cwd injected: absolute spellings ignore the
+    /// cwd, relative ones resolve against it, and a root-relative or
+    /// cwd-less spelling names no volume.
+    #[test]
+    fn volume_root_wide_str_spells_drive_and_unc_with_injected_cwd() {
+        use super::volume_root_wide_str;
+
+        let spell = |wide: &[u16]| String::from_utf16_lossy(&wide[..wide.len().saturating_sub(1)]);
+        let cwd = r"D:\work\proj";
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            (r"C:\Users\x\data", cwd, Some(r"C:\")),
+            ("C:", cwd, Some(r"C:\")),
+            ("C:/Users/x", cwd, Some(r"C:\")),
+            ("c:data", cwd, Some(r"c:\")),
+            (r"\\nas\share\folder", cwd, Some(r"\\nas\share\")),
+            ("//nas/share/folder", cwd, Some(r"\\nas\share\")),
+            ("nested/dir", cwd, Some(r"D:\")),
+            ("nested\\dir", r"E:\", Some(r"E:\")),
+            ("", cwd, Some(r"D:\")),
+            (r"\Users\x", cwd, None),
+            ("relative", "", None),
+            (r"\\nas", cwd, None),
+            ("1:\\x", "", None),
+        ];
+        for (path, cwd, expected) in cases {
+            let got = volume_root_wide_str(path, cwd).map(|wide| spell(&wide));
+            assert_eq!(
+                got.as_deref(),
+                *expected,
+                "path={path:?} cwd={cwd:?} -> root {expected:?}"
+            );
+        }
+        // The wide form is NUL-terminated for the Win32 call.
+        let wide = volume_root_wide_str(r"C:\x", cwd).expect("drive");
+        assert_eq!(*wide.last().expect("terminator"), 0);
     }
 }

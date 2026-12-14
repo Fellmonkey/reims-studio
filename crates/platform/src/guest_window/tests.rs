@@ -232,6 +232,75 @@ fn geometry_size_rejects_zero_areas() {
     assert_eq!(super::geometry_size(0, 0), None);
 }
 
+/// Saturation table for the `ConfigureWindow` clamps: in-range
+/// values pass through, out-of-range values pin to the i16/u16
+/// edges (negative coordinates saturate low, never wrap).
+#[test]
+fn clamp_helpers_saturate_at_the_configure_window_edges() {
+    let i16_cases = [
+        (i32::MIN, i16::MIN),
+        (-40_000, i16::MIN),
+        (-32_769, i16::MIN),
+        (-32_768, i16::MIN),
+        (-1, -1),
+        (0, 0),
+        (32_767, i16::MAX),
+        (32_768, i16::MAX),
+        (40_000, i16::MAX),
+        (i32::MAX, i16::MAX),
+    ];
+    for (input, expected) in i16_cases {
+        assert_eq!(super::clamp_i16(input), expected, "clamp_i16({input})");
+    }
+    let u16_cases = [
+        (0_u32, 0_u16),
+        (65_535, u16::MAX),
+        (65_536, u16::MAX),
+        (u32::MAX, u16::MAX),
+    ];
+    for (input, expected) in u16_cases {
+        assert_eq!(super::clamp_u16(input), expected, "clamp_u16({input})");
+    }
+}
+
+#[test]
+fn window_id_rejects_null_and_unrepresentable_handles() {
+    assert_eq!(super::window_id(&GuestWindowHandle::from_raw(0)), None);
+    assert_eq!(super::window_id(&GuestWindowHandle::from_raw(42)), Some(42));
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        super::window_id(&GuestWindowHandle::from_raw(
+            usize::try_from(u64::from(u32::MAX) + 1).expect("fits usize")
+        )),
+        None,
+        "an XID wider than u32 is unrepresentable"
+    );
+}
+
+/// The generic saved-state table behind both Linux tables and the
+/// Windows one: first-save wins under `insert_if_absent`, and
+/// forget removes exactly one key.
+#[test]
+fn saved_table_insert_get_forget() {
+    use super::SavedTable;
+
+    let table: SavedTable<u32, u32> = SavedTable::new();
+    assert!(!table.contains(&7));
+    assert_eq!(table.get(&7), None);
+
+    assert!(table.insert_if_absent(7, 70));
+    assert!(!table.insert_if_absent(7, 71), "first save wins");
+    assert_eq!(table.get(&7), Some(70));
+    assert!(table.contains(&7));
+
+    assert!(table.insert_if_absent(8, 80));
+    table.forget(&7);
+    assert!(!table.contains(&7));
+    assert_eq!(table.get(&8), Some(80), "forget drops only its key");
+    table.forget(&7);
+    assert_eq!(table.get(&8), Some(80), "double forget is a no-op");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_window_ops_without_a_match_are_honest() {
@@ -292,11 +361,6 @@ fn null_and_zero_handles_are_rejected() {
 #[cfg(windows)]
 #[test]
 #[ignore = "spawns a visible PowerShell window; run with --ignored on an interactive desktop"]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    reason = "HWND values round-trip through i64 text lines in the probe script; the probe asserts via expect"
-)]
 fn guest_window_ops_on_a_real_window() {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};

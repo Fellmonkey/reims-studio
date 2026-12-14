@@ -3,8 +3,6 @@
     reason = "Win32/X11 FFI edge; every block carries a SAFETY comment"
 )]
 
-use std::sync::{Mutex, MutexGuard};
-
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -23,7 +21,7 @@ use crate::fullscreen::{
     fullscreen_exit_restores_saved, fullscreen_fallback_rect, fullscreen_state_on_enter,
     is_borderless_fullscreen_rect, minimized_rect_for_detection,
 };
-use crate::guest_window::{GuestWindowHandle, select_largest_visible_for_pid};
+use crate::guest_window::{GuestWindowHandle, SavedTable, select_largest_visible_for_pid};
 
 /// Style and placement saved when borderless mode is turned on.
 #[derive(Clone, Copy)]
@@ -53,26 +51,16 @@ struct SavedState {
 }
 
 /// Saved states keyed by raw window handle value.
-static SAVED_STATES: Mutex<Vec<(usize, SavedState)>> = Mutex::new(Vec::new());
+static SAVED_STATES: SavedTable<usize, SavedState> = SavedTable::new();
 
 /// Converts a handle wrapper to an `HWND`.
 fn hwnd_of(handle: &GuestWindowHandle) -> HWND {
     handle.0 as HWND
 }
 
-/// Locks the saved-state table, recovering the inner value from a
-/// poisoned lock: the operations under this lock are plain
-/// retain/find/push on a `Vec`, so a panicking holder cannot leave
-/// the table inconsistent beyond what recovery can safely reuse.
-fn saved_lock() -> MutexGuard<'static, Vec<(usize, SavedState)>> {
-    SAVED_STATES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// Drops a saved entry for `raw`, when present.
 fn forget_saved(raw: usize) {
-    saved_lock().retain(|(key, _)| *key != raw);
+    SAVED_STATES.forget(&raw);
 }
 
 /// Forgets any saved entry for `handle`; see the public wrapper.
@@ -82,7 +70,7 @@ pub(super) fn forget_saved_window_style(handle: &GuestWindowHandle) {
 
 /// Whether a saved entry exists for `raw`.
 fn has_saved(raw: usize) -> bool {
-    saved_lock().iter().any(|(key, _)| *key == raw)
+    SAVED_STATES.contains(&raw)
 }
 
 /// Span of a rectangle side as a positive pixel count.
@@ -251,7 +239,7 @@ fn set_borderless_on(handle: &GuestWindowHandle, hwnd: HWND) -> bool {
         was_fullscreen,
     };
     {
-        let mut states = saved_lock();
+        let mut states = SAVED_STATES.lock();
         // Replace-on-write, with one guard: if the window is
         // already stripped, the style gathered above *is* the
         // borderless style, so overwriting would save the stripped
@@ -313,13 +301,7 @@ fn set_borderless_on(handle: &GuestWindowHandle, hwnd: HWND) -> bool {
 
 /// Restores a previously saved style and placement.
 fn set_borderless_off(handle: &GuestWindowHandle, hwnd: HWND) -> bool {
-    let saved = {
-        let states = saved_lock();
-        states
-            .iter()
-            .find(|(key, _)| *key == handle.0)
-            .map(|(_, state)| *state)
-    };
+    let saved = SAVED_STATES.get(&handle.0);
     let Some(saved) = saved else {
         return false;
     };
@@ -544,10 +526,7 @@ fn saved_pure(state: &SavedState) -> SavedFullscreenState {
 
 /// The saved entry for `raw`, when present.
 fn saved_entry(raw: usize) -> Option<SavedState> {
-    saved_lock()
-        .iter()
-        .find(|(key, _)| *key == raw)
-        .map(|(_, state)| *state)
+    SAVED_STATES.get(&raw)
 }
 
 /// Screen rectangle of the window; see the public wrapper.
@@ -705,7 +684,7 @@ fn enter_fullscreen(
         was_fullscreen: false,
     };
     {
-        let mut states = saved_lock();
+        let mut states = SAVED_STATES.lock();
         let existing_raw = states
             .iter()
             .find(|(key, _)| *key == handle.0)

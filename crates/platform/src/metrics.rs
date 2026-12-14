@@ -44,6 +44,18 @@ struct Volume {
     free: u64,
 }
 
+/// Available memory in MiB right now, from a fresh `sysinfo` sample
+/// (`0` when the sample cannot be taken). The one spelling both this
+/// module's [`sample`] and the preflight Doctor's
+/// `crate::preflight::available_memory_mib` share.
+#[must_use]
+pub fn available_memory_mib() -> u64 {
+    match System::new_all() {
+        Ok(system) => system.available_memory() / (1024 * 1024),
+        Err(_) => 0,
+    }
+}
+
 /// Samples the host once. Intended for a worker thread: `sysinfo` may enumerate
 /// disks and processors, which is too slow for a render call.
 pub fn sample(root: &Path, tracked_file: Option<&Path>) -> HostMetrics {

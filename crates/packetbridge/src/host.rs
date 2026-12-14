@@ -220,13 +220,13 @@ impl crate::frame::Translator {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct HostIpPacket {
-    version: u8,
-    protocol: u8,
-    header: usize,
-    end: usize,
-    next_offset: usize,
-    fragmented: bool,
+pub(crate) struct HostIpPacket {
+    pub(crate) version: u8,
+    pub(crate) protocol: u8,
+    pub(crate) header: usize,
+    pub(crate) end: usize,
+    pub(crate) next_offset: usize,
+    pub(crate) fragmented: bool,
 }
 
 fn be16(data: &[u8], at: usize) -> u16 {
@@ -237,7 +237,7 @@ fn put_be16(data: &mut [u8], at: usize, value: u16) {
     data[at..at + 2].copy_from_slice(&value.to_be_bytes());
 }
 
-fn parse_host_ip(ip: &[u8]) -> Option<HostIpPacket> {
+pub(crate) fn parse_host_ip(ip: &[u8]) -> Option<HostIpPacket> {
     if ip.len() < 20 {
         return None;
     }
@@ -515,6 +515,12 @@ fn fragment_host_packet(frame: &[u8], p: &HostIpPacket, mtu: usize) -> Vec<Vec<u
             f[14 + p.next_offset] = 44;
             let mut fragment = [0u8; 8];
             fragment[0] = p.protocol;
+            // The 16-bit field is fragment-offset(13 bits) | res(2) | M(1):
+            // the canonical encoding is (units << 3) | M, and because
+            // `offset` is a multiple of 8 (size is masked with !7 above),
+            // units << 3 == offset bytes — so the byte offset IS the
+            // shifted-units encoding. Do not "fix" this to offset / 8
+            // without the << 3; that would halve-shift every fragment.
             let mut flags = offset as u16;
             if end < payload.len() {
                 flags |= 1;
@@ -540,7 +546,7 @@ fn fragment_host_packet(frame: &[u8], p: &HostIpPacket, mtu: usize) -> Vec<Vec<u
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::frame::tests::{build_arp_frame, build_ndp_frame};
     use crate::parse_mac;

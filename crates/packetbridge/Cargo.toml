@@ -12,6 +12,7 @@ reims-core = { version = "0.5.1", path = "../core" }
 thiserror.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -8,6 +8,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 /// First executable named in `names` found on `PATH`, checking each name
 /// in order (name-major: `names[0]` anywhere on `PATH` beats `names[1]`
@@ -32,18 +33,25 @@ pub fn find_executable(names: &[&str]) -> Option<PathBuf> {
 }
 
 /// Whether `path` is a regular file that could be executed: any execute
-/// bit on Unix, mere existence as a file elsewhere.
+/// bit on Unix, mere existence as a file elsewhere. Delegates to
+/// [`reims_core::fsutil::is_executable_file`], the one spelling every
+/// host-side tool-resolution probe shares; this path stays for the
+/// crate-internal callers that already use it.
 pub fn is_executable_file(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
+    reims_core::fsutil::is_executable_file(path)
+}
+
+/// Locks `mutex`, recovering the inner value from a poisoned lock.
+///
+/// The mutexes this serves (desired-state cells, channel slots, the
+/// guest-window saved-state tables) guard plain data whose invariants
+/// a panicking holder cannot break beyond reuse, so recovering the
+/// inner value is the honest answer everywhere it is shared — the
+/// one spelling replacing the per-module copies.
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Single-quotes `value` for PowerShell: embedded single quotes are
@@ -126,21 +134,102 @@ fn run_bounded_output_inner(
     env_removes: &[OsString],
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
-    use std::io::Read;
+    let run = run_bounded_inner(
+        program,
+        args,
+        env_sets,
+        env_removes,
+        None,
+        true,
+        true,
+        timeout,
+    )?;
+    Some(std::process::Output {
+        status: run.status,
+        stdout: run.stdout,
+        stderr: run.stderr,
+    })
+}
+
+/// One bounded invocation's full outcome (the unified inner runner).
+struct BoundedRun {
+    /// Process exit status.
+    status: std::process::ExitStatus,
+    /// Captured stdout bytes (empty when stdout was discarded).
+    stdout: Vec<u8>,
+    /// Captured stderr bytes (empty when stderr was discarded).
+    stderr: Vec<u8>,
+    /// Whether the stdin payload (when any) was written completely.
+    /// Read only by the non-Windows `run_bounded` mapping into
+    /// `ToolRun`; the output runners discard it.
+    #[cfg_attr(
+        windows,
+        expect(
+            dead_code,
+            reason = "on Windows only the discarded-stdin output runners consume BoundedRun; run_bounded (which reads it) is cfg(not(windows))"
+        )
+    )]
+    stdin_written: bool,
+}
+
+/// The one bounded runner every probe funnels through: spawn (with
+/// `CREATE_NO_WINDOW` on Windows), optional stdin payload on a writer
+/// thread, optional stdout/stderr capture on reader threads, and a
+/// `try_wait` poll loop — all against a single deadline computed
+/// before spawn, so the whole invocation (spawn, stdin write, pipe
+/// reads, wait) is bounded by `timeout`. On expiry (or a pipe/thread
+/// setup failure, or a failed post-exit pipe drain) the child is
+/// killed and reaped and `None` is returned. Pipe work runs on helper
+/// threads reporting through channels, so a child or descendant
+/// keeping a pipe open after exit cannot stall the caller past the
+/// deadline. `capture_stdout`/`capture_stderr` select whether each
+/// stream is drained (discarded streams go to `Stdio::null()`, so a
+/// daemonized tool holding the pipe cannot delay the caller either,
+/// and a stderr-filling child cannot deadlock against a full pipe
+/// the caller never reads).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the unified inner takes the two public runners' option sets verbatim (program, args, env, stdin, captures, timeout); a builder for one caller would not simplify either"
+)]
+fn run_bounded_inner(
+    program: &Path,
+    args: &[OsString],
+    env_sets: &[(OsString, OsString)],
+    env_removes: &[OsString],
+    stdin_payload: Option<&[u8]>,
+    capture_stdout: bool,
+    capture_stderr: bool,
+    timeout: std::time::Duration,
+) -> Option<BoundedRun> {
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
+    let deadline = Instant::now() + timeout;
     let mut command = Command::new(program);
-    // Strip the clip-tool daemonize vars (see `run_bounded`): a leaked
-    // launcher env must not turn a spawned helper into an undying
-    // daemon; harmless for the non-clip probes this runner serves.
+    // Strip the clip-tool daemonize vars so a leaked launcher env
+    // cannot turn a spawned helper into an undying daemon (the helper
+    // sets them only on its own serving child; its nonce protocol is
+    // defense in depth on top of this strip).
     command
         .args(args)
         .env_remove("REIMS_CLIP_TOOL_DAEMON")
         .env_remove("REIMS_CLIP_TOOL_READY")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
     for (key, value) in env_sets {
         command.env(key, value);
     }
@@ -153,29 +242,55 @@ fn run_bounded_output_inner(
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let mut child = command.spawn().ok()?;
-    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
-    let Some(mut stdout_pipe) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
+    let (writer_tx, writer_rx) = std::sync::mpsc::channel();
+    match stdin_payload {
+        Some(bytes) => {
+            let Some(mut stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            };
+            let payload = bytes.to_vec();
+            std::thread::spawn(move || {
+                let _ = writer_tx.send(stdin.write_all(&payload).is_ok());
+            });
+        }
+        None => {
+            let _ = writer_tx.send(true);
+        }
+    }
+    let stdout_rx = if capture_stdout {
+        let Some(mut stdout_pipe) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut bytes);
+            let _ = stdout_tx.send(bytes);
+        });
+        Some(stdout_rx)
+    } else {
+        None
     };
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut bytes);
-        let _ = stdout_tx.send(bytes);
-    });
-    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
-    let Some(mut stderr_pipe) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
+    let stderr_rx = if capture_stderr {
+        let Some(mut stderr_pipe) = child.stderr.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut bytes);
+            let _ = stderr_tx.send(bytes);
+        });
+        Some(stderr_rx)
+    } else {
+        None
     };
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut bytes);
-        let _ = stderr_tx.send(bytes);
-    });
-    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -194,13 +309,26 @@ fn run_bounded_output_inner(
             }
         }
     };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let stdout = stdout_rx.recv_timeout(remaining).ok()?;
-    let stderr = stderr_rx.recv_timeout(remaining).ok()?;
-    Some(std::process::Output {
+    // Post-exit drains share the same absolute deadline: a descendant
+    // holding a pipe open past it answers `None` for the captured
+    // streams (the caller keeps its fallback), while the stdin
+    // verdict degrades to `false` exactly like the previous
+    // non-Windows runner.
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let stdout = match stdout_rx {
+        Some(receiver) => receiver.recv_timeout(remaining()).ok()?,
+        None => Vec::new(),
+    };
+    let stderr = match stderr_rx {
+        Some(receiver) => receiver.recv_timeout(remaining()).ok()?,
+        None => Vec::new(),
+    };
+    let stdin_written = writer_rx.recv_timeout(remaining()).unwrap_or(false);
+    Some(BoundedRun {
         status,
         stdout,
         stderr,
+        stdin_written,
     })
 }
 
@@ -233,96 +361,25 @@ pub(crate) fn run_bounded(
     capture_stdout: bool,
     timeout: std::time::Duration,
 ) -> Option<ToolRun> {
-    use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
-    use std::time::Instant;
-
-    let deadline = Instant::now() + timeout;
-    // Strip the clip-tool daemonize vars so a leaked launcher env
-    // cannot turn a spawned helper into an undying daemon (the helper
-    // sets them only on its own serving child; its nonce protocol is
-    // defense in depth on top of this strip).
-    let mut child = Command::new(tool)
-        .args(args)
-        .env_remove("REIMS_CLIP_TOOL_DAEMON")
-        .env_remove("REIMS_CLIP_TOOL_READY")
-        .stdin(if payload.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(if capture_stdout {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let (writer_tx, writer_rx) = std::sync::mpsc::channel();
-    match payload {
-        Some(bytes) => {
-            let Some(mut stdin) = child.stdin.take() else {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            };
-            let payload = bytes.to_vec();
-            std::thread::spawn(move || {
-                let _ = writer_tx.send(stdin.write_all(&payload).is_ok());
-            });
-        }
-        None => {
-            let _ = writer_tx.send(true);
-        }
-    }
-    let reader_rx = if capture_stdout {
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        };
-        let (reader_tx, reader_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stdout.read_to_end(&mut bytes);
-            let _ = reader_tx.send(bytes);
-        });
-        Some(reader_rx)
-    } else {
-        None
-    };
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    let stdout = match reader_rx {
-        Some(reader_rx) => reader_rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok()?,
-        None => Vec::new(),
-    };
-    let stdin_written = writer_rx
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .unwrap_or(false);
+    // The shared inner runner with this contract's option shape:
+    // stdin payload piped (or null), stdout captured on request,
+    // stderr discarded — the exact split the previous standalone
+    // implementation spelled out.
+    let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let run = run_bounded_inner(
+        tool,
+        &owned,
+        &[],
+        &[],
+        payload,
+        capture_stdout,
+        false,
+        timeout,
+    )?;
     Some(ToolRun {
-        status,
-        stdout,
-        stdin_written,
+        status: run.status,
+        stdout: run.stdout,
+        stdin_written: run.stdin_written,
     })
 }
 

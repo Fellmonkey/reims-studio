@@ -44,6 +44,9 @@
 //! (`None` / `false`); `corrected_outer_size` is pure and runs
 //! everywhere.
 
+#[cfg(any(windows, target_os = "linux", test))]
+use std::sync::{Mutex, MutexGuard};
+
 use crate::fullscreen::FullscreenError;
 pub use crate::fullscreen::WindowRect;
 
@@ -64,6 +67,84 @@ impl GuestWindowHandle {
     /// Whether this is the never-valid null handle.
     pub(crate) fn is_null(&self) -> bool {
         self.0 == 0
+    }
+}
+
+/// A saved-per-window state table: the one generic shape behind the
+/// Windows saved-style table and the two Linux saved-hints tables
+/// (borderless and fullscreen), whose logic was byte-identical
+/// per-table copies. Keys are the raw handle values (`usize` HWNDs
+/// on Windows, `u32` XIDs on Linux); the lock recovers from
+/// poisoning via [`crate::proc::lock_unpoisoned`] — the operations
+/// are plain retain/find/push on a `Vec`, so a panicking holder
+/// cannot leave the table inconsistent beyond safe reuse.
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) struct SavedTable<K, V> {
+    /// `(key, saved state)` entries, in insertion order.
+    entries: Mutex<Vec<(K, V)>>,
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+impl<K, V> SavedTable<K, V> {
+    /// An empty table (usable in a `static`).
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Locks the entry list, recovering from a poisoned lock. The
+    /// escape hatch for the Windows save paths, which need
+    /// find-and-mutate under one lock; other callers use the
+    /// typed helpers below.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Vec<(K, V)>> {
+        crate::proc::lock_unpoisoned(&self.entries)
+    }
+
+    /// Drops the entry for `key`, when present.
+    pub(crate) fn forget(&self, key: &K)
+    where
+        K: PartialEq,
+    {
+        self.lock().retain(|(existing, _)| existing != key);
+    }
+
+    /// Whether an entry exists for `key`.
+    pub(crate) fn contains(&self, key: &K) -> bool
+    where
+        K: PartialEq,
+    {
+        self.lock().iter().any(|(existing, _)| existing == key)
+    }
+
+    /// A clone of the saved entry for `key`, when present.
+    pub(crate) fn get(&self, key: &K) -> Option<V>
+    where
+        K: PartialEq,
+        V: Clone,
+    {
+        self.lock()
+            .iter()
+            .find(|(existing, _)| existing == key)
+            .map(|(_, saved)| saved.clone())
+    }
+
+    /// Stores `value` under `key` only when no entry exists yet
+    /// (the first-"on" save guard: a second enter must not save the
+    /// already-stripped state as the original). Returns whether
+    /// the value was stored. Linux-only in production (both Linux
+    /// saved-hints tables); compiled under `test` everywhere.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn insert_if_absent(&self, key: K, value: V) -> bool
+    where
+        K: PartialEq,
+    {
+        let mut entries = self.lock();
+        if entries.iter().any(|(existing, _)| *existing == key) {
+            return false;
+        }
+        entries.push((key, value));
+        true
     }
 }
 
@@ -102,9 +183,10 @@ pub fn find_guest_window(pid: u32) -> Option<GuestWindowHandle> {
 /// [`set_borderless`], when present. Idempotent and never panics, for
 /// unknown and null handles included. On Linux/X11 this drops the
 /// original `_MOTIF_WM_HINTS` and geometry saved on the first
-/// borderless "on", so a later "off" falls back to the generic
-/// decorated hint (and leaves the geometry alone) instead of
-/// restoring a stale value. Callers that drop a cached window handle
+/// borderless "on", so a later "off" has nothing saved to restore
+/// and answers `false` (leaving hints and geometry alone) instead
+/// of restoring a stale value — the same nothing-saved answer as
+/// Windows. Callers that drop a cached window handle
 /// for a dead or restarted guest use this so a stale entry cannot leak
 /// (or be restored onto a recycled window id) later.
 pub fn forget_saved_window_style(handle: &GuestWindowHandle) {
@@ -135,13 +217,13 @@ pub fn forget_saved_window_style(handle: &GuestWindowHandle) {
 /// the window to `(0, 0)` at the root window's size; "off" restores
 /// the hints byte for byte (or removes them again when the window
 /// had none) and the saved geometry. When a geometry read fails the
-/// Linux path degrades to hints-only (best effort); a window with
-/// nothing saved gets the generic `MWM_DECOR_ALL` decorated hint
-/// instead. The
+/// Linux path degrades to hints-only (best effort). The
 /// borderless hint itself is 0 decorations; whether the window manager
 /// honours it is WM-dependent (see the module docs). Returns `false`
 /// on any failure, for a null handle, when there is nothing saved to
-/// restore (Windows), and on platforms without an implementation.
+/// restore (both platforms — a Linux "off" with nothing saved
+/// leaves hints and geometry untouched), and on platforms without
+/// an implementation.
 pub fn set_borderless(handle: &GuestWindowHandle, on: bool) -> bool {
     #[cfg(windows)]
     {
@@ -463,6 +545,28 @@ fn geometry_size(width: u16, height: u16) -> Option<(u32, u32)> {
         (0, _) | (_, 0) => None,
         (width, height) => Some((u32::from(width), u32::from(height))),
     }
+}
+
+/// The handle's XID, or `None` for a null/unrepresentable handle.
+#[cfg(any(target_os = "linux", test))]
+fn window_id(handle: &GuestWindowHandle) -> Option<u32> {
+    if handle.is_null() {
+        return None;
+    }
+    u32::try_from(handle.0).ok()
+}
+
+/// Clamps an i32 coordinate into the i16 range `ConfigureWindow`
+/// carries (real monitor origins are far inside it).
+#[cfg(any(target_os = "linux", test))]
+fn clamp_i16(value: i32) -> i16 {
+    i16::try_from(value).unwrap_or(if value < 0 { i16::MIN } else { i16::MAX })
+}
+
+/// Clamps a u32 span into the u16 range `ConfigureWindow` carries.
+#[cfg(any(target_os = "linux", test))]
+fn clamp_u16(value: u32) -> u16 {
+    u16::try_from(value).unwrap_or(u16::MAX)
 }
 
 #[cfg(windows)]

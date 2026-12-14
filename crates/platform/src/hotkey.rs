@@ -24,6 +24,44 @@
 /// The default fullscreen chord.
 pub const DEFAULT_FULLSCREEN_HOTKEY: &str = "Ctrl+Shift+F";
 
+/// `MOD_ALT` (the `RegisterHotKey` modifier bit).
+#[cfg(any(windows, test))]
+const MOD_ALT: u32 = 0x0001;
+/// `MOD_CONTROL`.
+#[cfg(any(windows, test))]
+const MOD_CONTROL: u32 = 0x0002;
+/// `MOD_SHIFT`.
+#[cfg(any(windows, test))]
+const MOD_SHIFT: u32 = 0x0004;
+/// `MOD_WIN`.
+#[cfg(any(windows, test))]
+const MOD_WIN: u32 = 0x0008;
+/// `MOD_NOREPEAT`: a held chord fires once, not per auto-repeat.
+#[cfg(any(windows, test))]
+const MOD_NOREPEAT: u32 = 0x4000;
+
+/// The `RegisterHotKey` modifier mask for a chord: `MOD_NOREPEAT`
+/// always, plus one bit per held modifier. Pure (the mask bits are
+/// the documented Win32 values, spelled locally) so the mapping is
+/// table-tested on every host; only the Windows service consumes it.
+#[cfg(any(windows, test))]
+pub(crate) fn modifiers_of(chord: &HotkeyChord) -> u32 {
+    let mut mask = MOD_NOREPEAT;
+    if chord.ctrl {
+        mask |= MOD_CONTROL;
+    }
+    if chord.shift {
+        mask |= MOD_SHIFT;
+    }
+    if chord.alt {
+        mask |= MOD_ALT;
+    }
+    if chord.win {
+        mask |= MOD_WIN;
+    }
+    mask
+}
+
 /// One parsed hotkey chord: modifier set plus the virtual-key code of
 /// the single non-modifier key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +360,49 @@ mod tests {
 
     fn vk_of(chord: &HotkeyChord) -> u32 {
         chord.vk
+    }
+
+    /// The `RegisterHotKey` mask table: `MOD_NOREPEAT` (0x4000) is
+    /// always set, each modifier adds its one documented bit.
+    #[test]
+    fn modifiers_of_spells_the_register_hotkey_mask_table() {
+        use super::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, modifiers_of};
+
+        let chord = |ctrl: bool, shift: bool, alt: bool, win: bool| HotkeyChord {
+            ctrl,
+            shift,
+            alt,
+            win,
+            vk: u32::from(b'F'),
+            key: String::from("F"),
+        };
+        // The bit values themselves (Win32 `MOD_*`).
+        assert_eq!(
+            (MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT),
+            (0x0001, 0x0002, 0x0004, 0x0008, 0x4000)
+        );
+        let table = [
+            ((false, false, false, false), MOD_NOREPEAT),
+            ((true, false, false, false), MOD_NOREPEAT | MOD_CONTROL),
+            ((false, true, false, false), MOD_NOREPEAT | MOD_SHIFT),
+            ((false, false, true, false), MOD_NOREPEAT | MOD_ALT),
+            ((false, false, false, true), MOD_NOREPEAT | MOD_WIN),
+            ((true, true, false, false), MOD_NOREPEAT | 0x0006),
+            ((true, true, true, true), MOD_NOREPEAT | 0x000F),
+            ((false, false, true, true), MOD_NOREPEAT | 0x0009),
+        ];
+        for ((ctrl, shift, alt, win), expected) in table {
+            assert_eq!(
+                modifiers_of(&chord(ctrl, shift, alt, win)),
+                expected,
+                "ctrl={ctrl} shift={shift} alt={alt} win={win}"
+            );
+        }
+        // The default chord masks exactly Ctrl+Shift (+norepeat).
+        assert_eq!(
+            modifiers_of(&parse_hotkey_chord(DEFAULT_FULLSCREEN_HOTKEY).expect("default")),
+            0x4006
+        );
     }
 
     #[test]

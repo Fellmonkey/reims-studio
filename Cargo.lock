@@ -3877,6 +3877,7 @@ dependencies = [
 name = "reims-packetbridge"
 version = "0.5.3"
 dependencies = [
+ "proptest",
  "reims-core",
  "tempfile",
  "thiserror 2.0.21",

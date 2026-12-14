@@ -22,7 +22,6 @@ use crate::{Error, read_stream_frame};
 
 const MAX_EARLY_FRAMES: usize = 32;
 const MAX_PENDING: usize = 16;
-const ACCEPT_POLL: Duration = Duration::from_millis(10);
 
 /// Decides whether a just-accepted peer may use the relay.
 pub type PeerAuthorizer = Arc<dyn Fn(&UnixStream) -> bool + Send + Sync>;
@@ -42,6 +41,16 @@ struct RelayCore {
     early_frames: Mutex<Vec<Vec<u8>>>,
     write_mu: Mutex<()>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl crate::unix_sock::AcceptState for RelayCore {
+    fn accept_closed(&self) -> &AtomicBool {
+        &self.closed
+    }
+
+    fn accept_pending(&self) -> &AtomicUsize {
+        &self.pending
+    }
 }
 
 /// Relay between the QEMU management chardevs (`out` → guest, `in` ← guest).
@@ -179,48 +188,13 @@ impl Drop for ManagementRelay {
 }
 
 fn bind_endpoint(path: &Path) -> Result<UnixListener, Error> {
-    crate::unix_sock::check_socket_path(path)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(UnixListener::bind(path)?)
+    Ok(crate::unix_sock::bind_listener(path)?)
 }
 
 type ServeFn = fn(&Arc<RelayCore>, UnixStream);
 
 fn accept_loop(core: &Arc<RelayCore>, listener: &UnixListener, serve: ServeFn) {
-    while !core.closed.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok(conn) => {
-                if core.pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
-                    core.pending.fetch_sub(1, Ordering::SeqCst);
-                    drop(conn);
-                    continue;
-                }
-                let core_clone = Arc::clone(core);
-                let handle = std::thread::spawn(move || {
-                    serve(&core_clone, conn);
-                    core_clone.pending.fetch_sub(1, Ordering::SeqCst);
-                });
-                if let Ok(mut threads) = core.threads.lock() {
-                    threads.push(handle);
-                } else {
-                    let _ = handle.join();
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(ACCEPT_POLL);
-            }
-            Err(_) => {
-                if core.closed.load(Ordering::SeqCst) {
-                    break;
-                }
-                std::thread::sleep(ACCEPT_POLL);
-            }
-        }
-    }
+    crate::unix_sock::accept_loop(core, listener, MAX_PENDING, &core.threads, serve);
 }
 
 fn claim(
@@ -421,12 +395,12 @@ pub fn strip_management_routes(frame: &mut [u8]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::write_stream_frame;
     use std::io::{self as std_io, Read, Write};
 
-    fn build_dhcp_frame(options: &[u8]) -> Vec<u8> {
+    pub(crate) fn build_dhcp_frame(options: &[u8]) -> Vec<u8> {
         let dhcp_len = 240 + options.len();
         let udp_len = 8 + dhcp_len;
         let ip_len = 20 + udp_len;

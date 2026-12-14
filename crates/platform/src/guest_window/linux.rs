@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
 
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
@@ -7,27 +6,10 @@ use x11rb::protocol::xproto::{AtomEnum, ConfigureWindowAux, MapState, PropMode, 
 use x11rb::rust_connection::RustConnection;
 
 use crate::guest_window::{
-    GuestWindowHandle, corrected_outer_size, encode_motif_hints, geometry_size, motif_hints,
-    select_largest, select_window_by_pid,
+    GuestWindowHandle, SavedTable, clamp_i16, clamp_u16, corrected_outer_size, encode_motif_hints,
+    geometry_size, motif_hints, select_largest, select_window_by_pid, window_id,
 };
-
-/// Opens a connection via `$DISPLAY` and returns it with the
-/// default screen's root window. `None` when no display is
-/// reachable or the setup has no such root.
-fn connect() -> Option<(RustConnection, u32)> {
-    let (conn, screen) = RustConnection::connect(None).ok()?;
-    let root = conn.setup().roots.get(screen)?.root;
-    Some((conn, root))
-}
-
-/// Interns (creating if needed) the atom named `name`.
-fn intern(conn: &RustConnection, name: &[u8]) -> Option<u32> {
-    conn.intern_atom(false, name)
-        .ok()?
-        .reply()
-        .ok()
-        .map(|reply| reply.atom)
-}
+use crate::x11::{connect, intern};
 
 /// Reads a format-32 property of `window` as a list of values.
 /// `None` when the property is absent, has another format, or the
@@ -45,14 +27,6 @@ fn property32(
         .reply()
         .ok()?;
     reply.value32().map(Iterator::collect)
-}
-
-/// The handle's XID, or `None` for a null/unrepresentable handle.
-fn window_id(handle: &GuestWindowHandle) -> Option<u32> {
-    if handle.is_null() {
-        return None;
-    }
-    u32::try_from(handle.0).ok()
 }
 
 /// Maximum tree depth below the root inspected by the no-window-manager
@@ -210,28 +184,7 @@ struct SavedBorderless {
 }
 
 /// Saved borderless state keyed by XID.
-static SAVED_BORDERLESS: Mutex<Vec<(u32, SavedBorderless)>> = Mutex::new(Vec::new());
-
-/// Locks the saved-state table, recovering from a poisoned lock: the
-/// operations under it are plain retain/find/push on a `Vec`.
-fn saved_lock() -> MutexGuard<'static, Vec<(u32, SavedBorderless)>> {
-    SAVED_BORDERLESS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Drops the saved entry for `window`, when present.
-fn forget_saved(window: u32) {
-    saved_lock().retain(|(key, _)| *key != window);
-}
-
-/// A clone of the saved entry for `window`, when present.
-fn saved_for(window: u32) -> Option<SavedBorderless> {
-    saved_lock()
-        .iter()
-        .find(|(key, _)| *key == window)
-        .map(|(_, saved)| saved.clone())
-}
+static SAVED_BORDERLESS: SavedTable<u32, SavedBorderless> = SavedTable::new();
 
 /// `GetGeometry` of `window` as `(x, y, width, height)`; `None`
 /// when the request or reply fails.
@@ -268,19 +221,14 @@ fn configure_geometry(
     cookie.check().is_ok()
 }
 
-/// Whether an entry exists for `window`.
-fn has_saved(window: u32) -> bool {
-    saved_lock().iter().any(|(key, _)| *key == window)
-}
-
 /// Forgets any saved borderless state for `handle`; see the public
 /// wrapper. The saved fullscreen entry goes with it (the app
 /// restores an applied fullscreen before forgetting, so a dropped
 /// entry here is one whose window is gone or already restored).
 pub(super) fn forget_saved_window_style(handle: &GuestWindowHandle) {
     if let Some(window) = window_id(handle) {
-        forget_saved(window);
-        fs_forget_saved(window);
+        SAVED_BORDERLESS.forget(&window);
+        SAVED_FULLSCREEN.forget(&window);
     }
 }
 
@@ -378,12 +326,12 @@ pub(super) fn set_borderless(handle: &GuestWindowHandle, on: bool) -> bool {
         // First "on" only: a second one while already borderless must
         // not save the borderless hint (or the root-filled geometry)
         // as the original (same guard as the Windows saved style).
-        if !has_saved(window) {
+        if !SAVED_BORDERLESS.contains(&window) {
             let hints = read_hints(&conn, window, atom);
             // Best effort: an unreadable geometry saves `None` and
             // borderless proceeds hints-only.
             let geometry = window_geometry(&conn, window);
-            saved_lock().push((window, SavedBorderless { hints, geometry }));
+            SAVED_BORDERLESS.insert_if_absent(window, SavedBorderless { hints, geometry });
         }
         if !write_hints(&conn, window, atom, &motif_hints(true)) {
             return false;
@@ -399,7 +347,7 @@ pub(super) fn set_borderless(handle: &GuestWindowHandle, on: bool) -> bool {
         }
         configure_geometry(&conn, window, 0, 0, root_w, root_h)
     } else {
-        match saved_for(window) {
+        match SAVED_BORDERLESS.get(&window) {
             Some(saved) => {
                 let hints_restored = restore_hints(&conn, window, atom, &saved.hints);
                 // Restore the saved geometry when one was saved;
@@ -412,12 +360,15 @@ pub(super) fn set_borderless(handle: &GuestWindowHandle, on: bool) -> bool {
                 };
                 let restored = hints_restored && geometry_restored;
                 if restored {
-                    forget_saved(window);
+                    SAVED_BORDERLESS.forget(&window);
                 }
                 restored
             }
-            // Nothing saved: keep the generic decorated hint.
-            None => write_hints(&conn, window, atom, &motif_hints(false)),
+            // Nothing saved: `false` and hints/geometry untouched —
+            // the Windows nothing-saved answer (GAP-6), so callers
+            // deriving applied state from the return value never
+            // record a restore that did not happen.
+            None => false,
         }
     }
 }
@@ -470,49 +421,10 @@ pub(super) fn resize_preserving_aspect(
     cookie.check().is_ok()
 }
 
-/// Clamps an i32 coordinate into the i16 range `ConfigureWindow`
-/// carries (real monitor origins are far inside it).
-fn clamp_i16(value: i32) -> i16 {
-    i16::try_from(value).unwrap_or(if value < 0 { i16::MIN } else { i16::MAX })
-}
-
-/// Clamps a u32 span into the u16 range `ConfigureWindow` carries.
-fn clamp_u16(value: u32) -> u16 {
-    u16::try_from(value).unwrap_or(u16::MAX)
-}
-
 /// Saved fullscreen state (original hints + geometry) keyed by XID,
 /// separate from the borderless table so either mode can restore
 /// without the other's entry.
-static SAVED_FULLSCREEN: Mutex<Vec<(u32, SavedBorderless)>> = Mutex::new(Vec::new());
-
-/// Locks the fullscreen saved-state table, recovering from a
-/// poisoned lock like the borderless one.
-fn fullscreen_saved_lock() -> MutexGuard<'static, Vec<(u32, SavedBorderless)>> {
-    SAVED_FULLSCREEN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Drops the saved fullscreen entry for `window`, when present.
-fn fs_forget_saved(window: u32) {
-    fullscreen_saved_lock().retain(|(key, _)| *key != window);
-}
-
-/// Whether an enter already saved state for `window`.
-fn fs_has_saved(window: u32) -> bool {
-    fullscreen_saved_lock()
-        .iter()
-        .any(|(key, _)| *key == window)
-}
-
-/// A clone of the saved fullscreen entry for `window`, when present.
-fn fs_saved_for(window: u32) -> Option<SavedBorderless> {
-    fullscreen_saved_lock()
-        .iter()
-        .find(|(key, _)| *key == window)
-        .map(|(_, saved)| saved.clone())
-}
+static SAVED_FULLSCREEN: SavedTable<u32, SavedBorderless> = SavedTable::new();
 
 /// Screen rectangle via `GetGeometry`; see the public wrapper.
 pub(super) fn window_rect(handle: &GuestWindowHandle) -> Option<crate::fullscreen::WindowRect> {
@@ -570,43 +482,6 @@ pub(super) fn window_is_foreground(handle: &GuestWindowHandle) -> bool {
         .is_some_and(|reply| reply.focus == window)
 }
 
-/// Sends the EWMH `_NET_WM_STATE` client message (`action` 1 = add,
-/// 0 = remove) for the fullscreen atom to the root window. Best
-/// effort: the window manager decides whether to honour it.
-fn send_wm_state_fullscreen(
-    conn: &RustConnection,
-    root: u32,
-    window: u32,
-    state_atom: u32,
-    fullscreen_atom: u32,
-    add: bool,
-) -> bool {
-    use x11rb::protocol::xproto::{
-        CLIENT_MESSAGE_EVENT, ClientMessageData, ClientMessageEvent, EventMask,
-    };
-    let event = ClientMessageEvent {
-        response_type: CLIENT_MESSAGE_EVENT,
-        format: 32,
-        sequence: 0,
-        window,
-        type_: state_atom,
-        data: ClientMessageData::from([u32::from(add), fullscreen_atom, 0, 0, 0]),
-    };
-    let cookie = match conn.send_event(
-        false,
-        root,
-        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-        event,
-    ) {
-        Ok(cookie) => cookie,
-        Err(_) => return false,
-    };
-    if conn.flush().is_err() {
-        return false;
-    }
-    cookie.check().is_ok()
-}
-
 /// Toggles fullscreen on X11; see the public wrapper.
 pub(super) fn toggle_fullscreen(
     handle: &GuestWindowHandle,
@@ -614,10 +489,10 @@ pub(super) fn toggle_fullscreen(
     use crate::fullscreen::FullscreenError;
 
     let fail = |reason: &str| FullscreenError::Failed(String::from(reason));
-    // Native Wayland (WAYLAND_DISPLAY without DISPLAY, the same rule
-    // the app's discovery probe uses): no X11 window exists to
-    // manipulate, and guessing would be dishonest.
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_none() {
+    // Native Wayland (`WAYLAND_DISPLAY` non-empty without
+    // `DISPLAY`, the platform's one session predicate): no X11
+    // window exists to manipulate, and guessing would be dishonest.
+    if crate::session::guest_window_session_is_wayland_live() {
         return Err(FullscreenError::Unsupported);
     }
     let Some(window) = window_id(handle) else {
@@ -637,8 +512,15 @@ pub(super) fn toggle_fullscreen(
     if currently {
         // Exit: ask the WM to drop fullscreen, restore the saved
         // hints/geometry when an enter saved them.
-        let _ = send_wm_state_fullscreen(&conn, root, window, state_atom, fullscreen_atom, false);
-        match fs_saved_for(window) {
+        let _ = crate::x11::send_wm_state_client_message(
+            &conn,
+            root,
+            window,
+            state_atom,
+            fullscreen_atom,
+            false,
+        );
+        match SAVED_FULLSCREEN.get(&window) {
             Some(saved) => {
                 let hints_restored = restore_hints(&conn, window, hints_atom, &saved.hints);
                 let geometry_restored = match saved.geometry {
@@ -648,7 +530,7 @@ pub(super) fn toggle_fullscreen(
                     None => true,
                 };
                 if hints_restored && geometry_restored {
-                    fs_forget_saved(window);
+                    SAVED_FULLSCREEN.forget(&window);
                     Ok(())
                 } else {
                     Err(fail("could not restore the windowed hints/geometry"))
@@ -664,10 +546,10 @@ pub(super) fn toggle_fullscreen(
     } else {
         // Enter: save originals once, decorations off, move onto
         // the window's monitor, then ask the WM for fullscreen.
-        if !fs_has_saved(window) {
+        if !SAVED_FULLSCREEN.contains(&window) {
             let hints = read_hints(&conn, window, hints_atom);
             let geometry = window_geometry(&conn, window);
-            fullscreen_saved_lock().push((window, SavedBorderless { hints, geometry }));
+            SAVED_FULLSCREEN.insert_if_absent(window, SavedBorderless { hints, geometry });
         }
         if !write_hints(&conn, window, hints_atom, &motif_hints(true)) {
             return Err(fail("could not clear the window decorations"));
@@ -700,7 +582,14 @@ pub(super) fn toggle_fullscreen(
                 clamp_u16(height),
             );
         }
-        let _ = send_wm_state_fullscreen(&conn, root, window, state_atom, fullscreen_atom, true);
+        let _ = crate::x11::send_wm_state_client_message(
+            &conn,
+            root,
+            window,
+            state_atom,
+            fullscreen_atom,
+            true,
+        );
     }
     // Report the fact, re-read (the WM may have refused).
     Ok(wm_state_is_fullscreen(
@@ -730,10 +619,6 @@ mod tests {
     /// `cargo test -p reims-platform linux -- --ignored`
     #[test]
     #[ignore = "needs a live X11 server ($DISPLAY unset/unreachable skips); run with --ignored"]
-    #[allow(
-        clippy::expect_used,
-        reason = "live probe asserts via expect, mirroring the Windows guest-window probe"
-    )]
     fn x11_probe_connection_geometry_and_motif_hints() {
         use x11rb::COPY_DEPTH_FROM_PARENT;
         use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
@@ -861,17 +746,22 @@ mod tests {
                 "borderless off restores the saved geometry"
             );
 
-            // Forgetting the saved entry makes "off" fall back to the
-            // generic decorated hint instead of restoring.
+            // Forgetting the saved entry makes "off" answer false
+            // with nothing saved (GAP-6: the Windows answer) and
+            // leaves the borderless hints untouched.
             assert!(set_borderless(&handle, true), "borderless on once more");
             forget_saved_window_style(&handle);
             assert!(
-                set_borderless(&handle, false),
-                "borderless off without saved"
+                !set_borderless(&handle, false),
+                "borderless off without saved is false"
             );
             let hints = property32(&conn, window, atom, atom, 5)
-                .expect("motif hints readable after fallback off");
-            assert_eq!(hints, motif_hints(false).to_vec(), "fallback hints");
+                .expect("motif hints readable after refused off");
+            assert_eq!(
+                hints,
+                motif_hints(true).to_vec(),
+                "borderless hints untouched by the refused off"
+            );
 
             // Borderless "on" above moved the probe window onto the
             // root geometry, and forgetting the saved entry

@@ -16,81 +16,22 @@ use crate::Error;
 
 const IF_MAX_STRING_SIZE: usize = 256;
 const IF_MAX_PHYS_ADDR_LEN: usize = 32;
-const IF_TYPE_IEEE80211: u32 = 71;
-const NDIS_PHYS_MED_WIRELESS_LAN: u32 = 1;
-const NDIS_PHYS_MED_NATIVE80211: u32 = 9;
 const IF_OPER_STATUS_UP: u32 = 1;
 const IF_OPER_STATUS_NOT_PRESENT: u32 = 6;
 const IF_FLAG_HARDWARE: u8 = 0x01;
 const IF_FLAG_CONNECTOR_PRESENT: u8 = 0x04;
 
-/// Windows GUID in on-wire byte order.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Guid {
-    /// First data field (little-endian u32 in memory).
-    pub data1: u32,
-    /// Second data field.
-    pub data2: u16,
-    /// Third data field.
-    pub data3: u16,
-    /// Final 8 bytes.
-    pub data4: [u8; 8],
-}
+/// See [`crate::windows_pure::utf16_to_string`]; re-exported for the
+/// uplink module's alias decoding.
+pub(crate) use crate::windows_pure::utf16_to_string;
+/// The GUID type and parser are pure value logic: they live in
+/// `windows_pure` (compiled under `cfg(any(windows, test))` so Linux CI
+/// tests them too) and are re-exported here so existing
+/// `crate::adapters_windows::…` paths (uplink resolution, the capture
+/// opener) keep working unchanged.
+pub use crate::windows_pure::{Guid, parse_guid};
 
-impl Guid {
-    /// Formats as `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}` (lowercase).
-    pub fn format(&self) -> String {
-        format!(
-            "{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}}",
-            self.data1,
-            self.data2,
-            self.data3,
-            self.data4[0],
-            self.data4[1],
-            self.data4[2],
-            self.data4[3],
-            self.data4[4],
-            self.data4[5],
-            self.data4[6],
-            self.data4[7],
-        )
-    }
-
-    /// Whether every field is zero.
-    pub fn is_zero(&self) -> bool {
-        self.data1 == 0 && self.data2 == 0 && self.data3 == 0 && self.data4.iter().all(|&b| b == 0)
-    }
-}
-
-/// Parses a GUID with optional surrounding braces (case-insensitive).
-pub fn parse_guid(text: &str) -> Option<Guid> {
-    let trimmed = text.trim().trim_start_matches('{').trim_end_matches('}');
-    let mut parts = trimmed.split('-');
-    let d1 = u32::from_str_radix(parts.next()?, 16).ok()?;
-    let d2 = u16::from_str_radix(parts.next()?, 16).ok()?;
-    let d3 = u16::from_str_radix(parts.next()?, 16).ok()?;
-    let d4a = parts.next()?;
-    let d4b = parts.next()?;
-    if parts.next().is_some() || d4a.len() != 4 || d4b.len() != 12 {
-        return None;
-    }
-    let mut data4 = [0u8; 8];
-    for (i, byte) in data4.iter_mut().enumerate() {
-        let slice = if i < 2 {
-            &d4a[i * 2..i * 2 + 2]
-        } else {
-            &d4b[(i - 2) * 2..(i - 2) * 2 + 2]
-        };
-        *byte = u8::from_str_radix(slice, 16).ok()?;
-    }
-    Some(Guid {
-        data1: d1,
-        data2: d2,
-        data3: d3,
-        data4,
-    })
-}
+use crate::windows_pure::{format_link_speed, is_wireless};
 
 /// `MIB_IF_ROW2` — exact SDK layout (1352 bytes on amd64). Tail fields are
 /// kept for stride accuracy even though only a subset is consumed.
@@ -245,27 +186,10 @@ impl Drop for MibTable {
     }
 }
 
-pub(crate) fn utf16_to_string(wide: &[u16]) -> String {
-    let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
-    String::from_utf16_lossy(&wide[..end])
-}
-
+/// Whether a `MIB_IF_ROW2` is a WLAN adapter; the decision itself is the
+/// pure [`crate::windows_pure::is_wireless`] over the row's type fields.
 fn is_wireless_row(row: &MibIfRow2) -> bool {
-    row.ty == IF_TYPE_IEEE80211
-        || row.physical_medium_type == NDIS_PHYS_MED_NATIVE80211
-        || row.physical_medium_type == NDIS_PHYS_MED_WIRELESS_LAN
-}
-
-fn format_link_speed(bits_per_sec: u64) -> String {
-    if bits_per_sec == 0 || bits_per_sec == u64::MAX {
-        return "0 Mbps".to_string();
-    }
-    // Integer rounding mirrors Go's %.0f for display purposes.
-    if bits_per_sec >= 1_000_000_000 {
-        format!("{} Gbps", (bits_per_sec + 500_000_000) / 1_000_000_000)
-    } else {
-        format!("{} Mbps", (bits_per_sec + 500_000) / 1_000_000)
-    }
+    is_wireless(row.ty, row.physical_medium_type)
 }
 
 /// Reads every interface row from `GetIfTable2`.
@@ -500,28 +424,6 @@ pub fn interface_ip_addresses(index: u32) -> Result<Vec<IpAddr>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn guid_round_trip() {
-        let guid = Guid {
-            data1: 0x1234_5678,
-            data2: 0x9abc,
-            data3: 0xdef0,
-            data4: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
-        };
-        let text = guid.format();
-        assert_eq!(text, "{12345678-9abc-def0-1122-334455667788}");
-        assert_eq!(parse_guid(&text), Some(guid));
-        assert_eq!(
-            parse_guid("12345678-9ABC-DEF0-1122-334455667788"),
-            Some(guid)
-        );
-        assert_eq!(parse_guid("not-a-guid"), None);
-        assert_eq!(
-            parse_guid("{12345678-9abc-def0-1122-334455667788}"),
-            Some(guid)
-        );
-    }
 
     #[test]
     #[ignore = "requires live Windows IP Helper enumeration"]

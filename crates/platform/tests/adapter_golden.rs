@@ -12,7 +12,7 @@ use std::path::Path;
 
 use reims_core::contracts::{
     Channel, DiskBus, EngineManifest, GraphicsMode, GuestForward, HiDpi, HostOs, NetworkConfig,
-    NetworkMode, VmConfig,
+    NetworkMode, UsbDevice, VmConfig,
 };
 use reims_platform::adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
 
@@ -90,6 +90,22 @@ struct Case {
     forwards: bool,
     lock_aspect: bool,
     network: NetworkMode,
+    /// The gpu-select env block (`REIMS_GPU_SELECT` + both
+    /// device-select variables + both driver-file variables).
+    gpu_select_env: bool,
+    /// `disable_video_decode` with the manifest's video prop name.
+    disable_video_decode: bool,
+    /// `HiDpi::TwoX` (`hidpi=2x` suffix).
+    hidpi_two_x: bool,
+    /// Display count (1 = the historical single-display shape).
+    displays: u32,
+    /// Non-empty `usb_devices` (`usb-host` pairs after the tablet).
+    usb_devices: bool,
+    /// REIMSPROV provisioning image attached.
+    provision: bool,
+    /// Linux bridge with `tap_ifname = None`: the `stream` chardev
+    /// fallback instead of the kernel-TAP netdev.
+    tap_stream_fallback: bool,
 }
 
 const CASES: &[Case] = &[
@@ -103,6 +119,13 @@ const CASES: &[Case] = &[
         forwards: false,
         lock_aspect: false,
         network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
     },
     Case {
         name: "linux-svga-sata-noaudio",
@@ -114,6 +137,13 @@ const CASES: &[Case] = &[
         forwards: false,
         lock_aspect: false,
         network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
     },
     Case {
         name: "linux-lavapipe-nvme-audio",
@@ -125,6 +155,13 @@ const CASES: &[Case] = &[
         forwards: false,
         lock_aspect: false,
         network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
     },
     Case {
         name: "windows-reims-nvme-audio-installer",
@@ -136,6 +173,13 @@ const CASES: &[Case] = &[
         forwards: false,
         lock_aspect: false,
         network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
     },
     Case {
         name: "windows-svga-nvme-noaudio",
@@ -147,6 +191,13 @@ const CASES: &[Case] = &[
         forwards: false,
         lock_aspect: false,
         network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
     },
     Case {
         name: "windows-lavapipe-sata-audio",
@@ -158,6 +209,13 @@ const CASES: &[Case] = &[
         forwards: false,
         lock_aspect: false,
         network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
     },
     Case {
         name: "linux-reims-nvme-audio-forwards",
@@ -169,6 +227,13 @@ const CASES: &[Case] = &[
         forwards: true,
         lock_aspect: false,
         network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
     },
     Case {
         name: "windows-reims-nvme-audio-forwards",
@@ -180,6 +245,13 @@ const CASES: &[Case] = &[
         forwards: true,
         lock_aspect: false,
         network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
     },
     // Locked: the device carries the reduced shape (`resolution=16:9`)
     // and no legacy aspect-lock env var, unlike the unlocked installer
@@ -194,6 +266,13 @@ const CASES: &[Case] = &[
         forwards: false,
         lock_aspect: true,
         network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
     },
     // Bridge: `stream` main netdev on the packetbridge socket at the
     // usual slot, plus the management pair; no SLIRP main netdev.
@@ -207,6 +286,13 @@ const CASES: &[Case] = &[
         forwards: false,
         lock_aspect: false,
         network: NetworkMode::Bridge,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
     },
     // Linux bridge: kernel TAP main netdev (no stream chardev) under
     // the same owned id, plus the management pair.
@@ -220,6 +306,13 @@ const CASES: &[Case] = &[
         forwards: false,
         lock_aspect: false,
         network: NetworkMode::Bridge,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
     },
     // Off: no main NIC at all, only the management pair.
     Case {
@@ -232,6 +325,157 @@ const CASES: &[Case] = &[
         forwards: false,
         lock_aspect: false,
         network: NetworkMode::Off,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
+    },
+    // GPU-select env block: explicit `gpu_select`, autodetected ids
+    // (both device-select spellings) and the ICD driver file (both
+    // variable names), on a non-SvgaSafe shape.
+    Case {
+        name: "linux-reims-nvme-audio-gpu-select",
+        os: HostOs::Linux,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+        forwards: false,
+        lock_aspect: false,
+        network: NetworkMode::Nat,
+        gpu_select_env: true,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
+    },
+    // Video decode disabled: the manifest's video property rides
+    // at the end of the graphics device string.
+    Case {
+        name: "linux-reims-nvme-audio-novideodecode",
+        os: HostOs::Linux,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+        forwards: false,
+        lock_aspect: false,
+        network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: true,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
+    },
+    // HiDpi 2x + locked aspect + two displays: reduced shape
+    // replicated with doubled inner commas, `displays=` first,
+    // `hidpi=2x` last.
+    Case {
+        name: "linux-reims-nvme-audio-2x-locked-2displays",
+        os: HostOs::Linux,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+        forwards: false,
+        lock_aspect: true,
+        network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: true,
+        displays: 2,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
+    },
+    // USB passthrough devices: one `usb-host` pair per entry,
+    // after the keyboard/tablet, in stored order.
+    Case {
+        name: "linux-reims-nvme-audio-usb",
+        os: HostOs::Linux,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+        forwards: false,
+        lock_aspect: false,
+        network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: true,
+        provision: false,
+        tap_stream_fallback: false,
+    },
+    // Windows off: no main NIC at all, only the management pair
+    // (the Linux netoff case's Windows mirror).
+    Case {
+        name: "windows-reims-nvme-audio-netoff",
+        os: HostOs::Windows,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+        forwards: false,
+        lock_aspect: false,
+        network: NetworkMode::Off,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: false,
+    },
+    // Linux bridge without a TAP name: the `stream` chardev
+    // fallback on the packetbridge socket (the Windows bridge
+    // shape) instead of the kernel-TAP netdev.
+    Case {
+        name: "linux-reims-nvme-audio-bridge-stream",
+        os: HostOs::Linux,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+        forwards: false,
+        lock_aspect: false,
+        network: NetworkMode::Bridge,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: false,
+        tap_stream_fallback: true,
+    },
+    // Provisioning image on Linux: the REIMSPROV pair after the
+    // USB devices (the Linux mirror of the Windows provision
+    // golden asserted by `provision_snapshot_matches_golden`).
+    Case {
+        name: "linux-reims-nvme-audio-provision",
+        os: HostOs::Linux,
+        graphics: GraphicsMode::Reims,
+        disk_bus: DiskBus::Nvme,
+        audio: true,
+        installer: false,
+        forwards: false,
+        lock_aspect: false,
+        network: NetworkMode::Nat,
+        gpu_select_env: false,
+        disable_video_decode: false,
+        hidpi_two_x: false,
+        displays: 1,
+        usb_devices: false,
+        provision: true,
+        tap_stream_fallback: false,
     },
 ];
 
@@ -249,6 +493,33 @@ fn built(case: &Case) -> CommandSpec {
         spec.vm.forwards = vec![GuestForward::ssh_loopback(), GuestForward::smb_lan()];
     }
     spec.vm.lock_aspect_ratio = case.lock_aspect;
+    spec.disable_video_decode = case.disable_video_decode;
+    if case.hidpi_two_x {
+        spec.vm.hidpi = HiDpi::TwoX;
+    }
+    spec.vm.displays = case.displays;
+    if case.usb_devices {
+        spec.vm.usb_devices = vec![
+            UsbDevice {
+                vid: String::from("1234"),
+                pid: String::from("5678"),
+            },
+            UsbDevice {
+                vid: String::from("0bda"),
+                pid: String::from("8153"),
+            },
+        ];
+    }
+    if case.gpu_select_env {
+        spec.gpu_select = String::from("10de:2684");
+        spec.gpu_ids = Some((0x10de, 0x2684));
+        spec.gpu_driver_file = Some(String::from(
+            "../../engines/linux64-master-abc/icd.d/nvidia_icd.json",
+        ));
+    }
+    if case.provision {
+        spec.provision_image = Some(String::from(".reims-studio-provision.img"));
+    }
     if case.network != NetworkMode::Nat {
         spec.vm.set_network_config(NetworkConfig {
             mode: case.network,
@@ -260,7 +531,10 @@ fn built(case: &Case) -> CommandSpec {
         // The Linux bridge case renders the TAP path: `built` derives
         // the deterministic tap name for the fixture VM
         // (`reims-maco-4c16` is `tap_ifname_for("macos-tahoe")`).
-        if case.os == HostOs::Linux && case.network == NetworkMode::Bridge {
+        if case.os == HostOs::Linux
+            && case.network == NetworkMode::Bridge
+            && !case.tap_stream_fallback
+        {
             spec.tap_ifname = Some(String::from("reims-maco-4c16"));
         }
         spec.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
@@ -317,6 +591,40 @@ fn provision_snapshot_matches_golden() {
     let raw = std::fs::read_to_string(fixture_dir().join("windows-reims-nvme-audio-provision.txt"))
         .expect("provision golden");
     assert_eq!(render(&command), raw.replace("\r\n", "\n"));
+}
+
+/// Bridge + forwards (pinned): SLIRP host-forwards have no
+/// meaning under bridge mode, and the stored-config contract
+/// refuses the combination at validation instead of silently
+/// dropping the forwards at render — the adapter must surface
+/// that refusal, never emit a bridge command with `hostfwd`s.
+#[test]
+fn bridge_mode_refuses_forwards_at_validation() {
+    let adapter = EngineAdapter::for_abi(1).expect("adapter");
+    let mut input = spec(
+        HostOs::Linux,
+        GraphicsMode::Reims,
+        DiskBus::Nvme,
+        true,
+        false,
+    );
+    input.vm.forwards = vec![GuestForward::ssh_loopback()];
+    input.vm.set_network_config(NetworkConfig {
+        mode: NetworkMode::Bridge,
+        uplink_guid: Some(String::from("{12345678-9abc-def0-1122-334455667788}")),
+        uplink_name: Some(String::from("Ethernet")),
+        mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+    });
+    input.bridge_socket = Some(String::from("/tmp/vm/bridge.sock"));
+    input.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
+    input.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt-in.sock"));
+    let error = adapter
+        .build(&input)
+        .expect_err("bridge + forwards must refuse");
+    assert!(
+        error.to_string().contains("forwards"),
+        "refusal names the forwards field: {error}"
+    );
 }
 
 #[test]

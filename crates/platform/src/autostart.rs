@@ -12,9 +12,9 @@
 //!   (visible, deletable, no registry footprint). Disabling removes the
 //!   shortcut file.
 //! - Linux: `reims-studio.desktop` under `$XDG_CONFIG_HOME/autostart`
-//!   (fallback `~/.config/autostart`), written atomically (sibling
-//!   temp + rename, the app `fsutil::write_atomic` semantics mirrored
-//!   locally because this crate sits *below* the app). The `Exec` line
+//!   (fallback `~/.config/autostart`), written atomically through
+//!   `reims_core::fsutil::write_atomic` (sibling temp + rename). The
+//!   `Exec` line
 //!   follows the shipped `assets/reims-studio.desktop` template with
 //!   an absolute, quoted executable path.
 //! - Other platforms: unsupported; [`apply_autostart`] errors so the
@@ -246,7 +246,6 @@ mod windows_impl {
 mod linux_impl {
     use super::linux_autostart_path;
     use super::linux_desktop_content;
-    use std::io::Write as _;
     use std::path::Path;
 
     /// The autostart entry path from the real environment: an absolute
@@ -260,27 +259,6 @@ mod linux_impl {
             .map(std::path::PathBuf::from);
         linux_autostart_path(xdg.as_deref(), home.as_deref())
             .ok_or_else(|| String::from("neither XDG_CONFIG_HOME nor HOME is set"))
-    }
-
-    /// Atomic replace mirroring the app layer's `fsutil::write_atomic`
-    /// (sibling temp, sync, rename) — this crate sits below the app,
-    /// so it cannot reach that helper.
-    fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
-        let name = path
-            .file_name()
-            .ok_or_else(|| String::from("autostart path has no file name"))?;
-        let temporary = path.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
-        {
-            let mut file = std::fs::File::create(&temporary)
-                .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
-            file.write_all(contents)
-                .and_then(|()| file.sync_all())
-                .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
-        }
-        std::fs::rename(&temporary, path).map_err(|error| {
-            let _ = std::fs::remove_file(&temporary);
-            format!("cannot install {}: {error}", path.display())
-        })
     }
 
     /// Writes (enabled) or removes (disabled) the autostart entry.
@@ -307,7 +285,8 @@ mod linux_impl {
                 parent.display()
             ));
         }
-        write_atomic(&path, linux_desktop_content(exe).as_bytes())
+        reims_core::fsutil::write_atomic(&path, linux_desktop_content(exe).as_bytes())
+            .map_err(|error| format!("cannot install {}: {error}", path.display()))
     }
 }
 

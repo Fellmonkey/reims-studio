@@ -70,14 +70,15 @@ pub(crate) const WS_THICKFRAME: u32 = 0x0004_0000;
 
 /// Style bits stripped when entering fullscreen (the Go host's
 /// `windowFrameStyles` set: caption, thick frame, minimise/maximise boxes
-/// and the system menu).
-#[cfg(windows)]
+/// and the system menu). Compiled under `test` too so the exact
+/// mask is pinned on every host.
+#[cfg(any(windows, test))]
 pub(crate) const WINDOW_FRAME_STYLES: u32 =
     WS_CAPTION | WS_THICKFRAME | 0x0002_0000 | 0x0001_0000 | 0x0008_0000;
 
 /// Extended style bits stripped when entering fullscreen (the Go host's
 /// `windowFrameExStyles` set: modal frame and the three edge styles).
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) const WINDOW_FRAME_EX_STYLES: u32 =
     0x0000_0001 | 0x0000_0100 | 0x0000_0200 | 0x0002_0000;
 
@@ -275,6 +276,22 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    /// The exact frame-style masks entering fullscreen strips
+    /// (pinned on every host now that the consts compile under
+    /// `test` everywhere): style = caption | thickframe |
+    /// WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU; ex-style =
+    /// modal frame + the three edge styles.
+    #[test]
+    fn window_frame_style_masks_are_pinned() {
+        assert_eq!(super::WINDOW_FRAME_STYLES, 0x00CF_0000);
+        assert_eq!(super::WINDOW_FRAME_EX_STYLES, 0x0002_0301);
+        assert_eq!(
+            super::WINDOW_FRAME_STYLES & (0x00C0_0000 | 0x0004_0000),
+            0x00C4_0000,
+            "caption + thickframe are always in the stripped set"
+        );
     }
 
     /// The borderless-fullscreen fact table (Go `isBorderlessFullscreenRect`):

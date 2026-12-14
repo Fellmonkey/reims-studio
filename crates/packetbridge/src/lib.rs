@@ -73,6 +73,19 @@ mod uplink_linux;
 mod uplink_other;
 #[cfg(windows)]
 mod uplink_windows;
+// The GUID/speed/UTF-16/wireless/stack-BFS logic behind the Windows FFI
+// modules is pure, so it also compiles under `cfg(test)` on every host
+// (same pattern as the Linux sysfs modules above): its tests then run on
+// Linux CI too. Non-test non-Windows builds exclude it entirely.
+#[cfg(any(windows, test))]
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows pure helpers; only dispatched on Windows, exercised by tests elsewhere"
+    )
+)]
+mod windows_pure;
 
 #[cfg(target_os = "linux")]
 use adapters_linux as adapters_impl;
@@ -295,11 +308,20 @@ pub struct ResolvedUplink {
 /// The Windows adapter-selection normalization, shared by every
 /// matching path: trim whitespace, strip surrounding braces, lowercase.
 /// Stored `vm.toml` values spelled `"{GUID}"` keep matching because
-/// both sides pass through here.
+/// both sides pass through here. Trim and brace-stripping repeat until
+/// stable so whitespace *inside* the braces (`"{ abc }"`) normalizes in
+/// one pass — the function is idempotent, as selection keys are compared
+/// after arbitrary re-normalization.
 pub fn normalize_adapter_key(key: &str) -> String {
-    key.trim()
-        .trim_matches(|ch| ch == '{' || ch == '}')
-        .to_ascii_lowercase()
+    let mut normalized = key.trim();
+    loop {
+        let next = normalized.trim_matches(|ch| ch == '{' || ch == '}').trim();
+        if next == normalized {
+            break;
+        }
+        normalized = next;
+    }
+    normalized.to_ascii_lowercase()
 }
 
 /// Whether `adapter` is the one `stored` (a persisted selection key)
@@ -1044,6 +1066,16 @@ impl BridgeCore {
     }
 }
 
+impl unix_sock::AcceptState for BridgeCore {
+    fn accept_closed(&self) -> &AtomicBool {
+        &self.closed
+    }
+
+    fn accept_pending(&self) -> &AtomicUsize {
+        &self.pending
+    }
+}
+
 /// Simplified MVP peer authorization.
 ///
 /// The per-VM socket lives in a directory the launcher creates for that
@@ -1055,13 +1087,7 @@ fn authorize_peer(_stream: &UnixStream, _cfg: &BridgeConfig) -> bool {
 }
 
 fn open_bridge_listener(path: &Path) -> Result<Arc<UnixListener>, Error> {
-    unix_sock::check_socket_path(path)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(Arc::new(UnixListener::bind(path)?))
+    Ok(Arc::new(unix_sock::bind_listener(path)?))
 }
 
 fn serve_guest_conn(core: Arc<BridgeCore>, stream: UnixStream) {
@@ -1105,41 +1131,22 @@ fn serve_guest_conn(core: Arc<BridgeCore>, stream: UnixStream) {
     }
 }
 
+/// Maximum guest connections parked in `serve_guest_conn` at once;
+/// further connects are dropped until a parked one finishes.
+const MAX_PENDING_GUEST_CONNS: usize = 16;
+
 fn accept_loop(
     core: Arc<BridgeCore>,
     listener: Arc<UnixListener>,
     serve_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) {
-    while !core.closed.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok(conn) => {
-                if core.pending.fetch_add(1, Ordering::SeqCst) >= 16 {
-                    core.pending.fetch_sub(1, Ordering::SeqCst);
-                    drop(conn);
-                    continue;
-                }
-                let core_clone = Arc::clone(&core);
-                let handle = std::thread::spawn(move || {
-                    serve_guest_conn(Arc::clone(&core_clone), conn);
-                    core_clone.pending.fetch_sub(1, Ordering::SeqCst);
-                });
-                if let Ok(mut threads) = serve_threads.lock() {
-                    threads.push(handle);
-                } else {
-                    let _ = handle.join();
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                if core.closed.load(Ordering::SeqCst) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
+    unix_sock::accept_loop(
+        &core,
+        &listener,
+        MAX_PENDING_GUEST_CONNS,
+        &serve_threads,
+        |core, conn| serve_guest_conn(Arc::clone(core), conn),
+    );
 }
 
 fn write_loop(core: Arc<BridgeCore>, rx: Receiver<Vec<u8>>) {
@@ -1307,462 +1314,7 @@ impl Drop for Bridge {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Cursor, Read, Write};
-    use std::net::IpAddr;
+mod tests;
 
-    struct Pipe(Mutex<Cursor<Vec<u8>>>);
-
-    impl StreamRead for Pipe {
-        fn read_some(&self, buf: &mut [u8]) -> io::Result<usize> {
-            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            guard.read(buf)
-        }
-    }
-
-    impl StreamWrite for Pipe {
-        fn write_some(&self, buf: &[u8]) -> io::Result<usize> {
-            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            guard.write(buf)
-        }
-    }
-
-    #[test]
-    fn stream_framing_round_trip_and_header() {
-        let pipe = Pipe(Mutex::new(Cursor::new(Vec::new())));
-        let payload: Vec<u8> = (0..42u8).collect();
-        write_stream_frame(&pipe, &payload).unwrap_or_else(|e| panic!("{e}"));
-        {
-            let guard = pipe.0.lock().unwrap_or_else(|e| e.into_inner());
-            let bytes = guard.get_ref();
-            assert_eq!(&bytes[0..4], &42u32.to_be_bytes(), "length must be BE u32");
-            assert_eq!(&bytes[4..], payload.as_slice());
-        }
-        {
-            let mut guard = pipe.0.lock().unwrap_or_else(|e| e.into_inner());
-            guard.set_position(0);
-        }
-        let back = read_stream_frame(&pipe).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(back.as_deref(), Some(payload.as_slice()));
-
-        // Clean EOF at a frame boundary reads as None.
-        let empty = Pipe(Mutex::new(Cursor::new(Vec::new())));
-        assert_eq!(
-            read_stream_frame(&empty).unwrap_or_else(|e| panic!("{e}")),
-            None
-        );
-
-        // Bogus length (below minimum frame) is rejected.
-        let bad = Pipe(Mutex::new(Cursor::new(vec![0, 0, 0, 3, 9, 9, 9])));
-        assert!(read_stream_frame(&bad).is_err());
-    }
-
-    #[test]
-    fn legacy_transport_rejected_before_touching_files() {
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        let path = dir.path().join("existing.sock");
-        std::fs::write(&path, b"preserve").unwrap_or_else(|e| panic!("{e}"));
-        for (socket_path, legacy_port) in [
-            (PathBuf::new(), 0),
-            (path.clone(), 12_345),
-            (PathBuf::from(" "), 0),
-        ] {
-            let cfg = BridgeConfig {
-                socket_path: socket_path.clone(),
-                legacy_port,
-                ..BridgeConfig::new(
-                    path.clone(),
-                    [0x52, 0x54, 0, 0, 0, 1],
-                    "{12345678-9abc-def0-1122-334455667788}".to_string(),
-                    7,
-                )
-            };
-            let err = Bridge::open(cfg)
-                .err()
-                .unwrap_or_else(|| panic!("must reject"));
-            assert!(
-                matches!(err, Error::LegacyTransport),
-                "got {err:?} for port {legacy_port}"
-            );
-            let content = std::fs::read(&path).unwrap_or_else(|e| panic!("{e}"));
-            assert_eq!(content, b"preserve", "rejection must not remove the file");
-        }
-    }
-
-    #[test]
-    fn wireless_and_multicast_mac_rejected_before_hardware() {
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        let base = BridgeConfig::new(
-            dir.path().join("b.sock"),
-            [0x52, 0x54, 0, 0, 0, 1],
-            "{12345678-9abc-def0-1122-334455667788}".to_string(),
-            7,
-        );
-        let mut wireless = base.clone();
-        wireless.wireless = Some(true);
-        let err = Bridge::open(wireless)
-            .err()
-            .unwrap_or_else(|| panic!("must reject"));
-        assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
-
-        let mut multicast = base;
-        multicast.guest_mac = [0x01, 0x00, 0x5e, 0, 0, 1];
-        let err = Bridge::open(multicast)
-            .err()
-            .unwrap_or_else(|| panic!("must reject"));
-        assert!(matches!(err, Error::InvalidMac(_)), "got {err:?}");
-    }
-
-    #[test]
-    fn parse_mac_variants() {
-        assert_eq!(
-            parse_mac("52:54:00:11:22:33").unwrap_or_else(|e| panic!("{e}")),
-            [0x52, 0x54, 0, 0x11, 0x22, 0x33]
-        );
-        assert_eq!(
-            parse_mac("52-54-00-11-22-33").unwrap_or_else(|e| panic!("{e}")),
-            [0x52, 0x54, 0, 0x11, 0x22, 0x33]
-        );
-        assert!(parse_mac("52:54:00:11:22").is_err());
-        assert!(parse_mac("zz:54:00:11:22:33").is_err());
-    }
-
-    struct FakeCapture {
-        written: Mutex<Vec<Vec<u8>>>,
-        host_written: Mutex<Vec<Vec<u8>>>,
-    }
-
-    impl CaptureDevice for FakeCapture {
-        fn wait_readable(&self) -> Result<(), Error> {
-            Ok(())
-        }
-        fn read_packet(&self) -> Result<Option<Vec<u8>>, Error> {
-            Ok(None)
-        }
-        fn write_packet(&self, frame: &[u8]) -> Result<(), Error> {
-            self.written
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(frame.to_vec());
-            Ok(())
-        }
-        fn write_host_packet(&self, frame: &[u8]) -> Result<(), Error> {
-            self.host_written
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(frame.to_vec());
-            Ok(())
-        }
-        fn reopen(&self) -> Result<(), Error> {
-            Ok(())
-        }
-        fn signal_close(&self) {}
-        fn close(&self) {}
-    }
-
-    fn test_hub(host_mac: [u8; 6]) -> (Arc<HubInner>, Arc<FakeCapture>) {
-        let fake = Arc::new(FakeCapture {
-            written: Mutex::new(Vec::new()),
-            host_written: Mutex::new(Vec::new()),
-        });
-        let host = HostLink::new(
-            host_mac,
-            1500,
-            Arc::new(|| {
-                Ok(vec![
-                    "192.0.2.10"
-                        .parse::<IpAddr>()
-                        .unwrap_or_else(|e| panic!("{e}")),
-                ])
-            }),
-        );
-        let capture: Arc<dyn CaptureDevice> = fake.clone();
-        (HubInner::new_for_test(host_mac, 1500, capture, host), fake)
-    }
-
-    fn guest_ipv4_frame(dst: [u8; 6], src: [u8; 6]) -> Vec<u8> {
-        let mut frame = vec![0u8; 34];
-        frame[0..6].copy_from_slice(&dst);
-        frame[6..12].copy_from_slice(&src);
-        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-        frame[14] = 0x45;
-        frame
-    }
-
-    #[test]
-    fn hub_learns_mac_to_bridge_and_forwards_locally() {
-        let host_mac = [0x02, 0, 0, 0, 0, 0xf0];
-        let guest_a = [0x52, 0x54, 0, 0, 0, 1];
-        let guest_b = [0x52, 0x54, 0, 0, 0, 2];
-        let (hub, _fake) = test_hub(host_mac);
-        let (a, rx_a) = BridgeCore::new_for_test(1, guest_a, Arc::clone(&hub), 16);
-        let (b, rx_b) = BridgeCore::new_for_test(2, guest_b, Arc::clone(&hub), 16);
-        hub.attach(&a);
-        hub.attach(&b);
-
-        // B transmits toward A: hub learns B's MAC -> B's socket.
-        let b_to_a = guest_ipv4_frame(guest_a, guest_b);
-        b.handle_guest_frame(&b_to_a);
-        {
-            let table = hub.mac_table.lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(table.get(&guest_b), Some(&2), "MAC->bridge learning");
-        }
-        // A received the peer frame through its queue.
-        let got_a = rx_a
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(got_a, b_to_a);
-
-        // A replies to B using the learned route.
-        let a_to_b = guest_ipv4_frame(guest_b, guest_a);
-        a.handle_guest_frame(&a_to_b);
-        let got_b = rx_b
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(got_b, a_to_b);
-    }
-
-    #[test]
-    fn forward_local_nonblocking_when_peer_stalled() {
-        let host_mac = [0x02, 0, 0, 0, 0, 0xf0];
-        let guest_a = [0x52, 0x54, 0, 0, 0, 1];
-        let guest_b = [0x52, 0x54, 0, 0, 0, 2];
-        let (hub, _fake) = test_hub(host_mac);
-        let (a, _rx_a) = BridgeCore::new_for_test(1, guest_a, Arc::clone(&hub), 16);
-        let (b, _rx_b) = BridgeCore::new_for_test(2, guest_b, Arc::clone(&hub), 1);
-        hub.attach(&a);
-        hub.attach(&b);
-        // Stall B: one frame already fills its 1-slot queue.
-        b.enqueue(vec![0u8; 1]);
-
-        let frame = guest_ipv4_frame(guest_b, guest_a);
-        let start = std::time::Instant::now();
-        for _ in 0..100 {
-            a.handle_guest_frame(&frame);
-        }
-        assert!(
-            start.elapsed() < Duration::from_millis(500),
-            "stalled peer must not block sender: {:?}",
-            start.elapsed()
-        );
-        assert_eq!(b.dropped.load(Ordering::SeqCst), 100);
-
-        // TX reflection of any local guest is dropped by dispatch.
-        let mut reflected = vec![0xffu8; 64];
-        reflected[6..12].copy_from_slice(&guest_a);
-        reflected[12] = 0x08;
-        reflected[13] = 0x06;
-        reflected[18] = 6;
-        reflected[19] = 4;
-        hub.dispatch_inbound(&reflected);
-        assert_eq!(a.received.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn dispatch_host_frame_reaches_guest() {
-        let host_mac = [0x02, 0, 0, 0, 0, 0xf0];
-        let guest = [0x52, 0x54, 0, 0x11, 0x22, 0x33];
-        let (hub, _fake) = test_hub(host_mac);
-        let (a, rx_a) = BridgeCore::new_for_test(1, guest, Arc::clone(&hub), 16);
-        hub.attach(&a);
-
-        // Host ARP broadcast (source IP owned by the host link).
-        let mut frame = vec![0u8; 42];
-        frame[0..6].copy_from_slice(&[0xffu8; 6]);
-        frame[6..12].copy_from_slice(&host_mac);
-        frame[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
-        frame[14..16].copy_from_slice(&1u16.to_be_bytes());
-        frame[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
-        frame[18] = 6;
-        frame[19] = 4;
-        frame[20..22].copy_from_slice(&1u16.to_be_bytes());
-        frame[22..28].copy_from_slice(&host_mac);
-        frame[28..32].copy_from_slice(&[192, 0, 2, 10]);
-        frame[38..42].copy_from_slice(&[192, 0, 2, 20]);
-        hub.dispatch_inbound(&frame);
-        let got = rx_a
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(got, frame);
-
-        // Same source MAC but a foreign source IP must be dropped.
-        frame[28..32].copy_from_slice(&[192, 0, 2, 99]);
-        hub.dispatch_inbound(&frame);
-        assert!(
-            rx_a.try_recv().is_err(),
-            "foreign frame must not reach guest"
-        );
-    }
-
-    /// The GUID normalization older stored `vm.toml` values rely on:
-    /// braces and case never change identity.
-    #[test]
-    fn adapter_key_normalization_keeps_old_guid_spellings_matching() {
-        assert_eq!(
-            normalize_adapter_key("{12345678-9ABC-def0-1122-334455667788}"),
-            "12345678-9abc-def0-1122-334455667788"
-        );
-        assert_eq!(
-            normalize_adapter_key("  12345678-9abc-def0-1122-334455667788  "),
-            "12345678-9abc-def0-1122-334455667788"
-        );
-        assert_eq!(normalize_adapter_key(""), "");
-    }
-
-    /// On Windows the stored `"{GUID}"` spelling must keep matching the
-    /// enumerated adapter (trim braces + lowercase on both sides).
-    #[cfg(windows)]
-    #[test]
-    fn windows_stored_guid_key_matches_the_adapter() {
-        let adapter = Adapter {
-            key: normalize_adapter_key("{12345678-9ABC-def0-1122-334455667788}"),
-            index: 7,
-            guid: String::from("{12345678-9abc-def0-1122-334455667788}"),
-            name: String::from("Ethernet"),
-            description: String::new(),
-            status: String::from("Up"),
-            speed: String::from("1 Gbps"),
-            wireless: false,
-            loopback: false,
-            is_bridge: false,
-            bridge_of: None,
-            members: Vec::new(),
-        };
-        assert!(adapter_matches_key(
-            &adapter,
-            "{12345678-9ABC-def0-1122-334455667788}"
-        ));
-        assert!(adapter_matches_key(
-            &adapter,
-            "12345678-9abc-def0-1122-334455667788"
-        ));
-        assert!(!adapter_matches_key(
-            &adapter,
-            "{12345678-9abc-def0-1122-334455667789}"
-        ));
-    }
-
-    /// On Linux the key is the interface name, matched exactly.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_stored_name_key_matches_the_adapter() {
-        let adapter = Adapter {
-            key: String::from("eth0"),
-            index: 2,
-            guid: String::new(),
-            name: String::from("eth0"),
-            description: String::new(),
-            status: String::from("Up"),
-            speed: String::from("1 Gbps"),
-            wireless: false,
-            loopback: false,
-            is_bridge: false,
-            bridge_of: None,
-            members: Vec::new(),
-        };
-        assert!(adapter_matches_key(&adapter, "eth0"));
-        assert!(adapter_matches_key(&adapter, " eth0 "));
-        assert!(!adapter_matches_key(&adapter, "eth1"));
-    }
-
-    #[test]
-    fn tap_ifname_is_deterministic_sanitized_and_fits_ifnamesz() {
-        for name in [
-            "macos-tahoe",
-            "My VM (2024) fast!",
-            "a",
-            "",
-            "---",
-            "Ünïcödé-名前-very-long-vm-name-over-fifteen-bytes",
-            "reims-br0-clash",
-        ] {
-            let tap = tap_ifname_for(name);
-            assert!(tap.len() <= 15, "{name:?} -> {tap:?} over IFNAMSIZ");
-            assert!(tap.starts_with("reims-"), "{tap:?}");
-            assert!(
-                tap.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-                "{tap:?} must be a safe interface name"
-            );
-            assert_eq!(tap_ifname_for(name), tap, "deterministic for {name:?}");
-        }
-        // Distinct long names sharing a truncated prefix still differ
-        // by hash (the common case: family VMs).
-        assert_ne!(
-            tap_ifname_for("macos-tahoe"),
-            tap_ifname_for("macos-sequoia")
-        );
-        assert_ne!(tap_ifname_for("alpha-vm"), tap_ifname_for("omega-vm"));
-        // Known vector: fnv1a("macos-tahoe") & 0xffff == 0x4c16.
-        assert_eq!(tap_ifname_for("macos-tahoe"), "reims-maco-4c16");
-    }
-
-    /// Off Windows and Linux (macOS today) the capture/adapter surface
-    /// is honest stubs: every entry point answers `Unsupported` with
-    /// its pinned reason text, so such a build never silently pretends
-    /// a bridge could open.
-    #[cfg(not(any(windows, target_os = "linux")))]
-    #[test]
-    fn non_windows_stubs_report_unsupported_with_pinned_text() {
-        match available() {
-            Err(Error::Unsupported(message)) => assert_eq!(
-                message,
-                "packet capture (Npcap/wpcap) is Windows-only in this build"
-            ),
-            other => panic!("available() must be Unsupported off Windows, got {other:?}"),
-        }
-        match list_adapters() {
-            Err(Error::Unsupported(message)) => assert_eq!(
-                message,
-                "adapter enumeration (GetIfTable2) is Windows-only in this build"
-            ),
-            other => panic!("list_adapters() must be Unsupported off Windows, got {other:?}"),
-        }
-        match check_adapter("{12345678-9abc-def0-1122-334455667788}", 7) {
-            Err(Error::Unsupported(message)) => assert_eq!(
-                message,
-                "uplink resolution (GetIfEntry2/GetIfStackTable) is Windows-only in this build"
-            ),
-            other => panic!("check_adapter() must be Unsupported off Windows, got {other:?}"),
-        }
-    }
-
-    /// On Linux the capture backend stays honestly unavailable, but
-    /// adapter enumeration and resolution are real (sysfs), and the
-    /// TAP prerequisites answer without touching the capture path.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_capture_stays_unsupported_while_adapters_are_real() {
-        match available() {
-            Err(Error::Unsupported(message)) => assert_eq!(
-                message,
-                "packet capture (Npcap/wpcap) is Windows-only in this build"
-            ),
-            other => panic!("available() must stay Unsupported on Linux, got {other:?}"),
-        }
-        let adapters = list_adapters().expect("sysfs enumeration on Linux");
-        assert!(
-            adapters
-                .iter()
-                .any(|adapter| adapter.key == "lo" && adapter.loopback),
-            "the live sysfs listing must carry lo flagged loopback: {adapters:?}"
-        );
-        assert!(
-            adapters.iter().all(|adapter| adapter.key == adapter.name),
-            "on Linux the key is the interface name"
-        );
-        // A nonexistent selection is a clean AdapterMissing, not a stub.
-        assert!(matches!(
-            check_adapter("reims-no-such-iface0", 0),
-            Err(Error::AdapterMissing)
-        ));
-        assert!(matches!(
-            resolve_by_key("reims-no-such-iface0"),
-            Err(Error::AdapterMissing)
-        ));
-        // Prerequisites are probed, never a capture call.
-        let prerequisites = linux_prerequisites();
-        assert_eq!(prerequisites.missing().is_empty(), prerequisites.is_ready());
-    }
-}
+#[cfg(test)]
+mod prop_tests;

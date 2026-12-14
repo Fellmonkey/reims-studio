@@ -116,67 +116,13 @@ mod windows_impl {
     }
 }
 
-/// Linux/X11: the `_NET_WM_STATE_SKIP_TASKBAR` add/remove client message.
+/// Linux/X11: the `_NET_WM_STATE_SKIP_TASKBAR` add/remove client
+/// message, over the shared [`crate::x11`] connect/intern/message
+/// plumbing (the same builder the `guest_window` fullscreen message
+/// uses, parametrized by atom).
 #[cfg(target_os = "linux")]
 mod linux_impl {
-    use x11rb::connection::Connection as _;
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    use x11rb::rust_connection::RustConnection;
-
-    /// Opens a connection via `$DISPLAY` and returns it with the default
-    /// screen's root window. `None` when no display is reachable.
-    fn connect() -> Option<(RustConnection, u32)> {
-        let (conn, screen) = RustConnection::connect(None).ok()?;
-        let root = conn.setup().roots.get(screen)?.root;
-        Some((conn, root))
-    }
-
-    /// Interns (creating if needed) the atom named `name`.
-    fn intern(conn: &RustConnection, name: &[u8]) -> Option<u32> {
-        conn.intern_atom(false, name)
-            .ok()?
-            .reply()
-            .ok()
-            .map(|reply| reply.atom)
-    }
-
-    /// Sends the EWMH `_NET_WM_STATE` client message (`action` 1 = add,
-    /// 0 = remove) for `_NET_WM_STATE_SKIP_TASKBAR` to the root window
-    /// for `xid`. Best effort: the window manager decides whether to
-    /// honour it, exactly like the fullscreen message in `guest_window`.
-    fn send_skip_taskbar(
-        conn: &RustConnection,
-        root: u32,
-        xid: u32,
-        state_atom: u32,
-        skip_atom: u32,
-        add: bool,
-    ) -> bool {
-        use x11rb::protocol::xproto::{
-            CLIENT_MESSAGE_EVENT, ClientMessageData, ClientMessageEvent, EventMask,
-        };
-        let event = ClientMessageEvent {
-            response_type: CLIENT_MESSAGE_EVENT,
-            format: 32,
-            sequence: 0,
-            window: xid,
-            type_: state_atom,
-            data: ClientMessageData::from([u32::from(add), skip_atom, 0, 0, 0]),
-        };
-        let cookie = match conn.send_event(
-            false,
-            root,
-            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            event,
-        ) {
-            Ok(cookie) => cookie,
-            Err(_) => return false,
-        };
-        if conn.flush().is_err() {
-            return false;
-        }
-        cookie.check().is_ok()
-    }
+    use crate::x11::{connect, intern, send_wm_state_client_message};
 
     /// Adds (hide) or removes (show) `_NET_WM_STATE_SKIP_TASKBAR` for the
     /// window named by `raw_handle`. The accompanying minimize/restore
@@ -197,7 +143,7 @@ mod linux_impl {
         ) else {
             return false;
         };
-        send_skip_taskbar(&conn, root, xid, state_atom, skip_atom, hidden)
+        send_wm_state_client_message(&conn, root, xid, state_atom, skip_atom, hidden)
     }
 }
 

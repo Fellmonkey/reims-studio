@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
+use std::sync::mpsc::{Sender, SyncSender, sync_channel};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -31,10 +31,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    COALESCE_FLUSH_DELAY, ImeHookEvent, ImeProbeCounters, UNIT_CHANNEL_CAPACITY, foreground_match,
-    lock_unpoisoned,
+    ImeHookEvent, ImeProbeCounters, UNIT_CHANNEL_CAPACITY, coalesce_loop, foreground_match,
 };
-use crate::ime_coalesce::ImeCoalescer;
+use crate::proc::lock_unpoisoned;
 
 /// `VK_PACKET`: virtual key for synthesized unicode keystrokes.
 const VK_PACKET: u32 = 0xE7;
@@ -187,52 +186,6 @@ unsafe extern "system" fn hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARA
             w_param,
             l_param,
         )
-    }
-}
-
-/// The coalescer worker: owns the 40 ms flush timer via
-/// `recv_timeout` (each received unit restarts the window), drains
-/// the channel on disconnect, and flushes a final phrase on the way
-/// out.
-fn coalesce_loop(
-    rx: Receiver<ImeHookEvent>,
-    out: Sender<ImeHookEvent>,
-    probe: Arc<ImeProbeCounters>,
-) {
-    fn emit(phrase: Option<(u32, String)>, out: &Sender<ImeHookEvent>, probe: &ImeProbeCounters) {
-        if let Some((_, text)) = phrase {
-            probe.coalesce_flushes.fetch_add(1, Ordering::Relaxed);
-            probe
-                .runes_total
-                .fetch_add(text.chars().count() as u64, Ordering::Relaxed);
-            probe.maybe_write();
-            let _ = out.send(ImeHookEvent::Phrase(text));
-        }
-    }
-
-    let mut coalescer = ImeCoalescer::new();
-    loop {
-        match rx.recv_timeout(COALESCE_FLUSH_DELAY) {
-            Ok(ImeHookEvent::Unit(pid, unit)) => {
-                emit(coalescer.push(pid, unit), &out, &probe);
-            }
-            // Phrases are produced here, never received.
-            Ok(ImeHookEvent::Phrase(_)) => {}
-            Err(RecvTimeoutError::Timeout) => emit(coalescer.flush(), &out, &probe),
-            Err(RecvTimeoutError::Disconnected) => {
-                // Drain whatever is still queued, then final-flush.
-                while let Ok(event) = rx.try_recv() {
-                    match event {
-                        ImeHookEvent::Unit(pid, unit) => {
-                            emit(coalescer.push(pid, unit), &out, &probe);
-                        }
-                        ImeHookEvent::Phrase(_) => {}
-                    }
-                }
-                emit(coalescer.flush(), &out, &probe);
-                break;
-            }
-        }
     }
 }
 

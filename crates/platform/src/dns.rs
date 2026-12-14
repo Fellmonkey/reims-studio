@@ -219,30 +219,38 @@ fn socket_address_ip(
     sockaddr: *mut windows_sys::Win32::Networking::WinSock::SOCKADDR,
     length: i32,
 ) -> Option<std::net::IpAddr> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
     if sockaddr.is_null() || length < 2 {
         return None;
     }
     // SAFETY: the caller hands us the API's own sockaddr storage,
-    // valid for `length` bytes; the family word and the address
-    // bytes are read only within the lengths checked per family.
-    unsafe {
-        let base = sockaddr.cast::<u8>();
-        let family = u16::from_ne_bytes([*base, *base.add(1)]);
-        match family {
-            2 if length >= 8 => {
-                let mut octets = [0_u8; 4];
-                std::ptr::copy_nonoverlapping(base.add(4), octets.as_mut_ptr(), 4);
-                Some(IpAddr::V4(Ipv4Addr::from(octets)))
-            }
-            23 if length >= 24 => {
-                let mut octets = [0_u8; 16];
-                std::ptr::copy_nonoverlapping(base.add(8), octets.as_mut_ptr(), 16);
-                Some(IpAddr::V6(Ipv6Addr::from(octets)))
-            }
-            _ => None,
+    // valid for `length` bytes; the pure parse reads only within
+    // the per-family lengths it checks.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(sockaddr.cast::<u8>(), length.cast_unsigned() as usize)
+    };
+    sockaddr_ip(bytes)
+}
+
+/// Pure `SOCKADDR` bytes -> [`IpAddr`]: the family word is native
+/// endian (AF_INET = 2, AF_INET6 = 23), IPv4 carries its address at
+/// offset 4 (family+port) in 8+ bytes, IPv6 at offset 8 in 24+
+/// bytes. Short buffers and other families answer `None`. Compiled
+/// off Windows under `test` so the layout table runs everywhere.
+#[cfg(any(windows, test))]
+fn sockaddr_ip(bytes: &[u8]) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let family = u16::from_ne_bytes([*bytes.first()?, *bytes.get(1)?]);
+    match family {
+        2 if bytes.len() >= 8 => {
+            let octets: [u8; 4] = bytes[4..8].try_into().ok()?;
+            Some(IpAddr::V4(Ipv4Addr::from(octets)))
         }
+        23 if bytes.len() >= 24 => {
+            let octets: [u8; 16] = bytes[8..24].try_into().ok()?;
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => None,
     }
 }
 
@@ -362,5 +370,37 @@ nameserver 192.168.1.1
             "probe must respect the shared cap: {servers:?}"
         );
         assert_eq!(super::host_dns_servers().len(), servers.len());
+    }
+
+    /// The pure sockaddr layout table (both families, truncations,
+    /// unknown family): family word native-endian, address bytes in
+    /// network order after family+port.
+    #[test]
+    fn sockaddr_ip_reads_both_families_and_rejects_short_buffers() {
+        use super::sockaddr_ip;
+
+        let mut buf = vec![0_u8; 2];
+        buf[0..2].copy_from_slice(&u16::to_ne_bytes(2));
+        buf.extend_from_slice(&[0x1F, 0x90, 192, 168, 1, 1]);
+        buf.extend_from_slice(&[0; 8]);
+        assert_eq!(sockaddr_ip(&buf), Some(ip("192.168.1.1")));
+
+        let mut buf6 = vec![0_u8; 2];
+        buf6[0..2].copy_from_slice(&u16::to_ne_bytes(23));
+        buf6.extend_from_slice(&[0x00, 0x35]); // port
+        buf6.extend_from_slice(&[0; 4]); // flowinfo
+        let addr6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        buf6.extend_from_slice(&addr6);
+        buf6.extend_from_slice(&[0; 4]); // scope id
+        assert_eq!(sockaddr_ip(&buf6), Some(ip("2001:db8::1")));
+
+        // Truncations and strangers.
+        assert_eq!(sockaddr_ip(&[]), None);
+        assert_eq!(sockaddr_ip(&[2]), None);
+        assert_eq!(sockaddr_ip(&buf[..7]), None, "IPv4 needs 8 bytes");
+        assert_eq!(sockaddr_ip(&buf6[..23]), None, "IPv6 needs 24 bytes");
+        let mut other = buf.clone();
+        other[0..2].copy_from_slice(&u16::to_ne_bytes(1));
+        assert_eq!(sockaddr_ip(&other), None, "AF_UNSPEC is not an address");
     }
 }

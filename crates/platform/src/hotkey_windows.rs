@@ -38,18 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
 };
 
-use super::{EscDecision, HotkeyChord, HotkeyEvent, esc_decision};
-
-/// `MOD_ALT`.
-const MOD_ALT: u32 = 0x0001;
-/// `MOD_CONTROL`.
-const MOD_CONTROL: u32 = 0x0002;
-/// `MOD_SHIFT`.
-const MOD_SHIFT: u32 = 0x0004;
-/// `MOD_WIN`.
-const MOD_WIN: u32 = 0x0008;
-/// `MOD_NOREPEAT`: a held chord fires once, not per auto-repeat.
-const MOD_NOREPEAT: u32 = 0x4000;
+use super::{EscDecision, HotkeyChord, HotkeyEvent, esc_decision, modifiers_of};
+use crate::proc::lock_unpoisoned;
 
 /// The single registration id this service owns.
 const HOTKEY_ID: i32 = 1;
@@ -107,16 +97,7 @@ fn esc_state() -> &'static Arc<EscState> {
     })
 }
 
-/// Locks `mutex`, recovering the inner value from a poisoned lock:
-/// the guarded data is plain desired state / a channel slot whose
-/// invariants a panicking holder cannot break beyond reuse.
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Locks the shared state via [`lock_unpoisoned`].
+/// Locks the shared state via [`crate::proc::lock_unpoisoned`].
 fn shared_lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     lock_unpoisoned(shared)
 }
@@ -206,24 +187,6 @@ unsafe extern "system" fn esc_hook_proc(n_code: i32, w_param: WPARAM, l_param: L
         // hook handle is valid for forwarding.
         CallNextHookEx(core::ptr::null_mut(), n_code, w_param, l_param)
     }
-}
-
-/// The `RegisterHotKey` modifier mask for a chord.
-fn modifiers_of(chord: &HotkeyChord) -> u32 {
-    let mut mask = MOD_NOREPEAT;
-    if chord.ctrl {
-        mask |= MOD_CONTROL;
-    }
-    if chord.shift {
-        mask |= MOD_SHIFT;
-    }
-    if chord.alt {
-        mask |= MOD_ALT;
-    }
-    if chord.win {
-        mask |= MOD_WIN;
-    }
-    mask
 }
 
 /// The service: thread handle plus the command/event channels.
