@@ -21,6 +21,8 @@ The first setup step is **Doctor**. It reports every host finding with a level (
 | `reims-clip-tool` not found (Linux, warning) | Reinstall the bundle so the clipboard helper sits beside the launcher (or set a usable `REIMS_CLIP_TOOL`) |
 | WinUSB/UsbDk could not be verified (Windows, warning) | A VM configures USB passthrough; if a device does not attach, install/update UsbDk (or the WinUSB driver) and retry |
 | Native Wayland session (warning) | Monitor enumeration is a sysfs approximation: window placement and target-display picks may be inexact. XWayland (`DISPLAY` set) enumerates exactly |
+| No tray icon (Linux, e.g. stock GNOME) | The desktop has no StatusNotifierWatcher/AppIndicator host, so no tray icon is spawned and closing the window minimizes to the taskbar instead of hiding to the tray. Install or enable a tray host (e.g. the GNOME AppIndicator extension or a panel tray plugin), then restart the launcher |
+| Fullscreen hotkey / IME bridge does nothing (Linux) | Both are Windows-only today — the settings toggles stay disabled on Linux and a saved `fullscreen_hotkey_enabled` from a Windows folder has no effect there. On a native Wayland session the guest window also cannot be fullscreened or made borderless (its tray/dashboard controls stay disabled); use X11/XWayland for those |
 | Registration paths still point at the old folder (warning) | Restart the app (boot auto-repair rewrites them) or run `reims-studio --cli data migrate --repair-only` — see [Data folder moved](#data-folder-moved-or-migration-marker-left-behind) |
 | Incomplete-migration marker in this folder (warning) | A `data migrate` copy into this folder never finished: resume the migration here, or remove the folder if it is not your live data |
 
