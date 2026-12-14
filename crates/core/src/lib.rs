@@ -19,6 +19,7 @@
 
 pub mod contracts;
 pub mod error;
+pub mod fsutil;
 pub mod log;
 pub mod units;
 

@@ -262,6 +262,14 @@ pub(crate) fn is_hex_id(value: &str, len: usize) -> bool {
 /// cannot drift.
 pub const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
+/// True when `bytes` starts with [`PNG_SIGNATURE`] — the one spelling
+/// of the check (guest-agent keeps a mirror because it ships to the
+/// guest without a prod `reims-core` dependency).
+#[must_use]
+pub fn has_png_signature(bytes: &[u8]) -> bool {
+    bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
+}
+
 /// Returns true when `value` is a safe single path component.
 ///
 /// A safe name is non-empty, at most 255 bytes long, is neither `.` nor `..`,
@@ -270,8 +278,8 @@ pub const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x
 ///
 /// This is the *permissive* policy (unicode and internal spaces allowed):
 /// the guest bridge's `/files/` portal uses it directly. Clipboard file
-/// names are stricter (ASCII, 128 bytes, no edge spaces) and live in the
-/// guest bridge as `is_valid_clipboard_name`; shared-folder ids use the
+/// names use the stricter [`is_valid_clipboard_name`] below (reserved
+/// characters rejected, no edge spaces); shared-folder ids use the
 /// same permissive check here plus the reserved-`share` exclusion in
 /// [`super::SharedFolder`]'s validation.
 #[must_use]
@@ -286,6 +294,33 @@ pub fn is_safe_name(value: &str) -> bool {
             .any(|c| matches!(c, '/' | '\\' | '\0') || c.is_control())
 }
 
+/// Whether `value` is a usable clipboard file name: 1..=255 bytes, not
+/// `.` or `..`, no leading/trailing space or trailing dot, and no
+/// control or reserved (`/ \ : * ? " < > |`) characters. Unicode
+/// letters, brackets, `+`, `#` and internal spaces are welcome — real
+/// guest file names must round-trip, so the name is validated against
+/// the characters invalid on both filesystems rather than restricted
+/// to an ASCII set. This is the bridge's gatekeeper predicate, shared
+/// here so the bridge, the launcher-side revalidation, and (by mirror)
+/// the guest agent cannot drift apart.
+#[must_use]
+pub fn is_valid_clipboard_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && value != "."
+        && value != ".."
+        && !value.starts_with(' ')
+        && !value.ends_with(' ')
+        && !value.ends_with('.')
+        && value.chars().all(|character| {
+            !character.is_control()
+                && !matches!(
+                    character,
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+        })
+}
+
 #[must_use]
 pub(crate) fn has_extension(value: &str, extension: &str) -> bool {
     Path::new(value)
@@ -296,8 +331,12 @@ pub(crate) fn has_extension(value: &str, extension: &str) -> bool {
 /// Reason reported by both checks that constrain `EngineManifest::rom_filename`.
 pub(crate) const ROM_FILENAME_REASON: &str = "must be a relative .rom filename";
 
+/// Whether `value` starts with a Windows drive prefix (`C:...`):
+/// shared by the stored-path policy here and the engine archive
+/// extractor, which must reject drive-relative entry names on every
+/// host.
 #[must_use]
-fn has_windows_prefix(value: &str) -> bool {
+pub fn has_windows_prefix(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
