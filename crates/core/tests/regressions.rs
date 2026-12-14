@@ -3,7 +3,9 @@
 //! `tests/regressions.tsv` maps every recorded regression id to the reason it
 //! exists and to the concrete test that guards it. This file verifies the
 //! registry format and proves that every mapped test name is really defined
-//! somewhere in the workspace, so a renamed or deleted guard fails the build.
+//! somewhere in the workspace as a test (preceded by `#[test]` /
+//! `#[tokio::test]`, not silently `#[ignore]`d outside the allowlist), so a
+//! renamed, deleted or de-fanged guard fails the build.
 
 // Integration tests are not covered by clippy's `allow-expect-in-tests`.
 #![allow(clippy::expect_used)]
@@ -62,6 +64,69 @@ fn defining_source<'a>(sources: &'a [Source], name: &str) -> Option<&'a Path> {
         .iter()
         .find(|source| source.text.contains(&needle))
         .map(|source| source.path.as_path())
+}
+
+/// How many non-empty lines above a defining `fn <name>(` the scan for
+/// its test attributes may walk. Attribute blocks are compact, but a
+/// multi-line `#[allow(...)]` / `#[expect(...)]` between `#[test]` and
+/// the `fn` pushes the attribute up to seven non-empty lines away on
+/// the current tree (the `local/091` probe), so a flat six-line window
+/// would reject a real test. The backward walk also stops at a closing
+/// brace, so the window cannot borrow a previous item's `#[test]`.
+const TEST_ATTRIBUTE_WINDOW: usize = 12;
+
+/// Tests that are `#[ignore]`d in source yet still guard a regression,
+/// because CI runs them explicitly (the Xvfb step in `.github/workflows/
+/// ci.yml` or nightly's ignored run). Currently empty:
+/// `linux_clipboard_sequence_tracks_stub_content` (`local/091`) was
+/// de-ignored by the platform wave and now runs in the normal Linux
+/// suite, so its former entry here was pruned. Add an entry only
+/// together with the CI step that runs the test.
+const IGNORED_TEST_ALLOWLIST: &[&str] = &[];
+
+/// The `(is_test, is_ignored)` attributes of the defining `fn name(` in
+/// `source`, if it defines one: walks backward from the definition over
+/// non-empty lines (see [`TEST_ATTRIBUTE_WINDOW`]) collecting `#[test]` /
+/// `#[tokio::test]` and `#[ignore]` markers, stopping at the closing
+/// brace of the previous item.
+fn test_attribute_flags(source: &Source, name: &str) -> Option<(bool, bool)> {
+    let needle = format!("fn {name}(");
+    let lines: Vec<&str> = source.text.lines().collect();
+    let index = lines.iter().position(|line| line.contains(&needle))?;
+    let mut is_test = false;
+    let mut is_ignored = false;
+    let mut seen_non_empty = 0_usize;
+    for line in lines[..index].iter().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        seen_non_empty += 1;
+        if seen_non_empty > TEST_ATTRIBUTE_WINDOW || trimmed == "}" {
+            break;
+        }
+        if trimmed.starts_with("#[test]") || trimmed.starts_with("#[tokio::test") {
+            is_test = true;
+        } else if trimmed.starts_with("#[ignore") {
+            is_ignored = true;
+        }
+    }
+    Some((is_test, is_ignored))
+}
+
+/// The test attributes of `name`'s definition across the workspace, if
+/// any file defines it. A definition carrying `#[test]` wins over a
+/// same-named helper, so the scan order cannot mask a real guard.
+fn defining_test_flags(sources: &[Source], name: &str) -> Option<(bool, bool)> {
+    let mut fallback = None;
+    for source in sources {
+        if let Some(flags @ (true, _)) = test_attribute_flags(source, name) {
+            return Some(flags);
+        } else if fallback.is_none() {
+            fallback = test_attribute_flags(source, name);
+        }
+    }
+    fallback
 }
 
 fn is_rust_identifier(name: &str) -> bool {
@@ -126,6 +191,23 @@ fn every_entry_has_a_matching_test() {
             defining_source(&sources, test).is_some(),
             "regression {id} maps to `{test}`, but no `fn {test}` exists under crates/"
         );
+        match defining_test_flags(&sources, test) {
+            Some((true, is_ignored)) => {
+                if is_ignored {
+                    assert!(
+                        IGNORED_TEST_ALLOWLIST.contains(&test.as_str()),
+                        "regression {id} maps to `{test}`, which is #[ignore]d and not in \
+                         IGNORED_TEST_ALLOWLIST; de-ignore it or document where CI runs it"
+                    );
+                }
+            }
+            _ => {
+                panic!(
+                    "regression {id} maps to `{test}`, but its definition is not preceded by \
+                     #[test] or #[tokio::test] within {TEST_ATTRIBUTE_WINDOW} non-empty lines"
+                );
+            }
+        }
     }
 }
 

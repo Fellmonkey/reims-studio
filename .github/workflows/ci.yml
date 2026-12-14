@@ -44,17 +44,22 @@ jobs:
       # only in nightly (which runs the whole ignored set). The
       # platform clipboard round-trip goes through the bundled
       # reims-clip-tool, built here and exported as REIMS_CLIP_TOOL.
-      - name: X11 and clipboard ignored tests under Xvfb
+      # qemu-utils puts a real `qemu-img` on PATH so the ignored
+      # vm_clone overlay/backing-guard test exercises it instead of
+      # skipping (it self-skips without one).
+      - name: X11, clipboard and qemu-img ignored tests under Xvfb
         shell: bash
         timeout-minutes: 10
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb
+          sudo apt-get install -y --no-install-recommends xvfb qemu-utils
           cargo build -p reims-clip-tool --locked
           export REIMS_CLIP_TOOL="${GITHUB_WORKSPACE}/target/debug/reims-clip-tool"
           timeout 300 xvfb-run -a cargo test -p reims-clip-tool --test x11_round_trip --locked -- --ignored x11_write_read_and_targets_round_trip
           timeout 300 xvfb-run -a cargo test -p reims-platform --lib --locked -- --ignored linux_clipboard_tools_round_trip linux_clipboard_sequence_tracks_stub_content
+          timeout 300 xvfb-run -a cargo test -p reims-platform --lib --locked -- --ignored x11_probe_connection_geometry_and_motif_hints
+          cargo test -p reims-studio --lib real_qemu_img_overlay_and_backing_guards --locked -- --ignored
 
       # The gates build debug artifacts only; a release build catches
       # profile-specific breakage (LTO, panic=abort, winres) before the tag.
@@ -101,6 +106,32 @@ jobs:
       - name: Python unit tests
         shell: bash
         run: python -m unittest discover -s scripts/tests -v
+
+  macos-check:
+    # PR-visible compile coverage for the macOS guest agent: `macos.rs`
+    # only builds for a macOS target, which neither the Linux nor the
+    # Windows gates ever type-check. The x86_64 target is the Intel
+    # guest shape the released binary ships (see build-guest-agent.yml,
+    # whose toolchain/target install this mirrors through rust-gates).
+    name: guest-agent macOS compile check
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/rust-gates
+        with:
+          target: x86_64-apple-darwin
+          gates: "false"
+
+      - name: Clippy and check guest-agent for x86_64-apple-darwin
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy -p reims-guest-agent --target x86_64-apple-darwin --all-targets --locked -- -D warnings
+          cargo check -p reims-guest-agent --target x86_64-apple-darwin --all-targets --locked
 
   msrv:
     # Both OSes: a post-MSRV std API used only in `cfg(windows)` code would

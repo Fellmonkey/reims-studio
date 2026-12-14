@@ -110,3 +110,7 @@ local/109	Non-kernel spellings in kvm.ignore_msrs were guessed instead of report
 local/110	Doctor warned about unreadable kvm.ignore_msrs even without KVM access, adding a spurious warning on non-KVM hosts	kvm_ignore_msrs_states
 local/111	A dead REIMS_CLIP_TOOL override shadowed the bundled clipboard helper, dropping Linux clipboard delivery to staging	bundled_clip_tool_resolution_prefers_override_then_exe_dir
 local/112	Diagnostics exports leaked a serial number written as prose (its serial is …) because only key=value forms were redacted	regression_local_112
+local/113	Linux sysfs monitor enumeration ignored the caller-resolved scale, reporting 100% on scaled setups	sysfs_fake_tree_enumerates_connected_only
+local/114	Doctor warned about an unknown recording device even when a working output device was proven	sound_desktop_usb_warning_table
+local/115	Windows host facts defaulted an empty filesystem field to NTFS, misreporting an unknown filesystem as NTFS	windows_facts_empty_filesystem_reads_unknown_not_ntfs
+local/116	Windows monitor DPI scale truncated instead of rounding half-up, misreporting fractional scaling	windows_monitor_mapping_spans_names_and_scale
