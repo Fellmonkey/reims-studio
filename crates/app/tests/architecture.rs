@@ -383,7 +383,14 @@ fn process_spawning_stays_in_known_modules() {
     // anywhere else, spawning belongs behind one of these doors.
     const ALLOWLIST: &[&str] = &[
         "crates/app/src/actions/ctl.rs",
-        "crates/app/src/flow_tests.rs", // test-only module: spawns fixture tools
+        // Test-only: submodule of the `#[cfg(test)] mod flow_tests`
+        // (lib.rs), split out of flow_tests.rs in the flow_tests split.
+        // Its #[test] fns spawn the bundled reims-util, a failing
+        // shim script, and probe env configuration. They live in a
+        // separate file, so `offenders`' inline #[cfg(test)] stripping
+        // cannot see the gate — hence this explicit entry (the same
+        // convention the pre-split flow_tests.rs entry used).
+        "crates/app/src/flow_tests/engine.rs",
         "crates/app/src/disk.rs",
         "crates/app/src/gpu_probe.rs",
         "crates/app/src/host_facts/mod.rs",
@@ -395,7 +402,13 @@ fn process_spawning_stays_in_known_modules() {
         // OS appearance probes (reg.exe/gsettings) that spawn processes.
         "crates/app/src/ui/appearance.rs",
         "crates/app/src/update_check/install.rs",
-        "crates/app/src/vm.rs",
+        // vm/mod.rs keeps the `tool_version` probe (a bounded
+        // `--version` spawn) that lived in vm.rs before the vm split.
+        "crates/app/src/vm/mod.rs",
+        // vm/create.rs owns `provision_vm`'s spawns, moved verbatim
+        // from vm.rs in the vm split: the bundled reims-util firmware
+        // setup and the qemu-img system-disk creation run there.
+        "crates/app/src/vm/create.rs",
         // Linux clipboard/monitor discovery shells out to system tools
         // (wl-copy/wl-paste/xclip, xrandr) by design; the Windows paths
         // in those files spawn nothing.
@@ -405,8 +418,19 @@ fn process_spawning_stays_in_known_modules() {
         // (affinity only, non-fatal on failure); the Windows path in
         // that file spawns nothing.
         "crates/platform/src/cpu.rs",
-        // guest_window.rs's PowerShell probe lives in its `mod tests`,
-        // which `offenders` strips via #[cfg(test)] regions — no entry.
+        // Test-only: the guest-window live probe, split out of
+        // guest_window.rs into its own file behind
+        // `#[cfg(test)] mod tests` (guest_window/mod.rs). It spawns
+        // powershell.exe for a real WinForms probe window; as a
+        // separate file it is outside `offenders`' inline stripping,
+        // so it needs this explicit entry.
+        "crates/platform/src/guest_window/tests.rs",
+        // Dev-only test-helper crate (dev-dependencies only,
+        // publish = false by its Cargo.toml): `make_symlink`'s
+        // `mklink /J` junction fallback and the write_executable
+        // shim self-check spawn by design — shared test plumbing,
+        // never production code.
+        "crates/testkit/src/lib.rs",
         // output.rs is the designated leaf all host probes funnel
         // through (`run_bounded`/`run_trimmed`): host_facts delegates
         // here instead of spawning unbounded output() itself.
@@ -426,7 +450,7 @@ fn process_spawning_stays_in_known_modules() {
         // The guest agent's network report shells out to the same
         // short-lived macOS probes the shell agent used (ipconfig,
         // route, mount); they remain subprocesses by design.
-        "crates/guest-agent/src/agent.rs",
+        "crates/guest-agent/src/agent/mod.rs",
         // The staged-paste module owns the one remaining subprocess
         // of the queued-typing flow: the bounded `osascript -`
         // keystroke-fallback spawn (the shell agent's snippet 07,
@@ -492,9 +516,39 @@ fn console_printing_stays_at_the_cli_surface() {
     const ALLOWLIST: &[&str] = &[
         "crates/app/src/boot.rs",
         "crates/app/src/cli_cmd.rs",
-        "crates/app/src/flow_tests.rs",
+        // Test-only: submodule of the `#[cfg(test)] mod flow_tests`
+        // (lib.rs), split out of flow_tests.rs in the flow_tests
+        // split. Its ignored #[test] fns eprintln! honest skip
+        // reasons (no local engine bundle, REIMS_TEST_CTL/UTIL unset)
+        // instead of failing on hosts without those fixtures.
+        "crates/app/src/flow_tests/engine.rs",
+        // Test-only: the guest-window live probe behind
+        // `#[cfg(test)] mod tests` (guest_window/mod.rs), split out
+        // of guest_window.rs. Its eprintln! lines are the probe's
+        // skip guards (non-interactive Services session, PowerShell
+        // unavailable, no window within 30s) — test diagnostics,
+        // never production output.
+        "crates/platform/src/guest_window/tests.rs",
         "crates/app/src/gpu_probe.rs",
         "crates/app/src/host_facts/vulkan.rs",
+        // The stdio MCP server must write only to stderr: its call audit
+        // (`tool=… vm=… len=…`, no text or pixels) goes there so stdout
+        // stays pure NDJSON JSON-RPC. The print ratchet does not
+        // distinguish `println!` from `eprintln!` (substring needles),
+        // so these files are allowlisted whole — `println!` in the MCP
+        // server remains forbidden by protocol: it would corrupt the
+        // stream. mod.rs holds the call-audit `eprintln!` (audit_log);
+        // protocol.rs holds the `run` usage/error `eprintln!`.
+        "crates/app/src/mcp/mod.rs",
+        "crates/app/src/mcp/protocol.rs",
+        // The guest-agent DNS proxy is a launchd daemon: it writes only
+        // to its stderr log (a config-reload failure there), never to
+        // stdout, which its wire protocol does not use. The print
+        // ratchet does not distinguish `println!` from `eprintln!`
+        // (substring needles), so this file is allowlisted whole —
+        // `println!` in dns_proxy.rs remains forbidden by protocol:
+        // stdout is not the daemon's log surface.
+        "crates/guest-agent/src/dns_proxy.rs",
         // reims-clip-tool is a headless CLI binary by design: its
         // stdout/stderr IS the xclip-compatible interface.
         "crates/clip-tool/src/main.rs",

@@ -37,15 +37,15 @@ Our goal is a **predictable, cross-platform macOS VM manager** without runtime b
 </p>
 
 <p align="center">
-  <img src="crates/app/assets/reims-overview-vm.svg" alt="Overview 2 of 4 — the VM, managed end to end: Doctor checks virtualization, RAM, GPU and Vulkan up front (naming missing Linux packages) with one-click fixes and an automatic SVGA fallback; prebuilt SHA-256-verified engine bundles with resumable downloads and dashboard update offers; a Machines page for every VM folder with snapshots and suspend/resume; disk resize and compaction, a live dashboard and redacted diagnostics export" width="100%">
+  <img src="crates/app/assets/reims-overview-vm.svg" alt="Overview 2 of 4 — the VM, managed end to end: Doctor checks virtualization, RAM, GPU and Vulkan up front (naming missing Linux packages) with one-click fixes and an automatic SVGA fallback; prebuilt SHA-256-verified engine bundles with resumable downloads and dashboard update offers; a Machines page for every VM folder with snapshots, suspend/resume and copy-on-write clones; disk resize and compaction, raw host-disk passthrough, a live dashboard and redacted diagnostics export" width="100%">
 </p>
 
 <p align="center">
-  <img src="crates/app/assets/reims-overview-guest.svg" alt="Overview 3 of 4 — wired into your desktop: clipboard sync with per-VM policies (text by default, files and PNG opt-in, original names preserved, Finder-style copy suffixes on collisions); drag and drop onto the Studio window into share/incoming or engine host-drop straight into the front Finder folder, Desktop or app, confirmed in the overlay journal; a WebDAV share at ~/ReimsShare plus port-forward presets (SSH 127.0.0.1:2222, SMB, Screen Sharing) with no TAP driver; key remapping, an off-by-default IME bridge and CLI guest input" width="100%">
+  <img src="crates/app/assets/reims-overview-guest.svg" alt="Overview 3 of 4 — wired into your desktop: clipboard sync with per-VM policies (text by default, files and PNG opt-in, original names preserved, Finder-style copy suffixes on collisions); drag and drop onto the Studio window into share/incoming or engine host-drop straight into the front Finder folder, Desktop or app, confirmed in the overlay journal; a WebDAV share at ~/ReimsShare plus port-forward presets (SSH 127.0.0.1:2222, SMB, Screen Sharing); three network modes per VM — NAT, a true bridge to a wired uplink (Npcap on Windows, kernel TAP on Linux) and network-off with a management link; key remapping, an off-by-default IME bridge, CLI guest input and an MCP server (27 tools) for agent clients" width="100%">
 </p>
 
 <p align="center">
-  <img src="crates/app/assets/reims-overview-portable.svg" alt="Overview 4 of 4 — portable, lightweight, yours: one folder moves between Windows (WHPX) and Linux (KVM) with no installer, registry edits or background services, and the macOS installer comes from Apple; a Rust/iced CPU-rendered UI at ~13 MB with ~16 MB idle RAM and no Electron/WebView runtime; seven interface languages including right-to-left Arabic; tray controls with close-to-tray, verified autoupdate with a kill-switch, and a headless CLI in the same binary" width="100%">
+  <img src="crates/app/assets/reims-overview-portable.svg" alt="Overview 4 of 4 — portable, lightweight, yours: one folder moves between Windows (WHPX) and Linux (KVM) with no installer, registry edits or background services, and the macOS installer comes from Apple; a folder move is healed by boot auto-repair or `data migrate`, which copies the whole data folder to a new home and rewrites the generated paths; a Rust/iced CPU-rendered UI at ~13 MB with ~16 MB idle RAM and no Electron/WebView runtime; seven interface languages including right-to-left Arabic; tray controls with close-to-tray, verified autoupdate with a kill-switch, and a headless CLI in the same binary" width="100%">
 </p>
 
 ## Quick Start
@@ -57,17 +57,32 @@ Our goal is a **predictable, cross-platform macOS VM manager** without runtime b
 
 ## CLI
 
-Everything the GUI does is available headlessly from the same binary (`--cli`, plus `--json` and `--portable=<folder>` flags):
+Everything the GUI does is available headlessly from the same binary (`--cli`, plus `--json` and `--portable=<folder>` flags) — with one caveat: `vm autoinstall start|resume` spawn their worker inside the running GUI process, so they require a launched GUI (a direct headless invocation refuses; `status`/`stop`/`pause`/`preflight` work without one, reading the checkpoint):
 
 ```console
 reims-studio --cli doctor
 reims-studio --cli vm status --json
 reims-studio --cli vm start
+reims-studio --cli vm create my-vm --cpus 4 --memory 8G --start
+reims-studio --cli vm import <name> --disk ~/old.qcow2
+reims-studio --cli vm set --cpus 8                 # edits vm.toml (--vm picks the VM)
+reims-studio --cli vm clone                        # copy-on-write overlay clone
+reims-studio --cli vm provision --full-name "Ada Lovelace" --account ada \
+    --password-stdin --agree-sla                   # offline first-boot image
+reims-studio --cli vm autoinstall status           # start/resume need the running GUI
+reims-studio --cli host raw-disks                  # raw devices available for passthrough
+reims-studio --cli data migrate <DST> --check      # copy/plan a portable-folder move
+reims-studio --cli key-down shift                  # held keys/buttons (TTL-released)
+reims-studio --cli button-down left 100 200
+reims-studio --cli release
 reims-studio --cli snapshot list
 reims-studio --cli shot ~/screen.png
 reims-studio --cli diagnostics export    # redacted zip into reports/
 reims-studio --check                     # verify engine + rendered QEMU command, no display
+reims-studio --mcp                       # MCP server over stdio (27 tools, see docs/MCP.md)
 ```
+
+Per-VM commands take `--vm=<name>`; held input (`key-down`/`key-up`, `button-down`/`button-up`, `release`) mirrors the MCP held-key ledger with a 120 s TTL.
 
 ## Requirements
 
@@ -79,13 +94,15 @@ The launcher's sizing presets are **recommendations**, not hard limits—you can
 - **RAM:** **2 GB minimum** (8–16 GB recommended for smoother macOS multitasking)
 - **Storage:** 60+ GB of free disk space recommended for the VM disk and Apple installer
 - **GPU (for the guest):** Vulkan 1.3-capable GPU (discrete or integrated) for hardware acceleration; otherwise falls back to `VMware SVGA`. The launcher's own UI is software-rendered and needs no GPU.
+- **Bridge mode only:** Windows needs **Npcap ≥ 1.83**; Linux needs `iproute2` (the `ip` command) and `/dev/net/tun`, and a bridge-mode cold start raises a `pkexec` prompt to prepare the TAP device (see [docs/BRIDGE.md](docs/BRIDGE.md)). NAT and network-off modes need neither. Wi-Fi uplinks are refused — bridge mode is wired-only.
+- **Raw disk passthrough on Linux:** the account needs access to disk devices (the Doctor `raw-disks` fix adds it to the `disk` group via a udev rule; log in again afterwards).
 
 *Verified hosts: **Windows 10** on an **Intel Pentium Gold 7505** (using its **integrated UHD graphics**, 2 GB RAM minimum tested) and **Windows 11** on an **AMD Ryzen 7 5800X**.*
 
 ## FAQ
 
 **Does it touch my system?**
-No. Reims Studio runs from a portable folder with no installation, background services, or registry changes. Administrator privileges are requested only for optional host fixes you explicitly approve.
+No. Reims Studio runs from a portable folder with no installation, background services, or registry changes. Administrator privileges are requested only for optional host fixes you explicitly approve — and, on Linux, for the `pkexec` prompt when a bridge-mode VM cold-starts and its TAP device/bridge plan is not yet in place (dismissing it refuses that start and prints the manual commands).
 
 **What do I need for GPU acceleration?**
 For the guest: a Vulkan 1.3-capable GPU (most modern discrete GPUs and newer integrated graphics). metal2vulkan translates macOS graphics to Vulkan on it, so acceleration depends on that GPU — older or unsupported GPUs still boot via the built-in `VMware SVGA` safe mode. The launcher's own interface needs no GPU at all: it is software-rendered on the CPU (~16 MB idle), which leaves the GPU free for the guest and any host workload.

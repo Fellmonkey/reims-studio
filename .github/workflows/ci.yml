@@ -39,6 +39,22 @@ jobs:
 
       - uses: ./.github/actions/rust-gates
 
+      # The X11/clipboard probes are `#[ignore]`d because they need a
+      # display; under Xvfb they run for real on every push instead of
+      # only in nightly (which runs the whole ignored set). The
+      # platform clipboard round-trip goes through the bundled
+      # reims-clip-tool, built here and exported as REIMS_CLIP_TOOL.
+      - name: X11 and clipboard ignored tests under Xvfb
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb
+          cargo build -p reims-clip-tool --locked
+          export REIMS_CLIP_TOOL="${GITHUB_WORKSPACE}/target/debug/reims-clip-tool"
+          xvfb-run -a cargo test -p reims-clip-tool --test x11_round_trip --locked -- --ignored x11_write_read_and_targets_round_trip
+          xvfb-run -a cargo test -p reims-platform --lib --locked -- --ignored linux_clipboard_tools_round_trip linux_clipboard_sequence_tracks_stub_content
+
       # The gates build debug artifacts only; a release build catches
       # profile-specific breakage (LTO, panic=abort, winres) before the tag.
       - name: Release build

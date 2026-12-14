@@ -5,11 +5,13 @@ These documents describe **the product and the finished result**. They are publi
 | Document | Purpose |
 |---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Product architecture: components, channels, portable layout, runtime model, Doctor/diagnostics, UI layer, host requirements |
+| [BRIDGE.md](BRIDGE.md) | Bridge networking: NAT/Bridge/Off modes per OS, Npcap hub vs Linux TAP/`reimsbr0`, management relay, sockets, wired-only rule |
 | [ENGINE.md](ENGINE.md) | Engine factory: repository variables, channels and tags, targets, triggers, local reproduction, patch queue, `build-state.json` |
 | [RESULT.md](RESULT.md) | Delivered result: release artifacts, first-run flow, guarantees, limitations, acceptance criteria |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | User-facing troubleshooting: Doctor findings, layer isolation, Recovery checklist, reporting |
 | [UI_STYLE.md](UI_STYLE.md) | UI contract: stack, tokens, typography, layout rules, components, verification |
 | [I18N.md](I18N.md) | Localization: Fluent bundles, locale registry/resolution, language picker, migration rollout |
+| [MCP.md](MCP.md) | MCP server over stdio (`--mcp`): tools, coordinate units, default-VM limitation, client configuration |
 
 Planned behaviour is marked as planned in the text; a claim in these documents is meant to match the code, and drift is a bug.
 
@@ -23,6 +25,9 @@ Planned behaviour is marked as planned in the text; a claim in these documents i
 | GPU selection (`gpu_select`) | ARCHITECTURE.md, "GPU selection"; TROUBLESHOOTING.md |
 | Doctor, toasts, mandatory Recovery checklist | ARCHITECTURE.md, "Diagnostics and safety"; TROUBLESHOOTING.md |
 | Headless `--check` / `--e2e` | ARCHITECTURE.md, "Diagnostics and safety"; CONTRIBUTING.md |
+| MCP server (`--mcp`) | MCP.md |
+| Bridge networking (NAT/Bridge/Off, Npcap, TAP, relay) | BRIDGE.md; ARCHITECTURE.md, "Runtime model"; TROUBLESHOOTING.md |
+| Unattended install, provisioning, cloning, data migration | ARCHITECTURE.md; TROUBLESHOOTING.md (pause reasons, wipe-pending, backing-parent, migration marker) |
 | iced 0.15 UI rules | ARCHITECTURE.md, "UI layer"; UI_STYLE.md |
 | Languages, `ui_settings.toml` `language` | I18N.md |
 | Quality gates and CI (Linux and Windows) | `.github/actions/rust-gates`, `.github/workflows/ci.yml`, CONTRIBUTING.md |

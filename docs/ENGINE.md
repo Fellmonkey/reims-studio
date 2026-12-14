@@ -39,11 +39,11 @@ Manifest `capabilities` by channel and target (the launcher reads the
 installed bundle's `manifest.json`; the published index does not carry
 this list):
 
-| Channel | `win64` | `linux64` |
-|---|---|---|
-| `master` | `host-drop`, `vm-suspend` | `host-drop`, `vm-suspend` |
-| `development` | `host-drop`, `vm-suspend` | `host-drop`, `vm-suspend` |
-| `patched` | `host-drop` | `host-drop` |
+| Channel | `win64` | `linux64` | `win32-native-aio` |
+|---|---|---|---|
+| `master` | `host-drop`, `vm-suspend` | `host-drop`, `vm-suspend` | — (not emitted) |
+| `development` | `host-drop`, `vm-suspend` | `host-drop`, `vm-suspend` | — (not emitted) |
+| `patched` | `host-drop` | `host-drop` | — (not emitted) |
 
 - `host-drop` is the drop-report handler in the engine window: at start a
   capable bundle receives `REIMS_HOST_DROP_URL`/`REIMS_HOST_DROP_TOKEN`
@@ -62,6 +62,18 @@ this list):
   `vm-suspend` finding reports only the probe's preconditions (capability
   advertised, GPU probed, no `METAL2VULKAN_CAPTURE_REPLAY` override); the
   probe at start is what decides.
+- `win32-native-aio` is **not emitted by any leg of `build-engines.yml`
+  today** (the table above is the operator fact, not a plan). The
+  launcher gates on it: on Windows, a VM whose `disk_cache` is anything
+  but Default refuses registration with "this engine has no
+  win32-native-aio capability for a non-default disk cache" — so with
+  current bundles every non-Default Windows `cache=` mode is unusable,
+  and only Default registers. To enable it, union the capability in the
+  **Windows** manifest step exactly like `host-drop` (in the step's
+  shell, never its `env:` — see Plumbing below):
+  `export ENGINE_CAPABILITIES="${ENGINE_CAPABILITIES:+$ENGINE_CAPABILITIES }win32-native-aio"`
+  before `generate-manifest.sh` runs. Linux legs never set it; the
+  capability is Windows-only vocabulary.
 
 Plumbing: for master/development, `point-snapshot-forks` writes
 `ENGINE_CAPABILITIES=vm-suspend` to `$GITHUB_ENV`; each manifest step in

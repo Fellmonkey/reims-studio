@@ -57,18 +57,41 @@ jobs:
       # without one they self-skip. Xvfb provides a virtual X server for
       # them; clipboard probes go through the bundled reims-clip-tool
       # (built below on Linux and exported as REIMS_CLIP_TOOL on the test
-      # step), so no system clipboard tool is needed here.
-      - name: Install X11 and clipboard helpers
+      # step), so no system clipboard tool is needed here. qemu-utils
+      # puts a system qemu-img on PATH for the ignored real-qemu-img
+      # overlay/backing-guard test (vm_clone), which falls back to it
+      # when no engine bundle is present in the checkout.
+      - name: Install X11, clipboard and qemu-img helpers
         if: runner.os == 'Linux'
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb
+          sudo apt-get install -y --no-install-recommends xvfb qemu-utils
 
       - name: Build bundled clipboard helper
         if: runner.os == 'Linux'
         shell: bash
         run: cargo build -p reims-clip-tool
+
+      # The named subset worth seeing separately in the log: the
+      # real-host probe, the live DoH resolution and the X11/clipboard
+      # round-trips. These exact `#[ignore]`d tests already run in the
+      # full `--run-ignored all` step below; this step only surfaces
+      # their individual verdicts first (the names come from a grep of
+      # every `#[ignore]` in crates/ — when the set grows, extend the
+      # filter or rely on the full run, which stays the gate).
+      - name: Ignored subset spotlight (host probe, DoH, X11/clipboard)
+        continue-on-error: true
+        shell: bash
+        env:
+          REIMS_CLIP_TOOL: ${{ github.workspace }}/target/debug/reims-clip-tool
+        run: |
+          set -euo pipefail
+          runner=()
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            runner=(xvfb-run -a)
+          fi
+          "${runner[@]}" cargo nextest run --workspace --profile nightly --run-ignored all --locked -E 'test(host_probe_reads_a_real_directory) or test(doh_mode_resolves_live) or test(x11_write_read_and_targets_round_trip) or test(linux_clipboard)'
 
       - name: GPU, network and binary tests
         id: tests

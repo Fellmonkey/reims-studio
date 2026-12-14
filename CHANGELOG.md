@@ -20,6 +20,65 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- VM cloning: `vm clone` (CLI, GUI and MCP session clones) creates a
+  copy-on-write overlay VM with a fresh MAC and renumbered host
+  forwards, guarded against running/suspended sources and against
+  modifying a disk that still backs a clone.
+- `vm provision`: stage an offline first-boot provisioning image
+  (REIMSPROV) with typed account settings — the password derives
+  the shadow hash in memory only — plus `--status` reads and
+  `--clear` wipes. Generation requires `--agree-sla` (the wizard's
+  Configure step carries the same fields: full name, account,
+  password, appearance, SLA). Prefer `--password-stdin`: a
+  `--password <pw>` value lands in argv and shell history.
+- Headless VM authoring: `vm create` and `vm import` build a VM
+  folder from flags, and `vm set` edits saved settings in
+  `vm.toml`, sharing one validation path with the GUI forms.
+- Unattended-install MVP (`vm autoinstall`, `recovery_only`):
+  checkpointed start/pause/resume/stop/status behind a preflight,
+  driven from the GUI and the CLI. Caveat: `start`/`resume` need the
+  running GUI (the worker lives in the GUI process); a direct
+  headless `--cli start` refuses, while status/stop/pause/preflight
+  read the checkpoint without one.
+- MCP server over stdio (`reims-studio --mcp`): 27 tools for
+  screenshots, console input, VM lifecycle and snapshots, per-VM
+  targeting, held key/button state with TTL release, env-sourced
+  `type_secret`, CoW session clones, and asynchronous jobs for
+  long-running operations (see `docs/MCP.md`).
+- Held guest input on the CLI, mirroring the MCP ledger:
+  `key-down`/`key-up`, `button-down`/`button-up` and `release`
+  (120 s TTL), and `--vm=<name>` now reaches the newer per-VM
+  surfaces too (clone sources, provision, autoinstall, held input).
+- Bridge networking: a true bridge mode on Windows (Npcap) and
+  Linux (TAP), alongside the existing NAT and a network-off mode;
+  `host raw-disks` lists raw disks for passthrough.
+- Disk options: extended-L2 qcow2 control (`--extended-l2` /
+  `--no-extended-l2` on compact, and at VM creation, where a fresh
+  image takes `-o extended_l2=on` with no compat upgrade), disk-cache
+  modes, and raw-disk handling in the VM form and CLI.
+- `data migrate`: copy the whole portable data folder to a new
+  location with preflight gates (space, filesystem, running VMs,
+  suspend state), resume markers and stored-path repair — from the
+  CLI (`data migrate`, `--check`, `--repair-only`, `--skip-cache`
+  for the downloadable engine archives, `--delete-old` for the old
+  folder's data after verification), the GUI, a boot auto-repair
+  pass and Doctor.
+- DNS control: a host DNS/DoH bridge with a guest-side DNS proxy
+  and dashboard UI for the mode and upstreams.
+
+### Changed
+
+- USB passthrough: device matching and attach were fixed so
+  passthrough devices bind at the right point of the boot sequence.
+- Linux parity: Doctor host-fact fixes (including raw-disk
+  protection), shared mount/filesystem probes between the Doctor
+  and data migration, headless CI under Xvfb, and two new Doctor
+  one-click fixes — `bridge-prepare` (creates the shared `reimsbr0`
+  bridge Linux bridge-mode VMs attach to) and `raw-disks` (grants
+  the account disk-device access via the `disk` group + udev rule).
+
 ## [0.5.3] - 2026-12-13
 
 ### Highlights

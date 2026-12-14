@@ -13,6 +13,16 @@ The first setup step is **Doctor**. It reports every host finding with a level (
 | `/dev/kvm` or `/dev/udmabuf` not accessible | Add your user to the `kvm` group, reload the session |
 | No `vulkaninfo` | Optional: install the Vulkan SDK so Doctor can list GPUs |
 | `libxkbcommon-x11.so.0` missing (Linux) | Install it — Debian/Ubuntu: `sudo apt install libxkbcommon-x11-0`. The base `libxkbcommon.so.0` does not satisfy winit's loader; Doctor names the package as a blocker instead of the GUI panicking |
+| Npcap not installed (Windows, warning) | Bridge mode only: install Npcap ≥ 1.83, then re-run Doctor. NAT and off modes are unaffected — see [Bridge networking](#bridge-mode-windows-npcap-missing-or-too-old) |
+| Linux TAP bridge prerequisites missing (warning) | Apply the **bridge-prepare** fix (creates `reimsbr0`) and/or install `iproute2` / load `tun`. NAT and off still work — see [Linux bridge prerequisites](#linux-bridge-prerequisites) |
+| Engine QEMU lacks the `stream` netdev (warning) | The installed engine cannot render bridge/off networking; update the engine. NAT still works |
+| Raw disks not accessible (Linux) | Apply the **raw-disks** fix (adds your account to the `disk` group + udev rule), then log in again — see [Raw disk list is empty](#raw-disk-list-is-empty-on-linux) |
+| Guest DNS proxy pending/stale (warning) | Run `apply-dns.sh` in the guest from `~/ReimsShare` (see [Guest DNS](#guest-dns-applying-and-disabling)) |
+| `reims-clip-tool` not found (Linux, warning) | Reinstall the bundle so the clipboard helper sits beside the launcher (or set a usable `REIMS_CLIP_TOOL`) |
+| WinUSB/UsbDk could not be verified (Windows, warning) | A VM configures USB passthrough; if a device does not attach, install/update UsbDk (or the WinUSB driver) and retry |
+| Native Wayland session (warning) | Monitor enumeration is a sysfs approximation: window placement and target-display picks may be inexact. XWayland (`DISPLAY` set) enumerates exactly |
+| Registration paths still point at the old folder (warning) | Restart the app (boot auto-repair rewrites them) or run `reims-studio --cli data migrate --repair-only` — see [Data folder moved](#data-folder-moved-or-migration-marker-left-behind) |
+| Incomplete-migration marker in this folder (warning) | A `data migrate` copy into this folder never finished: resume the migration here, or remove the folder if it is not your live data |
 
 On Windows the firmware flag, the CPU's virtualization extensions and a running hypervisor are three separate readings. Some firmware reports the flag as off even when VT-x/SVM works, and a disabled Windows Hypervisor Platform does not mean virtualization is off in BIOS. Doctor only blocks when the host proves virtualization is unavailable; otherwise it warns and lets you acknowledge the finding.
 
@@ -59,6 +69,101 @@ After the VM is created the wizard shows the mandatory Recovery steps on the sam
 ## Missing DLL or GLIBC error
 
 These errors mean the engine bundle does not match the host. Use an official release for your platform rather than a locally assembled bundle. On Linux, a `GLIBC_2.xx not found` message indicates a bundle built for a newer distribution.
+
+## Bridge mode: Windows Npcap missing or too old
+
+Bridge mode on Windows captures frames from the physical adapter through Npcap; NAT and off modes never touch it. Two refusals, both raised before QEMU starts:
+
+- `npcap is not installed (wpcap.dll/Packet.dll missing)` — install Npcap, then re-run Doctor and start again.
+- `npcap does not support per-handle send modes (needs Npcap 1.83+)` — the installed Npcap is too old for the capture hub's per-handle send modes; upgrade to Npcap 1.83 or newer.
+
+Doctor's `npcap` finding is a warning in both cases (it also warns "unknown" when presence cannot be verified) and never blocks NAT/off VMs.
+
+## Linux bridge prerequisites
+
+Bridge mode on Linux attaches the guest NIC to a kernel TAP device on the host bridge `reimsbr0`. Without the prerequisites the VM refuses to start (NAT/off are unaffected), naming what is missing:
+
+- **No `iproute2` or no `/dev/net/tun`:** install iproute2 (the `ip` command) and load the tun module (`sudo modprobe tun`), then re-run Doctor.
+- **No `reimsbr0`:** apply the Doctor **bridge-prepare** fix — it creates the empty bridge and brings it up in one elevation prompt. Manually, the same two commands the refusal quotes:
+
+```bash
+sudo ip link add name reimsbr0 type bridge
+sudo ip link set reimsbr0 up
+```
+
+At the first bridge start the launcher enslaves your chosen uplink to `reimsbr0` once and creates the per-VM TAP; that step runs through `pkexec` (falling back to `sudo`), so expect an administrator password prompt on a cold bridge start. If the prompt is dismissed or elevation is unavailable, the refusal carries the manual equivalent, e.g.:
+
+```bash
+pkexec sh -c 'ip tuntap add dev <tap> mode tap user <you> && ip link set <uplink> master reimsbr0 && ip link set reimsbr0 up && ip link set <tap> master reimsbr0 && ip link set <tap> up'
+```
+
+If the chosen uplink is already a port of a *different* bridge, the start refuses instead of moving it — pick that bridge itself as the uplink adapter.
+
+## Wi-Fi uplink refused
+
+Bridge mode is wired-only on both operating systems. Selecting a WLAN adapter (or starting a VM whose stored uplink has become wireless) refuses with "wireless (WLAN) uplink translation is not implemented in packetbridge MVP; use a wired uplink". This is an 802.11 limit, not a missing toggle: in client mode the access point only accepts frames from the associated station's own MAC, so the guest's MAC cannot be carried onto the LAN without WDS. Plug in Ethernet (or a USB-Ethernet adapter) and pick that uplink; NAT mode over Wi-Fi is unaffected.
+
+## Uplink stays enslaved after the VM stops (Linux)
+
+Stopping a bridge VM deletes only the TAP device created for it. The shared `reimsbr0` bridge and your uplink's port membership **remain** — host state the launcher deliberately does not tear down. If your host network misbehaves afterwards (or you want the uplink back), detach it manually:
+
+```bash
+sudo ip link set <uplink> nomaster
+```
+
+## Non-default disk cache refused on Windows
+
+A VM saved with a non-Default `disk_cache` refuses registration on Windows with "this engine has no win32-native-aio capability for a non-default disk cache on Windows; update the engine or switch the disk cache back to Default". No current engine bundle advertises `win32-native-aio` (see [ENGINE.md](ENGINE.md)), so on Windows only Default works today — switch the cache back to Default, or update to an engine that advertises the capability when one ships. Linux is unaffected.
+
+## Guest DNS: applying and disabling
+
+The guest proxy is a small daemon (`guest-agent --dns-proxy`, 127.0.0.1:53) that forwards lookups to the launcher bridge (`POST /dns-query`) so the host's mode (system or DoH upstreams) applies inside the guest. The dashboard network card shows a badge derived from the agent's report:
+
+| Badge | Meaning | Remedy |
+|---|---|---|
+| pending | Proxy not running yet (mode set, agent has not applied it) | Run `sudo sh ~/ReimsShare/apply-dns.sh` in the guest |
+| active | Proxy answering | — |
+| stale | Proxy running with an older config/token | Re-run `apply-dns.sh`; it refreshes both host and token |
+| still active (mode off) | You turned DNS off but the guest daemon still runs | Run `sudo sh ~/ReimsShare/disable-dns.sh` in the guest |
+| off | Mode off, nothing running | — |
+
+Never edit the guest resolver by hand instead: the apply script also installs the LaunchDaemon plist under `/Library/LaunchDaemons` and rewrites the proxy config atomically.
+
+## Autoinstall pauses and preflight refusals
+
+`vm autoinstall` (recovery-only) checkpoints every transition to `vms/<name>/autoinstall.json`; `vm autoinstall status` reads it back even without the GUI. Two caveats first: `start`/`resume` need the **running GUI** (the worker thread lives in the GUI process — a direct headless `--cli` refuses; status/stop/pause/preflight work without one), and a user-paused run is not an error state.
+
+Pause reasons worth knowing:
+
+| `pause_reason` | Meaning |
+|---|---|
+| `sla_not_accepted` | Preflight refused: the Apple SLA was not accepted in the VM's `[autoinstall]` config. Accept it in the wizard/dashboard toggle, then resume |
+| `needs_user_setup` | The install finished and the run paused at the Setup Assistant for you — by design (phase 1 stops there) |
+| `install_timeout` / `install_stalled` | `startosinstall` stopped progressing; resume retries from Recovery |
+| `unknown_boot_screen` | The screen probe could not classify the boot screen; check the guest display, then resume |
+
+`vm autoinstall preflight` runs the same gates without starting anything (VM stopped, installer attached, SLA accepted, disk present). A checkpointed run resumes where it left off — a running one restarts at Recovery, a paused-for-user one retries at Recovery — and `stop` records the cancellation instead of deleting the checkpoint.
+
+## Provision image wipe pending
+
+If a wipe cannot finish — typically QEMU still holds `.reims-studio-provision.img` open on Windows — the image is **not** deleted unwiped: a `.reims-studio-provision-wipe` marker is recorded and the image is never re-attached. Retry with `vm provision <name> --clear` once the VM is stopped; a successful clear removes the image, the markers, and records the stored `[provision]` state as `wiped`. The same rewrite happens automatically when a later cold start's strip-and-wipe succeeds, so `--status` will not report a long-gone image as "staged (image missing)". Note the stored state never advances to `applied` automatically yet: observing the `REIMS_PROVISION_BOOT_OK` serial marker at boot is a future increment, so a consumed image reads `wiped`, not `applied`.
+
+## Clone backing-parent refusals
+
+While a clone exists, its source disk is a **backing parent**: starting/resuming, deleting, compacting, resizing or snapshot-restoring the source refuses with "`<disk>` is the backing disk for cloned VM(s) …; stop, delete or re-clone those VMs before modifying or deleting the source disk". Creating a snapshot on the source stays allowed. Deleting (or `vm delete`-ing) the clone releases the source; cloning itself refuses a running, suspended, installer-attached or non-qcow2 source. The clone's backing reference is the relative `../<source>/disk.qcow2`, so clone + source survive moving the portable folder together.
+
+## Data folder moved, or migration marker left behind
+
+Moving the portable folder by hand leaves generated absolute paths (reims-ctl registrations, suspend metadata) pointing at the old location. Two repairs exist:
+
+- **Boot auto-repair:** the next launch rewrites exactly the stale stored paths in place (`data-paths-stale` Doctor finding names the count while they are stale).
+- **`data migrate`:** `reims-studio --cli data migrate <DST> [--check] [--skip-cache] [--delete-old] [--repair-only]` copies the whole folder behind preflight gates (space, filesystem, running/suspended VMs), verifies, and repairs paths at the destination. `--repair-only` runs just the repair against the current folder. Progress goes to stderr; Ctrl+C leaves DST carrying `.reims-migration-incomplete`, and re-running into the same DST resumes (matching files are skipped). A folder still carrying the marker never finished migrating (`data-migrate-incomplete` finding) — resume into it or remove it if it is not your live data.
+
+`vm.toml` settings themselves store no absolute paths and copy verbatim — except a raw-passthrough VM's device path, which names a host device and must be re-picked after a move.
+
+## Raw disk list is empty on Linux
+
+An empty `host raw-disks` listing (and a `raw-disks` Doctor finding in `no-access` state) usually means your account cannot open disk devices yet: there is no disk-group udev rule. Apply the **raw-disks** Doctor fix (adds your account to the `disk` group and installs the rule), then **log in again** — group changes only take effect in a new session. Without a validated invoking user the fix cannot run automatically; its detail text spells out the manual `usermod`/`udevadm` steps. On Windows the same probe lists `\\.\PhysicalDrive<N>` devices and needs no group membership.
 
 ## Reporting a problem
 
