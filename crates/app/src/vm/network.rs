@@ -71,13 +71,13 @@ fn network_sessions() -> &'static Mutex<HashMap<String, PacketBridgeSession>> {
 /// dropped, is_tap)` — when a bridge session is open for it (bridge
 /// mode, VM started). On the Windows capture path the counters are
 /// the bridge hub's frame counts; on Linux there is no hub, so the
-/// TAP device's kernel byte counters stand in (sent/received are
-/// `tx_bytes`/`rx_bytes`, dropped is 0 — sysfs has no frame-drop
-/// number for the pair) and `is_tap` marks the source. The
-/// dashboard network card reads these for its status line; `None`
-/// means no bridge is up (NAT/off, or the VM is stopped). The
-/// registry lock is held only for the counter reads, never across
-/// a close (the sysfs reads run after it drops).
+/// TAP device's kernel sysfs counters stand in (sent/received are
+/// `tx_bytes`/`rx_bytes`, dropped is `rx_dropped + tx_dropped`)
+/// and `is_tap` marks the source. The dashboard network card reads
+/// these for its status line; `None` means no bridge is up
+/// (NAT/off, or the VM is stopped). The registry lock is held only
+/// for the counter reads, never across a close (the sysfs reads
+/// run after it drops).
 pub(crate) fn bridge_stats(name: &str) -> Option<(u64, u64, u64, bool)> {
     let tap = {
         let sessions = network_sessions().lock().ok()?;
@@ -90,8 +90,8 @@ pub(crate) fn bridge_stats(name: &str) -> Option<(u64, u64, u64, bool)> {
     };
     #[cfg(target_os = "linux")]
     {
-        let (sent, received) = tap_sysfs_stats(&tap)?;
-        Some((sent, received, 0, true))
+        let (sent, received, dropped) = tap_sysfs_stats(&tap)?;
+        Some((sent, received, dropped, true))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -100,30 +100,43 @@ pub(crate) fn bridge_stats(name: &str) -> Option<(u64, u64, u64, bool)> {
     }
 }
 
-/// One sysfs byte counter of `tap` (`tx_bytes`/`rx_bytes` under
-/// `/sys/class/net/<tap>/statistics`), parsed from its decimal
-/// text. `None` on any read/parse failure (device gone, host
-/// without sysfs) — the caller then shows no stats line.
+/// The sysfs root the Linux TAP counters live under
+/// (`/sys/class/net` on a real host; tests pass a fixture tree to
+/// [`tap_sysfs_stats_at`] instead).
 #[cfg(target_os = "linux")]
-fn tap_sysfs_counter(tap: &str, file: &str) -> Option<u64> {
+const TAP_SYSFS_ROOT: &str = "/sys/class/net";
+
+/// One sysfs counter of `tap` (`file` under
+/// `<root>/<tap>/statistics`), parsed from its decimal text. `None`
+/// on any read/parse failure (device gone, host without sysfs) —
+/// the caller then shows no stats line.
+#[cfg(any(target_os = "linux", test))]
+fn tap_sysfs_counter_at(root: &Path, tap: &str, file: &str) -> Option<u64> {
     if !linux_safe_iface_name(tap) {
         return None;
     }
-    let path = Path::new("/sys/class/net")
-        .join(tap)
-        .join("statistics")
-        .join(file);
+    let path = root.join(tap).join("statistics").join(file);
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// `(tx_bytes, rx_bytes)` of the Linux TAP device `tap`, in the
-/// `(sent, received)` order [`bridge_stats`] reports.
-#[cfg(target_os = "linux")]
-fn tap_sysfs_stats(tap: &str) -> Option<(u64, u64)> {
+/// `(tx_bytes, rx_bytes, rx_dropped + tx_dropped)` of the Linux TAP
+/// device `tap` under `root`, in the `(sent, received, dropped)`
+/// order [`bridge_stats`] reports.
+#[cfg(any(target_os = "linux", test))]
+fn tap_sysfs_stats_at(root: &Path, tap: &str) -> Option<(u64, u64, u64)> {
+    let dropped = tap_sysfs_counter_at(root, tap, "rx_dropped")?
+        .saturating_add(tap_sysfs_counter_at(root, tap, "tx_dropped")?);
     Some((
-        tap_sysfs_counter(tap, "tx_bytes")?,
-        tap_sysfs_counter(tap, "rx_bytes")?,
+        tap_sysfs_counter_at(root, tap, "tx_bytes")?,
+        tap_sysfs_counter_at(root, tap, "rx_bytes")?,
+        dropped,
     ))
+}
+
+/// [`tap_sysfs_stats_at`] under the real `/sys/class/net` root.
+#[cfg(target_os = "linux")]
+fn tap_sysfs_stats(tap: &str) -> Option<(u64, u64, u64)> {
+    tap_sysfs_stats_at(Path::new(TAP_SYSFS_ROOT), tap)
 }
 
 /// Closes `name`'s packetbridge session, when one is open. Called by
@@ -181,8 +194,8 @@ pub(super) fn open_network_session(
                     "cannot start bridge networking for {name}: no uplink adapter is configured"
                 ));
             }
-            let stored_key = network.uplink_guid.clone().unwrap_or_default();
-            let (tap, created) = prepare_linux_bridge_tap(name, &stored_key)?;
+            let stored_key = network.uplink_guid.as_deref().unwrap_or_default();
+            let (tap, created) = prepare_linux_bridge_tap(name, stored_key)?;
             session.linux_tap = Some(tap);
             session.linux_tap_created = created;
         }
@@ -200,8 +213,8 @@ pub(super) fn open_network_session(
                     "cannot start bridge networking for {name}: no uplink adapter is configured"
                 ));
             }
-            let stored_key = network.uplink_guid.clone().unwrap_or_default();
-            let resolved = reims_packetbridge::resolve_by_key(&stored_key).map_err(|error| {
+            let stored_key = network.uplink_guid.as_deref().unwrap_or_default();
+            let resolved = reims_packetbridge::resolve_by_key(stored_key).map_err(|error| {
                 format!(
                     "cannot start bridge networking for {name}: uplink adapter {stored_key} was not found or cannot bridge: {error}"
                 )
@@ -243,7 +256,10 @@ pub(super) fn open_network_session(
 /// kernel interface name (1–15 bytes — `IFNAMSIZ` minus the NUL — of
 /// `[A-Za-z0-9_.-]`, never starting with `-`, never `.`/`..`). Anything
 /// the shell could read as an option or a separator is refused, so the
-/// elevated command strings built below stay inert.
+/// elevated command strings built below stay inert. Compiled on
+/// Linux, where the `ip` commands run, and in tests, which pin the
+/// decision on every host.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn linux_safe_iface_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 15
@@ -463,18 +479,29 @@ fn run_linux_pkexec(shell: &str) -> Result<(), String> {
 /// Deletes a TAP device this session created, elevated and best-effort:
 /// every failure (already gone, prompt dismissed, timeout) is ignored —
 /// a stale TAP is reused by the next start's deterministic name, while
-/// a failed VM stop would be the worse outcome.
+/// a failed VM stop would be the worse outcome. Linux only: off Linux
+/// no session ever carries a `linux_tap`, and running the elevated
+/// `ip` shell there would be nonsense (the platform's Windows
+/// elevation helper is the latent `sudo` fallback), so the body is a
+/// no-op everywhere else.
 fn delete_linux_tap(tap: &str) {
-    if !linux_safe_iface_name(tap) {
-        return;
+    #[cfg(target_os = "linux")]
+    {
+        if !linux_safe_iface_name(tap) {
+            return;
+        }
+        let helper = reims_platform::elevation_helper();
+        let shell = format!("ip link del dev {tap}");
+        let _ = reims_platform::run_bounded_output_path(
+            Path::new(helper),
+            &["sh", "-c", &shell],
+            std::time::Duration::from_secs(60),
+        );
     }
-    let helper = reims_platform::elevation_helper();
-    let shell = format!("ip link del dev {tap}");
-    let _ = reims_platform::run_bounded_output_path(
-        Path::new(helper),
-        &["sh", "-c", &shell],
-        std::time::Duration::from_secs(60),
-    );
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = tap;
+    }
 }
 
 /// Prepares the kernel TAP device for `name`'s Linux bridge mode and
@@ -710,6 +737,38 @@ mod tests {
                 "{user:?}: {error}"
             );
         }
+    }
+
+    /// The sysfs fixture reader behind `bridge_stats`' Linux arm:
+    /// byte counters pass through, dropped is `rx_dropped +
+    /// tx_dropped`, and a missing counter file or an unsafe
+    /// interface name reads as no-stats (`None`), never a guess.
+    #[test]
+    fn tap_sysfs_stats_reads_bytes_and_sums_dropped_counters() {
+        use super::tap_sysfs_stats_at;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let stats = dir.path().join("rstap0/statistics");
+        std::fs::create_dir_all(&stats).expect("statistics dir");
+        for (file, value) in [
+            ("tx_bytes", "4096"),
+            ("rx_bytes", "8192"),
+            ("tx_dropped", "3"),
+            ("rx_dropped", "4"),
+        ] {
+            std::fs::write(stats.join(file), format!("{value}\n")).expect("counter file");
+        }
+        assert_eq!(
+            tap_sysfs_stats_at(dir.path(), "rstap0"),
+            Some((4096, 8192, 7)),
+            "sent/received pass through; dropped sums both directions"
+        );
+        // A missing counter (device gone) reads as no stats line.
+        std::fs::remove_file(stats.join("tx_dropped")).expect("drop one counter");
+        assert_eq!(tap_sysfs_stats_at(dir.path(), "rstap0"), None);
+        // An unsafe interface name never reaches the filesystem join.
+        assert_eq!(tap_sysfs_stats_at(dir.path(), "../rstap0"), None);
+        assert_eq!(tap_sysfs_stats_at(dir.path(), "-rstap0"), None);
     }
 
     #[test]

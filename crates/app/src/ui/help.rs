@@ -165,6 +165,13 @@ pub(crate) const HELP: &[HelpEntry] = &[
         docs: &[],
     },
     HelpEntry {
+        code: Some("kvm_ignore_msrs"),
+        title_key: "help-kvm-ignore-msrs-title",
+        description_key: "help-kvm-ignore-msrs-description",
+        steps: &["help-kvm-ignore-msrs-step-1", "help-kvm-ignore-msrs-step-2"],
+        docs: &[],
+    },
+    HelpEntry {
         code: Some("usb"),
         title_key: "help-usb-title",
         description_key: "help-usb-description",

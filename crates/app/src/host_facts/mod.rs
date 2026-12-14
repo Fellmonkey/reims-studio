@@ -21,6 +21,18 @@ use linux::{
     cpu_vendor_from_proc, filesystem, linux_color_depth, linux_cpu_counts, linux_kvm_ignore_msrs,
     linux_screen_resolution, linux_virtualization_enabled, linux_xkbcommon_x11_present,
 };
+
+/// Whether `libxkbcommon-x11.so.0` is present for the GUI launch.
+///
+/// The boot path checks this before any window exists: winit dlopens
+/// the library during GUI initialisation and panics when it is missing
+/// (clean Xubuntu-class installs), so the in-GUI Doctor that names the
+/// package would never render. `--cli doctor` reaches the same finding
+/// headlessly through [`collect`].
+#[cfg(target_os = "linux")]
+pub(crate) fn xkbcommon_x11_present() -> bool {
+    linux_xkbcommon_x11_present()
+}
 use vulkan::{direct_vulkan_probe, vulkan_probe};
 use windows::{WinFacts, windows_facts};
 
@@ -31,10 +43,18 @@ pub(crate) const UDEV_FILE: &str = "/etc/udev/rules.d/70-reims-ctl-usb.rules";
 /// Sysfs switch the `lru_gen` min_ttl fix writes; also used by `host_setup`
 /// to build that fix's command.
 pub(crate) const MIN_TTL_FILE: &str = "/sys/kernel/mm/lru_gen/min_ttl_ms";
-/// Sysfs switch for the `kvm.ignore_msrs` module parameter. A future
-/// `host_setup` fix can reuse it the way the min_ttl fix reuses
+/// Sysfs switch for the `kvm.ignore_msrs` module parameter; the
+/// `host_setup` fix writes `Y` here the way the min_ttl fix reuses
 /// [`MIN_TTL_FILE`].
 pub(crate) const KVM_IGNORE_MSRS_FILE: &str = "/sys/module/kvm/parameters/ignore_msrs";
+
+/// The `kvm.ignore_msrs` module parameter (`Y`/`N`), or `None` when
+/// it could not be read (module not loaded). The `host_setup` fix
+/// offers itself only on a proven `Some(false)`, mirroring the
+/// min_ttl fix's only-offer-when-wrong shape.
+pub(crate) fn kvm_ignore_msrs() -> Option<bool> {
+    linux_kvm_ignore_msrs()
+}
 
 /// Whether upstream's USB passthrough rule is installed.
 pub(crate) fn udev_rule_present() -> bool {

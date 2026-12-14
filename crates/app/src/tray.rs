@@ -116,6 +116,37 @@ pub(crate) fn screenshot_enabled(studio: &Studio) -> bool {
     studio.vm.launched && !studio.preview.busy && vm_tray_status(studio) != TrayVmStatus::Busy
 }
 
+/// Whether the guest window can be fullscreened/borderless-toggled in
+/// this display session: a native Wayland session exposes no
+/// X11/Wayland guest window to address, so both the tray Fullscreen
+/// item and the Settings borderless toggle stay disabled there (the
+/// dashboard button's predicate, now shared with the platform: an
+/// empty display variable counts as unset).
+#[must_use]
+pub(crate) fn fullscreen_guest_window_supported() -> bool {
+    !reims_platform::guest_window_session_is_wayland_live()
+}
+
+/// The session table behind [`fullscreen_guest_window_supported`],
+/// over the two display variables' non-emptiness: native Wayland
+/// (Wayland set, X11 unset) is the only unsupported combination;
+/// XWayland (`DISPLAY` set) and every session without a Wayland
+/// display keep the guest-window actions.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the live predicate reads the platform session check directly; this table form exists for the unit test"
+    )
+)]
+#[must_use]
+pub(crate) fn fullscreen_guest_window_supported_in(
+    wayland_display: bool,
+    x11_display: bool,
+) -> bool {
+    !reims_platform::guest_window_session_is_wayland(wayland_display, x11_display)
+}
+
 /// What a main-window close request should do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CloseAction {
@@ -220,11 +251,13 @@ pub(crate) fn tray_menu_model(studio: &Studio) -> Vec<TrayItem> {
         message: Message::TrayScreenshot,
     };
     // Fullscreen needs a running VM (the tick applies it to the guest
-    // window once discovered).
+    // window once discovered) and a session that exposes that window
+    // at all — disabled on a native Wayland session, like the
+    // dashboard button.
     let fullscreen_action = TrayItem::VmAction {
         kind: TrayVmKind::Fullscreen,
         label: tr.tr("act-fullscreen-vm"),
-        enabled: studio.vm.launched,
+        enabled: studio.vm.launched && fullscreen_guest_window_supported(),
         message: Message::ToggleFullscreen,
     };
     let primary = TrayVmKind::Primary;
@@ -380,16 +413,26 @@ pub(crate) fn message_for_tray_event(studio: &Studio, event: TrayEvent) -> Optio
 /// How one tray-init attempt ended. The Linux backend probes for a
 /// `StatusNotifierWatcher` before spawning, so its outcomes distinguish
 /// "no tray host on this desktop" from "could not tell"; the other
-/// platforms have no probe and only report ready/not-ready.
+/// platforms have no probe and only report ready/not-ready. The
+/// variant set itself is unconditional, so boot logging can match one
+/// outcome table on every OS (a Windows spawn failure maps to
+/// `Indeterminate { running: false }`, as before).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrayInit {
     /// A tray host was confirmed (Linux) or the icon was created: the
     /// tray icon is running.
     Ready,
-    /// Linux only: the probe answered that no `StatusNotifierWatcher`
-    /// has an owner, so no tray service was spawned at all — the icon
-    /// can never appear until a watcher/host shows up.
-    #[cfg(any(target_os = "linux", test))]
+    /// Produced by the Linux backend only: the probe answered that no
+    /// `StatusNotifierWatcher` has an owner, so no tray service was
+    /// spawned at all — the icon can never appear until a
+    /// watcher/host shows up.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "only the Linux backend constructs it; the variant stays unconditional so boot logging matches one outcome table on every OS"
+        )
+    )]
     NoWatcher,
     /// The host could not be confirmed: the probe was indeterminate, or
     /// the spawn failed after a positive probe. A spawn that succeeded
@@ -407,7 +450,6 @@ impl TrayInit {
     pub(crate) fn available(self) -> bool {
         match self {
             Self::Ready => true,
-            #[cfg(any(target_os = "linux", test))]
             Self::NoWatcher => false,
             Self::Indeterminate { running } => running,
         }
@@ -1851,6 +1893,22 @@ mod tests {
         assert!(TrayInit::Indeterminate { running: true }.available());
         assert!(!TrayInit::NoWatcher.available());
         assert!(!TrayInit::Indeterminate { running: false }.available());
+    }
+
+    /// The guest-window session table: only a native Wayland session
+    /// (Wayland set, X11 unset) disables the Fullscreen item;
+    /// XWayland and Wayland-less sessions keep it.
+    #[test]
+    fn fullscreen_guest_window_session_table() {
+        use crate::tray::fullscreen_guest_window_supported_in;
+
+        assert!(!fullscreen_guest_window_supported_in(true, false));
+        assert!(
+            fullscreen_guest_window_supported_in(true, true),
+            "XWayland keeps it"
+        );
+        assert!(fullscreen_guest_window_supported_in(false, false));
+        assert!(fullscreen_guest_window_supported_in(false, true));
     }
 
     /// The status priority matrix: Busy (any in-flight work) beats

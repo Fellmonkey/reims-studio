@@ -275,9 +275,11 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
             // elsewhere).
             || (cfg!(windows) && studio.form.ime_bridge);
         let probe_reachable = !cfg!(target_os = "linux")
+            // Empty display variables count as unset — the platform
+            // session spelling (guest_window_session_is_wayland).
             || guest_window_probe_reachable(
-                std::env::var_os("WAYLAND_DISPLAY").is_some(),
-                std::env::var_os("DISPLAY").is_some(),
+                std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()),
+                std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()),
             );
         if prefs_active && !probe_reachable {
             // Native Wayland has no X11 window to find: say so once

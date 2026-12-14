@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use reims_core::contracts::is_sha256;
+use reims_core::prelude::HostOs;
 
 use super::{BOOT_CHECK_DELAY, CHECK_INTERVAL, UpdateCandidate, UpdateState};
 
@@ -63,25 +64,21 @@ pub(crate) fn is_newer(candidate: &str, current: &str) -> bool {
     compare_versions(candidate, current) == Some(std::cmp::Ordering::Greater)
 }
 
-/// Asset file name published for a `std::env::consts::OS` value.
-pub(crate) fn asset_name_for_os(os: &str) -> Option<&'static str> {
-    match os {
-        "windows" => Some("reims-studio-windows-x64.exe"),
-        "linux" => Some("reims-studio-linux-x64.tar.gz"),
-        _ => None,
-    }
+/// Asset file name published for a host OS.
+pub(crate) fn asset_name_for_os(os: HostOs) -> Option<&'static str> {
+    Some(match os {
+        HostOs::Windows => "reims-studio-windows-x64.exe",
+        HostOs::Linux => "reims-studio-linux-x64.tar.gz",
+    })
 }
 
-/// Checksum asset file name published for a `std::env::consts::OS` value.
+/// Checksum asset file name published for a host OS.
 /// Releases ship one merged `SHA256SUMS` for every platform (it has been
 /// published alongside the per-leg files since v0.1.0, and the per-leg files
 /// are no longer uploaded), so both OSes look up the same asset and select
 /// their own line from it with [`parse_checksum`].
-pub(crate) fn checksum_name_for_os(os: &str) -> Option<&'static str> {
-    match os {
-        "windows" | "linux" => Some("SHA256SUMS"),
-        _ => None,
-    }
+pub(crate) fn checksum_name_for_os(_os: HostOs) -> &'static str {
+    "SHA256SUMS"
 }
 
 /// Builds an update candidate from the GitHub `releases/latest` JSON.
@@ -93,7 +90,7 @@ pub(crate) fn checksum_name_for_os(os: &str) -> Option<&'static str> {
 /// instead of streaming an unverifiable binary.
 pub(crate) fn candidate_from_release(
     release: &serde_json::Value,
-    os: &str,
+    os: HostOs,
     current_version: &str,
 ) -> Option<UpdateCandidate> {
     let tag = release.get("tag_name")?.as_str()?.trim();
@@ -122,8 +119,7 @@ pub(crate) fn candidate_from_release(
         .get("size")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let checksum_url = checksum_name_for_os(os)
-        .and_then(find)
+    let checksum_url = find(checksum_name_for_os(os))
         .and_then(|asset| asset.get("browser_download_url"))
         .and_then(serde_json::Value::as_str)
         .filter(|url| !url.is_empty())
@@ -153,6 +149,13 @@ pub(crate) fn parse_latest_release(
     }
     let value: serde_json::Value = serde_json::from_str(raw)
         .map_err(|error| format!("release metadata is invalid: {error}"))?;
+    // The fetch boundary still hands over `std::env::consts::OS`
+    // spellings (`fetch_latest_candidate`'s callers); convert once
+    // here — an unknown OS name (macos, freebsd, ...) stays quiet
+    // (`Ok(None)`), exactly as the old string match read it.
+    let Ok(os) = os.parse::<HostOs>() else {
+        return Ok(None);
+    };
     Ok(candidate_from_release(&value, os, current_version))
 }
 

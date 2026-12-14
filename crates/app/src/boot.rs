@@ -219,6 +219,21 @@ pub(crate) fn headless(mode: &str, check: cli::Mode) -> iced::Result {
 }
 
 pub(crate) fn launch_gui(flags: GuiFlags) -> iced::Result {
+    // Linux: winit panics during GUI initialisation when
+    // `libxkbcommon-x11.so.0` is missing (clean Xubuntu-class installs),
+    // before any window — and therefore before the in-GUI Doctor that
+    // names the package — can exist. Refuse here with the package hint
+    // instead of dying silently in a desktop launcher; `--cli doctor`
+    // runs the full probe set headlessly.
+    #[cfg(target_os = "linux")]
+    if !crate::host_facts::xkbcommon_x11_present() {
+        eprintln!(
+            "reims-studio: libxkbcommon-x11.so.0 not found; install libxkbcommon-x11-0 \
+             (Debian/Ubuntu) so the GUI can open, or run `reims-studio --cli doctor` \
+             for all host checks."
+        );
+        std::process::exit(2);
+    }
     // HEAD experiment (vellohead worktree): the workspace is built without
     // the wgpu feature, so the only renderer is the vello_cpu software
     // compositor. The guard below would reject every other value; an
@@ -369,13 +384,16 @@ pub(crate) fn boot_with_flags(flags: GuiFlags) -> (Studio, Task<Message>) {
     let (settings, notice) = bootstrap_settings(&root, &boot_tr);
     let (mut studio, task) = boot_from(root, settings, notice);
     // System tray, created on this (the future event-loop) thread before
-    // the window opens. On Linux a missing watcher or an unverifiable
-    // host is logged once here (a stock GNOME session has no
-    // StatusNotifierWatcher, so the icon can never appear): the
-    // close-to-tray preference still minimizes to the taskbar, but the
-    // user is told why there is no tray icon. Other platforms keep the
-    // old silent failure. Tests go through `boot_from` directly and
-    // never create a real tray.
+    // the window opens. The init outcome is logged once here on every
+    // OS: a missing watcher (Linux: a stock GNOME session has no
+    // StatusNotifierWatcher, so the icon can never appear) or an
+    // unverifiable/failed host (everywhere) would otherwise fail
+    // silently while the close-to-tray preference minimizes to the
+    // taskbar — the user is told why there is no tray icon. The
+    // `NoWatcher` arm's wording is Linux-specific by construction
+    // (only the Linux backend produces it); the indeterminate arms
+    // are the generic every-OS failure lines. Tests go through
+    // `boot_from` directly and never create a real tray.
     let tray_model = tray::tray_menu_model(&studio);
     let tray_vm_status = tray::vm_tray_status(&studio);
     let tray_tooltip = tray::tray_tooltip(&studio, tray_vm_status);
@@ -384,7 +402,6 @@ pub(crate) fn boot_with_flags(flags: GuiFlags) -> (Studio, Task<Message>) {
     if studio.tray.available {
         studio.tray.menu_signature = tray::tray_render_signature(&tray_model, tray_vm_status);
     }
-    #[cfg(target_os = "linux")]
     match tray_status {
         tray::TrayInit::NoWatcher => {
             studio.tray.tray_watcher_absent_logged = true;

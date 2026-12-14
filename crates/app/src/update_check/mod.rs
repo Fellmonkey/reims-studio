@@ -133,6 +133,8 @@ mod tests {
         compare_versions, ema_speed_bps, is_dismissed, is_newer, parse_checksum,
         parse_latest_release, parse_version, ring_fraction, ring_percent, should_check,
     };
+    use reims_core::prelude::HostOs;
+
     use super::{
         BOOT_CHECK_DELAY, CHECK_INTERVAL, UpdateCandidate, UpdateState, cache_update_dir,
         download_update,
@@ -224,21 +226,25 @@ mod tests {
     #[test]
     fn asset_selection_picks_the_published_names_per_os() {
         assert_eq!(
-            asset_name_for_os("windows"),
+            asset_name_for_os(HostOs::Windows),
             Some("reims-studio-windows-x64.exe")
         );
         assert_eq!(
-            asset_name_for_os("linux"),
+            asset_name_for_os(HostOs::Linux),
             Some("reims-studio-linux-x64.tar.gz")
         );
-        assert_eq!(asset_name_for_os("macos"), None);
         // One merged SHA256SUMS for every platform; each OS selects its own
         // line from it by asset name (see parse_checksum tests).
-        assert_eq!(checksum_name_for_os("windows"), Some("SHA256SUMS"));
-        assert_eq!(checksum_name_for_os("linux"), Some("SHA256SUMS"));
-        assert_eq!(checksum_name_for_os("macos"), None);
+        assert_eq!(checksum_name_for_os(HostOs::Windows), "SHA256SUMS");
+        assert_eq!(checksum_name_for_os(HostOs::Linux), "SHA256SUMS");
+        // An OS name with no HostOs spelling stays quiet at the
+        // string boundary (`parse_latest_release` converts it).
+        assert!(
+            parse_latest_release(&release("v0.2.0").to_string(), "macos", "0.1.1")
+                .is_ok_and(|found| found.is_none())
+        );
 
-        let windows = candidate_from_release(&release("v0.2.0"), "windows", "0.1.1")
+        let windows = candidate_from_release(&release("v0.2.0"), HostOs::Windows, "0.1.1")
             .expect("windows candidate");
         assert_eq!(windows.version, "0.2.0");
         assert_eq!(windows.asset_name, "reims-studio-windows-x64.exe");
@@ -248,8 +254,8 @@ mod tests {
             Some("https://example.invalid/SHA256SUMS")
         );
 
-        let linux =
-            candidate_from_release(&release("v0.2.0"), "linux", "0.1.1").expect("linux candidate");
+        let linux = candidate_from_release(&release("v0.2.0"), HostOs::Linux, "0.1.1")
+            .expect("linux candidate");
         assert_eq!(linux.asset_name, "reims-studio-linux-x64.tar.gz");
         assert_eq!(linux.asset_size, 43);
         assert_eq!(
@@ -257,10 +263,9 @@ mod tests {
             Some("https://example.invalid/SHA256SUMS")
         );
 
-        assert!(candidate_from_release(&release("v0.2.0"), "macos", "0.1.1").is_none());
-        assert!(candidate_from_release(&release("v0.1.1"), "windows", "0.1.1").is_none());
-        assert!(candidate_from_release(&release("v0.1.0"), "windows", "0.1.1").is_none());
-        assert!(candidate_from_release(&release("nightly"), "windows", "0.1.1").is_none());
+        assert!(candidate_from_release(&release("v0.1.1"), HostOs::Windows, "0.1.1").is_none());
+        assert!(candidate_from_release(&release("v0.1.0"), HostOs::Windows, "0.1.1").is_none());
+        assert!(candidate_from_release(&release("nightly"), HostOs::Windows, "0.1.1").is_none());
     }
 
     #[test]
@@ -270,7 +275,7 @@ mod tests {
             .as_array_mut()
             .expect("assets")
             .retain(|asset| asset["name"] != "reims-studio-windows-x64.exe");
-        assert!(candidate_from_release(&no_asset, "windows", "0.1.1").is_none());
+        assert!(candidate_from_release(&no_asset, HostOs::Windows, "0.1.1").is_none());
 
         // Missing checksums still produce a candidate; the download fails
         // fast instead of streaming an unverifiable binary.
@@ -279,7 +284,7 @@ mod tests {
             .as_array_mut()
             .expect("assets")
             .retain(|asset| asset["name"] != "SHA256SUMS");
-        let candidate = candidate_from_release(&no_sums, "windows", "0.1.1")
+        let candidate = candidate_from_release(&no_sums, HostOs::Windows, "0.1.1")
             .expect("candidate without checksums");
         assert_eq!(candidate.checksum_url, None);
 
@@ -287,7 +292,7 @@ mod tests {
             "tag_name": "v0.2.0",
             "assets": [{"name": "reims-studio-windows-x64.exe", "size": 1}]
         });
-        assert!(candidate_from_release(&no_url, "windows", "0.1.1").is_none());
+        assert!(candidate_from_release(&no_url, HostOs::Windows, "0.1.1").is_none());
     }
 
     #[test]

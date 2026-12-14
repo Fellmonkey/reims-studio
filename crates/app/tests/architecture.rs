@@ -357,6 +357,13 @@ fn win32_bindings_stay_in_the_platform_layer() {
         "crates/app/src/console.rs",
         "crates/app/src/pipe_proto.rs",
         "crates/app/src/pipe_server.rs",
+        // Test-only: bridge/tests.rs, split out of bridge/mod.rs by
+        // I5. Its locked-drop-file fixture opens the source with an
+        // exclusive CreateFileW share-mode-0 lock (and CloseHandle)
+        // inside a #[cfg(windows)] #[test]; as a separate file it is
+        // outside the inline #[cfg(test)] stripping (the same
+        // convention as the flow_tests/engine.rs entries below).
+        "crates/app/src/bridge/tests.rs",
     ];
     for path in &files {
         let rel = relative(&root, path);
@@ -391,7 +398,29 @@ fn process_spawning_stays_in_known_modules() {
         // cannot see the gate — hence this explicit entry (the same
         // convention the pre-split flow_tests.rs entry used).
         "crates/app/src/flow_tests/engine.rs",
-        "crates/app/src/disk.rs",
+        // disk/compact.rs owns create_overlay's `qemu-img create` spawn
+        // and disk/resize.rs owns resize_disk's `qemu-img resize` spawn,
+        // both moved verbatim from disk.rs in the disk split.
+        // disk/import.rs spawns only through qimg::convert_checked, so
+        // it needs no entry of its own.
+        "crates/app/src/disk/compact.rs",
+        "crates/app/src/disk/resize.rs",
+        // Test-only: cli_cmd/create/tests.rs, split out of create.rs
+        // in the create split. Its import-coverage test spawns the
+        // resolved reims-ctl shim (which no .exe name can shadow on
+        // Windows) to drive the register seam; as a separate file it
+        // is outside `offenders`' inline #[cfg(test)] stripping.
+        "crates/app/src/cli_cmd/create/tests.rs",
+        // Test-only: bridge/tests.rs, split out of bridge/mod.rs by
+        // I5. Its FIFO fixture spawns `mkfifo` on Unix; as a separate
+        // file it is outside `offenders`' inline stripping.
+        "crates/app/src/bridge/tests.rs",
+        // Test-only: cpu/tests.rs, split out of platform cpu.rs by
+        // I3. Its unix-only test builds a real ExitStatus by running
+        // `sh -c "exit 3"` (the only way to obtain one) to pin the
+        // taskset-exited wording; as a separate file it is outside
+        // the inline stripping.
+        "crates/platform/src/cpu/tests.rs",
         "crates/app/src/gpu_probe.rs",
         "crates/app/src/host_facts/mod.rs",
         "crates/app/src/host_setup.rs",
@@ -947,6 +976,131 @@ fn source_files_stay_reviewable() {
     assert!(
         bad.is_empty(),
         "source files over {MAX_LINES} lines (split the module):\n{}",
+        bad.join("\n")
+    );
+}
+
+/// `(production lines, total lines)` for one source text: production is
+/// what remains after [`strip_cfg_test_regions`] removes every inline
+/// `#[cfg(test)]` region, and the inline-test share is the difference.
+/// A test-only sibling file (`mod tests` in its own file behind
+/// `#[cfg(test)]` in the parent) has no inline region to strip, so its
+/// whole body counts as production here — such files are allowlisted
+/// explicitly below, with that reason, like the test-only spawn/print
+/// entries above.
+fn prod_and_total_lines(text: &str) -> (usize, usize) {
+    let total = text.lines().count();
+    let prod = strip_cfg_test_regions(text).lines().count();
+    (prod, total)
+}
+
+#[test]
+fn production_lines_stay_reviewable() {
+    let root = workspace_root();
+    const MAX_PROD_LINES: usize = 1000;
+    // Files already over the budget when this ratchet landed (measured
+    // by stripping inline #[cfg(test)] regions; prod counts at landing
+    // in braces). Each entry is a debt to split, not headroom to grow
+    // into: shrink an entry's file below the budget and delete the
+    // entry in the same change.
+    const ALLOWLIST: &[&str] = &[
+        // App production debt. create/input/disk left this list in the
+        // same change that added the ratchet (their splits landed
+        // first); ctl.rs stays because plan_registration + register
+        // are kept together by design, env/network already extracted.
+        "crates/app/src/ui/screens/settings.rs", // {1841}
+        "crates/app/src/actions/ctl.rs",         // {1359}
+        "crates/app/src/diagnose.rs",            // {1289}
+        "crates/app/src/actions/update/form.rs", // {1328}
+        "crates/app/src/tray.rs",                // {1289}
+        "crates/app/src/boot.rs",                // {1239}
+        "crates/app/src/suspend/migrate.rs",     // {1234}
+        "crates/app/src/ui/screens/setup/configure.rs", // {1230}
+        "crates/app/src/actions/update/bridge.rs", // {1131}
+        "crates/app/src/actions/update/tick.rs", // {1121}
+        "crates/app/src/actions/update/shell.rs", // {1027}
+        "crates/app/src/actions/update/vms.rs",  // {1026}
+        "crates/app/src/autoinstall/runner.rs",  // {1007}
+        // Non-app production debt (core/platform/guest crates).
+        "crates/core/src/contracts/vm.rs",       // {2199}
+        "crates/guest-agent/src/agent/share.rs", // {1959}
+        "crates/guest-agent/src/bridge.rs",      // {1648}
+        "crates/platform/src/preflight.rs",      // {1364}
+        "crates/packetbridge/src/lib.rs",        // {1312}
+        "crates/guest-bridge/src/dav.rs",        // {1244}
+        "crates/platform/src/clipboard.rs",      // {1272}
+        "crates/guest-bridge/src/lib.rs",        // {1048}
+        "crates/guest-agent/src/agent/mod.rs",   // {1036}
+        "crates/guest-bridge/src/server/clipboard_http.rs", // {1016}
+        // Test-only sibling files: behind #[cfg(test)] in the parent,
+        // so stripping cannot see their test regions and the whole
+        // file counts as production (the flow_tests/engine.rs spawn
+        // precedent). Their size is bounded by the 2800-line backstop.
+        "crates/app/src/actions/update/tests.rs", // {2184}
+        "crates/app/src/actions/ctl/tests.rs",    // {2061}
+        "crates/app/src/mcp/tests.rs",            // {1948}
+        "crates/app/src/cli_cmd/tests.rs",        // {1477}
+        "crates/app/src/flow_tests/setup.rs",     // {1368}
+        "crates/app/src/http/tests.rs",           // {1328}
+        "crates/core/src/contracts/vm/tests.rs",  // {1242}
+        "crates/app/src/bridge/tests.rs",         // {1178}
+        "crates/app/src/vm/tests.rs",             // {1060}
+        "crates/platform/src/preflight/tests.rs", // {1009}
+        "crates/app/src/suspend/tests.rs",        // {1002}
+    ];
+    let mut bad = Vec::new();
+    for path in src_files(&root) {
+        let rel = relative(&root, &path);
+        if ALLOWLIST.contains(&rel.as_str()) {
+            continue;
+        }
+        let (prod, _total) = prod_and_total_lines(&read(&path));
+        if prod > MAX_PROD_LINES {
+            bad.push(format!("{rel} ({prod} prod lines)"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "source files over {MAX_PROD_LINES} production lines (split the module \
+         or allowlist the debt here):\n{}",
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn inline_test_lines_stay_reviewable() {
+    let root = workspace_root();
+    const MAX_INLINE_TEST_LINES: usize = 600;
+    // Files whose inline #[cfg(test)] share (total minus production)
+    // already exceeds the budget when this ratchet landed (counts in
+    // braces; see production_lines_stay_reviewable). cli_cmd/http/
+    // bridge/suspend/diagnostics/create/input and the platform
+    // preflight/clipboard/monitors/adapter files left this list as
+    // their tests moved to sibling tests.rs files; disk keeps its
+    // tests inline in the facade until a later extraction wave.
+    const ALLOWLIST: &[&str] = &[
+        "crates/app/src/disk/mod.rs",           // {929}
+        "crates/app/src/catalog.rs",            // {905}
+        "crates/app/src/tray.rs",               // {842}
+        "crates/app/src/vm_clone.rs",           // {753}
+        "crates/app/src/autoinstall/runner.rs", // {662}
+    ];
+    let mut bad = Vec::new();
+    for path in src_files(&root) {
+        let rel = relative(&root, &path);
+        if ALLOWLIST.contains(&rel.as_str()) {
+            continue;
+        }
+        let (prod, total) = prod_and_total_lines(&read(&path));
+        let inline_test = total - prod;
+        if inline_test > MAX_INLINE_TEST_LINES {
+            bad.push(format!("{rel} ({inline_test} inline-test lines)"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "source files over {MAX_INLINE_TEST_LINES} inline-test lines (move tests \
+         to a sibling tests.rs or allowlist the debt here):\n{}",
         bad.join("\n")
     );
 }

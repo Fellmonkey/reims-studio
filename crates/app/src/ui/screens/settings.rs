@@ -170,21 +170,30 @@ fn shell_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 Message::SetHideToTray,
                 "appearance-tray-note",
             ),
-            // Linux without a tray host: there is no icon to hide to,
-            // so closing minimizes to the taskbar instead — say so
-            // instead of leaving the setting looking broken.
-            format::maybe(
-                (cfg!(target_os = "linux") && !studio.tray.available)
-                    .then(|| t::muted(theme, tr.tr("act-settings-tray-unavailable-hint"))),
-            ),
+            // Without a tray icon (any OS): there is nothing to hide
+            // to, so closing minimizes to the taskbar instead — say
+            // so instead of leaving the setting looking broken. The
+            // Linux wording names the StatusNotifier host that
+            // provides the icon there; other systems get the generic
+            // sentence.
+            format::maybe((!studio.tray.available).then(|| {
+                t::muted(
+                    theme,
+                    tr.tr(if cfg!(target_os = "linux") {
+                        "act-settings-tray-unavailable-hint"
+                    } else {
+                        "act-settings-tray-unavailable-hint-generic"
+                    }),
+                )
+            })),
             t::divider(),
-            toggle_row(
+            toggle_row_with_note(
                 studio,
                 theme,
                 "cfg-autostart-app",
                 studio.tray.autostart_app,
                 Message::SetAutostartApp,
-                "cfg-autostart-app-note",
+                autostart_app_note(studio),
             ),
             t::divider(),
             toggle_row(
@@ -295,11 +304,24 @@ fn host_drop_note(studio: &Studio) -> String {
     note
 }
 
+/// Whether the platform IME bridge hook can run at all: the
+/// platform capability const, shared with the bridge gate in
+/// `bridge::ime` so toggle, note, and gate can never disagree.
+fn ime_bridge_supported() -> bool {
+    reims_platform::IME_BRIDGE_SUPPORTED
+}
+
+/// Whether the platform fullscreen hotkey service can run at all:
+/// the platform capability const, like [`ime_bridge_supported`].
+fn fullscreen_hotkey_supported() -> bool {
+    reims_platform::FULLSCREEN_HOTKEY_SUPPORTED
+}
+
 /// The IME-bridge row's note: the plain explanation plus, off
 /// Windows, the Windows-only sentence where the switch is disabled.
 fn ime_bridge_note(studio: &Studio) -> String {
     let mut note = studio.locale.tr("cfg-display-ime-bridge-note");
-    if !cfg!(windows) {
+    if !ime_bridge_supported() {
         note.push(' ');
         note.push_str(&studio.locale.tr("cfg-display-ime-bridge-windows-only"));
     }
@@ -327,9 +349,23 @@ fn disk_cache_windows_warning(supported: bool, is_windows: bool) -> bool {
 /// disabled (the IME row's pattern).
 fn fullscreen_hotkey_note(studio: &Studio) -> String {
     let mut note = studio.locale.tr("cfg-fullscreen-hotkey-note");
-    if !cfg!(windows) {
+    if !fullscreen_hotkey_supported() {
         note.push(' ');
         note.push_str(&studio.locale.tr("cfg-fullscreen-hotkey-windows-only"));
+    }
+    note
+}
+
+/// The autostart row's note: the plain explanation plus, when no
+/// tray icon is available or the platform cannot true-hide the
+/// window, the sentence that the window then stays visible instead
+/// of hiding in the tray (the `--background` promise is conditional
+/// on both, like the IME row's Windows-only sentence).
+fn autostart_app_note(studio: &Studio) -> String {
+    let mut note = studio.locale.tr("cfg-autostart-app-note");
+    if !studio.tray.available || !reims_platform::main_window_hide_supported() {
+        note.push(' ');
+        note.push_str(&studio.locale.tr("cfg-autostart-app-note-no-tray"));
     }
     note
 }
@@ -1065,6 +1101,29 @@ fn ports<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     )
 }
 
+/// The fullscreen-hotkey chord field: [`field`]'s labelled-row layout
+/// with the input's enabled state wired through `on_input_maybe`, so
+/// the chord text is editable exactly where the hotkey toggle above
+/// it is (`enabled` is the same predicate). `widgets::field` takes a
+/// plain handler and cannot express the disabled state.
+fn hotkey_chord_field<'a>(studio: &'a Studio, enabled: bool) -> Ui<'a> {
+    let input: Ui<'a> =
+        shadcn_iced::prelude::input("Ctrl+Shift+F", &studio.fullscreen_hotkey.chord_draft)
+            .on_input_maybe(enabled.then_some(Message::EditFullscreenHotkeyChord))
+            .width(Length::Fill)
+            .into();
+    let label_text = studio.locale.tr("cfg-fullscreen-hotkey");
+    if studio.locale.rtl() {
+        let label: Ui<'a> = text(label_text).size(13.0).width(Length::Fill)._boxed();
+        return column![label, input].spacing(tokens::GAP_XS)._boxed();
+    }
+    let label: Ui<'a> = text(label_text)
+        .size(13.0)
+        .width(Length::Fixed(tokens::LABEL_W))
+        ._boxed();
+    row![label, input].spacing(tokens::GAP_SM)._boxed()
+}
+
 /// Guest display: aspect lock, auto-resolution (with its optional
 /// target display), borderless window, plus the editor for the
 /// additional shared folders in `vm.toml` ([`vm_editors`]). The
@@ -1133,13 +1192,18 @@ pub(crate) fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .spacing(tokens::GAP_XS)
             ._boxed(),
             t::divider(),
-            toggle_row(
+            // Borderless drives the guest window directly, so it
+            // stays visible-but-disabled on a native Wayland session
+            // (no guest window to address there), like the tray
+            // Fullscreen item and the dashboard button.
+            toggle_row_with_note_enabled(
                 studio,
                 theme,
                 "cfg-display-borderless",
                 studio.form.borderless,
+                crate::tray::fullscreen_guest_window_supported(),
                 Message::ToggleBorderless,
-                "cfg-display-borderless-note",
+                tr.tr("cfg-display-borderless-note"),
             ),
             t::divider(),
             toggle_row_with_note_enabled(
@@ -1157,7 +1221,7 @@ pub(crate) fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 theme,
                 "cfg-display-ime-bridge",
                 studio.form.ime_bridge,
-                cfg!(windows),
+                ime_bridge_supported(),
                 Message::ToggleImeBridge,
                 ime_bridge_note(studio),
             ),
@@ -1168,17 +1232,16 @@ pub(crate) fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     theme,
                     "cfg-fullscreen-hotkey",
                     studio.fullscreen_hotkey.enabled,
-                    cfg!(windows),
+                    fullscreen_hotkey_supported(),
                     Message::SetFullscreenHotkeyEnabled,
                     fullscreen_hotkey_note(studio),
                 ),
-                field(
-                    studio.locale.rtl(),
-                    tr.tr("cfg-fullscreen-hotkey"),
-                    &studio.fullscreen_hotkey.chord_draft,
-                    "Ctrl+Shift+F",
-                    Message::EditFullscreenHotkeyChord,
-                ),
+                // The chord field follows the toggle's own enabled
+                // predicate: where the hotkey service cannot run,
+                // the chord text is not editable either (a portable
+                // folder carried over from Windows kept it looking
+                // editable on Linux while the switch was dead).
+                hotkey_chord_field(studio, fullscreen_hotkey_supported()),
                 format::maybe(
                     studio
                         .fullscreen_hotkey

@@ -78,7 +78,7 @@ pub(crate) struct Actions {
 /// window to fullscreen, so the button stays disabled there;
 /// XWayland and every non-Linux session keep it.
 fn fullscreen_session_supported(wayland_display: bool, x11_display: bool) -> bool {
-    !(wayland_display && !x11_display)
+    !wayland_display || x11_display
 }
 
 /// Computes the enabled dashboard actions from the cached state.
@@ -116,9 +116,11 @@ pub(crate) fn actions(studio: &Studio) -> Actions {
         restart: studio.vm.launched && !busy,
         fullscreen: studio.vm.launched
             && (!cfg!(target_os = "linux")
+                // Empty display variables count as unset — the one
+                // platform session spelling (guest_window_session_is_wayland).
                 || fullscreen_session_supported(
-                    std::env::var_os("WAYLAND_DISPLAY").is_some(),
-                    std::env::var_os("DISPLAY").is_some(),
+                    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()),
+                    std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()),
                 )),
         force_stop: studio.vm.launched,
         delete: !studio.vm.launched && !busy,

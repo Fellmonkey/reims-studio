@@ -1,0 +1,370 @@
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicU64;
+
+use crate::error::{AppError, AppResult};
+use crate::output;
+use crate::qimg::{Qcow2CreateOptions, Qcow2Info, ensure_tools};
+
+use super::import::is_raw_device_path;
+
+/// Safety headroom required on top of the compacted copy, in bytes.
+pub(super) const SAFETY_MARGIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Result of a successful compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompactResult {
+    /// Host bytes before compaction.
+    pub before_bytes: u64,
+    /// Host bytes after compaction.
+    pub after_bytes: u64,
+    /// Bytes returned to the host volume.
+    pub reclaimed_bytes: u64,
+    /// Whether the rewritten image carries extended L2 entries (the
+    /// resolved creation options, so a source image that already had
+    /// them reports true even when the caller did not ask for them).
+    pub extended_l2_enabled: bool,
+}
+
+/// Builds `qemu-img convert -p -f qcow2 -O qcow2` arguments preserving the
+/// explicit qcow2 creation options of the source image.
+pub(crate) fn build_compact_args(
+    src: &Path,
+    dst: &Path,
+    options: &Qcow2CreateOptions,
+) -> Vec<String> {
+    let mut arguments: Vec<String> = ["convert", "-p", "-f", "qcow2", "-O", "qcow2"]
+        .iter()
+        .map(|part| (*part).to_owned())
+        .collect();
+    let option_string = options.option_string();
+    if !option_string.is_empty() {
+        arguments.push("-o".to_owned());
+        arguments.push(option_string);
+    }
+    arguments.push(src.to_string_lossy().into_owned());
+    arguments.push(dst.to_string_lossy().into_owned());
+    arguments
+}
+
+/// Builds the `qemu-img create` arguments for a CoW overlay at `dst` whose
+/// backing image is `backing`: `create -f qcow2 -b <backing> -F qcow2
+/// [-o <options>] <dst>`.
+///
+/// Paths go in as native `OsString`s, never lossy-decoded, so a backing or
+/// destination path with non-UTF-8 characters reaches the tool
+/// byte-for-byte (the same rule as `build_import_args`).
+pub(crate) fn build_overlay_args(
+    backing: &Path,
+    dst: &Path,
+    options: &Qcow2CreateOptions,
+) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = ["create", "-f", "qcow2", "-b"]
+        .iter()
+        .map(|part| OsString::from(*part))
+        .collect();
+    arguments.push(backing.as_os_str().to_os_string());
+    arguments.push(OsString::from("-F"));
+    arguments.push(OsString::from("qcow2"));
+    let option_string = options.option_string();
+    if !option_string.is_empty() {
+        arguments.push(OsString::from("-o"));
+        arguments.push(OsString::from(option_string));
+    }
+    arguments.push(dst.as_os_str().to_os_string());
+    arguments
+}
+
+/// Refuses images that cannot be the backing image of a clone overlay.
+///
+/// # Errors
+///
+/// Returns the refusal reason: the image is not qcow2, or it reports a zero
+/// virtual size (an overlay would inherit that empty size).
+pub(crate) fn ensure_cloneable(info: &Qcow2Info) -> Result<(), String> {
+    if info.format != "qcow2" {
+        let format = if info.format.is_empty() {
+            "unknown"
+        } else {
+            info.format.as_str()
+        };
+        return Err(format!(
+            "only qcow2 disks can be cloned (this disk is {format})"
+        ));
+    }
+    if info.virtual_bytes == 0 {
+        return Err(String::from(
+            "only qcow2 disks with a nonzero size can be cloned (this disk reports zero size)",
+        ));
+    }
+    Ok(())
+}
+
+/// The portable root above a VM disk path (`<root>/vms/<name>/disk.qcow2`):
+/// the disk's parent is the VM folder, its parent the `vms` folder, and its
+/// parent the root. `None` when the path is too shallow to name a root.
+pub(crate) fn root_from_disk_path(disk: &Path) -> Option<PathBuf> {
+    disk.parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .filter(|root| !root.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// Creates a verified CoW overlay at `dst` backed by `backing`.
+///
+/// A destination that already exists is refused before the tool runs:
+/// `qemu-img create` silently overwrites an existing image (spike-probed on
+/// the bundled build), which would destroy the file there. A failed create
+/// removes the partial destination, and the new image is verified with
+/// `qemu-img info` (qcow2, backing resolves to `backing`, virtual size equal
+/// to the backing image's); a mismatch also removes it.
+///
+/// # Errors
+///
+/// Returns the refusal (existing destination, missing tool/backing,
+/// uncloneable backing) or the `qemu-img` create/verify failure.
+pub(crate) fn create_overlay(
+    img: &Path,
+    backing: &Path,
+    dst: &Path,
+    locale: crate::i18n::Locale,
+) -> AppResult<Qcow2Info> {
+    let tr = crate::i18n::Translator::new(locale);
+    if dst.exists() {
+        return Err(AppError::Invalid(format!(
+            "overlay destination {} already exists; refusing to overwrite it",
+            dst.display()
+        )));
+    }
+    if !img.is_file() {
+        return Err(AppError::Invalid(tr.format("img-no-binary")));
+    }
+    // A relative backing spelling resolves against the overlay's own folder,
+    // exactly as qemu-img resolves it when the overlay is opened later.
+    let backing_abs = if backing.is_absolute() {
+        backing.to_path_buf()
+    } else {
+        match dst.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(backing),
+            _ => backing.to_path_buf(),
+        }
+    };
+    if !backing_abs.is_file() {
+        return Err(AppError::Invalid(format!(
+            "backing disk {} does not exist",
+            backing_abs.display()
+        )));
+    }
+    let base = crate::qimg::info(img, &backing_abs, &tr)?;
+    ensure_cloneable(&base).map_err(AppError::Invalid)?;
+
+    let mut command = Command::new(img);
+    output::no_console_window(&mut command);
+    let output = command
+        .args(build_overlay_args(backing, dst, &base.options))
+        .output()
+        .map_err(|error| tr.task_error("disk-img-run", error.to_string()))?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(dst);
+        let combined_text = output::combined(&output);
+        let detail = output::detail_text(&combined_text, &output.status);
+        return Err(AppError::Task(format!(
+            "qemu-img create overlay failed: {detail}"
+        )));
+    }
+
+    let verified = match crate::qimg::info(img, dst, &tr) {
+        Ok(info) => info,
+        Err(error) => {
+            let _ = std::fs::remove_file(dst);
+            return Err(error);
+        }
+    };
+    let backing_matches = verified.backing_file.as_deref().is_some_and(|recorded| {
+        let recorded_path = crate::vm_clone::resolve_backing(dst, recorded);
+        crate::vm_clone::normalize_path_for_compare(&recorded_path)
+            == crate::vm_clone::normalize_path_for_compare(&backing_abs)
+    });
+    if verified.format != "qcow2"
+        || !backing_matches
+        || verified.virtual_bytes != base.virtual_bytes
+    {
+        let _ = std::fs::remove_file(dst);
+        return Err(AppError::Task(format!(
+            "overlay verification failed for {} (format {}, virtual {} bytes, backing {:?}; \
+             expected qcow2 backed by {} with virtual {} bytes)",
+            dst.display(),
+            verified.format,
+            verified.virtual_bytes,
+            verified.backing_file,
+            backing_abs.display(),
+            base.virtual_bytes,
+        )));
+    }
+    Ok(verified)
+}
+
+pub(super) fn gib_tenths(bytes: u64) -> String {
+    // Integer tenths of a GiB: avoids float formatting just for a message.
+    let tenths = bytes.saturating_mul(10) / (1024 * 1024 * 1024);
+    format!("{}.{} GiB", tenths / 10, tenths % 10)
+}
+
+/// Refuses images that compaction would damage or cannot rewrite safely.
+///
+/// # Errors
+///
+/// Returns the reason the image must not be compacted: not qcow2, a linked
+/// overlay, internal snapshots present, or too little free volume space.
+pub(crate) fn ensure_compactable(
+    info: &Qcow2Info,
+    free_bytes: Option<u64>,
+    tr: &crate::i18n::Translator,
+) -> Result<(), String> {
+    let arg = |key: &str, name: &str, value: String| {
+        tr.format_args(
+            key,
+            Some(&crate::i18n::make_args([(
+                name,
+                crate::i18n::owned_arg(value),
+            )])),
+        )
+    };
+    if info.format != "qcow2" {
+        let format = if info.format.is_empty() {
+            tr.format("disk-unknown-format")
+        } else {
+            info.format.clone()
+        };
+        return Err(arg("disk-only-qcow2", "format", format));
+    }
+    if info.backing_file.is_some() {
+        return Err(tr.format("disk-overlay"));
+    }
+    if !info.snapshots.is_empty() {
+        return Err(tr.format_count(
+            "disk-snapshots-first",
+            u64::try_from(info.snapshots.len()).unwrap_or(u64::MAX),
+        ));
+    }
+    if let Some(free) = free_bytes {
+        let need = info.actual_bytes.saturating_add(SAFETY_MARGIN_BYTES);
+        if free < need {
+            return Err(tr.format_args(
+                "disk-space",
+                Some(&crate::i18n::make_args([
+                    ("need", crate::i18n::owned_arg(gib_tenths(need))),
+                    ("free", crate::i18n::owned_arg(gib_tenths(free))),
+                ])),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites `disk` without its freed clusters, preserving the source
+/// image's creation options exactly (no extended-L2 override; the clone
+/// and Machines-page callers compact through this entry).
+///
+/// # Errors
+///
+/// See [`compact_disk_with_l2`].
+pub(crate) fn compact_disk(
+    img: &Path,
+    disk: &Path,
+    progress: &AtomicU64,
+    locale: crate::i18n::Locale,
+) -> AppResult<CompactResult> {
+    compact_disk_with_l2(img, disk, progress, false, locale)
+}
+
+/// Rewrites `disk` without its freed clusters and steps the original aside
+/// only after the new image passes `qemu-img check`.
+///
+/// With `enable_extended_l2` the rewritten image's creation options
+/// resolve through [`crate::qimg::resolve_extended_l2`] over the source
+/// options (a v2 source is upgraded to compat 1.1 so the choice is not
+/// silently dropped); without it the source options pass through.
+///
+/// # Errors
+///
+/// Returns the refusal reason, or the `qemu-img` failure. A failed swap rolls
+/// the backup rename back, so the original disk is never left missing.
+pub(crate) fn compact_disk_with_l2(
+    img: &Path,
+    disk: &Path,
+    progress: &AtomicU64,
+    enable_extended_l2: bool,
+    locale: crate::i18n::Locale,
+) -> AppResult<CompactResult> {
+    let tr = crate::i18n::Translator::new(locale);
+    // A raw host device has no image clusters to reclaim.
+    if is_raw_device_path(disk) {
+        return Err(AppError::Invalid(tr.format("disk-raw-unsupported")));
+    }
+    ensure_tools(img, disk, &tr)?;
+    let before = crate::qimg::info(img, disk, &tr)?;
+    let free = reims_platform::free_bytes_at(
+        disk.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(disk),
+    );
+    ensure_compactable(&before, free, &tr).map_err(AppError::Invalid)?;
+    // Compaction rewrites the image in place; a disk that clone overlays
+    // still back must stay byte-identical for them.
+    if let Some(root) = root_from_disk_path(disk) {
+        crate::vm_clone::ensure_not_backing_parent(&root, disk, img).map_err(AppError::Invalid)?;
+    }
+
+    let tmp = crate::fsutil::sibling_path(disk, "compact.tmp");
+    let bak = crate::fsutil::sibling_path(disk, "compact.bak");
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&bak);
+
+    let options = crate::qimg::resolve_extended_l2(&before.options, enable_extended_l2);
+    crate::qimg::convert_checked(
+        img,
+        &build_compact_args(disk, &tmp, &options),
+        &tmp,
+        progress,
+        None,
+        &tr,
+        "disk-convert-failed",
+        "disk-check-failed",
+        None,
+    )?;
+
+    std::fs::rename(disk, &bak).map_err(|error| tr.task_error("disk-aside", error.to_string()))?;
+    if let Err(error) = std::fs::rename(&tmp, disk) {
+        // Roll the original back so the VM is never left without its disk.
+        // A failed rollback must not be swallowed: the original is then only
+        // at the `.compact.bak` path, so surface both failures (and that
+        // path) in the returned error instead of silently discarding it.
+        if let Err(rollback_error) = std::fs::rename(&bak, disk) {
+            return Err(tr.task_error(
+                "disk-install",
+                format!(
+                    "{error}; rollback of the original disk also failed: {rollback_error} \
+                     (original disk backup kept at {})",
+                    bak.display()
+                ),
+            ));
+        }
+        return Err(tr.task_error("disk-install", error.to_string()));
+    }
+    // The backup is redundant once the new image is in place; leaving it
+    // behind would waste exactly the space compaction just reclaimed, but a
+    // failed removal must not fail a successful compaction.
+    let _ = std::fs::remove_file(&bak);
+
+    let after_bytes =
+        crate::qimg::info(img, disk, &tr).map_or(before.actual_bytes, |after| after.actual_bytes);
+    Ok(CompactResult {
+        before_bytes: before.actual_bytes,
+        after_bytes,
+        reclaimed_bytes: before.actual_bytes.saturating_sub(after_bytes),
+        extended_l2_enabled: options.extended_l2.unwrap_or(false),
+    })
+}

@@ -73,7 +73,13 @@ pub(crate) fn start_ime_hook(studio: &mut Studio) -> Result<bool, String> {
     // Only inside a live bridge session: `start_bridge` sets the
     // stop token before calling, and the settings toggle on a
     // stopped VM must not install anything (the next start will).
-    if !studio.form.ime_bridge || !cfg!(windows) || studio.bridge.stop.is_none() {
+    // The platform capability const gates the hook (the Settings
+    // toggle disables itself on the same const): off Windows the
+    // hook backend is a no-op stub that never installs.
+    if !studio.form.ime_bridge
+        || !reims_platform::IME_BRIDGE_SUPPORTED
+        || studio.bridge.stop.is_none()
+    {
         return Ok(false);
     }
     if studio.bridge.ime_hook.is_some() {

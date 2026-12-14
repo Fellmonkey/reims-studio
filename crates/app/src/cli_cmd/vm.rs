@@ -570,7 +570,7 @@ pub(super) fn vm_fullscreen_outcome(root: &Path, name: &str) -> CmdOutcome {
     // Native Wayland exposes no other clients' windows (the same rule
     // the GUI's guest-window discovery uses).
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_none() {
+    if reims_platform::guest_window_session_is_wayland_live() {
         let message = String::from(
             "fullscreen is unavailable in a native Wayland session: \
              guest-window options need X11 or XWayland",

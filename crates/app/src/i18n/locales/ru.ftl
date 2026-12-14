@@ -198,6 +198,7 @@ cfg-shell-eyebrow = Интерфейс
 cfg-shell-title = Трей и автозапуск
 cfg-autostart-app = Запускать при входе (скрыто)
 cfg-autostart-app-note = Создаёт ярлык в Автозагрузке (Windows) или запись автозапуска (Linux), запускающую Reims Studio с --background, скрыто в трее.
+cfg-autostart-app-note-no-tray = Без значка в трее или там, где недоступно настоящее скрытие, окно останется видимым вместо того, чтобы скрыться в трей.
 cfg-autostart-vm = Запускать VM при запуске приложения
 cfg-autostart-vm-note = Один раз при запуске на панели управления: запускает VM или возобновляет приостановленную.
 appearance-on = Вкл
@@ -381,6 +382,9 @@ finding-kernel-too-old = Linux { $version } слишком стар: до 7.2 ud
 finding-kernel-unparseable = Не удаётся разобрать версию ядра.
 finding-kernel-unknown = Версия ядра неизвестна.
 finding-kvm-blocker = Добавьте пользователя в группу kvm и проверьте /dev/kvm.
+finding-kvm-ignore-msrs-ok = kvm.ignore_msrs=Y: неподдерживаемые обращения к MSR игнорируются, как рекомендует USB-passthrough.
+finding-kvm-ignore-msrs-off = kvm.ignore_msrs = N: USB-passthrough может не сработать, когда ядро встретит MSR, который оно не обрабатывает. Включите параметр модуля kvm (запишите Y в /sys/module/kvm/parameters/ignore_msrs или закрепите options kvm ignore_msrs=Y), чтобы их игнорировать.
+finding-kvm-ignore-msrs-unknown = kvm.ignore_msrs не удалось прочитать, поэтому поддержка USB-passthrough не проверена.
 finding-xkbcommon-x11-ok = libxkbcommon-x11 присутствует: графический интерфейс может запуститься.
 finding-xkbcommon-x11-blocker = Отсутствует libxkbcommon-x11.so.0: графический интерфейс падает при запуске до открытия окон. Установите libxkbcommon-x11-0 (в Debian/Ubuntu: sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = Дайте доступ на чтение и запись к /dev/udmabuf для гостей с AMD.
@@ -422,7 +426,7 @@ finding-vm-suspend-opted-out = Пауза отключена переменно�
 finding-vm-suspend-forced = METAL2VULKAN_CAPTURE_REPLAY=1 принудительно включает capture-replay без проверки; драйвер, который копирует с ошибками, может исказить текстуры.
 finding-vm-suspend-gpu-unknown = GPU ещё не проверен: пригодность паузы решает практическая проверка движка при старте ВМ.
 finding-vm-memory-warning = Память ВМ «{ $ram }» — не число; советы исходят из { $default } МиБ.
-finding-clip-tool-missing-warning = Встроенный помощник буфера обмена reims-clip-tool не найден рядом с программой (и пригодный REIMS_CLIP_TOOL не задан): синхронизация буфера откатится к системным инструментам и может не работать в минимальных установках. Переустановите бандл, чтобы вернуть помощника.
+finding-clip-tool-missing-warning = Встроенный помощник буфера обмена reims-clip-tool не найден рядом с программой (и пригодный REIMS_CLIP_TOOL не задан): синхронизация буфера тогда деградирует до папки временного хранения и может не доходить до рабочего стола гостя, пока помощник не появится. Переустановите бандл, чтобы вернуть помощника.
 finding-usbdk-unverified-warning = ВМ настроена на проброс USB, но проверить, установлен ли WinUSB/UsbDk, не удалось. Если устройство не подключается, установите или обновите UsbDk (или драйвер WinUSB) и повторите.
 finding-monitors-unknown-warning = Обнаружена нативная сессия Wayland (WAYLAND_DISPLAY задан, а DISPLAY нет): перечисление мониторов — приближение по sysfs, поэтому размещение окна и выбор целевого монитора могут быть неточными.
 
@@ -639,6 +643,7 @@ net-uplink-pick = Выберите адаптер-uplink…
 net-uplink-required = Сначала выберите проводной адаптер-uplink — без него режим моста не запустится.
 net-uplink-none = Адаптеры ещё не перечислены. Запустите проверки хоста (Doctor), чтобы перечислить сетевые адаптеры этого компьютера.
 net-npcap-missing = Для режима моста нужен Npcap, чтобы захватывать кадры с физического адаптера, а он не установлен. Установите Npcap и снова запустите проверки хоста (Doctor).
+net-bridge-linux-missing = На Linux не хватает предусловий для TAP-моста: { $missing }. Установите iproute2 и загрузите модуль tun, если они названы, или примените в Doctor исправление bridge-prepare, чтобы создать мост reimsbr0. Режимы NAT и «выкл.» работают.
 net-wireless-unsupported = Wi-Fi uplink пока не поддерживается
 net-forwards-nat-only = Проброс портов работает только в режиме NAT, поэтому в этом режиме он отключён.
 net-bridge-stats = Трафик моста: отправлено { $sent } · получено { $received } · отброшено { $dropped }
@@ -845,6 +850,8 @@ fix-udmabuf-title = Загрузить udmabuf
 fix-udmabuf-detail = Память гостя достигает GPU через /dev/udmabuf; без него гость может падать на 4K.
 fix-kvm-title = Добавить этого пользователя в kvm
 fix-kvm-detail = Войдите снова после этого изменения для доступа к /dev/kvm.
+fix-kvm-ignore-msrs-title = Включить kvm.ignore_msrs
+fix-kvm-ignore-msrs-detail = kvm.ignore_msrs выключен: USB-passthrough может не сработать, когда ядро встретит MSR, который оно не обрабатывает. Исправление записывает Y в параметр модуля и закрепляет options kvm ignore_msrs=Y в modprobe.d.
 fix-vm-max-map-count-title = Поднять vm.max_map_count
 fix-vm-max-map-count-detail = Сейчас { $current }, нужно минимум { $want }: на NVIDIA GPU иначе буферы гостя копируются.
 fix-lru-gen-min-ttl-ms-title = Отключить MGLRU thrashing guard
@@ -889,7 +896,7 @@ help-virtualization-description = VT-x (Intel) или AMD-V/SVM должны б�
 help-virtualization-step-1 = Сохраните работу, затем перезагрузите ПК.
 help-virtualization-step-2 = Войдите в настройку прошивки клавишей Del, F2, F10 или Esc на первом экране загрузки.
 help-virtualization-step-3 = Найдите Advanced / CPU Configuration / Northbridge и включите Intel Virtualization Technology (VT-x) или AMD-V / SVM.
-help-virtualization-step-4 = Сохраните и выйдите. Дайте Windows загрузиться обычно.
+help-virtualization-step-4 = Сохраните и выйдите. Дайте ПК загрузиться обычно.
 help-virtualization-step-5 = Снова откройте Reims Studio и нажмите «Повторить проверку» в Doctor.
 help-virtualization-doc-1 = Microsoft: включение виртуализации
 help-virtualization-doc-2 = Intel: статья о поддержке VT-x
@@ -936,6 +943,10 @@ help-lru-gen-min-ttl-ms-title = Отключить защиту MGLRU от thras
 help-lru-gen-min-ttl-ms-description = Ненулевой min_ttl_ms позволяет ядру забирать память у QEMU даже при свободной RAM, что может убить ВМ.
 help-lru-gen-min-ttl-ms-step-1 = Нажмите «Применить исправление», чтобы выставить 0 и закрепить это через tmpfiles.
 help-lru-gen-min-ttl-ms-step-2 = Нажмите «Проверить снова» в Doctor, чтобы проверить изменение.
+help-kvm-ignore-msrs-title = Включить kvm.ignore_msrs
+help-kvm-ignore-msrs-description = При выключенном kvm.ignore_msrs ядро отклоняет обращения к MSR, которые не обрабатывает, что может сломать USB-passthrough.
+help-kvm-ignore-msrs-step-1 = Нажмите «Применить исправление», чтобы записать Y в /sys/module/kvm/parameters/ignore_msrs и закрепить options kvm ignore_msrs=Y в /etc/modprobe.d/reims-studio-kvm-ignore-msrs.conf.
+help-kvm-ignore-msrs-step-2 = Нажмите «Проверить снова» в Doctor, чтобы проверить изменение.
 help-usb-title = Настройте проброс USB на хосте
 help-usb-description = В Linux правило udev позволяет QEMU открывать USB-устройства хоста без root. В Windows установите UsbDk или привяжите устройство к драйверу WinUSB (например, через Zadig); без этого QEMU не сможет открыть устройство.
 help-usb-step-1 = В Linux нажмите «Применить исправление», чтобы записать правило udev и перезагрузить udev. В Windows установите UsbDk или привяжите устройство к WinUSB через Zadig.
@@ -1262,6 +1273,7 @@ act-tray-autostart-vm-on = VM будет запускаться при запу�
 act-tray-autostart-vm-off = VM больше не будет автоматически запускаться при запуске приложения.
 act-tray-autostart-failed = Не удалось записать запись автозапуска: { $error }
 act-settings-tray-unavailable-hint = Системный трей на этом рабочем столе не обнаружен; окно будет сворачиваться в панель задач вместо скрытия в трей (значок в трее даёт хост StatusNotifier, например плагин панели или расширение GNOME AppIndicator).
+act-settings-tray-unavailable-hint-generic = На этой системе значок в трее недоступен; окно будет сворачиваться в панель задач вместо скрытия в трей.
 act-tray-not-saved = Настройка области уведомлений не сохранена: { $error }
 act-creating-vm = Создание ВМ
 act-writing-vm = Запись { $name } и её OpenCore-образа
@@ -1310,7 +1322,7 @@ act-doctor-new-first =
         [many] { $count } новых проблем. Первая: { $cause }
        *[other] { $count } новые проблемы. Первая: { $cause }
     }
-act-no-autofix-virtualization = Включите VT-x или AMD-V в настройке прошивки ПК (BIOS/UEFI), сохраните и перезагрузитесь. Из Windows это не изменить.
+act-no-autofix-virtualization = Включите VT-x или AMD-V в настройке прошивки ПК (BIOS/UEFI), сохраните и перезагрузитесь. Из программы запуска это не изменить.
 act-no-autofix-vulkan = Установите рантайм Vulkan драйвера GPU (или инструменты Vulkan SDK для диагностики). GPU нужен для окна гостя.
 act-no-autofix-generic = У этой проблемы нет автоматического исправления; следуйте её описанию.
 act-guest-network-not-restored = сеть гостя не восстановлена: { $error }

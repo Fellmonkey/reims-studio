@@ -19,6 +19,7 @@ use reims_core::prelude::EngineRelease;
 use reims_core::prelude::KeymapPreset;
 use reims_core::prelude::NetworkMode;
 use reims_core::prelude::{SHAPE_STEP_MAX, nearest_shape, reduced_ratio, shape_step};
+use reims_platform::Level;
 
 /// Minimum guest RAM, in MiB; below this macOS refuses to feel usable.
 const MIN_RAM_MIB: u64 = 2048;
@@ -240,19 +241,92 @@ pub(crate) fn network_mode_tabs<'a>(studio: &'a Studio) -> Ui<'a> {
     )
 }
 
+/// The Linux TAP prerequisites missing on this host, named the way
+/// the platform's `bridge-linux` finding names them: iproute2 (the
+/// `ip` command), the `/dev/net/tun` device, and — when the Doctor
+/// offers the `bridge-prepare` fix (no `reimsbr0` yet) — a bridge
+/// interface. Pure over the three facts, so the callout's judgement
+/// is testable without a host.
+fn linux_bridge_missing_pieces(
+    iproute2: bool,
+    tun_device: bool,
+    bridge_fix_offered: bool,
+) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !iproute2 {
+        missing.push("iproute2 (ip command)");
+    }
+    if !tun_device {
+        missing.push("/dev/net/tun device");
+    }
+    if bridge_fix_offered {
+        missing.push("a bridge interface (the bridge-prepare fix creates reimsbr0)");
+    }
+    missing
+}
+
+/// The Linux bridge-prerequisite callout text, when Doctor has run
+/// and a prerequisite is missing: the `bridge-linux` finding's own
+/// localized sentence when that finding fired (it already names the
+/// missing pieces and the remedy), else the composed
+/// `net-bridge-linux-missing` sentence over the pieces missing right
+/// now (`linux_prerequisites` probe + the offered `bridge-prepare`
+/// fix) — the finding stays silent for a first bridge VM that no
+/// stored config uses yet, which is exactly the wizard's case. `None`
+/// off Linux, before any Doctor run, or when nothing is missing.
+fn linux_bridge_callout_text(studio: &Studio) -> Option<String> {
+    if reims_core::prelude::HostOs::current() != reims_core::prelude::HostOs::Linux
+        || studio.doctor.ran_at.is_none()
+    {
+        return None;
+    }
+    if let Some(report) = &studio.doctor.report
+        && let Some(finding) = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == "bridge-linux" && finding.level != Level::Ok)
+    {
+        return Some(crate::ui::doctor::localized_message(
+            finding,
+            &studio.locale.translator,
+        ));
+    }
+    let bridge_fix_offered = studio
+        .doctor
+        .fixes
+        .iter()
+        .any(|fix| fix.code == "bridge-prepare" && !fix.done);
+    let prerequisites = reims_packetbridge::linux_prerequisites();
+    let missing = linux_bridge_missing_pieces(
+        prerequisites.iproute2,
+        prerequisites.tun_device,
+        bridge_fix_offered,
+    );
+    if missing.is_empty() {
+        return None;
+    }
+    Some(studio.locale.tr_args(
+        "net-bridge-linux-missing",
+        &crate::i18n::make_args([("missing", crate::i18n::owned_arg(missing.join(", ")))]),
+    ))
+}
+
 /// The bridge-mode section under the mode tabs: the Npcap warning
 /// when the capture stack is missing (Windows, after a Doctor run
-/// said so), the uplink picker fed by that same run's adapter list,
-/// and the one-line explanation of what bridging does. Wireless and
-/// down adapters stay listed but disabled, with the reason in their
-/// label; a host with no enumerated adapters at all says so instead
-/// of showing an empty picker.
+/// said so), the Linux prerequisite warning under the same shape
+/// (Linux, after a Doctor run), the uplink picker fed by that same
+/// run's adapter list, and the one-line explanation of what
+/// bridging does. Wireless and down adapters stay listed but
+/// disabled, with the reason in their label; a host with no
+/// enumerated adapters at all says so instead of showing an empty
+/// picker.
 pub(crate) fn bridge_section<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     let npcap_missing = reims_core::prelude::HostOs::current()
         == reims_core::prelude::HostOs::Windows
         && studio.doctor.ran_at.is_some()
         && !studio.doctor.npcap_available;
+    let linux_missing = linux_bridge_callout_text(studio);
     let mut rows: Vec<Ui<'a>> = Vec::new();
     if npcap_missing {
         rows.push(t::callout(
@@ -261,8 +335,11 @@ pub(crate) fn bridge_section<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
             "info",
         ));
     }
+    if let Some(text) = &linux_missing {
+        rows.push(t::callout(tr.tr("net-mode-bridge"), text.clone(), "info"));
+    }
     if studio.doctor.network_adapters.is_empty() {
-        if !npcap_missing {
+        if !npcap_missing && linux_missing.is_none() {
             rows.push(t::muted(theme, tr.tr("net-uplink-none")));
         }
     } else {
@@ -1292,6 +1369,29 @@ mod tests {
             "a down adapter is disabled"
         );
         assert!(!uplink_eligible(&adapter("", false, false)));
+    }
+
+    /// The wizard's Linux bridge callout names exactly the pieces
+    /// missing: iproute2, the tun device, and the bridge the
+    /// `bridge-prepare` fix would create — nothing when all present.
+    #[test]
+    fn linux_bridge_missing_pieces_names_each_missing_prerequisite() {
+        use crate::ui::screens::setup::configure::linux_bridge_missing_pieces;
+
+        assert!(linux_bridge_missing_pieces(true, true, false).is_empty());
+        assert_eq!(
+            linux_bridge_missing_pieces(false, true, false),
+            ["iproute2 (ip command)"]
+        );
+        assert_eq!(
+            linux_bridge_missing_pieces(true, false, false),
+            ["/dev/net/tun device"]
+        );
+        assert_eq!(
+            linux_bridge_missing_pieces(true, true, true),
+            ["a bridge interface (the bridge-prepare fix creates reimsbr0)"]
+        );
+        assert_eq!(linux_bridge_missing_pieces(false, false, true).len(), 3);
     }
 
     /// Port forwards exist only behind the NAT listener: bridge and

@@ -37,7 +37,7 @@ pub(super) struct WinFacts {
 fn windows_facts_script(drive: char) -> String {
     format!(
         "$f=(Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='{drive}:'\" -ErrorAction SilentlyContinue).FileSystem; \
-         if(-not $f){{$f='NTFS'}}; \
+         if(-not $f){{$f='unknown'}}; \
          $d=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBitsPerPixel; \
          $rw=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentHorizontalResolution; \
          $rh=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentVerticalResolution; \
@@ -129,7 +129,17 @@ fn parse_windows_facts(output: &str) -> Option<WinFacts> {
     let width = parts[2].trim().parse::<u32>().ok();
     let height = parts[3].trim().parse::<u32>().ok();
     Some(WinFacts {
-        filesystem: parts[0].to_owned(),
+        // An empty field is a failed filesystem query, not NTFS: say
+        // "unknown" like the Linux probe does (`filesystem_at` miss),
+        // so Doctor never reports a supported FS it did not read.
+        filesystem: {
+            let field = parts[0].trim();
+            if field.is_empty() {
+                String::from("unknown")
+            } else {
+                field.to_owned()
+            }
+        },
         color_depth: parts[1].trim().parse().ok(),
         screen_resolution: match (width, height) {
             (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
@@ -146,8 +156,10 @@ fn parse_windows_facts(output: &str) -> Option<WinFacts> {
         hyperv_hypervisor_enabled: parts[6].trim() == "1",
         whpx,
         sound_output: Some(devices > 0),
-        // The device count says nothing about recording devices; the Doctor
-        // warns "unknown" instead of mirroring the output answer.
+        // The device count says nothing about recording devices, so
+        // recording stays unknown; `sound_check` passes a proven
+        // output with unknown recording (and still warns on a proven
+        // absence), instead of mirroring the output answer here.
         sound_input: None,
         desktop_session: parts[12].trim() == "True",
         elevated: parts[13].trim() == "True",
@@ -178,6 +190,14 @@ mod tests {
             !script.contains("$d=32"),
             "no invented depth fallback: {script}"
         );
+        assert!(
+            script.contains("$f='unknown'"),
+            "a failed filesystem query reports unknown, never an invented NTFS: {script}"
+        );
+        assert!(
+            !script.contains("$f='NTFS'"),
+            "no invented filesystem fallback: {script}"
+        );
         assert!(script.contains("CurrentVerticalResolution"), "{script}");
     }
     #[test]
@@ -204,6 +224,15 @@ mod tests {
     #[test]
     fn windows_facts_rejects_a_short_line() {
         assert!(parse_windows_facts("NTFS|32").is_none());
+    }
+
+    #[test]
+    fn windows_facts_empty_filesystem_reads_unknown_not_ntfs() {
+        let facts = parse_windows_facts(
+            "|32|1920|1080|GenuineIntel|1|1|True|True|False|Running|2|True|True|8|4",
+        )
+        .expect("fixture with an empty filesystem field");
+        assert_eq!(facts.filesystem, "unknown");
     }
 
     /// The firmware flag lies on some machines. Do not turn its false reading

@@ -197,6 +197,7 @@ cfg-shell-eyebrow = Shell
 cfg-shell-title = Zone de notification et démarrage
 cfg-autostart-app = Lancer à la connexion (masqué)
 cfg-autostart-app-note = Crée un raccourci de démarrage (Windows) ou une entrée d’auto-démarrage (Linux) lançant Reims Studio avec --background, masqué dans la zone de notification.
+cfg-autostart-app-note-no-tray = Sans icône de zone de notification, ou là où le masquage réel est indisponible, la fenêtre reste visible au lieu de se masquer dans la zone de notification.
 cfg-autostart-vm = Démarrer la VM au lancement de l’app
 cfg-autostart-vm-note = Une fois par lancement, sur le tableau de bord : démarre la VM ou la reprend si elle est suspendue.
 appearance-on = Oui
@@ -380,6 +381,9 @@ finding-kernel-too-old = Linux { $version } est trop ancien : dans les versions 
 finding-kernel-unparseable = Impossible d'interpréter la version du noyau.
 finding-kernel-unknown = Version du noyau inconnue.
 finding-kvm-blocker = Ajoutez l'utilisateur au groupe kvm et vérifiez /dev/kvm.
+finding-kvm-ignore-msrs-ok = kvm.ignore_msrs=Y : les accès MSR non pris en charge sont ignorés, comme le recommande le passthrough USB.
+finding-kvm-ignore-msrs-off = kvm.ignore_msrs vaut N : le passthrough USB peut échouer lorsque le noyau rencontre un MSR qu'il ne gère pas. Activez le paramètre du module kvm (écrivez Y dans /sys/module/kvm/parameters/ignore_msrs, ou persistez options kvm ignore_msrs=Y) pour les ignorer.
+finding-kvm-ignore-msrs-unknown = kvm.ignore_msrs n'a pas pu être lu ; la prise en charge du passthrough USB n'est pas vérifiée.
 finding-xkbcommon-x11-ok = libxkbcommon-x11 est présent : l'interface graphique peut démarrer.
 finding-xkbcommon-x11-blocker = libxkbcommon-x11.so.0 est manquant : l'interface graphique plante au démarrage avant toute fenêtre. Installez libxkbcommon-x11-0 (sur Debian/Ubuntu : sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = Donnez un accès en lecture et écriture à /dev/udmabuf pour les invités AMD.
@@ -419,7 +423,7 @@ finding-vm-suspend-opted-out = La suspension est désactivée par METAL2VULKAN_C
 finding-vm-suspend-forced = METAL2VULKAN_CAPTURE_REPLAY=1 force capture-replay sans le test ; un pilote qui copie mal peut corrompre les textures.
 finding-vm-suspend-gpu-unknown = Aucun GPU n'a encore été testé : l'exactitude de la suspension est décidée par le test empirique du moteur au démarrage de la VM.
 finding-vm-memory-warning = La mémoire de la VM « { $ram } » n'est pas un nombre ; les recommandations partent d'une valeur par défaut de { $default } Mio.
-finding-clip-tool-missing-warning = L'assistant presse-papiers reims-clip-tool intégré n'a pas été trouvé à côté du lanceur (et aucun remplacement REIMS_CLIP_TOOL utilisable n'est défini) : la synchronisation du presse-papiers retombe sur les outils système et peut ne pas fonctionner sur les installations minimales. Réinstallez le bundle pour restaurer l'assistant.
+finding-clip-tool-missing-warning = L'assistant presse-papiers reims-clip-tool intégré n'a pas été trouvé à côté du lanceur (et aucun remplacement REIMS_CLIP_TOOL utilisable n'est défini) : la synchronisation du presse-papiers bascule alors vers le dossier de transit et peut ne pas atteindre le bureau de l'invité tant que l'assistant est absent. Réinstallez le bundle pour restaurer l'assistant.
 finding-usbdk-unverified-warning = Une VM configure le passage USB, mais il n'a pas été possible de vérifier si WinUSB/UsbDk sont installés. Si un appareil ne se connecte pas, installez ou mettez à jour UsbDk (ou le pilote WinUSB) puis réessayez.
 finding-monitors-unknown-warning = Session Wayland native détectée (WAYLAND_DISPLAY est défini et DISPLAY ne l'est pas) : l'énumération des moniteurs est une approximation sysfs, la disposition des fenêtres et le choix de l'écran cible peuvent donc être imprécis.
 
@@ -632,6 +636,7 @@ net-uplink-pick = Choisir un adaptateur de liaison montante…
 net-uplink-required = Choisissez d'abord un adaptateur de liaison montante filaire — le mode pont ne peut pas démarrer sans lui.
 net-uplink-none = Aucun adaptateur répertorié pour l'instant. Lancez les vérifications de l'hôte (Doctor) pour énumérer les adaptateurs réseau de ce PC.
 net-npcap-missing = Le réseau ponté a besoin de Npcap pour capturer les trames de l'adaptateur physique, et il n'est pas installé. Installez Npcap, puis relancez les vérifications de l'hôte (Doctor).
+net-bridge-linux-missing = Il manque des prérequis pour le pont TAP sous Linux : { $missing }. Installez iproute2 et chargez le module tun s'ils sont nommés, ou appliquez le correctif bridge-prepare dans Doctor pour créer le pont reimsbr0. Les modes NAT et désactivé fonctionnent.
 net-wireless-unsupported = Liaison Wi-Fi pas encore prise en charge
 net-forwards-nat-only = Les transferts de ports ne fonctionnent qu'avec le réseau NAT : ils sont désactivés dans ce mode.
 net-bridge-stats = Trafic du pont : { $sent } envoyées · { $received } reçues · { $dropped } abandonnées
@@ -832,6 +837,8 @@ fix-udmabuf-title = Charger le module udmabuf
 fix-udmabuf-detail = La mémoire de l'invité atteint le GPU via /dev/udmabuf ; sans lui, l'invité peut échouer en résolution 4K.
 fix-kvm-title = Ajouter cet utilisateur à kvm
 fix-kvm-detail = Reconnectez-vous après ce changement pour accéder à /dev/kvm.
+fix-kvm-ignore-msrs-title = Activer kvm.ignore_msrs
+fix-kvm-ignore-msrs-detail = kvm.ignore_msrs est désactivé : le passthrough USB peut échouer lorsque le noyau rencontre un MSR qu'il ne gère pas. Le correctif écrit Y dans le paramètre du module et persiste options kvm ignore_msrs=Y dans modprobe.d.
 fix-vm-max-map-count-title = Augmenter vm.max_map_count
 fix-vm-max-map-count-detail = Valeur actuelle { $current } ; il faut au moins { $want } : sur un GPU NVIDIA, les vues de l'invité sont copiées sinon.
 fix-lru-gen-min-ttl-ms-title = Désactiver la protection MGLRU
@@ -876,7 +883,7 @@ help-virtualization-description = VT-x (Intel) ou AMD-V/SVM doivent être activ�
 help-virtualization-step-1 = Enregistrez votre travail, puis redémarrez l'ordinateur.
 help-virtualization-step-2 = Entrez dans la configuration du micrologiciel avec Suppr, F2, F10 ou Échap à l'apparition du premier écran de démarrage.
 help-virtualization-step-3 = Trouvez Advanced / CPU Configuration / Northbridge et activez Intel Virtualization Technology (VT-x) ou AMD-V / SVM.
-help-virtualization-step-4 = Enregistrez et quittez. Laissez Windows démarrer normalement.
+help-virtualization-step-4 = Enregistrez et quittez. Laissez le PC démarrer normalement.
 help-virtualization-step-5 = Rouvrez Reims Studio et appuyez sur Relancer les vérifications dans Doctor.
 help-virtualization-doc-1 = Microsoft : activer la virtualisation
 help-virtualization-doc-2 = Intel : article de support VT-x
@@ -923,6 +930,10 @@ help-lru-gen-min-ttl-ms-title = Désactiver la protection MGLRU contre le thrash
 help-lru-gen-min-ttl-ms-description = Un min_ttl_ms non nul permet au noyau de récupérer la mémoire de QEMU même quand de la RAM reste libre, ce qui peut tuer la VM.
 help-lru-gen-min-ttl-ms-step-1 = Cliquez sur Appliquer le correctif pour le mettre à 0 et le conserver via tmpfiles.
 help-lru-gen-min-ttl-ms-step-2 = Cliquez sur Relancer les vérifications dans Doctor pour vérifier le changement.
+help-kvm-ignore-msrs-title = Activer kvm.ignore_msrs
+help-kvm-ignore-msrs-description = Avec kvm.ignore_msrs désactivé, le noyau refuse les accès MSR qu'il ne gère pas, ce qui peut faire échouer le passthrough USB.
+help-kvm-ignore-msrs-step-1 = Cliquez sur Appliquer le correctif pour écrire Y dans /sys/module/kvm/parameters/ignore_msrs et persister options kvm ignore_msrs=Y dans /etc/modprobe.d/reims-studio-kvm-ignore-msrs.conf.
+help-kvm-ignore-msrs-step-2 = Cliquez sur Relancer les vérifications dans Doctor pour vérifier le changement.
 help-usb-title = Configurer le passthrough USB sur l'hôte
 help-usb-description = Sous Linux, une règle udev permet à QEMU d'ouvrir les périphériques USB de l'hôte sans root. Sous Windows, installez UsbDk ou associez le périphérique au pilote WinUSB (par exemple avec Zadig) ; sans l'un de ces éléments, QEMU ne pourra pas ouvrir le périphérique.
 help-usb-step-1 = Sous Linux, cliquez sur Appliquer le correctif pour écrire la règle udev et recharger udev. Sous Windows, installez UsbDk ou utilisez Zadig pour associer le périphérique à WinUSB.
@@ -1247,6 +1258,7 @@ act-tray-autostart-vm-on = La VM démarrera au lancement de l’app.
 act-tray-autostart-vm-off = La VM ne démarrera plus automatiquement au lancement.
 act-tray-autostart-failed = Impossible d’écrire l’entrée d’auto-démarrage : { $error }
 act-settings-tray-unavailable-hint = Aucun hôte de zone de notification détecté sur ce bureau ; la fenêtre se réduira dans la barre des tâches au lieu de se masquer dans la zone de notification (un hôte StatusNotifier, par ex. un greffon de panneau ou l’extension GNOME AppIndicator, fournit l’icône).
+act-settings-tray-unavailable-hint-generic = Aucune icône de zone de notification n'est disponible sur ce système ; la fenêtre se réduira dans la barre des tâches au lieu de se masquer dans la zone de notification.
 act-tray-not-saved = Le réglage de la zone de notification n'a pas été enregistré : { $error }
 act-creating-vm = Création de la VM
 act-writing-vm = Écriture de { $name } et de son image OpenCore
@@ -1293,7 +1305,7 @@ act-doctor-new-first =
         [one] 1 nouveau problème : { $cause }
        *[other] { $count } nouveaux problèmes. Premier : { $cause }
     }
-act-no-autofix-virtualization = Activez VT-x ou AMD-V dans la configuration du micrologiciel (BIOS/UEFI), enregistrez et redémarrez. Cela ne peut pas être modifié depuis Windows.
+act-no-autofix-virtualization = Activez VT-x ou AMD-V dans la configuration du micrologiciel (BIOS/UEFI), enregistrez et redémarrez. Cela ne peut pas être modifié depuis le lanceur.
 act-no-autofix-vulkan = Installez l'environnement d'exécution Vulkan pour le pilote de votre GPU (ou les outils du SDK Vulkan pour le diagnostic). Un GPU est nécessaire pour la fenêtre du système invité.
 act-no-autofix-generic = Ce constat n'a pas de correctif automatique ; suivez sa description.
 act-guest-network-not-restored = le réseau du système invité n'a pas été restauré : { $error }

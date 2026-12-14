@@ -197,6 +197,7 @@ cfg-shell-eyebrow = الواجهة
 cfg-shell-title = منطقة الإعلامات وبدء التشغيل
 cfg-autostart-app = التشغيل عند تسجيل الدخول (مخفي)
 cfg-autostart-app-note = ينشئ اختصار بدء التشغيل (Windows) أو إدخال بدء التشغيل التلقائي (Linux) يُشغّل Reims Studio بـ --background، مخفيًا في منطقة الإعلامات.
+cfg-autostart-app-note-no-tray = بدون أيقونة في منطقة الإعلامات، أو حيث لا يتوفر الإخفاء الحقيقي، تبقى النافذة مرئية بدل إخفائها في منطقة الإعلامات.
 cfg-autostart-vm = بدء الجهاز الظاهري عند تشغيل التطبيق
 cfg-autostart-vm-note = مرة واحدة عند كل تشغيل، في لوحة المعلومات: يبدأ الجهاز الظاهري أو يستأنفه عند الإيقاف المؤقت.
 appearance-on = مفعّل
@@ -392,6 +393,9 @@ finding-kernel-too-old = Linux { $version } قديم جدًا: في الإصدا
 finding-kernel-unparseable = لا يمكن تفسير إصدار النواة.
 finding-kernel-unknown = إصدار النواة مجهول.
 finding-kvm-blocker = أضف المستخدم إلى مجموعة kvm وتحقق من /dev/kvm.
+finding-kvm-ignore-msrs-ok = kvm.ignore_msrs=Y: تُتجاهل عمليات الوصول إلى MSR غير المدعومة، كما يوصي تمرير USB.
+finding-kvm-ignore-msrs-off = kvm.ignore_msrs هو N: قد يفشل تمرير USB عندما يواجه النواة MSR لا يعالجه. فعّل معامل وحدة kvm (اكتب Y في /sys/module/kvm/parameters/ignore_msrs، أو ثبّت options kvm ignore_msrs=Y) لتجاهلها.
+finding-kvm-ignore-msrs-unknown = تعذّرت قراءة kvm.ignore_msrs، لذا لم يُتحقق من دعم تمرير USB.
 finding-xkbcommon-x11-ok = libxkbcommon-x11 موجود: يمكن بدء الواجهة الرسومية.
 finding-xkbcommon-x11-blocker = libxkbcommon-x11.so.0 مفقود: تنهار الواجهة الرسومية عند بدء التشغيل قبل أي نافذة. ثبّت libxkbcommon-x11-0 (على Debian/Ubuntu: sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = امنح حق القراءة والكتابة في /dev/udmabuf لضيوف AMD.
@@ -434,7 +438,7 @@ finding-vm-suspend-opted-out = الإيقاف المؤقت معطّل بواسط
 finding-vm-suspend-forced = يفرض METAL2VULKAN_CAPTURE_REPLAY=1 وضع capture-replay دون الاختبار؛ وقد يتلف برنامج التشغيل الذي ينسخ بصورة خاطئة الخامات.
 finding-vm-suspend-gpu-unknown = لم يتم فحص وحدة GPU بعد: دقة الإيقاف المؤقت يقررها الاختبار التجريبي للمحرك عند بدء الجهاز الظاهري.
 finding-vm-memory-warning = ذاكرة الجهاز الظاهري «{ $ram }» ليست رقمًا؛ تنطلق التوصيات من { $default } ميغابايت.
-finding-clip-tool-missing-warning = لم يتم العثور على مساعد الحافظة reims-clip-tool المضمّن بجوار المشغّل (ولا يوجد تجاوز REIMS_CLIP_TOOL قابل للاستخدام مضبوط): تعود مزامنة الحافظة إلى أدوات النظام وقد لا تعمل على التثبيتات الدنيا. أعد تثبيت الحزمة لاستعادة المساعد.
+finding-clip-tool-missing-warning = لم يتم العثور على مساعد الحافظة reims-clip-tool المضمّن بجوار المشغّل (ولا يوجد تجاوز REIMS_CLIP_TOOL قابل للاستخدام مضبوط): تتحول مزامنة الحافظة عندئذٍ إلى مجلد التسليم المؤقت وقد لا تصل إلى سطح مكتب الضيف حتى يتوفر المساعد. أعد تثبيت الحزمة لاستعادة المساعد.
 finding-usbdk-unverified-warning = تضبط آلة افتراضية تمرير USB، لكن تعذّر التحقق من تثبيت WinUSB/UsbDk. إذا لم يتصل جهاز، ثبّت UsbDk (أو برنامج WinUSB) أو حدّثه ثم حاول مجدداً.
 finding-monitors-unknown-warning = تم اكتشاف جلسة Wayland أصلية (WAYLAND_DISPLAY مضبوط وDISPLAY غير مضبوط): تعداد الشاشات تقريبي عبر sysfs، لذا قد يكون وضع النافذة واختيارات شاشة الهدف غير دقيقين.
 
@@ -700,6 +704,7 @@ net-uplink-pick = اختر محول الرابط الصاعد…
 net-uplink-required = اختر أولاً محول رابط صاعد سلكياً — لا يمكن لوضع الجسر أن يبدأ بدونه.
 net-uplink-none = لم تُدرج أي محولات بعد. شغّل فحوصات المضيف (Doctor) لتعداد محولات شبكة هذا الكمبيوتر.
 net-npcap-missing = تحتاج شبكة الجسر إلى Npcap لالتقاط الإطارات من المحول المادي، وهو غير مُثبَّت. ثبّت Npcap ثم شغّل فحوصات المضيف (Doctor) مجدداً.
+net-bridge-linux-missing = تنقص متطلبات جسر TAP على Linux: { $missing }. ثبّت iproute2 وحمّل وحدة tun إذا سُمّيتا، أو طبّق إصلاح bridge-prepare في Doctor لإنشاء جسر reimsbr0. وضعا NAT والإيقاف يعملان.
 net-wireless-unsupported = رابط Wi-Fi الصاعد غير مدعوم بعد
 net-forwards-nat-only = إعادة توجيه المنافذ تعمل فقط مع شبكة NAT، لذا هي معطّلة في هذا الوضع.
 net-bridge-stats = حركة الجسر: أُرسل { $sent } · استُلم { $received } · أُسقط { $dropped }
@@ -912,6 +917,8 @@ fix-udmabuf-title = تحميل وحدة udmabuf
 fix-udmabuf-detail = تصل ذاكرة نظام الضيف إلى وحدة GPU عبر /dev/udmabuf؛ وبدون هذا الجهاز قد يتعطل نظام الضيف عند دقة 4K.
 fix-kvm-title = إضافة هذا المستخدم إلى kvm
 fix-kvm-detail = سجّل الدخول مرة أخرى بعد هذا التغيير للوصول إلى /dev/kvm.
+fix-kvm-ignore-msrs-title = تفعيل kvm.ignore_msrs
+fix-kvm-ignore-msrs-detail = kvm.ignore_msrs مُعطّل: قد يفشل تمرير USB عندما يواجه النواة MSR لا يعالجه. يكتب الإصلاح Y في معامل الوحدة ويثبّت options kvm ignore_msrs=Y في modprobe.d.
 fix-vm-max-map-count-title = رفع vm.max_map_count
 fix-vm-max-map-count-detail = القيمة الحالية { $current }؛ والمطلوب على الأقل { $want }: على وحدة GPU من NVIDIA تُنسخ مناطق عرض نظام الضيف لولا ذلك.
 fix-lru-gen-min-ttl-ms-title = تعطيل حماية MGLRU
@@ -956,7 +963,7 @@ help-virtualization-description = يجب أن يكون VT-x (Intel) أو AMD-V/S
 help-virtualization-step-1 = احفظ عملك، ثم أعد تشغيل الجهاز.
 help-virtualization-step-2 = ادخل إلى إعداد البرنامج الثابت باستخدام Del أو F2 أو F10 أو Esc عند ظهور أول شاشة بدء تشغيل.
 help-virtualization-step-3 = ابحث عن Advanced / CPU Configuration / Northbridge وفعّل Intel Virtualization Technology (VT-x) أو AMD-V / SVM.
-help-virtualization-step-4 = احفظ واخرج. دع Windows يبدأ تشغيله بشكل طبيعي.
+help-virtualization-step-4 = احفظ واخرج. دع الكمبيوتر يبدأ تشغيله بشكل طبيعي.
 help-virtualization-step-5 = افتح Reims Studio مرة أخرى واضغط «إعادة تشغيل الفحوصات» في Doctor.
 help-virtualization-doc-1 = Microsoft: تفعيل المحاكاة الافتراضية
 help-virtualization-doc-2 = Intel: مقالة دعم VT-x
@@ -1003,6 +1010,10 @@ help-lru-gen-min-ttl-ms-title = تعطيل حماية MGLRU من الـ thrashin
 help-lru-gen-min-ttl-ms-description = قيمة min_ttl_ms غير الصفرية تسمح للنواة باستعادة ذاكرة QEMU رغم توفر ذاكرة حرة، ما قد يُنهي الآلة الافتراضية.
 help-lru-gen-min-ttl-ms-step-1 = اضغط "تطبيق الإصلاح" لضبطها على 0 وتثبيتها عبر tmpfiles.
 help-lru-gen-min-ttl-ms-step-2 = اضغط "إعادة الفحص" في Doctor للتحقق من التغيير.
+help-kvm-ignore-msrs-title = تفعيل kvm.ignore_msrs
+help-kvm-ignore-msrs-description = مع تعطيل kvm.ignore_msrs، يرفض النواة عمليات الوصول إلى MSR التي لا يعالجها، ما قد يُفشل تمرير USB.
+help-kvm-ignore-msrs-step-1 = اضغط تطبيق الإصلاح لكتابة Y في /sys/module/kvm/parameters/ignore_msrs وتثبيت options kvm ignore_msrs=Y في /etc/modprobe.d/reims-studio-kvm-ignore-msrs.conf.
+help-kvm-ignore-msrs-step-2 = اضغط إعادة الفحص في Doctor للتحقق من التغيير.
 help-usb-title = إعداد تمرير USB على المضيف
 help-usb-description = على Linux، تسمح قاعدة udev لـ QEMU بفتح أجهزة USB الخاصة بالمضيف دون صلاحيات root. على Windows، ثبّت UsbDk أو اربط الجهاز ببرنامج تشغيل WinUSB (على سبيل المثال باستخدام Zadig)؛ وبدون أحدهما لا يستطيع QEMU فتح الجهاز.
 help-usb-step-1 = على Linux، اضغط "تطبيق الإصلاح" لكتابة قاعدة udev وإعادة تحميل udev. على Windows، ثبّت UsbDk أو استخدم Zadig لربط الجهاز بـ WinUSB.
@@ -1331,6 +1342,7 @@ act-tray-autostart-vm-on = سيبدأ الجهاز الظاهري عند تشغ�
 act-tray-autostart-vm-off = لن يبدأ الجهاز الظاهري تلقائيًا عند تشغيل التطبيق بعد الآن.
 act-tray-autostart-failed = تعذّر كتابة إدخال بدء التشغيل: { $error }
 act-settings-tray-unavailable-hint = لم يُكتشف أي مضيف لمنطقة إعلامات النظام على سطح المكتب هذا؛ ستُصغّر النافذة إلى شريط المهام بدل إخفائها في منطقة الإعلامات (يوفّر مضيف StatusNotifier، مثل إضافة لوحة أو إضافة GNOME AppIndicator، الأيقونة).
+act-settings-tray-unavailable-hint-generic = لا تتوفر أي أيقونة في منطقة الإعلامات على هذا النظام؛ ستُصغّر النافذة إلى شريط المهام بدل إخفائها في منطقة الإعلامات.
 act-tray-not-saved = لم يُحفظ إعداد منطقة الإعلامات: { $error }
 act-creating-vm = جارٍ إنشاء الجهاز الظاهري
 act-writing-vm = جارٍ كتابة { $name } وصورة OpenCore المرتبطة
@@ -1380,7 +1392,7 @@ act-doctor-new-first =
         [many] { $count } مشكلة جديدة. الأولى: { $cause }
        *[other] { $count } مشكلات جديدة. الأولى: { $cause }
     }
-act-no-autofix-virtualization = فعّل VT-x أو AMD-V في إعدادات البرنامج الثابت (BIOS/UEFI)، احفظ وأعد التشغيل. لا يمكن تغيير ذلك من Windows.
+act-no-autofix-virtualization = فعّل VT-x أو AMD-V في إعدادات البرنامج الثابت (BIOS/UEFI)، احفظ وأعد التشغيل. لا يمكن تغيير ذلك من المشغّل.
 act-no-autofix-vulkan = ثبّت بيئة تشغيل Vulkan لبرنامج تشغيل وحدة GPU (أو أدوات حزمة Vulkan SDK للتشخيص). يلزم توفر وحدة GPU لنافذة نظام الضيف.
 act-no-autofix-generic = لا يوجد إصلاح تلقائي لهذه المشكلة المكتشفة؛ اتبع وصفها.
 act-guest-network-not-restored = لم تُستعد شبكة نظام الضيف: { $error }

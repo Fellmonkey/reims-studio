@@ -10,7 +10,9 @@ use std::time::Duration;
 use reims_core::prelude::HostOs;
 use reims_platform::map_count_target;
 
-use crate::host_facts::{MIN_TTL_FILE, UDEV_FILE, UDEV_RULE, udev_rule_present};
+use crate::host_facts::{
+    KVM_IGNORE_MSRS_FILE, MIN_TTL_FILE, UDEV_FILE, UDEV_RULE, udev_rule_present,
+};
 
 // Compatibility path for existing `host_setup::no_console_window` callers;
 // the definition lives in the `output` leaf so probe modules do not have
@@ -62,6 +64,7 @@ pub(crate) const FIX_CODES: &[&str] = &[
     "kvm",
     "vm.max_map_count",
     "lru_gen min_ttl_ms",
+    "kvm_ignore_msrs",
     "usb",
     "raw-disks",
     "bridge-prepare",
@@ -88,6 +91,10 @@ fn disk_udev_rule_present() -> bool {
 }
 
 const MIN_TTL_TMPFILES: &str = "w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0";
+
+/// The modprobe.d line persisting `kvm.ignore_msrs=Y` across reboots
+/// (the min_ttl fix's tmpfiles.d persistence, in its modprobe.d form).
+const KVM_IGNORE_MSRS_MODPROBE: &str = "options kvm ignore_msrs=Y";
 
 /// Host fixes for this OS, in the order the upstream scripts handle them.
 pub fn fixes(os: HostOs, memory_mib: u64) -> Vec<HostFix> {
@@ -255,6 +262,8 @@ struct LinuxState {
     kvm: bool,
     maps: u64,
     min_ttl: u64,
+    /// The `kvm.ignore_msrs` module parameter; `None` unreadable.
+    kvm_ignore_msrs: Option<bool>,
     udev: bool,
     disk_udev: bool,
     /// Whether the shared `reimsbr0` bridge already exists (the
@@ -273,6 +282,7 @@ fn linux_state() -> LinuxState {
             .is_ok(),
         maps: crate::output::read_trim_parse::<u64>("/proc/sys/vm/max_map_count").unwrap_or(0),
         min_ttl: crate::output::read_trim_parse::<u64>(MIN_TTL_FILE).unwrap_or(0),
+        kvm_ignore_msrs: crate::host_facts::kvm_ignore_msrs(),
         udev: udev_rule_present(),
         disk_udev: disk_udev_rule_present(),
         reims_bridge: Path::new("/sys/class/net/reimsbr0").exists(),
@@ -374,6 +384,33 @@ fn linux_fixes_for(
             params: vec![(String::from("value"), min_ttl.to_string())],
             command: format!(
                 "printf 0 > {MIN_TTL_FILE} && printf '{MIN_TTL_TMPFILES}\\n' > /etc/tmpfiles.d/reims-studio-min-ttl.conf"
+            ),
+            done: false,
+            restart: false,
+        });
+    }
+
+    // The twin of the min_ttl fix above, for the `kvm.ignore_msrs`
+    // Doctor finding (same code, so the finding's Apply button finds
+    // this fix directly — no alias needed): write `Y` to the sysfs
+    // module parameter now and persist `options kvm ignore_msrs=Y`
+    // in modprobe.d for the next boot. Offered only on a proven
+    // `Some(false)` — on `None` (module not loaded or sysfs hidden)
+    // the write could not land, so an unverifiable host gets no fix
+    // to fail halfway.
+    if state.kvm_ignore_msrs == Some(false) {
+        out.push(HostFix {
+            code: "kvm_ignore_msrs",
+            title: String::from("Enable kvm.ignore_msrs"),
+            detail: String::from(
+                "kvm.ignore_msrs is off: USB passthrough can fail when the kernel \
+                 meets an MSR it does not handle. The fix writes Y to the module \
+                 parameter and persists options kvm ignore_msrs=Y in modprobe.d.",
+            ),
+            variant: "",
+            params: Vec::new(),
+            command: format!(
+                "printf Y > {KVM_IGNORE_MSRS_FILE} && printf '{KVM_IGNORE_MSRS_MODPROBE}\\n' > /etc/modprobe.d/reims-studio-kvm-ignore-msrs.conf"
             ),
             done: false,
             restart: false,
@@ -637,6 +674,7 @@ mod tests {
             kvm: false,
             maps: want - 1,
             min_ttl: 1_000,
+            kvm_ignore_msrs: Some(false),
             udev: false,
             disk_udev: false,
             reims_bridge: false,
@@ -650,6 +688,7 @@ mod tests {
                 "kvm",
                 "vm.max_map_count",
                 "lru_gen min_ttl_ms",
+                "kvm_ignore_msrs",
                 "usb",
                 "raw-disks",
                 "bridge-prepare"
@@ -681,8 +720,18 @@ mod tests {
             fixes[3].command,
             "printf 0 > /sys/kernel/mm/lru_gen/min_ttl_ms && printf 'w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0\\n' > /etc/tmpfiles.d/reims-studio-min-ttl.conf"
         );
+        // The kvm.ignore_msrs fix mirrors min_ttl exactly: the sysfs
+        // switch now, the persistence file for the next boot.
         assert_eq!(
             fixes[4].command,
+            "printf Y > /sys/module/kvm/parameters/ignore_msrs && printf 'options kvm ignore_msrs=Y\\n' > /etc/modprobe.d/reims-studio-kvm-ignore-msrs.conf"
+        );
+        assert!(
+            crate::host_setup::FIX_CODES.contains(&"kvm_ignore_msrs"),
+            "the new fix code must be registered for the help ratchet"
+        );
+        assert_eq!(
+            fixes[5].command,
             format!(
                 "printf '# reims-studio: USB devices for VMs\\n%s\\n' '{UDEV_RULE}' > {UDEV_FILE} && udevadm control --reload && udevadm trigger --subsystem-match=usb"
             )
@@ -692,7 +741,7 @@ mod tests {
         // group, the rule lands in its own file, udev reloads and the
         // block subsystem re-triggers.
         assert_eq!(
-            fixes[5].command,
+            fixes[6].command,
             format!(
                 "invoking_user=$(getent passwd \"$PKEXEC_UID\" | cut -d: -f1); \
                  [ -n \"$invoking_user\" ] || invoking_user='alice'; \
@@ -707,7 +756,7 @@ mod tests {
             "the new fix code must be registered for the help ratchet"
         );
         assert_eq!(
-            fixes[6].command,
+            fixes[7].command,
             "ip link add name reimsbr0 type bridge 2>/dev/null || true; \
              ip link set reimsbr0 up"
         );
@@ -721,6 +770,7 @@ mod tests {
             kvm: true,
             maps: want,
             min_ttl: 0,
+            kvm_ignore_msrs: Some(true),
             udev: true,
             disk_udev: true,
             reims_bridge: true,
@@ -741,6 +791,7 @@ mod tests {
             kvm: false,
             maps: want,
             min_ttl: 0,
+            kvm_ignore_msrs: Some(true),
             udev: true,
             disk_udev: true,
             reims_bridge: true,
@@ -812,6 +863,7 @@ mod tests {
             kvm: true,
             maps: want,
             min_ttl: 0,
+            kvm_ignore_msrs: Some(true),
             udev: true,
             disk_udev: false,
             reims_bridge: true,
@@ -847,6 +899,7 @@ mod tests {
             kvm: true,
             maps: want,
             min_ttl: 0,
+            kvm_ignore_msrs: Some(true),
             udev: true,
             disk_udev: true,
             reims_bridge: false,
@@ -878,6 +931,58 @@ mod tests {
                 .all(|fix| fix.code != "bridge-prepare"),
             "an existing reimsbr0 needs no fix"
         );
+    }
+
+    /// The `kvm_ignore_msrs` fix (the min_ttl twin): offered only on
+    /// a proven `Some(false)`, writing `Y` to the sysfs parameter and
+    /// persisting `options kvm ignore_msrs=Y` in modprobe.d. Its code
+    /// is the Doctor finding's code, so the finding's Apply button
+    /// resolves it directly through `diagnose::doctor_fix`.
+    #[test]
+    fn kvm_ignore_msrs_fix_writes_y_and_persists_in_modprobe() {
+        let (want, _) = map_count_target(8192);
+        let off = LinuxState {
+            udmabuf: true,
+            kvm: true,
+            maps: want,
+            min_ttl: 0,
+            kvm_ignore_msrs: Some(false),
+            udev: true,
+            disk_udev: true,
+            reims_bridge: true,
+        };
+        let fixes = linux_fixes_for(8192, &off, Some("alice"));
+        let fix = fixes
+            .iter()
+            .find(|fix| fix.code == "kvm_ignore_msrs")
+            .expect("kvm_ignore_msrs fix present when the parameter is off");
+        assert!(!fix.done && !fix.restart, "{fix:?}");
+        assert_eq!(
+            fix.command,
+            "printf Y > /sys/module/kvm/parameters/ignore_msrs && printf 'options kvm ignore_msrs=Y\\n' > /etc/modprobe.d/reims-studio-kvm-ignore-msrs.conf"
+        );
+        assert!(
+            fix.detail.contains("kvm.ignore_msrs is off"),
+            "the detail names the proven state: {}",
+            fix.detail
+        );
+        assert!(
+            crate::host_setup::FIX_CODES.contains(&"kvm_ignore_msrs"),
+            "the fix code must be registered for the help ratchet"
+        );
+
+        for value in [Some(true), None] {
+            let state = LinuxState {
+                kvm_ignore_msrs: value,
+                ..off
+            };
+            assert!(
+                linux_fixes_for(8192, &state, Some("alice"))
+                    .iter()
+                    .all(|fix| fix.code != "kvm_ignore_msrs"),
+                "value {value:?} needs no fix (already on, or unreadable)"
+            );
+        }
     }
 
     #[test]

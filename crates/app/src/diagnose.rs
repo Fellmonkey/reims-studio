@@ -260,7 +260,8 @@ pub(crate) fn preflight_input(
             nvidia_gpu: nvidia,
             amd_gpu,
             planned_memory_mib: planned_memory.unwrap_or(0),
-            wayland_nvidia: nvidia && std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            wayland_nvidia: nvidia
+                && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()),
         },
         audio: AudioInput {
             audio_enabled: true,
@@ -573,7 +574,7 @@ pub(crate) fn diagnose_with_dns(
     ) {
         report.findings.push(finding);
     }
-    if let Some(finding) = clip_tool_finding(os, bundled_clip_tool_resolved()) {
+    if let Some(finding) = clip_tool_finding(os, reims_platform::bundled_clip_tool_resolved()) {
         report.findings.push(finding);
     }
     if os == HostOs::Windows
@@ -583,8 +584,10 @@ pub(crate) fn diagnose_with_dns(
     }
     if os == HostOs::Linux
         && let Some(finding) = monitors_finding(
-            std::env::var_os("WAYLAND_DISPLAY").is_some(),
-            std::env::var_os("DISPLAY").is_some(),
+            // Empty display variables count as unset — the platform
+            // session spelling (guest_window_session_is_wayland).
+            std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()),
+            std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()),
         )
     {
         report.findings.push(finding);
@@ -1003,10 +1006,11 @@ fn dns_finding(
 
 /// The Doctor's bundled-clip-tool finding (Linux only): without
 /// the `reims-clip-tool` helper next to the launcher (or a usable
-/// `REIMS_CLIP_TOOL` override), clipboard sync degrades to system
-/// tools or fails on minimal installs. A resolved helper is
-/// silent, like [`guest_agent_finding`]'s unknown case; non-Linux
-/// hosts never warn.
+/// `REIMS_CLIP_TOOL` override), clipboard sync degrades to the
+/// staged-folder delivery and may not reach the guest desktop —
+/// the platform no longer falls back to system `wl-*`/`xclip`
+/// tools. A resolved helper is silent, like
+/// [`guest_agent_finding`]'s unknown case; non-Linux hosts never warn.
 fn clip_tool_finding(os: HostOs, resolved: bool) -> Option<Finding> {
     if os != HostOs::Linux || resolved {
         return None;
@@ -1019,48 +1023,11 @@ fn clip_tool_finding(os: HostOs, resolved: bool) -> Option<Finding> {
         message: String::from(
             "The bundled reims-clip-tool clipboard helper was not found next to \
              the launcher (and no usable REIMS_CLIP_TOOL override is set): \
-             clipboard sync falls back to system tools and may not work on \
-             minimal installs. Reinstall the bundle to restore the helper.",
+             clipboard sync then degrades to the staged folder and may not \
+             reach the guest desktop until the helper is present. \
+             Reinstall the bundle to restore the helper.",
         ),
     })
-}
-
-/// Whether the bundled Linux clipboard helper resolves, mirroring
-/// the platform clipboard's own resolution (its
-/// `resolve_bundled_clip_tool` is crate-private there): a usable
-/// `REIMS_CLIP_TOOL` override wins, then `reims-clip-tool` beside
-/// the current executable — executable files only, in that order.
-fn bundled_clip_tool_resolved() -> bool {
-    if let Some(override_path) = std::env::var_os("REIMS_CLIP_TOOL")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-        && clip_tool_executable(&override_path)
-    {
-        return true;
-    }
-    let Some(exe_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
-    else {
-        return false;
-    };
-    clip_tool_executable(&exe_dir.join("reims-clip-tool"))
-}
-
-/// Whether `path` is an executable regular file (any execute bit
-/// on Unix; existence as a file elsewhere) — the platform
-/// clipboard's acceptance test for the helper.
-fn clip_tool_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
 }
 
 /// The Doctor's UsbDk finding (Windows only, emitted only when a
@@ -1464,6 +1431,13 @@ mod tests {
         assert_eq!(finding.variant, "");
         assert!(
             finding.message.contains("reims-clip-tool"),
+            "{}",
+            finding.message
+        );
+        // The platform is helper-only: no system-tool fallback exists
+        // to promise; delivery degrades to the staged folder.
+        assert!(
+            finding.message.contains("staged folder") && !finding.message.contains("system tools"),
             "{}",
             finding.message
         );

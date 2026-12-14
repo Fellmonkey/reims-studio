@@ -22,6 +22,8 @@ use crate::host_setup::set_portable_env;
 use crate::output::{combined, stderr, stdout};
 use crate::state::Studio;
 
+mod env;
+mod network;
 mod registration;
 mod socket;
 
@@ -31,6 +33,19 @@ pub(crate) use registration::{
     disk_cache_set_args, resume_resolution_update, usb_set_args,
 };
 pub(crate) use socket::{qmp_socket_for_dir, qmp_socket_path};
+
+pub(crate) use env::{
+    ASPECT_LOCK_ENV, HOST_DROP_TOKEN_ENV, HOST_DROP_URL_ENV, graphics_flag_value,
+    host_drop_env_enabled, legacy_aspect_lock_env, win32_native_aio_refusal,
+};
+#[cfg(test)]
+use network::owned_network_fragments_with_tap;
+pub(crate) use network::{merge_owned_fragments, network_socket_paths};
+
+// Test-only network names the ctl tests reach through `super::`
+// (production registration uses the two names above).
+#[cfg(test)]
+use network::{NetworkSockets, owned_network_fragments, strip_owned_fragments};
 
 #[cfg(test)]
 use socket::{OWN_QMP_SOCKET, hashed_socket_name, qmp_socket_made};
@@ -75,76 +90,6 @@ impl CtlReplyKind {
             Self::ArmCreate => "ctl-success-arm",
         };
         tr.format(key)
-    }
-}
-
-/// Whether a non-default disk cache must be refused on Windows because
-/// the engine bundle does not advertise the `win32-native-aio`
-/// capability (the `vm-suspend` manifest pattern): the cache modes
-/// select drive options the Windows native-AIO path must honor. Pure,
-/// so the gate is pinned without a bundle; [`CtlClient::register`]
-/// feeds it the manifest probe.
-pub(crate) fn win32_native_aio_refusal(
-    cache: DiskCache,
-    is_windows: bool,
-    has_capability: bool,
-) -> bool {
-    is_windows && cache != DiskCache::Default && !has_capability
-}
-
-/// Legacy environment switch a pre-shape engine's display reads to lock
-/// the guest window to the guest resolution's aspect ratio. Current
-/// engines take the lock from the resolution shape registered at create
-/// time and ignore this switch, so it is set at start only when the
-/// installed bundle's `reims-ctl` does not understand shapes (and then
-/// only for the accelerated graphics mode; the safe-mode device has no
-/// such switch in either shape).
-pub(crate) const ASPECT_LOCK_ENV: &str = "REIMS_VGPU_WINDOW_LOCK_ASPECT";
-
-/// Whether a start should carry the legacy [`ASPECT_LOCK_ENV`] switch:
-/// aspect lock on, on a mode that supports it, against a bundle whose
-/// `reims-ctl` cannot register a shape. A shape-capable bundle either
-/// registers the shape (step within the bound) or ignores the switch
-/// entirely, so it is never set there.
-pub(crate) fn legacy_aspect_lock_env(config: &VmConfig, shape_supported: bool) -> bool {
-    config.lock_aspect_ratio && config.graphics.supports_aspect_lock() && !shape_supported
-}
-
-/// Environment switches a host-drop-capable engine reads at start: the
-/// loopback URL of the launcher bridge's `POST /host-drop` route (the
-/// engine reports files dropped onto its window there, with the
-/// normalized position) and the persistent per-VM token that route
-/// requires (see `crate::bridge::host_drop_token`; the guest never learns it).
-pub(crate) const HOST_DROP_URL_ENV: &str = "REIMS_HOST_DROP_URL";
-pub(crate) const HOST_DROP_TOKEN_ENV: &str = "REIMS_HOST_DROP_TOKEN";
-
-/// Whether a start should hand the engine the host-drop env: the
-/// bundle advertises the `host-drop` capability AND the VM's
-/// `drop_to_guest` toggle is on. The env is set even when no GUI
-/// bridge will receive the reports (a CLI in-process start): the
-/// engine then gets a connection refusal on a drop and warns in its
-/// own log, which is preferable to the toggle silently doing nothing
-/// in the GUI case.
-/// (resume goes through the same `start`, so it inherits this.)
-pub(crate) fn host_drop_env_enabled(capability: bool, drop_to_guest: bool) -> bool {
-    capability && drop_to_guest
-}
-
-/// The `--graphics` value to pass at registration, if any.
-///
-/// A mode without a tool value ([`GraphicsMode::Lavapipe`], a diagnostic
-/// render only) never passes the flag. A mode with a value passes it only
-/// when the bundled tool advertises the flag in `create --help`; callers
-/// refuse a safe-mode start on a tool without it instead of silently
-/// booting the accelerated device the user tried to avoid.
-pub(crate) fn graphics_flag_value(
-    mode: GraphicsMode,
-    flag_supported: bool,
-) -> Option<&'static str> {
-    if flag_supported {
-        mode.ctl_value()
-    } else {
-        None
     }
 }
 
@@ -1299,267 +1244,6 @@ impl CtlClient {
                 stderr(&output)
             )))
         }
-    }
-}
-
-/// The AF_UNIX socket paths of one VM's packetbridge endpoints: the
-/// main bridge chardev and the management relay's pair. One definition
-/// shared by registration (which stamps the paths into `extra_args`)
-/// and the start/resume lifecycle (which binds the listeners), so the
-/// two can never disagree about where QEMU should connect.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NetworkSockets {
-    /// Main bridge chardev socket (bridge mode only).
-    pub bridge: PathBuf,
-    /// Management relay output socket (management NIC TX).
-    pub mgmt_out: PathBuf,
-    /// Management relay input socket (frames injected to the guest).
-    pub mgmt_in: PathBuf,
-}
-
-/// The [`NetworkSockets`] of `name` under `root`: inside the VM's ctl
-/// directory where the path fits the `sun_path` limit, else in the
-/// temp runtime directory under an FNV-1a hash of the directory (the
-/// same fallback shape the QMP socket uses). Deterministic, so a
-/// registration written at create time names the sockets the next
-/// start binds.
-pub(crate) fn network_socket_paths(root: &Path, name: &str) -> NetworkSockets {
-    // The shared AF_UNIX path bound (QMP sockets use the same one):
-    // a path the app layer produces must fit what the bridge accepts.
-    const SOCKET_PATH_MAX: usize = reims_core::units::MAX_UNIX_SOCKET_PATH;
-
-    fn socket_in(dir: &Path, file: &str, tag: &str, max: usize) -> PathBuf {
-        let candidate = dir.join(file);
-        if candidate.as_os_str().len() <= max {
-            return candidate;
-        }
-        let seed = format!("{}:{tag}", dir.to_string_lossy());
-        std::env::temp_dir()
-            .join("reims-packetbridge")
-            .join(format!(
-                "{:016x}.sock",
-                reims_core::units::fnv1a(seed.as_bytes())
-            ))
-    }
-
-    let dir = ctl_vm_dir(root, name);
-    NetworkSockets {
-        bridge: socket_in(&dir, "bridge.sock", "bridge", SOCKET_PATH_MAX),
-        mgmt_out: socket_in(&dir, "mgmt-out.sock", "mgmt-out", SOCKET_PATH_MAX),
-        mgmt_in: socket_in(&dir, "mgmt-in.sock", "mgmt-in", SOCKET_PATH_MAX),
-    }
-}
-
-/// The QEMU fragments this launcher *owns* for `config`'s network mode,
-/// as one `extra_args` string: bridge mode's main netdev (a `stream`
-/// netdev on the packetbridge chardev, or a kernel `tap` netdev on
-/// Linux), plus (bridge and off) the management pair
-/// — a `user` netdev (`ipv6=off`) whose TX the relay strips DHCP routes
-/// from and whose injected frames come back through the second
-/// `filter-redirector`. NAT owns nothing (empty string): its `user`
-/// netdev and forwards are the tool's own registration.
-///
-/// The ids are the ownership markers [`strip_owned_fragments`] and the
-/// stale check recognize (`reimsbridge0*`, `reimstools-*`); QEMU
-/// chardevs connect as clients because the packetbridge binds the
-/// listeners before the VM starts.
-pub(crate) fn owned_network_fragments(config: &VmConfig, sockets: &NetworkSockets) -> String {
-    // On Linux the main NIC is a kernel TAP device on the host bridge
-    // (no packetbridge chardev exists on that path); everywhere else
-    // it is the packetbridge `stream` netdev. Pure dispatch here so
-    // both shapes are testable on every host.
-    #[cfg(target_os = "linux")]
-    let tap_ifname = Some(reims_packetbridge::tap_ifname_for(&config.name));
-    #[cfg(not(target_os = "linux"))]
-    let tap_ifname: Option<String> = None;
-    owned_network_fragments_with_tap(config, sockets, tap_ifname.as_deref())
-}
-
-/// [`owned_network_fragments`] with the bridge main-NIC shape chosen
-/// by the caller: `Some(tap)` renders the Linux kernel-TAP netdev,
-/// `None` the packetbridge `stream` chardev. The netdev id is
-/// `reimsbridge0` either way, so [`strip_owned_fragments`] and the
-/// stale check recognize both shapes as owned.
-fn owned_network_fragments_with_tap(
-    config: &VmConfig,
-    sockets: &NetworkSockets,
-    tap_ifname: Option<&str>,
-) -> String {
-    let network = effective_network_config(config);
-    if matches!(network.mode, NetworkMode::Nat) {
-        return String::new();
-    }
-    let slash = |path: &Path| path.to_string_lossy().replace('\\', "/");
-    let mut tokens: Vec<String> = Vec::new();
-    if matches!(network.mode, NetworkMode::Bridge) {
-        match tap_ifname {
-            Some(tap) => {
-                tokens.push(String::from("-netdev"));
-                tokens.push(format!(
-                    "tap,ifname={tap},script=no,downscript=no,id=reimsbridge0"
-                ));
-            }
-            None => {
-                tokens.push(String::from("-chardev"));
-                tokens.push(format!(
-                    "socket,id=reimsbridge0-chardev,path={}",
-                    slash(&sockets.bridge)
-                ));
-                tokens.push(String::from("-netdev"));
-                tokens.push(String::from(
-                    "stream,id=reimsbridge0,chardev=reimsbridge0-chardev",
-                ));
-            }
-        }
-        tokens.push(String::from("-device"));
-        tokens.push(format!(
-            "virtio-net-pci,addr=0x4,netdev=reimsbridge0,ctrl_vq=off,mac={},romfile=",
-            config.mac
-        ));
-    }
-    // The management MAC is generated and persisted at the first
-    // bridge/off start, before registration; a config reaching here
-    // without one renders the device mac-less (QEMU picks a random
-    // locally administered address) rather than failing registration.
-    let mgmt_device = match &network.mgmt_mac {
-        Some(mac) => format!("virtio-net-pci,netdev=reimstools-net,mac={mac},romfile="),
-        None => String::from("virtio-net-pci,netdev=reimstools-net,romfile="),
-    };
-    tokens.push(String::from("-chardev"));
-    tokens.push(format!(
-        "socket,id=reimstools-out-chardev,path={}",
-        slash(&sockets.mgmt_out)
-    ));
-    tokens.push(String::from("-chardev"));
-    tokens.push(format!(
-        "socket,id=reimstools-in-chardev,path={}",
-        slash(&sockets.mgmt_in)
-    ));
-    tokens.push(String::from("-netdev"));
-    tokens.push(String::from("user,id=reimstools-net,ipv6=off"));
-    tokens.push(String::from("-device"));
-    tokens.push(mgmt_device);
-    tokens.push(String::from("-object"));
-    tokens.push(String::from(
-        "filter-redirector,id=reimstools-filter-tx,netdev=reimstools-net,\
-         chardev=reimstools-out-chardev,queue=tx",
-    ));
-    tokens.push(String::from("-object"));
-    tokens.push(String::from(
-        "filter-redirector,id=reimstools-filter-rx,netdev=reimstools-net,\
-         chardev=reimstools-in-chardev,queue=rx",
-    ));
-    join_shell_tokens(&tokens)
-}
-
-/// Splits an `extra_args` string the way `reims-ctl`'s shell-split does
-/// for the spellings this launcher writes: whitespace separates, double
-/// quotes group (and are dropped). Backslashes are literal — owned
-/// paths are written with forward slashes before they reach here.
-fn shell_tokens(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut token_open = false;
-    for ch in text.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                token_open = true;
-            }
-            ch if ch.is_whitespace() && !in_quotes => {
-                if token_open {
-                    tokens.push(std::mem::take(&mut current));
-                    token_open = false;
-                }
-            }
-            other => {
-                current.push(other);
-                token_open = true;
-            }
-        }
-    }
-    if token_open {
-        tokens.push(current);
-    }
-    tokens
-}
-
-/// Joins shell tokens back into one `extra_args` string, quoting any
-/// token that carries whitespace (a portable-root path with spaces).
-fn join_shell_tokens(tokens: &[String]) -> String {
-    tokens
-        .iter()
-        .map(|token| {
-            if token.contains(char::is_whitespace) {
-                format!("\"{}\"", token.replace('"', "\\\""))
-            } else {
-                token.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Whether the `(flag, value)` token pair is one of this launcher's
-/// owned network fragments.
-fn owned_pair(flag: &str, value: &str) -> bool {
-    match flag {
-        "-chardev" | "-netdev" => {
-            value.contains("id=reimsbridge0") || value.contains("id=reimstools-")
-        }
-        "-device" => value.contains("netdev=reimsbridge0") || value.contains("netdev=reimstools-"),
-        "-object" => value.contains("id=reimstools-"),
-        _ => value.contains("reimsbridge0") || value.contains("reimstools-"),
-    }
-}
-
-/// `existing` with every owned fragment removed: the idempotence half
-/// of [`merge_owned_fragments`], so re-registering (or re-applying)
-/// never stacks a second copy or keeps a stale socket path.
-pub(crate) fn strip_owned_fragments(existing: &str) -> String {
-    let tokens = shell_tokens(existing);
-    let mut kept: Vec<String> = Vec::with_capacity(tokens.len());
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = &tokens[index];
-        let next = tokens.get(index + 1);
-        if let Some(value) = next
-            && owned_pair(token, value)
-        {
-            index += 2;
-            continue;
-        }
-        if (token.contains("reimsbridge0") || token.contains("reimstools-"))
-            && !matches!(
-                token.as_str(),
-                "-chardev" | "-netdev" | "-device" | "-object"
-            )
-        {
-            index += 1;
-            continue;
-        }
-        kept.push(token.clone());
-        index += 1;
-    }
-    join_shell_tokens(&kept)
-}
-
-/// `existing` (usually the `-L` firmware arg) with the owned fragments
-/// for `config` merged in: owned fragments are stripped first, then
-/// the current ones appended, so merging twice yields the same string
-/// as merging once. Pure; `register` is the caller.
-pub(crate) fn merge_owned_fragments(
-    existing: &str,
-    config: &VmConfig,
-    sockets: &NetworkSockets,
-) -> String {
-    let stripped = strip_owned_fragments(existing);
-    let owned = owned_network_fragments(config, sockets);
-    match (stripped.is_empty(), owned.is_empty()) {
-        (true, _) => owned,
-        (_, true) => stripped,
-        (false, false) => format!("{stripped} {owned}"),
     }
 }
 
