@@ -1,0 +1,250 @@
+//! Production transports for the runner: QMP screendumps in, QMP input
+//! out, disk growth through the allowlisted `snapshot`/`qimg` door.
+//!
+//! Every QMP operation is a short `with_qmp_session` call; all sleeping
+//! happens *outside* the session lock so the screen preview keeps its
+//! own cadence. No process is spawned here — `qemu-img info` runs inside
+//! `crate::snapshot`, the module the architecture allowlist already
+//! admits for it.
+
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use reims_core::contracts::AutoInstallConfig;
+
+use crate::qmp::{QmpStream, SessionKey};
+use crate::screen::RgbaFrame;
+
+use super::ocr::NoneEngine;
+use super::runner::{
+    Clock, DiskGrowthProbe, FinishAction, FrameSource, InputSink, Runner, RunnerConfig, SystemClock,
+};
+use super::{WorkerHandle, register};
+
+/// Everything the production worker needs to drive one VM.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkerParams {
+    /// VM name (registry key).
+    pub vm_name: String,
+    /// Launcher VM folder (`vms/<name>/`): checkpoint + dump live here.
+    pub vm_dir: PathBuf,
+    /// The VM's QMP socket (see `actions::ctl::qmp_socket_path`).
+    pub qmp_socket: PathBuf,
+    /// Bundled `qemu-img` binary (read-only info through `snapshot`).
+    pub qemu_img: PathBuf,
+    /// The VM's system-disk image.
+    pub disk: PathBuf,
+    /// Locale for the snapshot door's (discarded) messages.
+    pub locale: crate::i18n::Locale,
+    /// The stored unattended-install intent.
+    pub config: AutoInstallConfig,
+    /// Portable root, for the finish action's config rewrite and restart.
+    pub root: PathBuf,
+    /// Installed engine bundle id, for the finish action's restart.
+    pub engine_id: String,
+    /// GPU selection passed to registration at the finish restart.
+    pub gpu_select: String,
+}
+
+/// QMP screendumps through `screen::capture_pixels`, dumping to the
+/// worker's own throwaway PPM inside the VM folder.
+struct QemuFrameSource {
+    socket: PathBuf,
+    dump: PathBuf,
+}
+
+impl FrameSource for QemuFrameSource {
+    fn next_frame(&mut self) -> Result<RgbaFrame, String> {
+        let (width, height, pixels) =
+            crate::screen::capture_pixels(Some(&self.socket), 0, &self.dump)?;
+        Ok(RgbaFrame {
+            width,
+            height,
+            pixels,
+        })
+    }
+}
+
+/// Normalized `0..1` to QMP tablet device units (`0..=32767`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the phase-2 click path converts coordinates; the MVP input sink never clicks, and the helper is pinned by tests"
+    )
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the clamped, rounded value is within 0..=32767 by construction"
+)]
+fn to_device_units(norm: f64) -> u32 {
+    (norm.clamp(0.0, 1.0) * 32_767.0).round() as u32
+}
+
+/// QMP input through the bridge typer's shared command construction:
+/// `press_keys`/`type_text`/`click_at` send one short operation per
+/// session call, so the preview is never starved by a long type run
+/// beyond the typer's own per-keystroke pacing.
+struct QmpInputSink {
+    key: SessionKey,
+}
+
+impl QmpInputSink {
+    fn run<R>(
+        &mut self,
+        op: impl FnOnce(&mut BufReader<QmpStream>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        crate::qmp::with_qmp_session(&self.key, op)
+    }
+}
+
+impl InputSink for QmpInputSink {
+    fn press_keys(&mut self, keys: &[&str]) -> Result<(), String> {
+        self.run(|reader| crate::bridge::press_keys(reader, keys))
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), String> {
+        self.run(|reader| crate::bridge::type_text(reader, text))
+    }
+
+    fn click(&mut self, x_norm: f64, y_norm: f64) -> Result<(), String> {
+        let (x, y) = (to_device_units(x_norm), to_device_units(y_norm));
+        self.run(|reader| crate::bridge::click_at(reader, x, y))
+    }
+}
+
+/// Disk growth through `snapshot::list_snapshots` (`qemu-img info
+/// --force-share`, read-only, safe while the VM runs). A failed probe
+/// reads as "unknown" (`None`); the runner then leans on frame evidence
+/// alone instead of failing the install on a tool hiccup.
+struct SnapshotDiskProbe {
+    img: PathBuf,
+    disk: PathBuf,
+    locale: crate::i18n::Locale,
+}
+
+impl DiskGrowthProbe for SnapshotDiskProbe {
+    fn actual_bytes(&mut self) -> Option<u64> {
+        crate::snapshot::list_snapshots(&self.img, &self.disk, self.locale)
+            .ok()
+            .map(|list| list.disk_actual_bytes)
+    }
+}
+
+/// The finish action's production wiring, on the host: eject the
+/// installer in the saved config (`installer_attached = false`, the
+/// runtime scan policy `983299` — the `apply_post_install` pattern
+/// without a Studio), then restart the VM through the ordinary restart
+/// path so registration re-runs without the installer and the installed
+/// system boots to Setup Assistant. The runner checkpoints
+/// `finish_done` around this call, so a resume never runs it twice; a
+/// failure here pauses for the user and a later resume retries it
+/// (both halves are idempotent).
+struct ProdFinish {
+    root: PathBuf,
+    vm_name: String,
+    engine_id: String,
+    gpu_select: String,
+}
+
+impl FinishAction for ProdFinish {
+    fn finish(&mut self) -> Result<(), String> {
+        crate::vm::apply_vm_update(&self.root, &self.vm_name, |config| {
+            config.installer_attached = false;
+            config.scan_policy = crate::constants::SCAN_POLICY;
+        })?;
+        crate::vm::restart_vm_sync(&crate::vm::VmRestartJob {
+            start: crate::vm::VmStartJob {
+                root: self.root.clone(),
+                name: self.vm_name.clone(),
+                engine_id: self.engine_id.clone(),
+                installer_kind: crate::InstallerKind::Online,
+                gpu_select: self.gpu_select.clone(),
+                register: false,
+            },
+        })
+        .map(|_| ())
+        .map_err(|error| error.message)
+    }
+}
+
+/// Spawns the install worker for one VM on its own thread, registers its
+/// handle (replacing any previous one for the VM), and returns it.
+///
+/// The thread owns the runner end to end; cancel/pause/status travel
+/// through the [`WorkerHandle`]. A failed spawn publishes a `failed`
+/// status instead of vanishing.
+pub(crate) fn spawn_worker(params: WorkerParams) -> Arc<WorkerHandle> {
+    let handle = Arc::new(WorkerHandle::new());
+    register(&params.vm_name, Arc::clone(&handle));
+    let control = handle.control_flags();
+    let sink = handle.status_sink();
+    let key = SessionKey::new(Some(params.qmp_socket.clone()), 0);
+    let mut runner = Runner::new(
+        Box::new(QemuFrameSource {
+            socket: params.qmp_socket.clone(),
+            dump: params.vm_dir.join("autoinstall.ppm"),
+        }),
+        Box::new(QmpInputSink { key: key.clone() }),
+        Box::new(SnapshotDiskProbe {
+            img: params.qemu_img.clone(),
+            disk: params.disk.clone(),
+            locale: params.locale,
+        }),
+        Box::new(ProdFinish {
+            root: params.root.clone(),
+            vm_name: params.vm_name.clone(),
+            engine_id: params.engine_id.clone(),
+            gpu_select: params.gpu_select.clone(),
+        }),
+        Box::new(SystemClock),
+        Box::new(NoneEngine),
+        params.config.clone(),
+        RunnerConfig::default(),
+        control,
+        Some(sink),
+        super::runner::Checkpoint::path_for(&params.vm_dir),
+    );
+    let thread_name = format!("autoinstall-{}", params.vm_name);
+    match std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
+            let _ = runner.run();
+        }) {
+        Ok(join) => handle.set_join(join),
+        Err(error) => {
+            handle.publish(super::StatusView {
+                stage: super::runner::Stage::Failed,
+                status: super::runner::RunStatus::Failed,
+                message: format!("cannot start the install worker: {error}"),
+                pause_reason: None,
+                finish_done: false,
+                updated_at: super::runner::iso_from_unix(SystemClock.now_unix()),
+            });
+        }
+    }
+    handle
+}
+
+/// The QMP socket path helper the UI/CLI wiring will use to build
+/// [`WorkerParams`] without reaching into `actions::ctl` internals.
+#[must_use]
+pub(crate) fn qmp_socket_for(root: &Path, vm_name: &str) -> PathBuf {
+    crate::actions::ctl::qmp_socket_path(root, vm_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_device_units;
+
+    #[test]
+    fn device_units_clamp_and_round() {
+        assert_eq!(to_device_units(0.0), 0);
+        assert_eq!(to_device_units(0.5), 16_384);
+        assert_eq!(to_device_units(1.0), 32_767);
+        assert_eq!(to_device_units(-0.25), 0);
+        assert_eq!(to_device_units(1.5), 32_767);
+    }
+}
