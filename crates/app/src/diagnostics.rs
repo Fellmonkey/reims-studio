@@ -18,25 +18,6 @@ const UUID_MARKER: &str = "<uuid>";
 const TRUNCATION_MARKER: &str = "[diagnostics: middle truncated]\n";
 const MAX_LOG_BYTES: usize = 512 * 1024;
 const DOS_DATE_1980_01_01: u16 = 0x0021;
-const CRC_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut index = 0u32;
-    while index < 256 {
-        let mut entry = index;
-        let mut bit = 0;
-        while bit < 8 {
-            entry = if entry & 1 != 0 {
-                0xEDB8_8320 ^ (entry >> 1)
-            } else {
-                entry >> 1
-            };
-            bit += 1;
-        }
-        table[index as usize] = entry;
-        index += 1;
-    }
-    table
-};
 
 /// One named file to place in a diagnostics bundle: the in-flight entry
 /// the stored `ZIP` writer consumes (see [`build_bundle_detailed`] for the
@@ -111,12 +92,7 @@ pub(crate) struct DiagnosticsInput {
 ///
 /// `crc32(b"123456789")` is `0xCBF4_3926`.
 pub(crate) fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for byte in bytes {
-        let index = ((crc ^ u32::from(*byte)) & 0xFF) as usize;
-        crc = CRC_TABLE[index] ^ (crc >> 8);
-    }
-    crc ^ 0xFFFF_FFFF
+    reims_core::units::crc32_ieee(bytes)
 }
 
 /// Redacts sensitive material from text in a fixed, predictable order.

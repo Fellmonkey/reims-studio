@@ -1,0 +1,728 @@
+//! Packetbridge sessions for a VM's network mode: the open
+//! bridge/management-relay registry, bridge counters, and the
+//! Linux TAP preparation for bridge mode. Split out of `vm.rs`
+//! (now `vm/mod.rs`) by concern; the TAP counters and session
+//! handling here are byte-for-byte the pre-split code.
+
+use super::create::{load_vm_config, vm_toml};
+#[cfg(any(target_os = "linux", test))]
+use crate::host_setup;
+use reims_core::prelude::{NetworkMode, Validate, VmConfig, effective_network_config};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+
+/// One VM's open packetbridge endpoints: the main bridge (bridge mode
+/// only, Windows capture path) and the management relay (bridge and
+/// off modes). On Linux bridge mode there is no `Bridge` at all: the
+/// main NIC is a kernel TAP device prepared at open and owned through
+/// `linux_tap`/`linux_tap_created` below (always `None`/`false` off
+/// Linux).
+struct PacketBridgeSession {
+    bridge: Option<reims_packetbridge::Bridge>,
+    relay: Option<reims_packetbridge::relay::ManagementRelay>,
+    /// The TAP interface this session prepared for the VM (Linux
+    /// bridge mode only).
+    linux_tap: Option<String>,
+    /// Whether this session created `linux_tap` (a pre-existing TAP
+    /// from a crashed launcher is reused and left in place at close).
+    linux_tap_created: bool,
+}
+
+impl PacketBridgeSession {
+    fn close(&mut self) {
+        if let Some(mut bridge) = self.bridge.take() {
+            bridge.close();
+        }
+        if let Some(mut relay) = self.relay.take() {
+            relay.close();
+        }
+        // Best-effort TAP cleanup, only for a TAP this session created:
+        // a manually removed device (or a dismissed elevation prompt)
+        // must never fail the VM stop. The shared bridge (`reimsbr0`)
+        // is host state and is never torn down here.
+        if let Some(tap) = self.linux_tap.take()
+            && self.linux_tap_created
+        {
+            delete_linux_tap(&tap);
+        }
+        self.linux_tap_created = false;
+    }
+}
+
+/// Process-wide registry of open packetbridge sessions, by VM name —
+/// the minimal home for `Bridge`/`ManagementRelay` handles that must
+/// outlive the start/resume worker threads but die with the VM. Stop
+/// paths close through it (see `CtlClient::stop`/`stop_force`); open
+/// replaces any previous session for the VM (resume after suspend,
+/// restart), so a leftover from a suspend that sealed while the bridge
+/// was up is closed here before the new listeners bind the same
+/// sockets. A launcher crash while a VM runs leaves the QEMU chardevs
+/// pointing at dead sockets — the guest's bridge/off NIC simply has no
+/// carrier until the next launcher session reopens the session at the
+/// next start; that is the documented MVP limitation.
+static NETWORK_SESSIONS: OnceLock<Mutex<HashMap<String, PacketBridgeSession>>> = OnceLock::new();
+
+fn network_sessions() -> &'static Mutex<HashMap<String, PacketBridgeSession>> {
+    NETWORK_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Live packetbridge counters for `name` — `(sent, received,
+/// dropped, is_tap)` — when a bridge session is open for it (bridge
+/// mode, VM started). On the Windows capture path the counters are
+/// the bridge hub's frame counts; on Linux there is no hub, so the
+/// TAP device's kernel byte counters stand in (sent/received are
+/// `tx_bytes`/`rx_bytes`, dropped is 0 — sysfs has no frame-drop
+/// number for the pair) and `is_tap` marks the source. The
+/// dashboard network card reads these for its status line; `None`
+/// means no bridge is up (NAT/off, or the VM is stopped). The
+/// registry lock is held only for the counter reads, never across
+/// a close (the sysfs reads run after it drops).
+pub(crate) fn bridge_stats(name: &str) -> Option<(u64, u64, u64, bool)> {
+    let tap = {
+        let sessions = network_sessions().lock().ok()?;
+        let session = sessions.get(name)?;
+        if let Some(bridge) = session.bridge.as_ref() {
+            let (sent, received) = bridge.stats();
+            return Some((sent, received, bridge.dropped(), false));
+        }
+        session.linux_tap.clone()?
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let (sent, received) = tap_sysfs_stats(&tap)?;
+        Some((sent, received, 0, true))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = tap;
+        None
+    }
+}
+
+/// One sysfs byte counter of `tap` (`tx_bytes`/`rx_bytes` under
+/// `/sys/class/net/<tap>/statistics`), parsed from its decimal
+/// text. `None` on any read/parse failure (device gone, host
+/// without sysfs) — the caller then shows no stats line.
+#[cfg(target_os = "linux")]
+fn tap_sysfs_counter(tap: &str, file: &str) -> Option<u64> {
+    if !linux_safe_iface_name(tap) {
+        return None;
+    }
+    let path = Path::new("/sys/class/net")
+        .join(tap)
+        .join("statistics")
+        .join(file);
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// `(tx_bytes, rx_bytes)` of the Linux TAP device `tap`, in the
+/// `(sent, received)` order [`bridge_stats`] reports.
+#[cfg(target_os = "linux")]
+fn tap_sysfs_stats(tap: &str) -> Option<(u64, u64)> {
+    Some((
+        tap_sysfs_counter(tap, "tx_bytes")?,
+        tap_sysfs_counter(tap, "rx_bytes")?,
+    ))
+}
+
+/// Closes `name`'s packetbridge session, when one is open. Called by
+/// the stop paths in `actions::ctl` once QEMU is gone (and by the start
+/// path when the start itself failed, so no listener leaks).
+pub(crate) fn close_network_session(name: &str) {
+    let session = network_sessions()
+        .lock()
+        .ok()
+        .and_then(|mut sessions| sessions.remove(name));
+    // Close outside the lock: joining bridge threads must not block
+    // other VMs' starts.
+    if let Some(mut session) = session {
+        session.close();
+    }
+}
+
+/// Opens `name`'s packetbridge session for `config`'s network mode,
+/// replacing any previous one: NAT opens nothing, off opens only the
+/// management relay, bridge additionally opens the main bridge on the
+/// configured uplink. Listeners bind before QEMU starts, so the
+/// guest chardevs can connect as clients. On Linux bridge mode opens
+/// no listener at all: it prepares the VM's kernel TAP device on the
+/// selected bridge instead (see `prepare_linux_bridge_tap`), and only
+/// the relay binds. An unavailable Npcap (on Windows) or a
+/// down/wireless/missing uplink (everywhere) is refused here, before
+/// QEMU exists.
+pub(super) fn open_network_session(
+    root: &Path,
+    name: &str,
+    config: &VmConfig,
+) -> Result<(), String> {
+    let network = effective_network_config(config);
+    if matches!(network.mode, NetworkMode::Nat) {
+        close_network_session(name);
+        return Ok(());
+    }
+    close_network_session(name);
+    let sockets = crate::actions::ctl::network_socket_paths(root, name);
+    let mut session = PacketBridgeSession {
+        bridge: None,
+        relay: None,
+        linux_tap: None,
+        linux_tap_created: false,
+    };
+    if matches!(network.mode, NetworkMode::Bridge) {
+        // Linux: the main NIC is a kernel TAP device on a host bridge.
+        // No capture hub is opened (there is none on Linux by design);
+        // preparing the TAP is the whole main-NIC session, and the
+        // relay below is shared with every platform.
+        #[cfg(target_os = "linux")]
+        {
+            if network.needs_uplink() {
+                return Err(format!(
+                    "cannot start bridge networking for {name}: no uplink adapter is configured"
+                ));
+            }
+            let stored_key = network.uplink_guid.clone().unwrap_or_default();
+            let (tap, created) = prepare_linux_bridge_tap(name, &stored_key)?;
+            session.linux_tap = Some(tap);
+            session.linux_tap_created = created;
+        }
+        // Windows (and every other non-Linux host): the packetbridge
+        // capture hub. Adapter matching is delegated to the crate's
+        // `resolve_by_key` — the single point that keeps stored
+        // `"{GUID}"` spellings matching — instead of re-implementing
+        // GUID normalization here.
+        #[cfg(not(target_os = "linux"))]
+        {
+            reims_packetbridge::available()
+                .map_err(|error| format!("cannot start bridge networking for {name}: {error}"))?;
+            if network.needs_uplink() {
+                return Err(format!(
+                    "cannot start bridge networking for {name}: no uplink adapter is configured"
+                ));
+            }
+            let stored_key = network.uplink_guid.clone().unwrap_or_default();
+            let resolved = reims_packetbridge::resolve_by_key(&stored_key).map_err(|error| {
+                format!(
+                    "cannot start bridge networking for {name}: uplink adapter {stored_key} was not found or cannot bridge: {error}"
+                )
+            })?;
+            if resolved.wireless {
+                return Err(format!(
+                    "cannot start bridge networking for {name}: {}",
+                    reims_packetbridge::WIRELESS_UPLINK_UNSUPPORTED
+                ));
+            }
+            let mac = reims_packetbridge::parse_mac(&config.mac)
+                .map_err(|error| format!("invalid guest MAC for {name}: {error}"))?;
+            let cfg = reims_packetbridge::BridgeConfig::new(
+                sockets.bridge.clone(),
+                mac,
+                resolved.capture_guid,
+                resolved.physical_index,
+            );
+            session.bridge = Some(
+                reims_packetbridge::Bridge::open(cfg)
+                    .map_err(|error| format!("cannot open packetbridge for {name}: {error}"))?,
+            );
+        }
+    }
+    match reims_packetbridge::relay::ManagementRelay::open(&sockets.mgmt_out, &sockets.mgmt_in) {
+        Ok(relay) => session.relay = Some(relay),
+        Err(error) => {
+            session.close();
+            return Err(format!("cannot open management relay for {name}: {error}"));
+        }
+    }
+    if let Ok(mut sessions) = network_sessions().lock() {
+        sessions.insert(name.to_owned(), session);
+    }
+    Ok(())
+}
+
+/// Whether `name` is safe to interpolate into an `ip link` command: a
+/// kernel interface name (1–15 bytes — `IFNAMSIZ` minus the NUL — of
+/// `[A-Za-z0-9_.-]`, never starting with `-`, never `.`/`..`). Anything
+/// the shell could read as an option or a separator is refused, so the
+/// elevated command strings built below stay inert.
+pub(super) fn linux_safe_iface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !name.starts_with('-')
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+}
+
+/// One Linux TAP preparation broken into the exact `ip` steps it needs.
+/// Pure data plus rendering, so the command strings are pinned by tests
+/// on every host; only [`prepare_linux_bridge_tap`] (Linux-only) runs
+/// them. Every field is validated by the builder's callers before the
+/// plan exists — the rendering never sanitizes, it interpolates.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LinuxTapPlan {
+    pub(super) tap: String,
+    pub(super) bridge: String,
+    pub(super) uplink: String,
+    pub(super) user: String,
+    pub(super) create_tap: bool,
+    pub(super) attach_uplink: bool,
+    pub(super) bridge_up: bool,
+    pub(super) attach_tap: bool,
+    pub(super) tap_up: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxTapPlan {
+    /// The `ip` steps, in execution order: create the TAP owned by the
+    /// invoking user, claim the physical uplink for the shared bridge
+    /// (once — later starts find it attached), bring the bridge up,
+    /// enslave the TAP, bring it up. Steps already in their desired
+    /// state are absent, so a warm attach renders an empty plan.
+    pub(super) fn commands(&self) -> Vec<String> {
+        let mut commands = Vec::new();
+        if self.create_tap {
+            commands.push(format!(
+                "ip tuntap add dev {} mode tap user {}",
+                self.tap, self.user
+            ));
+        }
+        if self.attach_uplink {
+            commands.push(format!(
+                "ip link set {} master {}",
+                self.uplink, self.bridge
+            ));
+        }
+        if self.bridge_up {
+            commands.push(format!("ip link set {} up", self.bridge));
+        }
+        if self.attach_tap {
+            commands.push(format!("ip link set {} master {}", self.tap, self.bridge));
+        }
+        if self.tap_up {
+            commands.push(format!("ip link set {} up", self.tap));
+        }
+        commands
+    }
+
+    /// The steps as one elevated shell line (`a && b && ...`).
+    pub(super) fn shell(&self) -> String {
+        self.commands().join(" && ")
+    }
+
+    /// The manual equivalent of running the plan, for error messages
+    /// when elevation is unavailable or refused. The names in a plan
+    /// are validated shell-inert (see [`linux_safe_iface_name`] and
+    /// `host_setup::validated_username`), so single-quoting the joined
+    /// line cannot break out.
+    pub(super) fn manual(&self) -> String {
+        format!("pkexec sh -c '{}'", self.shell())
+    }
+}
+
+/// The pure TAP-preparation decision: given the resolved uplink, the
+/// enumerated adapters, this VM's deterministic TAP name derived from
+/// `vm_name`, and the raw `$USER` value, the `(plan, created)` the
+/// Linux start path must execute — or the refusal detail (without the
+/// `cannot start bridge networking for <name>:` prefix the caller
+/// adds). No host probing, no spawns, no sysfs: every fact arrives as
+/// a parameter, so the missing-bridge / foreign-bridge-port /
+/// occupied-TAP-name / invalid-user refusals are testable on every
+/// host, not only on Linux. `user_raw` is validated only when the
+/// plan actually creates the TAP (the only step that names an owner).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn linux_tap_decision(
+    vm_name: &str,
+    uplink_name: &str,
+    uplink_is_bridge: bool,
+    uplink_bridge_of: Option<&str>,
+    adapters: &[reims_packetbridge::Adapter],
+    user_raw: Option<&str>,
+) -> Result<(LinuxTapPlan, bool), String> {
+    if !linux_safe_iface_name(uplink_name) {
+        return Err(format!(
+            "uplink interface name {uplink_name:?} is not safe to hand to ip link"
+        ));
+    }
+    let by_key = |key: &str| adapters.iter().find(|adapter| adapter.key == key);
+
+    let (bridge, attach_uplink, bridge_up) = if uplink_is_bridge {
+        let up = by_key(uplink_name).is_some_and(|adapter| adapter.status != "Up");
+        (uplink_name.to_owned(), false, up)
+    } else {
+        let bridge_name = reims_packetbridge::LINUX_DEFAULT_BRIDGE;
+        let Some(bridge_adapter) = by_key(bridge_name) else {
+            return Err(format!(
+                "bridge {bridge_name} does not exist: apply the bridge-prepare Doctor \
+                 fix or run: sudo ip link add name {bridge_name} type bridge && \
+                 sudo ip link set {bridge_name} up"
+            ));
+        };
+        if !bridge_adapter.is_bridge {
+            return Err(format!(
+                "interface {bridge_name} exists but is not a bridge; remove it or \
+                 pick a bridge interface as the uplink adapter"
+            ));
+        }
+        match uplink_bridge_of {
+            Some(member) if member == bridge_name => {
+                (bridge_name.to_owned(), false, bridge_adapter.status != "Up")
+            }
+            Some(other) => {
+                return Err(format!(
+                    "uplink {uplink_name} is already a port of bridge {other}: pick {other} as \
+                     the uplink adapter instead of moving it"
+                ));
+            }
+            None => (bridge_name.to_owned(), true, bridge_adapter.status != "Up"),
+        }
+    };
+    if !linux_safe_iface_name(&bridge) {
+        return Err(format!(
+            "bridge interface name {bridge:?} is not safe to hand to ip link"
+        ));
+    }
+
+    let tap = reims_packetbridge::tap_ifname_for(vm_name);
+    let (create_tap, attach_tap, tap_up, created) = match by_key(&tap) {
+        Some(existing) => {
+            if existing.loopback || existing.wireless || existing.is_bridge {
+                return Err(format!(
+                    "interface {tap} already exists and is not a free TAP name \
+                     (loopback={}, wireless={}, bridge={}); refusing to claim it",
+                    existing.loopback, existing.wireless, existing.is_bridge
+                ));
+            }
+            (
+                false,
+                existing.bridge_of.as_deref() != Some(bridge.as_str()),
+                existing.status != "Up",
+                false,
+            )
+        }
+        None => (true, true, true, true),
+    };
+
+    // The TAP must be owned by the invoking user so QEMU (same user)
+    // can open it; the name is only interpolated into the create step,
+    // and only validated names ever reach the elevated shell.
+    let user = if create_tap {
+        host_setup::validated_username(user_raw).ok_or_else(|| {
+            format!(
+                "no validated user name ($USER) to own the TAP device; run manually: \
+                 sudo ip tuntap add dev {tap} mode tap user <your-user-name> && \
+                 sudo ip link set {tap} master {bridge} && sudo ip link set {tap} up"
+            )
+        })?
+    } else {
+        String::new()
+    };
+
+    Ok((
+        LinuxTapPlan {
+            tap,
+            bridge,
+            uplink: uplink_name.to_owned(),
+            user,
+            create_tap,
+            attach_uplink,
+            bridge_up,
+            attach_tap,
+            tap_up,
+        },
+        created,
+    ))
+}
+
+/// Runs one elevated shell line through the desktop privilege helper
+/// (`pkexec`, falling back to `sudo` — the `host_setup::apply` pattern),
+/// bounded so a dismissed prompt cannot hang the start worker forever.
+///
+/// # Errors
+///
+/// Returns the helper's failure detail (empty output, spawn failure, or
+/// the 300 s bound) for the caller to wrap with the manual command.
+#[cfg(target_os = "linux")]
+fn run_linux_pkexec(shell: &str) -> Result<(), String> {
+    let helper = reims_platform::elevation_helper();
+    let output = reims_platform::run_bounded_output_path(
+        Path::new(helper),
+        &["sh", "-c", shell],
+        std::time::Duration::from_secs(300),
+    )
+    .ok_or_else(|| format!("{helper} did not answer within 300 seconds"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(crate::output::detail(&output))
+    }
+}
+
+/// Deletes a TAP device this session created, elevated and best-effort:
+/// every failure (already gone, prompt dismissed, timeout) is ignored —
+/// a stale TAP is reused by the next start's deterministic name, while
+/// a failed VM stop would be the worse outcome.
+fn delete_linux_tap(tap: &str) {
+    if !linux_safe_iface_name(tap) {
+        return;
+    }
+    let helper = reims_platform::elevation_helper();
+    let shell = format!("ip link del dev {tap}");
+    let _ = reims_platform::run_bounded_output_path(
+        Path::new(helper),
+        &["sh", "-c", &shell],
+        std::time::Duration::from_secs(60),
+    );
+}
+
+/// Prepares the kernel TAP device for `name`'s Linux bridge mode and
+/// returns `(tap_ifname, created)`: the deterministic per-VM TAP name
+/// (see `reims_packetbridge::tap_ifname_for`) and whether this call
+/// created it (only then does the session delete it at close).
+///
+/// Steps, each refused before QEMU exists with the manual command in
+/// the sentence: the TAP prerequisites (iproute2 + `/dev/net/tun`), the
+/// stored uplink resolved by key through the packetbridge crate
+/// (wireless/loopback/down/missing already refused there), then —
+/// only when something is not already in its desired state — one
+/// elevated `ip` sequence: create the TAP owned by the invoking user,
+/// enslave the selected physical uplink to the shared `reimsbr0`
+/// bridge (once, when it is not a port of any bridge; a port of a
+/// *different* bridge is refused instead of being silently moved),
+/// bring the bridge up, enslave the TAP, bring it up. When the
+/// selected uplink is itself a bridge the TAP joins that bridge and
+/// `reimsbr0` is never touched. A missing `reimsbr0` refuses with the
+/// Doctor `bridge-prepare` fix named — creating host bridges is a
+/// Doctor action, not a silent start side effect; attaching the
+/// *chosen uplink* to the existing bridge at start is the one
+/// documented exception (it is the VM's own selection taking effect).
+#[cfg(target_os = "linux")]
+fn prepare_linux_bridge_tap(name: &str, stored_key: &str) -> Result<(String, bool), String> {
+    let fail = |detail: String| format!("cannot start bridge networking for {name}: {detail}");
+
+    let prerequisites = reims_packetbridge::linux_prerequisites();
+    if !prerequisites.is_ready() {
+        return Err(fail(format!(
+            "Linux TAP bridge prerequisites are missing: {}. Install iproute2 and \
+             load the tun module (modprobe tun).",
+            prerequisites.missing().join(", ")
+        )));
+    }
+    let resolved = reims_packetbridge::resolve_by_key(stored_key).map_err(|error| {
+        fail(format!(
+            "uplink adapter {stored_key} was not found or cannot bridge: {error}"
+        ))
+    })?;
+    let adapters = reims_packetbridge::list_adapters()
+        .map_err(|error| fail(format!("cannot enumerate network adapters: {error}")))?;
+    let user_raw = std::env::var("USER").ok();
+    // The bridge/tap plan itself is the pure decision in
+    // `linux_tap_decision` (host-probed facts in, plan or refusal
+    // detail out); this wrapper only adds the name prefix and runs
+    // the elevated shell when the plan is not already satisfied.
+    let (plan, created) = linux_tap_decision(
+        name,
+        &resolved.name,
+        resolved.is_bridge,
+        resolved.bridge_of.as_deref(),
+        &adapters,
+        user_raw.as_deref(),
+    )
+    .map_err(|detail| fail(detail))?;
+    let shell = plan.shell();
+    if !shell.is_empty() {
+        run_linux_pkexec(&shell).map_err(|detail| {
+            fail(format!(
+                "preparing the TAP device failed ({detail}); run manually: {}",
+                plan.manual()
+            ))
+        })?;
+    }
+    Ok((plan.tap.clone(), created))
+}
+
+/// Mints a management MAC for `config` when its network mode needs one
+/// (bridge/off) and it has none yet: a locally administered
+/// `52:54:00:xx:xx:xx` unlike the guest's main MAC and every address in
+/// `taken` (case-insensitive). Pure apart from the randomness, so the
+/// VM-settings setter can use it with the addresses it knows; the
+/// start path passes every sibling VM's MACs (see
+/// [`ensure_network_mgmt_mac`]). NAT configs and configs that already
+/// carry a management MAC are left untouched.
+///
+/// The draw itself is the canonical clone generator
+/// ([`crate::vm_clone::generate_unique_mac`], byte-injected here with
+/// `rand`): it spells uppercase hex, so a MAC minted here lands in
+/// `vm.toml` uppercase where this function used to write lowercase.
+/// The contract validator accepts either case (`is_hex_id` covers
+/// `a-fA-F`) and every comparison of stored MACs is case-insensitive,
+/// so the spelling change is inert.
+pub(crate) fn enable_bridge_mac(config: &mut VmConfig, taken: &[String]) {
+    let mut network = effective_network_config(config);
+    if matches!(network.mode, NetworkMode::Nat) || network.mgmt_mac.is_some() {
+        return;
+    }
+    let mut taken: Vec<String> = taken.to_vec();
+    taken.push(config.mac.clone());
+    loop {
+        if let Some(mac) =
+            crate::vm_clone::generate_unique_mac(&taken, &mut || rand::random::<u8>())
+        {
+            network.mgmt_mac = Some(mac);
+            break;
+        }
+    }
+    config.set_network_config(network);
+}
+
+/// Ensures `config` (one VM under `root`) carries a management MAC when
+/// its mode needs one, minting and persisting it on first use. The
+/// taken-list is every sibling VM's main and management MAC, read
+/// best-effort from `vms/*/vm.toml`. Nothing is written when the mode
+/// is NAT or a MAC already exists.
+pub(super) fn ensure_network_mgmt_mac(
+    root: &Path,
+    name: &str,
+    config: &mut VmConfig,
+) -> Result<(), String> {
+    let network = effective_network_config(config);
+    if matches!(network.mode, NetworkMode::Nat) || network.mgmt_mac.is_some() {
+        return Ok(());
+    }
+    let mut taken = vec![config.mac.clone()];
+    if let Ok(entries) = std::fs::read_dir(root.join("vms")) {
+        for entry in entries.flatten() {
+            let Some(sibling) = load_vm_config(root, &entry.file_name().to_string_lossy()) else {
+                continue;
+            };
+            let sibling_mgmt = effective_network_config(&sibling).mgmt_mac;
+            taken.push(sibling.mac);
+            if let Some(mac) = sibling_mgmt {
+                taken.push(mac);
+            }
+        }
+    }
+    enable_bridge_mac(config, &taken);
+    config.validate().map_err(|error| error.to_string())?;
+    crate::fsutil::write_toml(&vm_toml(root, name), config).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::linux_tap_decision;
+    use reims_packetbridge::Adapter;
+
+    /// One enumerated adapter as the decision reads it: `status` is the
+    /// sysfs-style `"Up"`/`"Disconnected"` spelling.
+    fn adapter(name: &str, status: &str) -> Adapter {
+        Adapter {
+            key: name.to_owned(),
+            index: 0,
+            guid: String::new(),
+            name: name.to_owned(),
+            description: String::new(),
+            status: status.to_owned(),
+            speed: String::new(),
+            wireless: false,
+            loopback: false,
+            is_bridge: false,
+            bridge_of: None,
+            members: Vec::new(),
+        }
+    }
+
+    fn bridge(name: &str) -> Adapter {
+        Adapter {
+            is_bridge: true,
+            ..adapter(name, "Up")
+        }
+    }
+
+    #[test]
+    fn tap_decision_cold_start_plans_the_full_sequence() {
+        let adapters = vec![bridge("reimsbr0"), adapter("eth0", "Up")];
+        let (plan, created) =
+            linux_tap_decision("testvm", "eth0", false, None, &adapters, Some("alice"))
+                .expect("cold-start decision");
+        assert!(created, "the TAP does not exist yet, so it is created");
+        assert!(plan.create_tap && plan.attach_uplink && plan.attach_tap && plan.tap_up);
+        assert!(!plan.bridge_up, "reimsbr0 is already up");
+        assert_eq!(plan.user, "alice");
+        assert_eq!(plan.bridge, "reimsbr0");
+        assert_eq!(plan.uplink, "eth0");
+    }
+
+    #[test]
+    fn tap_decision_refuses_a_missing_shared_bridge() {
+        let adapters = vec![adapter("eth0", "Up")];
+        let error = linux_tap_decision("testvm", "eth0", false, None, &adapters, Some("alice"))
+            .expect_err("no reimsbr0 must refuse");
+        assert!(error.contains("reimsbr0 does not exist"), "{error}");
+    }
+
+    #[test]
+    fn tap_decision_refuses_an_uplink_that_is_a_port_of_a_foreign_bridge() {
+        let adapters = vec![bridge("reimsbr0"), adapter("eth0", "Up")];
+        let error = linux_tap_decision(
+            "testvm",
+            "eth0",
+            false,
+            Some("br0"),
+            &adapters,
+            Some("alice"),
+        )
+        .expect_err("a port of br0 must refuse instead of being moved");
+        assert!(error.contains("already a port of bridge br0"), "{error}");
+    }
+
+    #[test]
+    fn tap_decision_refuses_an_occupied_tap_name() {
+        let tap = reims_packetbridge::tap_ifname_for("testvm");
+        let mut occupant = adapter(&tap, "Up");
+        occupant.loopback = true;
+        let adapters = vec![bridge("reimsbr0"), adapter("eth0", "Up"), occupant];
+        let error = linux_tap_decision("testvm", "eth0", false, None, &adapters, Some("alice"))
+            .expect_err("an occupied TAP name must refuse");
+        assert!(
+            error.contains(&format!(
+                "interface {tap} already exists and is not a free TAP name"
+            )),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn tap_decision_refuses_an_invalid_user_when_creating_the_tap() {
+        let adapters = vec![bridge("reimsbr0"), adapter("eth0", "Up")];
+        for user in [
+            None,
+            Some(""),
+            Some("bad user"),
+            Some("a;rm -rf /"),
+            Some("-root"),
+        ] {
+            let error = linux_tap_decision("testvm", "eth0", false, None, &adapters, user)
+                .expect_err("an unusable owner name must refuse");
+            assert!(
+                error.contains("no validated user name"),
+                "{user:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn tap_decision_warm_attach_needs_no_user_and_no_creation() {
+        let tap = reims_packetbridge::tap_ifname_for("testvm");
+        let mut existing = adapter(&tap, "Up");
+        existing.bridge_of = Some(String::from("reimsbr0"));
+        let adapters = vec![bridge("reimsbr0"), adapter("eth0", "Up"), existing];
+        let (plan, created) =
+            linux_tap_decision("testvm", "eth0", false, Some("reimsbr0"), &adapters, None)
+                .expect("warm attach needs no owner name");
+        assert!(!created);
+        assert!(!plan.create_tap && !plan.attach_uplink && !plan.attach_tap && !plan.tap_up);
+        assert!(plan.commands().is_empty(), "{:?}", plan.commands());
+    }
+}

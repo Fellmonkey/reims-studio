@@ -1,0 +1,464 @@
+//! Guest-side provisioning artefacts: the embedded guest
+//! binaries, the LaunchAgent/DNS-proxy plists and install
+//! scripts rendered from them, and the host-settings/kext
+//! helpers applied right after VM creation.
+//! Split out of `vm.rs` (now `vm/mod.rs`) by concern.
+
+use crate::AppError;
+use crate::AppResult;
+use crate::constants;
+use std::path::{Path, PathBuf};
+
+/// Applies the host-side OpenCore settings right after VM creation, off the
+/// UI thread. This is the same write [`crate::vm::set_vm_settings`]
+/// performs, without needing the app state, so a failure here never
+/// fails the VM creation.
+pub(crate) fn apply_host_settings_sync(root: &Path, name: &str) -> Result<(), String> {
+    super::settings::apply_vm_update(root, name, |config| {
+        config.scan_policy = constants::SCAN_POLICY;
+    })?;
+    Ok(())
+}
+
+/// Guest kexts in the order `set.toml` declares them, which is OpenCore's
+/// Kernel > Add order. Falls back to alphabetical order for older bundles.
+pub(crate) fn kexts_in_order(
+    guest: &Path,
+    tr: &crate::i18n::Translator,
+) -> AppResult<Vec<PathBuf>> {
+    let set = guest.join("set.toml");
+    let mut names = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(&set) {
+        for line in text.lines() {
+            if let Some(value) = line.trim().strip_prefix("BundlePath = \"")
+                && let Some((name, _)) = value.split_once('"')
+            {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    if !names.is_empty() {
+        let ordered = names
+            .into_iter()
+            .map(|name| guest.join(name))
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        if !ordered.is_empty() {
+            return Ok(ordered);
+        }
+    }
+    let mut kexts = std::fs::read_dir(guest)
+        .map_err(|error| tr.task_error("vm-kexts-list", error))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.extension().is_some_and(|ext| ext == "kext"))
+        .collect::<Vec<_>>();
+    kexts.sort();
+    Ok(kexts)
+}
+
+pub(crate) const GUEST_AGENT_PLIST: &str =
+    include_str!("../../../../guest-agent/reims-clip-agent.plist");
+
+/// Prebuilt x86_64 macOS guest binaries, embedded into the launcher at
+/// build time from `crates/app/assets-prebuilt/` (staged by `build.rs`;
+/// the release pipeline downloads the macOS build artifacts there before
+/// building the launcher, so the launcher `.exe` checksum covers them).
+/// An empty slice means this build was compiled without the staged
+/// artifacts (a plain dev build): `prepare_guest_agent` then refuses with
+/// a clear error instead of serving nothing.
+pub(crate) const GUEST_AGENT_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guest-agent"));
+pub(crate) const GUEST_WINGEOM_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wingeom"));
+pub(crate) const GUEST_OVERLAYD_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlayd"));
+
+/// Version the guest agent is expected to report when it runs the binary
+/// embedded in this build: the app crate's own version. Release builds bump
+/// the app and `guest-agent` crates together, so a report naming any other
+/// version (`agent_version=<crate version>`, emitted unconditionally by the
+/// Rust agent) means the guest still runs an older install — autoupdate of
+/// the guest agent does not exist, only a bootstrap reinstall.
+pub(crate) const GUEST_AGENT_EXPECTED_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Names of the embedded guest binaries that are empty in this build.
+fn missing_guest_binaries() -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if GUEST_AGENT_BIN.is_empty() {
+        missing.push("guest-agent");
+    }
+    if GUEST_WINGEOM_BIN.is_empty() {
+        missing.push("wingeom");
+    }
+    if GUEST_OVERLAYD_BIN.is_empty() {
+        missing.push("overlayd");
+    }
+    missing
+}
+
+/// Single-quotes `value` for a POSIX shell script; delegates to the
+/// canonical [`crate::args::shell_quote_str`] so the quoting idiom
+/// exists exactly once.
+pub(crate) fn shell_quote(value: &str) -> String {
+    crate::args::shell_quote_str(value)
+}
+
+/// XML-escapes `&`, `<` and `>` for the plist token value, `&` first so
+/// the escapes introduced for the other two are not themselves escaped.
+pub(crate) fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Renders the LaunchAgent plist for the guest: the bridge token and the
+/// SLIRP gateway are substituted into the template's environment and the
+/// bridge port replaces the template's `8080`. A non-default clipboard
+/// text limit rides along as `REIMS_CLIPBOARD_MAX_BYTES` (the guest
+/// agent's legacy-text cap), inserted right after the port entry — the
+/// template itself carries no such entry, and at the default limit the
+/// rendered plist stays byte-identical to the historical form. The
+/// `ProgramArguments`
+/// binary path keeps the `/usr/local/bin/guest-agent` placeholder: the
+/// guest home is unknown on the host, so the install script rewrites it
+/// to the absolute `$HOME/.local/share/reims/guest-agent` (the same
+/// sed mechanic the shell agent used).
+pub(crate) fn render_guest_plist(
+    token: &str,
+    bridge_port: u16,
+    clipboard_text_max_bytes: u64,
+) -> String {
+    let plist = GUEST_AGENT_PLIST
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("REPLACE_WITH_GENERATED_TOKEN", &xml_escape(token))
+        .replace("REPLACE_WITH_SLIRP_GATEWAY", constants::SLIRP_GATEWAY)
+        .replace(
+            &format!("<string>{}</string>", constants::DEFAULT_BRIDGE_PORT),
+            &format!("<string>{bridge_port}</string>"),
+        );
+    const DEFAULT_TEXT_MAX_BYTES: u64 = reims_core::contracts::DEFAULT_CLIPBOARD_TEXT_BYTES as u64;
+    if clipboard_text_max_bytes == DEFAULT_TEXT_MAX_BYTES {
+        plist
+    } else {
+        // The port entry is the insertion anchor: it is unique in the
+        // template, and the XML-escaped token above cannot contain a
+        // literal `<string>…</string>` spelling. The value is decimal
+        // digits only, so it needs no escaping.
+        plist.replace(
+            &format!("<string>{bridge_port}</string>"),
+            &format!(
+                "<string>{bridge_port}</string>\n    <key>REIMS_CLIPBOARD_MAX_BYTES</key>\n    <string>{clipboard_text_max_bytes}</string>"
+            ),
+        )
+    }
+}
+
+/// The `curl` options every guest bridge download shares: bounded
+/// connect/total time plus a short retry, so a wedged bridge fails
+/// loudly instead of hanging the guest-side script.
+pub(crate) const GUEST_CURL_OPTS: &str =
+    "--connect-timeout 5 --max-time 30 --retry 2 --retry-delay 1";
+
+/// The shared head of every token-carrying guest script: shebang,
+/// `set -eu`, the bridge `base=` URL and the single-quoted bearer
+/// `token=` line. `guest_install_script` and
+/// [`guest_dns_apply_script`] both open with exactly these lines.
+fn guest_script_header(token: &str, bridge_port: u16) -> String {
+    format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         base=http://{}:{bridge_port}\n\
+         token={}\n",
+        constants::SLIRP_GATEWAY,
+        shell_quote(token)
+    )
+}
+
+/// The `--version` smoke gate both token-carrying guest scripts run on a
+/// freshly downloaded guest-agent binary before touching the installed
+/// one: `binary` is the already-quoted tmp path, `message` the full
+/// `error: ...` line (its suffix names what the abort protects).
+fn guest_smoke_block(binary: &str, message: &str) -> String {
+    format!(
+        "if ! {binary} --version >/dev/null 2>&1; then\n\
+         echo \"{message}\" >&2\n\
+         exit 1\n\
+         fi\n"
+    )
+}
+
+/// Builds the guest-side install script served as `share/install.sh`.
+/// It downloads the embedded binaries and the plist from the bridge
+/// `/files/` channel into `.tmp` siblings, smoke-checks the agent
+/// binary with `--version` (a failure aborts the install with a visible
+/// error before the running agent is touched), only then unloads the
+/// old job, renames everything into place, rewrites the plist binary
+/// path (guarded: a missing placeholder before the `sed`, or one left
+/// behind after it, aborts loudly instead of silently loading a
+/// LaunchAgent pointing at a nonexistent path), removes the stale
+/// shell-era script and lock files, and loads the new LaunchAgent.
+/// There is no shell or `swiftc` fallback: a
+/// missing binary fails the download/`curl -f` steps loudly.
+pub(crate) fn guest_install_script(token: &str, bridge_port: u16) -> String {
+    let header = guest_script_header(token, bridge_port);
+    let curl_opts = GUEST_CURL_OPTS;
+    let smoke = guest_smoke_block(
+        "\"$HOME/.local/share/reims/guest-agent.tmp\"",
+        "error: downloaded guest-agent binary failed its --version smoke check; installation aborted",
+    );
+    format!(
+        "{header}mkdir -p \"$HOME/Library/LaunchAgents\" \"$HOME/.local/bin\" \"$HOME/.local/share/reims\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/guest-agent\" -o \"$HOME/.local/share/reims/guest-agent.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/wingeom\" -o \"$HOME/.local/share/reims/wingeom.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/overlayd\" -o \"$HOME/.local/share/reims/overlayd.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/reims-clip-agent.plist\" -o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\"\n\
+         chmod +x \"$HOME/.local/share/reims/guest-agent.tmp\" \"$HOME/.local/share/reims/wingeom.tmp\" \"$HOME/.local/share/reims/overlayd.tmp\"\n\
+         {smoke}launchctl unload \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\" 2>/dev/null || true\n\
+         mv \"$HOME/.local/share/reims/guest-agent.tmp\" \"$HOME/.local/share/reims/guest-agent\"\n\
+         mv \"$HOME/.local/share/reims/wingeom.tmp\" \"$HOME/.local/share/reims/wingeom\"\n\
+         mv \"$HOME/.local/share/reims/overlayd.tmp\" \"$HOME/.local/share/reims/overlayd\"\n\
+         mv \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         agent_bin=\"$HOME/.local/share/reims/guest-agent\"\n\
+         agent_bin_escaped=$(printf '%s' \"$agent_bin\" | sed -e 's/\\\\/\\\\\\\\/g' -e 's/&/\\\\&/g' -e 's/|/\\\\|/g')\n\
+         if ! grep -qF '/usr/local/bin/guest-agent' \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"; then\n\
+         echo \"error: downloaded plist is missing the /usr/local/bin/guest-agent placeholder; installation aborted\" >&2\n\
+         exit 1\n\
+         fi\n\
+         sed -i '' \"s|/usr/local/bin/guest-agent|$agent_bin_escaped|\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         if grep -qF '/usr/local/bin/guest-agent' \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"; then\n\
+         echo \"error: failed to rewrite the /usr/local/bin/guest-agent placeholder in the plist; installation aborted\" >&2\n\
+         exit 1\n\
+         fi\n\
+         rm -f \"$HOME/.local/bin/reims-clip-agent.sh\" \"$HOME/.local/bin/reims-clip-agent.sh.tmp\"\n\
+         rm -f \"$HOME/.local/share/reims/sync.lock\" \"$HOME/.local/share/reims/mount.lock\" \"$HOME/.local/share/reims/sync.lock.trash-\"* \"$HOME/.local/share/reims/mount.lock.trash-\"* \"$HOME/.local/share/reims/sync.lock.reltrash-\"* \"$HOME/.local/share/reims/mount.lock.reltrash-\"*\n\
+         rm -rf \"$HOME/.local/share/reims/sync.lock.mutex\" \"$HOME/.local/share/reims/mount.lock.mutex\"\n\
+         [ -f \"$HOME/.local/share/reims/overlay.conf\" ] || printf 'position=top-right\\nautohide_secs=6\\nclickthrough=0\\nshow_on_start=1\\n' > \"$HOME/.local/share/reims/overlay.conf\" || true\n\
+         if curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/ssh-pubkey.txt\" -o \"$HOME/.local/share/reims/ssh-pubkey.txt\" 2>/dev/null && [ -s \"$HOME/.local/share/reims/ssh-pubkey.txt\" ]; then\n\
+         mkdir -p \"$HOME/.ssh\" && chmod 700 \"$HOME/.ssh\"\n\
+         touch \"$HOME/.ssh/authorized_keys\" && chmod 600 \"$HOME/.ssh/authorized_keys\"\n\
+         while IFS= read -r sshkey || [ -n \"$sshkey\" ]; do case \"$sshkey\" in ''|'#'*) continue;; esac; grep -qxF \"$sshkey\" \"$HOME/.ssh/authorized_keys\" 2>/dev/null || printf '%s\\n' \"$sshkey\" >> \"$HOME/.ssh/authorized_keys\"; done < \"$HOME/.local/share/reims/ssh-pubkey.txt\"\n\
+         fi\n\
+         launchctl load \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
+         echo 'Reims clipboard agent installed.'\n"
+    )
+}
+
+/// Directory inside the guest holding the host-DNS proxy daemon, its
+/// config/status files and the pre-apply DNS snapshot.
+pub(crate) const GUEST_DNS_DIR: &str = "/private/etc/reims-host-dns";
+/// LaunchDaemon label for the guest DNS proxy.
+pub(crate) const GUEST_DNS_LABEL: &str = "studio.reims.dns-proxy";
+
+/// Renders the DNS proxy's LaunchDaemon plist (`reims-dns-proxy.plist`
+/// in the share): root binary at [`GUEST_DNS_DIR`]`/guest-agent`,
+/// `KeepAlive`, and only the conf path + bridge host in the
+/// environment — the bearer token never rides the plist, it lives in
+/// the mode-0600 conf file the apply script writes.
+pub(crate) fn guest_dns_plist() -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+         \t<key>Label</key>\n\
+         \t<string>{GUEST_DNS_LABEL}</string>\n\
+         \t<key>ProgramArguments</key>\n\
+         \t<array>\n\
+         \t\t<string>{GUEST_DNS_DIR}/guest-agent</string>\n\
+         \t\t<string>--dns-proxy</string>\n\
+         \t</array>\n\
+         \t<key>RunAtLoad</key>\n\
+         \t<true/>\n\
+         \t<key>KeepAlive</key>\n\
+         \t<true/>\n\
+         \t<key>ThrottleInterval</key>\n\
+         \t<integer>10</integer>\n\
+         \t<key>EnvironmentVariables</key>\n\
+         \t<dict>\n\
+         \t\t<key>REIMS_DNS_PROXY_CONF</key>\n\
+         \t\t<string>{GUEST_DNS_DIR}/dns-proxy.conf</string>\n\
+         \t\t<key>REIMS_BRIDGE_HOST</key>\n\
+         \t\t<string>{}</string>\n\
+         \t</dict>\n\
+         \t<key>StandardOutPath</key>\n\
+         \t<string>{GUEST_DNS_DIR}/dns-proxy.log</string>\n\
+         \t<key>StandardErrorPath</key>\n\
+         \t<string>{GUEST_DNS_DIR}/dns-proxy.log</string>\n\
+         </dict>\n\
+         </plist>\n",
+        constants::SLIRP_GATEWAY
+    )
+}
+
+/// Builds the guest DNS apply script (`apply-dns.sh` in the share),
+/// run by hand in the guest with sudo rights: freshens the root
+/// `guest-agent` binary and its mode-0600 conf from the bridge,
+/// installs and bootstraps the LaunchDaemon, self-tests it with
+/// `dig @127.0.0.1`, and only then — the daemon proven — snapshots
+/// the current guest DNS servers once (mode 0600) and points the
+/// primary service at 127.0.0.1. Every failure before that switch
+/// aborts with the guest DNS untouched (the daemon bootout in the
+/// self-test failure path is the rollback).
+pub(crate) fn guest_dns_apply_script(token: &str, bridge_port: u16) -> String {
+    let header = guest_script_header(token, bridge_port);
+    let gateway = constants::SLIRP_GATEWAY;
+    let curl_opts = GUEST_CURL_OPTS;
+    let smoke = guest_smoke_block(
+        "\"/tmp/reims-dns-guest-agent.tmp\"",
+        "error: downloaded guest-agent binary failed its --version smoke check; DNS unchanged",
+    );
+    format!(
+        "{header}dns_dir={GUEST_DNS_DIR}\n\
+         label={GUEST_DNS_LABEL}\n\
+         sudo -v\n\
+         # Port 53 must be free or already ours (a previous apply's daemon):\n\
+         # pointing the guest resolver at 127.0.0.1 under a foreign listener\n\
+         # would break every lookup in the guest.\n\
+         existing=$(lsof -nP -i :53 2>/dev/null | tail -n +2 || true)\n\
+         if [ -n \"$existing\" ] && ! printf '%s\\n' \"$existing\" | grep -qF \"$dns_dir/guest-agent\"; then\n\
+         echo \"error: port 53 is already in use by another process; refusing to apply DNS\" >&2\n\
+         printf '%s\\n' \"$existing\" >&2\n\
+         exit 1\n\
+         fi\n\
+         sudo install -d -o root -g wheel -m 0755 \"$dns_dir\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/guest-agent\" -o \"/tmp/reims-dns-guest-agent.tmp\"\n\
+         chmod +x \"/tmp/reims-dns-guest-agent.tmp\"\n\
+         {smoke}sudo install -m 0755 -o root -g wheel \"/tmp/reims-dns-guest-agent.tmp\" \"$dns_dir/guest-agent\"\n\
+         printf 'host={gateway}\\nport={bridge_port}\\ntoken=%s\\n' \"$token\" | sudo tee \"$dns_dir/dns-proxy.conf.tmp\" >/dev/null\n\
+         sudo chmod 0600 \"$dns_dir/dns-proxy.conf.tmp\"\n\
+         sudo mv \"$dns_dir/dns-proxy.conf.tmp\" \"$dns_dir/dns-proxy.conf\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/reims-dns-proxy.plist\" -o \"/tmp/reims-dns-proxy.plist.tmp\"\n\
+         sudo install -m 0644 -o root -g wheel \"/tmp/reims-dns-proxy.plist.tmp\" \"/Library/LaunchDaemons/$label.plist\"\n\
+         sudo launchctl bootout \"system/$label\" 2>/dev/null || true\n\
+         sudo launchctl bootstrap system \"/Library/LaunchDaemons/$label.plist\"\n\
+         attempt=0\n\
+         while [ \"$attempt\" -lt 10 ]; do\n\
+         if dig @127.0.0.1 example.com A +time=2 +tries=1 2>/dev/null | grep -q \"status:\"; then\n\
+         break\n\
+         fi\n\
+         attempt=$((attempt + 1))\n\
+         sleep 1\n\
+         done\n\
+         if [ \"$attempt\" -ge 10 ]; then\n\
+         echo \"error: dns proxy did not answer on 127.0.0.1; rolling back, guest DNS unchanged\" >&2\n\
+         sudo launchctl bootout \"system/$label\" 2>/dev/null || true\n\
+         exit 1\n\
+         fi\n\
+         iface=$(route -n get default 2>/dev/null | awk '/interface:/{{print $2}}')\n\
+         svc=$(networksetup -listallhardwareports | awk -v dev=\"$iface\" '/^Hardware Port:/{{p=$0; sub(/^Hardware Port: /, \"\", p)}} /^Device:/{{if ($2 == dev) print p}}')\n\
+         if [ -z \"$svc\" ]; then\n\
+         svc=Wi-Fi\n\
+         fi\n\
+         if [ ! -f \"$dns_dir/previous-dns\" ]; then\n\
+         networksetup -getdnsservers \"$svc\" | sudo tee \"$dns_dir/previous-dns.tmp\" >/dev/null\n\
+         sudo chmod 0600 \"$dns_dir/previous-dns.tmp\"\n\
+         sudo mv \"$dns_dir/previous-dns.tmp\" \"$dns_dir/previous-dns\"\n\
+         printf '%s\\n' \"$svc\" | sudo tee \"$dns_dir/previous-dns-service.tmp\" >/dev/null\n\
+         sudo chmod 0600 \"$dns_dir/previous-dns-service.tmp\"\n\
+         sudo mv \"$dns_dir/previous-dns-service.tmp\" \"$dns_dir/previous-dns-service\"\n\
+         fi\n\
+         sudo networksetup -setdnsservers \"$svc\" 127.0.0.1\n\
+         dscacheutil -flushcache || true\n\
+         sudo killall -HUP mDNSResponder 2>/dev/null || true\n\
+         echo 'Guest DNS now resolves through the host proxy (127.0.0.1).'\n"
+    )
+}
+
+/// Builds the guest DNS disable script (`disable-dns.sh` in the
+/// share): restores the apply-time DNS snapshot only where the
+/// service still points at 127.0.0.1 (a later manual change wins),
+/// boots the daemon out, flushes caches and removes the daemon
+/// files and plist.
+pub(crate) fn guest_dns_disable_script() -> String {
+    format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         dns_dir={GUEST_DNS_DIR}\n\
+         label={GUEST_DNS_LABEL}\n\
+         sudo -v\n\
+         svc=$(sudo cat \"$dns_dir/previous-dns-service\" 2>/dev/null || printf 'Wi-Fi')\n\
+         if [ -f \"$dns_dir/previous-dns\" ]; then\n\
+         current=$(networksetup -getdnsservers \"$svc\" 2>/dev/null || true)\n\
+         case \"$current\" in\n\
+         *127.0.0.1*)\n\
+         saved=$(sudo cat \"$dns_dir/previous-dns\")\n\
+         case \"$saved\" in\n\
+         *\"There aren't any DNS Servers set\"*)\n\
+         sudo networksetup -setdnsservers \"$svc\"\n\
+         ;;\n\
+         *)\n\
+         # Word-splitting is intended: the snapshot is one IP per line.\n\
+         sudo networksetup -setdnsservers \"$svc\" $saved\n\
+         ;;\n\
+         esac\n\
+         ;;\n\
+         *)\n\
+         echo \"guest DNS no longer points at 127.0.0.1; leaving it untouched\"\n\
+         ;;\n\
+         esac\n\
+         fi\n\
+         sudo launchctl bootout \"system/$label\" 2>/dev/null || true\n\
+         dscacheutil -flushcache || true\n\
+         sudo killall -HUP mDNSResponder 2>/dev/null || true\n\
+         sudo rm -f \"/Library/LaunchDaemons/$label.plist\"\n\
+         sudo rm -rf \"$dns_dir\"\n\
+         echo 'Guest host-DNS proxy removed and DNS restored where it was ours.'\n"
+    )
+}
+
+/// Writes the guest agent files into the bridge's share folder. The guest
+/// fetches them over the existing HTTP bridge (the bundled QEMU has no 9p):
+/// the embedded binaries, the rendered plist and the generated install
+/// script. `clipboard_text_max_bytes` is the VM policy's text limit:
+/// a non-default value reaches the installed agent as
+/// `REIMS_CLIPBOARD_MAX_BYTES` in the plist (see
+/// [`render_guest_plist`]), so a reinstall picks up the current cap.
+/// A build without the embedded binaries (empty `include_bytes!`
+/// placeholders from `build.rs`) is refused here with a clear error.
+pub(crate) fn prepare_guest_agent(
+    root: &Path,
+    token: &str,
+    bridge_port: &str,
+    clipboard_text_max_bytes: u64,
+) -> AppResult<()> {
+    // The port is interpolated into a shell script and a plist: parse it
+    // to the numeric value actually used, never trust the raw text.
+    let bridge_port: u16 = bridge_port.trim().parse().map_err(|error| {
+        AppError::Invalid(format!("invalid bridge port '{bridge_port}': {error}"))
+    })?;
+    let token = token.trim();
+    let missing = missing_guest_binaries();
+    if !missing.is_empty() {
+        return Err(AppError::Invalid(format!(
+            "guest binaries not bundled in this build: {}. \
+             Use a release launcher build (the binaries are embedded at \
+             build time), or place them in crates/app/assets-prebuilt/ \
+             and rebuild.",
+            missing.join(", ")
+        )));
+    }
+    let share = root.join("share");
+    std::fs::create_dir_all(&share).map_err(AppError::io)?;
+    let plist = render_guest_plist(token, bridge_port, clipboard_text_max_bytes);
+    let install = guest_install_script(token, bridge_port);
+    let dns_apply = guest_dns_apply_script(token, bridge_port);
+    let dns_disable = guest_dns_disable_script();
+    let dns_plist = guest_dns_plist();
+    for (name, content) in [
+        ("reims-clip-agent.plist", plist.as_str()),
+        ("install.sh", install.as_str()),
+        ("apply-dns.sh", dns_apply.as_str()),
+        ("disable-dns.sh", dns_disable.as_str()),
+        ("reims-dns-proxy.plist", dns_plist.as_str()),
+    ] {
+        std::fs::write(share.join(name), content).map_err(AppError::io)?;
+    }
+    for (name, bytes) in [
+        ("guest-agent", GUEST_AGENT_BIN),
+        ("wingeom", GUEST_WINGEOM_BIN),
+        ("overlayd", GUEST_OVERLAYD_BIN),
+    ] {
+        std::fs::write(share.join(name), bytes).map_err(AppError::io)?;
+    }
+    Ok(())
+}

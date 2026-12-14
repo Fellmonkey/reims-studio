@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use format::{
     clear_pending, format_unix_label, has_suspend_state, read_suspend_info, remove_suspend_state,
-    suspend_files, validate_suspend,
+    seal_config_hash, suspend_files, validate_suspend,
 };
 #[cfg(test)]
 use format::{meta_path, pending_path, read_pending, seal_suspend, state_path, write_pending};

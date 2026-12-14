@@ -7,7 +7,9 @@ use super::setup::{InstallerKind, InstallerState};
 use crate::screen;
 use crate::snapshot;
 use crate::suspend;
-use reims_core::prelude::{ClipboardPolicy, DiskBus, GraphicsMode, KeymapConfig};
+use reims_core::prelude::{
+    ClipboardPolicy, DiskBus, DiskCache, GraphicsMode, KeymapConfig, NetworkMode,
+};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -27,9 +29,50 @@ pub(crate) struct VmFormState {
     pub(crate) forward_smb: bool,
     /// Forward the guest's Screen Sharing on every host interface (0.0.0.0:5900).
     pub(crate) forward_screen_sharing: bool,
+    /// How the guest reaches the host network (NAT, bridged via a
+    /// physical uplink, or off), seeded from the saved VM's effective
+    /// network config; the wizard tabs and the dashboard network card
+    /// both choose it.
+    pub(crate) network_mode: NetworkMode,
+    /// The picked bridge uplink adapter GUID (`{...}` form), when one
+    /// was picked (or seeded from the saved config as the last pick).
+    pub(crate) network_uplink_guid: Option<String>,
+    /// User-visible name of the picked uplink, kept beside the GUID so
+    /// the pickers can show the choice even when the adapter list no
+    /// longer contains it.
+    pub(crate) network_uplink_name: Option<String>,
     /// Type the guest-tools bootstrap automatically at the first start of the
     /// installed system, instead of leaving it to a manual copy-paste.
     pub(crate) auto_guest_setup: bool,
+    /// Run the recovery-only unattended install (`[autoinstall]` in
+    /// `vm.toml`): erase the disk in Recovery and start `startosinstall`,
+    /// then hand over at Setup Assistant. Off by default.
+    pub(crate) autoinstall_enabled: bool,
+    /// Guest language tag picked in Recovery (default `en-US`); typing
+    /// uses the US layout regardless, so this only chooses the screen.
+    pub(crate) autoinstall_guest_lang: String,
+    /// Apple's license terms accepted for the unattended install. The
+    /// contract refuses an `[autoinstall]` table without it, and the
+    /// runner's Preflight pauses without it too.
+    pub(crate) autoinstall_sla_accepted: bool,
+    /// Create the guest account offline from a REIMSPROV image at
+    /// creation (`[provision]` in `vm.toml`). Off by default.
+    pub(crate) provision_enabled: bool,
+    /// Full name for the provisioned guest account, as typed.
+    pub(crate) provision_full_name: String,
+    /// Account name for the provisioned guest account, as typed
+    /// (normalized to lowercase when the intent is built).
+    pub(crate) provision_account_name: String,
+    /// Guest password for offline provisioning, as typed in the
+    /// masked wizard field. In-memory only: it rides the creation job
+    /// to derive the image's shadow hash and is never persisted.
+    pub(crate) provision_password: String,
+    /// Appearance preference applied by the provision script.
+    pub(crate) provision_appearance: reims_core::contracts::ProvisionAppearance,
+    /// Apple's license terms accepted for offline provisioning. The
+    /// contract refuses a `[provision]` table without it. Never
+    /// pre-checked.
+    pub(crate) provision_sla_accepted: bool,
     /// Keep the guest window at the guest resolution's aspect ratio.
     pub(crate) lock_aspect_ratio: bool,
     /// How many displays the guest has (1 to 4); every display uses the
@@ -84,6 +127,22 @@ pub(crate) struct VmFormState {
     /// The system disk controller (seeded from the saved config; the
     /// Settings card chooses NVMe/SATA).
     pub(crate) disk_bus: DiskBus,
+    /// Prefer extended L2 entries at disk creation (the wizard checkbox
+    /// under the disk slider; seeded from the saved config).
+    pub(crate) disk_extended_l2: bool,
+    /// The system disk cache (seeded from the saved config; the
+    /// Settings card chooses it, the wizard keeps the default).
+    pub(crate) disk_cache: DiskCache,
+    /// Pass a raw host disk through instead of importing an image file
+    /// (the wizard's ExistingDisk branch toggle).
+    pub(crate) raw_disk_passthrough: bool,
+    /// Raw device path as typed or picked in the wizard (the manual
+    /// fallback beside the probed candidate list).
+    pub(crate) raw_disk_path_draft: String,
+    /// Candidates from the last raw-disk probe, for the wizard select.
+    pub(crate) raw_disk_candidates: Vec<reims_platform::RawDiskCandidate>,
+    /// A raw-disk probe is running on a worker thread.
+    pub(crate) raw_disks_probing: bool,
     /// Per-modifier mapping for host key chords sent to the guest, as
     /// chosen in the wizard (preset) or Settings (per-modifier rows).
     pub(crate) keymap: KeymapConfig,
@@ -167,6 +226,8 @@ pub(crate) enum VmConfirm {
     Delete,
     /// Power the running VM off at once, without a graceful shutdown.
     ForceStop,
+    /// Save the unsafe disk cache, which skips host-side flushing.
+    DiskCacheUnsafe,
 }
 
 impl VmRuntimeState {
@@ -245,6 +306,10 @@ pub(crate) struct SnapshotUiState {
     pub(crate) resizing: bool,
     /// The host-grown disk whose guest APFS expansion is still pending.
     pub(crate) pending_resize: Option<PendingResizeView>,
+    /// Enable extended L2 entries on the next compaction (the checkbox
+    /// beside Compact; seeded from the loaded image's own setting or
+    /// the saved preference whenever the snapshot list reloads).
+    pub(crate) extended_l2: bool,
 }
 
 /// A pending guest APFS expansion as the dashboard shows it: the marker
@@ -275,6 +340,133 @@ pub(crate) struct SuspendUiState {
     pub(crate) progress: Arc<AtomicU64>,
     /// Whether the selected engine advertises live migration (`vm-suspend`).
     pub(crate) supported: bool,
+}
+
+impl VmFormState {
+    /// The `[network]` intent these form fields ask for: NAT is exactly
+    /// the contract default (stored as "absent", so a default VM's file
+    /// stays byte-for-byte what it was before the field existed);
+    /// bridge/off carry the mode with the picked uplink's GUID and
+    /// name snapshot. The management MAC is deliberately absent: it is
+    /// minted at the first bridge/off start (or by the settings
+    /// setter), never invented by the form. Contract validation judges
+    /// the intent (bridge without a GUID is refused, never stored).
+    pub(crate) fn network_config(&self) -> reims_core::contracts::NetworkConfig {
+        match self.network_mode {
+            NetworkMode::Nat => reims_core::contracts::NetworkConfig::nat(),
+            mode => reims_core::contracts::NetworkConfig {
+                mode,
+                uplink_guid: self.network_uplink_guid.clone(),
+                uplink_name: self.network_uplink_name.clone(),
+                mgmt_mac: None,
+            },
+        }
+    }
+
+    /// The `[autoinstall]` intent these form fields ask for: present only
+    /// while the toggle is on, in recovery-only mode, with the typed
+    /// guest language (the contract default when blank) and the SLA
+    /// checkbox as accepted or not. Contract validation judges the pair
+    /// (an enabled install without the SLA is refused, never stored).
+    pub(crate) fn autoinstall_config(&self) -> Option<reims_core::contracts::AutoInstallConfig> {
+        if !self.autoinstall_enabled {
+            return None;
+        }
+        let guest_lang = self.autoinstall_guest_lang.trim();
+        let guest_lang = if guest_lang.is_empty() {
+            reims_core::contracts::DEFAULT_GUEST_LANG.to_owned()
+        } else {
+            guest_lang.to_owned()
+        };
+        Some(reims_core::contracts::AutoInstallConfig {
+            mode: reims_core::contracts::AutoInstallMode::RecoveryOnly,
+            guest_lang,
+            sla_accepted: self.autoinstall_sla_accepted,
+        })
+    }
+
+    /// The `[provision]` intent these form fields ask for: present only
+    /// while the toggle is on, with the full name trimmed and the
+    /// account name trimmed + lowercased (the generator's
+    /// normalization), the picked appearance, the SLA checkbox as
+    /// accepted or not, and state `Staged` (a freshly generated image
+    /// awaits its first boot). The password is deliberately absent —
+    /// it rides the creation job separately, in memory only.
+    /// Contract validation judges the intent (an enabled provisioning
+    /// without the SLA, or with a malformed account, is refused).
+    pub(crate) fn provision_config(&self) -> Option<reims_core::contracts::StoredProvision> {
+        if !self.provision_enabled {
+            return None;
+        }
+        Some(reims_core::contracts::StoredProvision {
+            full_name: self.provision_full_name.trim().to_owned(),
+            account_name: self.provision_account_name.trim().to_ascii_lowercase(),
+            appearance: self.provision_appearance,
+            sla_accepted: self.provision_sla_accepted,
+            state: reims_core::contracts::ProvisionState::Staged,
+        })
+    }
+}
+
+/// Dashboard state of the unattended (recovery-only) install: the last
+/// worker snapshot the tick adopted, the VM it belongs to and whether a
+/// worker may still be driving (running, or parked at the runner's gate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AutoinstallUiState {
+    /// Last adopted worker status; `None` before the first poll/seed.
+    pub(crate) snapshot: Option<crate::autoinstall::StatusView>,
+    /// Folder name of the VM the snapshot belongs to.
+    pub(crate) vm_name: String,
+    /// A worker is running or gate-paused, so the tick keeps polling it
+    /// and the fast tick stays on; cleared at every resting stage.
+    pub(crate) busy: bool,
+}
+
+impl AutoinstallUiState {
+    pub(crate) fn new(vm_name: impl Into<String>) -> Self {
+        Self {
+            snapshot: None,
+            vm_name: vm_name.into(),
+            busy: false,
+        }
+    }
+
+    /// Whether the adopted snapshot is actively driving the guest.
+    pub(crate) fn is_running(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|view| view.status == crate::autoinstall::RunStatus::Running)
+    }
+
+    /// Adopts one worker snapshot (tick poll / progress message). Busy
+    /// follows the view alone: running views and gate-paused views (a
+    /// runnable stage parked by the pause flag) stay busy, while the
+    /// resting stages — Setup Assistant, paused-for-user, terminal
+    /// states — are done until the user acts again.
+    pub(crate) fn apply_view(
+        &mut self,
+        vm_name: impl Into<String>,
+        view: crate::autoinstall::StatusView,
+    ) {
+        use crate::autoinstall::{RunStatus, Stage};
+
+        self.busy = match view.status {
+            RunStatus::Running => true,
+            RunStatus::Paused => matches!(
+                view.stage,
+                Stage::Preflight
+                    | Stage::BootRecovery
+                    | Stage::OfflineTerminal
+                    | Stage::InstallWait
+                    | Stage::FinishInstall
+            ),
+            RunStatus::Idle | RunStatus::Completed | RunStatus::Failed | RunStatus::Stopped => {
+                false
+            }
+        };
+        self.vm_name = vm_name.into();
+        self.snapshot = Some(view);
+    }
 }
 
 /// Last QMP screen dump backing the dashboard preview.
@@ -343,6 +535,8 @@ pub(crate) enum VmOpKind {
     Compact,
     /// Delete the VM folder and its registration.
     Delete,
+    /// Clone the VM as a CoW overlay on its disk.
+    Clone,
     /// Create one disk snapshot.
     SnapshotCreate,
     /// Roll the disk back to one snapshot.
@@ -366,6 +560,16 @@ pub(crate) struct VmSnapshotConfirm {
     pub tag: String,
 }
 
+/// A clone waiting for its new name on the Machines page: the source VM
+/// and the name draft as typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VmCloneConfirm {
+    /// Folder name of the VM being cloned.
+    pub source: String,
+    /// New VM name draft as typed (seeded with the default clone name).
+    pub draft: String,
+}
+
 /// Machines-page state: the scanned inventory plus per-VM operation,
 /// expansion and lazily loaded image/snapshot details, all keyed by folder
 /// name so several VMs' background work never collides.
@@ -382,6 +586,8 @@ pub(crate) struct VmManagerUiState {
     pub(crate) progress: std::collections::BTreeMap<String, Arc<AtomicU64>>,
     /// A VM deletion waiting for confirmation, if any.
     pub(crate) confirm_delete: Option<String>,
+    /// A clone waiting for its new-name confirmation, if any.
+    pub(crate) clone: Option<VmCloneConfirm>,
     /// A snapshot restore/delete waiting for confirmation, if any.
     pub(crate) snapshot_confirm: Option<VmSnapshotConfirm>,
     /// Lazily loaded `qemu-img info` per VM name.
@@ -403,6 +609,7 @@ impl Default for VmManagerUiState {
             busy: std::collections::BTreeMap::new(),
             progress: std::collections::BTreeMap::new(),
             confirm_delete: None,
+            clone: None,
             snapshot_confirm: None,
             images: std::collections::BTreeMap::new(),
             image_stamps: std::collections::BTreeMap::new(),

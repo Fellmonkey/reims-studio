@@ -8,7 +8,7 @@ fn key_combos(character: char) -> Result<Vec<&'static str>, String> {
 }
 
 /// Presses one key combination in the guest over QMP.
-pub(super) fn press_keys(
+pub(crate) fn press_keys(
     reader: &mut std::io::BufReader<crate::qmp::QmpStream>,
     keys: &[&str],
 ) -> Result<(), String> {
@@ -24,7 +24,7 @@ pub(super) fn press_keys(
 /// the same command construction the CLI `click` command uses).
 /// Used by the host-drop flow to focus the guest app at the drop point
 /// just before the paste chord.
-pub(super) fn click_at(
+pub(crate) fn click_at(
     reader: &mut std::io::BufReader<crate::qmp::QmpStream>,
     x: u32,
     y: u32,
@@ -38,7 +38,7 @@ pub(super) fn click_at(
 }
 
 /// Types `text` into the guest keystroke by keystroke.
-fn type_text(
+pub(crate) fn type_text(
     reader: &mut std::io::BufReader<crate::qmp::QmpStream>,
     text: &str,
 ) -> Result<(), String> {

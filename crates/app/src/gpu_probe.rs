@@ -6,12 +6,10 @@
 //! fallback when no bundled reims-ctl is available; its absence must never be
 //! read as "there is no GPU".
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::Deserialize;
-
-use crate::host_setup;
 
 /// One physical device, in upstream's own JSON shape.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -139,15 +137,33 @@ pub fn probe(ctl: Option<&Path>) -> Probe {
     let mut result = Probe::default();
     let mut seen = std::collections::BTreeSet::new();
     for manifest in icd_files() {
-        let mut command = Command::new(ctl);
-        command
-            .arg("__vulkan-probe")
-            .env("VK_DRIVER_FILES", &manifest)
-            .env("VK_ICD_FILENAMES", &manifest)
-            .env("VK_LOADER_LAYERS_DISABLE", "~all~")
-            .env_remove("VK_LOADER_DEVICE_ID_FILTER");
-        host_setup::no_console_window(&mut command);
-        let Ok(output) = command.output() else {
+        // Bounded like every other host probe (the shared probe
+        // budget): a wedged loader in the child cannot stall the
+        // Doctor worker. The env sets pin this manifest alone; the
+        // device-id filter is removed so no inherited loader filter
+        // can hide a device from the probe.
+        let sets: Vec<(OsString, OsString)> = vec![
+            (
+                OsString::from("VK_DRIVER_FILES"),
+                manifest.as_os_str().to_os_string(),
+            ),
+            (
+                OsString::from("VK_ICD_FILENAMES"),
+                manifest.as_os_str().to_os_string(),
+            ),
+            (
+                OsString::from("VK_LOADER_LAYERS_DISABLE"),
+                OsString::from("~all~"),
+            ),
+        ];
+        let removes = [OsString::from("VK_LOADER_DEVICE_ID_FILTER")];
+        let Some(output) = reims_platform::run_bounded_output_env(
+            ctl,
+            &["__vulkan-probe"],
+            &sets,
+            &removes,
+            crate::output::PROBE_TIMEOUT,
+        ) else {
             continue;
         };
         if !output.status.success() {
@@ -212,11 +228,15 @@ fn icd_files() -> Vec<PathBuf> {
         // HKCU equivalent of `reg query HKCU\Software\Khronos\Vulkan\Drivers`,
         // merged here (deduped below) so per-user ICDs are not missed.
         let script = r#"$class='SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'; $a=@(); Get-ChildItem "HKLM:\$class" -ErrorAction SilentlyContinue | ForEach-Object { $v=(Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).VulkanDriverName; if($v){$a+=$v} }; Get-ItemProperty 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -ErrorAction SilentlyContinue | ForEach-Object { $_.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' -and $_.Value -eq 0 } | ForEach-Object { $a+=$_.Name } }; Get-ItemProperty 'HKCU:\SOFTWARE\Khronos\Vulkan\Drivers' -ErrorAction SilentlyContinue | ForEach-Object { $_.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' -and $_.Value -eq 0 } | ForEach-Object { $a+=$_.Name } }; if($a.Count -gt 0){$a -join '|'}"#;
-        let mut command = Command::new("powershell.exe");
-        command.args(["-NoProfile", "-Command", script]);
-        host_setup::no_console_window(&mut command);
-        if let Ok(output) = command.output()
-            && output.status.success()
+        // Bounded like every other host probe: a wedged PowerShell is
+        // killed at the shared probe budget instead of stalling the
+        // Doctor worker forever (the runner also hides the console
+        // and strips the clip-tool daemonize vars).
+        if let Some(output) = reims_platform::run_bounded_output(
+            "powershell.exe",
+            &["-NoProfile", "-Command", script],
+            crate::output::PROBE_TIMEOUT,
+        ) && output.status.success()
         {
             for value in String::from_utf8_lossy(&output.stdout).trim().split('|') {
                 if !value.is_empty() {

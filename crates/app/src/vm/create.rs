@@ -1,0 +1,486 @@
+//! VM creation and provisioning: capture the creation job,
+//! write the new VM's config, create its system disk with
+//! `qemu-img`, and the engine-capability/config readers the
+//! lifecycle paths share. Split out of `vm.rs` (now
+//! `vm/mod.rs`) by concern. `provision_vm`'s `reims-util` /
+//! `qemu-img` spawns moved here verbatim from `vm.rs`.
+
+use super::form::{VmForm, preset_forwards, studio_disk_kind};
+use super::guest::{kexts_in_order, prepare_guest_agent};
+use crate::AppError;
+use crate::AppResult;
+use crate::InstallerKind;
+use crate::Studio;
+use crate::VmCreateJob;
+use crate::args::join_args;
+use crate::fsutil;
+use crate::host_setup;
+use crate::host_setup::set_portable_env;
+use crate::output;
+use crate::suspend;
+use reims_core::prelude::{DiskKind, EngineManifest, VmConfig, load_json, load_toml};
+use reims_engine_mgr::Tool;
+use reims_engine_mgr::engine_dir;
+use reims_engine_mgr::tool;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Whether an engine bundle's manifest advertises `capability` in its
+/// `capabilities` list. A missing or unparsable manifest advertises
+/// nothing.
+fn engine_has_capability(root: &Path, engine_id: &str, capability: &str) -> bool {
+    let manifest = engine_dir(root, engine_id).join("manifest.json");
+    let Ok(raw) = std::fs::read(&manifest) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    value
+        .get("capabilities")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|capabilities| {
+            capabilities
+                .iter()
+                .any(|advertised| advertised.as_str() == Some(capability))
+        })
+}
+
+/// Whether an engine bundle advertises live migration in its manifest.
+///
+/// Master/development fork builds carry `vm-suspend` (device-snapshot
+/// QEMU plus gated capture-replay); patched steelbrain builds do not,
+/// because their graphics device blocks migration. Exactness is decided
+/// by the engine's capture-replay probe at VM start.
+pub(crate) fn engine_supports_suspend(root: &Path, engine_id: &str) -> bool {
+    engine_has_capability(root, engine_id, "vm-suspend")
+}
+
+/// Whether an engine bundle advertises Windows native-AIO support in
+/// its manifest: a non-default disk cache on Windows selects drive
+/// options that path must honor, so registration refuses without it
+/// (see `win32_native_aio_refusal` in `actions::ctl`).
+pub(crate) fn engine_supports_win32_native_aio(root: &Path, engine_id: &str) -> bool {
+    engine_has_capability(root, engine_id, "win32-native-aio")
+}
+
+/// Whether an engine bundle advertises host-drop reporting in its
+/// manifest: builds carrying the `host-drop` capability POST drop
+/// reports to the launcher bridge when files land on the engine
+/// window (see `REIMS_HOST_DROP_URL` in `actions::ctl`).
+pub(crate) fn engine_supports_host_drop(root: &Path, engine_id: &str) -> bool {
+    engine_has_capability(root, engine_id, "host-drop")
+}
+
+/// Hardware fingerprint of the current VM for suspend sealing and validation.
+pub(crate) fn suspend_expectation(studio: &Studio) -> suspend::SuspendExpectation {
+    let (engine_id, qemu_revision) = studio
+        .installed_engine_id
+        .as_deref()
+        .map(|id| {
+            let manifest_path =
+                reims_engine_mgr::engine_dir(&studio.portable_root, id).join("manifest.json");
+            let revision = load_json::<EngineManifest>(&manifest_path)
+                .map(|manifest| manifest.qemu_revision)
+                .unwrap_or_default();
+            (id.to_owned(), revision)
+        })
+        .unwrap_or_default();
+    suspend::SuspendExpectation {
+        vm_name: studio.vm_name.clone(),
+        ram_mib: studio.form.ram.trim().parse().unwrap_or(0),
+        vcpus: studio.form.vcpus.trim().parse().unwrap_or(0),
+        resolution: studio.form.resolution.clone(),
+        graphics: studio.vm_config.as_ref().map_or_else(
+            || String::from("unknown"),
+            |config| format!("{:?}", config.graphics),
+        ),
+        disk_bus: studio.vm_config.as_ref().map_or_else(
+            || String::from("unknown"),
+            |config| format!("{:?}", config.disk_bus),
+        ),
+        engine_id,
+        qemu_revision,
+    }
+}
+
+/// Ensures an extra-args string carries the `-L` firmware share path,
+/// restoring it when a previous round-trip dropped it.
+pub(crate) fn with_share_path(args: &str, bios: &Path) -> String {
+    if args.contains("share/qemu") {
+        return args.to_owned();
+    }
+    let quoted = join_args(&[
+        String::from("-L"),
+        bios.to_string_lossy().replace('\\', "/"),
+    ]);
+    if args.is_empty() {
+        quoted
+    } else {
+        format!("{quoted} {args}")
+    }
+}
+
+/// Reads the `extra_args` of a `reims-ctl` VM configuration as one
+/// shell-split string.
+///
+/// Current `reims-ctl` writes an array (`["-L", "D:/portable macOS/..."]`);
+/// older records used a plain string. Reading only the string form silently
+/// dropped the `-L` firmware path on resume, and QEMU then exited failing
+/// to find its ROM files.
+pub(crate) fn read_extra_args(config_path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(config_path) else {
+        return String::new();
+    };
+    let Ok(value) = text.parse::<toml::Table>() else {
+        return String::new();
+    };
+    match value.get("extra_args") {
+        Some(toml::Value::String(args)) => args.clone(),
+        Some(toml::Value::Array(items)) => {
+            let tokens: Vec<String> = items
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
+            join_args(&tokens)
+        }
+        _ => String::new(),
+    }
+}
+
+/// A fresh bridge token: 128 random bits as 32 lowercase hex digits, the
+/// spelling the GUI boot sequence has always generated (now shared with
+/// headless `vm create`, which must mint per-VM tokens outside a Studio).
+pub(crate) fn new_bridge_token() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
+/// Path of a VM's contract file.
+pub(crate) fn vm_toml(root: &Path, name: &str) -> PathBuf {
+    root.join("vms").join(name).join("vm.toml")
+}
+
+/// Reads a VM contract from disk; boot, save and the catalog actions all go
+/// through this one conversion.
+pub(crate) fn read_vm_config(root: &Path, name: &str) -> AppResult<VmConfig> {
+    Ok(load_toml(&vm_toml(root, name))?)
+}
+
+/// Reads `vms/<name>/vm.toml` for the inspector, or `None` when absent.
+pub(crate) fn load_vm_config(root: &Path, name: &str) -> Option<VmConfig> {
+    read_vm_config(root, name).ok()
+}
+
+/// Captures the UI state a VM creation needs before moving to a worker task.
+pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
+    let engine_id = studio
+        .engine_id()
+        .map(str::to_owned)
+        .ok_or_else(|| AppError::Invalid(studio.locale.tr("vm-no-engine-selected")))?;
+    let (disk_kind, raw_disk_path) = studio_disk_kind(studio);
+    Ok(VmCreateJob {
+        root: studio.portable_root.clone(),
+        name: studio.vm_name.clone(),
+        ram: studio.form.ram.clone(),
+        vcpus: studio.form.vcpus.clone(),
+        disk_size_gib: studio.form.disk_size_gib.clone(),
+        resolution: studio.form.resolution.clone(),
+        token: studio.bridge_token.clone(),
+        bridge_port: studio.form.bridge_port.clone(),
+        forwards: preset_forwards(
+            studio.form.forward_ssh,
+            studio.form.forward_smb,
+            studio.form.forward_screen_sharing,
+        ),
+        network: studio.form.network_config(),
+        auto_guest_setup: studio.form.auto_guest_setup,
+        autoinstall: studio.form.autoinstall_config(),
+        provision: studio.form.provision_config(),
+        // The password rides the job in memory only, exactly when the
+        // intent is present; it is never part of the stored config.
+        provision_password: studio
+            .form
+            .provision_config()
+            .map(|_| studio.form.provision_password.clone()),
+        lock_aspect_ratio: studio.form.lock_aspect_ratio,
+        displays: studio.form.displays,
+        auto_resolution: studio.form.auto_resolution,
+        borderless: studio.form.borderless,
+        drop_to_guest: studio.form.drop_to_guest,
+        ime_bridge: studio.form.ime_bridge,
+        clipboard: studio.form.clipboard,
+        keymap: studio.form.keymap.clone(),
+        // The existing-disk source rides the job, not the config: the
+        // import itself runs after creation (see `create_vm`). A raw
+        // passthrough runs no import at all — its device is probed for
+        // access instead (in `create_vm`).
+        disk_import: (studio.installer.kind == InstallerKind::ExistingDisk
+            && disk_kind != DiskKind::Raw)
+            .then(|| PathBuf::from(studio.installer.source.trim()))
+            .filter(|path| !path.as_os_str().is_empty()),
+        audio: studio.form.audio,
+        graphics: studio.form.graphics,
+        disk_bus: studio.form.disk_bus,
+        disk_extended_l2: studio.form.disk_extended_l2,
+        disk_cache: studio.form.disk_cache,
+        disk_kind,
+        raw_disk_path,
+        engine_id,
+        locale: studio.locale.active,
+    })
+}
+
+pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
+    let mut config = VmForm {
+        name: &job.name,
+        ram: &job.ram,
+        vcpus: &job.vcpus,
+        disk_size_gib: &job.disk_size_gib,
+        resolution: &job.resolution,
+        forwards: &job.forwards,
+        network: job.network.clone(),
+        auto_guest_setup: job.auto_guest_setup,
+        autoinstall: job.autoinstall.clone(),
+        provision: job.provision.clone(),
+        lock_aspect_ratio: job.lock_aspect_ratio,
+        displays: job.displays,
+        auto_resolution: job.auto_resolution,
+        borderless: job.borderless,
+        drop_to_guest: job.drop_to_guest,
+        ime_bridge: job.ime_bridge,
+        clipboard: job.clipboard,
+        keymap: job.keymap.clone(),
+        existing_disk: job.disk_import.is_some() || job.disk_kind == DiskKind::Raw,
+        audio: job.audio,
+        graphics: job.graphics,
+        disk_bus: job.disk_bus,
+        disk_extended_l2: job.disk_extended_l2,
+        disk_cache: job.disk_cache,
+        disk_kind: job.disk_kind,
+        raw_disk_path: job.raw_disk_path.clone(),
+        locale: job.locale,
+    }
+    .config()?;
+
+    // A raw passthrough has no import to convert: probe that this
+    // process may open the device read-write (what QEMU needs at first
+    // start) before anything is written, so a privilege refusal lands
+    // as a creation error instead of a first-boot exit.
+    if config.disk_kind == DiskKind::Raw
+        && let Some(device) = config.raw_disk_path.as_deref()
+    {
+        crate::disk::ensure_raw_device_accessible(Path::new(device)).map_err(AppError::Invalid)?;
+    }
+
+    // Hold the provision intent out of the first write: it lands in
+    // vm.toml only once its image exists (see below).
+    let provision_intent = config.provision.take();
+
+    let vm_dir = job.root.join("vms").join(&config.name);
+    std::fs::create_dir_all(&vm_dir).map_err(AppError::io)?;
+    fsutil::write_toml(&vm_dir.join("vm.toml"), &config)?;
+    // The bridge token is written here so the install step can inject it into
+    // the guest LaunchAgent later.
+    std::fs::write(vm_dir.join("bridge.token"), job.token.as_bytes()).map_err(AppError::io)?;
+    // With an existing-disk import the system disk arrives after
+    // provisioning (the import renames it into place), so provisioning
+    // must not create a fresh placeholder disk first; a raw VM never
+    // gets a placeholder either (its disk is the host device).
+    provision_vm(
+        &job.root,
+        &job.engine_id,
+        &config,
+        job.locale,
+        job.disk_import.is_none() && config.disk_kind != DiskKind::Raw,
+    )?;
+    // Offline provisioning: build the REIMSPROV image now that the VM
+    // skeleton exists. The intent was taken out of `config` before the
+    // first write, so a generation failure leaves no dangling
+    // `[provision]` section; on success the section (state Staged, no
+    // password, no hash) is written back. The password comes only from
+    // the in-memory job and is never logged or put in argv.
+    if let Some(stored) = provision_intent {
+        let password = job.provision_password.clone().unwrap_or_default();
+        let appearance = match stored.appearance {
+            reims_core::contracts::ProvisionAppearance::Auto => {
+                crate::provision::ProvisionAppearance::Auto
+            }
+            reims_core::contracts::ProvisionAppearance::Light => {
+                crate::provision::ProvisionAppearance::Light
+            }
+            reims_core::contracts::ProvisionAppearance::Dark => {
+                crate::provision::ProvisionAppearance::Dark
+            }
+        };
+        crate::provision::build_provision_image(
+            &vm_dir,
+            crate::provision::ProvisionConfig {
+                full_name: stored.full_name.clone(),
+                account_name: stored.account_name.clone(),
+                password,
+                appearance,
+                sla_accepted: stored.sla_accepted,
+            },
+        )
+        .map_err(|error| AppError::Invalid(error.to_string()))?;
+        config.provision = Some(stored);
+        fsutil::write_toml(&vm_dir.join("vm.toml"), &config)?;
+    }
+    prepare_guest_agent(
+        &job.root,
+        &job.token,
+        &job.bridge_port,
+        reims_core::contracts::effective_clipboard_policy(&config)
+            .limits
+            .max_text_bytes,
+    )?;
+    Ok(config)
+}
+
+/// The `qemu-img create` argv for a fresh thin system disk of `gib` GiB:
+/// the pure spelling of the creation step in [`provision_vm`], pinned by a
+/// unit test (as `plan_registration` pins the `reims-ctl create` argv).
+#[must_use]
+#[allow(
+    dead_code,
+    reason = "kept as the no-preference spelling pinned by provision_tests; provisioning uses the _with_l2 form"
+)]
+pub(crate) fn disk_create_args(disk: &Path, gib: u64) -> Vec<String> {
+    disk_create_args_with_l2(disk, gib, false)
+}
+
+/// [`disk_create_args`] with the extended-L2 preference: on, the create
+/// carries `-o extended_l2=on` (a fresh image is compat 1.1 by default,
+/// so no compat upgrade rides along).
+#[must_use]
+pub(crate) fn disk_create_args_with_l2(disk: &Path, gib: u64, extended_l2: bool) -> Vec<String> {
+    let mut arguments = vec![
+        String::from("create"),
+        String::from("-f"),
+        String::from("qcow2"),
+    ];
+    if extended_l2 {
+        arguments.push(String::from("-o"));
+        arguments.push(String::from("extended_l2=on"));
+    }
+    arguments.push(disk.to_string_lossy().into_owned());
+    arguments.push(format!("{gib}G"));
+    arguments
+}
+
+/// Uses the bundled reims-util to create OpenCore/OVMF for the VM, then the
+/// bundled qemu-img to make its thin system disk. Mirrors upstream
+/// install-ctl.sh: CI only compiles tools, the launcher does setup work.
+pub(crate) fn provision_vm(
+    root: &Path,
+    engine_id: &str,
+    config: &VmConfig,
+    locale: crate::i18n::Locale,
+    create_disk: bool,
+) -> AppResult<()> {
+    let tr = crate::i18n::Translator::new(locale);
+    let bundle = reims_engine_mgr::engine_dir(root, engine_id);
+    let vm_dir = reims_engine_mgr::vm_dir(root, &config.name);
+    let util = tool(root, engine_id, Tool::ReimsUtil);
+    if util.is_file() {
+        let mut command = Command::new(&util);
+        set_portable_env(&mut command, root);
+        command
+            .current_dir(&vm_dir)
+            .args(["opencore", "-o", "OpenCore.qcow2"]);
+        let guest = bundle.join("firmware").join("guest");
+        for kext in kexts_in_order(&guest, &tr)? {
+            command.arg("--add-kext").arg(kext);
+        }
+        let output = command.output().map_err(|error| {
+            AppError::Task(tr.format_args(
+                "inst-cannot-run-util",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.to_string()),
+                )])),
+            ))
+        })?;
+        if !output.status.success() {
+            return Err(AppError::Task(tr.format_args(
+                "vm-util-opencore-failed",
+                Some(&crate::i18n::make_args([(
+                    "detail",
+                    crate::i18n::owned_arg(output::stderr(&output)),
+                )])),
+            )));
+        }
+        // The adapter resolves OVMF_CODE.fd inside the engine bundle.
+        std::fs::copy(
+            vm_dir.join("OVMF_CODE.fd"),
+            bundle.join("firmware").join("OVMF_CODE.fd"),
+        )
+        .map_err(AppError::io)?;
+    } else {
+        // Older bundles/tests may ship the generated files directly.
+        for name in ["OpenCore.qcow2", "OVMF_VARS.fd"] {
+            let source = bundle.join("firmware").join(name);
+            if !source.is_file() {
+                return Err(AppError::Invalid(tr.format_args(
+                    "vm-firmware-missing",
+                    Some(&crate::i18n::make_args([(
+                        "name",
+                        crate::i18n::str_arg(name),
+                    )])),
+                )));
+            }
+            // Reprovisioning an existing VM (engine switch) must not reset
+            // its firmware variables; only a fresh VM needs the bundle copy.
+            // OpenCore always refreshes so the new engine's kexts apply.
+            let destination = vm_dir.join(name);
+            if name != "OVMF_VARS.fd" || !destination.exists() {
+                std::fs::copy(&source, destination).map_err(AppError::io)?;
+            }
+        }
+    }
+    std::fs::write(vm_dir.join("engine.id"), engine_id).map_err(AppError::io)?;
+    // The system disk is user data once created: engine switches reprovision
+    // firmware and OpenCore, never the disk. Only a fresh VM gets a new one,
+    // and a VM importing an existing disk (`create_disk` false) gets none
+    // here at all — the import renames its converted disk into place next.
+    let disk = vm_dir.join("disk.qcow2");
+    // A raw-passthrough VM's system disk is the host device: never mint
+    // an image for it, whatever the caller asked to create.
+    if disk.exists() || !create_disk || config.disk_kind == DiskKind::Raw {
+        return Ok(());
+    }
+    let img = tool(root, engine_id, Tool::QemuImg);
+    if img.is_file() {
+        let mut command = Command::new(&img);
+        host_setup::no_console_window(&mut command);
+        let output = command
+            .args(disk_create_args_with_l2(
+                &disk,
+                config.disk_size_gib,
+                config.disk_extended_l2,
+            ))
+            .output()
+            .map_err(|error| {
+                AppError::Task(tr.format_args(
+                    "vm-disk-create-run",
+                    Some(&crate::i18n::make_args([(
+                        "error",
+                        crate::i18n::owned_arg(error.to_string()),
+                    )])),
+                ))
+            })?;
+        if !output.status.success() {
+            return Err(AppError::Task(tr.format_args(
+                "vm-disk-create-failed",
+                Some(&crate::i18n::make_args([(
+                    "detail",
+                    crate::i18n::owned_arg(output::stderr(&output)),
+                )])),
+            )));
+        }
+    } else {
+        std::fs::write(&disk, b"").map_err(AppError::io)?;
+    }
+    Ok(())
+}

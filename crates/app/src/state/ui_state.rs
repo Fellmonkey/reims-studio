@@ -88,6 +88,17 @@ pub(crate) struct BridgeUiState {
     /// until the first bridge start.
     pub(crate) clipboard_policy_handle:
         Option<std::sync::Arc<std::sync::RwLock<reims_core::prelude::ClipboardPolicy>>>,
+    /// The running bridge's live DNS-policy handle, kept across a
+    /// bridge stop like the clipboard one; `None` until the first
+    /// bridge start.
+    pub(crate) dns_policy_handle:
+        Option<std::sync::Arc<std::sync::RwLock<reims_core::contracts::DnsConfig>>>,
+    /// The DoH endpoint draft as typed in the dashboard Network editor,
+    /// seeded from the saved config at boot (and re-synced when the
+    /// mode segment is clicked); saved only on an explicit save.
+    pub(crate) dns_endpoint_draft: String,
+    /// One dashboard DNS test lookup is in flight.
+    pub(crate) dns_test_pending: bool,
     /// Last bridge clipboard counters (`GET /clipboard/stats`), for the
     /// dashboard Guest Tools summary.
     pub(crate) clipboard_stats: Option<reims_guest_bridge::ClipboardStats>,
@@ -225,6 +236,14 @@ pub(crate) struct DoctorUiState {
     /// queue is empty or a restart-required fix stops it.
     pub(crate) fix_all_pending: bool,
     pub(crate) whpx_pending_reboot: bool,
+    /// Physical network adapters from the last completed Doctor run
+    /// (the bridge uplink pickers' source; Doctor runs on launch, so
+    /// the pickers are populated before either is reached).
+    pub(crate) network_adapters: Vec<crate::host_facts::NetworkAdapterFact>,
+    /// Whether that run found the Npcap capture stack installed
+    /// (bridge mode needs it). `false` before the first run and on
+    /// every non-Windows host.
+    pub(crate) npcap_available: bool,
 }
 
 /// Periodic host/VM resource samples behind the dashboard meters.
@@ -691,4 +710,34 @@ pub(crate) struct FullscreenHotkeyState {
     pub(crate) failure_reported_for: Option<String>,
     /// Whether a service-creation failure was already logged.
     pub(crate) service_failed_reported: bool,
+}
+
+/// Settings data-folder move ("Move data folder…"): the destination
+/// draft, the in-flight copy's progress/cancel atomics shared with
+/// the worker, and the last outcome the card renders. `delete_old`
+/// defaults off behind its own confirmation (`delete_old_confirm`
+/// shows the inline ask; the flag flips only on confirm).
+pub(crate) struct DataMigrateUiState {
+    /// Destination path as typed or picked (the text field is the
+    /// fallback when the native folder picker is unavailable).
+    pub(crate) dest_text: String,
+    /// A migration copy is running on a worker.
+    pub(crate) running: bool,
+    /// Bytes copied so far, written by the copy's progress callback.
+    pub(crate) copied: Arc<AtomicU64>,
+    /// Total planned bytes, written by the same callback.
+    pub(crate) total: Arc<AtomicU64>,
+    /// Cancellation flag checked by the copy between chunks.
+    pub(crate) cancel: Arc<AtomicBool>,
+    /// Remove the old folder's data after a verified move.
+    pub(crate) delete_old: bool,
+    /// The delete-old confirmation is on screen in the card.
+    pub(crate) delete_old_confirm: bool,
+    /// The last successful migration's report, for the done panel.
+    pub(crate) report: Option<crate::datamigrate::MigrationReport>,
+    /// Destination of that successful migration (the done panel names
+    /// the folder to relaunch from; the report itself carries no path).
+    pub(crate) done_dst: Option<std::path::PathBuf>,
+    /// The last failed/cancelled migration's message, when any.
+    pub(crate) error: Option<String>,
 }

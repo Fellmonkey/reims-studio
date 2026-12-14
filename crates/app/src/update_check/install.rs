@@ -22,10 +22,11 @@ pub(crate) fn staged_path(current_exe: &Path) -> PathBuf {
     PathBuf::from(staged)
 }
 
-/// Single-quotes a path for PowerShell (`'@'` doubling escapes a quote).
+/// Single-quotes a path for PowerShell (`'@'` doubling escapes a quote);
+/// delegates to the canonical [`reims_platform::powershell_single_quoted`].
 #[cfg(any(windows, test))]
 pub(super) fn ps_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', "''"))
+    reims_platform::powershell_single_quoted(&path.display().to_string())
 }
 
 /// Single-quotes a path for `sh`; delegates to the canonical

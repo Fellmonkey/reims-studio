@@ -30,6 +30,10 @@ pub(crate) struct SnapshotList {
     /// Pending host resize whose guest APFS expansion is still outstanding,
     /// when the marker beside the disk still applies to its current size.
     pub pending_resize: Option<crate::disk::PendingResize>,
+    /// Whether the image currently carries extended L2 entries, as
+    /// qemu-img reported its creation options (`None` when it did not
+    /// say — a pre-extensions image or a non-qcow2 format).
+    pub extended_l2: Option<bool>,
 }
 
 /// A snapshot operation and the `qemu-img snapshot` flag that selects it.
@@ -129,6 +133,7 @@ pub(crate) fn list_snapshots(
         disk_virtual_bytes: info.virtual_bytes,
         format: info.format,
         pending_resize,
+        extended_l2: info.options.extended_l2,
     })
 }
 
@@ -146,8 +151,21 @@ pub(crate) fn run_snapshot_op(
     locale: crate::i18n::Locale,
 ) -> AppResult<String> {
     let tr = crate::i18n::Translator::new(locale);
+    // Internal snapshots exist only on a qcow2 image; a raw host device
+    // has no image to snapshot, restore or delete points from.
+    if crate::disk::is_raw_device_path(disk) {
+        return Err(AppError::Invalid(tr.format("disk-raw-unsupported")));
+    }
     ensure_tools(img, disk, &tr)?;
     let tag = validate_snapshot_name(tag, &tr).map_err(AppError::Invalid)?;
+    // Restoring rewrites the disk's contents: a backing parent of clone
+    // overlays must not roll back underneath them. Create/delete only add
+    // or drop internal restore points and stay allowed.
+    if op == SnapshotOp::Restore
+        && let Some(root) = crate::disk::root_from_disk_path(disk)
+    {
+        crate::vm_clone::ensure_not_backing_parent(&root, disk, img).map_err(AppError::Invalid)?;
+    }
     let output = snapshot_command(img, disk, op, &tag)
         .output()
         .map_err(|error| {

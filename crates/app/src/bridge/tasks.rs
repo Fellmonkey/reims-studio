@@ -239,6 +239,43 @@ pub(crate) fn guest_agent_state(report: Option<&str>, expected_version: &str) ->
     }
 }
 
+/// What the guest agent's last network report proves about its host-DNS
+/// proxy daemon: `active` means the daemon answers on 127.0.0.1 in the
+/// guest, `stale` means it runs but its binary/config predates the
+/// current apply (re-applying `apply-dns.sh` freshens both). Both are
+/// `false` for a report that carries neither line (an agent predating
+/// host DNS) or no report at all — absence proves nothing either way,
+/// exactly like [`guest_agent_state`]'s `Unknown`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GuestDnsState {
+    /// The guest DNS proxy daemon is active (`dns_active=1`).
+    pub active: bool,
+    /// The daemon runs but is stale (`dns_stale=1`): re-apply to freshen.
+    pub stale: bool,
+}
+
+/// Parses the `dns_active`/`dns_stale` lines of a network report: the
+/// first occurrence of each key wins, keys and values are trimmed, and
+/// only the exact value `1` counts as true — anything else (absent,
+/// `0`, garbage) is false, so a malformed line can never fake an
+/// active daemon.
+#[must_use]
+pub(crate) fn guest_dns_state(report: Option<&str>) -> GuestDnsState {
+    let Some(report) = report.filter(|report| !report.trim().is_empty()) else {
+        return GuestDnsState::default();
+    };
+    let flag = |name: &str| {
+        report.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == name).then(|| value.trim() == "1")
+        })
+    };
+    GuestDnsState {
+        active: flag("dns_active").unwrap_or(false),
+        stale: flag("dns_stale").unwrap_or(false),
+    }
+}
+
 /// The parsed core of the guest agent's active-window report: which
 /// app is frontmost in the guest and how many windows it reported.
 /// `window_count` is `None` for identity-mode reports (frontmost app
@@ -617,7 +654,8 @@ pub(crate) fn host_drop_events_task(
 #[cfg(test)]
 mod tests {
     use super::{
-        GuestAgentState, guest_agent_state, parse_guest_paste_pending, parse_host_drop_events,
+        GuestAgentState, GuestDnsState, guest_agent_state, guest_dns_state,
+        parse_guest_paste_pending, parse_host_drop_events,
     };
     use crate::i18n::Locale;
 
@@ -735,6 +773,55 @@ mod tests {
         assert_eq!(
             guest_agent_state(Some(reinstalled), "0.5.2"),
             GuestAgentState::Current
+        );
+    }
+
+    #[test]
+    fn guest_dns_state_reads_active_and_stale_flags() {
+        assert_eq!(
+            guest_dns_state(Some("dns_active=1\ndns_stale=0\n")),
+            GuestDnsState {
+                active: true,
+                stale: false
+            }
+        );
+        assert_eq!(
+            guest_dns_state(Some("dns_active=1\ndns_stale=1\n")),
+            GuestDnsState {
+                active: true,
+                stale: true
+            }
+        );
+        // Whitespace around keys/values is trimmed.
+        assert_eq!(
+            guest_dns_state(Some("dns_active = 1 \ndns_stale = 1\n")),
+            GuestDnsState {
+                active: true,
+                stale: true
+            }
+        );
+    }
+
+    #[test]
+    fn guest_dns_state_defaults_false_without_fields_or_a_report() {
+        let off = GuestDnsState::default();
+        assert_eq!(guest_dns_state(None), off);
+        assert_eq!(guest_dns_state(Some("")), off);
+        assert_eq!(guest_dns_state(Some("  \n ")), off);
+        // A pre-DNS agent's report carries neither line.
+        assert_eq!(
+            guest_dns_state(Some(
+                "agent_impl=rust\nagent_version=0.5.2\nen0=10.0.2.15\n"
+            )),
+            off
+        );
+        // Garbage values are not `1`, so they never fake an active daemon;
+        // the first occurrence of a key wins.
+        assert_eq!(guest_dns_state(Some("dns_active=yes\ndns_stale=2\n")), off);
+        assert_eq!(
+            guest_dns_state(Some("dns_active=0\ndns_active=1\n")),
+            off,
+            "the first dns_active line wins"
         );
     }
 

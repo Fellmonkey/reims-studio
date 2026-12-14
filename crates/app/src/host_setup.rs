@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use reims_core::prelude::HostOs;
 use reims_platform::map_count_target;
@@ -62,8 +63,29 @@ pub(crate) const FIX_CODES: &[&str] = &[
     "vm.max_map_count",
     "lru_gen min_ttl_ms",
     "usb",
+    "raw-disks",
+    "bridge-prepare",
     "restart",
 ];
+
+/// The raw-disk udev rule file (the USB rule's sibling; see
+/// `host_facts::UDEV_FILE`): disk devices join the `disk` group with
+/// read/write for the group, so the account added to that group by
+/// the `raw-disks` fix can open them without root.
+pub(crate) const DISK_UDEV_FILE: &str = "/etc/udev/rules.d/71-reims-ctl-disk.rules";
+
+/// The raw-disk udev rule itself (mirrors the USB rule's shape):
+/// block devices of the disk families, group `disk`, mode `0660`,
+/// plus the session `uaccess` tag.
+pub(crate) const DISK_UDEV_RULE: &str = "SUBSYSTEM==\"block\", KERNEL==\"sd*|hd*|nvme*|mmcblk*\", \
+     GROUP=\"disk\", MODE=\"0660\", TAG+=\"uaccess\"";
+
+/// Whether the raw-disk udev rule is installed (same line-equality
+/// check the USB rule uses).
+fn disk_udev_rule_present() -> bool {
+    std::fs::read_to_string(DISK_UDEV_FILE)
+        .is_ok_and(|text| text.lines().any(|line| line.trim() == DISK_UDEV_RULE))
+}
 
 const MIN_TTL_TMPFILES: &str = "w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0";
 
@@ -85,18 +107,24 @@ fn windows_feature_probe_command(feature: &str) -> String {
 }
 
 fn windows_feature_state(feature: &str) -> Option<u32> {
-    let mut probe = Command::new("powershell.exe");
-    probe.args([
-        "-NoProfile",
-        "-Command",
-        &windows_feature_probe_command(feature),
-    ]);
-    no_console_window(&mut probe);
-    probe
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| crate::output::stdout(&output).parse::<u32>().ok())
+    // Bounded like every other host probe: a wedged PowerShell must
+    // not stall the Doctor worker forever. `run_bounded_output` also
+    // carries the no-console-window flag on Windows, so no separate
+    // `no_console_window` step is needed. 15 s covers a cold
+    // PowerShell start plus the CIM query with room to spare.
+    let output = reims_platform::run_bounded_output(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-Command",
+            &windows_feature_probe_command(feature),
+        ],
+        Duration::from_secs(15),
+    )?;
+    if !output.status.success() {
+        return None;
+    }
+    crate::output::stdout(&output).parse::<u32>().ok()
 }
 
 fn whpx_fix() -> HostFix {
@@ -171,7 +199,7 @@ fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
 /// shell metacharacters, a leading `-` that `usermod` would read as an
 /// option) is rejected so the quoted interpolation stays inert. Returns
 /// the name unchanged when valid.
-fn validated_username(raw: Option<&str>) -> Option<String> {
+pub(crate) fn validated_username(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     if raw.is_empty()
         || raw.starts_with('-')
@@ -200,6 +228,27 @@ fn kvm_group_command(captured_user: Option<&str>) -> Option<String> {
     ))
 }
 
+/// Builds the elevated raw-disk access command for a pre-elevation
+/// captured user name: resolve the invoking user exactly like
+/// [`kvm_group_command`], add it to the `disk` group, install
+/// [`DISK_UDEV_RULE`] (which gives that group read/write on disk
+/// devices), reload udev and re-trigger block devices so the rule
+/// applies without a replug. `None` when no safely validated name
+/// is available (the caller then offers the manual step instead).
+fn disk_group_command(captured_user: Option<&str>) -> Option<String> {
+    let user = validated_username(captured_user)?;
+    // `validated_username` admits no `'`, so single-quoting is inert;
+    // the rule constant carries no `'` either.
+    Some(format!(
+        "invoking_user=$(getent passwd \"$PKEXEC_UID\" | cut -d: -f1); \
+         [ -n \"$invoking_user\" ] || invoking_user='{user}'; \
+         usermod -aG disk \"$invoking_user\" && \
+         printf '# reims-studio: raw disks for VMs\\n%s\\n' '{DISK_UDEV_RULE}' \
+         > {DISK_UDEV_FILE} && udevadm control --reload && \
+         udevadm trigger --subsystem-match=block"
+    ))
+}
+
 /// Host state the Linux fixes react to, probed once per call.
 struct LinuxState {
     udmabuf: bool,
@@ -207,6 +256,11 @@ struct LinuxState {
     maps: u64,
     min_ttl: u64,
     udev: bool,
+    disk_udev: bool,
+    /// Whether the shared `reimsbr0` bridge already exists (the
+    /// `bridge-prepare` fix creates it empty; a bridge VM's start
+    /// attaches its chosen uplink and TAP to it).
+    reims_bridge: bool,
 }
 
 fn linux_state() -> LinuxState {
@@ -220,6 +274,8 @@ fn linux_state() -> LinuxState {
         maps: crate::output::read_trim_parse::<u64>("/proc/sys/vm/max_map_count").unwrap_or(0),
         min_ttl: crate::output::read_trim_parse::<u64>(MIN_TTL_FILE).unwrap_or(0),
         udev: udev_rule_present(),
+        disk_udev: disk_udev_rule_present(),
+        reims_bridge: Path::new("/sys/class/net/reimsbr0").exists(),
     }
 }
 
@@ -340,6 +396,78 @@ fn linux_fixes_for(
             restart: false,
         });
     }
+
+    if !state.disk_udev {
+        // The `raw-disks` Doctor finding's one-click cure (fix and
+        // finding share the code, so the finding's Apply button finds
+        // it): without the disk-group rule QEMU cannot open raw disk
+        // devices as this account and the candidate listing stays
+        // empty. Without a validated invoking user the command stays
+        // empty and the detail spells out the manual step, mirroring
+        // the kvm fix above.
+        match disk_group_command(captured_user) {
+            Some(command) => out.push(HostFix {
+                code: "raw-disks",
+                title: String::from("Raw disk access rule"),
+                detail: String::from(
+                    "Lets QEMU open raw disks without root: adds your account to the \
+                     disk group and installs a udev rule for disk devices. Log in \
+                     again after this change.",
+                ),
+                variant: "",
+                params: Vec::new(),
+                command,
+                done: false,
+                restart: false,
+            }),
+            None => out.push(HostFix {
+                code: "raw-disks",
+                title: String::from("Raw disk access rule"),
+                detail: format!(
+                    "No validated invoking user name could be captured, so the launcher \
+                     cannot grant access automatically. Run manually: \
+                     sudo usermod -aG disk <your-user-name>, write '{DISK_UDEV_RULE}' \
+                     to {DISK_UDEV_FILE}, run sudo udevadm control --reload && \
+                     sudo udevadm trigger --subsystem-match=block, then log in again."
+                ),
+                variant: "",
+                params: Vec::new(),
+                command: String::new(),
+                done: false,
+                restart: false,
+            }),
+        }
+    }
+
+    if !state.reims_bridge {
+        // The `bridge-linux` Doctor finding's one-click cure (the
+        // finding's Apply button resolves here through the alias in
+        // `diagnose::doctor_fix`): create the shared empty bridge
+        // `reimsbr0` and bring it up. Attaching the chosen uplink to
+        // it is deliberately NOT part of the fix — that is a per-VM
+        // choice the bridge start makes once (see the Linux lifecycle
+        // in `vm.rs`), so one host-wide fix stays valid for every VM.
+        // The `add` tolerates an existing device (a race with another
+        // launcher instance); the `set up` is the success signal.
+        out.push(HostFix {
+            code: "bridge-prepare",
+            title: String::from("Create bridge reimsbr0"),
+            detail: String::from(
+                "Creates the empty kernel bridge reimsbr0 that Linux bridge-mode \
+                 VMs attach their TAP device to. Starting a bridge VM attaches \
+                 its chosen uplink to this bridge once. Needs iproute2 (the ip \
+                 command).",
+            ),
+            variant: "",
+            params: Vec::new(),
+            command: String::from(
+                "ip link add name reimsbr0 type bridge 2>/dev/null || true; \
+                 ip link set reimsbr0 up",
+            ),
+            done: false,
+            restart: false,
+        });
+    }
     out
 }
 
@@ -387,10 +515,23 @@ pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
     if fix.done {
         return Ok(String::from("Already applied."));
     }
-    let mut command = if os == HostOs::Windows {
-        let mut command = Command::new("powershell.exe");
-        command.args(["-NoProfile", "-Command", &fix.command]);
-        command
+    let output = if os == HostOs::Windows {
+        // Bounded like every other spawn: the budget is generous
+        // (300 s) because the elevated child waits on the user's UAC
+        // answer and feature installs (DISM) run inside it — an expiry
+        // here means the prompt sat unanswered, not a wedged tool.
+        // `run_bounded_output` carries the no-console-window flag.
+        reims_platform::run_bounded_output(
+            "powershell.exe",
+            &["-NoProfile", "-Command", &fix.command],
+            Duration::from_secs(300),
+        )
+        .ok_or_else(|| {
+            format!(
+                "cannot start {}: the elevated prompt timed out after 300 seconds",
+                fix.title
+            )
+        })?
     } else {
         // pkexec shows a graphical prompt; `sudo` without one cannot work
         // from a GUI process. Fall back only for environments with askpass.
@@ -398,19 +539,23 @@ pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
         // exposes the invoking uid as `$PKEXEC_UID`, so a fix command must
         // never rely on `$USER` under elevation (the kvm fix resolves
         // `$PKEXEC_UID` first, with the pre-elevation name as fallback).
-        let helper = if reims_platform::find_executable(&["pkexec"]).is_some() {
-            "pkexec"
-        } else {
-            "sudo"
-        };
-        let mut command = Command::new(helper);
-        command.args(["sh", "-c", &fix.command]);
-        command
+        let helper = reims_platform::elevation_helper();
+        // Bounded like the Windows branch: the budget is generous
+        // (300 s) because the elevated child waits on the user's
+        // pkexec answer; an unbounded `Command::output` here could
+        // hang the fix worker forever on a wedged helper.
+        reims_platform::run_bounded_output(
+            helper,
+            &["sh", "-c", &fix.command],
+            Duration::from_secs(300),
+        )
+        .ok_or_else(|| {
+            format!(
+                "cannot start {}: the elevated prompt timed out after 300 seconds",
+                fix.title
+            )
+        })?
     };
-    no_console_window(&mut command);
-    let output = command
-        .output()
-        .map_err(|error| format!("cannot start {}: {error}", fix.title))?;
     if output.status.success() {
         Ok(crate::output::stdout(&output))
     } else {
@@ -424,6 +569,8 @@ pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::host_setup::DISK_UDEV_FILE;
+    use crate::host_setup::DISK_UDEV_RULE;
     use crate::host_setup::LinuxState;
     use crate::host_setup::UDEV_FILE;
     use crate::host_setup::UDEV_RULE;
@@ -491,6 +638,8 @@ mod tests {
             maps: want - 1,
             min_ttl: 1_000,
             udev: false,
+            disk_udev: false,
+            reims_bridge: false,
         };
         let fixes = linux_fixes_for(memory_mib, &broken, Some("alice"));
         let codes: Vec<&str> = fixes.iter().map(|fix| fix.code).collect();
@@ -501,7 +650,9 @@ mod tests {
                 "kvm",
                 "vm.max_map_count",
                 "lru_gen min_ttl_ms",
-                "usb"
+                "usb",
+                "raw-disks",
+                "bridge-prepare"
             ]
         );
         assert!(fixes.iter().all(|fix| !fix.restart));
@@ -536,6 +687,34 @@ mod tests {
                 "printf '# reims-studio: USB devices for VMs\\n%s\\n' '{UDEV_RULE}' > {UDEV_FILE} && udevadm control --reload && udevadm trigger --subsystem-match=usb"
             )
         );
+        // The raw-disk rule mirrors the USB one: the invoking user
+        // (resolved under elevation, never `$USER`) joins the disk
+        // group, the rule lands in its own file, udev reloads and the
+        // block subsystem re-triggers.
+        assert_eq!(
+            fixes[5].command,
+            format!(
+                "invoking_user=$(getent passwd \"$PKEXEC_UID\" | cut -d: -f1); \
+                 [ -n \"$invoking_user\" ] || invoking_user='alice'; \
+                 usermod -aG disk \"$invoking_user\" && \
+                 printf '# reims-studio: raw disks for VMs\\n%s\\n' '{DISK_UDEV_RULE}' \
+                 > {DISK_UDEV_FILE} && udevadm control --reload && \
+                 udevadm trigger --subsystem-match=block"
+            )
+        );
+        assert!(
+            crate::host_setup::FIX_CODES.contains(&"raw-disks"),
+            "the new fix code must be registered for the help ratchet"
+        );
+        assert_eq!(
+            fixes[6].command,
+            "ip link add name reimsbr0 type bridge 2>/dev/null || true; \
+             ip link set reimsbr0 up"
+        );
+        assert!(
+            crate::host_setup::FIX_CODES.contains(&"bridge-prepare"),
+            "the new fix code must be registered for the help ratchet"
+        );
 
         let healthy = LinuxState {
             udmabuf: true,
@@ -543,6 +722,8 @@ mod tests {
             maps: want,
             min_ttl: 0,
             udev: true,
+            disk_udev: true,
+            reims_bridge: true,
         };
         let fixes = linux_fixes_for(memory_mib, &healthy, Some("alice"));
         assert_eq!(fixes.len(), 1);
@@ -561,6 +742,8 @@ mod tests {
             maps: want,
             min_ttl: 0,
             udev: true,
+            disk_udev: true,
+            reims_bridge: true,
         };
         for captured in [None, Some(""), Some("alice; rm -rf /"), Some("a b")] {
             let fixes = linux_fixes_for(memory_mib, &broken, captured);
@@ -583,6 +766,117 @@ mod tests {
             fixes
                 .iter()
                 .any(|fix| fix.code == "kvm" && !fix.command.is_empty())
+        );
+    }
+
+    #[test]
+    fn raw_disk_fix_renders_the_disk_group_udev_rule() {
+        use crate::host_setup::disk_group_command;
+        // The rule gives the disk group read/write on the disk device
+        // families (whole disks and their partitions alike).
+        assert!(
+            DISK_UDEV_RULE.contains("SUBSYSTEM==\"block\""),
+            "{DISK_UDEV_RULE}"
+        );
+        assert!(DISK_UDEV_RULE.contains("KERNEL==\"sd*"), "{DISK_UDEV_RULE}");
+        assert!(
+            DISK_UDEV_RULE.contains("GROUP=\"disk\""),
+            "{DISK_UDEV_RULE}"
+        );
+        assert!(DISK_UDEV_RULE.contains("MODE=\"0660\""), "{DISK_UDEV_RULE}");
+        assert_eq!(DISK_UDEV_FILE, "/etc/udev/rules.d/71-reims-ctl-disk.rules");
+
+        let command = disk_group_command(Some("alice")).expect("valid user");
+        assert!(
+            command.contains("usermod -aG disk \"$invoking_user\""),
+            "{command}"
+        );
+        assert!(command.contains("invoking_user='alice'"), "{command}");
+        assert!(command.contains(DISK_UDEV_RULE), "{command}");
+        assert!(command.contains(DISK_UDEV_FILE), "{command}");
+        assert!(command.contains("udevadm control --reload"), "{command}");
+        assert!(
+            command.contains("udevadm trigger --subsystem-match=block"),
+            "{command}"
+        );
+        assert!(!command.contains("\"$USER\""), "{command}");
+        // No safely validated name: no automated command at all.
+        assert_eq!(disk_group_command(None), None);
+        assert_eq!(disk_group_command(Some("a;id")), None);
+
+        // Through `linux_fixes_for` without a captured name the fix
+        // degrades to the manual-guidance row (empty command).
+        let (want, _) = map_count_target(8192);
+        let broken = LinuxState {
+            udmabuf: true,
+            kvm: true,
+            maps: want,
+            min_ttl: 0,
+            udev: true,
+            disk_udev: false,
+            reims_bridge: true,
+        };
+        let fixes = linux_fixes_for(8192, &broken, None);
+        let manual = fixes
+            .iter()
+            .find(|fix| fix.code == "raw-disks")
+            .expect("raw-disks fix present");
+        assert!(manual.command.is_empty() && !manual.done, "{manual:?}");
+        assert!(
+            manual.detail.contains("usermod -aG disk"),
+            "manual fix must show the manual step: {}",
+            manual.detail
+        );
+        // With the rule installed the fix is not offered at all.
+        let installed = LinuxState {
+            disk_udev: true,
+            ..broken
+        };
+        assert!(
+            linux_fixes_for(8192, &installed, Some("alice"))
+                .iter()
+                .all(|fix| fix.code != "raw-disks")
+        );
+    }
+
+    #[test]
+    fn bridge_prepare_fix_creates_the_empty_shared_bridge() {
+        let (want, _) = map_count_target(8192);
+        let missing = LinuxState {
+            udmabuf: true,
+            kvm: true,
+            maps: want,
+            min_ttl: 0,
+            udev: true,
+            disk_udev: true,
+            reims_bridge: false,
+        };
+        let fixes = linux_fixes_for(8192, &missing, Some("alice"));
+        let fix = fixes
+            .iter()
+            .find(|fix| fix.code == "bridge-prepare")
+            .expect("bridge-prepare fix present when reimsbr0 is missing");
+        assert!(!fix.done && !fix.restart, "{fix:?}");
+        assert_eq!(
+            fix.command,
+            "ip link add name reimsbr0 type bridge 2>/dev/null || true; \
+             ip link set reimsbr0 up"
+        );
+        assert!(
+            fix.detail.contains("reimsbr0") && fix.detail.contains("iproute2"),
+            "the detail names the bridge and its tool: {}",
+            fix.detail
+        );
+
+        let present = LinuxState {
+            reims_bridge: true,
+            ..missing
+        };
+        assert!(
+            linux_fixes_for(8192, &present, Some("alice"))
+                .iter()
+                .all(|fix| fix.code != "bridge-prepare"),
+            "an existing reimsbr0 needs no fix"
         );
     }
 

@@ -135,20 +135,28 @@ pub(crate) fn run_gdbus(
         .then(|| text(&output.stdout).into_owned())
 }
 
+/// Trimmed `text`, or `exit status <status>` when the text is empty
+/// after trimming — the failure-detail shape every caller that already
+/// holds raw captured text (not an [`Output`]) spells identically.
+pub(crate) fn detail_text(text: &str, status: &std::process::ExitStatus) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        format!("exit status {status}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Trimmed stderr, or the exit status when the command printed nothing.
 pub(crate) fn detail(output: &Output) -> String {
-    let text = stderr(output);
-    if text.is_empty() {
-        format!("exit status {}", output.status)
-    } else {
-        text
-    }
+    detail_text(&text(&output.stderr), &output.status)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        GDBUS_TIMEOUT, combined, detail, gdbus_call_args, run_bounded, run_trimmed, stderr, stdout,
+        GDBUS_TIMEOUT, combined, detail, detail_text, gdbus_call_args, run_bounded, run_trimmed,
+        stderr, stdout,
     };
     use std::process::Output;
     use std::time::Duration;
@@ -183,6 +191,12 @@ mod tests {
     fn detail_falls_back_to_exit_status_when_stderr_is_empty() {
         let output = fake_output(b"out", b"");
         assert!(detail(&output).starts_with("exit status"), "{output:?}");
+        // `detail_text` is the same shape over raw captured text.
+        assert_eq!(detail_text("  boom\n", &output.status), "boom");
+        assert_eq!(
+            detail_text("  \n", &output.status),
+            format!("exit status {}", output.status)
+        );
     }
 
     #[test]

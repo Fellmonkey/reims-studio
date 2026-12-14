@@ -3,7 +3,9 @@
 
 use crate::gpu_probe;
 use crate::host_setup;
-use reims_core::prelude::{ClipboardPolicy, DiskBus, GraphicsMode, KeymapConfig};
+use reims_core::prelude::{
+    ClipboardPolicy, DiskBus, DiskCache, DiskKind, GraphicsMode, KeymapConfig,
+};
 use reims_platform::PreflightReport;
 use std::path::PathBuf;
 
@@ -19,7 +21,11 @@ pub(crate) enum CatalogState {
 }
 
 /// Inputs needed to create a VM on a background task.
-#[derive(Debug, Clone)]
+///
+/// The `Debug` impl is manual: `provision_password` must never render
+/// (a formatted job in a log would leak the guest password), so it is
+/// shown only as a redacted presence marker.
+#[derive(Clone)]
 pub(crate) struct VmCreateJob {
     pub(crate) root: PathBuf,
     pub(crate) name: String,
@@ -31,9 +37,26 @@ pub(crate) struct VmCreateJob {
     pub(crate) bridge_port: String,
     /// The forwarded host ports the creation form asked for.
     pub(crate) forwards: Vec<reims_core::prelude::GuestForward>,
+    /// The guest-networking intent chosen in the wizard (`[network]`
+    /// in `vm.toml`); the NAT default writes no section at all.
+    pub(crate) network: reims_core::contracts::NetworkConfig,
     /// Type the guest-tools bootstrap automatically at the installed
     /// system's first start.
     pub(crate) auto_guest_setup: bool,
+    /// The unattended-install intent chosen in the wizard
+    /// (`[autoinstall]` in `vm.toml`); `None` — the default and every
+    /// CLI-created VM — leaves the feature off and writes nothing.
+    pub(crate) autoinstall: Option<reims_core::contracts::AutoInstallConfig>,
+    /// The offline-provisioning intent chosen in the wizard
+    /// (`[provision]` in `vm.toml`); `None` leaves the feature off.
+    /// Carries no secret — see `provision_password`.
+    pub(crate) provision: Option<reims_core::contracts::StoredProvision>,
+    /// Plaintext guest password for the provisioning image, in memory
+    /// only: used to derive the shadow hash inside the generated
+    /// image, then dropped with the job. Never persisted, never
+    /// logged (the manual `Debug` below redacts it), never put in
+    /// argv. `Some` exactly when `provision` is `Some` on wizard jobs.
+    pub(crate) provision_password: Option<String>,
     pub(crate) lock_aspect_ratio: bool,
     /// How many displays the guest has (1 to 4).
     pub(crate) displays: u32,
@@ -58,9 +81,61 @@ pub(crate) struct VmCreateJob {
     pub(crate) graphics: GraphicsMode,
     /// The system disk controller chosen for the VM.
     pub(crate) disk_bus: DiskBus,
+    /// Prefer extended L2 entries on the fresh system disk.
+    pub(crate) disk_extended_l2: bool,
+    /// The system disk cache chosen for the VM.
+    pub(crate) disk_cache: DiskCache,
+    /// Raw host-device passthrough instead of an image disk: creation
+    /// then runs no import and provisions no `disk.qcow2`.
+    pub(crate) disk_kind: DiskKind,
+    /// The raw device path, when `disk_kind` is [`DiskKind::Raw`].
+    pub(crate) raw_disk_path: Option<String>,
     pub(crate) engine_id: String,
     /// Locale captured at job creation, for worker-thread error wording.
     pub(crate) locale: crate::i18n::Locale,
+}
+
+impl std::fmt::Debug for VmCreateJob {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VmCreateJob")
+            .field("root", &self.root)
+            .field("name", &self.name)
+            .field("ram", &self.ram)
+            .field("vcpus", &self.vcpus)
+            .field("disk_size_gib", &self.disk_size_gib)
+            .field("resolution", &self.resolution)
+            .field("token", &self.token)
+            .field("bridge_port", &self.bridge_port)
+            .field("forwards", &self.forwards)
+            .field("network", &self.network)
+            .field("auto_guest_setup", &self.auto_guest_setup)
+            .field("autoinstall", &self.autoinstall)
+            .field("provision", &self.provision)
+            .field(
+                "provision_password",
+                &self.provision_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("lock_aspect_ratio", &self.lock_aspect_ratio)
+            .field("displays", &self.displays)
+            .field("auto_resolution", &self.auto_resolution)
+            .field("borderless", &self.borderless)
+            .field("drop_to_guest", &self.drop_to_guest)
+            .field("ime_bridge", &self.ime_bridge)
+            .field("clipboard", &self.clipboard)
+            .field("keymap", &self.keymap)
+            .field("disk_import", &self.disk_import)
+            .field("audio", &self.audio)
+            .field("graphics", &self.graphics)
+            .field("disk_bus", &self.disk_bus)
+            .field("disk_extended_l2", &self.disk_extended_l2)
+            .field("disk_cache", &self.disk_cache)
+            .field("disk_kind", &self.disk_kind)
+            .field("raw_disk_path", &self.raw_disk_path)
+            .field("engine_id", &self.engine_id)
+            .field("locale", &self.locale)
+            .finish()
+    }
 }
 
 /// Everything the background Doctor run learned about this host.
@@ -76,6 +151,13 @@ pub(crate) struct Diagnosis {
     pub(crate) logical_cpus: usize,
     pub(crate) physical_cpus: usize,
     pub(crate) screen_resolution: Option<(u32, u32)>,
+    /// Physical network adapters the packetbridge enumerated on this
+    /// host (the uplink pickers' source; empty until a Doctor run or
+    /// on hosts where enumeration cannot run).
+    pub(crate) network_adapters: Vec<crate::host_facts::NetworkAdapterFact>,
+    /// Whether the Npcap capture stack is installed (bridge mode
+    /// needs it; Windows only — `false` elsewhere by construction).
+    pub(crate) npcap_available: bool,
 }
 
 /// Where the macOS installer image comes from.
@@ -158,6 +240,21 @@ pub(crate) enum Field {
     SharedFolderId,
     /// New shared folder's portable-relative path (display card).
     SharedFolderPath,
+    /// Raw device path typed in the wizard's passthrough branch.
+    RawDiskPath,
+    /// Guest language tag for the unattended install (wizard field;
+    /// blank means the contract default `en-US`).
+    AutoInstallGuestLang,
+    /// Full name for the offline-provisioned guest account (wizard).
+    ProvisionFullName,
+    /// Account name for the offline-provisioned guest account (wizard).
+    ProvisionAccountName,
+    /// Guest password for offline provisioning (wizard; masked input,
+    /// in-memory only, never persisted).
+    ProvisionPassword,
+    /// Appearance token (`auto`/`light`/`dark`) for offline
+    /// provisioning (wizard tabs ride the generic edit channel).
+    ProvisionAppearance,
 }
 
 /// One host modifier row of the keymap settings: which physical key group

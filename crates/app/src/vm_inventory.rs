@@ -212,6 +212,10 @@ pub(crate) struct VmEntry {
     pub name: String,
     /// Folder path relative to the portable root (`vms/<name>`).
     pub dir_rel: PathBuf,
+    /// Canonicalized absolute folder path, resolved once at scan
+    /// (the VM folder's own path when canonicalization fails), so
+    /// the card render never canonicalizes per frame.
+    pub canonical_path: PathBuf,
     /// Outcome of loading `vm.toml`.
     pub config: VmConfigLoad,
     /// The contract's `name` differs from the folder name: starting it
@@ -489,6 +493,7 @@ pub(crate) fn scan_with(
         let mut entry = VmEntry {
             name: name.clone(),
             dir_rel: PathBuf::from("vms").join(&name),
+            canonical_path: std::fs::canonicalize(&vm_dir).unwrap_or_else(|_| vm_dir.clone()),
             config_name_mismatch,
             config,
             engine,
@@ -622,6 +627,21 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let entries = scan_with(directory.path(), "macos-tahoe", &[], None, &|_| false);
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn scan_records_the_canonical_vm_path() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        write_vm(root, "vm1", "vm1");
+        let entries = scan_with(root, "vm1", &[], None, &|_| false);
+        assert_eq!(entries.len(), 1);
+        let canonical = &entries[0].canonical_path;
+        assert!(canonical.is_absolute(), "{canonical:?}");
+        assert!(
+            canonical.ends_with("vm1"),
+            "the canonical path names the folder: {canonical:?}"
+        );
     }
 
     #[test]
@@ -894,6 +914,7 @@ mod tests {
         VmEntry {
             name: name.to_owned(),
             dir_rel: PathBuf::from("vms").join(name),
+            canonical_path: PathBuf::from("vms").join(name),
             config: VmConfigLoad::Missing,
             config_name_mismatch: false,
             engine: EngineBinding::None,

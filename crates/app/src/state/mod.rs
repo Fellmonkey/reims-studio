@@ -12,14 +12,15 @@ pub(crate) use setup::{
     CatalogState, Diagnosis, Field, InstallerKind, InstallerState, KeyMod, VmCreateJob,
 };
 pub(crate) use ui_state::{
-    BridgeUiState, DiagnosticsDialogData, DoctorUiState, Dropdown, EngineUpdateState,
-    EngineUpdateUiState, FullscreenHotkeyState, GpuUiState, LocaleState, LogUiState, MetricsState,
-    PendingFrontmostPaste, ThemeState, TrayState, UpdateUiState,
+    BridgeUiState, DataMigrateUiState, DiagnosticsDialogData, DoctorUiState, Dropdown,
+    EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState, GpuUiState, LocaleState,
+    LogUiState, MetricsState, PendingFrontmostPaste, ThemeState, TrayState, UpdateUiState,
 };
 pub(crate) use vm_state::{
-    DiskImportState, DiskImportUiState, EngineInstallState, InstallerUiState, PendingResizeView,
-    PreviewState, SnapshotConfirm, SnapshotUiState, SuspendUiState, VmConfirm, VmFormState,
-    VmManagerUiState, VmOpKind, VmRuntimeState, VmSnapshotConfirm,
+    AutoinstallUiState, DiskImportState, DiskImportUiState, EngineInstallState, InstallerUiState,
+    PendingResizeView, PreviewState, SnapshotConfirm, SnapshotUiState, SuspendUiState,
+    VmCloneConfirm, VmConfirm, VmFormState, VmManagerUiState, VmOpKind, VmRuntimeState,
+    VmSnapshotConfirm,
 };
 
 use crate::HelpEntry;
@@ -72,6 +73,7 @@ pub(crate) struct Studio {
     /// Machines-page inventory of every VM under `vms/`.
     pub(crate) vms: VmManagerUiState,
     pub(crate) suspend: SuspendUiState,
+    pub(crate) autoinstall: AutoinstallUiState,
     pub(crate) preview: PreviewState,
     pub(crate) installer: InstallerUiState,
     pub(crate) disk_import: DiskImportUiState,
@@ -86,6 +88,8 @@ pub(crate) struct Studio {
     pub(crate) engine_update: EngineUpdateUiState,
     pub(crate) tray: TrayState,
     pub(crate) fullscreen_hotkey: FullscreenHotkeyState,
+    /// Settings data-folder move state.
+    pub(crate) data_migrate: DataMigrateUiState,
 }
 
 /// The single blocking overlay the launcher can show.

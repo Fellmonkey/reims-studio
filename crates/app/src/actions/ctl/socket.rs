@@ -14,11 +14,10 @@ use super::ctl_vm_dir;
 pub(super) const OWN_QMP_SOCKET: &str = "qmp.sock";
 
 /// The longest path a Unix socket takes on this host, as `reims-ctl`
-/// bounds it before letting QEMU listen.
-#[cfg(windows)]
-const SOCKET_PATH_MAX: usize = 107;
-#[cfg(not(windows))]
-const SOCKET_PATH_MAX: usize = 103;
+/// bounds it before letting QEMU listen: the shared
+/// [`reims_core::units::MAX_UNIX_SOCKET_PATH`] bound every socket
+/// placement in the workspace uses.
+const SOCKET_PATH_MAX: usize = reims_core::units::MAX_UNIX_SOCKET_PATH;
 
 /// 16 hex digits of the FNV-1a hash of `bytes`: `reims-ctl`'s socket name
 /// in the runtime directory.

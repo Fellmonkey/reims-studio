@@ -9,8 +9,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::time::Duration;
 
-/// Protocol version of the pipe request/response envelope.
-pub(crate) const PROTOCOL_VERSION: u32 = 1;
+/// Protocol version of the pipe request/response envelope written by
+/// this build. Version 2 adds the optional `vm` request field;
+/// [`Request::decode`] accepts both 1 and 2 (a v1 request simply has
+/// no VM target), while an older GUI rejects a v2 request with its
+/// existing version-gate error.
+pub(crate) const PROTOCOL_VERSION: u32 = 2;
+/// The oldest pipe protocol version this build accepts on decode.
+pub(crate) const MIN_PROTOCOL_VERSION: u32 = 1;
 /// How long a client waits for the pipe to appear before giving up and
 /// running the command itself (or launching the GUI).
 /// Connect grace for the Windows named-pipe client (`WaitNamedPipeW`).
@@ -55,6 +61,10 @@ pub(crate) struct Request {
     /// `--keymap` carried a value that is neither preset.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keymap_invalid: bool,
+    /// Explicit `--vm` target (protocol v2); `None` (also the v1
+    /// default when the field is absent) means the default VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<String>,
 }
 
 /// The reply to a [`Request`].
@@ -89,6 +99,7 @@ impl Request {
             keep_files: false,
             keymap: None,
             keymap_invalid: false,
+            vm: None,
         }
     }
 
@@ -97,11 +108,13 @@ impl Request {
         serde_json::to_string(self).unwrap_or_default()
     }
 
-    /// Parses one request line; mismatched versions are rejected.
+    /// Parses one request line; versions outside the accepted range
+    /// (`MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION`) are rejected. A v1
+    /// request carries no `vm` field and decodes with `vm: None`.
     pub(crate) fn decode(line: &str) -> Result<Request, String> {
         let request: Request =
             serde_json::from_str(line).map_err(|error| format!("invalid request: {error}"))?;
-        if request.v != PROTOCOL_VERSION {
+        if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&request.v) {
             return Err(format!("unsupported pipe protocol version {}", request.v));
         }
         Ok(request)
@@ -258,13 +271,14 @@ impl PipeAttempt {
 /// Generous: a long-running command (bootstrap typing) can take minutes.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// How long the client waits for a `vm suspend` / `vm resume` reply.
-/// Migrating guest RAM to/from the suspend image scales with the VM's
-/// RAM and disk speed (a 10.5 GiB vmstate already exceeded the default
-/// 120 s on an 8 GiB host), so these two commands get a much longer
-/// budget instead of the default. Everything else keeps
+/// How long the client waits for a long-running command's reply: a
+/// `vm suspend` / `vm resume` migration scales with the VM's RAM and
+/// disk speed (a 10.5 GiB vmstate already exceeded the default 120 s on
+/// an 8 GiB host), and a `vm create` / `vm import` downloads an
+/// installer or converts a disk, so these four commands get a much
+/// longer budget instead of the default. Everything else keeps
 /// [`REQUEST_TIMEOUT`]; see [`reply_timeout_for`].
-const SUSPEND_RESUME_REQUEST_TIMEOUT: Duration = Duration::from_secs(900);
+const LONG_REQUEST_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// The reply timeout for one parsed command path.
 ///
@@ -272,14 +286,17 @@ const SUSPEND_RESUME_REQUEST_TIMEOUT: Duration = Duration::from_secs(900);
 /// `path` from `cli_cmd::parse_cli`, carried as `Request::cmd`): the
 /// same tokens the dispatcher matches on, with every flag already
 /// stripped wherever it appeared. Only the exact two-token paths
-/// `["vm", "suspend"]` and `["vm", "resume"]` get the long timeout —
-/// no substring matching, so e.g. `vm discard-suspend` keeps the
-/// default. All other commands (including `focus`/`ping`) keep
-/// [`REQUEST_TIMEOUT`].
+/// `["vm", "suspend"]`, `["vm", "resume"]`, `["vm", "create"]` and
+/// `["vm", "import"]` get the long timeout — no substring matching, so
+/// e.g. `vm discard-suspend` keeps the default. All other commands
+/// (including `focus`/`ping`) keep [`REQUEST_TIMEOUT`].
 pub(crate) fn reply_timeout_for(command: &[String]) -> Duration {
     match command {
-        [verb, sub] if verb == "vm" && matches!(sub.as_str(), "suspend" | "resume") => {
-            SUSPEND_RESUME_REQUEST_TIMEOUT
+        [verb, sub]
+            if verb == "vm"
+                && matches!(sub.as_str(), "suspend" | "resume" | "create" | "import") =>
+        {
+            LONG_REQUEST_TIMEOUT
         }
         _ => REQUEST_TIMEOUT,
     }
@@ -690,6 +707,40 @@ mod tests {
         .expect("old request decodes");
         assert!(!decoded.force);
         assert!(!decoded.keep_files);
+        // A v1 request has no `vm` field: it targets the default VM.
+        assert_eq!(decoded.vm, None);
+    }
+
+    /// Protocol v2 round-trips the optional VM target, and a v2
+    /// request without one omits the field on the wire (keeping the
+    /// encoding byte-compatible for the fields v1 had).
+    #[test]
+    fn a_v2_request_round_trips_its_vm_target() {
+        let mut request = Request::new(&["vm", "status"], Vec::new(), true, false);
+        assert_eq!(request.v, 2);
+        assert_eq!(request.vm, None);
+        assert!(
+            !request.encode().contains("\"vm\":"),
+            "an absent vm is skipped on the wire: {}",
+            request.encode()
+        );
+
+        request.vm = Some(String::from("other-vm"));
+        let decoded = Request::decode(&request.encode()).expect("v2 request decodes");
+        assert_eq!(decoded, request);
+        assert_eq!(decoded.vm.as_deref(), Some("other-vm"));
+
+        // v1 and v2 decode; anything newer is rejected by the gate.
+        assert_eq!(
+            Request::decode(r#"{"v":2,"id":7,"cmd":["vm","status"],"args":[],"vm":"other-vm"}"#)
+                .expect("v2 literal decodes")
+                .vm
+                .as_deref(),
+            Some("other-vm")
+        );
+        let mut future = request.clone();
+        future.v = PROTOCOL_VERSION + 1;
+        assert!(Request::decode(&future.encode()).is_err());
     }
 
     /// The fallback rule: in-process execution only when no instance was
@@ -721,12 +772,13 @@ mod tests {
     }
 
     /// Per-command reply timeouts: only the exact parsed paths
-    /// `vm suspend` / `vm resume` wait 900 s (migrating guest RAM
-    /// scales with RAM size); every other command keeps the 120 s
-    /// default — including look-alikes that merely contain the words
-    /// as a substring (`vm discard-suspend`).
+    /// `vm suspend` / `vm resume` / `vm create` / `vm import` wait
+    /// 900 s (migrating guest RAM, downloading an installer and
+    /// converting a disk all scale past the default); every other
+    /// command keeps the 120 s default — including look-alikes that
+    /// merely contain the words as a substring (`vm discard-suspend`).
     #[test]
-    fn reply_timeout_is_long_only_for_vm_suspend_and_resume() {
+    fn reply_timeout_is_long_only_for_suspend_resume_create_and_import() {
         use crate::pipe_proto::reply_timeout_for;
         use std::time::Duration;
 
@@ -735,6 +787,9 @@ mod tests {
         let cases: &[(&[&str], Duration)] = &[
             (&["vm", "suspend"], long),
             (&["vm", "resume"], long),
+            (&["vm", "create"], long),
+            (&["vm", "import"], long),
+            (&["vm", "set"], default),
             (&["vm", "start"], default),
             (&["vm", "stop"], default),
             (&["vm", "delete"], default),

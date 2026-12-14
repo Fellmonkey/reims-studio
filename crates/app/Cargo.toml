@@ -16,7 +16,9 @@ reims-core = { version = "0.5.1", path = "../core" }
 reims-platform = { version = "0.5.1", path = "../platform" }
 reims-engine-mgr = { version = "0.5.1", path = "../engine-mgr" }
 reims-guest-bridge = { version = "0.5.1", path = "../guest-bridge" }
+reims-packetbridge = { version = "0.5.3", path = "../packetbridge" }
 rand.workspace = true
+sha2 = "0.11.2"
 toml.workspace = true
 ureq.workspace = true
 tokio.workspace = true
@@ -27,7 +29,7 @@ unic-langid.workspace = true
 sys-locale.workspace = true
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
 # Decodes the bundled app icon PNG for the system tray.
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = "0.18.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -6,7 +6,7 @@
 //! On Windows all WMI queries are issued in one PowerShell process: starting
 //! PowerShell nine times made a Doctor run take fourteen seconds.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use reims_core::prelude::{CpuVendor, HostOs};
 use reims_platform::WhpxState;
@@ -143,6 +143,95 @@ pub struct Facts {
     /// winit never loads it. Missing on Linux means the GUI panics at
     /// startup before any window opens.
     pub xkbcommon_x11_present: bool,
+    /// The host's own DNS servers, in the order a resolver walks them
+    /// (`/etc/resolv.conf` on Linux/macOS, metric-ordered adapter
+    /// servers on Windows). Empty when none are configured — or when
+    /// the probe could not run, which [`Self::dns_probed`] separates.
+    pub dns_servers: Vec<std::net::IpAddr>,
+    /// Whether the DNS-server probe answered at all. An empty
+    /// `dns_servers` with `dns_probed` set means the host configured
+    /// none (Doctor warns for system DNS); without it, nothing is
+    /// known.
+    pub dns_probed: bool,
+    /// Whether Npcap binaries are installed (`wpcap.dll` and
+    /// `Packet.dll` under `System32\Npcap`). Windows only: `false` on
+    /// every other host, where the Doctor's npcap rule never runs.
+    /// Bridge networking mode needs it; NAT/off do not.
+    pub npcap_available: bool,
+    /// Physical network adapters usable as packetbridge uplinks, as the
+    /// crate enumerates them (empty when the probe could not run).
+    /// On Linux the listing comes from sysfs, so the uplink picker and
+    /// the bridge-prerequisite facts share one enumeration.
+    pub network_adapters: Vec<NetworkAdapterFact>,
+    /// Whether iproute2's `ip` command is on `PATH`. Linux only: the
+    /// kernel-TAP bridge path creates/attaches TAPs and bridges with
+    /// it; `false` on every other host, where the Doctor never reads it.
+    pub linux_iproute2_present: bool,
+    /// Whether `/dev/net/tun` exists. Linux only (QEMU opens the TAP
+    /// device through it); `false` elsewhere.
+    pub linux_tun_present: bool,
+    /// Whether any kernel bridge interface exists (the shared
+    /// `reimsbr0` or a user bridge). Linux only; `false` elsewhere.
+    pub linux_bridge_present: bool,
+}
+
+/// One physical adapter as the packetbridge uplink picker needs it. A
+/// launcher-side mirror of `reims_packetbridge::Adapter` (which carries
+/// no `PartialEq`) so [`Facts`] keeps its derives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkAdapterFact {
+    /// The stable selection key stored in `vm.toml` as the bridge
+    /// uplink: the normalized GUID on Windows, the interface name on
+    /// Linux. Resolution by this key lives in the packetbridge crate.
+    pub key: String,
+    /// Interface GUID in `{...}` form (stored in `vm.toml` as the
+    /// bridge uplink). Empty on Linux, where interfaces have no GUID.
+    pub guid: String,
+    /// Interface alias (user-visible name). On Linux the interface name.
+    pub name: String,
+    /// `"Up"` or `"Disconnected"` (or the host's spelling).
+    pub status: String,
+    /// Transmit link speed, human-readable.
+    pub speed: String,
+    /// Whether the adapter is a WLAN device. Wireless uplinks are
+    /// rejected by the packetbridge MVP; the picker shows them disabled.
+    pub wireless: bool,
+    /// Whether this is the loopback device. It stays listed (flagged)
+    /// so the picker can present it disabled with its reason; bridge
+    /// resolution always refuses it.
+    pub loopback: bool,
+    /// Whether this interface is itself a kernel bridge (Linux only;
+    /// `false` on Windows). A bridge is a valid bridge-mode uplink.
+    pub is_bridge: bool,
+}
+
+/// Maps the crate's adapter listing into [`NetworkAdapterFact`]s.
+fn adapter_fact(adapter: &reims_packetbridge::Adapter) -> NetworkAdapterFact {
+    NetworkAdapterFact {
+        key: adapter.key.clone(),
+        guid: adapter.guid.clone(),
+        name: adapter.name.clone(),
+        status: adapter.status.clone(),
+        speed: adapter.speed.clone(),
+        wireless: adapter.wireless,
+        loopback: adapter.loopback,
+        is_bridge: adapter.is_bridge,
+    }
+}
+
+/// Whether `dir` holds both Npcap binaries. Pure over the directory, so
+/// the probe is testable without a real Npcap install.
+pub(crate) fn npcap_available_in(dir: &Path) -> bool {
+    dir.join("wpcap.dll").is_file() && dir.join("Packet.dll").is_file()
+}
+
+/// The `System32\Npcap` directory of this Windows host.
+fn npcap_dir() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("Npcap")
 }
 
 /// Primary (or first) monitor's mode from a platform enumeration, when it
@@ -228,6 +317,17 @@ pub fn collect(root: &Path) -> Facts {
     };
     let vulkan_min_version = (!vulkan_versions.is_empty())
         .then(|| vulkan_versions.iter().copied().min().unwrap_or((0, 0, 0)));
+    // Host DNS servers for the guest's host-DNS proxy: one platform
+    // probe on every host (`resolv.conf` on Linux, metric-ordered
+    // adapter servers on Windows), capped the same way everywhere.
+    let (dns_servers, dns_probed) = reims_platform::probe_host_dns_servers();
+    // One adapter enumeration feeds both the uplink picker and the
+    // Linux bridge-prerequisite fact (any bridge present?), so the
+    // Doctor and the picker can never disagree about the interfaces.
+    let network_adapters: Vec<NetworkAdapterFact> = reims_packetbridge::list_adapters()
+        .map(|adapters| adapters.iter().map(adapter_fact).collect())
+        .unwrap_or_default();
+    let linux_bridge_present = network_adapters.iter().any(|adapter| adapter.is_bridge);
     Facts {
         filesystem: win.as_ref().map_or_else(
             || linux_filesystem.unwrap_or_else(|| String::from("unknown")),
@@ -299,6 +399,20 @@ pub fn collect(root: &Path) -> Facts {
         } else {
             true
         },
+        dns_servers,
+        dns_probed,
+        // Npcap is a Windows capture stack: the binary check runs only
+        // there (elsewhere the fact stays false and the Doctor rule,
+        // gated on Windows, never reads it). The adapter listing comes
+        // from the packetbridge crate itself, so the Doctor and the
+        // uplink picker share one enumeration.
+        npcap_available: windows && npcap_available_in(&npcap_dir()),
+        network_adapters,
+        // Linux TAP bridge prerequisites (see the fields): probed only
+        // on Linux, where the Doctor's bridge-linux rule reads them.
+        linux_iproute2_present: linux && reims_platform::find_executable(&["ip"]).is_some(),
+        linux_tun_present: linux && Path::new("/dev/net/tun").exists(),
+        linux_bridge_present: linux && linux_bridge_present,
     }
 }
 
@@ -412,6 +526,48 @@ mod tests {
         assert_eq!(primary_monitor_resolution(&zero), None);
         let zero_height = vec![monitor("eDP-1", 1920, 0, true)];
         assert_eq!(primary_monitor_resolution(&zero_height), None);
+    }
+
+    #[test]
+    fn npcap_probe_needs_both_binaries() {
+        use super::npcap_available_in;
+
+        let dir = std::env::temp_dir().join(format!("reims-npcap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("npcap test dir");
+        assert!(!npcap_available_in(&dir), "empty dir has no Npcap");
+        std::fs::write(dir.join("wpcap.dll"), b"").expect("wpcap");
+        assert!(!npcap_available_in(&dir), "one binary is not Npcap");
+        std::fs::write(dir.join("Packet.dll"), b"").expect("packet");
+        assert!(npcap_available_in(&dir), "both binaries mean Npcap");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adapter_fact_mirrors_the_crate_listing() {
+        use super::adapter_fact;
+
+        let adapter = reims_packetbridge::Adapter {
+            key: String::from("12345678-9abc-def0-1122-334455667788"),
+            index: 7,
+            guid: String::from("{12345678-9abc-def0-1122-334455667788}"),
+            name: String::from("Ethernet"),
+            description: String::from("Intel I226"),
+            status: String::from("Up"),
+            speed: String::from("1 Gbps"),
+            wireless: false,
+            loopback: false,
+            is_bridge: false,
+            bridge_of: None,
+            members: Vec::new(),
+        };
+        let fact = adapter_fact(&adapter);
+        assert_eq!(fact.key, "12345678-9abc-def0-1122-334455667788");
+        assert_eq!(fact.guid, "{12345678-9abc-def0-1122-334455667788}");
+        assert_eq!(fact.name, "Ethernet");
+        assert_eq!(fact.status, "Up");
+        assert_eq!(fact.speed, "1 Gbps");
+        assert!(!fact.wireless && !fact.loopback && !fact.is_bridge);
     }
 
     #[test]

@@ -28,10 +28,10 @@ use crate::run_doctor;
 use crate::start_bridge;
 use crate::state::Load;
 use crate::state::{
-    BridgeUiState, DiskImportUiState, DoctorUiState, EngineInstallState, EngineUpdateState,
-    EngineUpdateUiState, FullscreenHotkeyState, GpuUiState, InstallerUiState, LocaleState,
-    MetricsState, PreviewState, SnapshotUiState, SuspendUiState, ThemeState, TrayState,
-    UpdateUiState, VmFormState, VmManagerUiState, VmRuntimeState,
+    AutoinstallUiState, BridgeUiState, DataMigrateUiState, DiskImportUiState, DoctorUiState,
+    EngineInstallState, EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState, GpuUiState,
+    InstallerUiState, LocaleState, MetricsState, PreviewState, SnapshotUiState, SuspendUiState,
+    ThemeState, TrayState, UpdateUiState, VmFormState, VmManagerUiState, VmRuntimeState,
 };
 use crate::suspend;
 use crate::tray;
@@ -73,6 +73,8 @@ pub(crate) enum BootArgs {
     E2e,
     /// `--cli <command…>`: headless commands with their arguments.
     Cli(Vec<String>),
+    /// `--mcp …`: MCP server over stdio, with its arguments (`--portable`).
+    Mcp(Vec<String>),
     /// `--help`/`-h`: print the usage and exit.
     Help,
 }
@@ -81,16 +83,16 @@ pub(crate) enum BootArgs {
 ///
 /// `--background` and `--start-vm` combine freely with each other but
 /// with nothing else: mixing either into `--cli`/`--check`/`--e2e`/
-/// `--help` is a usage error, as is any unknown option. The headless
-/// modes keep their historical shape (first word decides; `--cli`
-/// collects the rest verbatim).
+/// `--mcp`/`--help` is a usage error, as is any unknown option. The
+/// headless modes keep their historical shape (first word decides;
+/// `--cli` and `--mcp` collect the rest verbatim).
 pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
     let gui_word = |word: &str| word == "--background" || word == "--start-vm";
     if args.iter().any(|arg| gui_word(arg)) {
         if let Some(other) = args.iter().find(|arg| {
             matches!(
                 arg.as_str(),
-                "--cli" | "--check" | "--e2e" | "--help" | "-h"
+                "--cli" | "--check" | "--e2e" | "--mcp" | "--help" | "-h"
             )
         }) {
             return Err(format!(
@@ -110,6 +112,7 @@ pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
         Some("--check") => Ok(BootArgs::Check),
         Some("--e2e") => Ok(BootArgs::E2e),
         Some("--cli") => Ok(BootArgs::Cli(args[1..].to_vec())),
+        Some("--mcp") => Ok(BootArgs::Mcp(args[1..].to_vec())),
         Some("--help" | "-h") => Ok(BootArgs::Help),
         Some(other) => Err(format!("Unknown option: {other}")),
     }
@@ -117,7 +120,7 @@ pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
 
 fn print_usage() {
     println!(
-        "Usage: reims-studio [--background] [--start-vm] [--cli <command> | --check | --e2e | --help]"
+        "Usage: reims-studio [--background] [--start-vm] [--cli <command> | --mcp [--portable <dir>] | --check | --e2e | --help]"
     );
     println!("  --background  open the GUI hidden in the tray (a second --background");
     println!("           launch against a running instance exits silently, unfocused)");
@@ -127,16 +130,19 @@ fn print_usage() {
     println!("  --cli    headless commands: version, doctor, diagnostics, runtime, vm,");
     println!("           installer, snapshot, compact, shot, qmp, key, type, click,");
     println!("           mouse, drag, focus, update (--cli help)");
+    println!("  --mcp    serve an MCP server over stdio (JSON-RPC tools for the VM;");
+    println!("           accepts only --portable <dir>)");
     println!("  --check  verify that a built engine is visible to the launcher");
     println!("  --e2e    also verify the engine archive SHA256");
 }
 
 /// Starts the launcher with the command line it was given.
 ///
-/// `--check` and `--e2e` run the headless engine checks; `--help` prints the
-/// usage; no arguments open the GUI. `--background`/`--start-vm` are
-/// GUI-only flags (see `parse_boot_args`). The Windows binary is a
-/// thin wrapper around this entry point.
+/// `--check` and `--e2e` run the headless engine checks; `--mcp` serves
+/// the MCP server over stdio; `--help` prints the usage; no arguments
+/// open the GUI. `--background`/`--start-vm` are GUI-only flags (see
+/// `parse_boot_args`). The Windows binary is a thin wrapper around this
+/// entry point.
 ///
 /// # Errors
 ///
@@ -161,6 +167,10 @@ pub fn run() -> iced::Result {
             console::attach_for_cli();
             std::process::exit(cli_cmd::run_cli(&rest));
         }
+        Ok(BootArgs::Mcp(rest)) => {
+            console::attach_for_cli();
+            std::process::exit(crate::mcp::run(&rest));
+        }
         Ok(BootArgs::Help) => {
             console::attach_for_cli();
             print_usage();
@@ -170,7 +180,7 @@ pub fn run() -> iced::Result {
             console::attach_for_cli();
             eprintln!("{error}");
             eprintln!(
-                "Usage: reims-studio [--background] [--start-vm] [--cli <command> | --check | --e2e | --help]"
+                "Usage: reims-studio [--background] [--start-vm] [--cli <command> | --mcp [--portable <dir>] | --check | --e2e | --help]"
             );
             std::process::exit(2);
         }
@@ -522,7 +532,7 @@ pub(crate) fn boot_from(
         let _ = std::fs::write(&sentinel, b"booting");
     }
     let setup_done = portable_root.join("setup_done.flag").exists();
-    let bridge_token = format!("{:032x}", rand::random::<u128>());
+    let bridge_token = crate::vm::new_bridge_token();
     let prefs = ui::load_ui_prefs(&portable_root);
     let locale_state = LocaleState::resolve(prefs.language);
     let mut logs = LogBuffer::new(256);
@@ -615,6 +625,42 @@ pub(crate) fn boot_from(
     // still counts as present so it can be discarded explicitly instead of
     // being silently ignored by a fresh start.
     let ctl_dir = crate::actions::ctl::ctl_vm_dir(&portable_root, DEFAULT_VM);
+    // Boot auto-repair of stored absolute paths, before adoption reads
+    // any registration: a portable folder moved by hand (or copied
+    // without the migration) still names its old prefix in the
+    // generated `reims-ctl` registrations and suspend records. The
+    // repair is idempotent and rewrites only paths whose file exists
+    // under this root; a failure is logged and never blocks the
+    // start. The incomplete-migration marker means this folder was
+    // itself a migration destination that never committed — worth a
+    // log line (Doctor carries the finding); the folder stays in use
+    // as the data folder either way.
+    match crate::datamigrate::repair_paths_at(&portable_root) {
+        Ok(report) => {
+            let repaired = report.repaired_ctl.len() + report.repaired_suspend.len();
+            if repaired > 0 {
+                logs.push(locale_state.tr_args(
+                    "act-boot-data-repaired-log",
+                    &crate::i18n::make_args([(
+                        "count",
+                        crate::i18n::num_arg(u64::try_from(repaired).unwrap_or(u64::MAX)),
+                    )]),
+                ));
+            }
+            for warning in &report.warnings {
+                logs.push(warning.clone());
+            }
+        }
+        Err(error) => {
+            logs.push(locale_state.tr_error("act-boot-data-repair-failed-log", error));
+        }
+    }
+    if portable_root
+        .join(crate::datamigrate::MARKER_FILE)
+        .is_file()
+    {
+        logs.push(locale_state.tr("act-boot-migration-incomplete-log"));
+    }
     // A QEMU that outlived the launcher (closed mid-run, crash) is adopted:
     // the pidfile plus the OS process creation time restore the running
     // state and the real uptime instead of claiming the VM is stopped.
@@ -671,6 +717,8 @@ pub(crate) fn boot_from(
         seed_audio,
         seed_graphics,
         seed_disk_bus,
+        seed_disk_extended_l2,
+        seed_disk_cache,
         seed_verbose,
         seed_mac,
         seed_target_display,
@@ -691,6 +739,8 @@ pub(crate) fn boot_from(
             reims_core::prelude::GraphicsMode::Reims,
             reims_core::prelude::DiskBus::Nvme,
             false,
+            reims_core::prelude::DiskCache::Default,
+            false,
             String::from("52:54:00:11:22:33"),
             String::new(),
         ),
@@ -710,12 +760,41 @@ pub(crate) fn boot_from(
                 config.audio,
                 config.graphics,
                 config.disk_bus,
+                config.disk_extended_l2,
+                config.disk_cache,
                 config.verbose,
                 config.mac.clone(),
                 config.target_display.clone().unwrap_or_default(),
             )
         },
     );
+    // The unattended-install form seeds from the saved intent, and the
+    // dashboard panel from the last checkpoint a previous session left
+    // (a stale `running` record is shown as-is; respawning reorients it).
+    let seed_autoinstall = vm_config
+        .as_ref()
+        .and_then(|config| config.autoinstall.clone());
+    // The network-mode form seeds from the saved intent (NAT when no
+    // VM exists yet), so the dashboard card opens on the saved mode.
+    let seed_network = vm_config.as_ref().map_or_else(
+        reims_core::contracts::NetworkConfig::nat,
+        reims_core::contracts::effective_network_config,
+    );
+    // The dashboard DNS editor's endpoint draft seeds from the saved
+    // config (the Cloudflare default when there is none).
+    let seed_dns_endpoint = vm_config.as_ref().map_or_else(
+        || String::from(reims_core::contracts::DEFAULT_DOH_ENDPOINT),
+        |config| reims_core::contracts::effective_dns_config(config).endpoint,
+    );
+    let mut autoinstall_state = AutoinstallUiState::new(DEFAULT_VM);
+    if let Some(checkpoint) = crate::autoinstall::runner::Checkpoint::load(
+        &crate::autoinstall::checkpoint_path(&portable_root.join("vms").join(DEFAULT_VM)),
+    ) {
+        autoinstall_state.apply_view(
+            DEFAULT_VM,
+            crate::autoinstall::StatusView::from_checkpoint(&checkpoint),
+        );
+    }
     // Clipboard limit drafts are the seeded policy's byte caps shown in
     // whole MiB (the card's input unit; the contract range is bytes).
     let mib = |bytes: u64| (bytes / (1024 * 1024)).to_string();
@@ -763,7 +842,26 @@ pub(crate) fn boot_from(
             forward_ssh: true,
             forward_smb: false,
             forward_screen_sharing: false,
+            // Seeded from the saved network intent below (the blank
+            // NAT default when no VM exists yet).
+            network_mode: seed_network.mode,
+            network_uplink_guid: seed_network.uplink_guid,
+            network_uplink_name: seed_network.uplink_name,
             auto_guest_setup: seed_auto_guest_setup,
+            autoinstall_enabled: seed_autoinstall.is_some(),
+            autoinstall_guest_lang: seed_autoinstall.as_ref().map_or_else(
+                || reims_core::contracts::DEFAULT_GUEST_LANG.to_owned(),
+                |config| config.guest_lang.clone(),
+            ),
+            autoinstall_sla_accepted: seed_autoinstall
+                .as_ref()
+                .is_some_and(|config| config.sla_accepted),
+            provision_enabled: false,
+            provision_full_name: String::new(),
+            provision_account_name: String::new(),
+            provision_password: String::new(),
+            provision_appearance: reims_core::contracts::ProvisionAppearance::Auto,
+            provision_sla_accepted: false,
             lock_aspect_ratio: seed_lock_aspect,
             displays: seed_displays,
             auto_resolution: seed_auto_resolution,
@@ -784,6 +882,12 @@ pub(crate) fn boot_from(
             audio: seed_audio,
             graphics: seed_graphics,
             disk_bus: seed_disk_bus,
+            disk_extended_l2: seed_disk_extended_l2,
+            disk_cache: seed_disk_cache,
+            raw_disk_passthrough: false,
+            raw_disk_path_draft: String::new(),
+            raw_disk_candidates: Vec::new(),
+            raw_disks_probing: false,
             keymap: reims_core::prelude::KeymapConfig::default(),
             keymap_custom_forced: false,
             keymap_binding_drafts,
@@ -826,6 +930,7 @@ pub(crate) fn boot_from(
             resize_draft: String::new(),
             resizing: false,
             pending_resize: None,
+            extended_l2: false,
         },
         suspend: SuspendUiState {
             info: suspended,
@@ -833,6 +938,7 @@ pub(crate) fn boot_from(
             progress: Arc::new(AtomicU64::new(0)),
             supported: suspend_supported,
         },
+        autoinstall: autoinstall_state,
         preview: PreviewState {
             frame: None,
             busy: false,
@@ -872,6 +978,9 @@ pub(crate) fn boot_from(
             clipboard_guest_since: 0,
             clipboard_probe_sequence: 0,
             clipboard_policy_handle: None,
+            dns_policy_handle: None,
+            dns_endpoint_draft: seed_dns_endpoint,
+            dns_test_pending: false,
             clipboard_stats: None,
             clipboard_stats_pending: false,
             clipboard_sequence: 0,
@@ -927,6 +1036,9 @@ pub(crate) fn boot_from(
             fix_busy: false,
             fix_all_pending: false,
             whpx_pending_reboot: false,
+            // Filled by the launch Doctor run (see `run_doctor`).
+            network_adapters: Vec::new(),
+            npcap_available: false,
         },
         metrics: MetricsState {
             host_available_mib: None,
@@ -994,6 +1106,18 @@ pub(crate) fn boot_from(
             failure_reported_for: None,
             service_failed_reported: false,
         },
+        data_migrate: DataMigrateUiState {
+            dest_text: String::new(),
+            running: false,
+            copied: Arc::new(AtomicU64::new(0)),
+            total: Arc::new(AtomicU64::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            delete_old: false,
+            delete_old_confirm: false,
+            report: None,
+            done_dst: None,
+            error: None,
+        },
     };
     // A newer subscribed build already in the boot cache is offered on
     // the first frame; the background refresh re-evaluates when it lands.
@@ -1054,6 +1178,9 @@ pub(crate) fn needs_fast_tick(studio: &Studio) -> bool {
             crate::state::DiskImportState::Running
         )
         || studio.suspend.busy
+        || studio.data_migrate.running
+        || studio.autoinstall.busy
+        || studio.autoinstall.is_running()
         || studio.snapshots.compacting
         || studio.update.state.is_downloading()
         || studio.pending_action.is_some()
@@ -1157,6 +1284,28 @@ mod tests {
     }
 
     #[test]
+    fn mcp_mode_collects_its_rest_and_conflicts_with_gui_flags() {
+        assert_eq!(
+            parse_boot_args(&words(&["--mcp"])),
+            Ok(BootArgs::Mcp(Vec::new()))
+        );
+        assert_eq!(
+            parse_boot_args(&words(&["--mcp", "--portable=/tmp/x"])),
+            Ok(BootArgs::Mcp(words(&["--portable=/tmp/x"])))
+        );
+        for args in [
+            words(&["--background", "--mcp"]),
+            words(&["--mcp", "--start-vm"]),
+            words(&["--start-vm", "--mcp", "--portable=/tmp/x"]),
+        ] {
+            assert!(
+                parse_boot_args(&args).is_err(),
+                "{args:?} must be a usage error"
+            );
+        }
+    }
+
+    #[test]
     fn headless_modes_keep_their_historical_shape() {
         assert_eq!(parse_boot_args(&words(&["--check"])), Ok(BootArgs::Check));
         assert_eq!(parse_boot_args(&words(&["--e2e"])), Ok(BootArgs::E2e));
@@ -1166,6 +1315,48 @@ mod tests {
         );
         assert_eq!(parse_boot_args(&words(&["--help"])), Ok(BootArgs::Help));
         assert_eq!(parse_boot_args(&words(&["-h"])), Ok(BootArgs::Help));
+    }
+
+    #[test]
+    fn boot_repairs_stale_data_paths_before_adoption() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().join("newdata");
+        let old_root = directory.path().join("olddata");
+        let disk = root.join("vms/vm1/disk.qcow2");
+        std::fs::create_dir_all(disk.parent().expect("parent")).expect("vm dir");
+        std::fs::write(&disk, b"disk").expect("disk");
+        let ctl_dir = crate::actions::ctl::ctl_vm_dir(&root, "vm1");
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        let old = old_root.display().to_string().replace('\\', "/");
+        let registration = ctl_dir.join("vm.toml");
+        std::fs::write(
+            &registration,
+            format!("disk = '{old}/vms/vm1/disk.qcow2'\n"),
+        )
+        .expect("ctl vm.toml");
+        // An incomplete-migration marker in the root must not block
+        // the boot or be removed by it.
+        std::fs::write(
+            root.join(crate::datamigrate::MARKER_FILE),
+            b"migration in progress\n",
+        )
+        .expect("marker");
+
+        let settings =
+            reims_core::prelude::Settings::for_host(reims_core::prelude::HostOs::current());
+        let _studio = super::boot_from(root.clone(), settings, None).0;
+
+        let text = std::fs::read_to_string(&registration).expect("repaired ctl");
+        let new = root.display().to_string().replace('\\', "/");
+        assert!(text.contains(&new), "boot repaired the prefix: {text}");
+        assert!(
+            crate::datamigrate::stale_paths_at(&root).is_empty(),
+            "no stale paths remain after boot repair"
+        );
+        assert!(
+            root.join(crate::datamigrate::MARKER_FILE).is_file(),
+            "the marker is left in place"
+        );
     }
 
     #[test]

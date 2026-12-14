@@ -5,8 +5,9 @@
 //! connects there when possible and asks the live instance instead of
 //! starting a competing one; with no instance listening, commands run
 //! directly in-process. Requests are one JSON object per line:
-//! `{"v":1,"id":N,"cmd":"vm.status","args":[...]}` and replies mirror it
-//! with `ok` plus `data` or `error`.
+//! `{"v":2,"id":N,"cmd":"vm.status","args":[...],"vm":"other-vm"}` and
+//! replies mirror it with `ok` plus `data` or `error`. Requests written
+//! at protocol v1 (no `vm` field) still decode and target the default VM.
 //!
 //! Each connection is handled on its own thread: a long-running request
 //! (suspend, bootstrap typing) must never make the instance look absent
@@ -93,16 +94,25 @@ enum VmPipeOp {
     Delete,
     Restart,
     ForceStop,
+    Create,
+    Import,
+    Set,
 }
 
 /// The lifecycle operation a request asks for, if any: `vm delete`,
-/// `vm restart`, `vm force-stop`, or `vm stop` carrying `--force`.
+/// `vm restart`, `vm force-stop`, `vm stop` carrying `--force`, or a
+/// `vm create` / `vm import` / `vm set` (the last three hold the
+/// in-flight flag for their whole run and raise the inventory-rescan
+/// event on success).
 fn vm_pipe_op(cmd: &[String], force: bool) -> Option<VmPipeOp> {
     match cmd {
         [verb, sub] if verb == "vm" && sub == "delete" => Some(VmPipeOp::Delete),
         [verb, sub] if verb == "vm" && sub == "restart" => Some(VmPipeOp::Restart),
         [verb, sub] if verb == "vm" && sub == "force-stop" => Some(VmPipeOp::ForceStop),
         [verb, sub] if verb == "vm" && sub == "stop" && force => Some(VmPipeOp::ForceStop),
+        [verb, sub] if verb == "vm" && sub == "create" => Some(VmPipeOp::Create),
+        [verb, sub] if verb == "vm" && sub == "import" => Some(VmPipeOp::Import),
+        [verb, sub] if verb == "vm" && sub == "set" => Some(VmPipeOp::Set),
         _ => None,
     }
 }
@@ -129,6 +139,24 @@ fn handle_line(
             .encode();
         }
     };
+    // Re-validate the v2 VM target here: the client validates its own
+    // `--vm` flag, but a hand-crafted request must never reach a path
+    // join. An unsafe name is a usage error in the reply, not a silent
+    // run against some default.
+    if let Some(vm) = &request.vm
+        && !reims_core::contracts::is_safe_name(vm)
+    {
+        return Response {
+            v: request.v,
+            id: request.id,
+            ok: false,
+            data: None,
+            error: Some(String::from(
+                "--vm requires a VM folder name (a safe single path component)",
+            )),
+        }
+        .encode();
+    }
     if request.cmd.iter().any(|part| part == "focus") && request.cmd.len() == 1 {
         focus_requested.store(true, Ordering::Relaxed);
         return Response {
@@ -154,6 +182,34 @@ fn handle_line(
         }
         .encode();
     }
+    // `vm autoinstall start|resume`: the worker thread must live in
+    // this (the GUI) process, so spawn it here and answer at once —
+    // the direct execution path refuses GUI-less starts honestly.
+    // The v2 `vm` field picks the VM (already re-validated above);
+    // a v1 request without one serves the default VM.
+    if request.cmd.len() == 2
+        && request.cmd[0] == "vm"
+        && request.cmd[1] == "autoinstall"
+        && matches!(
+            request.args.first().map(String::as_str),
+            Some("start" | "resume")
+        )
+    {
+        let resume = request.args.first().map(String::as_str) == Some("resume");
+        let target_vm = request
+            .vm
+            .clone()
+            .unwrap_or_else(|| String::from(reims_engine_mgr::DEFAULT_VM));
+        let outcome = crate::cli_cmd::autoinstall_pipe_spawn(root, &target_vm, resume);
+        return Response {
+            v: request.v,
+            id: request.id,
+            ok: outcome.code == 0,
+            data: Some(outcome.data),
+            error: (outcome.code != 0).then_some(outcome.human),
+        }
+        .encode();
+    }
     let flags = crate::cli_cmd::Flags {
         json: request.json,
         yes: request.yes,
@@ -161,8 +217,9 @@ fn handle_line(
         keep_files: request.keep_files,
         keymap: request.keymap,
         keymap_invalid: request.keymap_invalid,
-        vm: None,
+        vm: request.vm,
         vm_invalid: false,
+        ..Default::default()
     };
     let op = vm_pipe_op(&request.cmd, request.force);
     if op.is_some() {
@@ -174,8 +231,9 @@ fn handle_line(
     }
     // Record the just-finished lifecycle operation for the GUI tick to
     // consume (the next step; here it is only plumbing): 1 = deleted full,
-    // 2 = deleted keep-files, 3 = restarted. Force-stop raises no event,
-    // and a failed operation raises none either.
+    // 2 = deleted keep-files, 3 = restarted, 4 = created/imported/changed
+    // (the inventory is rescanned from disk on the next scan). Force-stop
+    // raises no event, and a failed operation raises none either.
     if outcome.code == 0 {
         let event = match op {
             Some(VmPipeOp::Delete) => {
@@ -186,6 +244,7 @@ fn handle_line(
                 }
             }
             Some(VmPipeOp::Restart) => 3,
+            Some(VmPipeOp::Create | VmPipeOp::Import | VmPipeOp::Set) => 4,
             _ => 0,
         };
         if event != 0 {
@@ -616,6 +675,86 @@ mod tests {
         assert!(focus.load(Ordering::Relaxed));
     }
 
+    /// Two VM folders on a temp root, for the v2 `vm` target tests.
+    fn write_two_vm_fixture(root: &Path) {
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        for name in [reims_engine_mgr::DEFAULT_VM, "other-vm"] {
+            let vm_dir = root.join("vms").join(name);
+            std::fs::create_dir_all(&vm_dir).expect("vm dir");
+            let config = reims_core::prelude::VmConfig::new(name);
+            std::fs::write(
+                vm_dir.join("vm.toml"),
+                toml::to_string(&config).expect("serialize"),
+            )
+            .expect("vm.toml");
+            std::fs::write(vm_dir.join("disk.qcow2"), b"disk").expect("disk");
+        }
+    }
+
+    /// Protocol v2: a request naming `other-vm` is executed against
+    /// that VM by `handle_line` itself (no pipe round-trip needed to
+    /// prove the target reaches the executor), and an unsafe name is
+    /// refused in the reply instead of being executed.
+    #[test]
+    fn handle_line_targets_the_v2_vm_and_refuses_unsafe_names() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        write_two_vm_fixture(root);
+        let flags = || {
+            (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            )
+        };
+
+        let mut request = Request::new(&["vm", "status"], Vec::new(), true, false);
+        request.vm = Some(String::from("other-vm"));
+        let (focus, inflight, event) = flags();
+        let reply = super::handle_line(root, &focus, &inflight, &event, &request.encode());
+        let response = Response::decode(&reply).expect("reply decodes");
+        assert!(response.ok, "error: {:?}", response.error);
+        let data = response.data.expect("data");
+        assert_eq!(data["name"], "other-vm");
+        assert_eq!(data["launched"], false);
+
+        // The same request without a vm still targets the default VM.
+        let request = Request::new(&["vm", "status"], Vec::new(), true, false);
+        let (focus, inflight, event) = flags();
+        let reply = super::handle_line(root, &focus, &inflight, &event, &request.encode());
+        let response = Response::decode(&reply).expect("reply decodes");
+        assert!(response.ok, "error: {:?}", response.error);
+        assert_eq!(
+            response.data.expect("data")["name"],
+            reims_engine_mgr::DEFAULT_VM
+        );
+
+        // An unsafe vm is a usage error in the reply, never executed:
+        // hand-craft the line so no client-side validation can hide it.
+        let (focus, inflight, event) = flags();
+        let reply = super::handle_line(
+            root,
+            &focus,
+            &inflight,
+            &event,
+            r#"{"v":2,"id":9,"cmd":["vm","status"],"args":[],"vm":"../escape"}"#,
+        );
+        let response = Response::decode(&reply).expect("reply decodes");
+        assert!(!response.ok, "unsafe vm must be refused: {response:?}");
+        assert!(
+            response
+                .error
+                .as_ref()
+                .expect("error")
+                .contains("--vm requires a VM folder name"),
+            "{response:?}"
+        );
+    }
+
     /// A `ping` answers ok but must never raise the focus flag: a
     /// `--background` second launch against this instance exits
     /// silently in the newcomer and leaves this window alone.
@@ -707,6 +846,15 @@ mod tests {
             vm_pipe_op(&cmd(&["vm", "stop"]), true),
             Some(VmPipeOp::ForceStop)
         );
+        assert_eq!(
+            vm_pipe_op(&cmd(&["vm", "create"]), false),
+            Some(VmPipeOp::Create)
+        );
+        assert_eq!(
+            vm_pipe_op(&cmd(&["vm", "import"]), false),
+            Some(VmPipeOp::Import)
+        );
+        assert_eq!(vm_pipe_op(&cmd(&["vm", "set"]), false), Some(VmPipeOp::Set));
         assert_eq!(vm_pipe_op(&cmd(&["vm", "stop"]), false), None);
         assert_eq!(vm_pipe_op(&cmd(&["vm", "status"]), true), None);
         assert_eq!(vm_pipe_op(&cmd(&["focus"]), true), None);

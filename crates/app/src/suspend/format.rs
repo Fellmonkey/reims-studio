@@ -159,6 +159,26 @@ pub(crate) fn format_unix_label(seconds: i64) -> String {
     )
 }
 
+/// The sealing fingerprint hash: SHA-256 of the `|`-joined semantic
+/// hardware fields plus the joined media list. The one formula both
+/// sealing ([`seal_suspend`]) and the datamigration repair pass over
+/// sealed records share, so a repaired record reseals byte-identically.
+pub(crate) fn seal_config_hash(expected: &SuspendExpectation, media: &[String]) -> String {
+    let fingerprint = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        expected.vm_name,
+        expected.ram_mib,
+        expected.vcpus,
+        expected.resolution,
+        expected.graphics,
+        expected.disk_bus,
+        expected.engine_id,
+        expected.qemu_revision,
+        media.join(","),
+    );
+    reims_engine_mgr::sha256_bytes(fingerprint.as_bytes())
+}
+
 pub(super) fn seal_suspend(
     dir: &Path,
     tmp_state: &Path,
@@ -198,19 +218,7 @@ pub(super) fn seal_suspend(
         .map_err(|error| format!("cannot sync the suspend snapshot: {error}"))?;
     drop(file);
 
-    let fingerprint = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        expected.vm_name,
-        expected.ram_mib,
-        expected.vcpus,
-        expected.resolution,
-        expected.graphics,
-        expected.disk_bus,
-        expected.engine_id,
-        expected.qemu_revision,
-        media.join(","),
-    );
-    let config_hash = reims_engine_mgr::sha256_bytes(fingerprint.as_bytes());
+    let config_hash = seal_config_hash(expected, media);
     let created_at_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {

@@ -56,6 +56,16 @@ pub(crate) fn apply_edit(studio: &mut Studio, field: Field, value: String) {
         Field::TargetDisplay => studio.form.target_display = value,
         Field::SharedFolderId => studio.form.shared_folder_id_draft = value,
         Field::SharedFolderPath => studio.form.shared_folder_path_draft = value,
+        Field::RawDiskPath => studio.form.raw_disk_path_draft = value,
+        Field::AutoInstallGuestLang => studio.form.autoinstall_guest_lang = value,
+        Field::ProvisionFullName => studio.form.provision_full_name = value,
+        Field::ProvisionAccountName => studio.form.provision_account_name = value,
+        Field::ProvisionPassword => studio.form.provision_password = value,
+        Field::ProvisionAppearance => {
+            if let Ok(appearance) = reims_core::contracts::ProvisionAppearance::from_name(&value) {
+                studio.form.provision_appearance = appearance;
+            }
+        }
     }
 }
 
@@ -139,7 +149,15 @@ pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
                     || (!version.is_empty()
                         && selected(studio)
                             .is_some_and(|engine| catalog::supports_macos(engine, version)));
+                // A raw passthrough names a device, not a file: its
+                // check is the device spelling (the contract validation
+                // behind `vm_config` judges it again, with the path).
+                let raw_passthrough = existing_disk && studio.form.raw_disk_passthrough;
                 let source_ok = !existing_disk
+                    || (raw_passthrough
+                        && reims_core::contracts::is_raw_device_path(
+                            studio.form.raw_disk_path_draft.trim(),
+                        ))
                     || std::path::Path::new(studio.installer.source.trim()).is_file();
                 if version_ok && source_ok && vm_config(studio).is_ok() {
                     (true, String::new())

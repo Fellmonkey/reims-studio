@@ -36,6 +36,80 @@ pub(crate) use keyboard::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Attempts for one TCP dial before an `AddrInUse` failure is surfaced,
+/// and the pause between them. On Windows a loopback `connect` can
+/// transiently fail with `WSAEADDRINUSE` (10048) when the ephemeral-port
+/// pool / TIME_WAIT state collides under parallel load, even though the
+/// QMP listener is healthy; the next attempt a few milliseconds later
+/// lands on a different ephemeral port. Bounded so a genuinely stuck
+/// port still fails fast: 20 attempts sleep at most 190 ms in total.
+/// Only `AddrInUse` is retried — every other error keeps its meaning.
+const TCP_DIAL_ADDR_IN_USE_ATTEMPTS: usize = 20;
+const TCP_DIAL_ADDR_IN_USE_PAUSE: Duration = Duration::from_millis(10);
+
+fn is_transient_addr_in_use(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(10048)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Runs `dial` until it succeeds, retrying only transient `AddrInUse`
+/// failures (see [`TCP_DIAL_ADDR_IN_USE_ATTEMPTS`]); the last error is
+/// returned unchanged once the budget is spent.
+fn retry_transient_addr_in_use<T>(
+    mut dial: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match dial() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if attempt < TCP_DIAL_ADDR_IN_USE_ATTEMPTS && is_transient_addr_in_use(&error) =>
+            {
+                std::thread::sleep(TCP_DIAL_ADDR_IN_USE_PAUSE);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Dials a loopback TCP QMP port, absorbing transient Windows ephemeral
+/// collisions ([`retry_transient_addr_in_use`]). The per-attempt
+/// `timeout` is unchanged; `AddrInUse` errors return immediately, so
+/// the retry budget adds only the bounded pauses above.
+///
+/// A dial whose assigned ephemeral port equals the destination port is
+/// the same collision from the other side: Windows hands back a
+/// "successful" socket connected to itself (`local == peer`) when the
+/// destination is closed, which would falsely read as a live QMP port.
+/// A real listener can never produce it — it owns the destination port,
+/// so the implicit bind fails with `AddrInUse` instead — so such a
+/// socket is dropped and retried like an `AddrInUse` failure.
+pub(crate) fn connect_tcp_loopback(
+    address: SocketAddr,
+    timeout: Duration,
+) -> std::io::Result<TcpStream> {
+    retry_transient_addr_in_use(|| {
+        let stream = TcpStream::connect_timeout(&address, timeout)?;
+        if stream.local_addr().is_ok_and(|local| local == address) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "transient loopback self-connect (ephemeral port collision)",
+            ));
+        }
+        Ok(stream)
+    })
+}
+
 /// The endpoint a dial actually reached: the `reims-ctl` Unix socket, or
 /// the legacy TCP fallback port. Cached alongside the session and
 /// consulted on reuse (see `endpoint_reusable`): a socket session may
@@ -80,7 +154,7 @@ impl QmpStream {
             return Ok((stream, ResolvedEndpoint::Socket));
         }
         let address = SocketAddr::from(([127, 0, 0, 1], port));
-        let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
+        let stream = connect_tcp_loopback(address, CONNECT_TIMEOUT)
             .map_err(|error| format!("QMP is not answering: {error}"))?;
         let stream = Self::with_timeouts(Self::Tcp(stream), timeout)?;
         Ok((stream, ResolvedEndpoint::Tcp(port)))
@@ -352,8 +426,9 @@ pub(crate) fn invalidate_qmp_session() {
 #[cfg(test)]
 mod tests {
     use super::{
-        SessionKey, canonical_host_chord, parse_key_chord, parse_key_chord_mods,
-        validate_key_binding,
+        SessionKey, TCP_DIAL_ADDR_IN_USE_ATTEMPTS, canonical_host_chord, connect_tcp_loopback,
+        is_transient_addr_in_use, parse_key_chord, parse_key_chord_mods,
+        retry_transient_addr_in_use, validate_key_binding,
     };
     use reims_core::prelude::{KeyBinding, KeymapConfig, ModTarget};
 
@@ -495,6 +570,82 @@ mod tests {
         let tcp_a = SessionKey::new(None, 4444);
         let tcp_b = SessionKey::new(None, 0);
         assert_ne!(tcp_a, tcp_b, "without a socket the port is the address");
+    }
+
+    #[test]
+    fn addr_in_use_classification_matches_kind_and_the_windows_raw_code() {
+        let in_use = std::io::Error::new(std::io::ErrorKind::AddrInUse, "ephemeral port collision");
+        assert!(is_transient_addr_in_use(&in_use));
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "no listener");
+        assert!(!is_transient_addr_in_use(&refused));
+        #[cfg(windows)]
+        {
+            // WSAEADDRINUSE: the raw code matters even where the kind
+            // mapping differs; 10061 (connection refused) must not retry.
+            assert!(is_transient_addr_in_use(
+                &std::io::Error::from_raw_os_error(10048)
+            ));
+            assert!(!is_transient_addr_in_use(
+                &std::io::Error::from_raw_os_error(10061)
+            ));
+        }
+    }
+
+    #[test]
+    fn addr_in_use_retry_succeeds_after_transient_failures() {
+        let mut calls = 0usize;
+        let result = retry_transient_addr_in_use(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    "ephemeral port collision",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        result.expect("third attempt connects");
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn addr_in_use_retry_stops_at_the_attempt_budget() {
+        let mut calls = 0usize;
+        let error = retry_transient_addr_in_use(|| {
+            calls += 1;
+            Err::<(), std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "ephemeral port collision",
+            ))
+        })
+        .expect_err("budget exhausted");
+        assert_eq!(calls, TCP_DIAL_ADDR_IN_USE_ATTEMPTS);
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn non_addr_in_use_errors_are_not_retried() {
+        let mut calls = 0usize;
+        let error = retry_transient_addr_in_use(|| {
+            calls += 1;
+            Err::<(), std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "no listener",
+            ))
+        })
+        .expect_err("refusal surfaces at once");
+        assert_eq!(calls, 1);
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    #[test]
+    fn tcp_loopback_dial_connects_to_a_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let stream = connect_tcp_loopback(address, std::time::Duration::from_millis(500))
+            .expect("dial succeeds");
+        assert_eq!(stream.peer_addr().expect("peer"), address);
     }
 
     #[test]

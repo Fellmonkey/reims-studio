@@ -36,6 +36,16 @@ pub(crate) struct VmDeleteOutcome {
     pub(crate) vm_dir_removed: bool,
     /// Whether a sealed suspend snapshot was present and discarded.
     pub(crate) suspend_discarded: bool,
+    /// Whether a REIMSPROV provision image present at deletion was
+    /// securely wiped (zeroed and removed) by this deletion. False
+    /// when no image was present.
+    pub(crate) provision_wiped: bool,
+    /// Whether the provision wipe could not finish (the image was
+    /// locked or otherwise unwipable now): deletion still proceeded,
+    /// and the wipe-pending marker survives in the kept folder (when
+    /// files are kept) for the next cold start to retry. Callers
+    /// surface this as a warning.
+    pub(crate) provision_wipe_pending: bool,
 }
 
 /// Why a deletion refused or failed. The running guard is its own variant
@@ -45,6 +55,9 @@ pub(crate) struct VmDeleteOutcome {
 pub(crate) enum VmDeleteError {
     /// The VM's QEMU process is alive; nothing was touched.
     Running,
+    /// Cloned VMs' overlay disks still back onto this VM's disk; deleting
+    /// it would strand them. Nothing was touched.
+    BackingInUse(Vec<String>),
     /// Any other refusal or failure, with its message.
     Failed(String),
 }
@@ -53,6 +66,12 @@ impl fmt::Display for VmDeleteError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Running => formatter.write_str("VM is running; stop it before deleting"),
+            Self::BackingInUse(children) => write!(
+                formatter,
+                "VM is the backing disk for cloned VM(s) {}; \
+                 delete those clones before deleting this VM",
+                children.join(", ")
+            ),
             Self::Failed(message) => formatter.write_str(message),
         }
     }
@@ -72,18 +91,45 @@ impl std::error::Error for VmDeleteError {}
 ///
 /// # Errors
 ///
-/// Returns [`VmDeleteError::Running`] when the VM is running, and
-/// [`VmDeleteError::Failed`] for the unsupported-`--keep-files` refusal or
-/// a directory that cannot be removed.
+/// Returns [`VmDeleteError::Running`] when the VM is running,
+/// [`VmDeleteError::BackingInUse`] when clone overlays still back onto its
+/// disk, and [`VmDeleteError::Failed`] for the unsupported-`--keep-files`
+/// refusal or a directory that cannot be removed.
+///
+/// The backing-parent guard reads other VMs' disks through a `qemu-img`:
+/// the deleted VM's own engine when given, otherwise any inventoried VM's
+/// installed engine. With no engine anywhere on disk the guard cannot run
+/// and is skipped — the deletion proceeds, as it did before clones existed.
 pub(crate) fn delete_vm_sync(
     root: &Path,
     name: &str,
     engine: Option<&str>,
     keep_files: bool,
 ) -> Result<VmDeleteOutcome, VmDeleteError> {
-    delete_vm_sync_inner(root, name, engine, keep_files, &|pid| {
-        reims_platform::qemu_process_is_alive(pid)
-    })
+    let img = engine
+        .map(|engine_id| reims_engine_mgr::tool(root, engine_id, reims_engine_mgr::Tool::QemuImg))
+        .or_else(|| {
+            crate::vm_inventory::scan_with(root, name, &[], None, &|_| false)
+                .iter()
+                .filter_map(|entry| entry.engine.installed_id())
+                .next()
+                .map(|engine_id| {
+                    reims_engine_mgr::tool(root, engine_id, reims_engine_mgr::Tool::QemuImg)
+                })
+        });
+    let disk_info = move |disk: &Path| {
+        let img = img.as_ref()?;
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        crate::qimg::info(img, disk, &tr).ok()
+    };
+    delete_vm_sync_inner(
+        root,
+        name,
+        engine,
+        keep_files,
+        &|pid| reims_platform::qemu_process_is_alive(pid),
+        &disk_info,
+    )
 }
 
 /// [`delete_vm_sync`] with the QEMU-liveness probe injected, so the running
@@ -96,6 +142,7 @@ fn delete_vm_sync_inner(
     engine: Option<&str>,
     keep_files: bool,
     qemu_is_alive: &dyn Fn(u32) -> bool,
+    disk_info: &dyn Fn(&Path) -> Option<crate::qimg::Qcow2Info>,
 ) -> Result<VmDeleteOutcome, VmDeleteError> {
     let ctl_dir = ctl_vm_dir(root, name);
     let vm_dir = reims_engine_mgr::vm_dir(root, name);
@@ -109,6 +156,13 @@ fn delete_vm_sync_inner(
         && qemu_is_alive(pid)
     {
         return Err(VmDeleteError::Running);
+    }
+
+    // Backing-parent guard, still before any mutation: a disk that clone
+    // overlays read must not disappear underneath them.
+    let children = crate::vm_clone::cow_children_with(root, &vm_dir.join("disk.qcow2"), disk_info);
+    if !children.is_empty() {
+        return Err(VmDeleteError::BackingInUse(children));
     }
 
     // A kept-files deletion on a tool without `--keep-files` must refuse
@@ -136,6 +190,23 @@ fn delete_vm_sync_inner(
     crate::suspend::remove_suspend_state(&ctl_dir).map_err(VmDeleteError::Failed)?;
     crate::suspend::clear_pending(&ctl_dir);
 
+    // Securely wipe the REIMSPROV provision image before any folder
+    // goes away (and, with `--keep-files`, wipe only the image file
+    // itself — the folder, `vm.toml` and disk stay). A pending wipe
+    // never blocks deletion: the marker records the retry for the
+    // next cold start, and a full delete's folder removal takes the
+    // still-locked file with the rest of the tree anyway.
+    let (provision_wiped, provision_wipe_pending) =
+        match crate::provision::secure_remove_provision_image(&vm_dir) {
+            Ok(
+                crate::provision::SecureRemoveOutcome::Removed
+                | crate::provision::SecureRemoveOutcome::SymlinkUnlinked,
+            ) => (true, false),
+            Ok(crate::provision::SecureRemoveOutcome::AlreadyAbsent) => (false, false),
+            Ok(crate::provision::SecureRemoveOutcome::WipePending) => (false, true),
+            Err(_) => (false, true),
+        };
+
     remove_dir_all_with_retry(&ctl_dir)?;
     let mut vm_dir_removed = false;
     if !keep_files {
@@ -150,6 +221,8 @@ fn delete_vm_sync_inner(
         registration_removed: registration_existed && !ctl_dir.exists(),
         vm_dir_removed,
         suspend_discarded,
+        provision_wiped,
+        provision_wipe_pending,
     })
 }
 
@@ -165,7 +238,7 @@ fn pidfile_pid(dir: &Path) -> Option<u32> {
 /// Removes a directory tree, retrying briefly against transient Windows
 /// file locks (a just-exited tool process can hold a handle for a moment).
 /// A missing directory is already removed.
-fn remove_dir_all_with_retry(dir: &Path) -> Result<(), VmDeleteError> {
+pub(crate) fn remove_dir_all_with_retry(dir: &Path) -> Result<(), VmDeleteError> {
     const ATTEMPTS: usize = 6;
     /// Pause between attempts, against Windows file locks.
     const RETRY_PAUSE: Duration = Duration::from_millis(250);
@@ -268,7 +341,7 @@ mod tests {
         )
         .expect("pidfile");
 
-        let error = delete_vm_sync_inner(root, "testvm", None, false, &|_| true)
+        let error = delete_vm_sync_inner(root, "testvm", None, false, &|_| true, &|_| None)
             .expect_err("running refuses");
         assert_eq!(error, VmDeleteError::Running);
         assert!(ctl_vm_dir(root, "testvm").join("vm.toml").is_file());
@@ -282,6 +355,107 @@ mod tests {
                 .join("disk.qcow2")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn deleting_a_backing_parent_refuses_and_touches_nothing() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        fixture(root, "testvm");
+        // A clone whose disk backs onto testvm's, per the injected info read.
+        fixture(root, "testclone");
+        let clone_disk = reims_engine_mgr::vm_dir(root, "testclone").join("disk.qcow2");
+        let info_of = |disk: &Path| {
+            (disk == clone_disk).then(|| crate::qimg::Qcow2Info {
+                format: String::from("qcow2"),
+                actual_bytes: 1,
+                virtual_bytes: 1024,
+                backing_file: Some(String::from("../testvm/disk.qcow2")),
+                snapshots: Vec::new(),
+                options: crate::qimg::Qcow2CreateOptions::default(),
+            })
+        };
+
+        let error = delete_vm_sync_inner(root, "testvm", None, false, &|_| false, &info_of)
+            .expect_err("backing parent refuses deletion");
+        assert_eq!(
+            error,
+            VmDeleteError::BackingInUse(vec![String::from("testclone")])
+        );
+        assert!(
+            error.to_string().contains("testclone"),
+            "message names the child: {error}"
+        );
+        assert_eq!(
+            crate::vm_clone::cow_children_with(
+                root,
+                &reims_engine_mgr::vm_dir(root, "testvm").join("disk.qcow2"),
+                &info_of,
+            ),
+            [String::from("testclone")]
+        );
+        assert!(ctl_vm_dir(root, "testvm").join("vm.toml").is_file());
+        assert!(
+            reims_engine_mgr::vm_dir(root, "testvm")
+                .join("disk.qcow2")
+                .is_file()
+        );
+        assert!(
+            reims_engine_mgr::vm_dir(root, "testclone")
+                .join("disk.qcow2")
+                .is_file()
+        );
+
+        // The clone itself deletes fine (nothing backs onto it).
+        let outcome = delete_vm_sync_inner(root, "testclone", None, false, &|_| false, &info_of)
+            .expect("clone deletes");
+        assert!(outcome.vm_dir_removed);
+        // ...and then the parent is deletable too.
+        let outcome = delete_vm_sync_inner(root, "testvm", None, false, &|_| false, &info_of)
+            .expect("parent deletes once the clone is gone");
+        assert!(outcome.vm_dir_removed);
+    }
+
+    #[test]
+    fn full_delete_wipes_the_provision_image_first() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        fixture(root, "testvm");
+        let vm_dir = reims_engine_mgr::vm_dir(root, "testvm");
+        let image = crate::provision::provision_image_path(&vm_dir);
+        std::fs::write(&image, b"provision-secret-hash").expect("provision image");
+
+        let outcome = delete_vm_sync(root, "testvm", None, false).expect("delete");
+        assert!(outcome.provision_wiped, "present image was wiped");
+        assert!(!outcome.provision_wipe_pending);
+        assert!(outcome.vm_dir_removed);
+        assert!(!image.exists(), "provision image gone with the folder");
+
+        // No image present: nothing to wipe, no pending warning.
+        let again = delete_vm_sync(root, "testvm", None, false).expect("delete again");
+        assert!(!again.provision_wiped);
+        assert!(!again.provision_wipe_pending);
+    }
+
+    #[test]
+    fn keep_files_delete_wipes_only_the_provision_image() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        fixture(root, "testvm");
+        let vm_dir = reims_engine_mgr::vm_dir(root, "testvm");
+        let image = crate::provision::provision_image_path(&vm_dir);
+        std::fs::write(&image, b"provision-secret-hash").expect("provision image");
+
+        let outcome = delete_vm_sync(root, "testvm", None, true).expect("delete");
+        assert!(outcome.provision_wiped);
+        assert!(!outcome.provision_wipe_pending);
+        assert!(!outcome.vm_dir_removed);
+        assert!(
+            !image.exists(),
+            "provision image wiped even when keeping files"
+        );
+        assert!(vm_dir.join("vm.toml").is_file(), "vm.toml kept");
+        assert!(vm_dir.join("disk.qcow2").is_file(), "disk kept");
     }
 
     #[test]

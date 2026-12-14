@@ -4,8 +4,11 @@
 //! presence check, so the parsing lives below both: `disk` (compaction) and
 //! `snapshot` (list/apply) depend on this module, never on each other.
 
+use std::ffi::OsStr;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::error::{AppError, AppResult};
 use crate::i18n::Translator;
@@ -78,6 +81,33 @@ impl Qcow2CreateOptions {
 
 const fn on_off(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
+}
+
+/// Resolves the creation options a rewrite (compaction or import convert)
+/// of a source image runs with, given the caller's extended-L2 choice.
+///
+/// With `enable` on, extended L2 entries are forced on — and the source
+/// options are upgraded so the choice survives: a `compat=0.10` (v2) or
+/// compat-less source has no v3 extensions, and [`Qcow2CreateOptions::
+/// option_string`] silently drops every v3 option for it, so compat is
+/// raised to `1.1` and a zero cluster size becomes the fresh-disk
+/// `65536`. With `enable` off the source options pass through unchanged
+/// (an image that already carries extended L2 keeps it across a rewrite).
+#[must_use]
+pub(crate) fn resolve_extended_l2(source: &Qcow2CreateOptions, enable: bool) -> Qcow2CreateOptions {
+    if !enable {
+        return source.clone();
+    }
+    let mut resolved = source.clone();
+    resolved.extended_l2 = Some(true);
+    let compat = resolved.compat.trim();
+    if compat.is_empty() || compat == "0.10" {
+        resolved.compat = String::from("1.1");
+    }
+    if resolved.cluster_size == 0 {
+        resolved.cluster_size = 65_536;
+    }
+    resolved
 }
 
 impl Qcow2CreateOptions {
@@ -304,31 +334,164 @@ pub(crate) fn ensure_tools(img: &Path, disk: &Path, tr: &Translator) -> AppResul
     Ok(())
 }
 
+/// Bound for one `qemu-img info` probe: a healthy tool answers in
+/// well under a second, so 60 s only fires on a wedged tool or a
+/// frozen filesystem share.
+const INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Runs one `qemu-img convert -p ... <part>` rewrite plus the verifying
+/// `qemu-img check -q <part>`, driving the convert child's progress
+/// permille into `progress` — the loop disk import and disk compaction
+/// both performed inline (identical spawn/read/wait/check shapes, with
+/// only the failure message keys differing, which stay the callers').
+///
+/// `part` is the staging image the convert writes: it is removed on a
+/// cancel, a convert/read failure and a failed check, exactly as both
+/// callers did. When `cancel` is present and set (checked before each
+/// stdout read and once more after a successful convert), the child is
+/// killed and the error is keyed by `cancelled_key`; compaction passes
+/// no cancel flag at all.
+/// A successful convert steps `progress` to 1000 before the check runs.
+///
+/// # Errors
+///
+/// Returns [`AppError::Task`] keyed by `convert_key` (convert failure,
+/// detail from stderr or the exit status), `check_key` (integrity-check
+/// failure, detail from the combined check output), `cancelled_key`
+/// (cancelled), or the shared spawn/read/wait keys (`disk-convert-run`,
+/// `disk-convert-output`, `disk-convert-wait`, `disk-check-run`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the convert worker's inputs (tool, args, staging path, progress, cancel, keys) mirror the import/compact call sites"
+)]
+pub(crate) fn convert_checked(
+    img: &Path,
+    args: &[impl AsRef<OsStr>],
+    part: &Path,
+    progress: &AtomicU64,
+    cancel: Option<&AtomicBool>,
+    tr: &Translator,
+    convert_key: &str,
+    check_key: &str,
+    cancelled_key: Option<&str>,
+) -> AppResult<()> {
+    let cancelled =
+        |tr: &Translator| AppError::Task(tr.format(cancelled_key.unwrap_or(convert_key)));
+    let mut convert = Command::new(img);
+    output::no_console_window(&mut convert);
+    convert
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = convert
+        .spawn()
+        .map_err(|error| tr.task_error("disk-convert-run", error.to_string()))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::Task(tr.format("disk-convert-no-pipe")))?;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = std::fs::remove_file(part);
+            return Err(cancelled(tr));
+        }
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(permille) = progress_permille(&String::from_utf8_lossy(&buffer)) {
+                    progress.store(permille, Ordering::Relaxed);
+                }
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = std::fs::remove_file(part);
+                return Err(tr.task_error("disk-convert-output", error.to_string()));
+            }
+        }
+    }
+    let mut stderr_text = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_text);
+    }
+    let status = child
+        .wait()
+        .map_err(|error| tr.task_error("disk-convert-wait", error.to_string()))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(part);
+        let detail = output::detail_text(&stderr_text, &status);
+        return Err(AppError::Task(tr.format_args(
+            convert_key,
+            Some(&crate::i18n::make_args([(
+                "detail",
+                crate::i18n::owned_arg(detail),
+            )])),
+        )));
+    }
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        let _ = std::fs::remove_file(part);
+        return Err(cancelled(tr));
+    }
+    progress.store(1000, Ordering::Relaxed);
+
+    let mut check = Command::new(img);
+    output::no_console_window(&mut check);
+    let checked = check
+        .args(["check", "-q"])
+        .arg(part)
+        .output()
+        .map_err(|error| tr.task_error("disk-check-run", error.to_string()))?;
+    if !checked.status.success() {
+        let _ = std::fs::remove_file(part);
+        let combined_text = output::combined(&checked);
+        return Err(AppError::Task(tr.format_args(
+            check_key,
+            Some(&crate::i18n::make_args([(
+                "detail",
+                crate::i18n::owned_arg(combined_text.trim().to_owned()),
+            )])),
+        )));
+    }
+    Ok(())
+}
+
 /// Runs `qemu-img info --force-share --output=json` on `disk` and parses the
 /// result, shared by disk compaction and snapshot listing.
 ///
 /// Callers run [`ensure_tools`] first; this helper only spawns the tool and
-/// parses its output. The error keys are the ones both callers already
-/// surfaced (`disk-img-run` for a spawn failure, `disk-img-info` for a tool
-/// or parse failure), so the user-facing messages are unchanged.
+/// parses its output. The run is bounded ([`INFO_TIMEOUT`]) through the
+/// shared bounded runner, so a wedged `qemu-img` cannot hang the caller
+/// forever; a spawn failure and a timeout both answer `None` there and
+/// surface here as the `disk-img-info` refusal (the spawn-failure key
+/// `disk-img-run` the unbounded spawn used is gone with the distinction).
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Task`] with `disk-img-run` when `qemu-img` cannot be
-/// started, or `disk-img-info` when it fails or its output is not valid JSON.
+/// Returns [`AppError::Task`] with `disk-img-info` when the tool cannot
+/// be started or does not answer within the bound, when it fails, or
+/// when its output is not valid JSON.
 pub(crate) fn info(img: &Path, disk: &Path, tr: &Translator) -> AppResult<Qcow2Info> {
-    let mut command = Command::new(img);
-    output::no_console_window(&mut command);
-    let output = command
-        .args(["info", "--force-share", "--output=json"])
-        .arg(disk)
-        .output()
-        .map_err(|error| {
+    let args: Vec<std::ffi::OsString> = [
+        std::ffi::OsString::from("info"),
+        std::ffi::OsString::from("--force-share"),
+        std::ffi::OsString::from("--output=json"),
+        disk.as_os_str().to_os_string(),
+    ]
+    .into_iter()
+    .collect();
+    let output =
+        reims_platform::run_bounded_output_path(img, &args, INFO_TIMEOUT).ok_or_else(|| {
             AppError::Task(tr.format_args(
-                "disk-img-run",
+                "disk-img-info",
                 Some(&crate::i18n::make_args([(
                     "error",
-                    crate::i18n::owned_arg(error.to_string()),
+                    crate::i18n::owned_arg(format!(
+                        "qemu-img info did not answer within {} seconds or could not be started",
+                        INFO_TIMEOUT.as_secs()
+                    )),
                 )])),
             ))
         })?;
@@ -466,6 +629,58 @@ mod tests {
             qcow2.options.option_string(),
             "compat=1.1,cluster_size=65536,lazy_refcounts=off,extended_l2=off,refcount_bits=16,compression_type=zlib"
         );
+    }
+
+    #[test]
+    fn resolve_extended_l2_upgrades_v2_and_zero_cluster_sources() {
+        use crate::qimg::{Qcow2CreateOptions, resolve_extended_l2};
+
+        // A v2 (compat=0.10) source would silently drop extended_l2=on
+        // through option_string; the resolver raises compat to 1.1 first.
+        let v2 = Qcow2CreateOptions {
+            compat: String::from("0.10"),
+            cluster_size: 512,
+            lazy_refcounts: Some(true),
+            extended_l2: None,
+            refcount_bits: 0,
+            compression_type: String::new(),
+        };
+        let resolved = resolve_extended_l2(&v2, true);
+        assert_eq!(resolved.compat, "1.1");
+        assert_eq!(resolved.extended_l2, Some(true));
+        assert!(
+            resolved.option_string().contains("extended_l2=on"),
+            "{}",
+            resolved.option_string()
+        );
+        // The untouched v2 source still spells without v3 options.
+        assert!(!v2.option_string().contains("extended_l2"));
+
+        // An empty compat with no recorded cluster size gets both defaults.
+        let bare = Qcow2CreateOptions::default();
+        let resolved = resolve_extended_l2(&bare, true);
+        assert_eq!(resolved.compat, "1.1");
+        assert_eq!(resolved.cluster_size, 65_536);
+        assert_eq!(resolved.extended_l2, Some(true));
+
+        // Off preserves the source byte-for-byte, on-set or not.
+        assert_eq!(resolve_extended_l2(&v2, false), v2);
+        let on = Qcow2CreateOptions {
+            extended_l2: Some(true),
+            ..v2.clone()
+        };
+        assert_eq!(resolve_extended_l2(&on, false), on);
+        // On over an already-1.1 source only flips the L2 bit.
+        let modern = Qcow2CreateOptions {
+            compat: String::from("1.1"),
+            cluster_size: 65_536,
+            extended_l2: Some(false),
+            ..Qcow2CreateOptions::default()
+        };
+        let resolved = resolve_extended_l2(&modern, true);
+        assert_eq!(resolved.compat, "1.1");
+        assert_eq!(resolved.cluster_size, 65_536);
+        assert_eq!(resolved.extended_l2, Some(true));
     }
 
     #[test]

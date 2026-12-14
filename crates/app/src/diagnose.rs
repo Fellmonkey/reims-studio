@@ -29,6 +29,7 @@ use reims_platform::GpuInput;
 use reims_platform::HostInput;
 use reims_platform::Level;
 use reims_platform::LinuxInput;
+use reims_platform::NetworkInput;
 use reims_platform::PreflightDoctor;
 use reims_platform::PreflightInput;
 use reims_platform::PreflightReport;
@@ -57,9 +58,14 @@ pub(crate) fn run_doctor(studio: &mut Studio) -> Task<Message> {
         studio.bridge.network_report.as_deref(),
         crate::vm::GUEST_AGENT_EXPECTED_VERSION,
     );
+    let dns_ctx = dns_doctor_context(studio, &agent_state);
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || diagnose(&root, &ram, agent_state)).await {
+            match tokio::task::spawn_blocking(move || {
+                diagnose_with_dns(&root, &ram, agent_state, dns_ctx)
+            })
+            .await
+            {
                 Ok(report) => Ok(report),
                 Err(error) => Err(format!("doctor task failed: {error}")),
             }
@@ -75,7 +81,13 @@ pub(crate) fn diagnose_into(studio: &mut Studio) {
         studio.bridge.network_report.as_deref(),
         crate::vm::GUEST_AGENT_EXPECTED_VERSION,
     );
-    let diagnosis = diagnose(&studio.portable_root, &studio.form.ram, agent_state);
+    let dns_ctx = dns_doctor_context(studio, &agent_state);
+    let diagnosis = diagnose_with_dns(
+        &studio.portable_root,
+        &studio.form.ram,
+        agent_state,
+        dns_ctx,
+    );
     finish_doctor(studio, Ok(diagnosis));
 }
 
@@ -110,6 +122,8 @@ pub(crate) fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, Strin
             studio.gpu.probe_ok = diagnosis.gpu_probe_ok;
             studio.doctor.fixes = diagnosis.fixes;
             studio.doctor.whpx_pending_reboot = diagnosis.whpx_pending_reboot;
+            studio.doctor.network_adapters = diagnosis.network_adapters;
+            studio.doctor.npcap_available = diagnosis.npcap_available;
             studio.metrics.host_available_mib = Some(diagnosis.available_memory_mib);
             studio.metrics.cpu_logical = diagnosis.logical_cpus;
             studio.metrics.cpu_physical = diagnosis.physical_cpus;
@@ -253,12 +267,117 @@ pub(crate) fn preflight_input(
             sound_output: facts.sound_output,
             sound_input: facts.sound_input,
         },
+        network: NetworkInput {
+            // The probe answers only on Windows; elsewhere the fact is
+            // `false` by construction and the gated rule never reads it,
+            // so map it to unknown instead of a confident "missing".
+            npcap_available: (os == HostOs::Windows).then_some(facts.npcap_available),
+            // The Linux TAP prerequisites mirror the same convention:
+            // probed facts on Linux, unknown elsewhere (the rule counts
+            // non-true as missing, but it only runs on Linux). The
+            // bridge-VM count is left 0 here — the diagnose caller,
+            // which owns the VM list and the engine fact, stamps it in
+            // (see `diagnose_with_dns`).
+            linux_iproute2: (os == HostOs::Linux).then_some(facts.linux_iproute2_present),
+            linux_tun_device: (os == HostOs::Linux).then_some(facts.linux_tun_present),
+            linux_bridge_present: (os == HostOs::Linux).then_some(facts.linux_bridge_present),
+            linux_bridge_vms: 0,
+        },
     }
+}
+
+/// The DNS inputs one Doctor run judges: the VM's effective DNS mode
+/// and what the guest last reported about its proxy. `guest_active`
+/// is `None` exactly when no guest report exists (stopped VM or
+/// boot-time run — the same `Unknown` as [`crate::GuestAgentState`]),
+/// and the dns finding stays silent then, like the guest-agent one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DnsDoctorContext {
+    pub mode: reims_core::contracts::DnsMode,
+    pub guest_active: Option<bool>,
+}
+
+/// Builds the DNS context from the live studio state (the GUI Doctor
+/// paths): the loaded VM's effective mode, and the guest's
+/// `dns_active` report line when a report exists.
+pub(crate) fn dns_doctor_context(
+    studio: &Studio,
+    agent_state: &crate::GuestAgentState,
+) -> DnsDoctorContext {
+    let mode = studio
+        .vm_config
+        .as_ref()
+        .map_or(reims_core::contracts::DnsMode::Off, |config| {
+            reims_core::contracts::effective_dns_config(config).mode
+        });
+    let guest_active = match agent_state {
+        crate::GuestAgentState::Unknown => None,
+        _ => Some(guest_dns_active(studio.bridge.network_report.as_deref())),
+    };
+    DnsDoctorContext { mode, guest_active }
+}
+
+/// The guest's last `dns_active` report line (`1`/`0`); a report
+/// without the line (an agent predating host DNS) reads inactive.
+fn guest_dns_active(report: Option<&str>) -> bool {
+    report.is_some_and(|report| {
+        report.lines().any(|line| {
+            line.trim()
+                .split_once('=')
+                .is_some_and(|(key, value)| key.trim() == "dns_active" && value.trim() == "1")
+        })
+    })
 }
 
 /// Collects real host facts, probes every ICD manifest, then adds the
 /// bundle's own checks. Returns the GPU choice along with the report.
+///
+/// The DNS context here is derived from the stored `vm.toml` files
+/// under `root/vms/*` (any `system` VM wins, then `doh`), with no
+/// guest report (`guest_active: None`): the CLI/doctor callers hold
+/// no bridge session, so the guest half of the dns finding cannot
+/// fire on this path — exactly the `Unknown` semantics. GUI entry
+/// points use [`diagnose_with_dns`] with the live context instead.
 pub(crate) fn diagnose(root: &Path, ram: &str, agent_state: crate::GuestAgentState) -> Diagnosis {
+    diagnose_with_dns(root, ram, agent_state, dns_context_from_disk(root))
+}
+
+fn dns_context_from_disk(root: &Path) -> DnsDoctorContext {
+    use reims_core::contracts::DnsMode;
+
+    let mut mode = DnsMode::Off;
+    if let Ok(entries) = std::fs::read_dir(root.join("vms")) {
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path().join("vm.toml")) else {
+                continue;
+            };
+            let Ok(config) = reims_core::contracts::parse_toml::<reims_core::contracts::VmConfig>(
+                &text,
+                &entry.path().join("vm.toml"),
+            ) else {
+                continue;
+            };
+            match reims_core::contracts::effective_dns_config(&config).mode {
+                DnsMode::System => mode = DnsMode::System,
+                DnsMode::Doh if !matches!(mode, DnsMode::System) => mode = DnsMode::Doh,
+                DnsMode::Doh | DnsMode::Off => {}
+            }
+        }
+    }
+    DnsDoctorContext {
+        mode,
+        guest_active: None,
+    }
+}
+
+/// [`diagnose`] with an explicit DNS context (see
+/// [`DnsDoctorContext`]).
+pub(crate) fn diagnose_with_dns(
+    root: &Path,
+    ram: &str,
+    agent_state: crate::GuestAgentState,
+    dns_ctx: DnsDoctorContext,
+) -> Diagnosis {
     let os = HostOs::current();
     let engine = cli::check(root, cli::Mode::Check);
     let tools = engine.as_ref().ok().map(|value| value.engine_id.clone());
@@ -271,7 +390,7 @@ pub(crate) fn diagnose(root: &Path, ram: &str, agent_state: crate::GuestAgentSta
     let fixes = host_setup::fixes(os, planned_memory.unwrap_or(DEFAULT_RAM_MIB));
     let auto_gpu = gpu.best();
     let available_memory_mib = available_memory_mib();
-    let input = preflight_input(
+    let mut input = preflight_input(
         os,
         &facts,
         &gpu,
@@ -279,6 +398,15 @@ pub(crate) fn diagnose(root: &Path, ram: &str, agent_state: crate::GuestAgentSta
         available_memory_mib,
         count_windowed_vms(root),
     );
+    // The bridge-linux preflight rule speaks only when a startable
+    // bridge VM exists (the old app-level finding's gate, now carried
+    // as an input fact): an engine bundle to start VMs at all, and at
+    // least one stored VM configured for bridge mode.
+    input.network.linux_bridge_vms = if tools.is_some() {
+        bridge_vm_count(root)
+    } else {
+        0
+    };
     let mut report = PreflightDoctor.check(&input);
     if gpu.answered
         && let Some(finding) = report
@@ -409,6 +537,16 @@ pub(crate) fn diagnose(root: &Path, ram: &str, agent_state: crate::GuestAgentSta
             capture_override.as_deref(),
             gpu.answered && !gpu.gpus.is_empty(),
         ));
+        // The stream-netdev probe is a bundle fact (the installed QEMU's
+        // `-netdev help`), not a host fact, so — like the suspend finding
+        // above — it rides outside `PreflightInput`, which is built from
+        // host facts alone.
+        report.findings.push(stream_finding(
+            CtlClient::at(root, engine_id.clone()).stream_supported(),
+        ));
+        report
+            .findings
+            .push(raw_disks_finding(&reims_platform::list_raw_disks(root)));
     }
     if planned_memory.is_none() {
         report.findings.push(Finding {
@@ -427,6 +565,53 @@ pub(crate) fn diagnose(root: &Path, ram: &str, agent_state: crate::GuestAgentSta
     if let Some(finding) = guest_agent_finding(agent_state) {
         report.findings.push(finding);
     }
+    if let Some(finding) = dns_finding(
+        dns_ctx.mode,
+        facts.dns_probed,
+        facts.dns_servers.is_empty(),
+        dns_ctx.guest_active,
+    ) {
+        report.findings.push(finding);
+    }
+    if let Some(finding) = clip_tool_finding(os, bundled_clip_tool_resolved()) {
+        report.findings.push(finding);
+    }
+    if os == HostOs::Windows
+        && let Some(finding) = usbdk_finding(usb_vm_count(root) > 0)
+    {
+        report.findings.push(finding);
+    }
+    if os == HostOs::Linux
+        && let Some(finding) = monitors_finding(
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            std::env::var_os("DISPLAY").is_some(),
+        )
+    {
+        report.findings.push(finding);
+    }
+    // On Linux an empty raw-disk listing usually means the account
+    // cannot open disk devices yet (no disk-group udev rule): when
+    // the `raw-disks` host fix is offered, name it as the remedy —
+    // the finding's Apply button already resolves to that fix by
+    // shared code, this only says so in words.
+    if os == HostOs::Linux
+        && fixes.iter().any(|fix| fix.code == "raw-disks" && !fix.done)
+        && let Some(finding) = report
+            .findings
+            .iter_mut()
+            .find(|finding| finding.code == "raw-disks" && finding.variant == "no-access")
+    {
+        finding.message.push_str(
+            " Apply the raw disk access fix to grant your account read/write \
+             access to disk devices through the disk group.",
+        );
+    }
+    if let Some(finding) = data_paths_finding(root) {
+        report.findings.push(finding);
+    }
+    if let Some(finding) = data_migrate_incomplete_finding(root) {
+        report.findings.push(finding);
+    }
     Diagnosis {
         report,
         gpus: gpu.gpus,
@@ -438,6 +623,8 @@ pub(crate) fn diagnose(root: &Path, ram: &str, agent_state: crate::GuestAgentSta
         logical_cpus: facts.logical_cpus,
         physical_cpus: facts.physical_cpus,
         screen_resolution: facts.screen_resolution,
+        network_adapters: facts.network_adapters,
+        npcap_available: facts.npcap_available,
     }
 }
 
@@ -649,9 +836,18 @@ pub(crate) fn apply_fix_task(
 /// by design (`whpx`, `udmabuf`, `kvm`, ...), so the `hyperv_hypervisor`
 /// preflight blocker resolves to the elevated DISM fix registered under
 /// the same code in [`host_setup::fixes`] instead of falling through to
-/// the generic no-autofix notice below.
+/// the generic no-autofix notice below. One alias breaks the pattern on
+/// purpose: the `bridge-linux` preflight finding is answered by the
+/// `bridge-prepare` fix (which creates the shared `reimsbr0` bridge),
+/// because the finding names the whole prerequisite set while the fix
+/// only creates the bridge.
 fn doctor_fix<'a>(fixes: &'a [host_setup::HostFix], code: &str) -> Option<&'a host_setup::HostFix> {
-    fixes.iter().find(|fix| fix.code == code)
+    let wanted = if code == "bridge-linux" {
+        "bridge-prepare"
+    } else {
+        code
+    };
+    fixes.iter().find(|fix| fix.code == wanted)
 }
 
 /// Applies the fix attached to a Doctor finding, where the user sees it.
@@ -748,6 +944,242 @@ fn guest_agent_finding(state: crate::GuestAgentState) -> Option<Finding> {
     }
 }
 
+/// The Doctor's host-DNS finding, from the run's DNS context and the
+/// probed host servers.
+///
+/// Silence is the `Unknown` case, mirroring [`guest_agent_finding`]:
+/// no guest report (`guest_active: None`, a stopped VM) never warns
+/// about the guest half, and an unprobed host (`dns_probed: false`)
+/// never warns about having no servers. What does warn: `system`
+/// mode with a probed-but-empty server list (the host resolver has
+/// nowhere to ask), and any non-off mode where a running guest
+/// reports its proxy inactive — the remedy is running `apply-dns.sh`
+/// in the guest (the scripts ride the share from
+/// `prepare_guest_agent`). A running guest reporting active is an
+/// `Ok` row, like the current guest agent.
+fn dns_finding(
+    mode: reims_core::contracts::DnsMode,
+    dns_probed: bool,
+    dns_servers_empty: bool,
+    guest_active: Option<bool>,
+) -> Option<Finding> {
+    use reims_core::contracts::DnsMode;
+
+    if matches!(mode, DnsMode::System) && dns_probed && dns_servers_empty {
+        return Some(Finding {
+            code: "host-dns",
+            level: Level::Warning,
+            variant: "no-servers",
+            params: Vec::new(),
+            message: String::from(
+                "Host DNS mode is 'system' but no host DNS servers were detected. \
+                 The guest proxy will have nowhere to resolve: set a DNS server on \
+                 the host network, or switch the VM's DNS mode to DoH.",
+            ),
+        });
+    }
+    match (mode, guest_active) {
+        (DnsMode::Off, _) | (_, None) => None,
+        (_, Some(false)) => Some(Finding {
+            code: "host-dns",
+            level: Level::Warning,
+            variant: "guest-inactive",
+            params: Vec::new(),
+            message: String::from(
+                "Guest DNS is configured but the guest does not report the host-DNS \
+                 proxy active. Run apply-dns.sh in the guest (from the Reims share) \
+                 to install and start it.",
+            ),
+        }),
+        (_, Some(true)) => Some(Finding {
+            code: "host-dns",
+            level: Level::Ok,
+            variant: "",
+            params: Vec::new(),
+            message: String::from("The guest reports the host-DNS proxy active."),
+        }),
+    }
+}
+
+/// The Doctor's bundled-clip-tool finding (Linux only): without
+/// the `reims-clip-tool` helper next to the launcher (or a usable
+/// `REIMS_CLIP_TOOL` override), clipboard sync degrades to system
+/// tools or fails on minimal installs. A resolved helper is
+/// silent, like [`guest_agent_finding`]'s unknown case; non-Linux
+/// hosts never warn.
+fn clip_tool_finding(os: HostOs, resolved: bool) -> Option<Finding> {
+    if os != HostOs::Linux || resolved {
+        return None;
+    }
+    Some(Finding {
+        code: "clip-tool-missing",
+        level: Level::Warning,
+        variant: "",
+        params: Vec::new(),
+        message: String::from(
+            "The bundled reims-clip-tool clipboard helper was not found next to \
+             the launcher (and no usable REIMS_CLIP_TOOL override is set): \
+             clipboard sync falls back to system tools and may not work on \
+             minimal installs. Reinstall the bundle to restore the helper.",
+        ),
+    })
+}
+
+/// Whether the bundled Linux clipboard helper resolves, mirroring
+/// the platform clipboard's own resolution (its
+/// `resolve_bundled_clip_tool` is crate-private there): a usable
+/// `REIMS_CLIP_TOOL` override wins, then `reims-clip-tool` beside
+/// the current executable — executable files only, in that order.
+fn bundled_clip_tool_resolved() -> bool {
+    if let Some(override_path) = std::env::var_os("REIMS_CLIP_TOOL")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        && clip_tool_executable(&override_path)
+    {
+        return true;
+    }
+    let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+    else {
+        return false;
+    };
+    clip_tool_executable(&exe_dir.join("reims-clip-tool"))
+}
+
+/// Whether `path` is an executable regular file (any execute bit
+/// on Unix; existence as a file elsewhere) — the platform
+/// clipboard's acceptance test for the helper.
+fn clip_tool_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// The Doctor's UsbDk finding (Windows only, emitted only when a
+/// stored VM configures USB passthrough): whether WinUSB/UsbDk is
+/// actually installed cannot be probed honestly from here, so the
+/// finding says exactly that instead of guessing — a Warning with
+/// no autofix, never a blocker (NAT/USB-keyboard paths keep
+/// working regardless).
+fn usbdk_finding(has_usb_vm: bool) -> Option<Finding> {
+    if !has_usb_vm {
+        return None;
+    }
+    Some(Finding {
+        code: "usbdk-unverified",
+        level: Level::Warning,
+        variant: "",
+        params: Vec::new(),
+        message: String::from(
+            "A VM configures USB passthrough, but whether WinUSB/UsbDk is \
+             installed could not be verified. If a device does not attach, \
+             install or update UsbDk (or the WinUSB driver) and retry.",
+        ),
+    })
+}
+
+/// How many stored VMs under `root/vms/*` configure at least one
+/// USB passthrough device. Unreadable or unparsable registrations
+/// count as none — the finding must never invent a USB VM.
+fn usb_vm_count(root: &Path) -> usize {
+    let mut count = 0;
+    if let Ok(entries) = std::fs::read_dir(root.join("vms")) {
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path().join("vm.toml")) else {
+                continue;
+            };
+            let Ok(config) = reims_core::contracts::parse_toml::<reims_core::contracts::VmConfig>(
+                &text,
+                &entry.path().join("vm.toml"),
+            ) else {
+                continue;
+            };
+            if !config.usb_devices.is_empty() {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// The Doctor's monitors finding: a native Wayland session
+/// (`WAYLAND_DISPLAY` set, `DISPLAY` unset) exposes no X11
+/// monitors, so enumeration there is a sysfs approximation —
+/// window placement and target-display picks may be inexact.
+/// XWayland (`DISPLAY` set) enumerates through X11 and stays
+/// silent.
+fn monitors_finding(wayland_display: bool, x11_display: bool) -> Option<Finding> {
+    if !wayland_display || x11_display {
+        return None;
+    }
+    Some(Finding {
+        code: "monitors-unknown",
+        level: Level::Warning,
+        variant: "",
+        params: Vec::new(),
+        message: String::from(
+            "Native Wayland session detected (WAYLAND_DISPLAY is set and \
+             DISPLAY is not): monitor enumeration is a sysfs approximation, \
+             so window placement and target-display choices may be inexact.",
+        ),
+    })
+}
+
+/// The Doctor's stale-data-paths finding: generated registrations
+/// (`reims-ctl/vms/*/vm.toml`, suspend metadata) still naming files
+/// under a previous data-folder location, while the files exist
+/// under the current root. The boot auto-repair rewrites exactly
+/// these on the next launch, so a finding here means the folder was
+/// moved without a repair pass since — the dry probe
+/// ([`crate::datamigrate::stale_paths_at`]) writes nothing.
+fn data_paths_finding(root: &Path) -> Option<Finding> {
+    let stale = crate::datamigrate::stale_paths_at(root);
+    if stale.is_empty() {
+        return None;
+    }
+    let count = stale.len().to_string();
+    Some(Finding {
+        code: "data-paths-stale",
+        level: Level::Warning,
+        variant: "",
+        params: vec![(String::from("count"), count.clone())],
+        message: format!(
+            "{count} registration file(s) still point at the previous data folder \
+             while the files exist here. Restarting the app repairs them, or run \
+             `reims-studio --cli data migrate --repair-only`."
+        ),
+    })
+}
+
+/// The Doctor's incomplete-migration finding: the folder itself
+/// carries the marker a migration removes only at its commit point,
+/// so a copy into this folder never finished (cancelled, killed, or
+/// failed) — or this is a half-moved folder being inspected.
+fn data_migrate_incomplete_finding(root: &Path) -> Option<Finding> {
+    if !root.join(crate::datamigrate::MARKER_FILE).is_file() {
+        return None;
+    }
+    Some(Finding {
+        code: "data-migrate-incomplete",
+        level: Level::Warning,
+        variant: "",
+        params: Vec::new(),
+        message: String::from(
+            "This data folder carries an incomplete-migration marker: a migration \
+             into it did not finish. Resume the migration into this folder or \
+             remove it if it is not your live data folder.",
+        ),
+    })
+}
+
 /// The Doctor's suspend finding, from the same facts the suspend path gates on.
 ///
 /// Exactness is never table-driven: where capture-replay is safe is measured by the
@@ -795,9 +1227,123 @@ fn suspend_finding(supports: bool, capture_override: Option<&str>, gpu_probed: b
     }
 }
 
+/// The Doctor's stream-netdev finding, from the installed QEMU's
+/// `-netdev help` probe ([`CtlClient::stream_supported`]).
+///
+/// Bridge/off network modes attach the guest NIC through a QEMU `stream`
+/// netdev chardev, so an engine whose QEMU lacks it cannot run them at
+/// all (registration refuses before any mutation). NAT never needs it,
+/// hence a Warning, never a Blocker — and the finding is emitted only
+/// when an engine bundle is present to probe, like [`suspend_finding`].
+fn stream_finding(stream_supported: bool) -> Finding {
+    if stream_supported {
+        Finding {
+            code: "qemu-stream",
+            level: Level::Ok,
+            variant: "",
+            params: Vec::new(),
+            message: String::from(
+                "The engine's QEMU advertises the stream netdev: bridge/off \
+                 network modes can attach.",
+            ),
+        }
+    } else {
+        Finding {
+            code: "qemu-stream",
+            level: Level::Warning,
+            variant: "missing",
+            params: Vec::new(),
+            message: String::from(
+                "The engine's QEMU lacks the stream netdev: bridge/off network \
+                 modes are unavailable (NAT is unaffected). Update the engine \
+                 to use them.",
+            ),
+        }
+    }
+}
+
+/// The Doctor's raw-passthrough finding, from the fail-closed listing.
+///
+/// Never a blocker: raw disk is an optional boot path, and the listing's
+/// exclusions (system/portable disks, mounted volumes, EFI/MSR/WinRE)
+/// mean an empty result usually just describes a host with no spare
+/// disk to give away. Ready reports the candidate count; an empty
+/// listing reads as no-access; a probe that could not run at all reads
+/// as unsupported.
+fn raw_disks_finding(
+    listing: &Result<Vec<reims_platform::RawDiskCandidate>, reims_platform::RawDisksError>,
+) -> Finding {
+    match listing {
+        Ok(candidates) if !candidates.is_empty() => Finding {
+            code: "raw-disks",
+            level: Level::Ok,
+            variant: "",
+            params: vec![(String::from("count"), candidates.len().to_string())],
+            message: format!(
+                "{} raw disk candidate(s) available for passthrough.",
+                candidates.len()
+            ),
+        },
+        Ok(_) => Finding {
+            code: "raw-disks",
+            level: Level::Warning,
+            variant: "no-access",
+            params: Vec::new(),
+            message: String::from(
+                "No raw disk is available for passthrough: system and portable \
+                 disks, mounted volumes and EFI/MSR/WinRE partitions are excluded.",
+            ),
+        },
+        Err(reims_platform::RawDisksError::Unsupported) => Finding {
+            code: "raw-disks",
+            level: Level::Warning,
+            variant: "unsupported",
+            params: Vec::new(),
+            message: String::from("Raw disk passthrough is not supported on this host OS."),
+        },
+        Err(error) => Finding {
+            code: "raw-disks",
+            level: Level::Warning,
+            variant: "unsupported",
+            params: vec![(String::from("error"), error.to_string())],
+            message: format!("Raw disk passthrough could not be probed: {error}"),
+        },
+    }
+}
+
+/// How many stored VMs under `root/vms/*` run in bridge network mode
+/// (the effective config: an absent `[network]` table reads as NAT,
+/// like everywhere else). Unreadable or unparsable registrations
+/// count as not-bridge — the finding must never invent a bridge VM.
+fn bridge_vm_count(root: &Path) -> usize {
+    use reims_core::contracts::NetworkMode;
+
+    let mut count = 0;
+    if let Ok(entries) = std::fs::read_dir(root.join("vms")) {
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path().join("vm.toml")) else {
+                continue;
+            };
+            let Ok(config) = reims_core::contracts::parse_toml::<reims_core::contracts::VmConfig>(
+                &text,
+                &entry.path().join("vm.toml"),
+            ) else {
+                continue;
+            };
+            if reims_core::contracts::effective_network_config(&config).mode == NetworkMode::Bridge
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::guest_agent_finding;
+    use super::raw_disks_finding;
+    use super::stream_finding;
     use super::suspend_finding;
     use crate::GuestAgentState;
     use reims_platform::Level;
@@ -863,6 +1409,166 @@ mod tests {
     }
 
     #[test]
+    fn dns_finding_warns_only_on_proven_problems() {
+        use super::{dns_finding, guest_dns_active};
+        use reims_core::contracts::DnsMode;
+
+        // Unknown guest (stopped VM / no report): never a finding,
+        // whatever the mode.
+        for mode in [DnsMode::Off, DnsMode::System, DnsMode::Doh] {
+            assert_eq!(dns_finding(mode, true, false, None), None, "{mode:?}");
+        }
+        // Off mode: a guest reporting inactive is expected, not a problem.
+        assert_eq!(dns_finding(DnsMode::Off, true, true, Some(false)), None);
+        // System mode, probed-empty host servers: the no-servers warning.
+        let finding = dns_finding(DnsMode::System, true, true, None).expect("no-servers warns");
+        assert_eq!(finding.code, "host-dns");
+        assert_eq!(finding.variant, "no-servers");
+        assert_eq!(finding.level, Level::Warning);
+        // Unprobed host: empty says nothing, so no warning.
+        assert_eq!(dns_finding(DnsMode::System, false, true, None), None);
+        // Non-off mode with a running guest reporting inactive: the
+        // apply-dns.sh remedy.
+        let finding =
+            dns_finding(DnsMode::Doh, true, false, Some(false)).expect("guest-inactive warns");
+        assert_eq!(finding.variant, "guest-inactive");
+        assert_eq!(finding.level, Level::Warning);
+        assert!(
+            finding.message.contains("apply-dns.sh"),
+            "{}",
+            finding.message
+        );
+        // Active proxy: an Ok row.
+        let finding = dns_finding(DnsMode::System, true, false, Some(true)).expect("ok row");
+        assert_eq!(finding.level, Level::Ok);
+        assert_eq!(finding.variant, "");
+
+        // The report-line reader: `1` active, anything else (or a
+        // pre-DNS agent report without the line) inactive.
+        assert!(guest_dns_active(Some("agent_impl=rust\ndns_active=1\n")));
+        assert!(!guest_dns_active(Some("agent_impl=rust\ndns_active=0\n")));
+        assert!(!guest_dns_active(Some(
+            "agent_impl=rust\nagent_version=0.5.3\n"
+        )));
+        assert!(!guest_dns_active(None));
+    }
+
+    #[test]
+    fn clip_tool_finding_warns_only_on_linux_when_unresolved() {
+        use super::clip_tool_finding;
+        use reims_core::prelude::HostOs;
+
+        let finding = clip_tool_finding(HostOs::Linux, false).expect("linux missing warns");
+        assert_eq!(finding.code, "clip-tool-missing");
+        assert_eq!(finding.level, Level::Warning);
+        assert_eq!(finding.variant, "");
+        assert!(
+            finding.message.contains("reims-clip-tool"),
+            "{}",
+            finding.message
+        );
+        assert_eq!(clip_tool_finding(HostOs::Linux, true), None);
+        assert_eq!(clip_tool_finding(HostOs::Windows, false), None);
+        assert_eq!(clip_tool_finding(HostOs::Windows, true), None);
+    }
+
+    #[test]
+    fn usbdk_finding_warns_only_with_a_usb_vm() {
+        use super::usbdk_finding;
+
+        let finding = usbdk_finding(true).expect("usb vm warns");
+        assert_eq!(finding.code, "usbdk-unverified");
+        assert_eq!(finding.level, Level::Warning);
+        assert_eq!(finding.variant, "");
+        assert!(
+            finding.message.contains("WinUSB/UsbDk")
+                && finding.message.contains("could not be verified"),
+            "{}",
+            finding.message
+        );
+        assert_eq!(usbdk_finding(false), None);
+    }
+
+    #[test]
+    fn monitors_finding_warns_only_on_native_wayland() {
+        use super::monitors_finding;
+
+        let finding = monitors_finding(true, false).expect("native wayland warns");
+        assert_eq!(finding.code, "monitors-unknown");
+        assert_eq!(finding.level, Level::Warning);
+        assert_eq!(finding.variant, "");
+        assert!(finding.message.contains("sysfs"), "{}", finding.message);
+        assert_eq!(
+            monitors_finding(true, true),
+            None,
+            "XWayland enumerates via X11"
+        );
+        assert_eq!(monitors_finding(false, false), None);
+        assert_eq!(monitors_finding(false, true), None);
+    }
+
+    #[test]
+    fn data_paths_finding_detects_stale_prefixes_without_writing() {
+        use super::{data_migrate_incomplete_finding, data_paths_finding};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().join("newdata");
+        let old_root = directory.path().join("olddata");
+        // The disk exists under the new root; the registration still
+        // names the old one.
+        let disk = root.join("vms/vm1/disk.qcow2");
+        std::fs::create_dir_all(disk.parent().expect("parent")).expect("vm dir");
+        std::fs::write(&disk, b"disk").expect("disk");
+        let ctl_dir = crate::actions::ctl::ctl_vm_dir(&root, "vm1");
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        let old = old_root.display().to_string().replace('\\', "/");
+        let registration = ctl_dir.join("vm.toml");
+        std::fs::write(
+            &registration,
+            format!("disk = '{old}/vms/vm1/disk.qcow2'\n"),
+        )
+        .expect("ctl vm.toml");
+
+        let finding = data_paths_finding(&root).expect("stale prefix warns");
+        assert_eq!(finding.code, "data-paths-stale");
+        assert_eq!(finding.level, Level::Warning);
+        assert_eq!(finding.variant, "");
+        assert_eq!(
+            finding.params,
+            vec![(String::from("count"), String::from("1"))]
+        );
+        // The dry probe wrote nothing.
+        let text = std::fs::read_to_string(&registration).expect("ctl vm.toml");
+        assert!(text.contains(&old), "probe is read-only: {text}");
+
+        // After the real repair the finding is gone.
+        crate::datamigrate::repair_paths_at(&root).expect("repair");
+        assert_eq!(data_paths_finding(&root), None);
+
+        // No registration at all: silent, like the guest-agent unknown.
+        assert_eq!(data_paths_finding(directory.path()), None);
+        assert_eq!(data_migrate_incomplete_finding(&root), None);
+    }
+
+    #[test]
+    fn data_migrate_incomplete_finding_keys_on_the_marker() {
+        use super::data_migrate_incomplete_finding;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        assert_eq!(data_migrate_incomplete_finding(root), None);
+        std::fs::write(
+            root.join(crate::datamigrate::MARKER_FILE),
+            b"migration in progress\n",
+        )
+        .expect("marker");
+        let finding = data_migrate_incomplete_finding(root).expect("marker warns");
+        assert_eq!(finding.code, "data-migrate-incomplete");
+        assert_eq!(finding.level, Level::Warning);
+        assert_eq!(finding.variant, "");
+    }
+
+    #[test]
     fn suspend_needs_an_engine_that_advertises_it() {
         let finding = suspend_finding(false, None, true);
         assert_eq!(finding.code, "vm-suspend");
@@ -875,6 +1581,97 @@ mod tests {
         assert_eq!(suspend_finding(true, Some("0"), true).variant, "opted-out");
         assert_eq!(suspend_finding(true, Some("1"), true).variant, "forced");
         assert_eq!(suspend_finding(true, Some("0"), true).level, Level::Warning);
+    }
+
+    #[test]
+    fn raw_disks_finding_reports_ready_no_access_and_unsupported() {
+        let candidate = reims_platform::RawDiskCandidate {
+            device_path: String::from(r"\\.\PhysicalDrive2"),
+            disk_number: Some(2),
+            partition_number: None,
+            size_bytes: 1 << 40,
+            label: String::from("Spare SSD"),
+            is_apfs: false,
+            offline: true,
+            read_only: false,
+        };
+        let ready = raw_disks_finding(&Ok(vec![candidate]));
+        assert_eq!(ready.code, "raw-disks");
+        assert_eq!(ready.level, Level::Ok);
+        assert_eq!(ready.variant, "");
+        assert!(ready.message.contains("1 raw disk"), "{}", ready.message);
+
+        let none = raw_disks_finding(&Ok(Vec::new()));
+        assert_eq!(none.level, Level::Warning);
+        assert_eq!(none.variant, "no-access");
+
+        let unsupported = raw_disks_finding(&Err(reims_platform::RawDisksError::Unsupported));
+        assert_eq!(unsupported.level, Level::Warning);
+        assert_eq!(unsupported.variant, "unsupported");
+        // Never a blocker, whatever the host answered.
+        assert_ne!(unsupported.level, Level::Blocker);
+        assert_ne!(none.level, Level::Blocker);
+
+        let failed = raw_disks_finding(&Err(reims_platform::RawDisksError::Probe(String::from(
+            "boom",
+        ))));
+        assert_eq!(failed.variant, "unsupported");
+        assert!(failed.message.contains("boom"), "{}", failed.message);
+    }
+
+    #[test]
+    fn bridge_linux_finding_resolves_to_the_bridge_prepare_fix() {
+        // The preflight `bridge-linux` finding (Linux TAP prerequisites
+        // missing) is answered by the `bridge-prepare` host fix: the
+        // finding's Apply button must find it through the alias.
+        let fixes = vec![crate::host_setup::HostFix {
+            code: "bridge-prepare",
+            title: String::from("Create bridge reimsbr0"),
+            detail: String::from("pending"),
+            variant: "",
+            params: Vec::new(),
+            command: String::from("ip link add name reimsbr0 type bridge"),
+            done: false,
+            restart: false,
+        }];
+        let fix = super::doctor_fix(&fixes, "bridge-linux").expect("autofix resolves");
+        assert_eq!(fix.code, "bridge-prepare");
+        assert!(!fix.restart, "creating a bridge needs no reboot");
+        // Direct codes still resolve as themselves, unknown codes not at all.
+        assert_eq!(super::doctor_fix(&fixes, "bridge-prepare"), Some(fix));
+        assert!(super::doctor_fix(&fixes, "npcap").is_none());
+    }
+
+    #[test]
+    fn bridge_vm_count_reads_stored_network_modes() {
+        use super::bridge_vm_count;
+
+        // Minimal parseable registrations (the core contracts' shape):
+        // one NAT VM (no [network] table at all), one bridge VM, and
+        // one broken folder that must count as not-bridge.
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let nat = "schema_version = 1\nname = \"nat-vm\"\nram_mib = 8192\nvcpus = 4\n\
+             disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+             audio = true\nverbose = false\nhidpi = \"1x\"\n\
+             mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\n\
+             [resolution]\nwidth = 1920\nheight = 1080\n";
+        let bridge = format!(
+            "{nat}[network]\nmode = \"bridge\"\n\
+             uplink_guid = \"{{12345678-9abc-def0-1122-334455667788}}\"\n"
+        )
+        .replace("nat-vm", "bridge-vm");
+        for (vm, text) in [("nat-vm", nat), ("bridge-vm", bridge.as_str())] {
+            let dir = root.join("vms").join(vm);
+            std::fs::create_dir_all(&dir).expect("vm dir");
+            std::fs::write(dir.join("vm.toml"), text).expect("vm.toml");
+        }
+        let broken = root.join("vms/broken");
+        std::fs::create_dir_all(&broken).expect("broken dir");
+        std::fs::write(broken.join("vm.toml"), "not a vm config").expect("broken vm.toml");
+
+        assert_eq!(bridge_vm_count(root), 1, "only the bridge VM counts");
+        assert_eq!(bridge_vm_count(&root.join("no-such-root")), 0);
     }
 
     #[test]
@@ -896,6 +1693,25 @@ mod tests {
         let fix = super::doctor_fix(&fixes, "hyperv_hypervisor").expect("autofix resolves");
         assert!(fix.restart, "enabling the feature needs a restart");
         assert!(super::doctor_fix(&fixes, "virtualization").is_none());
+    }
+
+    #[test]
+    fn stream_finding_reports_support_and_absence_without_blocking() {
+        let ready = stream_finding(true);
+        assert_eq!(ready.code, "qemu-stream");
+        assert_eq!(ready.level, Level::Ok);
+        assert_eq!(ready.variant, "");
+
+        let missing = stream_finding(false);
+        assert_eq!(missing.code, "qemu-stream");
+        assert_eq!(missing.level, Level::Warning);
+        assert_eq!(missing.variant, "missing");
+        assert_ne!(missing.level, Level::Blocker, "NAT must keep starting");
+        assert!(
+            missing.message.contains("stream netdev"),
+            "{}",
+            missing.message
+        );
     }
 
     #[test]

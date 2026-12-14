@@ -8,7 +8,10 @@
 
 use std::path::Path;
 
-use reims_core::prelude::{DiskBus, ForwardBind, GraphicsMode, GuestForward, VmConfig};
+use reims_core::contracts::UsbDevice;
+use reims_core::prelude::{
+    DiskBus, DiskCache, ForwardBind, GraphicsMode, GuestForward, NetworkMode, VmConfig,
+};
 
 use super::ctl_vm_dir;
 
@@ -19,6 +22,14 @@ use super::ctl_vm_dir;
 /// controller is applied explicitly after registration (and refused
 /// beforehand on a tool whose `set` cannot take it).
 pub(crate) const TOOL_DEFAULT_DISK_CONTROLLER: DiskBus = DiskBus::Nvme;
+
+/// The disk cache a registration gets when nothing asks otherwise: the
+/// launcher's [`DiskCache::Default`], which the tool spells `writeback`
+/// itself. A configured default passes no `--disk-cache` flag anywhere;
+/// any other cache rides `create` when the tool advertises the flag,
+/// else a post-register `set` (and is refused beforehand on a tool
+/// offering neither).
+pub(crate) const TOOL_DEFAULT_DISK_CACHE: DiskCache = DiskCache::Default;
 
 /// The post-register `reims-ctl set` argv that moves a freshly registered
 /// VM to its configured disk controller, or `None` when the configured
@@ -33,6 +44,45 @@ pub(crate) fn controller_set_args(config: &VmConfig) -> Option<Vec<String>> {
             config.disk_bus.ctl_value().to_owned(),
         ]
     })
+}
+
+/// The post-register `reims-ctl set` argv that moves a freshly registered
+/// VM to its configured disk cache, or `None` when the cache is the
+/// default (the tool's own spelling applies) or `create` already carried
+/// the flag (`create_supported`). Pure: pinned by unit tests, executed
+/// by [`CtlClient::register`] after `create`.
+pub(crate) fn disk_cache_set_args(
+    config: &VmConfig,
+    create_supported: bool,
+) -> Option<Vec<String>> {
+    (config.disk_cache != TOOL_DEFAULT_DISK_CACHE && !create_supported).then(|| {
+        vec![
+            String::from("set"),
+            config.name.clone(),
+            String::from("--disk-cache"),
+            config.disk_cache.ctl_value().to_owned(),
+        ]
+    })
+}
+
+/// The post-register `reims-ctl usb` argv that hands the configured USB
+/// devices to a freshly registered VM, or `None` when the VM asks for no
+/// passthrough devices. USB has no `create` flag: devices are applied
+/// with `reims-ctl usb <name> --add vid:pid` right after registration
+/// (one `--add` per device), so a VM saved with devices actually boots
+/// with them instead of only carrying them in its own `vm.toml`. Pure:
+/// pinned by unit tests, executed by [`CtlClient::register`] after
+/// `create`, with any tool failure propagated to the caller.
+pub(crate) fn usb_set_args(config: &VmConfig) -> Option<Vec<String>> {
+    if config.usb_devices.is_empty() {
+        return None;
+    }
+    let mut args = vec![String::from("usb"), config.name.clone()];
+    for device in &config.usb_devices {
+        args.push(String::from("--add"));
+        args.push(device.canonical_id());
+    }
+    Some(args)
 }
 
 /// Whether the forwards a `reims-ctl` settings file holds are the ones this
@@ -81,6 +131,60 @@ fn ctl_forwards_match(text: &str, forwards: &[GuestForward]) -> bool {
     actual == expected
 }
 
+/// Whether the USB devices a `reims-ctl` settings file holds (`[[usb]]`
+/// rows) are the ones this VM is configured with, as sets of
+/// `vid:pid` ids. A missing `[[usb]]` section while devices are expected,
+/// or any extra registered device, counts as stale — the registration
+/// must be recreated and the devices re-applied with `usb_set_args`, so
+/// a device added or removed in the launcher's own `vm.toml` takes
+/// effect at the next start instead of silently not applying. An
+/// unreadable file matches only a VM that asks for no devices, as in
+/// [`ctl_forwards_match`].
+pub(crate) fn ctl_usb_stale(text: &str, expected: &[UsbDevice]) -> bool {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return !expected.is_empty();
+    };
+    let expected_ids: std::collections::BTreeSet<String> =
+        expected.iter().map(UsbDevice::canonical_id).collect();
+    let usb = value.get("usb");
+    let actual_ids: std::collections::BTreeSet<String> = match usb {
+        Some(toml::Value::Array(rows)) => rows.iter().filter_map(ctl_usb_row_id).collect(),
+        Some(row @ toml::Value::Table(_)) => ctl_usb_row_id(row).into_iter().collect(),
+        _ => std::collections::BTreeSet::new(),
+    };
+    actual_ids != expected_ids
+}
+
+/// The `vid:pid` id one `[[usb]]` row of a `reims-ctl` settings file
+/// names, when the row spells it recognizably: a ready-made `id`, a
+/// `vid`/`pid` pair (or their long spellings), or a plain string row.
+/// Canonicalized to lowercase so a case-only spelling difference in the
+/// hex ids never counts as stale.
+fn ctl_usb_row_id(row: &toml::Value) -> Option<String> {
+    if let Some(id) = row.as_str() {
+        return Some(id.trim().to_lowercase());
+    }
+    if let Some(id) = row.get("id").and_then(toml::Value::as_str) {
+        return Some(id.trim().to_lowercase());
+    }
+    let vid = usb_id_part(row, &["vid", "vendor_id", "vendor"]);
+    let pid = usb_id_part(row, &["pid", "product_id", "product"]);
+    match (vid, pid) {
+        (Some(vid), Some(pid)) => Some(UsbDevice { vid, pid }.canonical_id()),
+        _ => None,
+    }
+}
+
+/// One half of a `vid:pid` id in a `[[usb]]` row: the first of `keys`
+/// present, as its string spelling or as a four-hex-digit integer.
+fn usb_id_part(row: &toml::Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| match row.get(*key) {
+        Some(toml::Value::String(value)) => Some(value.trim().to_owned()),
+        Some(toml::Value::Integer(value)) => Some(format!("{value:04x}")),
+        _ => None,
+    })
+}
+
 /// Whether the `reims-ctl` registration no longer matches this portable
 /// folder or engine and must be recreated before starting.
 ///
@@ -110,7 +214,13 @@ fn ctl_forwards_match(text: &str, forwards: &[GuestForward]) -> bool {
 /// missing line there never counts as stale (a false negative keeps the
 /// old registration one start longer; a guessed absent default would
 /// re-register on every start), and only a present value that disagrees
-/// with the expectation is stale.
+/// with the expectation is stale. USB passthrough devices are the
+/// exception to that absent-key rule: they are baked in by the
+/// post-register `reims-ctl usb` step, so a registration holding a
+/// different set of `[[usb]]` devices than configured (none recorded at
+/// all while devices are expected, or extra devices since removed from
+/// the launcher's config) is stale and re-registers, re-applying the
+/// configured set.
 pub(crate) fn ctl_registration_stale(
     root: &Path,
     name: &str,
@@ -127,12 +237,9 @@ pub(crate) fn ctl_registration_stale(
     // may write either.
     let case_insensitive = cfg!(windows);
     let normalized = text.replace('\\', "/").to_lowercase();
-    let disk = root
-        .join("vms")
-        .join(name)
-        .join("disk.qcow2")
-        .to_string_lossy()
-        .into_owned();
+    // The disk the next start would register: `disk.qcow2` for an
+    // image-backed VM, the raw device path for a passthrough one.
+    let disk = expected.expected_disk;
     let engine = root
         .join("engines")
         .join(engine_id)
@@ -149,7 +256,7 @@ pub(crate) fn ctl_registration_stale(
         .join("share")
         .join("qemu");
     let missing_share = share.is_dir() && !paths_match(&text, "share/qemu", case_insensitive);
-    !paths_match(&text, &disk, case_insensitive)
+    !paths_match(&text, disk, case_insensitive)
         || !paths_match(&text, &engine, case_insensitive)
         || ctl_attaches_installer != expected.installer_attached
         || missing_share
@@ -161,6 +268,14 @@ pub(crate) fn ctl_registration_stale(
         || ctl_audio_stale(&text, expected.audio)
         || ctl_gpu_stale(&text, expected.gpu_select)
         || ctl_disk_controller_stale(&text, expected.disk_controller)
+        || ctl_disk_cache_stale(&text, expected.disk_cache)
+        || ctl_usb_stale(&text, expected.usb_devices)
+        || ctl_network_stale(
+            &text,
+            expected.network_mode,
+            expected.network_uplink_guid,
+            expected.network_mgmt_mac,
+        )
 }
 
 /// Every expected registration fact the staleness check judges, named
@@ -187,6 +302,28 @@ pub(crate) struct RegistrationExpectation<'a> {
     pub(crate) gpu_select: &'a str,
     /// The configured disk controller.
     pub(crate) disk_controller: DiskBus,
+    /// The configured disk cache.
+    pub(crate) disk_cache: DiskCache,
+    /// The system-disk path the next start would register (`disk.qcow2`
+    /// for an image-backed VM, the raw device path for a passthrough
+    /// one), as one owned-or-borrowed spelling the caller computed.
+    pub(crate) expected_disk: &'a str,
+    /// The configured USB passthrough devices, in config order.
+    pub(crate) usb_devices: &'a [UsbDevice],
+    /// The configured guest-networking mode. Bridge/off registrations
+    /// carry owned QEMU fragments in `extra_args` (see
+    /// [`ctl_network_stale`]); NAT registrations must carry none.
+    pub(crate) network_mode: NetworkMode,
+    /// The configured bridge uplink GUID. Recorded in the expectation
+    /// for completeness: the uplink itself lives outside the ctl
+    /// registration (the packetbridge opens it at start), so no
+    /// registration text can disagree with it — changing the uplink
+    /// needs no re-registration, only a bridge reopen.
+    pub(crate) network_uplink_guid: Option<&'a str>,
+    /// The configured management NIC MAC, when one was generated. The
+    /// owned fragments spell it, so a registration holding a different
+    /// (or no) management MAC is stale.
+    pub(crate) network_mgmt_mac: Option<&'a str>,
 }
 
 /// Whether a registration text mentions `path`: separators are normalized
@@ -400,10 +537,431 @@ pub(crate) fn ctl_gpu_stale(text: &str, gpu_select: &str) -> bool {
             .is_some_and(|registered| !registered.eq_ignore_ascii_case(expected))
 }
 
+/// Whether the owned network fragments in a registration's `extra_args`
+/// match the configured network mode.
+///
+/// Bridge/off modes register their QEMU networking as owned fragments
+/// (`reimsbridge0*` for the main `stream` netdev, `reimstools-*` for the
+/// management pair) through `set --extra-args`; NAT registers none. So:
+/// NAT is stale when any owned id survived a mode switch back, bridge
+/// is stale when either owned set is absent (or the recorded management
+/// MAC is not the configured one), and off is stale when the main bridge
+/// id appears or the management set vanishes. The check is a substring
+/// scan of the ctl text: the ids are launcher-owned and appear nowhere
+/// else in a registration. The uplink GUID is deliberately not judged
+/// here (see [`RegistrationExpectation::network_uplink_guid`]).
+pub(crate) fn ctl_network_stale(
+    text: &str,
+    mode: NetworkMode,
+    uplink_guid: Option<&str>,
+    mgmt_mac: Option<&str>,
+) -> bool {
+    let _ = uplink_guid;
+    let lower = text.to_lowercase();
+    let has_bridge = lower.contains("reimsbridge0");
+    let has_mgmt = lower.contains("reimstools-");
+    let mac_stale = mgmt_mac.is_some_and(|mac| !lower.contains(&mac.to_lowercase()));
+    match mode {
+        NetworkMode::Nat => has_bridge || has_mgmt,
+        NetworkMode::Bridge => !has_bridge || !has_mgmt || mac_stale,
+        NetworkMode::Off => has_bridge || !has_mgmt || mac_stale,
+    }
+}
+
 /// Whether the registered disk controller disagrees with the configured
 /// one; an absent `disk_controller` line never counts as stale (it may
 /// spell the tool default, which needs no `set`).
 pub(crate) fn ctl_disk_controller_stale(text: &str, bus: DiskBus) -> bool {
     ctl_registered_scalar(text, "disk_controller")
         .is_some_and(|registered| !registered.eq_ignore_ascii_case(bus.ctl_value()))
+}
+
+/// Whether the registered disk cache disagrees with the configured one;
+/// an absent `disk_cache` line never counts as stale (it may spell the
+/// tool default, which needs no flag at all). `default` and `writeback`
+/// are one class: the default configuration registers no flag, so a tool
+/// that records its own spelling writes `writeback` for it — and an
+/// explicit writeback expectation matches that recording too.
+pub(crate) fn ctl_disk_cache_stale(text: &str, cache: DiskCache) -> bool {
+    fn class(value: &str) -> String {
+        let lower = value.trim().to_ascii_lowercase();
+        if lower == "default" {
+            String::from("writeback")
+        } else {
+            lower
+        }
+    }
+    ctl_registered_scalar(text, "disk_cache")
+        .is_some_and(|registered| class(&registered) != class(cache.ctl_value()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::ctl::ctl_vm_dir;
+    use std::path::Path;
+
+    /// [`super::ctl_registration_stale`] over the fixed `vm1` fixtures
+    /// with the planner defaults for the sizing/device facts (their keys
+    /// are absent from the historical fixtures, which never stale).
+    fn stale(
+        root: &Path,
+        engine: &str,
+        installer_attached: bool,
+        forwards: &[GuestForward],
+        graphics: GraphicsMode,
+        expected_resolution: &str,
+        expected_displays: u32,
+    ) -> bool {
+        let disk = root
+            .join("vms")
+            .join("vm1")
+            .join("disk.qcow2")
+            .to_string_lossy()
+            .into_owned();
+        ctl_registration_stale(
+            root,
+            "vm1",
+            engine,
+            &super::RegistrationExpectation {
+                installer_attached,
+                forwards,
+                graphics,
+                expected_resolution,
+                expected_displays,
+                vcpus: 4,
+                ram_mib: 8192,
+                audio: true,
+                gpu_select: "",
+                disk_controller: DiskBus::Nvme,
+                disk_cache: DiskCache::Default,
+                expected_disk: &disk,
+                usb_devices: &[],
+                network_mode: NetworkMode::Nat,
+                network_uplink_guid: None,
+                network_mgmt_mac: None,
+            },
+        )
+    }
+
+    #[test]
+    fn a_disk_cache_change_makes_the_registration_stale_only_when_recorded() {
+        use super::ctl_disk_cache_stale;
+
+        // Absent line: never stale (it may spell the tool default).
+        assert!(!ctl_disk_cache_stale("disk = 'x'\n", DiskCache::None));
+        assert!(!ctl_disk_cache_stale("disk = 'x'\n", DiskCache::Default));
+        // Present and matching: fresh, in either default spelling.
+        assert!(!ctl_disk_cache_stale(
+            "disk_cache = \"none\"\n",
+            DiskCache::None
+        ));
+        assert!(!ctl_disk_cache_stale(
+            "disk_cache = \"writeback\"\n",
+            DiskCache::Default
+        ));
+        assert!(!ctl_disk_cache_stale(
+            "disk_cache = \"default\"\n",
+            DiskCache::Writeback
+        ));
+        // Present and disagreeing: stale, both directions.
+        assert!(ctl_disk_cache_stale(
+            "disk_cache = \"writeback\"\n",
+            DiskCache::None
+        ));
+        assert!(ctl_disk_cache_stale(
+            "disk_cache = \"unsafe\"\n",
+            DiskCache::Default
+        ));
+        assert!(ctl_disk_cache_stale(
+            "disk_cache = \"none\"\n",
+            DiskCache::Unsafe
+        ));
+    }
+
+    /// Owned-fragment staleness by mode: NAT must hold none of the owned
+    /// ids, bridge needs both sets (and the configured management MAC),
+    /// off needs the management set without the main bridge id.
+    #[test]
+    fn network_owned_fragments_gate_staleness_by_mode() {
+        use super::ctl_network_stale;
+        use reims_core::contracts::NetworkMode;
+
+        let nat_text = "extra_args = [\"-L\", \"C:/engines/e/share/qemu\"]\n";
+        let bridge_text = "extra_args = [\"-L\", \"C:/x\", \"-netdev\", \
+            \"stream,id=reimsbridge0,chardev=reimsbridge0-chardev\", \
+            \"-netdev\", \"user,id=reimstools-net,ipv6=off\", \
+            \"-device\", \"virtio-net-pci,netdev=reimstools-net,mac=52:54:00:AA:BB:CC,romfile=\"]\n";
+        let off_text = "extra_args = [\"-netdev\", \"user,id=reimstools-net,ipv6=off\"]\n";
+
+        // NAT: clean text is fresh; any owned id left by a mode switch
+        // back to NAT is stale.
+        assert!(!ctl_network_stale(nat_text, NetworkMode::Nat, None, None));
+        assert!(ctl_network_stale(bridge_text, NetworkMode::Nat, None, None));
+        assert!(ctl_network_stale(off_text, NetworkMode::Nat, None, None));
+
+        // Bridge: both owned sets plus the management MAC (matched
+        // case-insensitively) are fresh; missing either set, or a
+        // different management MAC, is stale.
+        assert!(!ctl_network_stale(
+            bridge_text,
+            NetworkMode::Bridge,
+            Some("{12345678-9abc-def0-1122-334455667788}"),
+            Some("52:54:00:aa:bb:cc"),
+        ));
+        assert!(ctl_network_stale(nat_text, NetworkMode::Bridge, None, None));
+        assert!(ctl_network_stale(off_text, NetworkMode::Bridge, None, None));
+        assert!(ctl_network_stale(
+            bridge_text,
+            NetworkMode::Bridge,
+            None,
+            Some("52:54:00:11:22:33"),
+        ));
+
+        // Off: management set present and no main bridge id is fresh;
+        // a surviving main bridge id is stale.
+        assert!(!ctl_network_stale(off_text, NetworkMode::Off, None, None));
+        assert!(ctl_network_stale(bridge_text, NetworkMode::Off, None, None));
+        assert!(ctl_network_stale(nat_text, NetworkMode::Off, None, None));
+    }
+
+    #[test]
+    fn registration_is_stale_after_a_portable_move_or_engine_switch() {
+        let root = std::env::temp_dir().join(format!("reims-ctl-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = "win64-master-test";
+        assert!(
+            stale(
+                &root,
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
+            "missing registration is stale"
+        );
+
+        let dir = ctl_vm_dir(&root, "vm1");
+        std::fs::create_dir_all(&dir).expect("ctl vm dir");
+        let disk = root.join("vms").join("vm1").join("disk.qcow2");
+        std::fs::write(
+            dir.join("vm.toml"),
+            format!(
+                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\nresolution = \"1920x1080\"\n",
+                disk.display().to_string().replace('\\', "/"),
+                root.join("engines")
+                    .join(engine)
+                    .join("share/qemu")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            ),
+        )
+        .expect("vm.toml");
+        assert!(
+            !stale(
+                &root,
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
+            "matching registration is fresh"
+        );
+        assert!(
+            stale(
+                &root,
+                engine,
+                true,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
+            "an attached installer missing from the registration is stale"
+        );
+        assert!(
+            stale(
+                &root,
+                "win64-other-engine",
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
+            "an engine switch makes the registration stale"
+        );
+
+        let share = root.join("engines").join(engine).join("share").join("qemu");
+        std::fs::create_dir_all(&share).expect("share dir");
+        std::fs::write(
+            dir.join("vm.toml"),
+            format!(
+                "disk = '{}'\nresolution = \"1920x1080\"\n",
+                disk.display().to_string().replace('\\', "/")
+            ),
+        )
+        .expect("vm.toml without share");
+        assert!(
+            stale(
+                &root,
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
+            "a registration that lost its -L share path is stale"
+        );
+
+        // A registration holding the configured forwards is fresh for them and
+        // stale for any other set, including none.
+        std::fs::write(
+            dir.join("vm.toml"),
+            format!(
+                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\nresolution = \"1920x1080\"\n[network]\n\
+                 mac = \"52:54:00:aa:bb:cc\"\n[[network.forwards]]\n\
+                 protocol = \"tcp\"\nbind = \"all\"\nhost_port = 1445\nguest_port = 445\n",
+                disk.display().to_string().replace('\\', "/"),
+                root.join("engines")
+                    .join(engine)
+                    .join("share/qemu")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            ),
+        )
+        .expect("vm.toml with a forward");
+        let _ = std::fs::remove_dir_all(&share);
+        assert!(
+            !stale(
+                &root,
+                engine,
+                false,
+                &[GuestForward::smb_lan()],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
+            "a registration holding the configured forward is fresh"
+        );
+        assert!(
+            stale(
+                &root,
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
+            "a registration holding a forward the VM no longer asks for is stale"
+        );
+        assert!(
+            stale(
+                &root,
+                engine,
+                false,
+                &[GuestForward::ssh_loopback()],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
+            "a registration holding a different forward is stale"
+        );
+
+        // The same registration judged against a new expected resolution
+        // (aspect lock toggled on): the registered plain size no longer
+        // matches the shape the next start must register.
+        assert!(
+            stale(
+                &root,
+                engine,
+                false,
+                &[GuestForward::smb_lan()],
+                GraphicsMode::Reims,
+                "16:9",
+                1
+            ),
+            "a shape expected against a registered size is stale"
+        );
+
+        // The display count baked into the registration: judged against
+        // the configured count, a `[display] count = 1` registration is
+        // stale for three displays and fresh for one, and a registration
+        // with no count line at all (pre-multi-display) reads as one.
+        std::fs::write(
+            dir.join("vm.toml"),
+            format!(
+                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\nresolution = \"1920x1080\"\n\
+                 [display]\ncount = 1\n",
+                disk.display().to_string().replace('\\', "/"),
+                root.join("engines")
+                    .join(engine)
+                    .join("share/qemu")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            ),
+        )
+        .expect("vm.toml with one display");
+        assert!(
+            !stale(
+                &root,
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                1
+            ),
+            "a one-display registration is fresh for one display"
+        );
+        assert!(
+            stale(
+                &root,
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                3
+            ),
+            "a one-display registration is stale for three displays"
+        );
+        std::fs::write(
+            dir.join("vm.toml"),
+            format!(
+                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\nresolution = \"1920x1080\"\n\
+                 [display]\n",
+                disk.display().to_string().replace('\\', "/"),
+                root.join("engines")
+                    .join(engine)
+                    .join("share/qemu")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            ),
+        )
+        .expect("vm.toml without a count line");
+        assert!(
+            stale(
+                &root,
+                engine,
+                false,
+                &[],
+                GraphicsMode::Reims,
+                "1920x1080",
+                2
+            ),
+            "a registration with no count line reads as one display"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

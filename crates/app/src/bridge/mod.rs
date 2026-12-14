@@ -1,5 +1,6 @@
 //! Guest bridge: dropped-file copying and the in-process clipboard bridge.
 mod clipboard_sync;
+mod dns;
 mod drop_files;
 mod ime;
 mod tasks;
@@ -11,19 +12,21 @@ pub(crate) use clipboard_sync::{
     GuestTypedClipboard, HostTypedCapture, claim_paste, confirm_paste_done, method_for_capture,
     new_paste_claim_token, post_clipboard,
 };
+pub(crate) use dns::dns_test_task;
 #[cfg(test)]
 pub(crate) use drop_files::DroppedFileFailure;
 pub(crate) use drop_files::{
     StagedDrop, collect_incoming_files, copy_dropped_file, new_incoming_files, stage_dropped_files,
 };
 pub(crate) use tasks::{
-    FrontmostWrittenPayload, GuestActivity, GuestAgentState, PasteSendResult,
+    FrontmostWrittenPayload, GuestActivity, GuestAgentState, GuestDnsState, PasteSendResult,
     frontmost_clipboard_write_task, frontmost_paste_press_task, guest_active_window_task,
-    guest_agent_state, guest_clipboard_stats_task, guest_network_task, guest_paste_pending_task,
-    guest_paste_send_task, guest_typed_clipboard_task, host_drop_events_task,
-    host_typed_capture_task, parse_guest_activity, typed_clipboard_post_task,
+    guest_agent_state, guest_clipboard_stats_task, guest_dns_state, guest_network_task,
+    guest_paste_pending_task, guest_paste_send_task, guest_typed_clipboard_task,
+    host_drop_events_task, host_typed_capture_task, parse_guest_activity,
+    typed_clipboard_post_task,
 };
-pub(crate) use typing::type_bootstrap_into_guest;
+pub(crate) use typing::{click_at, press_keys, type_bootstrap_into_guest, type_text};
 
 /// A staged host drop with the given files and no per-file
 /// failures (the pre-failure payload shape older handler tests
@@ -152,6 +155,8 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
         studio.portable_root.join("share"),
     )
     .with_clipboard_policy(crate::current_clipboard_policy(studio))
+    .with_dns_policy(current_dns_config(studio))
+    .with_dns_resolver(std::sync::Arc::new(dns::HostDnsResolver::new()))
     // The engine host-drop route always carries this VM's persistent
     // token (the same file the start env in `actions::ctl` hands the
     // engine, so a GUI restart does not strand a running engine on a
@@ -163,6 +168,7 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     // bridge through it, and a restart installs a fresh handle here
     // (the old one simply stops mattering with the old bridge).
     studio.bridge.clipboard_policy_handle = Some(config.clipboard_policy_handle());
+    studio.bridge.dns_policy_handle = Some(config.dns_policy_handle());
     // Additional named folders from vm.toml (`shared_folders`) mount beside
     // the default share under /davf/<id>/. A folder whose configured path
     // would escape the portable root was already refused by validation;
@@ -311,6 +317,16 @@ pub(crate) fn current_clipboard_policy(studio: &Studio) -> reims_core::prelude::
     studio.vm_config.as_ref().map_or_else(
         || studio.form.clipboard,
         reims_core::contracts::effective_clipboard_policy,
+    )
+}
+
+/// The host-DNS config in effect right now: the saved VM's effective
+/// config when one is loaded, else off (there is no wizard-form DNS
+/// choice yet — the editor is a later increment).
+pub(crate) fn current_dns_config(studio: &Studio) -> reims_core::contracts::DnsConfig {
+    studio.vm_config.as_ref().map_or_else(
+        reims_core::contracts::DnsConfig::off,
+        reims_core::contracts::effective_dns_config,
     )
 }
 

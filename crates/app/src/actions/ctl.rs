@@ -12,7 +12,8 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use reims_core::prelude::{
-    ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, VmConfig, resolution_setting,
+    DiskCache, DiskKind, ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, NetworkMode,
+    VmConfig, effective_network_config, resolution_setting,
 };
 use reims_engine_mgr::{Tool, bundle_ovmf_code, engine_dir, tool};
 
@@ -27,7 +28,7 @@ mod socket;
 pub(crate) use registration::{
     RegistrationExpectation, TOOL_DEFAULT_DISK_CONTROLLER, controller_set_args,
     ctl_registered_displays, ctl_registered_resolution, ctl_registration_stale,
-    resume_resolution_update,
+    disk_cache_set_args, resume_resolution_update, usb_set_args,
 };
 pub(crate) use socket::{qmp_socket_for_dir, qmp_socket_path};
 
@@ -75,6 +76,20 @@ impl CtlReplyKind {
         };
         tr.format(key)
     }
+}
+
+/// Whether a non-default disk cache must be refused on Windows because
+/// the engine bundle does not advertise the `win32-native-aio`
+/// capability (the `vm-suspend` manifest pattern): the cache modes
+/// select drive options the Windows native-AIO path must honor. Pure,
+/// so the gate is pinned without a bundle; [`CtlClient::register`]
+/// feeds it the manifest probe.
+pub(crate) fn win32_native_aio_refusal(
+    cache: DiskCache,
+    is_windows: bool,
+    has_capability: bool,
+) -> bool {
+    is_windows && cache != DiskCache::Default && !has_capability
 }
 
 /// Legacy environment switch a pre-shape engine's display reads to lock
@@ -159,6 +174,33 @@ struct CreateFlagSupport {
     /// only register the default controller — a VM configured with any
     /// other is refused instead of silently booting on the wrong bus.
     disk_controller_supported: bool,
+    /// Whether `usb --help` advertises `--add`: the launcher applies
+    /// the configured USB passthrough devices with a post-register
+    /// `usb` command (there is no such `create` flag), so a tool without
+    /// it can only register a VM without the devices — a VM configured
+    /// with any is refused instead of silently booting without them.
+    /// This bit is never derived from the `create --help` text
+    /// ([`flag_support`] leaves it `false`); `register` fills it from
+    /// the `usb --help` probe, like the disk-controller bit from `set`.
+    usb_supported: bool,
+    /// Whether `create --help` advertises `--disk-cache`: only then can
+    /// a non-default cache ride the create argv. On a tool without it
+    /// the cache is applied by a post-register `set` instead (see
+    /// `disk_cache_set_supported`), and a tool offering neither refuses
+    /// a non-default cache before anything is mutated.
+    disk_cache_supported: bool,
+    /// Whether `set --help` advertises `--disk-cache`: the fallback when
+    /// `create` has no such flag. Never derived from the `create --help`
+    /// text ([`flag_support`] leaves it `false`); `register` fills it
+    /// from the `set --help` probe, like the disk-controller bit.
+    disk_cache_set_supported: bool,
+    /// Whether the bundled QEMU advertises the `stream` netdev in
+    /// `qemu -netdev help`: bridge/off network modes attach the guest
+    /// NIC through it, so a QEMU without it refuses those modes at
+    /// planning time. Never derived from the `create --help` text
+    /// ([`flag_support`] leaves it `false`); `register` fills it from
+    /// the QEMU probe, like the disk-controller bit from `set`.
+    stream_supported: bool,
 }
 
 /// Derives [`CreateFlagSupport`] from a `create --help` text — the exact
@@ -172,7 +214,25 @@ fn flag_support(help_text: &str) -> CreateFlagSupport {
         shape_supported: help_text.contains("WIDTH:HEIGHT"),
         displays_supported: help_text.contains("--displays"),
         disk_controller_supported: help_text.contains("--disk-controller"),
+        // Never derived from the `create --help` text: USB passthrough
+        // is applied by the post-register `usb` command, so this bit
+        // stays `false` here and `register` fills it from `usb --help`.
+        usb_supported: false,
+        disk_cache_supported: help_text.contains("--disk-cache"),
+        // Likewise never derived here: the `set` fallback bit is filled
+        // by `register` from the `set --help` text.
+        disk_cache_set_supported: false,
+        // Likewise never derived here: stream support is a QEMU fact,
+        // probed by `register` from `qemu -netdev help`.
+        stream_supported: false,
     }
+}
+
+/// Whether a `qemu -netdev help` text advertises the `stream` netdev —
+/// the substring logic the other probes use, pinned by the unit tests
+/// against a realistic help fixture.
+fn stream_netdev_supported(help_text: &str) -> bool {
+    help_text.contains("stream")
 }
 
 /// The pure `reims-ctl create` plan for one registration: the full argv
@@ -185,7 +245,9 @@ fn flag_support(help_text: &str) -> CreateFlagSupport {
 /// the `--dir`/`--disk`/`--opencore`/`--installer` paths in the argv are
 /// derived from.
 ///
-/// Refusal precedence is graphics first, then displays, then forwards:
+/// Refusal precedence is graphics first, then displays, then forwards,
+/// then the network mode (bridge/off without a `stream` netdev), then
+/// the disk controller, then USB passthrough, and the disk cache last:
 /// Safe Mode on a tool without `--graphics` is refused even when
 /// configured forwards would also be refused on the same tool. All
 /// refusals are returned before any argv is built, and callers must
@@ -214,8 +276,14 @@ struct RegistrationPlan {
 /// graphics were configured on a tool that does not accept `--graphics`
 /// (checked first), with the displays refusal when more than one
 /// display was configured on a tool that does not accept `--displays`,
-/// or with the forwards refusal when forwards were configured on a tool
-/// that does not accept `--forward`.
+/// with the forwards refusal when forwards were configured on a tool
+/// that does not accept `--forward`, with the disk-controller refusal
+/// when a non-default controller was configured on a tool that does not
+/// accept `--disk-controller` on `set`, with the USB refusal when
+/// USB devices were configured on a tool whose `usb` command does not
+/// accept `--add`, or — last — with the disk-cache refusal when a
+/// non-default cache was configured on a tool offering `--disk-cache`
+/// on neither `create` nor `set`.
 fn plan_registration(
     root: &Path,
     config: &VmConfig,
@@ -243,6 +311,21 @@ fn plan_registration(
              or remove the forwarded ports from this VM",
         )));
     }
+    // Bridge/off attach the guest NIC through the QEMU `stream` netdev,
+    // which lives on the QEMU binary, not on `reims-ctl create`: a QEMU
+    // whose `-netdev help` lacks it can only boot NAT VMs — refuse here,
+    // while the existing registration is still intact. The owned
+    // fragments for these modes ride `set --extra-args` after creation
+    // (see `register`), never this argv; `--network false` below keeps
+    // the tool from registering its own main NIC over them.
+    let network_mode = effective_network_config(config).mode;
+    if !matches!(network_mode, NetworkMode::Nat) && !flags.stream_supported {
+        return Err(AppError::Ctl(String::from(
+            "engine QEMU lacks stream netdev (bridge/off network modes \
+             attach the guest NIC through it); update the engine or \
+             switch the network mode back to NAT",
+        )));
+    }
     // Last in the pinned precedence (graphics, displays, forwards, then
     // the disk controller): a non-default controller is applied by a
     // post-register `set`, so a tool without `--disk-controller` in
@@ -256,8 +339,58 @@ fn plan_registration(
              or switch the disk controller back to NVMe",
         )));
     }
+    // USB passthrough, like the disk controller, has no `create` flag:
+    // the devices are applied by a post-register `usb --add`, so a tool
+    // whose `usb --help` does not advertise `--add` can only boot a VM
+    // without them — refuse here, while the existing registration is
+    // still intact, instead of silently starting without the devices
+    // the user configured. A VM with no devices needs no `usb` command
+    // and is never refused. USB is deliberately not added to the
+    // `create` argv below.
+    if !config.usb_devices.is_empty() && !flags.usb_supported {
+        return Err(AppError::Ctl(String::from(
+            "this engine's reims-ctl has no usb passthrough (--add); update the engine \
+             or remove the USB devices from this VM",
+        )));
+    }
+    // Last in the pinned precedence (graphics, displays, forwards, the
+    // disk controller, USB passthrough, then the disk cache): a
+    // non-default cache rides `create --disk-cache` when the tool
+    // advertises it, else a post-register `set`; a tool offering neither
+    // can only boot its default cache — refuse here, while the existing
+    // registration is still intact. The default cache itself needs no
+    // flag anywhere and is never refused.
+    if config.disk_cache != DiskCache::Default
+        && !flags.disk_cache_supported
+        && !flags.disk_cache_set_supported
+    {
+        return Err(AppError::Ctl(String::from(
+            "this engine's reims-ctl has no --disk-cache; update the engine \
+             or switch the disk cache back to Default",
+        )));
+    }
     let vm_dir = root.join("vms").join(&config.name);
     let ctl_dir = ctl_vm_dir(root, &config.name);
+    // The disk registration names: the launcher-owned image for an
+    // image-backed VM, the stored host device for a raw passthrough one
+    // (in-place either way; a raw device never takes a `--disk-size`).
+    let disk_path: std::ffi::OsString = match config.disk_kind {
+        DiskKind::Image => vm_dir.join("disk.qcow2").into_os_string(),
+        DiskKind::Raw => match config
+            .raw_disk_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
+            Some(device) => Path::new(device).as_os_str().to_owned(),
+            None => {
+                return Err(AppError::Ctl(String::from(
+                    "this VM is configured for a raw disk but names no device path; \
+                     pick the raw disk again in the wizard",
+                )));
+            }
+        },
+    };
     // Path components go in as native `OsString`s (never lossy-decoded),
     // non-path values as owned strings; each element is exactly one
     // argv entry, so a root containing spaces stays a single argument.
@@ -267,7 +400,7 @@ fn plan_registration(
         OsString::from("--dir"),
         ctl_dir.into_os_string(),
         OsString::from("--disk"),
-        vm_dir.join("disk.qcow2").into_os_string(),
+        disk_path,
         OsString::from("--disk-mode"),
         OsString::from("in-place"),
         OsString::from("--opencore"),
@@ -293,8 +426,14 @@ fn plan_registration(
         OsString::from(if config.audio { "true" } else { "false" }),
         OsString::from("--network"),
         // Upstream: an offline installer must not fetch a second copy of
-        // the release while it installs.
-        OsString::from(if offline { "false" } else { "true" }),
+        // the release while it installs. Bridge/off modes also register
+        // `--network false`: the tool's own main NIC would collide with
+        // the owned fragments applied by the post-register `set`.
+        OsString::from(if offline || !matches!(network_mode, NetworkMode::Nat) {
+            "false"
+        } else {
+            "true"
+        }),
         OsString::from("--mac"),
         OsString::from(mac),
     ];
@@ -309,7 +448,10 @@ fn plan_registration(
         argv.push(OsString::from("--displays"));
         argv.push(OsString::from(config.displays.to_string()));
     }
-    if flags.forwards_supported {
+    // Forwards are hostfwd listeners on the user netdev: NAT only. The
+    // contract already refuses forwards outside NAT at load time; the
+    // gate here keeps a hand-built config from silently emitting them.
+    if flags.forwards_supported && matches!(network_mode, NetworkMode::Nat) {
         for forward in &config.forwards {
             argv.push(OsString::from("--forward"));
             argv.push(OsString::from(forward.hostfwd()));
@@ -318,6 +460,14 @@ fn plan_registration(
     if !gpu_select.trim().is_empty() {
         argv.push(OsString::from("--gpu"));
         argv.push(OsString::from(gpu_select.trim()));
+    }
+    // A non-default disk cache rides `create` only when the tool
+    // advertises the flag; on a set-only tool it is applied after
+    // registration (the plan already refused a tool offering neither).
+    // The default cache passes no flag at all.
+    if config.disk_cache != DiskCache::Default && flags.disk_cache_supported {
+        argv.push(OsString::from("--disk-cache"));
+        argv.push(OsString::from(config.disk_cache.ctl_value()));
     }
     // Only an attached installer belongs into the registration; after an
     // eject the VM must boot the installed system, not the installer.
@@ -513,6 +663,7 @@ impl CtlClient {
                 .output(&["stop", name])
                 .map_err(|error| AppError::Ctl(format!("cannot stop VM: {error}")))?;
             return if output.status.success() {
+                crate::vm::close_network_session(name);
                 Ok(stdout(&output))
             } else {
                 Err(AppError::Ctl(stderr(&output)))
@@ -549,6 +700,8 @@ impl CtlClient {
                 "VM did not stop after graceful shutdown and QMP quit",
             )));
         }
+        // QEMU is gone: its packetbridge listeners must not outlive it.
+        crate::vm::close_network_session(name);
         match output {
             Some(output) if output.status.success() => Ok(stdout(&output)),
             Some(output) => {
@@ -580,9 +733,11 @@ impl CtlClient {
         /// How long the forced power-off gets to take QEMU down.
         const FORCE_STOP_TIMEOUT: Duration = Duration::from_secs(15);
         let Some(pid) = self.qemu_pid(name) else {
+            crate::vm::close_network_session(name);
             return Ok(String::from("VM stopped"));
         };
         if !reims_platform::qemu_process_is_alive(pid) {
+            crate::vm::close_network_session(name);
             return Ok(String::from("VM stopped"));
         }
         self.ensure_bin()?;
@@ -607,6 +762,8 @@ impl CtlClient {
                 "VM did not stop after force stop and QMP quit",
             )));
         }
+        // QEMU is gone: close its packetbridge session too.
+        crate::vm::close_network_session(name);
         match output {
             Some(output) if output.status.success() => Ok(stdout(&output)),
             Some(output) => {
@@ -792,11 +949,49 @@ impl CtlClient {
             .map_or_else(|_| String::new(), |output| combined(&output))
     }
 
+    /// The tool's `usb --help` text, probed like [`Self::set_help_text`]
+    /// (empty when the binary is missing or the probe cannot run): the
+    /// USB-passthrough support bit is read from it, because the devices
+    /// are applied with `usb --add`, not with a `create` flag.
+    fn usb_help_text(&self) -> String {
+        if self.ensure_bin().is_err() {
+            return String::new();
+        }
+        self.output(&["usb", "--help"])
+            .map_or_else(|_| String::new(), |output| combined(&output))
+    }
+
     /// Whether the installed bundle's `reims-ctl` advertises the
     /// resolution shape grammar in `create --help`: one probe of the
     /// same text [`Self::register`] reads for its flag support.
     pub(crate) fn shape_supported(&self) -> bool {
         flag_support(&self.create_help_text()).shape_supported
+    }
+
+    /// The bundled QEMU's `-netdev help` text (empty when the binary is
+    /// missing or the probe cannot run, so every netdev reads as
+    /// unsupported): the one place the `stream` netdev support bit is
+    /// read from, because it is a QEMU fact, not a `reims-ctl` one.
+    fn qemu_netdev_help_text(&self) -> String {
+        if self.ensure_bin().is_err() {
+            return String::new();
+        }
+        let qemu = tool(&self.root, &self.engine_id, Tool::Qemu);
+        if !qemu.is_file() {
+            return String::new();
+        }
+        let mut command = Command::new(&qemu);
+        command.args(["-netdev", "help"]);
+        crate::host_setup::no_console_window(&mut command);
+        command
+            .output()
+            .map_or_else(|_| String::new(), |output| combined(&output))
+    }
+
+    /// Whether the installed bundle's QEMU advertises the `stream`
+    /// netdev bridge/off network modes attach through.
+    pub(crate) fn stream_supported(&self) -> bool {
+        stream_netdev_supported(&self.qemu_netdev_help_text())
     }
 
     /// Builds the `reims-ctl create` command that registers a VM.
@@ -822,8 +1017,13 @@ impl CtlClient {
     ///
     /// Returns [`AppError::Ctl`] when the plan refuses registration: Safe
     /// Mode graphics on a tool that does not accept `--graphics`, more
-    /// than one display on a tool that does not accept `--displays`, or
-    /// configured forwards on a tool that does not accept `--forward`.
+    /// than one display on a tool that does not accept `--displays`,
+    /// configured forwards on a tool that does not accept `--forward`,
+    /// a non-default disk controller on a tool without `set
+    /// --disk-controller`, configured USB devices on a tool whose
+    /// `usb` command has no `--add` (USB never rides this `create`
+    /// argv), or a non-default disk cache on a tool offering
+    /// `--disk-cache` on neither `create` nor `set`.
     fn create_command(
         &self,
         config: &VmConfig,
@@ -861,7 +1061,40 @@ impl CtlClient {
         // `create --help` has no `--disk-controller`), so its support bit
         // comes from the `set --help` text of the same probe shape; the
         // create-derived bits above keep their single-text derivation.
-        flags.disk_controller_supported = self.set_help_text().contains("--disk-controller");
+        let set_help_text = self.set_help_text();
+        flags.disk_controller_supported = set_help_text.contains("--disk-controller");
+        // The disk-cache flag may live on `create`, on `set`, or
+        // nowhere: only when `create --help` lacks it does the `set`
+        // probe decide, and the cache then rides a post-register `set`
+        // (the plan refuses a tool offering neither).
+        if !flags.disk_cache_supported {
+            flags.disk_cache_set_supported = set_help_text.contains("--disk-cache");
+        }
+        // On Windows a non-default cache needs the engine's native-AIO
+        // support (the `vm-suspend` capability pattern): without it the
+        // drive options the cache selects cannot run there. Refused
+        // here, before the plan and long before any mutation below.
+        if win32_native_aio_refusal(
+            config.disk_cache,
+            cfg!(windows),
+            crate::vm::engine_supports_win32_native_aio(&self.root, &self.engine_id),
+        ) {
+            return Err(AppError::Ctl(String::from(
+                "this engine has no win32-native-aio capability for a non-default \
+                 disk cache on Windows; update the engine or switch the disk \
+                 cache back to Default",
+            )));
+        }
+        // USB passthrough likewise lives on its own subcommand, not on
+        // `create`: its support bit comes from the `usb --help` text of
+        // the same probe shape.
+        flags.usb_supported = self.usb_help_text().contains("--add");
+        // The stream netdev lives on the QEMU binary itself: its bit
+        // comes from `qemu -netdev help`, probed only when a non-NAT
+        // mode is configured (the plan refuses those modes without it).
+        if !matches!(effective_network_config(config).mode, NetworkMode::Nat) {
+            flags.stream_supported = self.stream_supported();
+        }
         let vm_dir = self.root.join("vms").join(&config.name);
         let ctl_dir = ctl_vm_dir(&self.root, &config.name);
         // The MAC a previous registration gave this VM is its ROM's low half
@@ -943,12 +1176,25 @@ impl CtlClient {
         let bios = engine_dir(&self.root, &self.engine_id)
             .join("share")
             .join("qemu");
-        if bios.is_dir() {
-            // extra_args is shell-split: quote the path because the portable
-            // folder may contain spaces (e.g. "C:\Users\me\Documents\reims studio").
-            let arg = format!("-L \"{}\"", bios.to_string_lossy().replace('\\', "/"));
+        // One `set --extra-args` carries both: the `-L` firmware share
+        // (when the bundle has one) and this launcher's owned network
+        // fragments for bridge/off modes, merged idempotently so a
+        // re-registration never stacks or strands socket paths.
+        // extra_args is shell-split: paths are quoted because the
+        // portable folder may contain spaces (e.g. "C:\Users\me\Documents\reims studio").
+        let share_arg = if bios.is_dir() {
+            format!("-L \"{}\"", bios.to_string_lossy().replace('\\', "/"))
+        } else {
+            String::new()
+        };
+        let extra_args = merge_owned_fragments(
+            &share_arg,
+            config,
+            &network_socket_paths(&self.root, &config.name),
+        );
+        if !extra_args.is_empty() {
             let mut set = self.command();
-            set.args(["set", &config.name, "--extra-args", &arg]);
+            set.args(["set", &config.name, "--extra-args", &extra_args]);
             let result = set
                 .output()
                 .map_err(|error| AppError::Ctl(format!("cannot set QEMU data dir: {error}")))?;
@@ -971,6 +1217,41 @@ impl CtlClient {
             if !result.status.success() {
                 return Err(AppError::Ctl(format!(
                     "reims-ctl set failed: {}",
+                    stderr(&result)
+                )));
+            }
+        }
+        // A non-default disk cache on a tool whose `create` has no
+        // `--disk-cache` rides a post-register `set` instead (the plan
+        // already refused a tool offering neither spelling).
+        if let Some(args) = disk_cache_set_args(config, flags.disk_cache_supported) {
+            let mut set = self.command();
+            set.args(&args);
+            let result = set
+                .output()
+                .map_err(|error| AppError::Ctl(format!("cannot set disk cache: {error}")))?;
+            if !result.status.success() {
+                return Err(AppError::Ctl(format!(
+                    "reims-ctl set failed: {}",
+                    stderr(&result)
+                )));
+            }
+        }
+        // USB passthrough devices likewise have no `create` flag: apply
+        // the configured set with `usb --add` right after registration
+        // (the plan already refused a tool that cannot take it, before
+        // anything was deleted). A tool failure here is propagated, not
+        // swallowed: the devices the user configured must not silently
+        // vanish from the boot.
+        if let Some(args) = usb_set_args(config) {
+            let mut usb = self.command();
+            usb.args(&args);
+            let result = usb
+                .output()
+                .map_err(|error| AppError::Ctl(format!("cannot set USB devices: {error}")))?;
+            if !result.status.success() {
+                return Err(AppError::Ctl(format!(
+                    "reims-ctl usb failed: {}",
                     stderr(&result)
                 )));
             }
@@ -1018,6 +1299,267 @@ impl CtlClient {
                 stderr(&output)
             )))
         }
+    }
+}
+
+/// The AF_UNIX socket paths of one VM's packetbridge endpoints: the
+/// main bridge chardev and the management relay's pair. One definition
+/// shared by registration (which stamps the paths into `extra_args`)
+/// and the start/resume lifecycle (which binds the listeners), so the
+/// two can never disagree about where QEMU should connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NetworkSockets {
+    /// Main bridge chardev socket (bridge mode only).
+    pub bridge: PathBuf,
+    /// Management relay output socket (management NIC TX).
+    pub mgmt_out: PathBuf,
+    /// Management relay input socket (frames injected to the guest).
+    pub mgmt_in: PathBuf,
+}
+
+/// The [`NetworkSockets`] of `name` under `root`: inside the VM's ctl
+/// directory where the path fits the `sun_path` limit, else in the
+/// temp runtime directory under an FNV-1a hash of the directory (the
+/// same fallback shape the QMP socket uses). Deterministic, so a
+/// registration written at create time names the sockets the next
+/// start binds.
+pub(crate) fn network_socket_paths(root: &Path, name: &str) -> NetworkSockets {
+    // The shared AF_UNIX path bound (QMP sockets use the same one):
+    // a path the app layer produces must fit what the bridge accepts.
+    const SOCKET_PATH_MAX: usize = reims_core::units::MAX_UNIX_SOCKET_PATH;
+
+    fn socket_in(dir: &Path, file: &str, tag: &str, max: usize) -> PathBuf {
+        let candidate = dir.join(file);
+        if candidate.as_os_str().len() <= max {
+            return candidate;
+        }
+        let seed = format!("{}:{tag}", dir.to_string_lossy());
+        std::env::temp_dir()
+            .join("reims-packetbridge")
+            .join(format!(
+                "{:016x}.sock",
+                reims_core::units::fnv1a(seed.as_bytes())
+            ))
+    }
+
+    let dir = ctl_vm_dir(root, name);
+    NetworkSockets {
+        bridge: socket_in(&dir, "bridge.sock", "bridge", SOCKET_PATH_MAX),
+        mgmt_out: socket_in(&dir, "mgmt-out.sock", "mgmt-out", SOCKET_PATH_MAX),
+        mgmt_in: socket_in(&dir, "mgmt-in.sock", "mgmt-in", SOCKET_PATH_MAX),
+    }
+}
+
+/// The QEMU fragments this launcher *owns* for `config`'s network mode,
+/// as one `extra_args` string: bridge mode's main netdev (a `stream`
+/// netdev on the packetbridge chardev, or a kernel `tap` netdev on
+/// Linux), plus (bridge and off) the management pair
+/// — a `user` netdev (`ipv6=off`) whose TX the relay strips DHCP routes
+/// from and whose injected frames come back through the second
+/// `filter-redirector`. NAT owns nothing (empty string): its `user`
+/// netdev and forwards are the tool's own registration.
+///
+/// The ids are the ownership markers [`strip_owned_fragments`] and the
+/// stale check recognize (`reimsbridge0*`, `reimstools-*`); QEMU
+/// chardevs connect as clients because the packetbridge binds the
+/// listeners before the VM starts.
+pub(crate) fn owned_network_fragments(config: &VmConfig, sockets: &NetworkSockets) -> String {
+    // On Linux the main NIC is a kernel TAP device on the host bridge
+    // (no packetbridge chardev exists on that path); everywhere else
+    // it is the packetbridge `stream` netdev. Pure dispatch here so
+    // both shapes are testable on every host.
+    #[cfg(target_os = "linux")]
+    let tap_ifname = Some(reims_packetbridge::tap_ifname_for(&config.name));
+    #[cfg(not(target_os = "linux"))]
+    let tap_ifname: Option<String> = None;
+    owned_network_fragments_with_tap(config, sockets, tap_ifname.as_deref())
+}
+
+/// [`owned_network_fragments`] with the bridge main-NIC shape chosen
+/// by the caller: `Some(tap)` renders the Linux kernel-TAP netdev,
+/// `None` the packetbridge `stream` chardev. The netdev id is
+/// `reimsbridge0` either way, so [`strip_owned_fragments`] and the
+/// stale check recognize both shapes as owned.
+fn owned_network_fragments_with_tap(
+    config: &VmConfig,
+    sockets: &NetworkSockets,
+    tap_ifname: Option<&str>,
+) -> String {
+    let network = effective_network_config(config);
+    if matches!(network.mode, NetworkMode::Nat) {
+        return String::new();
+    }
+    let slash = |path: &Path| path.to_string_lossy().replace('\\', "/");
+    let mut tokens: Vec<String> = Vec::new();
+    if matches!(network.mode, NetworkMode::Bridge) {
+        match tap_ifname {
+            Some(tap) => {
+                tokens.push(String::from("-netdev"));
+                tokens.push(format!(
+                    "tap,ifname={tap},script=no,downscript=no,id=reimsbridge0"
+                ));
+            }
+            None => {
+                tokens.push(String::from("-chardev"));
+                tokens.push(format!(
+                    "socket,id=reimsbridge0-chardev,path={}",
+                    slash(&sockets.bridge)
+                ));
+                tokens.push(String::from("-netdev"));
+                tokens.push(String::from(
+                    "stream,id=reimsbridge0,chardev=reimsbridge0-chardev",
+                ));
+            }
+        }
+        tokens.push(String::from("-device"));
+        tokens.push(format!(
+            "virtio-net-pci,addr=0x4,netdev=reimsbridge0,ctrl_vq=off,mac={},romfile=",
+            config.mac
+        ));
+    }
+    // The management MAC is generated and persisted at the first
+    // bridge/off start, before registration; a config reaching here
+    // without one renders the device mac-less (QEMU picks a random
+    // locally administered address) rather than failing registration.
+    let mgmt_device = match &network.mgmt_mac {
+        Some(mac) => format!("virtio-net-pci,netdev=reimstools-net,mac={mac},romfile="),
+        None => String::from("virtio-net-pci,netdev=reimstools-net,romfile="),
+    };
+    tokens.push(String::from("-chardev"));
+    tokens.push(format!(
+        "socket,id=reimstools-out-chardev,path={}",
+        slash(&sockets.mgmt_out)
+    ));
+    tokens.push(String::from("-chardev"));
+    tokens.push(format!(
+        "socket,id=reimstools-in-chardev,path={}",
+        slash(&sockets.mgmt_in)
+    ));
+    tokens.push(String::from("-netdev"));
+    tokens.push(String::from("user,id=reimstools-net,ipv6=off"));
+    tokens.push(String::from("-device"));
+    tokens.push(mgmt_device);
+    tokens.push(String::from("-object"));
+    tokens.push(String::from(
+        "filter-redirector,id=reimstools-filter-tx,netdev=reimstools-net,\
+         chardev=reimstools-out-chardev,queue=tx",
+    ));
+    tokens.push(String::from("-object"));
+    tokens.push(String::from(
+        "filter-redirector,id=reimstools-filter-rx,netdev=reimstools-net,\
+         chardev=reimstools-in-chardev,queue=rx",
+    ));
+    join_shell_tokens(&tokens)
+}
+
+/// Splits an `extra_args` string the way `reims-ctl`'s shell-split does
+/// for the spellings this launcher writes: whitespace separates, double
+/// quotes group (and are dropped). Backslashes are literal — owned
+/// paths are written with forward slashes before they reach here.
+fn shell_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut token_open = false;
+    for ch in text.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                token_open = true;
+            }
+            ch if ch.is_whitespace() && !in_quotes => {
+                if token_open {
+                    tokens.push(std::mem::take(&mut current));
+                    token_open = false;
+                }
+            }
+            other => {
+                current.push(other);
+                token_open = true;
+            }
+        }
+    }
+    if token_open {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Joins shell tokens back into one `extra_args` string, quoting any
+/// token that carries whitespace (a portable-root path with spaces).
+fn join_shell_tokens(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|token| {
+            if token.contains(char::is_whitespace) {
+                format!("\"{}\"", token.replace('"', "\\\""))
+            } else {
+                token.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether the `(flag, value)` token pair is one of this launcher's
+/// owned network fragments.
+fn owned_pair(flag: &str, value: &str) -> bool {
+    match flag {
+        "-chardev" | "-netdev" => {
+            value.contains("id=reimsbridge0") || value.contains("id=reimstools-")
+        }
+        "-device" => value.contains("netdev=reimsbridge0") || value.contains("netdev=reimstools-"),
+        "-object" => value.contains("id=reimstools-"),
+        _ => value.contains("reimsbridge0") || value.contains("reimstools-"),
+    }
+}
+
+/// `existing` with every owned fragment removed: the idempotence half
+/// of [`merge_owned_fragments`], so re-registering (or re-applying)
+/// never stacks a second copy or keeps a stale socket path.
+pub(crate) fn strip_owned_fragments(existing: &str) -> String {
+    let tokens = shell_tokens(existing);
+    let mut kept: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        let next = tokens.get(index + 1);
+        if let Some(value) = next
+            && owned_pair(token, value)
+        {
+            index += 2;
+            continue;
+        }
+        if (token.contains("reimsbridge0") || token.contains("reimstools-"))
+            && !matches!(
+                token.as_str(),
+                "-chardev" | "-netdev" | "-device" | "-object"
+            )
+        {
+            index += 1;
+            continue;
+        }
+        kept.push(token.clone());
+        index += 1;
+    }
+    join_shell_tokens(&kept)
+}
+
+/// `existing` (usually the `-L` firmware arg) with the owned fragments
+/// for `config` merged in: owned fragments are stripped first, then
+/// the current ones appended, so merging twice yields the same string
+/// as merging once. Pure; `register` is the caller.
+pub(crate) fn merge_owned_fragments(
+    existing: &str,
+    config: &VmConfig,
+    sockets: &NetworkSockets,
+) -> String {
+    let stripped = strip_owned_fragments(existing);
+    let owned = owned_network_fragments(config, sockets);
+    match (stripped.is_empty(), owned.is_empty()) {
+        (true, _) => owned,
+        (_, true) => stripped,
+        (false, false) => format!("{stripped} {owned}"),
     }
 }
 
@@ -1102,7 +1644,7 @@ fn ctl_network_mac(text: &str) -> Option<String> {
 /// Whether a forward's host port can be bound on this host right now, as QEMU
 /// would bind it at the next start. A port already in use is refused here,
 /// while the refusal can still say which forward and what to change.
-fn check_forward_port_free(forward: &GuestForward) -> AppResult<()> {
+pub(crate) fn check_forward_port_free(forward: &GuestForward) -> AppResult<()> {
     let host: IpAddr = match forward.bind {
         ForwardBind::Loopback => IpAddr::from([127, 0, 0, 1]),
         ForwardBind::All => IpAddr::from([0, 0, 0, 0]),
@@ -1138,1662 +1680,4 @@ pub(crate) fn prepare_ctl_command(command: &mut Command, root: &Path, engine_id:
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::CtlClient;
-    use crate::CtlReplyKind;
-    use crate::actions::ctl::ctl_registration_stale;
-    use crate::actions::ctl::ctl_vm_dir;
-    use crate::error::AppError;
-    use reims_core::prelude::{DiskBus, GraphicsMode, GuestForward, VmConfig};
-    use reims_engine_mgr::Tool;
-    use reims_engine_mgr::tool;
-    use std::path::Path;
-    use std::process::Command;
-
-    fn args_of(command: &Command) -> Vec<String> {
-        command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect()
-    }
-
-    fn create_command_args(
-        graphics: GraphicsMode,
-        graphics_supported: bool,
-    ) -> Result<Vec<String>, AppError> {
-        let client = CtlClient::at(Path::new("C:/ReimsStudio"), "win64-master-test");
-        let mut config = VmConfig::new("vm1");
-        config.graphics = graphics;
-        client
-            .create_command(
-                &config,
-                &config.mac,
-                false,
-                "",
-                super::CreateFlagSupport {
-                    graphics_supported,
-                    forwards_supported: true,
-                    shape_supported: true,
-                    displays_supported: true,
-                    disk_controller_supported: true,
-                },
-            )
-            .map(|command| args_of(&command))
-    }
-
-    /// The values passed immediately after each `--graphics`, in order.
-    fn graphics_values(args: &[String]) -> Vec<&str> {
-        args.windows(2)
-            .filter(|pair| pair[0].as_str() == "--graphics")
-            .map(|pair| pair[1].as_str())
-            .collect()
-    }
-
-    fn plan_argv(
-        config: &VmConfig,
-        mac: &str,
-        offline: bool,
-        gpu_select: &str,
-        graphics_supported: bool,
-        forwards_supported: bool,
-    ) -> Result<Vec<String>, AppError> {
-        plan_argv_at(
-            Path::new("C:/ReimsStudio"),
-            config,
-            mac,
-            offline,
-            gpu_select,
-            super::CreateFlagSupport {
-                graphics_supported,
-                forwards_supported,
-                shape_supported: false,
-                displays_supported: true,
-                disk_controller_supported: true,
-            },
-        )
-    }
-
-    /// [`plan_argv`] at an explicit root and flag support; renders the
-    /// plan's `OsString` argv lossily for exact comparisons.
-    fn plan_argv_at(
-        root: &Path,
-        config: &VmConfig,
-        mac: &str,
-        offline: bool,
-        gpu_select: &str,
-        flags: super::CreateFlagSupport,
-    ) -> Result<Vec<String>, AppError> {
-        super::plan_registration(root, config, mac, offline, gpu_select, flags).map(|plan| {
-            plan.argv
-                .iter()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect()
-        })
-    }
-
-    /// [`super::ctl_registration_stale`] over the fixed `vm1` fixtures
-    /// with the planner defaults for the sizing/device facts (their keys
-    /// are absent from the historical fixtures, which never stale).
-    fn stale(
-        root: &Path,
-        engine: &str,
-        installer_attached: bool,
-        forwards: &[GuestForward],
-        graphics: GraphicsMode,
-        expected_resolution: &str,
-        expected_displays: u32,
-    ) -> bool {
-        ctl_registration_stale(
-            root,
-            "vm1",
-            engine,
-            &super::RegistrationExpectation {
-                installer_attached,
-                forwards,
-                graphics,
-                expected_resolution,
-                expected_displays,
-                vcpus: 4,
-                ram_mib: 8192,
-                audio: true,
-                gpu_select: "",
-                disk_controller: DiskBus::Nvme,
-            },
-        )
-    }
-
-    /// A config whose every argv-bound field is pinned here, so the exact
-    /// expected argv below does not silently follow a default elsewhere.
-    fn planner_config(graphics: GraphicsMode) -> VmConfig {
-        let mut config = VmConfig::new("vm1");
-        config.graphics = graphics;
-        config.ram_mib = 8192;
-        config.vcpus = 4;
-        config.resolution.width = 1920;
-        config.resolution.height = 1080;
-        config.mac = String::from("52:54:00:11:22:33");
-        config.installer_attached = true;
-        config
-    }
-
-    /// The exact `create` argv expected for [`planner_config`] (online,
-    /// installer attached, the pinned MAC), in the order `create_command`
-    /// has always produced it: head flags and paths first, then
-    /// `--graphics`, then `--displays` (above one display only), then
-    /// each `--forward`, then `--gpu`, then `--installer` last. Tests
-    /// pass the literal flag values they pin.
-    fn expected_create_argv(
-        graphics: Option<&str>,
-        forward_values: &[&str],
-        gpu: Option<&str>,
-    ) -> Vec<String> {
-        expected_create_argv_with_displays(graphics, forward_values, gpu, None)
-    }
-
-    /// [`expected_create_argv`] with an explicit `--displays` expectation
-    /// (Some above one display, mirroring the planner's emission).
-    fn expected_create_argv_with_displays(
-        graphics: Option<&str>,
-        forward_values: &[&str],
-        gpu: Option<&str>,
-        displays: Option<u32>,
-    ) -> Vec<String> {
-        let root = Path::new("C:/ReimsStudio");
-        let vm_dir = root.join("vms").join("vm1");
-        let mut expected = vec![
-            String::from("create"),
-            String::from("vm1"),
-            String::from("--dir"),
-            ctl_vm_dir(root, "vm1").to_string_lossy().into_owned(),
-            String::from("--disk"),
-            vm_dir.join("disk.qcow2").to_string_lossy().into_owned(),
-            String::from("--disk-mode"),
-            String::from("in-place"),
-            String::from("--opencore"),
-            vm_dir.join("OpenCore.qcow2").to_string_lossy().into_owned(),
-            String::from("--cpus"),
-            String::from("4"),
-            String::from("--memory"),
-            String::from("8192M"),
-            String::from("--resolution"),
-            String::from("1920x1080"),
-            String::from("--audio"),
-            String::from("true"),
-            String::from("--network"),
-            String::from("true"),
-            String::from("--mac"),
-            String::from("52:54:00:11:22:33"),
-        ];
-        if let Some(graphics) = graphics {
-            expected.push(String::from("--graphics"));
-            expected.push(graphics.to_owned());
-        }
-        if let Some(displays) = displays {
-            expected.push(String::from("--displays"));
-            expected.push(displays.to_string());
-        }
-        for value in forward_values {
-            expected.push(String::from("--forward"));
-            expected.push((*value).to_owned());
-        }
-        if let Some(gpu) = gpu {
-            expected.push(String::from("--gpu"));
-            expected.push(gpu.to_owned());
-        }
-        expected.push(String::from("--installer"));
-        expected.push(vm_dir.join("installer.img").to_string_lossy().into_owned());
-        expected
-    }
-
-    fn env_of(command: &Command) -> Vec<(String, String)> {
-        command
-            .get_envs()
-            .filter_map(|(key, value)| {
-                Some((
-                    key.to_str()?.to_owned(),
-                    value?.to_string_lossy().into_owned(),
-                ))
-            })
-            .collect()
-    }
-
-    /// Windows paths are case-insensitive, Linux paths are not: a
-    /// registration with the wrong case is fresh only on Windows, while
-    /// separator differences are normalized on both hosts.
-    #[test]
-    fn registration_paths_follow_the_host_case_rules() {
-        use super::registration::paths_match;
-
-        let registered = r"disk = 'C:\Users\Alice\ReimsStudio\vms\vm1\disk.qcow2'";
-        let actual = "C:/Users/Alice/ReimsStudio/vms/vm1/disk.qcow2";
-        // Backslash/slash differences never matter.
-        assert!(paths_match(registered, actual, false));
-        assert!(paths_match(registered, actual, true));
-        // A case-only difference is the same path on Windows...
-        assert!(paths_match(registered, &actual.to_lowercase(), true));
-        // ...but a different path on Linux.
-        assert!(!paths_match(registered, &actual.to_lowercase(), false));
-        // And a genuinely different path matches nowhere.
-        assert!(!paths_match(registered, "C:/Other/vm1/disk.qcow2", true));
-        assert!(!paths_match(registered, "C:/Other/vm1/disk.qcow2", false));
-    }
-
-    #[test]
-    fn registration_is_stale_after_a_portable_move_or_engine_switch() {
-        let root = std::env::temp_dir().join(format!("reims-ctl-stale-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let engine = "win64-master-test";
-        assert!(
-            stale(
-                &root,
-                engine,
-                false,
-                &[],
-                GraphicsMode::Reims,
-                "1920x1080",
-                1
-            ),
-            "missing registration is stale"
-        );
-
-        let dir = ctl_vm_dir(&root, "vm1");
-        std::fs::create_dir_all(&dir).expect("ctl vm dir");
-        let disk = root.join("vms").join("vm1").join("disk.qcow2");
-        std::fs::write(
-            dir.join("vm.toml"),
-            format!(
-                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\nresolution = \"1920x1080\"\n",
-                disk.display().to_string().replace('\\', "/"),
-                root.join("engines")
-                    .join(engine)
-                    .join("share/qemu")
-                    .display()
-                    .to_string()
-                    .replace('\\', "/")
-            ),
-        )
-        .expect("vm.toml");
-        assert!(
-            !stale(
-                &root,
-                engine,
-                false,
-                &[],
-                GraphicsMode::Reims,
-                "1920x1080",
-                1
-            ),
-            "matching registration is fresh"
-        );
-        assert!(
-            stale(
-                &root,
-                engine,
-                true,
-                &[],
-                GraphicsMode::Reims,
-                "1920x1080",
-                1
-            ),
-            "an attached installer missing from the registration is stale"
-        );
-        assert!(
-            stale(
-                &root,
-                "win64-other-engine",
-                false,
-                &[],
-                GraphicsMode::Reims,
-                "1920x1080",
-                1
-            ),
-            "an engine switch makes the registration stale"
-        );
-
-        let share = root.join("engines").join(engine).join("share").join("qemu");
-        std::fs::create_dir_all(&share).expect("share dir");
-        std::fs::write(
-            dir.join("vm.toml"),
-            format!(
-                "disk = '{}'\nresolution = \"1920x1080\"\n",
-                disk.display().to_string().replace('\\', "/")
-            ),
-        )
-        .expect("vm.toml without share");
-        assert!(
-            stale(
-                &root,
-                engine,
-                false,
-                &[],
-                GraphicsMode::Reims,
-                "1920x1080",
-                1
-            ),
-            "a registration that lost its -L share path is stale"
-        );
-
-        // A registration holding the configured forwards is fresh for them and
-        // stale for any other set, including none.
-        std::fs::write(
-            dir.join("vm.toml"),
-            format!(
-                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\nresolution = \"1920x1080\"\n[network]\n\
-                 mac = \"52:54:00:aa:bb:cc\"\n[[network.forwards]]\n\
-                 protocol = \"tcp\"\nbind = \"all\"\nhost_port = 1445\nguest_port = 445\n",
-                disk.display().to_string().replace('\\', "/"),
-                root.join("engines")
-                    .join(engine)
-                    .join("share/qemu")
-                    .display()
-                    .to_string()
-                    .replace('\\', "/")
-            ),
-        )
-        .expect("vm.toml with a forward");
-        let _ = std::fs::remove_dir_all(&share);
-        assert!(
-            !stale(
-                &root,
-                engine,
-                false,
-                &[GuestForward::smb_lan()],
-                GraphicsMode::Reims,
-                "1920x1080",
-                1
-            ),
-            "a registration holding the configured forward is fresh"
-        );
-        assert!(
-            stale(
-                &root,
-                engine,
-                false,
-                &[],
-                GraphicsMode::Reims,
-                "1920x1080",
-                1
-            ),
-            "a registration holding a forward the VM no longer asks for is stale"
-        );
-        assert!(
-            stale(
-                &root,
-                engine,
-                false,
-                &[GuestForward::ssh_loopback()],
-                GraphicsMode::Reims,
-                "1920x1080",
-                1
-            ),
-            "a registration holding a different forward is stale"
-        );
-
-        // The same registration judged against a new expected resolution
-        // (aspect lock toggled on): the registered plain size no longer
-        // matches the shape the next start must register.
-        assert!(
-            stale(
-                &root,
-                engine,
-                false,
-                &[GuestForward::smb_lan()],
-                GraphicsMode::Reims,
-                "16:9",
-                1
-            ),
-            "a shape expected against a registered size is stale"
-        );
-
-        // The display count baked into the registration: judged against
-        // the configured count, a `[display] count = 1` registration is
-        // stale for three displays and fresh for one, and a registration
-        // with no count line at all (pre-multi-display) reads as one.
-        std::fs::write(
-            dir.join("vm.toml"),
-            format!(
-                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\nresolution = \"1920x1080\"\n\
-                 [display]\ncount = 1\n",
-                disk.display().to_string().replace('\\', "/"),
-                root.join("engines")
-                    .join(engine)
-                    .join("share/qemu")
-                    .display()
-                    .to_string()
-                    .replace('\\', "/")
-            ),
-        )
-        .expect("vm.toml with one display");
-        assert!(
-            !stale(
-                &root,
-                engine,
-                false,
-                &[],
-                GraphicsMode::Reims,
-                "1920x1080",
-                1
-            ),
-            "a one-display registration is fresh for one display"
-        );
-        assert!(
-            stale(
-                &root,
-                engine,
-                false,
-                &[],
-                GraphicsMode::Reims,
-                "1920x1080",
-                3
-            ),
-            "a one-display registration is stale for three displays"
-        );
-        std::fs::write(
-            dir.join("vm.toml"),
-            format!(
-                "disk = '{}'\nextra_args = [\"-L\", \"{}\"]\nresolution = \"1920x1080\"\n\
-                 [display]\n",
-                disk.display().to_string().replace('\\', "/"),
-                root.join("engines")
-                    .join(engine)
-                    .join("share/qemu")
-                    .display()
-                    .to_string()
-                    .replace('\\', "/")
-            ),
-        )
-        .expect("vm.toml without a count line");
-        assert!(
-            stale(
-                &root,
-                engine,
-                false,
-                &[],
-                GraphicsMode::Reims,
-                "1920x1080",
-                2
-            ),
-            "a registration with no count line reads as one display"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn the_binary_is_the_bundled_reims_ctl() {
-        let root = Path::new("C:/ReimsStudio");
-        let client = CtlClient::at(root, "win64-master-test");
-        assert_eq!(
-            client.bin(),
-            tool(root, "win64-master-test", Tool::ReimsCtl)
-        );
-    }
-
-    #[test]
-    fn every_command_carries_the_portable_environment() {
-        let root = Path::new("C:/ReimsStudio");
-        let client = CtlClient::at(root, "win64-master-test");
-        let command = client.command();
-        let env = env_of(&command);
-        let has = |key: &str, value: &Path| {
-            env.iter()
-                .any(|(name, actual)| name == key && Path::new(actual) == value)
-        };
-        assert!(has("HOME", root), "{env:?}");
-        assert!(has("XDG_CACHE_HOME", &root.join("cache")), "{env:?}");
-        assert!(has("XDG_DATA_HOME", &root.join("reims-ctl")), "{env:?}");
-        assert!(
-            has(
-                "REIMS_CTL_UTIL",
-                &tool(root, "win64-master-test", Tool::ReimsUtil)
-            ),
-            "{env:?}"
-        );
-        assert!(
-            has(
-                "REIMS_CTL_QEMU",
-                &tool(root, "win64-master-test", Tool::Qemu)
-            ),
-            "{env:?}"
-        );
-        assert_eq!(command.get_current_dir(), Some(root));
-    }
-
-    #[test]
-    fn arm64_creation_uses_its_own_data_directory() {
-        let root = Path::new("C:/ReimsStudio");
-        let client = CtlClient::at(root, "linux64-master-test");
-        let util = root.join("engines/linux64-master-test/bin/reims-util");
-        let command = client.arm_command("macos-tahoe-arm64", &util, root);
-        let env = env_of(&command);
-        assert!(
-            env.iter().any(|(key, value)| {
-                key == "XDG_DATA_HOME" && Path::new(value) == root.join("reims-ctl-data")
-            }),
-            "{env:?}"
-        );
-        assert!(
-            env.iter()
-                .any(|(key, value)| { key == "REIMS_CTL_UTIL" && Path::new(value) == util }),
-            "{env:?}"
-        );
-        let args: Vec<_> = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            args,
-            ["create", "macos-tahoe-arm64", "--ipsw", "latest", "--start"]
-        );
-    }
-
-    #[test]
-    fn hashed_socket_name_is_the_fnv1a_hex_of_the_bytes() {
-        assert_eq!(
-            super::hashed_socket_name(b"macos-tahoe"),
-            "bb01bf05fea94c16.qmp"
-        );
-        assert_eq!(super::hashed_socket_name(b""), "cbf29ce484222325.qmp");
-    }
-
-    #[test]
-    fn qmp_socket_prefers_the_made_path_and_falls_back_to_the_old_one() {
-        use super::{OWN_QMP_SOCKET, qmp_socket_for_dir, qmp_socket_made};
-        let dir = std::env::temp_dir().join(format!(
-            "reims-studio-qmp-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |span| span.as_nanos())
-        ));
-        std::fs::create_dir_all(&dir).expect("vm dir");
-        let made = qmp_socket_made(&dir, "macos-tahoe");
-        let earlier = dir.join(OWN_QMP_SOCKET);
-        // Neither present: the made path wins.
-        assert_eq!(qmp_socket_for_dir(&dir, "macos-tahoe"), made);
-        // Only the older in-directory socket present: it wins, so a VM an
-        // older reims-ctl started is still reached.
-        std::fs::write(&earlier, b"").expect("earlier socket file");
-        if made != earlier {
-            assert_eq!(qmp_socket_for_dir(&dir, "macos-tahoe"), earlier);
-            // Both present: the made path wins again.
-            if let Some(parent) = made.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            std::fs::write(&made, b"").expect("made socket file");
-            assert_eq!(qmp_socket_for_dir(&dir, "macos-tahoe"), made);
-            let _ = std::fs::remove_file(&made);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn qmp_socket_made_on_windows_is_outside_the_vm_dir() {
-        use super::qmp_socket_made;
-        let dir = std::env::temp_dir().join("reims-studio-qmp-win-test");
-        let made = qmp_socket_made(&dir, "macos-tahoe");
-        assert!(
-            made.starts_with(std::env::temp_dir().join("reims-ctl")),
-            "{made:?}"
-        );
-        let name = made.file_name().expect("socket name").to_string_lossy();
-        assert_eq!(name.len(), "0123456789abcdef.qmp".len(), "{name}");
-        assert!(name.ends_with(".qmp"), "{name}");
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn runtime_dir_honors_xdg_then_falls_back_to_tmpdir() {
-        use super::qmp_runtime_dir_in;
-        use std::ffi::OsStr;
-        use std::path::PathBuf;
-
-        assert_eq!(
-            qmp_runtime_dir_in(
-                Some(OsStr::new("/run/user/1000")),
-                Some(OsStr::new("/tmp")),
-                1000
-            ),
-            PathBuf::from("/run/user/1000/reims-ctl")
-        );
-        // A relative XDG value is ignored, like an unset variable.
-        assert_eq!(
-            qmp_runtime_dir_in(
-                Some(OsStr::new("relative")),
-                Some(OsStr::new("/var/tmp")),
-                7
-            ),
-            PathBuf::from("/var/tmp/reims-ctl-7")
-        );
-        // No TMPDIR: the /tmp default, keyed by uid.
-        assert_eq!(
-            qmp_runtime_dir_in(None, None, 42),
-            PathBuf::from("/tmp/reims-ctl-42")
-        );
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn user_id_parses_the_loginuid_and_defaults_to_zero() {
-        use super::parse_user_id;
-        assert_eq!(parse_user_id(Some("1000\n")), 1000);
-        assert_eq!(parse_user_id(Some(" 0 ")), 0);
-        assert_eq!(parse_user_id(Some("not a uid")), 0);
-        assert_eq!(parse_user_id(None), 0);
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn long_vm_dirs_use_named_then_hashed_runtime_sockets() {
-        use super::hashed_socket_name;
-        use super::qmp_socket_made_at;
-        use std::path::{Path, PathBuf};
-
-        let runtime = Path::new("/run/user/1000/reims-ctl");
-        let short_runtime = Path::new("/tmp/reims-ctl-1000");
-        // A VM dir long enough that dir/qmp.sock no longer fits.
-        let long_dir = PathBuf::from(format!("/tmp/{}", "v".repeat(100)));
-        assert_eq!(
-            qmp_socket_made_at(&long_dir, "macos-tahoe", runtime, short_runtime),
-            runtime.join("macos-tahoe.qmp"),
-            "the named socket fits the runtime dir"
-        );
-
-        // A runtime dir where the named socket does not fit but the
-        // 16-hex-digit hash does.
-        let tight = PathBuf::from(format!("/run/user/1000/{}", "r".repeat(65)));
-        assert_eq!(tight.as_os_str().len(), 80, "test pins the path length");
-        let name = "n".repeat(60);
-        assert_eq!(
-            qmp_socket_made_at(&long_dir, &name, &tight, short_runtime),
-            tight.join(hashed_socket_name(name.as_bytes())),
-            "the hashed socket fits the runtime dir"
-        );
-
-        // Both too long: the short /tmp runtime dir is the last resort.
-        let too_long = PathBuf::from(format!("/run/user/1000/{}", "r".repeat(90)));
-        assert_eq!(
-            qmp_socket_made_at(&long_dir, &name, &too_long, short_runtime),
-            short_runtime.join(hashed_socket_name(name.as_bytes()))
-        );
-
-        // A short VM dir keeps the socket inside the VM directory.
-        let short_dir = Path::new("/tmp/vm");
-        assert_eq!(
-            qmp_socket_made_at(short_dir, "macos-tahoe", runtime, short_runtime),
-            short_dir.join(super::OWN_QMP_SOCKET)
-        );
-    }
-
-    #[test]
-    fn reply_labels_match_the_previous_status_lines() {
-        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
-        assert_eq!(CtlReplyKind::Stop.success_label(&tr), "VM stopped");
-        assert_eq!(CtlReplyKind::Stop.label(&tr), "VM stop");
-        assert_eq!(CtlReplyKind::Status.label(&tr), "VM status");
-        assert_eq!(CtlReplyKind::ArmCreate.label(&tr), "arm64 VM");
-    }
-
-    #[test]
-    fn flag_support_maps_help_text_to_named_fields() {
-        use super::{CreateFlagSupport, flag_support};
-        // Named fields: each single-flag case pins its own field, so
-        // neither bit can silently take the other's place.
-        // A stub-tool registration test (asserting the Safe-Mode refusal
-        // never invokes `delete`) is not feasible cheaply: the tool path
-        // is derived by `engine_mgr::tool` from root+engine id rather
-        // than injected, and on Windows a script cannot stand at the
-        // `reims-ctl.exe` path `Command::new` requires. The refusal
-        // itself (before anything runs or is unregistered) is pinned by
-        // `create_command_refuses_safe_mode_when_the_tool_lacks_the_graphics_flag`.
-        // The planner's two refusals and their precedence (graphics before
-        // forwards) are pinned by
-        // `plan_registration_refuses_safe_mode_graphics_before_forwards_when_both_flags_are_missing`
-        // and `plan_registration_refuses_forwards_when_the_tool_lacks_the_forward_flag`;
-        // `register` obtains its plan before any deletion step (see the
-        // load-bearing ordering comment at that call site).
-        assert_eq!(
-            flag_support("usage: create [--graphics <mode>] [--forward <rule>]"),
-            CreateFlagSupport {
-                graphics_supported: true,
-                forwards_supported: true,
-                shape_supported: false,
-                displays_supported: false,
-                disk_controller_supported: false,
-            }
-        );
-        assert_eq!(
-            flag_support("usage: create [--graphics <mode>]"),
-            CreateFlagSupport {
-                graphics_supported: true,
-                forwards_supported: false,
-                shape_supported: false,
-                displays_supported: false,
-                disk_controller_supported: false,
-            }
-        );
-        assert_eq!(
-            flag_support("usage: create [--forward <rule>]"),
-            CreateFlagSupport {
-                graphics_supported: false,
-                forwards_supported: true,
-                shape_supported: false,
-                displays_supported: false,
-                disk_controller_supported: false,
-            }
-        );
-        assert_eq!(
-            flag_support("usage: create"),
-            CreateFlagSupport {
-                graphics_supported: false,
-                forwards_supported: false,
-                shape_supported: false,
-                displays_supported: false,
-                disk_controller_supported: false,
-            }
-        );
-        assert_eq!(
-            flag_support(""),
-            CreateFlagSupport {
-                graphics_supported: false,
-                forwards_supported: false,
-                shape_supported: false,
-                displays_supported: false,
-                disk_controller_supported: false,
-            }
-        );
-        // The shape grammar is probed by its `WIDTH:HEIGHT` spelling in
-        // the resolution help, like the flags by their names.
-        assert_eq!(
-            flag_support("usage: create [--resolution WIDTH:HEIGHT]"),
-            CreateFlagSupport {
-                graphics_supported: false,
-                forwards_supported: false,
-                shape_supported: true,
-                displays_supported: false,
-                disk_controller_supported: false,
-            }
-        );
-        // The display count is probed by its `--displays` flag name.
-        assert_eq!(
-            flag_support("usage: create [--displays <N>]"),
-            CreateFlagSupport {
-                graphics_supported: false,
-                forwards_supported: false,
-                shape_supported: false,
-                displays_supported: true,
-                disk_controller_supported: false,
-            }
-        );
-        // The disk controller is probed by its `--disk-controller` flag
-        // name (in practice read from `set --help`, where the flag lives).
-        assert_eq!(
-            flag_support("usage: set [--disk-controller <CONTROLLER>]"),
-            CreateFlagSupport {
-                graphics_supported: false,
-                forwards_supported: false,
-                shape_supported: false,
-                displays_supported: false,
-                disk_controller_supported: true,
-            }
-        );
-    }
-
-    #[test]
-    fn graphics_flag_is_passed_only_when_the_tool_supports_it() {
-        use super::graphics_flag_value;
-        assert_eq!(
-            graphics_flag_value(GraphicsMode::SvgaSafe, true),
-            Some("vmware-svga")
-        );
-        assert_eq!(
-            graphics_flag_value(GraphicsMode::Reims, true),
-            Some("reims-vgpu")
-        );
-        assert_eq!(graphics_flag_value(GraphicsMode::SvgaSafe, false), None);
-        assert_eq!(graphics_flag_value(GraphicsMode::Lavapipe, true), None);
-        assert_eq!(graphics_flag_value(GraphicsMode::Lavapipe, false), None);
-    }
-
-    #[test]
-    fn create_command_passes_the_graphics_flag_when_the_tool_supports_it() {
-        // Regression 070: registration must actually pass `--graphics` in
-        // the create argv, not only compute the right helper value.
-        let safe_mode = create_command_args(GraphicsMode::SvgaSafe, true)
-            .expect("supported Safe Mode builds a command");
-        assert_eq!(safe_mode[0], "create");
-        assert_eq!(safe_mode[1], "vm1");
-        assert_eq!(graphics_values(&safe_mode), ["vmware-svga"]);
-
-        let accelerated = create_command_args(GraphicsMode::Reims, true)
-            .expect("supported accelerated mode builds a command");
-        assert_eq!(graphics_values(&accelerated), ["reims-vgpu"]);
-    }
-
-    #[test]
-    fn create_command_refuses_safe_mode_when_the_tool_lacks_the_graphics_flag() {
-        // Building the command is where register() refuses, before any
-        // command runs or anything is unregistered: no command is built.
-        let error = create_command_args(GraphicsMode::SvgaSafe, false)
-            .expect_err("Safe Mode on a tool without --graphics must be refused");
-        assert!(
-            matches!(&error, AppError::Ctl(text) if text.contains("has no --graphics") && text.contains("Safe Mode")),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn create_command_passes_no_graphics_flag_for_lavapipe() {
-        for supported in [true, false] {
-            let args = create_command_args(GraphicsMode::Lavapipe, supported)
-                .expect("Lavapipe is never refused");
-            assert!(graphics_values(&args).is_empty(), "{args:?}");
-            assert!(!args.iter().any(|arg| arg == "--graphics"), "{args:?}");
-        }
-    }
-
-    #[test]
-    fn create_command_passes_no_graphics_flag_for_the_default_without_support() {
-        // The accelerated default on a tool without the flag keeps the
-        // tool's own default device; only Safe Mode is refused there.
-        let args = create_command_args(GraphicsMode::Reims, false)
-            .expect("accelerated default on a tool without --graphics");
-        assert!(graphics_values(&args).is_empty(), "{args:?}");
-    }
-
-    #[test]
-    fn plan_registration_passes_svga_safe_graphics_when_supported() {
-        let config = planner_config(GraphicsMode::SvgaSafe);
-        let argv = plan_argv(&config, "52:54:00:11:22:33", false, "", true, true)
-            .expect("supported Safe Mode plans a registration");
-        assert_eq!(argv, expected_create_argv(Some("vmware-svga"), &[], None));
-        // Exactly one --graphics, carrying the Safe Mode value.
-        assert_eq!(graphics_values(&argv), ["vmware-svga"]);
-    }
-
-    #[test]
-    fn plan_registration_passes_reims_graphics_when_supported() {
-        let config = planner_config(GraphicsMode::Reims);
-        let argv = plan_argv(&config, "52:54:00:11:22:33", false, "", true, true)
-            .expect("supported accelerated mode plans a registration");
-        assert_eq!(argv, expected_create_argv(Some("reims-vgpu"), &[], None));
-        assert_eq!(graphics_values(&argv), ["reims-vgpu"]);
-    }
-
-    #[test]
-    fn plan_registration_passes_no_graphics_for_lavapipe_in_either_support_state() {
-        // Lavapipe has no tool value: no --graphics whether or not the
-        // tool advertises the flag, and never a refusal.
-        for graphics_supported in [true, false] {
-            let config = planner_config(GraphicsMode::Lavapipe);
-            let argv = plan_argv(
-                &config,
-                "52:54:00:11:22:33",
-                false,
-                "",
-                graphics_supported,
-                true,
-            )
-            .expect("Lavapipe is never refused");
-            assert_eq!(
-                argv,
-                expected_create_argv(None, &[], None),
-                "graphics_supported={graphics_supported}"
-            );
-            assert!(
-                !argv.iter().any(|arg| arg == "--graphics"),
-                "graphics_supported={graphics_supported}: {argv:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn plan_registration_passes_forwards_after_graphics_when_supported() {
-        // The exact sequence pins today's ordering end to end:
-        // create <name> ... --mac ... --graphics ... --forward ...
-        // --forward ... --gpu ... --installer ..., with each forward's
-        // hostfwd value literal and the gpu selection trimmed.
-        let mut config = planner_config(GraphicsMode::Reims);
-        config.forwards = vec![GuestForward::ssh_loopback(), GuestForward::smb_lan()];
-        let argv = plan_argv(&config, "52:54:00:11:22:33", false, " gpu0 ", true, true)
-            .expect("supported forwards plan a registration");
-        assert_eq!(
-            argv,
-            expected_create_argv(
-                Some("reims-vgpu"),
-                &["tcp:127.0.0.1:2222-:22", "tcp:0.0.0.0:1445-:445"],
-                Some("gpu0"),
-            )
-        );
-    }
-
-    /// Static multi-display at registration: `--displays N` is passed
-    /// only above one display (a single `--resolution` entry, which the
-    /// tool replicates), and several displays on a tool without the flag
-    /// are refused — never silently registered as one display.
-    #[test]
-    fn plan_registration_passes_displays_only_above_one_and_refuses_without_support() {
-        let root = Path::new("C:/ReimsStudio");
-        let plan = |config: &VmConfig, displays_supported: bool| {
-            plan_argv_at(
-                root,
-                config,
-                "52:54:00:11:22:33",
-                false,
-                "",
-                super::CreateFlagSupport {
-                    graphics_supported: true,
-                    forwards_supported: true,
-                    shape_supported: false,
-                    displays_supported,
-                    disk_controller_supported: true,
-                },
-            )
-        };
-
-        // One display: no flag, whether or not the tool supports it.
-        let single = planner_config(GraphicsMode::Reims);
-        for supported in [true, false] {
-            let argv = plan(&single, supported).expect("one display always plans");
-            assert_eq!(
-                argv,
-                expected_create_argv(Some("reims-vgpu"), &[], None),
-                "displays_supported={supported}"
-            );
-            assert!(!argv.iter().any(|arg| arg == "--displays"), "{argv:?}");
-        }
-
-        // Several displays on a supporting tool: one `--displays N`,
-        // resolution still a single entry.
-        let mut multi = planner_config(GraphicsMode::Reims);
-        multi.displays = 3;
-        let argv = plan(&multi, true).expect("supported multi-display plans");
-        assert_eq!(
-            argv,
-            expected_create_argv_with_displays(Some("reims-vgpu"), &[], None, Some(3))
-        );
-        assert_eq!(resolution_value(&argv), "1920x1080");
-
-        // Several displays on a tool without the flag: refused.
-        let error =
-            plan(&multi, false).expect_err("multi-display without --displays must be refused");
-        assert!(
-            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --displays; update the engine or reduce the display count to 1"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn plan_registration_refuses_forwards_when_the_tool_lacks_the_forward_flag() {
-        let mut config = planner_config(GraphicsMode::Reims);
-        config.forwards = vec![GuestForward::ssh_loopback()];
-        let error = plan_argv(&config, "52:54:00:11:22:33", false, "", true, false)
-            .expect_err("configured forwards on a tool without --forward must be refused");
-        assert!(
-            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --forward; update the engine or remove the forwarded ports from this VM"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn plan_registration_refuses_safe_mode_graphics_before_forwards_when_both_flags_are_missing() {
-        // Precedence: with Safe Mode unsupported *and* configured forwards
-        // unsupported, the refusal is the graphics one. `register` obtains
-        // this plan before any `delete`/`remove_dir_all`, so either refusal
-        // leaves the existing registration untouched (see the call-site
-        // comment in `register`; a stub-tool test of `register` itself is
-        // not feasible on Windows).
-        let mut config = planner_config(GraphicsMode::SvgaSafe);
-        config.forwards = vec![GuestForward::ssh_loopback()];
-        let error = plan_argv(&config, "52:54:00:11:22:33", false, "", false, false)
-            .expect_err("Safe Mode on a tool without --graphics must be refused");
-        assert!(
-            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --graphics; update the engine to use Safe Mode graphics"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn registration_preflight_reports_planner_refusal_before_port_busy() {
-        use std::cell::Cell;
-        // (a) Safe Mode without `--graphics` *and* a busy forwarded
-        // port: the planner's graphics refusal wins, exactly as
-        // `register` orders it today (plan first, port check second),
-        // and the port check is not even run.
-        let mut config = planner_config(GraphicsMode::SvgaSafe);
-        config.forwards = vec![GuestForward::ssh_loopback()];
-        let plan_result = super::plan_registration(
-            Path::new("C:/ReimsStudio"),
-            &config,
-            "52:54:00:11:22:33",
-            false,
-            "",
-            super::CreateFlagSupport {
-                graphics_supported: false,
-                forwards_supported: false,
-                shape_supported: false,
-                displays_supported: false,
-                disk_controller_supported: false,
-            },
-        );
-        let port_check_ran = Cell::new(false);
-        let error = super::registration_preflight(plan_result, || {
-            port_check_ran.set(true);
-            Err(AppError::Ctl(String::from(
-                "host port 2222 for the forward to guest port 22 is already in use on this host",
-            )))
-        })
-        .expect_err("planner refusal must win over port-busy");
-        assert!(
-            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --graphics; update the engine to use Safe Mode graphics"),
-            "{error:?}"
-        );
-        assert!(
-            !port_check_ran.get(),
-            "the port check must not run when the plan already refused"
-        );
-
-        // Same precedence for the forwards refusal: configured forwards
-        // on a tool without `--forward` beat a busy forwarded port.
-        let config = {
-            let mut config = planner_config(GraphicsMode::Reims);
-            config.forwards = vec![GuestForward::ssh_loopback()];
-            config
-        };
-        let plan_result = super::plan_registration(
-            Path::new("C:/ReimsStudio"),
-            &config,
-            "52:54:00:11:22:33",
-            false,
-            "",
-            super::CreateFlagSupport {
-                graphics_supported: true,
-                forwards_supported: false,
-                shape_supported: false,
-                displays_supported: true,
-                disk_controller_supported: true,
-            },
-        );
-        let port_check_ran = Cell::new(false);
-        let error = super::registration_preflight(plan_result, || {
-            port_check_ran.set(true);
-            Err(AppError::Ctl(String::from(
-                "host port 2222 for the forward to guest port 22 is already in use on this host",
-            )))
-        })
-        .expect_err("forwards refusal must win over port-busy");
-        assert!(
-            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --forward; update the engine or remove the forwarded ports from this VM"),
-            "{error:?}"
-        );
-        assert!(!port_check_ran.get());
-    }
-
-    #[test]
-    fn registration_preflight_reports_port_busy_when_the_plan_passes() {
-        // (b) Plan acceptable, forwarded port busy: the port-busy
-        // refusal surfaces verbatim (the exact `check_forward_port_free`
-        // text for the ssh_loopback forward).
-        let mut config = planner_config(GraphicsMode::Reims);
-        config.forwards = vec![GuestForward::ssh_loopback()];
-        let plan_result = super::plan_registration(
-            Path::new("C:/ReimsStudio"),
-            &config,
-            "52:54:00:11:22:33",
-            false,
-            "",
-            super::CreateFlagSupport {
-                graphics_supported: true,
-                forwards_supported: true,
-                shape_supported: false,
-                displays_supported: true,
-                disk_controller_supported: true,
-            },
-        );
-        let error = super::registration_preflight(plan_result, || {
-            Err(AppError::Ctl(String::from(
-                "host port 2222 for the forward to guest port 22 is already in use on this host",
-            )))
-        })
-        .expect_err("busy port must refuse a good plan");
-        assert!(
-            matches!(&error, AppError::Ctl(text) if text.as_str() == "host port 2222 for the forward to guest port 22 is already in use on this host"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn registration_preflight_returns_the_plan_unchanged_when_both_pass() {
-        // (c) Plan ok + ports free: the preflight returns the plan
-        // itself, byte-for-byte the `plan_registration` result.
-        let config = planner_config(GraphicsMode::Reims);
-        let flags = super::CreateFlagSupport {
-            graphics_supported: true,
-            forwards_supported: true,
-            shape_supported: false,
-            displays_supported: true,
-            disk_controller_supported: true,
-        };
-        let expected = super::plan_registration(
-            Path::new("C:/ReimsStudio"),
-            &config,
-            "52:54:00:11:22:33",
-            false,
-            "",
-            flags,
-        )
-        .expect("supported plan");
-        let plan_result = super::plan_registration(
-            Path::new("C:/ReimsStudio"),
-            &config,
-            "52:54:00:11:22:33",
-            false,
-            "",
-            flags,
-        );
-        let plan = super::registration_preflight(plan_result, || Ok(()))
-            .expect("both preflight checks pass");
-        assert_eq!(plan, expected);
-    }
-
-    #[test]
-    fn plan_registration_keeps_a_spaced_root_as_single_argv_elements() {
-        // The portable folder may contain spaces (the repo itself lives
-        // in one): every path argument must remain exactly one argv
-        // element, never shell-split or joined.
-        let root = Path::new("C:/Reims Studio");
-        let config = planner_config(GraphicsMode::Reims);
-        let argv = plan_argv_at(
-            root,
-            &config,
-            "52:54:00:11:22:33",
-            false,
-            "",
-            super::CreateFlagSupport {
-                graphics_supported: true,
-                forwards_supported: true,
-                shape_supported: true,
-                displays_supported: true,
-                disk_controller_supported: true,
-            },
-        )
-        .expect("supported plan");
-        let value_after = |flag: &str| {
-            argv.windows(2)
-                .find(|pair| pair[0] == flag)
-                .map(|pair| pair[1].as_str())
-                .expect("flag present")
-        };
-        assert_eq!(
-            value_after("--dir"),
-            ctl_vm_dir(root, "vm1").to_string_lossy()
-        );
-        let vm_dir = root.join("vms").join("vm1");
-        assert_eq!(
-            value_after("--disk"),
-            vm_dir.join("disk.qcow2").to_string_lossy()
-        );
-        assert_eq!(
-            value_after("--opencore"),
-            vm_dir.join("OpenCore.qcow2").to_string_lossy()
-        );
-        assert_eq!(
-            value_after("--installer"),
-            vm_dir.join("installer.img").to_string_lossy()
-        );
-        // Element count matches the spaceless plan: nothing split.
-        let plain =
-            plan_argv(&config, "52:54:00:11:22:33", false, "", true, true).expect("supported plan");
-        assert_eq!(argv.len(), plain.len(), "{argv:?}");
-    }
-
-    #[test]
-    fn plan_registration_passes_network_false_when_offline() {
-        let config = planner_config(GraphicsMode::Reims);
-        let argv =
-            plan_argv(&config, "52:54:00:11:22:33", true, "", true, true).expect("offline plan");
-        let network = argv
-            .windows(2)
-            .find(|pair| pair[0] == "--network")
-            .map(|pair| pair[1].as_str())
-            .expect("--network present");
-        assert_eq!(network, "false", "{argv:?}");
-        // And the full sequence is otherwise the pinned online argv
-        // with only that one value flipped.
-        let mut expected = expected_create_argv(Some("reims-vgpu"), &[], None);
-        let at = expected
-            .windows(2)
-            .position(|pair| pair[0] == "--network")
-            .expect("network in expected")
-            + 1;
-        expected[at] = String::from("false");
-        assert_eq!(argv, expected);
-    }
-
-    /// A VM saved without sound registers `--audio false`, not the old
-    /// unconditional `true` (the flag exists on current tools).
-    #[test]
-    fn plan_registration_passes_the_configured_audio_choice() {
-        let mut config = planner_config(GraphicsMode::Reims);
-        config.audio = false;
-        let argv =
-            plan_argv(&config, "52:54:00:11:22:33", false, "", true, true).expect("no-audio plan");
-        let mut expected = expected_create_argv(Some("reims-vgpu"), &[], None);
-        let at = expected
-            .windows(2)
-            .position(|pair| pair[0] == "--audio")
-            .expect("audio in expected")
-            + 1;
-        expected[at] = String::from("false");
-        assert_eq!(argv, expected);
-    }
-
-    /// The disk controller is applied by a post-register `set`, so the
-    /// create plan carries no controller flag either way; a non-default
-    /// controller on a tool without `set --disk-controller` is refused
-    /// (last, after graphics/displays/forwards), while the NVMe default
-    /// is never refused.
-    #[test]
-    fn plan_registration_refuses_a_non_default_controller_without_set_support() {
-        let root = Path::new("C:/ReimsStudio");
-        let plan = |config: &VmConfig, forwards_supported: bool, controller_supported: bool| {
-            plan_argv_at(
-                root,
-                config,
-                "52:54:00:11:22:33",
-                false,
-                "",
-                super::CreateFlagSupport {
-                    graphics_supported: true,
-                    forwards_supported,
-                    shape_supported: false,
-                    displays_supported: true,
-                    disk_controller_supported: controller_supported,
-                },
-            )
-        };
-
-        // SATA on a supporting tool: plans like the NVMe default (the
-        // controller itself rides the post-register `set`).
-        let mut sata = planner_config(GraphicsMode::Reims);
-        sata.disk_bus = DiskBus::SataLegacy;
-        let argv = plan(&sata, true, true).expect("supported SATA plans");
-        assert_eq!(argv, expected_create_argv(Some("reims-vgpu"), &[], None));
-        assert!(
-            !argv.iter().any(|arg| arg == "--disk-controller"),
-            "{argv:?}"
-        );
-
-        // SATA on a tool whose `set` cannot take it: refused.
-        let error =
-            plan(&sata, true, false).expect_err("SATA without --disk-controller must refuse");
-        assert!(
-            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --disk-controller; update the engine or switch the disk controller back to NVMe"),
-            "{error:?}"
-        );
-
-        // The NVMe default needs no `set` and is never refused.
-        let nvme = planner_config(GraphicsMode::Reims);
-        assert!(
-            plan(&nvme, true, false).is_ok(),
-            "the default controller always plans"
-        );
-
-        // Precedence is pinned after forwards: configured forwards on a
-        // tool without `--forward` are refused before the controller.
-        let mut sata_forwards = sata.clone();
-        sata_forwards.forwards = vec![GuestForward::ssh_loopback()];
-        let error = plan(&sata_forwards, false, false)
-            .expect_err("forwards refusal must win over the controller refusal");
-        assert!(
-            matches!(&error, AppError::Ctl(text) if text.as_str() == "this engine's reims-ctl has no --forward; update the engine or remove the forwarded ports from this VM"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn controller_set_args_only_moves_non_default_controllers() {
-        let mut config = VmConfig::new("vm1");
-        assert_eq!(
-            super::controller_set_args(&config),
-            None,
-            "NVMe is the tool default"
-        );
-        config.disk_bus = DiskBus::SataLegacy;
-        assert_eq!(
-            super::controller_set_args(&config),
-            Some(vec![
-                String::from("set"),
-                String::from("vm1"),
-                String::from("--disk-controller"),
-                String::from("ahci"),
-            ])
-        );
-    }
-
-    /// Sizing/audio/gpu/controller staleness: a present value that
-    /// disagrees is stale, a matching one is fresh, and an absent key
-    /// (whose older-tool spelling no fixture pins) is never stale.
-    #[test]
-    fn sizing_audio_gpu_and_controller_changes_make_the_registration_stale() {
-        use super::registration::{
-            ctl_audio_stale, ctl_disk_controller_stale, ctl_gpu_stale, ctl_sizing_stale,
-        };
-
-        let bare = "disk = 'x'\nresolution = \"1920x1080\"\n";
-        assert!(
-            !ctl_sizing_stale(bare, 4, 8192),
-            "absent cpus/memory never stale"
-        );
-        assert!(!ctl_audio_stale(bare, true), "absent audio never stale");
-        assert!(!ctl_gpu_stale(bare, "gpu0"), "absent gpu never stale");
-        assert!(
-            !ctl_disk_controller_stale(bare, DiskBus::SataLegacy),
-            "absent disk_controller never stale"
-        );
-
-        let full = "cpus = 4\nmemory = \"8192M\"\naudio = true\ngpu = \"gpu0\"\ndisk_controller = \"nvme\"\n";
-        assert!(!ctl_sizing_stale(full, 4, 8192));
-        assert!(!ctl_audio_stale(full, true));
-        assert!(!ctl_gpu_stale(full, "gpu0"));
-        assert!(!ctl_disk_controller_stale(full, DiskBus::Nvme));
-
-        assert!(ctl_sizing_stale(full, 8, 8192), "a vCPU change is stale");
-        assert!(ctl_sizing_stale(full, 4, 4096), "a RAM change is stale");
-        assert!(ctl_audio_stale(full, false), "an audio change is stale");
-        assert!(ctl_gpu_stale(full, "gpu1"), "a GPU change is stale");
-        assert!(
-            ctl_disk_controller_stale(full, DiskBus::SataLegacy),
-            "a controller change is stale"
-        );
-
-        // Memory spellings `create --memory` accepts all read as MiB.
-        assert!(!ctl_sizing_stale("memory = \"8G\"\n", 4, 8192));
-        assert!(!ctl_sizing_stale("memory = 8192\n", 4, 8192));
-        // An automatic (empty) GPU expectation never stales.
-        assert!(!ctl_gpu_stale(full, ""));
-    }
-
-    #[test]
-    fn a_graphics_change_makes_the_registration_stale() {
-        use super::registration::ctl_graphics_stale;
-        // Legacy registrations carry no graphics key: the accelerated
-        // default matches them, Safe Mode does not.
-        assert!(!ctl_graphics_stale("disk = 'x'\n", GraphicsMode::Reims));
-        assert!(ctl_graphics_stale("disk = 'x'\n", GraphicsMode::SvgaSafe));
-        assert!(!ctl_graphics_stale(
-            "graphics = \"vmware-svga\"\n",
-            GraphicsMode::SvgaSafe
-        ));
-        assert!(!ctl_graphics_stale(
-            "graphics = \"reims-vgpu\"\n",
-            GraphicsMode::Reims
-        ));
-        assert!(ctl_graphics_stale(
-            "graphics = \"reims-vgpu\"\n",
-            GraphicsMode::SvgaSafe
-        ));
-        assert!(ctl_graphics_stale(
-            "graphics = \"vmware-svga\"\n",
-            GraphicsMode::Reims
-        ));
-    }
-
-    /// A registered size against an expected shape (and vice versa) is
-    /// stale both ways; only an exact spelling match is fresh, and a
-    /// registration with no resolution line proves nothing.
-    #[test]
-    fn a_resolution_change_makes_the_registration_stale() {
-        use super::registration::ctl_resolution_stale;
-        assert!(!ctl_resolution_stale(
-            "resolution = \"1920x1080\"\n",
-            "1920x1080"
-        ));
-        assert!(!ctl_resolution_stale("resolution = \"16:9\"\n", "16:9"));
-        assert!(ctl_resolution_stale("resolution = \"1920x1080\"\n", "16:9"));
-        assert!(ctl_resolution_stale("resolution = \"16:9\"\n", "1920x1080"));
-        assert!(ctl_resolution_stale("disk = 'x'\n", "1920x1080"));
-        assert!(ctl_resolution_stale("disk = 'x'\n", "16:9"));
-    }
-
-    /// The registered `[display] count` drives staleness: a missing line
-    /// reads as one (pre-multi-display registrations, which upstream
-    /// never save the default), an explicit count matches only itself,
-    /// and a `count` outside the `[display]` section never counts.
-    #[test]
-    fn a_display_count_change_makes_the_registration_stale() {
-        use super::registration::{ctl_displays_stale, ctl_registered_displays};
-
-        let one = "[display]\ncount = 1\nresolution = \"1920x1080\"\n";
-        assert_eq!(ctl_registered_displays(one), 1);
-        assert!(!ctl_displays_stale(one, 1));
-        assert!(ctl_displays_stale(one, 3));
-
-        let missing = "[display]\nresolution = \"1920x1080\"\n";
-        assert_eq!(ctl_registered_displays(missing), 1);
-        assert!(!ctl_displays_stale(missing, 1));
-        assert!(ctl_displays_stale(missing, 2));
-
-        let three = "[display]\ncount = 3\nresolution = \"1920x1080\"\n";
-        assert_eq!(ctl_registered_displays(three), 3);
-        assert!(!ctl_displays_stale(three, 3));
-        assert!(ctl_displays_stale(three, 2));
-
-        assert_eq!(ctl_registered_displays("count = 4\ndisk = 'x'\n"), 1);
-        assert_eq!(
-            ctl_registered_displays("[other]\ncount = 4\n[display]\nresolution = \"16:9\"\n"),
-            1
-        );
-    }
-
-    /// A resume sets the expected resolution only when the registered one
-    /// differs and the display count is unchanged; a count change (a
-    /// topology change a suspended machine cannot take) and an unreadable
-    /// registration leave the resume untouched.
-    #[test]
-    fn a_resume_resolution_update_needs_a_difference_and_the_same_count() {
-        use super::resume_resolution_update;
-
-        assert_eq!(
-            resume_resolution_update(Some("1920x1080"), "16:9", true).as_deref(),
-            Some("16:9")
-        );
-        assert_eq!(
-            resume_resolution_update(Some("16:9"), "1920x1080", true).as_deref(),
-            Some("1920x1080")
-        );
-        assert_eq!(resume_resolution_update(Some("16:9"), "16:9", true), None);
-        assert_eq!(
-            resume_resolution_update(Some("16:9"), "1920x1080", false),
-            None
-        );
-        assert_eq!(resume_resolution_update(None, "16:9", true), None);
-    }
-
-    /// The `--resolution` value in one planned argv.
-    fn resolution_value(argv: &[String]) -> &str {
-        argv.windows(2)
-            .find(|pair| pair[0].as_str() == "--resolution")
-            .map(|pair| pair[1].as_str())
-            .expect("--resolution present")
-    }
-
-    /// Locked planner variants: a shape only for a locked, supported
-    /// mode against a shape-capable tool; the plain size for a
-    /// pre-shape tool, Lavapipe, Safe Mode, and a shape past the step
-    /// bound.
-    #[test]
-    fn plan_registration_shapes_the_resolution_only_when_locked_and_supported() {
-        let root = Path::new("C:/ReimsStudio");
-        let plan = |config: &VmConfig, shape_supported: bool| {
-            plan_argv_at(
-                root,
-                config,
-                "52:54:00:11:22:33",
-                false,
-                "",
-                super::CreateFlagSupport {
-                    graphics_supported: true,
-                    forwards_supported: true,
-                    shape_supported,
-                    displays_supported: true,
-                    disk_controller_supported: true,
-                },
-            )
-            .expect("plan")
-        };
-        let locked = |graphics: GraphicsMode, width: u32, height: u32| {
-            let mut config = planner_config(graphics);
-            config.lock_aspect_ratio = true;
-            config.resolution.width = width;
-            config.resolution.height = height;
-            config
-        };
-
-        assert_eq!(
-            resolution_value(&plan(&locked(GraphicsMode::Reims, 1920, 1080), true)),
-            "16:9"
-        );
-        assert_eq!(
-            resolution_value(&plan(&locked(GraphicsMode::Reims, 1920, 1080), false)),
-            "1920x1080"
-        );
-        assert_eq!(
-            resolution_value(&plan(&locked(GraphicsMode::Lavapipe, 1920, 1080), true)),
-            "1920x1080"
-        );
-        assert_eq!(
-            resolution_value(&plan(&locked(GraphicsMode::SvgaSafe, 1920, 1080), true)),
-            "1920x1080"
-        );
-        assert_eq!(
-            resolution_value(&plan(&locked(GraphicsMode::Reims, 3440, 1440), true)),
-            "3440x1440"
-        );
-        // Unlocked stays plain even on a shape-capable tool.
-        assert_eq!(
-            resolution_value(&plan(&planner_config(GraphicsMode::Reims), true)),
-            "1920x1080"
-        );
-    }
-
-    /// The legacy env is owed only to a pre-shape tool: locked and
-    /// supported, but not when the tool registers shapes itself, not
-    /// unlocked, and not on a mode without a lock.
-    #[test]
-    fn legacy_aspect_lock_env_is_only_for_pre_shape_tools() {
-        use super::legacy_aspect_lock_env;
-
-        let mut config = planner_config(GraphicsMode::Reims);
-        config.lock_aspect_ratio = true;
-        assert!(legacy_aspect_lock_env(&config, false));
-        assert!(!legacy_aspect_lock_env(&config, true));
-
-        let mut unlocked = config.clone();
-        unlocked.lock_aspect_ratio = false;
-        assert!(!legacy_aspect_lock_env(&unlocked, false));
-
-        let mut safe = config.clone();
-        safe.graphics = GraphicsMode::SvgaSafe;
-        assert!(!legacy_aspect_lock_env(&safe, false));
-    }
-
-    /// The host-drop env goes out only when a capable engine meets an
-    /// opted-in VM: either half alone never sets it.
-    #[test]
-    fn host_drop_env_requires_capability_and_toggle() {
-        use super::host_drop_env_enabled;
-
-        assert!(host_drop_env_enabled(true, true));
-        assert!(!host_drop_env_enabled(true, false));
-        assert!(!host_drop_env_enabled(false, true));
-        assert!(!host_drop_env_enabled(false, false));
-    }
-
-    #[test]
-    fn vm_launch_log_rotates_before_overwrite() {
-        let directory = tempfile::tempdir().expect("temp dir");
-        let log = directory.path().join("vm-launch.log");
-        let marker = "ROTATED-VM-LAUNCH-MARKER\n";
-        let max_bytes = usize::try_from(reims_core::log::MAX_LOG_BYTES)
-            .expect("MAX_LOG_BYTES fits usize on the test host");
-        let repeats = max_bytes / marker.len() + 1;
-        let seeded = marker.repeat(repeats);
-        assert!(
-            seeded.len() >= max_bytes,
-            "seeded log must reach the rotation bound"
-        );
-        std::fs::write(&log, &seeded).expect("seed vm-launch.log");
-
-        super::write_vm_launch_log(&log, "fresh launch one\n");
-        super::write_vm_launch_log(&log, "fresh launch two\n");
-
-        let rotated = std::path::PathBuf::from(format!("{}.1", log.display()));
-        let rotated_text = std::fs::read_to_string(&rotated).expect("rotated vm-launch.log.1");
-        assert!(
-            rotated_text.contains("ROTATED-VM-LAUNCH-MARKER"),
-            "the .1 file must hold the seeded marker"
-        );
-        assert!(
-            !rotated_text.contains("fresh launch"),
-            "the .1 file must not hold the fresh text"
-        );
-
-        let current = std::fs::read_to_string(&log).expect("current vm-launch.log");
-        assert_eq!(current, "fresh launch two\n");
-        assert!(!current.contains("ROTATED-VM-LAUNCH-MARKER"));
-
-        for entry in std::fs::read_dir(directory.path()).expect("log dir") {
-            let entry = entry.expect("log dir entry");
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "vm-launch.log" {
-                continue;
-            }
-            let suffix = name
-                .strip_prefix("vm-launch.log.")
-                .unwrap_or_else(|| panic!("unexpected file in log dir: {name}"));
-            let index: usize = suffix
-                .parse()
-                .unwrap_or_else(|_| panic!("unexpected rotated file: {name}"));
-            assert!(
-                (1..=reims_core::log::KEEP_ROTATED).contains(&index),
-                "rotated file outside the retention window: {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn delete_args_adds_keep_files_only_when_asked() {
-        use super::delete_args;
-        assert_eq!(delete_args("vm1", false), ["delete", "vm1", "-y"]);
-        assert_eq!(
-            delete_args("vm1", true),
-            ["delete", "vm1", "--keep-files", "-y"]
-        );
-    }
-
-    #[test]
-    fn delete_help_probe_reads_the_keep_files_flag() {
-        use super::delete_help_supports_keep_files;
-        assert!(delete_help_supports_keep_files(
-            "Usage: delete [OPTIONS] <NAME>\n      --keep-files  Leave the VM's directory where it is\n"
-        ));
-        assert!(!delete_help_supports_keep_files(
-            "Usage: delete [OPTIONS] <NAME>\n  -y, --yes  Do not ask\n"
-        ));
-        assert!(!delete_help_supports_keep_files(""));
-    }
-
-    /// A VM with no pidfile is already stopped: force-stop succeeds without
-    /// spawning the tool (no real QEMU in unit tests).
-    #[test]
-    fn force_stop_on_a_stopped_vm_is_already_done() {
-        let directory = tempfile::tempdir().expect("temp dir");
-        let client = CtlClient::at(directory.path(), "win64-master-test");
-        assert!(client.stop_force("vm1").is_ok());
-        assert!(super::wait_qemu_dead(
-            u32::MAX - 1,
-            std::time::Duration::ZERO
-        ));
-    }
-}
+mod tests;

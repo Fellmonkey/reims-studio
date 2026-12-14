@@ -13,10 +13,12 @@ use crate::suspend;
 use crate::update_check;
 use reims_core::prelude::Channel;
 use reims_core::prelude::DiskBus;
+use reims_core::prelude::DiskCache;
 use reims_core::prelude::EngineRelease;
 use reims_core::prelude::GraphicsMode;
 use reims_core::prelude::KeymapPreset;
 use reims_core::prelude::ModTarget;
+use reims_core::prelude::NetworkMode;
 use reims_core::prelude::VmConfig;
 use reims_platform::HostMetrics;
 use shadcn_iced::prelude::Mode;
@@ -87,6 +89,37 @@ pub(crate) enum Message {
     ToggleScreenSharingForward(bool),
     /// Type the guest-tools bootstrap automatically at the first start.
     ToggleAutoGuestSetup(bool),
+    /// Enable or disable the recovery-only unattended install (wizard
+    /// toggle and dashboard panel switch; persisted at once when a VM
+    /// already exists, form-only in the wizard).
+    ToggleAutoInstall(bool),
+    /// Accept Apple's license terms for the unattended install (the
+    /// SLA checkbox beside the toggle; persisted like the toggle).
+    ToggleAutoInstallSla(bool),
+    /// Enable or disable offline provisioning in the wizard (form-only:
+    /// the password rides the creation job, so a saved VM's intent is
+    /// managed by the `vm provision` CLI command, not persisted here).
+    ToggleProvision(bool),
+    /// Accept Apple's license terms for offline provisioning (the SLA
+    /// checkbox beside the toggle; form-only like the toggle).
+    ToggleProvisionSla(bool),
+    /// Start the unattended-install worker for the running VM.
+    AutoInstallStart,
+    /// Pause the worker at its next gate.
+    AutoInstallPause,
+    /// Resume a gate-paused worker, or respawn a paused-for-user run
+    /// from its checkpoint.
+    AutoInstallResume,
+    /// Ask the worker to cancel at its next gate.
+    AutoInstallStop,
+    /// One adopted worker snapshot, polled by the tick from the
+    /// registry (the panel's half of the worker's status sink).
+    AutoInstallProgress {
+        /// Folder name of the VM the snapshot belongs to.
+        vm_name: String,
+        /// The worker's current status view.
+        view: crate::autoinstall::StatusView,
+    },
     /// Lock the guest window to the guest resolution's aspect ratio.
     ToggleLockAspect(bool),
     /// Set whether the VM gets sound devices; persisted at once when a
@@ -98,6 +131,30 @@ pub(crate) enum Message {
     /// Choose the system disk controller; persisted at once when a VM
     /// already exists and refused while the installer is attached.
     SetVmDiskBus(DiskBus),
+    /// Choose the system disk cache; persisted at once when a VM
+    /// already exists. `Unsafe` first opens its confirmation dialog.
+    SetVmDiskCache(DiskCache),
+    /// Choose how the guest reaches the host network (NAT, bridged via
+    /// a physical uplink, or off); persisted at once when a VM already
+    /// exists (the dashboard network card), form-only in the wizard.
+    /// Applies at the next start.
+    SetVmNetworkMode(NetworkMode),
+    /// Pick the physical uplink adapter (by GUID) for bridge mode;
+    /// persisted at once when a VM already exists, form-only in the
+    /// wizard. Applies at the next start.
+    SetVmNetworkUplink(String),
+    /// Enable extended L2 entries on the next compaction (dashboard
+    /// snapshots card toggle; a per-operation choice, not a save).
+    ToggleExtendedL2(bool),
+    /// Pass a raw host disk through as the wizard VM's system disk
+    /// instead of importing an image file (ExistingDisk branch).
+    ToggleRawDiskPassthrough(bool),
+    /// Probe the host for raw-disk passthrough candidates.
+    ProbeRawDisks,
+    /// Result of the raw-disk probe: the fail-closed candidate list.
+    RawDisksProbed(Result<Vec<reims_platform::RawDiskCandidate>, String>),
+    /// Pick one probed raw disk by its device path.
+    SelectRawDisk(String),
     /// Choose the guest resolution (`WIDTHxHEIGHT`); persisted at once
     /// when a VM already exists.
     SetVmResolution(String),
@@ -154,6 +211,23 @@ pub(crate) enum Message {
     ToggleClipboardSyncFiles(bool),
     /// Sync copied PNG images.
     ToggleClipboardSyncImages(bool),
+    /// Choose how the guest's DNS questions are answered on the host
+    /// (dashboard Network editor; saved to `vm.toml` and retuned live
+    /// in the running bridge, endpoint preserved).
+    SetDnsMode(reims_core::contracts::DnsMode),
+    /// Edit the DoH endpoint draft as typed (dashboard Network editor;
+    /// nothing is saved until [`SaveDnsEndpoint`](Self::SaveDnsEndpoint);
+    /// the preset buttons send this too).
+    EditDnsEndpoint(String),
+    /// Save the drafted DoH endpoint into the DNS config (keeping the
+    /// mode; a non-https endpoint is refused without writing).
+    SaveDnsEndpoint,
+    /// Run one test lookup through the host resolver under the current
+    /// DNS config; the answer arrives as [`DnsLookupFinished`](Self::DnsLookupFinished).
+    TestDnsLookup,
+    /// Result of the dashboard DNS test lookup: one summary line on
+    /// success, the failure otherwise; shown as a toast.
+    DnsLookupFinished(Result<String, String>),
     /// Apply a whole keymap preset (Raw or macOS shortcuts) to the form
     /// and, when a VM already exists, to its saved config — modifiers
     /// only, bindings survive. The Custom tab sends this too: it sets
@@ -306,6 +380,14 @@ pub(crate) enum Message {
     VmListCancelDelete,
     /// Delete the confirmed non-active VM.
     VmListConfirmDelete,
+    /// Ask to clone one VM by folder name (opens the new-name dialog).
+    VmListAskClone(String),
+    /// Edit the clone new-name draft as typed.
+    VmListCloneDraft(String),
+    /// Clone with the drafted new name.
+    VmListConfirmClone,
+    /// Dismiss the clone new-name dialog.
+    VmListCancelClone,
     /// Result of a Machines-page VM deletion.
     VmListDeleted {
         /// Folder name of the deleted VM.
@@ -650,6 +732,36 @@ pub(crate) enum Message {
     TrayScreenshot,
     /// Result of a tray screenshot capture-and-copy run.
     TrayScreenshotFinished(Result<(), String>),
+    /// Pick the data-folder migration destination with a native
+    /// folder dialog (the Settings card's Browse button).
+    PickDataDest,
+    /// Data-folder destination text as typed (the picker's fallback).
+    DataDestEdited(String),
+    /// Switch "delete the old folder's data after the move": turning
+    /// it on only opens the confirmation; turning it off clears both.
+    ToggleDeleteOldData(bool),
+    /// Ask to delete the old folder's data after the move (opens the
+    /// inline confirmation in the Settings card).
+    AskDeleteOldData,
+    /// Confirm deleting the old folder's data after a verified move.
+    ConfirmDeleteOldData,
+    /// Dismiss the delete-old confirmation, keeping the old folder.
+    CancelDeleteOldData,
+    /// Start copying the data folder to the drafted destination.
+    StartDataMigration,
+    /// Cancel the running data-folder copy at the next chunk.
+    CancelDataMigration,
+    /// Result of a data-folder migration on a worker: the
+    /// destination it targeted, whether the cancel flag stopped it,
+    /// and the report or the failure message.
+    DataMigrationFinished {
+        /// Destination folder the migration targeted.
+        dst: PathBuf,
+        /// Whether the copy stopped on the cancel flag.
+        cancelled: bool,
+        /// Migration report on success, failure message otherwise.
+        result: Result<crate::datamigrate::MigrationReport, String>,
+    },
     /// The window was resized; carries the new size for responsive layouts.
     WindowResized(iced::Size),
 }

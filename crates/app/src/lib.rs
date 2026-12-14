@@ -1,4 +1,5 @@
-//! Reims Studio launcher GUI on iced 0.14.
+//! Reims Studio launcher GUI on iced 0.15.0-dev (pinned git rev in
+//! `crates/app/Cargo.toml`, `vello-cpu` renderer).
 //!
 //! First launch is a sequential setup flow: welcome, host checks, engine,
 //! macOS version, VM settings, installation and a final summary. After setup
@@ -15,6 +16,7 @@
 
 mod actions;
 mod args;
+mod autoinstall;
 mod boot;
 mod bridge;
 mod catalog;
@@ -22,6 +24,7 @@ mod cli;
 mod cli_cmd;
 mod console;
 mod constants;
+mod datamigrate;
 mod diagnose;
 mod diagnostics;
 mod disk;
@@ -34,9 +37,11 @@ mod http;
 pub mod i18n;
 mod installer;
 mod log_view;
+mod mcp;
 mod output;
 mod pipe_proto;
 mod pipe_server;
+mod provision;
 mod qimg;
 mod qmp;
 mod screen;
@@ -48,6 +53,7 @@ mod tray;
 mod ui;
 mod update_check;
 mod vm;
+mod vm_clone;
 mod vm_delete;
 mod vm_inventory;
 
@@ -66,12 +72,13 @@ pub(crate) use boot::needs_fast_tick;
 #[cfg(test)]
 pub(crate) use boot::tick_interval;
 pub(crate) use bridge::{
-    GuestAgentState, GuestTypedClipboard, HostTypedCapture, copy_dropped_file,
-    current_clipboard_policy, frontmost_clipboard_write_task, frontmost_paste_press_task,
-    guest_agent_state, guest_clipboard_stats_task, guest_network_task, guest_paste_pending_task,
-    guest_paste_send_task, guest_typed_clipboard_task, host_drop_token, host_typed_capture_task,
-    method_for_capture, post_clipboard, reset_bridge_session, start_bridge, stop_bridge,
-    type_bootstrap_into_guest, typed_clipboard_post_task,
+    GuestAgentState, GuestDnsState, GuestTypedClipboard, HostTypedCapture, copy_dropped_file,
+    current_clipboard_policy, current_dns_config, dns_test_task, frontmost_clipboard_write_task,
+    frontmost_paste_press_task, guest_agent_state, guest_clipboard_stats_task, guest_dns_state,
+    guest_network_task, guest_paste_pending_task, guest_paste_send_task,
+    guest_typed_clipboard_task, host_drop_token, host_typed_capture_task, method_for_capture,
+    post_clipboard, reset_bridge_session, start_bridge, stop_bridge, type_bootstrap_into_guest,
+    typed_clipboard_post_task,
 };
 pub(crate) use diagnose::{
     apply_doctor_fix, apply_fix_task, apply_post_install, diagnose, finish_doctor, run_doctor,
@@ -109,12 +116,14 @@ pub(crate) use vm::{
     apply_host_settings_sync, count_windowed_vms, create_vm, engine_ready,
     engine_supports_host_drop, engine_supports_suspend, load_vm_config, provision_vm,
     read_vm_config, render_command, restart_vm_sync, resume_vm_sync, set_vm_audio,
-    set_vm_auto_guest_setup, set_vm_clipboard_policy, set_vm_disk_bus, set_vm_disk_size,
-    set_vm_display_settings, set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_mac,
+    set_vm_auto_guest_setup, set_vm_autoinstall, set_vm_clipboard_policy, set_vm_disk_bus,
+    set_vm_disk_cache, set_vm_disk_extended_l2, set_vm_disk_size, set_vm_display_settings,
+    set_vm_dns_config, set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_mac, set_vm_network,
     set_vm_resolution, set_vm_settings, set_vm_shared_folders, set_vm_sizing, set_vm_usb_devices,
     set_vm_verbose, start_disk_import_task, start_vm_sync, start_vm_task, suspend_expectation,
     tool_version, vm_create_job, vm_is_running, vm_qmp_socket, vm_start_job_for_entry,
 };
+pub(crate) use vm_clone::clone_vm_sync;
 pub(crate) use vm_delete::{VmDeleteError, VmDeleteOutcome, delete_vm_sync};
 
 #[cfg(test)]

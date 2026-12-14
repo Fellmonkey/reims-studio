@@ -147,14 +147,14 @@ fn capture_inner(
 }
 
 /// Decoded PPM pixels before they become an iced handle.
-#[derive(Debug, PartialEq, Eq)]
-struct RgbaFrame {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RgbaFrame {
     /// Width after downsampling.
-    width: u32,
+    pub(crate) width: u32,
     /// Height after downsampling.
-    height: u32,
+    pub(crate) height: u32,
     /// RGBA pixels, four bytes per pixel.
-    pixels: Vec<u8>,
+    pub(crate) pixels: Vec<u8>,
 }
 
 impl RgbaFrame {
@@ -162,7 +162,7 @@ impl RgbaFrame {
     ///
     /// QEMU can answer `screendump` with an all-black frame while the guest is
     /// shutting down. That frame is a transport artefact, not a new preview.
-    fn is_blank(&self) -> bool {
+    pub(crate) fn is_blank(&self) -> bool {
         const SAMPLE: usize = 16 * 4;
         self.pixels.as_chunks::<SAMPLE>().0.iter().all(|sample| {
             sample
@@ -208,12 +208,29 @@ fn decode_ppm(input: &[u8], max_width: u32) -> Result<RgbaFrame, String> {
     let scale = (width / max_width).max(1);
     let out_width = width / scale;
     let out_height = height / scale;
-    let mut pixels = Vec::with_capacity((out_width * out_height * 4) as usize);
-    for y in 0..out_height {
-        for x in 0..out_width {
-            let source = (((y * scale * width) + (x * scale)) * 3) as usize;
-            pixels.extend_from_slice(&raster[source..source + 3]);
-            pixels.push(255);
+    let out_len = (out_width as usize)
+        .checked_mul(out_height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| String::from("screen dump is too large"))?;
+    let mut pixels = vec![0u8; out_len];
+    // Write straight into the pre-sized buffer, one sampled source pixel
+    // (the first 3 bytes of every `scale`-wide source chunk) per output
+    // pixel — no per-pixel `extend`/`push` growth or bounds re-derivation.
+    let src_row_len = (width as usize) * 3;
+    let src_stride = (scale as usize) * 3;
+    let dst_row_len = (out_width as usize) * 4;
+    for (dst_row, src_row) in pixels
+        .chunks_exact_mut(dst_row_len)
+        .zip(raster.chunks_exact(src_row_len).step_by(scale as usize))
+    {
+        for (dst_pixel, src_pixel) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.chunks_exact(src_stride))
+        {
+            dst_pixel[..3].copy_from_slice(&src_pixel[..3]);
+            dst_pixel[3] = 255;
         }
     }
     Ok(RgbaFrame {
