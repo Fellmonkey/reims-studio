@@ -14,15 +14,19 @@ use serde_json::{Value, json};
 
 use reims_core::prelude::{Channel, KeymapConfig, Settings as StudioSettings, VmConfig, load_toml};
 
+mod autoinstall;
 mod capture;
+mod create;
+mod datamigrate;
 mod doctor;
 mod export;
 mod input;
+mod provision;
 mod runtime;
 mod snapshot;
 mod vm;
 
-pub(crate) use input::pointer_commands;
+pub(crate) use input::{pointer_commands, release_all_local};
 
 /// Flags shared by every command.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -45,6 +49,22 @@ pub(crate) struct Flags {
     pub vm: Option<String>,
     /// `--vm` carried a value that is not a safe single path component.
     pub vm_invalid: bool,
+    /// Only preflight `data migrate` (`--check`): plan, gates and
+    /// sizes, no copying.
+    pub check: bool,
+    /// Drop the downloadable engine archives from a `data migrate`
+    /// copy (`--skip-cache`).
+    pub skip_cache: bool,
+    /// Delete the old data folder after a verified `data migrate`
+    /// (`--delete-old`; requires `--yes`).
+    pub delete_old: bool,
+    /// `data migrate --repair-only`: only [`crate::datamigrate::repair_paths_at`]
+    /// against the current root, no destination.
+    pub repair_only: bool,
+    /// Explicit extended-L2 choice for `compact`: `Some(true)` from
+    /// `--extended-l2`, `Some(false)` from `--no-extended-l2`,
+    /// `None` (the default) defers to the saved `vm.toml` preference.
+    pub extended_l2: Option<bool>,
 }
 
 /// The VM a per-VM command targets: the `--vm` value, else the default VM.
@@ -106,37 +126,53 @@ impl CmdOutcome {
 /// in-process. Returns the process exit code.
 pub(crate) fn run_cli(arguments: &[String]) -> i32 {
     let (root, path, args, flags) = parse_cli(arguments);
+    let outcome = dispatch(&root, &path, &args, &flags);
+    // An answered pipe success carries no human rendering (the pipe reply
+    // has none); printing nothing in that case is the historical `--cli`
+    // behaviour, so an empty human maps back to `None` here. The JSON
+    // branch ignores the human either way.
+    let human = (!outcome.human.is_empty()).then_some(outcome.human.as_str());
+    print_outcome(&flags, outcome.data.clone(), human);
+    outcome.code
+}
+
+/// Dispatches one already-parsed command: pipe-first against the running
+/// GUI instance when one answers, in-process otherwise.
+///
+/// `vm list` is a purely local inventory scan, `vm clone` creates new
+/// folders, and `data migrate` copies the root this process resolved —
+/// those execute in-process through the same executor. Every other
+/// command, including a non-default `--vm` target (pipe protocol v2
+/// carries the VM name), prefers the running instance. A
+/// reached-but-silent instance is a failure *without* a local re-run:
+/// the instance may still be executing the command, and a second run
+/// would open a second QMP session against the same VM.
+pub(crate) fn dispatch(root: &Path, path: &[String], args: &[String], flags: &Flags) -> CmdOutcome {
     if flags.keymap_invalid {
-        let outcome = CmdOutcome::usage("--keymap requires a value: raw or mac");
-        print_outcome(&flags, outcome.data.clone(), Some(&outcome.human));
-        return outcome.code;
+        return CmdOutcome::usage("--keymap requires a value: raw or mac");
     }
     if flags.vm_invalid {
-        let outcome =
-            CmdOutcome::usage("--vm requires a VM folder name (a safe single path component)");
-        print_outcome(&flags, outcome.data.clone(), Some(&outcome.human));
-        return outcome.code;
+        return CmdOutcome::usage("--vm requires a VM folder name (a safe single path component)");
     }
-    // `vm list` is a purely local inventory scan, and a non-default `--vm`
-    // target is resolved from that VM's own recorded engine — neither goes
-    // through the running instance's pipe (whose request envelope carries
-    // no VM field); both execute in-process through the same executor.
-    let local_only = path == ["vm", "list"]
-        || matches!(flags.vm.as_deref(), Some(name) if name != reims_engine_mgr::DEFAULT_VM);
+    let local_only = is_local_only(path);
     // A live GUI instance owns the VM lifecycle state; ask it first so
     // status/start/stop/suspend agree with the window the user sees.
     let mut request =
-        crate::pipe_proto::Request::new(&path_strs(&path), args.clone(), flags.json, flags.yes);
+        crate::pipe_proto::Request::new(&path_strs(path), args.to_vec(), flags.json, flags.yes);
+    request.vm = flags.vm.clone();
     request.keymap = flags.keymap.clone();
     request.keymap_invalid = flags.keymap_invalid;
     request.force = flags.force;
     request.keep_files = flags.keep_files;
     if !local_only {
-        match crate::pipe_proto::try_request(&root, &request) {
+        match crate::pipe_proto::try_request(root, &request) {
             crate::pipe_proto::PipeAttempt::Answered(response) => {
                 if response.ok {
-                    print_outcome(&flags, response.data.unwrap_or(Value::Null), None);
-                    return 0;
+                    // No human rendering crosses the pipe; the empty
+                    // human is mapped back to "print nothing" by the
+                    // `--cli` printer and to a JSON rendering by other
+                    // callers (MCP).
+                    return CmdOutcome::ok(response.data.unwrap_or(Value::Null), String::new());
                 }
                 let message = response
                     .error
@@ -147,20 +183,26 @@ pub(crate) fn run_cli(arguments: &[String]) -> i32 {
                 let data = response
                     .data
                     .unwrap_or_else(|| json!({ "error": message.clone() }));
-                print_outcome(&flags, data, Some(&message));
-                return 1;
+                return CmdOutcome::fail_with(data, message);
             }
             crate::pipe_proto::PipeAttempt::Failed(reason) => {
-                let message = unanswered_instance_message(&reason);
-                print_outcome(&flags, json!({ "error": message }), Some(&message));
-                return 1;
+                return CmdOutcome::fail(unanswered_instance_message(&reason));
             }
             crate::pipe_proto::PipeAttempt::NoInstance => {}
         }
     }
-    let outcome = execute(&root, &path, &args, &flags);
-    print_outcome(&flags, outcome.data.clone(), Some(&outcome.human));
-    outcome.code
+    execute(root, path, args, flags)
+}
+
+/// Whether a command must execute in-process instead of piping to
+/// the running GUI instance: pure local inventory (`vm list`), a
+/// folder-creating clone, and `data migrate` (it copies the root this
+/// process resolved — piping it would migrate the instance's folder,
+/// not the `--portable` one named here). A non-default `--vm` target
+/// is *not* local-only anymore: pipe protocol v2 carries the VM name
+/// to the instance, which re-validates and executes it there.
+fn is_local_only(path: &[String]) -> bool {
+    path == ["vm", "list"] || path == ["vm", "clone"] || path == ["data", "migrate"]
 }
 
 /// Error shown when a running instance was reached but did not answer.
@@ -192,7 +234,9 @@ fn path_strs(path: &[String]) -> Vec<&str> {
 
 /// Splits `--cli` arguments into `(portable root, command path, args, flags)`.
 ///
-/// `--portable <dir>`, `--json`, `--yes`, `--force`, `--keep-files` and
+/// `--portable <dir>`, `--json`, `--yes`, `--force`, `--keep-files`,
+/// `--check`, `--skip-cache`, `--delete-old`, `--repair-only`,
+/// `--extended-l2`/`--no-extended-l2` and
 /// `--keymap <raw|mac>` are accepted anywhere; everything else is positional: command words first,
 /// then the trailing arguments for the command (see [`split_command`]). A
 /// `--keymap` value that is neither preset sets `keymap_invalid` instead
@@ -208,6 +252,12 @@ pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<Stri
             "--yes" | "-y" => flags.yes = true,
             "--force" => flags.force = true,
             "--keep-files" => flags.keep_files = true,
+            "--check" => flags.check = true,
+            "--skip-cache" => flags.skip_cache = true,
+            "--delete-old" => flags.delete_old = true,
+            "--repair-only" => flags.repair_only = true,
+            "--extended-l2" => flags.extended_l2 = Some(true),
+            "--no-extended-l2" => flags.extended_l2 = Some(false),
             "--keymap" => match iter.next() {
                 Some(value) => apply_keymap(&mut flags, value),
                 None => flags.keymap_invalid = true,
@@ -275,7 +325,14 @@ fn split_command(mut positionals: Vec<String>) -> (Vec<String>, Vec<String>) {
     };
     let split_at = if matches!(
         first,
-        "vm" | "runtime" | "installer" | "snapshot" | "update" | "disk" | "diagnostics"
+        "vm" | "runtime"
+            | "installer"
+            | "snapshot"
+            | "update"
+            | "disk"
+            | "diagnostics"
+            | "host"
+            | "data"
     ) {
         usize::from(positionals.len() >= 2) + 1
     } else if matches!(
@@ -330,12 +387,22 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["vm", "force-stop"] => vm::vm_force_stop_outcome(root, flags),
         ["vm", "restart"] => vm::vm_restart_outcome(root, flags),
         ["vm", "delete"] => vm::vm_delete_outcome(root, flags),
-        ["vm", "suspend"] => vm::vm_suspend_outcome(root, args.is_empty()),
-        ["vm", "resume"] => vm::vm_resume_outcome(root),
-        ["vm", "discard-suspend"] => vm::vm_discard_suspend_outcome(root),
-        ["vm", "fullscreen"] => vm::vm_fullscreen_outcome(root),
-        ["installer", "eject"] => vm::installer_set_outcome(root, false),
-        ["installer", "attach"] => vm::installer_set_outcome(root, true),
+        ["vm", "clone", ..] => vm::vm_clone_outcome(root, args, flags),
+        ["vm", "create", ..] => create::vm_create_outcome(root, args, flags),
+        ["vm", "import", ..] => create::vm_import_outcome(root, args, flags),
+        ["vm", "set", ..] => vm::vm_set_outcome(root, args, flags),
+        ["vm", "provision", ..] => provision::vm_provision_outcome(root, args, flags),
+        ["vm", "suspend"] => vm::vm_suspend_outcome(root, target_vm(flags)),
+        ["vm", "resume"] => vm::vm_resume_outcome(root, target_vm(flags)),
+        ["vm", "discard-suspend"] => vm::vm_discard_suspend_outcome(root, target_vm(flags)),
+        ["vm", "fullscreen"] => vm::vm_fullscreen_outcome(root, target_vm(flags)),
+        ["vm", "autoinstall", ..] => {
+            let mut cmd_args: Vec<String> = path[2..].to_vec();
+            cmd_args.extend(args.iter().cloned());
+            autoinstall::autoinstall_outcome(root, &cmd_args, flags)
+        }
+        ["installer", "eject"] => vm::installer_set_outcome(root, target_vm(flags), false),
+        ["installer", "attach"] => vm::installer_set_outcome(root, target_vm(flags), true),
         ["snapshot", "list"] => snapshot::snapshot_list_outcome(root, flags),
         ["snapshot", "create", ..] => {
             snapshot::snapshot_op_outcome(root, args, flags, crate::snapshot::SnapshotOp::Create)
@@ -346,15 +413,22 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["snapshot", "delete", ..] => {
             snapshot::snapshot_op_outcome(root, args, flags, crate::snapshot::SnapshotOp::Delete)
         }
+        ["host", "raw-disks"] => snapshot::raw_disks_outcome(root),
+        ["data", "migrate", ..] => datamigrate::data_migrate_outcome(root, args, flags),
         ["compact"] | ["disk", "compact"] => snapshot::compact_outcome(root, flags),
         ["vm", "resize", ..] | ["disk", "resize", ..] => snapshot::resize_outcome(root, args),
-        ["shot", ..] => capture::shot_outcome(root, args),
-        ["qmp", ..] => input::qmp_outcome(root, args),
-        ["key", ..] => input::key_outcome(root, args, flags),
-        ["type", ..] => input::type_outcome(root, args),
-        ["click", ..] => input::pointer_outcome(root, args, true),
-        ["mouse", ..] => input::pointer_outcome(root, args, false),
-        ["drag", ..] => input::drag_outcome(root, args),
+        ["shot", ..] => capture::shot_outcome(root, target_vm(flags), args),
+        ["qmp", ..] => input::qmp_outcome(root, target_vm(flags), args),
+        ["key", ..] => input::key_outcome(root, target_vm(flags), args, flags),
+        ["key-down", ..] => input::key_down_outcome(root, target_vm(flags), args, flags),
+        ["key-up", ..] => input::key_up_outcome(root, target_vm(flags), args, flags),
+        ["button-down", ..] => input::button_down_outcome(root, target_vm(flags), args),
+        ["button-up", ..] => input::button_up_outcome(root, target_vm(flags), args),
+        ["release", ..] => input::release_outcome(root, target_vm(flags), args, flags),
+        ["type", ..] => input::type_outcome(root, target_vm(flags), args),
+        ["click", ..] => input::pointer_outcome(root, target_vm(flags), args, true),
+        ["mouse", ..] => input::pointer_outcome(root, target_vm(flags), args, false),
+        ["drag", ..] => input::drag_outcome(root, target_vm(flags), args),
         ["update", "check"] => runtime::update_check_outcome(),
         ["focus"] => {
             CmdOutcome::fail("focus only works against a running instance (start the GUI first)")
@@ -363,30 +437,59 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
     }
 }
 
+/// Spawns (or flag-resumes) the unattended-install worker inside the
+/// long-lived GUI process. The pipe server intercepts
+/// `vm autoinstall start|resume` and calls this on its handler thread,
+/// so the spawn returns at once and no pipe reply budget is spent on
+/// the install itself; a direct `--cli` invocation never reaches it
+/// (see `cli_cmd::autoinstall`).
+pub(crate) fn autoinstall_pipe_spawn(root: &Path, vm_name: &str, resume: bool) -> CmdOutcome {
+    autoinstall::pipe_spawn_outcome(root, vm_name, resume)
+}
+
 /// Usage text shared by `help` and unknown-command errors.
 pub(crate) const HELP: &str = "\
-Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--keymap <raw|mac>] [--vm <name>] [--portable <dir>] <command>
+Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [--skip-cache] [--delete-old] [--repair-only] [--extended-l2|--no-extended-l2] [--keymap <raw|mac>] [--vm <name>] [--portable <dir>] <command>
 
   version                 name, version, recorded engine and channel
   doctor                  host checks (exit 1 when a blocker is found)
   diagnostics export [p]  write a redacted diagnostics bundle (zip) for a bug report
   runtime list            catalog engines and what is installed
   runtime check           verify the recorded/installed engine bundle (--check)
-  vm list                 every VM under vms/ (name, status, engine); --vm applies to status/start/stop/force-stop/restart/delete, snapshot * and compact
+  vm list                 every VM under vms/ (name, status, engine); --vm applies to status/start/stop/force-stop/restart/delete/clone, suspend/resume/fullscreen, snapshot *, compact, installer *, shot, qmp, key, type, click, mouse, drag
   vm status               launched?, pid, uptime, suspended state, QMP status
   vm start | stop         start or stop the VM (stop is graceful, then QMP quit)
   vm restart              stop the VM (when running) and start it again
   vm force-stop           power the VM off at once (same as vm stop --force)
   vm delete               delete the VM (needs --yes; --keep-files leaves vms/<name> in place)
+  vm clone [NAME]         clone the VM as a CoW overlay on its disk (NAME optional, auto-generated; --vm picks the source)
+  vm create NAME          create a VM (--cpus N --memory SIZE --disk-size SIZE --resolution WxH --displays 1..4
+                            --graphics reims|svga-safe --disk-controller nvme|ahci --audio|--no-audio
+                            --macos-version X.Y --installer-kind online|offline --installer <path> --skip-installer
+                            --forward-ssh|--forward-smb|--forward-screen-sharing --gpu VID:DID --start)
+  vm import NAME --disk P import an existing disk image as a new VM (sizing flags like create, no --disk-size)
+  vm set                  update settings in vm.toml (--cpus/--memory/--resolution/--displays/--graphics/
+                            --disk-controller/--audio|--no-audio; --vm picks the VM; applies at next start)
   vm suspend | resume     suspend to disk / resume a sealed snapshot
   vm discard-suspend      delete a sealed suspend snapshot
   vm fullscreen           toggle the guest window between borderless fullscreen and windowed
+  vm autoinstall SUB      unattended install: start|status|pause|resume|stop|preflight
+                          (start/resume need the running GUI; status/stop read the checkpoint)
+  vm provision [<name>]   stage the offline first-boot provision image (--full-name/--account/
+                          --password|--password-stdin --agree-sla; --status reads, --clear wipes)
   installer eject|attach  detach or re-attach the macOS installer image
   snapshot list           disk snapshots and usage
   snapshot create NAME    take a snapshot (NAME optional, auto-generated)
   snapshot restore NAME   roll the disk back (needs --yes)
   snapshot delete NAME    remove a snapshot (needs --yes)
-  compact | disk compact  rewrite the disk without freed clusters
+  compact | disk compact  rewrite the disk without freed clusters (--extended-l2 forces extended L2 on, --no-extended-l2 off; default is the vm.toml preference)
+  host raw-disks          list raw host disks available for passthrough
+  data migrate <DST>      copy the whole data folder to DST and repair its stored paths there
+                          --check plans only (gates+sizes, copies nothing); --skip-cache drops cache/*.tar.zst
+                          --delete-old removes the old folder's data after verification (needs --yes)
+                          --repair-only runs only the path repair against the current folder (no DST)
+                          progress goes to stderr in human mode; Ctrl+C leaves DST with its
+                          .reims-migration-incomplete marker, and re-running resumes into it
   vm resize SIZE          grow the system disk by SIZE (e.g. 256G or +64G; VM must be stopped)
   disk resize SIZE        same as vm resize
   shot <path.png>         QMP screendump of the running VM saved as PNG
@@ -403,7 +506,10 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--keymap <r
 Without --cli the GUI opens; a second launch focuses the running instance
 instead. The portable folder comes from --portable, REIMS_PORTABLE_DIR,
 the folder next to the executable (when it holds settings.toml, engines/
-or vms/), or otherwise the current directory.";
+or vms/), or otherwise the current directory.
+
+As a top-level mode (not a --cli command), `reims-studio --mcp
+[--portable <dir>]` serves an MCP server over stdio (see docs/MCP.md).";
 
 fn help_outcome() -> CmdOutcome {
     CmdOutcome::ok(
@@ -411,10 +517,13 @@ fn help_outcome() -> CmdOutcome {
             "commands": [
                 "version", "doctor", "diagnostics export", "runtime list", "runtime check",
                 "vm list", "vm status", "vm start", "vm stop", "vm force-stop", "vm restart",
-                "vm delete", "vm suspend", "vm resume",
-                "vm discard-suspend", "vm fullscreen", "installer eject", "installer attach",
+                "vm delete", "vm clone", "vm create", "vm import", "vm set",
+                "vm suspend", "vm resume",
+                "vm discard-suspend", "vm fullscreen", "vm autoinstall", "vm provision",
+                "installer eject", "installer attach",
                 "snapshot list", "snapshot create", "snapshot restore",
                 "snapshot delete", "compact", "disk compact", "vm resize", "disk resize",
+                "host raw-disks", "data migrate",
                 "shot", "qmp", "key", "type",
                 "click", "mouse", "drag", "focus", "update check"
             ]
@@ -436,7 +545,12 @@ fn resolve_engine(root: &Path, channel: Channel) -> Option<String> {
 }
 
 fn vm_config(root: &Path) -> Result<VmConfig, String> {
-    crate::vm::read_vm_config(root, reims_engine_mgr::DEFAULT_VM).map_err(|error| error.to_string())
+    vm_config_for(root, reims_engine_mgr::DEFAULT_VM)
+}
+
+/// The saved config of one named VM (`vms/<name>/vm.toml`).
+pub(super) fn vm_config_for(root: &Path, name: &str) -> Result<VmConfig, String> {
+    crate::vm::read_vm_config(root, name).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -527,6 +641,10 @@ mod tests {
             (vec!["--portable", "/tmp/x", "vm", "suspend"], long),
             (vec!["vm", "suspend", "--portable=/tmp/x"], long),
             (vec!["--keymap", "mac", "vm", "resume"], long),
+            (vec!["vm", "create", "new-vm", "--cpus", "4"], long),
+            (vec!["vm", "create", "--skip-installer", "new-vm"], long),
+            (vec!["vm", "import", "imp-vm", "--disk", "src.qcow2"], long),
+            (vec!["vm", "set", "--cpus", "8"], default),
             (vec!["vm", "start"], default),
             (vec!["--json", "vm", "status"], default),
             (vec!["vm", "--json", "stop"], default),
@@ -620,6 +738,71 @@ mod tests {
     }
 
     #[test]
+    fn parses_data_migrate_and_extended_l2_flags_anywhere() {
+        let (_, path, args, flags) = parse_cli(&[
+            String::from("data"),
+            String::from("migrate"),
+            String::from("--check"),
+            String::from("D:/new-zone"),
+            String::from("--skip-cache"),
+            String::from("--delete-old"),
+            String::from("--yes"),
+        ]);
+        assert_eq!(path, ["data", "migrate"]);
+        assert_eq!(args, ["D:/new-zone"]);
+        assert!(flags.check && flags.skip_cache && flags.delete_old && flags.yes);
+        assert!(!flags.repair_only);
+        assert_eq!(flags.extended_l2, None);
+
+        let (_, path, args, flags) =
+            parse_cli(&[String::from("--extended-l2"), String::from("compact")]);
+        assert_eq!(path, ["compact"]);
+        assert!(args.is_empty());
+        assert_eq!(flags.extended_l2, Some(true));
+
+        let (_, _, _, flags) = parse_cli(&[
+            String::from("disk"),
+            String::from("compact"),
+            String::from("--no-extended-l2"),
+        ]);
+        assert_eq!(flags.extended_l2, Some(false));
+
+        let (_, path, args, _) = parse_cli(&[String::from("host"), String::from("raw-disks")]);
+        assert_eq!(path, ["host", "raw-disks"]);
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn only_list_clone_and_data_migrate_are_local_only() {
+        let path = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(super::is_local_only(&path(&["data", "migrate"])));
+        assert!(super::is_local_only(&path(&["vm", "list"])));
+        assert!(super::is_local_only(&path(&["vm", "clone"])));
+        assert!(!super::is_local_only(&path(&["vm", "status"])));
+        assert!(!super::is_local_only(&path(&["doctor"])));
+        assert!(!super::is_local_only(&path(&["host", "raw-disks"])));
+        // Pipe protocol v2 carries the VM name, so a non-default --vm
+        // target is no longer local-only for any command: the running
+        // instance re-validates and executes it there.
+        for words in [
+            &["vm", "status"][..],
+            &["shot"][..],
+            &["key"][..],
+            &["vm", "suspend"][..],
+        ] {
+            assert!(
+                !super::is_local_only(&path(words)),
+                "{words:?} with --vm other-vm must pipe v2, not run local"
+            );
+        }
+    }
+
+    #[test]
     fn vm_delete_requires_confirmation() {
         let directory = tempfile::tempdir().expect("temp dir");
         let outcome = execute(
@@ -650,6 +833,63 @@ mod tests {
         assert_eq!(outcome.data["deleted"], true);
         assert_eq!(outcome.data["existed"], false);
         assert_eq!(outcome.data["name"], reims_engine_mgr::DEFAULT_VM);
+    }
+
+    #[test]
+    fn vm_clone_usage_errors_and_failure_shape() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        let clone_path = || vec![String::from("vm"), String::from("clone")];
+
+        // An unsafe name, the source's own name and extra args are usage
+        // errors (exit 2) before anything is read or created.
+        for (args, flags) in [
+            (vec![String::from("../escape")], Flags::default()),
+            (
+                vec![String::from(reims_engine_mgr::DEFAULT_VM)],
+                Flags::default(),
+            ),
+            (
+                vec![String::from("one"), String::from("two")],
+                Flags::default(),
+            ),
+        ] {
+            let outcome = execute(root, &clone_path(), &args, &flags);
+            assert_eq!(outcome.code, 2, "{}: {}", args.join(" "), outcome.human);
+        }
+
+        // No name: auto-naming is attempted against the inventory; with no
+        // such VM the operational failure carries cloned:false + source.
+        let outcome = execute(root, &clone_path(), &[], &Flags::default());
+        assert_eq!(outcome.code, 1, "{}", outcome.human);
+        assert_eq!(outcome.data["cloned"], false);
+        assert_eq!(outcome.data["source"], reims_engine_mgr::DEFAULT_VM);
+        assert_eq!(outcome.data["name"], serde_json::Value::Null);
+
+        // With a name, the requested name rides the failure data.
+        let outcome = execute(
+            root,
+            &clone_path(),
+            &[String::from("my-clone")],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 1, "{}", outcome.human);
+        assert_eq!(outcome.data["cloned"], false);
+        assert_eq!(outcome.data["name"], "my-clone");
+
+        // --vm picks the source.
+        let flags = Flags {
+            vm: Some(String::from("other-vm")),
+            ..Flags::default()
+        };
+        let outcome = execute(root, &clone_path(), &[], &flags);
+        assert_eq!(outcome.code, 1, "{}", outcome.human);
+        assert_eq!(outcome.data["source"], "other-vm");
     }
 
     #[test]
@@ -816,6 +1056,34 @@ mod tests {
     }
 
     #[test]
+    fn parses_vm_autoinstall_two_word_path_with_subcommand_arg() {
+        // `vm autoinstall status --json --vm other-vm`: two-word path,
+        // subcommand in args, flags anywhere.
+        let (_, path, args, flags) = parse_cli(&[
+            String::from("vm"),
+            String::from("autoinstall"),
+            String::from("status"),
+            String::from("--json"),
+            String::from("--vm=other-vm"),
+        ]);
+        assert_eq!(path, ["vm", "autoinstall"]);
+        assert_eq!(args, ["status"]);
+        assert!(flags.json);
+        assert_eq!(flags.vm.as_deref(), Some("other-vm"));
+
+        let (_, path, args, _) = parse_cli(&[
+            String::from("--json"),
+            String::from("vm"),
+            String::from("--vm"),
+            String::from("other-vm"),
+            String::from("autoinstall"),
+            String::from("preflight"),
+        ]);
+        assert_eq!(path, ["vm", "autoinstall"]);
+        assert_eq!(args, ["preflight"]);
+    }
+
+    #[test]
     fn splits_resize_command_words_from_the_size() {
         let (_, path, args, _) = parse_cli(&[
             String::from("vm"),
@@ -875,10 +1143,13 @@ mod tests {
     // process name, so no test process can stand in for QEMU here.
 
     /// A recorded engine, a dummy disk and a saved config, so `vm resize`
-    /// resolves the bundled `qemu-img` path under the temp root.
-    #[cfg(unix)]
-    fn write_resize_fixture(root: &std::path::Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
+    /// resolves the bundled `qemu-img` path under the temp root. Returns
+    /// the disk and the shim path: the resize tests inject the shim
+    /// through the `resize_outcome_inner` resolver seam (production
+    /// resolves `bin/qemu-img.exe` on Windows, which no script can
+    /// occupy). Shim bodies are the dual-host pair `disk.rs` uses for
+    /// its direct `resize_disk` tests, via the shared testkit writer.
+    fn write_resize_fixture(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         std::fs::write(
             root.join("settings.toml"),
             "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
@@ -900,43 +1171,36 @@ mod tests {
         let engine = root.join("engines").join("test-engine");
         std::fs::create_dir_all(engine.join("bin")).expect("engine bin");
         std::fs::write(engine.join("manifest.json"), "{}").expect("manifest");
-        let shim = engine.join("bin").join("qemu-img");
-        std::fs::write(
-            &shim,
-            "#!/bin/sh\n\
-             printf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/argv.log\"\n\
-             if [ \"$1\" = \"resize\" ]; then printf '%s' \"274877906944\" > \"$2.resize-size\"; echo resized; exit 0; fi\n\
-             V=137438953472\n\
-             if [ -f \"$4.resize-size\" ]; then V=$(cat \"$4.resize-size\"); fi\n\
-             printf '{\"format\":\"qcow2\",\"actual-size\":1024,\"virtual-size\":%s,\"snapshots\":[]}\\n' \"$V\"\n",
-        )
-        .expect("shim");
-        let mut permissions = std::fs::metadata(&shim).expect("shim meta").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&shim, permissions).expect("shim mode");
+        let shim = reims_testkit::write_executable(
+            &engine.join("bin"),
+            "qemu-img",
+            "@echo off\r\necho %*>>\"%~dp0argv.log\"\r\nif \"%1\"==\"resize\" goto resize\r\nset V=137438953472\r\nif exist \"%4.resize-size\" set /p V=<%4.resize-size\r\necho {\"format\":\"qcow2\",\"actual-size\":1024,\"virtual-size\":%V%,\"snapshots\":[]}\r\nexit /b 0\r\n:resize\r\necho 274877906944>\"%2.resize-size\"\r\necho resized\r\nexit /b 0\r\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/argv.log\"\nif [ \"$1\" = \"resize\" ]; then printf '%s' \"274877906944\" > \"$2.resize-size\"; echo resized; exit 0; fi\nV=137438953472\nif [ -f \"$4.resize-size\" ]; then V=$(cat \"$4.resize-size\"); fi\nprintf '{\"format\":\"qcow2\",\"actual-size\":1024,\"virtual-size\":%s,\"snapshots\":[]}\\n' \"$V\"\n",
+        );
         let disk = vm_dir.join("disk.qcow2");
         std::fs::write(&disk, b"qcow2").expect("disk");
-        disk
+        (disk, shim)
     }
 
-    /// The full CLI resize over a fake `qemu-img`: canned 128 GiB info, the
-    /// resize writes its sidecar, the re-info reads 256 GiB back. (Unix
-    /// only: the tool path resolves to `qemu-img.exe` on Windows, and a
-    /// script cannot stand in for a PE binary — the Windows coverage of the
-    /// same shim drives `resize_disk` directly in `disk.rs`.)
-    #[cfg(unix)]
+    /// The full resize outcome over a fake `qemu-img`: canned 128 GiB
+    /// info, the resize writes its sidecar, the re-info reads 256 GiB
+    /// back. Dual-host through the `resize_outcome_inner` resolver
+    /// seam: production resolves `bin/qemu-img.exe` on Windows, where
+    /// no `.cmd` shim can occupy an `.exe` name for `CreateProcess`,
+    /// so the resolver is pointed at the testkit shim instead (the
+    /// import seam's pattern; `resize_disk` itself already took its
+    /// tool path explicitly).
     #[test]
     fn fake_qemu_img_resize_grows_128_to_256_gib() {
         let directory = tempfile::tempdir().expect("temp dir");
         let root = directory.path();
-        let disk = write_resize_fixture(root);
+        let (disk, shim) = write_resize_fixture(root);
+        let resolver = |_root: &std::path::Path,
+                        _engine_id: &str,
+                        _tool_kind: reims_engine_mgr::Tool| { shim.clone() };
 
-        let outcome = execute(
-            root,
-            &["vm".to_owned(), "resize".to_owned()],
-            &[String::from("256G")],
-            &Flags::default(),
-        );
+        let outcome =
+            super::snapshot::resize_outcome_inner(root, &[String::from("256G")], &resolver);
         assert_eq!(outcome.code, 0, "{}", outcome.human);
         assert_eq!(outcome.data["path"], disk.to_string_lossy().into_owned());
         assert_eq!(outcome.data["old_virtual_bytes"], 137_438_953_472_u64);
@@ -983,20 +1247,18 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn resize_with_an_invalid_size_is_a_usage_error() {
         let directory = tempfile::tempdir().expect("temp dir");
         let root = directory.path();
-        let _disk = write_resize_fixture(root);
+        let (_disk, shim) = write_resize_fixture(root);
+        let resolver = |_root: &std::path::Path,
+                        _engine_id: &str,
+                        _tool_kind: reims_engine_mgr::Tool| { shim.clone() };
 
         for size in ["abc", "64G", "128G"] {
-            let outcome = execute(
-                root,
-                &["disk".to_owned(), "resize".to_owned()],
-                &[String::from(size)],
-                &Flags::default(),
-            );
+            let outcome =
+                super::snapshot::resize_outcome_inner(root, &[String::from(size)], &resolver);
             assert_eq!(outcome.code, 2, "{size}: {}", outcome.human);
         }
     }
@@ -1011,7 +1273,15 @@ mod tests {
             &Flags::default(),
         );
         assert_eq!(outcome.code, 0, "{}", outcome.human);
-        for command in ["vm restart", "vm delete", "vm force-stop"] {
+        for command in [
+            "vm restart",
+            "vm delete",
+            "vm clone",
+            "vm force-stop",
+            "vm create",
+            "vm import",
+            "vm set",
+        ] {
             assert!(outcome.human.contains(command), "{}", outcome.human);
             let commands = outcome.data["commands"]
                 .as_array()
@@ -1500,5 +1770,266 @@ mod tests {
             .collect();
         assert_eq!(keys, ["h", "e", "l", "l", "o"]);
         let _ = std::fs::remove_file(&socket);
+    }
+
+    /// One started fake QMP peer: socket path, stop flag, server thread.
+    type FakeQmpPeer = (
+        PathBuf,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<(Vec<serde_json::Value>, usize)>,
+    );
+
+    /// Starts a fake QMP peer for `vm` on the socket the production
+    /// code dials for that VM, accepting successive connections like
+    /// QEMU. Returns the socket path, the stop flag and the server
+    /// thread (which yields every captured request).
+    fn start_fake_qmp_for<F>(root: &std::path::Path, vm: &str, handler: F) -> FakeQmpPeer
+    where
+        F: FnMut(&serde_json::Value, &mut Vec<serde_json::Value>) -> crate::qmp::FakeAction
+            + Send
+            + 'static,
+    {
+        let socket = crate::actions::ctl::qmp_socket_path(root, vm);
+        if let Some(parent) = socket.parent() {
+            std::fs::create_dir_all(parent).expect("socket parent dir");
+        }
+        let listener = crate::qmp::bind_fake_qmp_socket(&socket).expect("fake qmp listener");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server = std::thread::spawn(move || {
+            crate::qmp::serve_fake_qmp_listener(listener, &server_stop, handler)
+        });
+        (socket, stop, server)
+    }
+
+    /// Stops a fake_QMP peer started by [`start_fake_qmp_for`] and
+    /// returns the requests it captured (session commands included —
+    /// callers filter by `execute` themselves).
+    fn stop_fake_qmp_for(
+        socket: &std::path::Path,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        server: std::thread::JoinHandle<(Vec<serde_json::Value>, usize)>,
+    ) -> Vec<serde_json::Value> {
+        crate::qmp::invalidate_qmp_session();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::qmp::wake_fake_qmp_listener(socket).expect("wake fake qmp listener");
+        let (captured, _connections) = server.join().expect("fake qmp server");
+        let _ = std::fs::remove_file(socket);
+        captured
+    }
+
+    /// Two VM folders whose saved keymaps differ (default raw, other
+    /// macOS), for the per-VM QMP parity tests.
+    fn write_two_vm_keymap_fixture(root: &std::path::Path) {
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        for (name, keymap) in [
+            (
+                reims_engine_mgr::DEFAULT_VM,
+                reims_core::prelude::KeymapConfig::raw(),
+            ),
+            ("other-vm", reims_core::prelude::KeymapConfig::macos()),
+        ] {
+            let vm_dir = root.join("vms").join(name);
+            std::fs::create_dir_all(&vm_dir).expect("vm dir");
+            let mut config = reims_core::prelude::VmConfig::new(name);
+            config.keymap = keymap;
+            std::fs::write(
+                vm_dir.join("vm.toml"),
+                toml::to_string(&config).expect("serialize"),
+            )
+            .expect("vm.toml");
+        }
+    }
+
+    fn input_fake_handler(
+        request: &serde_json::Value,
+        _captured: &mut Vec<serde_json::Value>,
+    ) -> crate::qmp::FakeAction {
+        match request["execute"].as_str() {
+            Some("send-key" | "input-send-event") => {
+                crate::qmp::FakeAction::Reply(serde_json::json!({ "return": {} }))
+            }
+            _ => crate::qmp::FakeAction::AutoReply,
+        }
+    }
+
+    fn keys_of(request: &serde_json::Value) -> Vec<String> {
+        request["arguments"]["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .map(|frame| frame["data"].as_str().expect("qcode").to_owned())
+            .collect()
+    }
+
+    /// Per-VM parity over two fake QMP sockets: `key`/`type`/`click`
+    /// for `other-vm` hit only that VM's socket, and the keymap comes
+    /// from that VM's own `vm.toml` (other-vm's macOS preset turns
+    /// ctrl+c into Cmd+C; the default VM's raw keymap keeps ctrl+c).
+    #[test]
+    fn fake_qmp_inputs_hit_only_the_target_vms_socket_and_keymap() {
+        let _session_lock = crate::qmp::lock_for_test();
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        write_two_vm_keymap_fixture(root);
+        let (default_socket, default_stop, default_server) =
+            start_fake_qmp_for(root, reims_engine_mgr::DEFAULT_VM, input_fake_handler);
+        let (other_socket, other_stop, other_server) =
+            start_fake_qmp_for(root, "other-vm", input_fake_handler);
+
+        // key on the default VM: raw keymap, ctrl stays ctrl.
+        let outcome = execute(
+            root,
+            &["key".to_owned()],
+            &[String::from("ctrl+c")],
+            &Flags::default(),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+
+        let other_flags = Flags {
+            vm: Some(String::from("other-vm")),
+            ..Flags::default()
+        };
+
+        // key on other-vm: its saved macOS keymap turns ctrl into meta.
+        let outcome = execute(
+            root,
+            &["key".to_owned()],
+            &[String::from("ctrl+c")],
+            &other_flags,
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+
+        // type and click on other-vm.
+        let outcome = execute(
+            root,
+            &["type".to_owned()],
+            &[String::from("hi")],
+            &other_flags,
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        let outcome = execute(
+            root,
+            &["click".to_owned()],
+            &[String::from("10"), String::from("20")],
+            &other_flags,
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+
+        let default_captured = stop_fake_qmp_for(&default_socket, &default_stop, default_server);
+        let other_captured = stop_fake_qmp_for(&other_socket, &other_stop, other_server);
+
+        let only = |captured: &[serde_json::Value], execute: &str| -> Vec<serde_json::Value> {
+            captured
+                .iter()
+                .filter(|request| request["execute"] == execute)
+                .cloned()
+                .collect()
+        };
+
+        // Default socket: exactly its own one raw ctrl+c, nothing else.
+        let default_keys = only(&default_captured, "send-key");
+        assert_eq!(default_keys.len(), 1, "{default_keys:?}");
+        assert_eq!(keys_of(&default_keys[0]), ["ctrl", "c"]);
+        assert!(
+            only(&default_captured, "input-send-event").is_empty(),
+            "no pointer command may leak to the default VM"
+        );
+
+        // Other socket: its own meta+c, the typed h/i, and the click's
+        // three input-send-event frames — and nothing from the default.
+        let other_keys = only(&other_captured, "send-key");
+        assert_eq!(other_keys.len(), 3, "{other_keys:?}");
+        assert_eq!(keys_of(&other_keys[0]), ["meta_l", "c"]);
+        assert_eq!(keys_of(&other_keys[1]), ["h"]);
+        assert_eq!(keys_of(&other_keys[2]), ["i"]);
+        assert_eq!(only(&other_captured, "input-send-event").len(), 3);
+    }
+
+    /// `shot` for a non-default VM captures through that VM's QMP
+    /// socket (and only that socket), writing that VM's frame.
+    #[test]
+    fn fake_qmp_shot_for_other_vm_writes_that_vms_frame() {
+        let _session_lock = crate::qmp::lock_for_test();
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        write_two_vm_keymap_fixture(root);
+
+        // Distinct PPM frames: default 1x1 red, other 2x1 green/blue.
+        let default_ppm = b"P6\n1 1\n255\n\xff\x00\x00".to_vec();
+        let other_ppm = b"P6\n2 1\n255\n\x00\xff\x00\x00\x00\xff".to_vec();
+        let screendump_handler = |ppm: Vec<u8>| {
+            move |request: &serde_json::Value, _captured: &mut Vec<serde_json::Value>| match request
+                ["execute"]
+                .as_str()
+            {
+                Some("screendump") => {
+                    let filename = request["arguments"]["filename"]
+                        .as_str()
+                        .expect("screendump filename");
+                    // A real reims-ctl start creates the VM's ctl
+                    // directory; the fixture only has vms/<name>, so
+                    // the handler creates the dump's parent itself.
+                    if let Some(parent) = std::path::Path::new(filename).parent() {
+                        std::fs::create_dir_all(parent).expect("dump parent dir");
+                    }
+                    std::fs::write(filename, &ppm).expect("write fake dump");
+                    crate::qmp::FakeAction::Reply(serde_json::json!({ "return": {} }))
+                }
+                _ => crate::qmp::FakeAction::AutoReply,
+            }
+        };
+        let (default_socket, default_stop, default_server) = start_fake_qmp_for(
+            root,
+            reims_engine_mgr::DEFAULT_VM,
+            screendump_handler(default_ppm),
+        );
+        let (other_socket, other_stop, other_server) =
+            start_fake_qmp_for(root, "other-vm", screendump_handler(other_ppm));
+
+        let out = root.join("other-shot.png");
+        let flags = Flags {
+            vm: Some(String::from("other-vm")),
+            ..Flags::default()
+        };
+        let outcome = execute(
+            root,
+            &["shot".to_owned()],
+            &[out.to_string_lossy().into_owned()],
+            &flags,
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert_eq!(outcome.data["width"], 2);
+        assert_eq!(outcome.data["height"], 1);
+
+        let default_captured = stop_fake_qmp_for(&default_socket, &default_stop, default_server);
+        let other_captured = stop_fake_qmp_for(&other_socket, &other_stop, other_server);
+        let dumps = |captured: &[serde_json::Value]| {
+            captured
+                .iter()
+                .filter(|request| request["execute"] == "screendump")
+                .count()
+        };
+        assert_eq!(dumps(&default_captured), 0, "default VM must not be shot");
+        assert_eq!(dumps(&other_captured), 1, "other VM shot exactly once");
+
+        // The written PNG is other-vm's 2x1 frame, pixel for pixel.
+        let bytes = std::fs::read(&out).expect("shot png");
+        assert_eq!(bytes[0..8], [137, 80, 78, 71, 13, 10, 26, 10], "PNG magic");
+        let decoded = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .expect("png format")
+            .decode()
+            .expect("decode shot")
+            .to_rgba8();
+        assert_eq!((decoded.width(), decoded.height()), (2, 1));
+        assert_eq!(decoded.get_pixel(0, 0).0, [0, 255, 0, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255, 255]);
     }
 }

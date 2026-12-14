@@ -7,7 +7,26 @@ use serde_json::{Value, json};
 
 use super::{CmdOutcome, Flags, resolve_engine, settings, target_vm, vm_config};
 
+/// Resolves one engine tool inside its bundle: `(portable root, engine
+/// id, tool) -> path`. The production resolver is the bundle layout
+/// ([`tool`]); the resize outcome takes it injected so its
+/// happy-path test can point `qemu-img` at a script shim on every
+/// host (no `.cmd` batch file can occupy the bundle's
+/// `bin/qemu-img.exe` name on Windows) — the `ToolResolver` pattern
+/// of the import seam in `create.rs`.
+type ToolResolver<'a> = dyn Fn(&Path, &str, Tool) -> PathBuf + 'a;
+
 fn snapshot_paths(root: &Path, name: &str) -> Result<(PathBuf, PathBuf), String> {
+    snapshot_paths_with(root, name, &|root, engine_id, tool_kind| {
+        tool(root, engine_id, tool_kind)
+    })
+}
+
+fn snapshot_paths_with(
+    root: &Path,
+    name: &str,
+    resolve_tool: &ToolResolver<'_>,
+) -> Result<(PathBuf, PathBuf), String> {
     let engine_id = if name == reims_engine_mgr::DEFAULT_VM {
         let settings = settings(root)?;
         resolve_engine(root, settings.channel).ok_or_else(|| String::from("no engine selected"))?
@@ -21,7 +40,17 @@ fn snapshot_paths(root: &Path, name: &str) -> Result<(PathBuf, PathBuf), String>
             .map(ToOwned::to_owned)
             .ok_or_else(|| format!("VM {name}'s engine bundle is not installed (see vm list)"))?
     };
-    let img = tool(root, &engine_id, Tool::QemuImg);
+    let img = resolve_tool(root, &engine_id, Tool::QemuImg);
+    // A raw-passthrough VM has no qcow2 image: snapshot, compact and
+    // resize all refuse here, centrally, before any tool runs.
+    if let Some(config) = crate::load_vm_config(root, name)
+        && let Err(error) = crate::disk::ensure_image_disk(
+            &config,
+            "raw host disks do not support snapshot, compact or resize operations",
+        )
+    {
+        return Err(error);
+    }
     let disk = vm_dir(root, name).join("disk.qcow2");
     Ok((img, disk))
 }
@@ -39,6 +68,12 @@ pub(super) fn snapshot_list_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
                 crate::ui::format::bytes(list.disk_virtual_bytes),
                 list.snapshots.len(),
             );
+            if let Some(enabled) = list.extended_l2 {
+                human.push_str(&format!(
+                    "extended L2: {}\n",
+                    if enabled { "on" } else { "off" }
+                ));
+            }
             let items: Vec<Value> = list
                 .snapshots
                 .iter()
@@ -65,6 +100,7 @@ pub(super) fn snapshot_list_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
                     "disk_actual_bytes": list.disk_actual_bytes,
                     "disk_virtual_bytes": list.disk_virtual_bytes,
                     "format": list.format,
+                    "extended_l2": list.extended_l2,
                 }),
                 human.trim_end().to_owned(),
             )
@@ -180,6 +216,20 @@ fn vm_is_live(root: &Path) -> bool {
 /// and the guest APFS expansion is left to the user (Phase 1: the command
 /// is printed, never typed into the guest).
 pub(super) fn resize_outcome(root: &Path, args: &[String]) -> CmdOutcome {
+    resize_outcome_inner(root, args, &|root, engine_id, tool_kind| {
+        tool(root, engine_id, tool_kind)
+    })
+}
+
+/// [`resize_outcome`] with the `qemu-img` resolution injected (see
+/// [`ToolResolver`]): production resolves `bin/qemu-img.exe` on
+/// Windows, tests point it at a `reims_testkit::write_executable`
+/// shim so the full resize outcome runs dual-host.
+pub(super) fn resize_outcome_inner(
+    root: &Path,
+    args: &[String],
+    resolve_tool: &ToolResolver<'_>,
+) -> CmdOutcome {
     let Some(spec) = args.first() else {
         return CmdOutcome::usage("disk resize requires a size, e.g. 256G or +64G");
     };
@@ -192,7 +242,7 @@ pub(super) fn resize_outcome(root: &Path, args: &[String]) -> CmdOutcome {
             "VM is suspended; resume or discard the suspend state before resizing the disk",
         );
     }
-    let (img, disk) = match snapshot_paths(root, reims_engine_mgr::DEFAULT_VM) {
+    let (img, disk) = match snapshot_paths_with(root, reims_engine_mgr::DEFAULT_VM, resolve_tool) {
         Ok(paths) => paths,
         Err(error) => return CmdOutcome::fail(error),
     };
@@ -238,6 +288,22 @@ pub(super) fn resize_outcome(root: &Path, args: &[String]) -> CmdOutcome {
 }
 
 pub(super) fn compact_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
+    // An explicit `--extended-l2`/`--no-extended-l2` flag decides;
+    // without one the saved preference in vm.toml decides, exactly
+    // like the GUI checkbox seeded from the same preference.
+    let preference = flags.extended_l2.unwrap_or_else(|| {
+        crate::load_vm_config(root, target_vm(flags)).is_some_and(|config| config.disk_extended_l2)
+    });
+    compact_outcome_with_l2(root, flags, preference)
+}
+
+/// [`compact_outcome`] with an explicit extended-L2 choice: the entry
+/// the dispatcher's `--extended-l2` flag will call.
+pub(super) fn compact_outcome_with_l2(
+    root: &Path,
+    flags: &Flags,
+    enable_extended_l2: bool,
+) -> CmdOutcome {
     let name = target_vm(flags);
     if crate::vm::vm_is_running_for(root, name) {
         return CmdOutcome::fail("VM is running; stop it before compacting the disk");
@@ -253,20 +319,85 @@ pub(super) fn compact_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
         Err(error) => return CmdOutcome::fail(error),
     };
     let progress = Arc::new(AtomicU64::new(0));
-    match crate::disk::compact_disk(&img, &disk, &progress, crate::i18n::Locale::ENGLISH) {
-        Ok(result) => CmdOutcome::ok(
-            json!({
-                "before_bytes": result.before_bytes,
-                "after_bytes": result.after_bytes,
-                "reclaimed_bytes": result.reclaimed_bytes,
-            }),
-            format!(
-                "Disk compacted: {} reclaimed ({} -> {}).",
-                crate::ui::format::bytes(result.reclaimed_bytes),
-                crate::ui::format::bytes(result.before_bytes),
-                crate::ui::format::bytes(result.after_bytes),
-            ),
-        ),
+    match crate::disk::compact_disk_with_l2(
+        &img,
+        &disk,
+        &progress,
+        enable_extended_l2,
+        crate::i18n::Locale::ENGLISH,
+    ) {
+        Ok(result) => {
+            // The rewritten image's extended-L2 state becomes the saved
+            // preference, as the GUI's compact handler persists it.
+            if let Ok(mut config) = crate::vm::read_vm_config(root, name)
+                && config.disk_extended_l2 != result.extended_l2_enabled
+            {
+                config.disk_extended_l2 = result.extended_l2_enabled;
+                let _ = crate::fsutil::write_toml(&vm_dir(root, name).join("vm.toml"), &config);
+            }
+            CmdOutcome::ok(
+                json!({
+                    "before_bytes": result.before_bytes,
+                    "after_bytes": result.after_bytes,
+                    "reclaimed_bytes": result.reclaimed_bytes,
+                    "extended_l2_enabled": result.extended_l2_enabled,
+                }),
+                format!(
+                    "Disk compacted: {} reclaimed ({} -> {}).",
+                    crate::ui::format::bytes(result.reclaimed_bytes),
+                    crate::ui::format::bytes(result.before_bytes),
+                    crate::ui::format::bytes(result.after_bytes),
+                ),
+            )
+        }
+        Err(error) => CmdOutcome::fail(format!("{error}")),
+    }
+}
+
+/// `host raw-disks`: the fail-closed raw-passthrough candidate listing.
+pub(super) fn raw_disks_outcome(root: &Path) -> CmdOutcome {
+    match reims_platform::list_raw_disks(root) {
+        Ok(candidates) => {
+            let mut human = String::new();
+            let items: Vec<Value> = candidates
+                .iter()
+                .map(|candidate| {
+                    let mut line = format!(
+                        "{} · {} · {}",
+                        candidate.device_path,
+                        candidate.label,
+                        crate::ui::format::bytes(candidate.size_bytes),
+                    );
+                    if candidate.is_apfs {
+                        line.push_str(" · APFS");
+                    }
+                    line.push_str(if candidate.offline {
+                        " · offline"
+                    } else {
+                        " · online"
+                    });
+                    human.push_str(&line);
+                    human.push('\n');
+                    json!({
+                        "device_path": candidate.device_path,
+                        "disk_number": candidate.disk_number,
+                        "partition_number": candidate.partition_number,
+                        "size_bytes": candidate.size_bytes,
+                        "label": candidate.label,
+                        "is_apfs": candidate.is_apfs,
+                        "offline": candidate.offline,
+                        "read_only": candidate.read_only,
+                    })
+                })
+                .collect();
+            if items.is_empty() {
+                human.push_str(
+                    "No raw disk candidates (system and portable disks, \
+                                mounted volumes and EFI/MSR/WinRE partitions are excluded).\n",
+                );
+            }
+            CmdOutcome::ok(json!({ "raw_disks": items }), human.trim_end().to_owned())
+        }
         Err(error) => CmdOutcome::fail(format!("{error}")),
     }
 }

@@ -6,7 +6,7 @@ use reims_core::prelude::{EngineManifest, load_toml};
 use reims_engine_mgr::{engine_dir, vm_dir};
 use serde_json::{Value, json};
 
-use super::{CmdOutcome, Flags, resolve_engine, settings, target_vm, vm_config};
+use super::{CmdOutcome, Flags, resolve_engine, settings, target_vm, vm_config_for};
 
 /// Pid from `name`'s pidfile plus process-creation uptime, when QEMU lives.
 fn live_pid(root: &Path, name: &str) -> Option<(u32, Option<u64>)> {
@@ -312,7 +312,7 @@ pub(super) fn vm_delete_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
     };
     match crate::delete_vm_sync(root, name, engine_id.as_deref(), flags.keep_files) {
         Ok(outcome) => {
-            let human = if outcome.existed {
+            let mut human = if outcome.existed {
                 if outcome.keep_files {
                     format!("VM {name} deleted; its files were kept.")
                 } else {
@@ -321,6 +321,12 @@ pub(super) fn vm_delete_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
             } else {
                 format!("No VM named {name} to delete.")
             };
+            if outcome.provision_wipe_pending {
+                human.push_str(
+                    " Warning: the provision image could not be wiped now \
+                     (wipe pending; it is never re-attached unwiped).",
+                );
+            }
             CmdOutcome::ok(
                 json!({
                     "deleted": true,
@@ -330,6 +336,8 @@ pub(super) fn vm_delete_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
                     "registration_removed": outcome.registration_removed,
                     "vm_dir_removed": outcome.vm_dir_removed,
                     "suspend_discarded": outcome.suspend_discarded,
+                    "provision_wiped": outcome.provision_wiped,
+                    "provision_wipe_pending": outcome.provision_wipe_pending,
                 }),
                 human,
             )
@@ -346,6 +354,23 @@ pub(super) fn vm_delete_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
                 message,
             )
         }
+        Err(crate::VmDeleteError::BackingInUse(children)) => {
+            let message = format!(
+                "VM is the backing disk for cloned VM(s) {}; \
+                 delete those clones before deleting this VM",
+                children.join(", ")
+            );
+            CmdOutcome::fail_with(
+                json!({
+                    "error": message,
+                    "deleted": false,
+                    "backing_in_use": true,
+                    "children": children,
+                    "name": name,
+                }),
+                message,
+            )
+        }
         Err(crate::VmDeleteError::Failed(message)) => CmdOutcome::fail_with(
             json!({ "error": message, "deleted": false, "name": name }),
             message,
@@ -353,11 +378,93 @@ pub(super) fn vm_delete_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
     }
 }
 
-/// The sealed-pair expectation for suspend/resume, from the stored config.
-fn expectation(root: &Path) -> Result<crate::suspend::SuspendExpectation, String> {
-    let config = vm_config(root)?;
-    let settings = settings(root)?;
-    let engine_id = resolve_engine(root, settings.channel).unwrap_or_default();
+/// `vm clone [NAME]`: clone the `--vm` target (default VM otherwise) as a
+/// CoW overlay on its disk. Local-only (`dispatch` never pipes it: the
+/// clone is new folders plus a registration, not a lifecycle probe of the
+/// instance the GUI owns). An unsafe name — or the source's own name — is
+/// a usage error (exit 2) before anything is touched.
+pub(super) fn vm_clone_outcome(root: &Path, args: &[String], flags: &Flags) -> CmdOutcome {
+    let source = target_vm(flags).to_owned();
+    let name: Option<String> = match args {
+        [] => None,
+        [raw] => Some(raw.trim().to_owned()),
+        _ => {
+            return CmdOutcome::usage("vm clone takes at most one argument: the new VM's name");
+        }
+    };
+    if let Some(name) = &name {
+        if !reims_core::contracts::is_safe_name(name) {
+            return CmdOutcome::usage(format!(
+                "unsafe clone name '{name}': must be a safe single folder name"
+            ));
+        }
+        if name.eq_ignore_ascii_case(&source) {
+            return CmdOutcome::usage("clone name must differ from the source VM name");
+        }
+    }
+    let settings = match settings(root) {
+        Ok(settings) => settings,
+        Err(error) => {
+            return CmdOutcome::fail_with(
+                json!({
+                    "error": error,
+                    "cloned": false,
+                    "source": source,
+                    "name": name,
+                }),
+                error,
+            );
+        }
+    };
+    match crate::clone_vm_sync(
+        root,
+        &source,
+        name.as_deref(),
+        &settings.gpu_select,
+        crate::i18n::Locale::ENGLISH,
+    ) {
+        Ok(outcome) => CmdOutcome::ok(
+            json!({
+                "cloned": true,
+                "source": outcome.source,
+                "name": outcome.name,
+                "mac": outcome.mac,
+                "backing_file": outcome.backing_file,
+                "virtual_bytes": outcome.virtual_bytes,
+            }),
+            format!(
+                "Cloned {} -> {} (MAC {}, backing {}).",
+                outcome.source, outcome.name, outcome.mac, outcome.backing_file
+            ),
+        ),
+        Err(error) => {
+            let message = error.to_string();
+            let mut data = json!({
+                "error": message,
+                "cloned": false,
+                "source": source,
+                "name": name,
+            });
+            match &error {
+                crate::vm_clone::VmCloneError::Refused(_) => {
+                    data["refused"] = json!(true);
+                }
+                crate::vm_clone::VmCloneError::Failed(_) => {
+                    data["failed"] = json!(true);
+                }
+            }
+            CmdOutcome::fail_with(data, message)
+        }
+    }
+}
+
+/// The sealed-pair expectation for suspend/resume, from the stored config
+/// of `name`. The engine resolves through [`engine_for_vm`]: the default
+/// VM keeps the historic settings-channel resolution, any other VM uses
+/// the installed bundle its own `engine.id` recorded.
+fn expectation(root: &Path, name: &str) -> Result<crate::suspend::SuspendExpectation, String> {
+    let config = vm_config_for(root, name)?;
+    let engine_id = engine_for_vm(root, name).unwrap_or_default();
     let qemu_revision =
         load_toml::<EngineManifest>(&engine_dir(root, &engine_id).join("manifest.json"))
             .map(|manifest| manifest.qemu_revision)
@@ -374,13 +481,10 @@ fn expectation(root: &Path) -> Result<crate::suspend::SuspendExpectation, String
     })
 }
 
-pub(super) fn vm_suspend_outcome(root: &Path, _no_args: bool) -> CmdOutcome {
-    let settings = match settings(root) {
-        Ok(settings) => settings,
+pub(super) fn vm_suspend_outcome(root: &Path, name: &str) -> CmdOutcome {
+    let engine_id = match engine_for_vm(root, name) {
+        Ok(engine_id) => engine_id,
         Err(error) => return CmdOutcome::fail(error),
-    };
-    let Some(engine_id) = resolve_engine(root, settings.channel) else {
-        return CmdOutcome::fail("no engine selected");
     };
     if !crate::engine_supports_suspend(root, &engine_id) {
         return CmdOutcome::fail(
@@ -388,12 +492,12 @@ pub(super) fn vm_suspend_outcome(root: &Path, _no_args: bool) -> CmdOutcome {
              suspend is unavailable (see runtime list)",
         );
     }
-    let expected = match expectation(root) {
+    let expected = match expectation(root, name) {
         Ok(expected) => expected,
         Err(error) => return CmdOutcome::fail(error),
     };
-    let dir = crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM);
-    let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, reims_engine_mgr::DEFAULT_VM);
+    let dir = crate::actions::ctl::ctl_vm_dir(root, name);
+    let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, name);
     let progress = Arc::new(AtomicU64::new(0));
     match crate::suspend::suspend_to_file(&socket, &dir, &expected, &progress) {
         Ok(info) => CmdOutcome::ok(
@@ -408,21 +512,18 @@ pub(super) fn vm_suspend_outcome(root: &Path, _no_args: bool) -> CmdOutcome {
     }
 }
 
-pub(super) fn vm_resume_outcome(root: &Path) -> CmdOutcome {
-    let settings = match settings(root) {
-        Ok(settings) => settings,
+pub(super) fn vm_resume_outcome(root: &Path, name: &str) -> CmdOutcome {
+    let engine_id = match engine_for_vm(root, name) {
+        Ok(engine_id) => engine_id,
         Err(error) => return CmdOutcome::fail(error),
     };
-    let Some(engine_id) = resolve_engine(root, settings.channel) else {
-        return CmdOutcome::fail("no engine selected");
-    };
-    let expected = match expectation(root) {
+    let expected = match expectation(root, name) {
         Ok(expected) => expected,
         Err(error) => return CmdOutcome::fail(error),
     };
     let job = crate::VmResumeJob {
         root: root.to_path_buf(),
-        name: String::from(reims_engine_mgr::DEFAULT_VM),
+        name: name.to_owned(),
         engine_id,
         expected,
         progress: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -437,9 +538,9 @@ pub(super) fn vm_resume_outcome(root: &Path) -> CmdOutcome {
     }
 }
 
-pub(super) fn vm_discard_suspend_outcome(root: &Path) -> CmdOutcome {
-    let dir = crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM);
-    let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, reims_engine_mgr::DEFAULT_VM);
+pub(super) fn vm_discard_suspend_outcome(root: &Path, name: &str) -> CmdOutcome {
+    let dir = crate::actions::ctl::ctl_vm_dir(root, name);
+    let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, name);
     // Live-aware: a postmigrate source is quit first, a still-running
     // migration refuses the discard until it settles.
     match crate::suspend::discard_suspend_state(&socket, &dir) {
@@ -458,8 +559,8 @@ pub(super) fn vm_discard_suspend_outcome(root: &Path) -> CmdOutcome {
 /// derives its applied flag from the fact check. A stopped VM (or a
 /// session without a manipulable window) fails with
 /// `{fullscreen: false}` instead of guessing.
-pub(super) fn vm_fullscreen_outcome(root: &Path) -> CmdOutcome {
-    let Some((pid, _)) = live_pid(root, reims_engine_mgr::DEFAULT_VM) else {
+pub(super) fn vm_fullscreen_outcome(root: &Path, name: &str) -> CmdOutcome {
+    let Some((pid, _)) = live_pid(root, name) else {
         let message = String::from("VM is not running");
         return CmdOutcome::fail_with(
             json!({ "fullscreen": false, "changed": false, "error": message }),
@@ -516,12 +617,259 @@ pub(super) fn vm_fullscreen_outcome(root: &Path) -> CmdOutcome {
     }
 }
 
-pub(super) fn installer_set_outcome(root: &Path, attached: bool) -> CmdOutcome {
-    let vm_dir = vm_dir(root, reims_engine_mgr::DEFAULT_VM);
+/// Liveness of one VM for the `vm set` guards, probed against the
+/// pidfile/suspend state (the same signals `vm status` reports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmLiveState {
+    Stopped,
+    Running,
+    Suspended,
+}
+
+fn probe_live_state(root: &Path, name: &str) -> VmLiveState {
+    if live_pid(root, name).is_some() {
+        return VmLiveState::Running;
+    }
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, name);
+    if crate::suspend::has_suspend_state(&ctl_dir) {
+        return VmLiveState::Suspended;
+    }
+    VmLiveState::Stopped
+}
+
+/// `vm set`: rewrite fields of `vms/<name>/vm.toml` (and nothing else —
+/// no immediate `reims-ctl set` in v1; the next start re-registers when
+/// the registration is stale). A running VM refuses every field; a
+/// suspended VM takes only `--resolution`, which the existing resume
+/// path applies. The whole config is validated before the write, so a
+/// refused mutation leaves the file byte-for-byte untouched.
+pub(super) fn vm_set_outcome(root: &Path, args: &[String], flags: &Flags) -> CmdOutcome {
+    vm_set_outcome_inner(root, args, flags, &probe_live_state)
+}
+
+fn vm_set_outcome_inner(
+    root: &Path,
+    args: &[String],
+    flags: &Flags,
+    probe: &dyn Fn(&Path, &str) -> VmLiveState,
+) -> CmdOutcome {
+    use super::create::{SET_USAGE, graphics_name, parse_set_args, resolve_name};
+
+    let parsed = match parse_set_args(args) {
+        Ok(parsed) => parsed,
+        Err(error) => return CmdOutcome::usage(error),
+    };
+    let name = match resolve_name(parsed.name.clone(), flags.vm.as_deref(), SET_USAGE) {
+        Ok(name) => name,
+        Err(error) => return CmdOutcome::usage(error),
+    };
+    if !parsed.has_any_field() {
+        return CmdOutcome::usage(format!(
+            "vm set requires at least one field to change\n{SET_USAGE}"
+        ));
+    }
+    let old = match crate::read_vm_config(root, &name) {
+        Ok(config) => config,
+        Err(error) => {
+            let message = error.to_string();
+            return CmdOutcome::fail_with(
+                json!({ "error": message, "name": name, "changed": {} }),
+                message,
+            );
+        }
+    };
+    match probe(root, &name) {
+        VmLiveState::Running => {
+            let message = String::from("VM is running; stop it before changing settings");
+            return CmdOutcome::fail_with(
+                json!({
+                    "error": message,
+                    "name": name,
+                    "running": true,
+                    "changed": {},
+                }),
+                message,
+            );
+        }
+        VmLiveState::Suspended if parsed.has_non_resolution_field() => {
+            let message = String::from(
+                "VM is suspended; only --resolution may change (it applies on resume)",
+            );
+            return CmdOutcome::fail_with(
+                json!({
+                    "error": message,
+                    "name": name,
+                    "suspended": true,
+                    "running": false,
+                    "changed": {},
+                }),
+                message,
+            );
+        }
+        _ => {}
+    }
+    let suspended = probe(root, &name) == VmLiveState::Suspended;
+    let resolution_text = |r: reims_core::prelude::Resolution| format!("{}x{}", r.width, r.height);
+    let mut changed = serde_json::Map::new();
+    if let Some(vcpus) = parsed.cpus
+        && vcpus != old.vcpus
+    {
+        changed.insert("vcpus".to_owned(), json!([old.vcpus, vcpus]));
+    }
+    if let Some(ram) = parsed.memory_mib
+        && ram != old.ram_mib
+    {
+        changed.insert("ram_mib".to_owned(), json!([old.ram_mib, ram]));
+    }
+    if let Some(resolution) = parsed.resolution
+        && resolution != old.resolution
+    {
+        changed.insert(
+            "resolution".to_owned(),
+            json!([resolution_text(old.resolution), resolution_text(resolution)]),
+        );
+    }
+    if let Some(displays) = parsed.displays
+        && displays != old.displays
+    {
+        changed.insert("displays".to_owned(), json!([old.displays, displays]));
+    }
+    if let Some(graphics) = parsed.graphics
+        && graphics != old.graphics
+    {
+        changed.insert(
+            "graphics".to_owned(),
+            json!([graphics_name(old.graphics), graphics_name(graphics)]),
+        );
+    }
+    if let Some(bus) = parsed.disk_bus
+        && bus != old.disk_bus
+    {
+        changed.insert(
+            "disk_bus".to_owned(),
+            json!([
+                super::create::disk_bus_name(old.disk_bus),
+                super::create::disk_bus_name(bus)
+            ]),
+        );
+    }
+    if let Some(audio) = parsed.audio
+        && audio != old.audio
+    {
+        changed.insert("audio".to_owned(), json!([old.audio, audio]));
+    }
+    let new_config = match crate::vm::apply_vm_update(root, &name, |config| {
+        if let Some(vcpus) = parsed.cpus {
+            config.vcpus = vcpus;
+        }
+        if let Some(ram) = parsed.memory_mib {
+            config.ram_mib = ram;
+        }
+        if let Some(resolution) = parsed.resolution {
+            config.resolution = resolution;
+        }
+        if let Some(displays) = parsed.displays {
+            config.displays = displays;
+        }
+        if let Some(graphics) = parsed.graphics {
+            config.graphics = graphics;
+        }
+        if let Some(bus) = parsed.disk_bus {
+            config.disk_bus = bus;
+        }
+        if let Some(audio) = parsed.audio {
+            config.audio = audio;
+        }
+    }) {
+        Ok(config) => config,
+        Err(error) => {
+            // Validation refused the mutated config before any write.
+            return CmdOutcome {
+                code: 2,
+                data: json!({ "error": error.clone(), "name": name, "changed": {} }),
+                human: format!("{error}\n{SET_USAGE}"),
+            };
+        }
+    };
+    let requires_reregister = set_requires_reregister(root, &name, &new_config);
+    let fields: Vec<String> = changed.keys().cloned().collect();
+    CmdOutcome::ok(
+        json!({
+            "name": name,
+            "changed": Value::Object(changed),
+            "requires_reregister": requires_reregister,
+            "applies_at_next_start": true,
+            "suspended": suspended,
+        }),
+        format!(
+            "VM {name} updated ({}){}; applies at the next start.",
+            if fields.is_empty() {
+                "no changes".to_owned()
+            } else {
+                fields.join(", ")
+            },
+            if requires_reregister {
+                "; re-registration required"
+            } else {
+                ""
+            }
+        ),
+    )
+}
+
+/// Whether the registration still matches the just-written config: the
+/// same expectation the next start builds (`start_vm_sync`), judged
+/// against the *new* values.
+fn set_requires_reregister(
+    root: &Path,
+    name: &str,
+    config: &reims_core::prelude::VmConfig,
+) -> bool {
+    let gpu_select = settings(root).map_or_else(|_| String::new(), |s| s.gpu_select);
+    let engine_id = engine_for_vm(root, name).unwrap_or_default();
+    let shape_supported =
+        crate::actions::CtlClient::at(root.to_path_buf(), engine_id.clone()).shape_supported();
+    let expected_resolution = reims_core::prelude::resolution_setting(
+        config.resolution,
+        config.lock_aspect_ratio,
+        config.graphics.supports_aspect_lock(),
+        shape_supported,
+    );
+    let expected_disk = crate::disk::vm_disk_path(root, name, config)
+        .to_string_lossy()
+        .into_owned();
+    let network = reims_core::contracts::effective_network_config(config);
+    crate::actions::ctl::ctl_registration_stale(
+        root,
+        name,
+        &engine_id,
+        &crate::actions::ctl::RegistrationExpectation {
+            installer_attached: config.installer_attached,
+            forwards: &config.forwards,
+            graphics: config.graphics,
+            expected_resolution: &expected_resolution,
+            expected_displays: config.displays,
+            vcpus: config.vcpus,
+            ram_mib: config.ram_mib,
+            audio: config.audio,
+            gpu_select: &gpu_select,
+            disk_controller: config.disk_bus,
+            disk_cache: config.disk_cache,
+            expected_disk: &expected_disk,
+            usb_devices: &config.usb_devices,
+            network_mode: network.mode,
+            network_uplink_guid: network.uplink_guid.as_deref(),
+            network_mgmt_mac: network.mgmt_mac.as_deref(),
+        },
+    )
+}
+
+pub(super) fn installer_set_outcome(root: &Path, name: &str, attached: bool) -> CmdOutcome {
+    let vm_dir = vm_dir(root, name);
     if attached && !vm_dir.join("installer.img").is_file() {
         return CmdOutcome::fail("no installer image prepared (installer.img missing)");
     }
-    let mut config = match vm_config(root) {
+    let mut config = match vm_config_for(root, name) {
         Ok(config) => config,
         Err(error) => return CmdOutcome::fail(error),
     };
@@ -537,4 +885,152 @@ pub(super) fn installer_set_outcome(root: &Path, attached: bool) -> CmdOutcome {
             String::from("Installer ejected for the next VM start.")
         },
     )
+}
+
+#[cfg(test)]
+mod set_tests {
+    use super::{Flags, VmLiveState, vm_set_outcome_inner};
+    use std::path::Path;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    /// One VM folder with a saved config on a temp root.
+    fn write_vm_fixture(root: &Path) -> std::path::PathBuf {
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        let vm_dir = root.join("vms").join("test-vm");
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let config = reims_core::prelude::VmConfig::new("test-vm");
+        std::fs::write(
+            vm_dir.join("vm.toml"),
+            toml::to_string(&config).expect("serialize"),
+        )
+        .expect("vm.toml");
+        vm_dir.join("vm.toml")
+    }
+
+    fn flags() -> Flags {
+        Flags {
+            vm: Some(String::from("test-vm")),
+            ..Flags::default()
+        }
+    }
+
+    #[test]
+    fn vm_set_changes_vm_toml_and_reports_the_diff() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let toml_path = write_vm_fixture(root);
+
+        let outcome = vm_set_outcome_inner(
+            root,
+            &args(&["--cpus", "8", "--memory", "16G", "--no-audio"]),
+            &flags(),
+            &|_, _| VmLiveState::Stopped,
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert_eq!(outcome.data["changed"]["vcpus"][0], 4);
+        assert_eq!(outcome.data["changed"]["vcpus"][1], 8);
+        assert_eq!(outcome.data["changed"]["ram_mib"][1], 16384);
+        assert_eq!(
+            outcome.data["changed"]["audio"],
+            serde_json::json!([true, false])
+        );
+        assert_eq!(outcome.data["applies_at_next_start"], true);
+        // No registration exists in the fixture, so it is stale.
+        assert_eq!(
+            outcome.data["requires_reregister"], true,
+            "{}",
+            outcome.data
+        );
+
+        let config: reims_core::prelude::VmConfig =
+            reims_core::contracts::load_toml(&toml_path).expect("vm config");
+        assert_eq!(config.vcpus, 8);
+        assert_eq!(config.ram_mib, 16384);
+        assert!(!config.audio);
+    }
+
+    #[test]
+    fn vm_set_invalid_combination_leaves_the_file_byte_identical() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let toml_path = write_vm_fixture(root);
+        let before = std::fs::read(&toml_path).expect("vm.toml before");
+
+        // Safe Mode is capped at 1080p by the contract.
+        let outcome = vm_set_outcome_inner(
+            root,
+            &args(&["--graphics", "svga-safe", "--resolution", "2560x1440"]),
+            &flags(),
+            &|_, _| VmLiveState::Stopped,
+        );
+        assert_eq!(outcome.code, 2, "{}", outcome.human);
+        assert_eq!(std::fs::read(&toml_path).expect("vm.toml after"), before);
+    }
+
+    #[test]
+    fn vm_set_refuses_a_running_vm_for_every_field() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let toml_path = write_vm_fixture(root);
+        let before = std::fs::read(&toml_path).expect("vm.toml before");
+
+        let outcome = vm_set_outcome_inner(
+            root,
+            &args(&["--resolution", "1280x720"]),
+            &flags(),
+            &|_, _| VmLiveState::Running,
+        );
+        assert_eq!(outcome.code, 1, "{}", outcome.human);
+        assert_eq!(outcome.data["running"], true);
+        assert_eq!(std::fs::read(&toml_path).expect("vm.toml after"), before);
+    }
+
+    #[test]
+    fn vm_set_on_a_suspended_vm_takes_only_resolution() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let toml_path = write_vm_fixture(root);
+        let before = std::fs::read(&toml_path).expect("vm.toml before");
+
+        let refused = vm_set_outcome_inner(root, &args(&["--cpus", "2"]), &flags(), &|_, _| {
+            VmLiveState::Suspended
+        });
+        assert_eq!(refused.code, 1, "{}", refused.human);
+        assert_eq!(refused.data["suspended"], true);
+        assert_eq!(std::fs::read(&toml_path).expect("vm.toml after"), before);
+
+        let allowed = vm_set_outcome_inner(
+            root,
+            &args(&["--resolution", "1280x720"]),
+            &flags(),
+            &|_, _| VmLiveState::Suspended,
+        );
+        assert_eq!(allowed.code, 0, "{}", allowed.human);
+        assert_eq!(allowed.data["suspended"], true);
+        assert_eq!(
+            allowed.data["changed"]["resolution"],
+            serde_json::json!(["1920x1080", "1280x720"])
+        );
+    }
+
+    #[test]
+    fn vm_set_without_fields_is_a_usage_error() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let outcome = vm_set_outcome_inner(directory.path(), &args(&[]), &flags(), &|_, _| {
+            VmLiveState::Stopped
+        });
+        assert_eq!(outcome.code, 2, "{}", outcome.human);
+        assert!(
+            outcome.human.contains("requires at least one field"),
+            "{}",
+            outcome.human
+        );
+    }
 }

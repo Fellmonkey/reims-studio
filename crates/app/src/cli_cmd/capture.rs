@@ -1,10 +1,16 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
 
 use super::{CmdOutcome, settings};
 
-pub(super) fn shot_outcome(root: &Path, args: &[String]) -> CmdOutcome {
+/// Per-process counter making each screendump transport file unique, so
+/// concurrent `shot` invocations (CLI, pipe-served, MCP) never share one
+/// PPM path and clobber each other's capture.
+static SHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn shot_outcome(root: &Path, vm: &str, args: &[String]) -> CmdOutcome {
     let Some(target) = args.first() else {
         return CmdOutcome::usage("shot requires an output path: shot <path.png>");
     };
@@ -12,9 +18,13 @@ pub(super) fn shot_outcome(root: &Path, args: &[String]) -> CmdOutcome {
         Ok(settings) => settings,
         Err(error) => return CmdOutcome::fail(error),
     };
-    let dir = crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM);
-    let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, reims_engine_mgr::DEFAULT_VM);
-    let ppm = dir.join("cli-shot.ppm");
+    let dir = crate::actions::ctl::ctl_vm_dir(root, vm);
+    let socket = crate::actions::ctl::qmp_socket_for_dir(&dir, vm);
+    let ppm = dir.join(format!(
+        "cli-shot-{}-{}.ppm",
+        std::process::id(),
+        SHOT_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let (width, height, pixels) =
         match crate::screen::capture_pixels(Some(&socket), settings.qmp_port, &ppm) {
             Ok(captured) => captured,
