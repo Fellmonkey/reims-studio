@@ -1547,11 +1547,11 @@ fn clone_ok_outcome(name: &str) -> CmdOutcome {
             "source": "base-vm",
             "name": name,
             "mac": "52:54:00:AA:BB:CC",
-            "backing_file": "../base-vm/disk.qcow2",
+            "backing_file": "C:\\portable\\vms\\base-vm\\disk.qcow2",
             "virtual_bytes": 137_438_953_472_u64,
         }),
         human: format!(
-            "Cloned base-vm -> {name} (MAC 52:54:00:AA:BB:CC, backing ../base-vm/disk.qcow2)."
+            "Cloned base-vm -> {name} (MAC 52:54:00:AA:BB:CC, backing C:\\portable\\vms\\base-vm\\disk.qcow2)."
         ),
     }
 }
@@ -1574,7 +1574,7 @@ fn session_clone_dispatches_vm_clone_and_writes_the_marker() {
     assert_eq!(result["structuredContent"]["mac"], "52:54:00:AA:BB:CC");
     assert_eq!(
         result["structuredContent"]["backing_file"],
-        "../base-vm/disk.qcow2"
+        "C:\\portable\\vms\\base-vm\\disk.qcow2"
     );
     assert_eq!(
         result["structuredContent"]["virtual_bytes"],

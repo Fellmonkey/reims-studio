@@ -52,6 +52,21 @@ use socket::{OWN_QMP_SOCKET, hashed_socket_name, qmp_socket_made};
 #[cfg(all(test, not(windows)))]
 use socket::{parse_user_id, qmp_runtime_dir_in, qmp_socket_made_at};
 
+/// `path` as a plain absolute argument: drops a Windows verbatim
+/// (`\\?\`, `\\?\UNC\`) prefix so qemu-img records and opens the plain
+/// spelling (a verbatim prefix on the *backing* argument would be
+/// stored into the qcow2 header verbatim).
+fn plain_absolute_arg(path: &Path) -> OsString {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return OsString::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => OsString::from(rest),
+        None => path.as_os_str().to_os_string(),
+    }
+}
+
 /// Which `reims-ctl` reply a background result belongs to.
 ///
 /// The UI displays one label per command; carrying the kind instead of a
@@ -544,6 +559,7 @@ impl CtlClient {
                 "VM is not registered in reims-ctl yet",
             )));
         }
+        self.heal_clone_backing(name)?;
         let mut command = self.command();
         command.arg("start").arg(name);
         if set_legacy_aspect_lock_env {
@@ -584,6 +600,65 @@ impl CtlClient {
                 text.trim()
             )))
         }
+    }
+
+    /// Rebases a clone overlay's backing file onto the sibling source
+    /// disk under the current root when the recorded spelling is
+    /// relative (legacy clones) or names a previous root (the portable
+    /// folder moved). Needed because reims-ctl builds the QEMU command
+    /// with verbatim (`\\?\`) disk paths on Windows, where `..` backing
+    /// segments are invalid syntax — without the rebase QEMU refuses
+    /// to open the backing file. Discovery is best-effort: a missing
+    /// image, qemu-img or readable info skips the heal and lets the
+    /// start attempt surface its own error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Ctl`] when the healed-to backing disk does
+    /// not exist or the rebase itself fails.
+    fn heal_clone_backing(&self, name: &str) -> AppResult<()> {
+        let disk = self.root.join("vms").join(name).join("disk.qcow2");
+        if !disk.is_file() {
+            return Ok(());
+        }
+        let img = tool(&self.root, &self.engine_id, Tool::QemuImg);
+        if !img.is_file() {
+            return Ok(());
+        }
+        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let Ok(info) = crate::qimg::info(&img, &disk, &tr) else {
+            return Ok(());
+        };
+        let Some(recorded) = info.backing_file.as_deref() else {
+            return Ok(());
+        };
+        let Some(expected) =
+            crate::vm_clone::clone_backing_heal_target(&self.root, &disk, recorded)
+        else {
+            return Ok(());
+        };
+        if !expected.is_file() {
+            return Err(AppError::Ctl(format!(
+                "clone {name} backs onto {}, which does not exist; \
+                 the source VM may have been moved or deleted",
+                expected.display()
+            )));
+        }
+        let output = Command::new(&img)
+            .args(["rebase", "-b"])
+            .arg(plain_absolute_arg(&expected))
+            .args(["-F", "qcow2"])
+            .arg(&disk)
+            .output()
+            .map_err(|error| AppError::Ctl(format!("cannot run qemu-img rebase: {error}")))?;
+        if !output.status.success() {
+            return Err(AppError::Ctl(format!(
+                "cannot rebase clone {name} backing onto {}: {}",
+                expected.display(),
+                combined(&output).trim()
+            )));
+        }
+        Ok(())
     }
 
     /// Stops a VM: graceful `reims-ctl stop` first, QMP `quit` as fallback.

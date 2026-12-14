@@ -115,3 +115,4 @@ local/114	Doctor warned about an unknown recording device even when a working ou
 local/115	Windows host facts defaulted an empty filesystem field to NTFS, misreporting an unknown filesystem as NTFS	windows_facts_empty_filesystem_reads_unknown_not_ntfs
 local/116	Windows monitor DPI scale truncated instead of rounding half-up, misreporting fractional scaling	windows_monitor_mapping_spans_names_and_scale
 local/117	qemu-img snapshot passed -f qcow2, which older builds (6.2) reject as an unrecognized option	snapshot_operations_map_to_the_qemu_img_flags
+local/118	Clone overlays recorded a relative ../ backing path, which QEMU cannot open under the verbatim disk path reims-ctl builds on Windows	clone_backing_heal_rebases_relative_and_stale_spellings_only

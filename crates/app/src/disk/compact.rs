@@ -141,8 +141,11 @@ pub(crate) fn create_overlay(
     if !img.is_file() {
         return Err(AppError::Invalid(tr.format("img-no-binary")));
     }
-    // A relative backing spelling resolves against the overlay's own folder,
-    // exactly as qemu-img resolves it when the overlay is opened later.
+    // The backing spelling is recorded exactly as passed (clones pass the
+    // absolute sibling disk — see `vm_clone::backing_reference` for why a
+    // relative `../` spelling cannot be opened through the verbatim paths
+    // reims-ctl builds on Windows); a relative spelling resolves against
+    // the overlay's own folder, exactly as qemu-img resolves it later.
     let backing_abs = if backing.is_absolute() {
         backing.to_path_buf()
     } else {

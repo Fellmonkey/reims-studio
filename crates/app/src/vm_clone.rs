@@ -53,7 +53,7 @@ pub(crate) struct VmCloneOutcome {
     /// The fresh MAC address the clone was configured with.
     pub(crate) mac: String,
     /// Backing reference recorded in the overlay, as spelled by
-    /// [`backing_reference`] (`../<source>/disk.qcow2`).
+    /// [`backing_reference`] (the absolute sibling disk path).
     pub(crate) backing_file: String,
     /// Guest-visible size of the clone disk, equal to the source disk's.
     pub(crate) virtual_bytes: u64,
@@ -82,13 +82,20 @@ impl fmt::Display for VmCloneError {
 
 impl std::error::Error for VmCloneError {}
 
-/// The recorded backing reference for a clone of `source`: the relative
-/// spelling `../<source>/disk.qcow2`. Resolved against the clone's folder
-/// by qemu-img, so it stays correct when the portable root moves (an
-/// absolute spelling, also accepted by the tool, would not).
+/// The recorded backing reference for a clone of `source`: the absolute
+/// path of the source disk under the current portable root.
+///
+/// Absolute, not `../<source>/disk.qcow2`: `reims-ctl` canonicalizes
+/// the disk path to a verbatim (`\\?\`) spelling when it builds the
+/// QEMU command, and Windows rejects `..` segments inside verbatim
+/// paths ("filename syntax is incorrect" when QEMU opens the backing
+/// file) — a relative backing therefore cannot start on Windows.
+/// Folder moves (and legacy relative-backed clones) are healed at
+/// start time by rebasing onto the sibling disk under the then-current
+/// root (see [`clone_backing_heal_target`]).
 #[must_use]
-pub(crate) fn backing_reference(source: &str) -> String {
-    format!("../{source}/disk.qcow2")
+pub(crate) fn backing_reference(root: &Path, source: &str) -> PathBuf {
+    reims_engine_mgr::vm_dir(root, source).join("disk.qcow2")
 }
 
 /// The default clone name for `source`: `<source>-clone`, then `-2`, `-3`,
@@ -246,6 +253,45 @@ pub(crate) fn resolve_backing(disk: &Path, backing: &str) -> PathBuf {
                 || backing_path.to_path_buf(),
                 |parent| parent.join(backing_path),
             )
+    }
+}
+
+/// Where a clone overlay's recorded backing should point under the
+/// current portable `root`, when it does not already: the sibling
+/// source VM's disk (`vms/<source>/disk.qcow2`, source name taken from
+/// the recorded backing's parent folder). `None` when the recorded
+/// backing already resolves to that path (the post-heal spelling) or
+/// no source name can be derived. Legacy relative spellings
+/// (`../<source>/disk.qcow2`) and absolute spellings under a previous
+/// root both map to the current-root sibling; the caller rebases the
+/// overlay onto the returned path before starting the clone (see the
+/// verbatim-path rationale on [`backing_reference`]).
+#[must_use]
+pub(crate) fn clone_backing_heal_target(
+    root: &Path,
+    disk: &Path,
+    recorded: &str,
+) -> Option<PathBuf> {
+    let resolved = resolve_backing(disk, recorded);
+    let source_name = resolved.parent()?.file_name()?.to_string_lossy();
+    if source_name.is_empty() || source_name == "." || source_name == ".." {
+        return None;
+    }
+    let expected = backing_reference(root, &source_name);
+    // A self-backing recording (filename only) names no source VM.
+    if normalize_path_for_compare(&expected) == normalize_path_for_compare(disk) {
+        return None;
+    }
+    // The criterion is the recorded *spelling*, not the resolved file:
+    // a relative spelling resolves to the right sibling disk yet still
+    // cannot be opened through the verbatim paths reims-ctl builds.
+    let recorded_path = Path::new(recorded);
+    if recorded_path.is_absolute()
+        && normalize_path_for_compare(recorded_path) == normalize_path_for_compare(&expected)
+    {
+        None
+    } else {
+        Some(expected)
     }
 }
 
@@ -579,7 +625,7 @@ fn clone_vm_sync_impl(
         .validate()
         .map_err(|error| VmCloneError::Refused(error.to_string()))?;
 
-    let backing = backing_reference(source_name);
+    let backing = backing_reference(root, source_name);
     let clone_dir = reims_engine_mgr::vm_dir(root, &name);
     let clone_ctl_dir = ctl_vm_dir(root, &name);
     std::fs::create_dir_all(&clone_dir).map_err(|error| {
@@ -589,13 +635,9 @@ fn clone_vm_sync_impl(
     // From here on the clone folder(s) exist: any failure removes them
     // again (best-effort) so a failed clone leaves no half-made VM behind.
     let outcome = (|| -> Result<VmCloneOutcome, VmCloneError> {
-        let overlay_info = (io.create_overlay)(
-            &img,
-            Path::new(&backing),
-            &clone_dir.join("disk.qcow2"),
-            locale,
-        )
-        .map_err(|error| VmCloneError::Failed(error.to_string()))?;
+        let overlay_info =
+            (io.create_overlay)(&img, &backing, &clone_dir.join("disk.qcow2"), locale)
+                .map_err(|error| VmCloneError::Failed(error.to_string()))?;
         crate::fsutil::write_toml(&clone_dir.join("vm.toml"), &clone_config)
             .map_err(|error| VmCloneError::Failed(error.to_string()))?;
         // Fresh OpenCore/firmware and engine.id for the clone's own engine;
@@ -626,7 +668,7 @@ fn clone_vm_sync_impl(
             name: name.clone(),
             source: source_name.to_owned(),
             mac,
-            backing_file: backing.clone(),
+            backing_file: backing.to_string_lossy().into_owned(),
             virtual_bytes: overlay_info.virtual_bytes,
         })
     })();
@@ -640,8 +682,8 @@ fn clone_vm_sync_impl(
 #[cfg(test)]
 mod tests {
     use super::{
-        VmCloneError, backing_parent_children, backing_reference, clone_vm_sync_impl,
-        default_clone_name, generate_unique_mac, remap_forwards,
+        VmCloneError, backing_parent_children, backing_reference, clone_backing_heal_target,
+        clone_vm_sync_impl, default_clone_name, generate_unique_mac, remap_forwards,
     };
     use crate::AppResult;
     use crate::actions::ctl::ctl_vm_dir;
@@ -672,7 +714,48 @@ mod tests {
             ),
             "macos-tahoe-clone-3"
         );
-        assert_eq!(backing_reference("srcvm"), "../srcvm/disk.qcow2");
+        assert_eq!(
+            backing_reference(Path::new("C:/portable"), "srcvm"),
+            Path::new("C:/portable").join("vms/srcvm/disk.qcow2")
+        );
+    }
+
+    #[test]
+    fn clone_backing_heal_rebases_relative_and_stale_spellings_only() {
+        // Absolute on the host platform (a `C:/` spelling is merely
+        // relative on Unix, which would flip the current-spelling case).
+        let root = PathBuf::from(if cfg!(windows) {
+            "C:/portable"
+        } else {
+            "/portable"
+        });
+        let root = root.as_path();
+        let disk = root.join("vms").join("clonevm").join("disk.qcow2");
+        let expected = backing_reference(root, "srcvm");
+        // Legacy relative spelling heals onto the sibling absolute path:
+        // reims-ctl opens overlays via verbatim paths on Windows, where
+        // `..` backing segments are invalid syntax.
+        assert_eq!(
+            clone_backing_heal_target(root, &disk, "../srcvm/disk.qcow2"),
+            Some(expected.clone())
+        );
+        // An absolute spelling under a previous root (folder moved) too.
+        let stale = if cfg!(windows) {
+            "D:/old-portable/vms/srcvm/disk.qcow2"
+        } else {
+            "/old-portable/vms/srcvm/disk.qcow2"
+        };
+        assert_eq!(
+            clone_backing_heal_target(root, &disk, stale),
+            Some(expected.clone())
+        );
+        // The current absolute spelling needs no heal.
+        assert_eq!(
+            clone_backing_heal_target(root, &disk, &expected.to_string_lossy()),
+            None
+        );
+        // No recorded backing (or an underivable source) never heals.
+        assert_eq!(clone_backing_heal_target(root, &disk, "disk.qcow2"), None);
     }
 
     #[test]
@@ -909,11 +992,20 @@ mod tests {
 
         assert_eq!(outcome.name, "srcvm-clone");
         assert_eq!(outcome.source, "srcvm");
-        assert_eq!(outcome.backing_file, "../srcvm/disk.qcow2");
+        let expected_backing = root
+            .join("vms")
+            .join("srcvm")
+            .join("disk.qcow2")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(outcome.backing_file, expected_backing);
         assert_eq!(outcome.virtual_bytes, VIRTUAL_BYTES);
         assert!(outcome.mac.starts_with("52:54:00:"), "{}", outcome.mac);
         assert_ne!(outcome.mac, source_config.mac);
-        assert_eq!(backing_seen.take().as_deref(), Some("../srcvm/disk.qcow2"));
+        assert_eq!(
+            backing_seen.take().as_deref(),
+            Some(expected_backing.as_str())
+        );
 
         let clone_dir = root.join("vms/srcvm-clone");
         let cloned: VmConfig = toml::from_str(
