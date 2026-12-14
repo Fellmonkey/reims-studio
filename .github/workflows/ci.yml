@@ -46,14 +46,15 @@ jobs:
       # reims-clip-tool, built here and exported as REIMS_CLIP_TOOL.
       - name: X11 and clipboard ignored tests under Xvfb
         shell: bash
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb
           cargo build -p reims-clip-tool --locked
           export REIMS_CLIP_TOOL="${GITHUB_WORKSPACE}/target/debug/reims-clip-tool"
-          xvfb-run -a cargo test -p reims-clip-tool --test x11_round_trip --locked -- --ignored x11_write_read_and_targets_round_trip
-          xvfb-run -a cargo test -p reims-platform --lib --locked -- --ignored linux_clipboard_tools_round_trip linux_clipboard_sequence_tracks_stub_content
+          timeout 300 xvfb-run -a cargo test -p reims-clip-tool --test x11_round_trip --locked -- --ignored x11_write_read_and_targets_round_trip
+          timeout 300 xvfb-run -a cargo test -p reims-platform --lib --locked -- --ignored linux_clipboard_tools_round_trip linux_clipboard_sequence_tracks_stub_content
 
       # The gates build debug artifacts only; a release build catches
       # profile-specific breakage (LTO, panic=abort, winres) before the tag.
