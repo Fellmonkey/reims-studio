@@ -3,6 +3,7 @@ use tokio::net::TcpStream;
 use reims_core::contracts::is_safe_name;
 
 use super::clipboard_http;
+use super::dns;
 use super::manifest;
 use crate::dav::{dispatch_dav, is_dav_path};
 use crate::http::{authorized, base64_encode, header_value, respond};
@@ -65,6 +66,7 @@ pub(super) async fn dispatch(
         None => (target, None),
     };
     match (method, path) {
+        ("POST", "/dns-query") => dns::handle_dns_query(stream, state, body).await,
         ("GET", "/clipboard") => clipboard_http::handle_clipboard_get(stream, state).await,
         ("POST", "/clipboard") => {
             clipboard_http::handle_clipboard_post(stream, state, body, header).await

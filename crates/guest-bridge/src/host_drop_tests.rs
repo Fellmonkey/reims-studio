@@ -5,7 +5,6 @@
 use crate::tests::{Fixture, fixture, http_request, request, response_body};
 use crate::{BridgeConfig, serve_on};
 use std::path::PathBuf;
-use tokio::net::TcpListener;
 
 /// A fixture whose config carries a host-drop token (`drop-secret`);
 /// the guest bridge token stays `secret`, so the two credentials are
@@ -13,8 +12,9 @@ use tokio::net::TcpListener;
 async fn fixture_with_drop_token() -> Fixture {
     let directory = tempfile::tempdir().expect("temp dir");
     let share = directory.path().join("share");
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("address");
+    let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+        .await
+        .expect("bind");
     let config = BridgeConfig::new(0, "secret", share.clone())
         .with_drop_token(Some(String::from("drop-secret")));
     let server = tokio::spawn(serve_on(listener, config));

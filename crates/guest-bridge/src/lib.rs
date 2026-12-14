@@ -34,13 +34,14 @@ mod tests;
 pub use dav::percent_encode_segment;
 pub use http::base64_encode;
 pub use reims_core::contracts::SLIRP_GATEWAY;
+pub use server::dns::{DnsError, DnsResolver};
 pub use server::{serve, serve_on};
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use reims_core::contracts::{ClipboardLimits, ClipboardPolicy};
+use reims_core::contracts::{ClipboardLimits, ClipboardPolicy, DnsConfig};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
@@ -129,6 +130,13 @@ pub(crate) const PASTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_DAV_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum accepted header size.
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum accepted DNS query on `POST /dns-query`, in bytes (a DNS
+/// message over UDP fits 4096 with EDNS headroom; anything larger is
+/// not a query this proxy forwards).
+pub const MAX_DNS_QUERY_BYTES: usize = 4096;
+/// Maximum accepted DNS response from a resolver, in bytes (the DNS
+/// wire ceiling: a 16-bit length world).
+pub const MAX_DNS_RESPONSE_BYTES: usize = 65535;
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Failures of the guest bridge.
@@ -234,7 +242,7 @@ pub struct SharedFolderMount {
 }
 
 /// Configuration of one bridge instance.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BridgeConfig {
     /// TCP port on loopback, reachable from the guest via `10.0.2.2`.
     pub port: u16,
@@ -260,6 +268,37 @@ pub struct BridgeConfig {
     /// pre-policy behaviour); the launcher installs the VM's effective
     /// policy through [`BridgeConfig::with_clipboard_policy`].
     pub clipboard_policy: Arc<RwLock<ClipboardPolicy>>,
+    /// Live host-DNS policy for `POST /dns-query`, shared with the
+    /// running bridge behind one `Arc` like the clipboard policy.
+    /// Defaults to off; the launcher installs the VM's effective
+    /// [`DnsConfig`] through [`BridgeConfig::with_dns_policy`].
+    pub dns_policy: Arc<RwLock<DnsConfig>>,
+    /// Host resolver behind `POST /dns-query`. `None` (the standalone
+    /// binary and any embedder that never injects one) answers the
+    /// route `503`; the launcher injects its system/DoH resolver
+    /// through [`BridgeConfig::with_dns_resolver`].
+    pub dns_resolver: Option<Arc<dyn DnsResolver>>,
+}
+
+// Manual `Debug`: a trait-object resolver has no `Debug` spelling of
+// its own, so the field renders as presence only.
+impl std::fmt::Debug for BridgeConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BridgeConfig")
+            .field("port", &self.port)
+            .field("token", &self.token)
+            .field("drop_token", &self.drop_token)
+            .field("share_dir", &self.share_dir)
+            .field("folders", &self.folders)
+            .field("clipboard_policy", &self.clipboard_policy)
+            .field("dns_policy", &self.dns_policy)
+            .field(
+                "dns_resolver",
+                &self.dns_resolver.as_ref().map_or("none", |_| "some"),
+            )
+            .finish()
+    }
 }
 
 impl BridgeConfig {
@@ -281,6 +320,8 @@ impl BridgeConfig {
                 sync_images: true,
                 ..ClipboardPolicy::default()
             })),
+            dns_policy: Arc::new(RwLock::new(DnsConfig::off())),
+            dns_resolver: None,
         }
     }
 
@@ -309,6 +350,40 @@ impl BridgeConfig {
             .clipboard_policy
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+    }
+
+    /// Installs `config` as the bridge's host-DNS policy, replacing the
+    /// handle [`BridgeConfig::new`] created. Keep a clone from
+    /// [`BridgeConfig::dns_policy_handle`] (taken before serving) to
+    /// retune the policy live.
+    #[must_use]
+    pub fn with_dns_policy(mut self, config: DnsConfig) -> Self {
+        self.dns_policy = Arc::new(RwLock::new(config));
+        self
+    }
+
+    /// A clone of the shared DNS-policy handle, for live updates after
+    /// this configuration has been handed to [`serve`].
+    #[must_use]
+    pub fn dns_policy_handle(&self) -> Arc<RwLock<DnsConfig>> {
+        Arc::clone(&self.dns_policy)
+    }
+
+    /// Replaces the DNS policy behind the shared handle; a running
+    /// bridge sees the new policy on its next `/dns-query` request.
+    pub fn set_dns_policy(&self, config: DnsConfig) {
+        *self
+            .dns_policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+    }
+
+    /// Injects the host resolver behind `POST /dns-query`. Without one
+    /// the route answers `503` (see [`BridgeConfig::dns_resolver`]).
+    #[must_use]
+    pub fn with_dns_resolver(mut self, resolver: Arc<dyn DnsResolver>) -> Self {
+        self.dns_resolver = Some(resolver);
+        self
     }
 
     /// Installs the `POST /host-drop` bearer token (see
@@ -390,6 +465,19 @@ impl PartialEq for BridgeConfig {
                     .clipboard_policy
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
+            && *self
+                .dns_policy
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                == *other
+                    .dns_policy
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            && match (&self.dns_resolver, &other.dns_resolver) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
     }
 }
 
@@ -935,6 +1023,10 @@ struct State {
     clipboard_policy: Arc<RwLock<ClipboardPolicy>>,
     /// Clipboard traffic counters (counts only, never payload content).
     clipboard_stats: Mutex<ClipboardStats>,
+    /// Live host-DNS policy, the same handle `BridgeConfig` carried in.
+    dns_policy: Arc<RwLock<DnsConfig>>,
+    /// Host resolver behind `POST /dns-query`; `None` answers `503`.
+    dns_resolver: Option<Arc<dyn DnsResolver>>,
 }
 
 impl State {
@@ -947,6 +1039,16 @@ impl State {
             .clipboard_policy
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A snapshot of the live DNS policy behind the shared handle: the
+    /// `/dns-query` handler copies it once per request and resolves
+    /// under that one generation.
+    pub(crate) fn dns_policy_snapshot(&self) -> DnsConfig {
+        self.dns_policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 

@@ -19,6 +19,7 @@ tokio.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+reims-testkit = { version = "0.5.1", path = "../testkit" }
 tempfile.workspace = true
 
 [lints]

@@ -45,16 +45,7 @@ pub(crate) fn percent_decode(input: &str) -> Result<String, String> {
 /// the DAV href builder and the launcher's clipboard-bytes URL, so names
 /// with spaces travel encoded on every hop.
 pub fn percent_encode_segment(segment: &str) -> String {
-    let mut escaped = String::new();
-    for byte in segment.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                escaped.push(char::from(byte));
-            }
-            _ => escaped.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    escaped
+    reims_core::units::percent_encode_segment(segment)
 }
 fn xml_escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());

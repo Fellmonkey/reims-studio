@@ -5,6 +5,7 @@
 
 mod clipboard_http;
 mod dispatch;
+pub(crate) mod dns;
 mod manifest;
 
 use std::sync::Arc;
@@ -206,6 +207,8 @@ pub async fn serve_on(listener: TcpListener, config: BridgeConfig) -> Result<(),
         active_window: Mutex::new(None),
         clipboard_policy: config.clipboard_policy.clone(),
         clipboard_stats: Mutex::new(crate::ClipboardStats::default()),
+        dns_policy: config.dns_policy.clone(),
+        dns_resolver: config.dns_resolver.clone(),
     });
     loop {
         let (stream, _) = listener.accept().await?;
