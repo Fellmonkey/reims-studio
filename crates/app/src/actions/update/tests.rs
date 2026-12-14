@@ -260,6 +260,7 @@ fn resize_ready_studio(root: &std::path::Path) -> crate::Studio {
         disk_virtual_bytes: 128 << 30,
         format: String::from("qcow2"),
         pending_resize: None,
+        extended_l2: None,
     });
     studio.snapshots.resize_open = true;
     studio.snapshots.resize_draft = String::from("256G");
@@ -456,6 +457,8 @@ fn doctor_finished_records_signature() {
         logical_cpus: 8,
         physical_cpus: 4,
         screen_resolution: Some((1920, 1080)),
+        network_adapters: Vec::new(),
+        npcap_available: false,
     };
     let _ = update(&mut studio, Message::DoctorFinished(Ok(diagnosis)));
 

@@ -10,6 +10,7 @@
 //! address are one click away, while the launcher log is collapsed until it is
 //! actually needed for troubleshooting.
 
+mod autoinstall;
 mod engine_update;
 mod guest_tools;
 mod inspector;
@@ -28,6 +29,7 @@ use crate::ui::theme as t;
 use crate::ui::{format, telemetry, tokens, widgets};
 use crate::{Message, Studio, catalog, selected};
 
+use autoinstall::autoinstall_panel;
 use engine_update::engine_update_banner;
 use guest_tools::guest_tools;
 use inspector::{inspector_card, log_card};
@@ -71,6 +73,14 @@ pub(crate) struct Actions {
     pub delete: bool,
 }
 
+/// Whether fullscreen can be offered in a display session:
+/// native Wayland (WAYLAND_DISPLAY set, DISPLAY unset) exposes no
+/// window to fullscreen, so the button stays disabled there;
+/// XWayland and every non-Linux session keep it.
+fn fullscreen_session_supported(wayland_display: bool, x11_display: bool) -> bool {
+    !(wayland_display && !x11_display)
+}
+
 /// Computes the enabled dashboard actions from the cached state.
 pub(crate) fn actions(studio: &Studio) -> Actions {
     let suspended = studio.suspend.info.is_some();
@@ -104,7 +114,12 @@ pub(crate) fn actions(studio: &Studio) -> Actions {
         resume: suspended && !studio.vm.launched && !studio.suspend.busy,
         discard: suspended && !studio.vm.launched && !studio.suspend.busy,
         restart: studio.vm.launched && !busy,
-        fullscreen: studio.vm.launched,
+        fullscreen: studio.vm.launched
+            && (!cfg!(target_os = "linux")
+                || fullscreen_session_supported(
+                    std::env::var_os("WAYLAND_DISPLAY").is_some(),
+                    std::env::var_os("DISPLAY").is_some(),
+                )),
         force_stop: studio.vm.launched,
         delete: !studio.vm.launched && !busy,
     }
@@ -520,6 +535,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 (34.0, machine_card),
                 (85.0, guest_tools(studio, theme)),
                 (40.0, snapshots_card(studio, theme, enabled)),
+                (30.0, autoinstall_panel(studio, theme)),
                 // Inspector and log travel together in the middle column,
                 // inspector above the log: guest tools outgrew its old
                 // weight estimate, and packing them separately put the
@@ -542,6 +558,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             machine_card,
             snapshots_card(studio, theme, enabled),
             guest_tools(studio, theme),
+            autoinstall_panel(studio, theme),
             inspector_card(studio, theme),
             log_card(studio, theme),
         ]
@@ -604,6 +621,17 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .cancel(tr.tr("update-cancel"), Message::CancelVmConfirm)
                 .action(tr.tr("dash-force-stop-action"), Message::ConfirmForceStopVm)
                 .into(),
+            crate::VmConfirm::DiskCacheUnsafe => {
+                shadcn_iced::alert_dialog::alert_dialog(base, true)
+                    .title(tr.tr("dash-disk-cache-unsafe-title"))
+                    .description(tr.tr("dash-disk-cache-unsafe-desc"))
+                    .cancel(tr.tr("update-cancel"), Message::CancelVmConfirm)
+                    .destructive_action(
+                        tr.tr("dash-disk-cache-unsafe-action"),
+                        Message::SetVmDiskCache(reims_core::prelude::DiskCache::Unsafe),
+                    )
+                    .into()
+            }
         };
     }
     if studio.snapshots.resize_open {
@@ -766,8 +794,22 @@ mod tests {
             disk_virtual_bytes: 128 << 30,
             format: String::from("qcow2"),
             pending_resize: None,
+            extended_l2: None,
         });
         studio
+    }
+
+    #[test]
+    fn fullscreen_is_offered_except_on_native_wayland() {
+        use crate::ui::screens::dashboard::fullscreen_session_supported;
+
+        assert!(!fullscreen_session_supported(true, false));
+        assert!(
+            fullscreen_session_supported(true, true),
+            "XWayland keeps it"
+        );
+        assert!(fullscreen_session_supported(false, false));
+        assert!(fullscreen_session_supported(false, true));
     }
 
     #[test]

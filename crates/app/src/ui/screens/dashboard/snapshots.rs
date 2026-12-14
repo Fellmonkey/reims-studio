@@ -1,7 +1,7 @@
 //! Snapshots card: disk restore points of the stopped VM.
 
 use iced::advanced::Widget as _;
-use iced::widget::{column, container, row, text};
+use iced::widget::{checkbox, column, container, row, text};
 use iced::{Length, Theme};
 
 use super::Actions;
@@ -253,40 +253,64 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
         && !busy
         && !studio.snapshots.resizing
         && matches!(&studio.snapshots.list, Load::Ready(_));
-    items.push(
-        container(widgets::field(
-            studio.locale.rtl(),
-            tr.tr("cfg-name"),
-            &studio.snapshots.name,
-            tr.tr("dash-snap-name-ph"),
-            |value| Message::Edit(crate::Field::SnapshotName, value),
-        ))
-        .width(Length::Fill)
-        ._boxed(),
-    );
-    items.push(
-        row![
-            t::secondary_enabled(
-                tr.tr("dash-snap-take"),
-                (enabled.snapshot && !busy).then_some(Message::SnapshotVm),
-            ),
-            t::secondary_enabled(
-                tr.tr("dash-snap-compact"),
-                compactable.then_some(Message::CompactDisk),
-            ),
-            t::secondary_enabled(
-                tr.tr("dash-resize-disk"),
-                resizable.then_some(Message::AskResizeDisk),
-            ),
-            t::secondary_enabled(
-                tr.tr("dash-refresh-list"),
-                (!busy).then_some(Message::ListSnapshots),
-            ),
-        ]
-        .spacing(tokens::GAP_SM)
-        .wrap()
-        ._boxed(),
-    );
+    // A raw-passthrough VM has no qcow2 image: snapshots, compaction and
+    // resize do not apply, and the card says so instead of offering
+    // buttons that could only fail.
+    let raw_disk = studio
+        .vm_config
+        .as_ref()
+        .is_some_and(|config| config.disk_kind == reims_core::prelude::DiskKind::Raw);
+    if raw_disk {
+        items.push(t::muted(theme, tr.tr("dash-raw-hint")));
+    } else {
+        items.push(
+            container(widgets::field(
+                studio.locale.rtl(),
+                tr.tr("cfg-name"),
+                &studio.snapshots.name,
+                tr.tr("dash-snap-name-ph"),
+                |value| Message::Edit(crate::Field::SnapshotName, value),
+            ))
+            .width(Length::Fill)
+            ._boxed(),
+        );
+        items.push(
+            row![
+                t::secondary_enabled(
+                    tr.tr("dash-snap-take"),
+                    (enabled.snapshot && !busy).then_some(Message::SnapshotVm),
+                ),
+                t::secondary_enabled(
+                    tr.tr("dash-snap-compact"),
+                    compactable.then_some(Message::CompactDisk),
+                ),
+                t::secondary_enabled(
+                    tr.tr("dash-resize-disk"),
+                    resizable.then_some(Message::AskResizeDisk),
+                ),
+                t::secondary_enabled(
+                    tr.tr("dash-refresh-list"),
+                    (!busy).then_some(Message::ListSnapshots),
+                ),
+            ]
+            .spacing(tokens::GAP_SM)
+            .wrap()
+            ._boxed(),
+        );
+        items.push(
+            row![
+                checkbox(studio.snapshots.extended_l2)
+                    .label(tr.tr("dash-snap-extended-l2"))
+                    .on_toggle(Message::ToggleExtendedL2)
+                    ._boxed(),
+                t::muted(theme, tr.tr("dash-snap-extended-l2-note")),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap()
+            ._boxed(),
+        );
+    }
     t::card_headed(
         studio.locale.rtl(),
         tr.tr("dash-snap-eyebrow"),

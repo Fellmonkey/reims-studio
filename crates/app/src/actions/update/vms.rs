@@ -22,7 +22,7 @@ use crate::actions::ctl::CtlClient;
 use crate::i18n::{Translator, make_args, owned_arg, str_arg};
 use crate::installer::prepare_installer_sync;
 use crate::snapshot::{SnapshotOp, list_snapshots, run_snapshot_op, validate_snapshot_name};
-use crate::state::{Load, VmOpKind, VmSnapshotConfirm};
+use crate::state::{Load, VmCloneConfirm, VmOpKind, VmSnapshotConfirm};
 use crate::ui::theme::Notice;
 use crate::vm_inventory::{ActiveHint, VmEntry, VmStatus, load_disk_info, scan_with};
 use crate::{InstallerKind, Message, Studio};
@@ -278,6 +278,18 @@ pub(super) fn on_vms(studio: &mut Studio, message: Message) -> Task<Message> {
             Some(name) => on_confirm_delete(studio, name),
             None => Task::none(),
         },
+        Message::VmListAskClone(name) => on_ask_clone(studio, name),
+        Message::VmListCloneDraft(draft) => {
+            if let Some(confirm) = &mut studio.vms.clone {
+                confirm.draft = draft;
+            }
+            Task::none()
+        }
+        Message::VmListConfirmClone => on_confirm_clone(studio),
+        Message::VmListCancelClone => {
+            studio.vms.clone = None;
+            Task::none()
+        }
         Message::VmListDeleted { name, result } => on_deleted(studio, name, result),
         Message::VmListSnapshotOp { name, op, tag } => on_snapshot_op(studio, name, op, tag),
         Message::VmListAskSnapshotConfirm { name, op, tag } => {
@@ -357,6 +369,11 @@ fn on_vms_scanned(studio: &mut Studio, result: Result<Vec<VmEntry>, String>) -> 
         && !present.contains(name)
     {
         studio.vms.confirm_delete = None;
+    }
+    if let Some(confirm) = &studio.vms.clone
+        && !present.contains(&confirm.source)
+    {
+        studio.vms.clone = None;
     }
     if studio
         .vms
@@ -630,6 +647,7 @@ fn on_op_finished(
                 | VmOpKind::SnapshotCreate
                 | VmOpKind::SnapshotRestore
                 | VmOpKind::SnapshotDelete
+                | VmOpKind::Clone
                 | VmOpKind::Delete => summary,
             };
             studio.status = Notice::success(text.clone());
@@ -725,6 +743,137 @@ fn on_confirm_delete(studio: &mut Studio, name: String) -> Task<Message> {
         },
         move |result| Message::VmListDeleted {
             name: name.clone(),
+            result,
+        },
+    )
+}
+
+/// Asks for the clone new name: arms the dialog with the default clone
+/// name when the VM is stopped, usable, has a disk and an installed engine,
+/// and carries no attached installer. Unlike deletion the active VM may be
+/// cloned from here (the clone is a new folder; the source is never
+/// touched), as the card's overflow menu offers it on both cards.
+fn on_ask_clone(studio: &mut Studio, name: String) -> Task<Message> {
+    let Some(entry) = entry_named(studio, &name) else {
+        studio.status = Notice::error(
+            studio
+                .locale
+                .tr_args("vms-not-found", &make_args([("name", str_arg(&name))])),
+        );
+        return Task::none();
+    };
+    if studio.vms.busy.contains_key(&name) {
+        return Task::none();
+    }
+    let block = match &entry.status {
+        VmStatus::Running { .. } => Some(studio.locale.tr_args(
+            "vms-already-running",
+            &make_args([("name", str_arg(&name))]),
+        )),
+        VmStatus::Conflict => Some(
+            studio
+                .locale
+                .tr_args("vms-conflict", &make_args([("name", str_arg(&name))])),
+        ),
+        VmStatus::Suspended => Some(studio.locale.tr("vms-suspended-hint")),
+        VmStatus::Broken { .. } | VmStatus::Stopped => None,
+    };
+    if let Some(block) = block {
+        studio.status = Notice::error(block);
+        return Task::none();
+    }
+    let Some(config) = entry.usable_config() else {
+        studio.status = Notice::error(studio.locale.tr_args(
+            "vms-start-broken",
+            &make_args([
+                ("name", str_arg(&name)),
+                (
+                    "reason",
+                    owned_arg(entry.broken_reason().unwrap_or_default()),
+                ),
+            ]),
+        ));
+        return Task::none();
+    };
+    if config.installer_attached {
+        studio.status = Notice::error(studio.locale.tr("vms-clone-installer"));
+        return Task::none();
+    }
+    if entry.images.system_disk.is_none() {
+        studio.status = Notice::error(studio.locale.tr_args(
+            "vms-start-missing-files",
+            &make_args([("name", str_arg(&name))]),
+        ));
+        return Task::none();
+    }
+    if let Err(reason) = installed_engine_or_refuse(studio, &entry) {
+        studio.status = Notice::error(reason);
+        return Task::none();
+    }
+    let taken: Vec<String> = studio
+        .vms
+        .list
+        .ready()
+        .map(|entries| entries.iter().map(|entry| entry.name.clone()).collect())
+        .unwrap_or_default();
+    let draft = crate::vm_clone::default_clone_name(&name, &taken);
+    studio.vms.overflow = None;
+    studio.vms.clone = Some(VmCloneConfirm {
+        source: name,
+        draft,
+    });
+    Task::none()
+}
+
+/// Clones the confirmed VM under the drafted name on a blocking worker;
+/// the finish lands as a `VmOpFinished` of kind Clone (keyed by the
+/// source, whose busy slot the work holds), and its rescan surfaces the
+/// new card.
+fn on_confirm_clone(studio: &mut Studio) -> Task<Message> {
+    let Some(confirm) = studio.vms.clone.take() else {
+        return Task::none();
+    };
+    let draft = confirm.draft.trim().to_owned();
+    if draft.is_empty()
+        || draft.eq_ignore_ascii_case(&confirm.source)
+        || !reims_core::contracts::is_safe_name(&draft)
+    {
+        // The dialog disables its confirm button in exactly these states;
+        // restore it rather than lose the typed draft on a stray confirm.
+        studio.vms.clone = Some(confirm);
+        return Task::none();
+    }
+    if studio.vms.busy.contains_key(&confirm.source) {
+        studio.vms.clone = Some(confirm);
+        return Task::none();
+    }
+    let source = confirm.source.clone();
+    studio.vms.busy.insert(source.clone(), VmOpKind::Clone);
+    let root = studio.portable_root.clone();
+    let gpu_select = studio.gpu.select.clone();
+    let locale = studio.locale.active;
+    let reply_name = source.clone();
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || {
+                crate::clone_vm_sync(&root, &source, Some(&draft), &gpu_select, locale)
+            })
+            .await
+            {
+                Ok(Ok(outcome)) => Ok(Translator::new(locale).format_args(
+                    "vms-cloned",
+                    Some(&make_args([
+                        ("name", str_arg(&outcome.name)),
+                        ("source", str_arg(&outcome.source)),
+                    ])),
+                )),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(format!("clone task failed: {error}")),
+            }
+        },
+        move |result| Message::VmOpFinished {
+            name: reply_name.clone(),
+            kind: VmOpKind::Clone,
             result,
         },
     )
@@ -938,6 +1087,96 @@ mod tests {
     /// worker body itself is `delete_vm_sync`, covered by its own tests —
     /// here the thin end-to-end check runs that body for the armed name and
     /// proves the neighbour VM stays byte-for-byte intact.
+    /// Makes `other-vm` cloneable in the two-VM fixture: installer detached
+    /// and an installed engine recorded, then rescans into the studio.
+    fn make_cloneable(studio: &mut Studio, root: &Path) {
+        let vm_dir = root.join("vms/other-vm");
+        let mut config = VmConfig::new("other-vm");
+        config.installer_attached = false;
+        std::fs::write(
+            vm_dir.join("vm.toml"),
+            toml::to_string(&config).expect("serialize"),
+        )
+        .expect("vm.toml");
+        let engine = root.join("engines/test-engine");
+        std::fs::create_dir_all(&engine).expect("engine dir");
+        let mut manifest = reims_testkit::manifest();
+        manifest.engine_id = String::from("test-engine");
+        std::fs::write(
+            engine.join("manifest.json"),
+            serde_json::to_string(&manifest).expect("manifest json"),
+        )
+        .expect("manifest");
+        std::fs::write(vm_dir.join("engine.id"), "test-engine").expect("engine.id");
+        let entries = crate::vm_inventory::scan_with(root, &studio.vm_name, &[], None, &|_| false);
+        studio.vms.list = Load::Ready(entries);
+    }
+
+    #[test]
+    fn ask_clone_arms_the_dialog_draft_edits_and_confirm_arms_the_worker() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let mut studio = studio_with_two_vms(root);
+        make_cloneable(&mut studio, root);
+
+        let _ = crate::update(
+            &mut studio,
+            Message::VmListAskClone(String::from("other-vm")),
+        );
+        let confirm = studio.vms.clone.as_ref().expect("clone dialog armed");
+        assert_eq!(confirm.source, "other-vm");
+        assert_eq!(confirm.draft, "other-vm-clone", "default name seeded");
+
+        let _ = crate::update(
+            &mut studio,
+            Message::VmListCloneDraft(String::from("my-copy")),
+        );
+        assert_eq!(studio.vms.clone.as_ref().expect("dialog").draft, "my-copy");
+
+        let _task = crate::update(&mut studio, Message::VmListConfirmClone);
+        assert_eq!(
+            studio.vms.busy.get("other-vm"),
+            Some(&crate::state::VmOpKind::Clone)
+        );
+        assert!(studio.vms.clone.is_none(), "dialog cleared on confirm");
+
+        // Cancel dismisses without arming anything.
+        let _ = crate::update(
+            &mut studio,
+            Message::VmListAskClone(String::from("other-vm")),
+        );
+        // Busy now: ask is absorbed, so clear busy first to re-arm.
+        studio.vms.busy.remove("other-vm");
+        let _ = crate::update(
+            &mut studio,
+            Message::VmListAskClone(String::from("other-vm")),
+        );
+        assert!(studio.vms.clone.is_some());
+        let _ = crate::update(&mut studio, Message::VmListCancelClone);
+        assert!(studio.vms.clone.is_none());
+    }
+
+    #[test]
+    fn ask_clone_refuses_an_attached_installer() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let mut studio = studio_with_two_vms(root);
+        // The fixture config attaches the installer by default.
+        let _ = crate::update(
+            &mut studio,
+            Message::VmListAskClone(String::from("other-vm")),
+        );
+        assert!(
+            studio.vms.clone.is_none(),
+            "no dialog for an attached installer"
+        );
+        assert!(
+            studio.status.text.contains("installer"),
+            "refusal names the installer: {}",
+            studio.status.text
+        );
+    }
+
     #[test]
     fn confirm_delete_arms_and_the_worker_body_removes_only_the_target() {
         let directory = tempfile::tempdir().expect("temp dir");

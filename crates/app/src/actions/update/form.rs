@@ -6,12 +6,14 @@ use crate::state::KeyMod;
 use crate::ui::theme::Notice;
 use crate::ui::toast::Kind as ToastKind;
 use crate::{
-    InstallerKind, Message, Studio, apply_edit, current_clipboard_policy, save_settings,
-    set_vm_audio, set_vm_auto_guest_setup, set_vm_clipboard_policy, set_vm_disk_bus,
-    set_vm_display_settings, set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_mac,
-    set_vm_resolution, set_vm_shared_folders, set_vm_sizing, set_vm_usb_devices, set_vm_verbose,
+    InstallerKind, Message, Studio, apply_edit, current_clipboard_policy, current_dns_config,
+    save_settings, set_vm_audio, set_vm_auto_guest_setup, set_vm_clipboard_policy, set_vm_disk_bus,
+    set_vm_disk_cache, set_vm_display_settings, set_vm_dns_config, set_vm_forwards,
+    set_vm_graphics, set_vm_keymap, set_vm_mac, set_vm_network, set_vm_resolution,
+    set_vm_shared_folders, set_vm_sizing, set_vm_usb_devices, set_vm_verbose,
 };
 use reims_core::contracts::DISPLAYS_RANGE;
+use reims_core::prelude::Validate as _;
 use reims_core::prelude::{
     ForwardBind, ForwardProtocol, GuestForward, KeyBinding, KeymapConfig, KeymapPreset,
 };
@@ -194,6 +196,92 @@ fn apply_clipboard_policy(studio: &mut Studio, policy: reims_core::prelude::Clip
         "act-clipboard-policy-not-saved",
         SaveTiming::Immediate,
     );
+}
+
+/// Applies the form's network mode/uplink choice to the saved VM
+/// config, as [`apply_clipboard_policy`] applies a policy choice:
+/// in the wizard there is no contract yet, so the form values alone
+/// ride the creation job; on the dashboard the choice writes at
+/// once through [`set_vm_network`] and applies at the next start
+/// (the stale-registration check re-registers the new mode).
+/// Bridge without any picked uplink (form or saved snapshot) makes
+/// no write attempt: the picker is the next step, and the status
+/// line says so instead of flashing a save refusal.
+fn apply_vm_network(studio: &mut Studio) {
+    if studio.vm_config.is_none() {
+        return;
+    }
+    let mode = studio.form.network_mode;
+    let guid = studio.form.network_uplink_guid.clone();
+    let name = studio.form.network_uplink_name.clone();
+    if studio.form.network_config().needs_uplink() {
+        let text = studio.locale.tr("net-uplink-required");
+        studio.status = Notice::warning(text.clone());
+        studio.push_log(text);
+        return;
+    }
+    let root = studio.portable_root.clone();
+    let vm_name = studio.vm_name.clone();
+    let result = set_vm_network(&root, &vm_name, |network| {
+        network.mode = mode;
+        network.uplink_guid = guid.clone();
+        network.uplink_name = name.clone();
+    });
+    match result {
+        Ok(config) => {
+            studio.vm_config = Some(config);
+            announce_vm_save(
+                studio,
+                Ok(()),
+                "act-vm-network-saved",
+                "act-vm-network-saved-log",
+                "act-vm-network-not-saved",
+                SaveTiming::NextStart,
+            );
+        }
+        Err(error) => {
+            announce_vm_save(
+                studio,
+                Err(crate::AppError::Invalid(error)),
+                "act-vm-network-saved",
+                "act-vm-network-saved-log",
+                "act-vm-network-not-saved",
+                SaveTiming::NextStart,
+            );
+        }
+    }
+}
+
+/// Applies a host-DNS choice to the saved VM config and retunes the
+/// running bridge's DNS-policy handle (the saver does both). The
+/// dashboard editor exists only for a loaded VM, so with no contract
+/// there is nothing to write — the draft endpoint alone is kept.
+fn apply_dns_config(studio: &mut Studio, config: reims_core::contracts::DnsConfig) {
+    if studio.vm_config.is_none() {
+        return;
+    }
+    let result = set_vm_dns_config(studio, config);
+    announce_vm_save(
+        studio,
+        result,
+        "dash-dns-saved",
+        "dash-dns-saved-log",
+        "dash-dns-not-saved",
+        SaveTiming::Immediate,
+    );
+}
+
+/// The endpoint the editor saves for `mode`: the trimmed draft when it
+/// names one (a preset button or typed text), else the saved config's
+/// endpoint — an emptied field means "the default", never a blank URL
+/// stored into `vm.toml`.
+fn dns_endpoint_for_save(studio: &Studio, current: &reims_core::contracts::DnsConfig) -> String {
+    let draft = studio.bridge.dns_endpoint_draft.trim();
+    if draft.is_empty() {
+        current.endpoint.clone()
+    } else {
+        draft.to_owned()
+    }
 }
 
 /// Persists the display toggles into an existing VM contract, as
@@ -422,6 +510,17 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.form.forward_screen_sharing = on;
             Task::none()
         }
+        Message::ToggleProvision(on) => {
+            // Form-only (wizard): the intent rides the creation job
+            // with its in-memory password; a saved VM's provisioning
+            // is staged/cleared by the `vm provision` CLI command.
+            studio.form.provision_enabled = on;
+            Task::none()
+        }
+        Message::ToggleProvisionSla(on) => {
+            studio.form.provision_sla_accepted = on;
+            Task::none()
+        }
         Message::ToggleAutoGuestSetup(on) => {
             studio.form.auto_guest_setup = on;
             // In the wizard the form value alone rides the creation job;
@@ -482,6 +581,112 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
                     SaveTiming::NextStart,
                 );
             }
+            Task::none()
+        }
+        Message::SetVmDiskCache(cache) => {
+            // Unsafe skips host-side flushing: the first pick only arms
+            // the confirmation dialog (the tab keeps showing the saved
+            // value); the dialog's action sends this same message again
+            // with the confirm pending, and only then is it saved.
+            if cache == reims_core::prelude::DiskCache::Unsafe
+                && studio.vm.vm_confirm != Some(crate::VmConfirm::DiskCacheUnsafe)
+            {
+                studio.vm.vm_confirm = Some(crate::VmConfirm::DiskCacheUnsafe);
+                studio.status = Notice::warning(studio.locale.tr("act-vm-disk-cache-unsafe-warn"));
+                return Task::none();
+            }
+            studio.vm.vm_confirm = None;
+            studio.form.disk_cache = cache;
+            if studio.vm_config.is_some() {
+                let result = set_vm_disk_cache(studio, cache);
+                announce_vm_save(
+                    studio,
+                    result,
+                    "act-vm-disk-cache-saved",
+                    "act-vm-disk-cache-saved-log",
+                    "act-vm-disk-cache-not-saved",
+                    SaveTiming::NextStart,
+                );
+            }
+            Task::none()
+        }
+        Message::SetVmNetworkMode(mode) => {
+            studio.form.network_mode = mode;
+            apply_vm_network(studio);
+            Task::none()
+        }
+        Message::SetVmNetworkUplink(guid) => {
+            // The picker's adapter key resolves to its snapshot name
+            // from the Doctor enumeration (the key is the unbraced
+            // GUID on Windows and the interface name on Linux); an
+            // adapter that vanished since keeps the key alone (the
+            // contract still validates it, and the start path
+            // reports the missing adapter then).
+            studio.form.network_uplink_name = studio
+                .doctor
+                .network_adapters
+                .iter()
+                .find(|adapter| adapter.key == guid || adapter.guid == guid)
+                .map(|adapter| adapter.name.clone());
+            studio.form.network_uplink_guid = Some(guid);
+            apply_vm_network(studio);
+            Task::none()
+        }
+        Message::ToggleRawDiskPassthrough(on) => {
+            studio.form.raw_disk_passthrough = on;
+            Task::none()
+        }
+        Message::ProbeRawDisks => {
+            if studio.form.raw_disks_probing {
+                return Task::none();
+            }
+            studio.form.raw_disks_probing = true;
+            let root = studio.portable_root.clone();
+            Task::perform(
+                async move {
+                    match tokio::task::spawn_blocking(move || reims_platform::list_raw_disks(&root))
+                        .await
+                    {
+                        Ok(result) => result.map_err(|error| error.to_string()),
+                        Err(error) => Err(format!("raw disk probe task failed: {error}")),
+                    }
+                },
+                Message::RawDisksProbed,
+            )
+        }
+        Message::RawDisksProbed(result) => {
+            studio.form.raw_disks_probing = false;
+            match result {
+                Ok(candidates) => {
+                    let count = candidates.len();
+                    studio.form.raw_disk_candidates = candidates;
+                    let text = studio.locale.tr_args(
+                        "act-raw-disks-found",
+                        &crate::i18n::make_args([(
+                            "count",
+                            crate::i18n::num_arg(u64::try_from(count).unwrap_or(u64::MAX)),
+                        )]),
+                    );
+                    studio.status = Notice::success(text.clone());
+                    studio.push_log(text);
+                }
+                Err(error) => {
+                    studio.status = Notice::error(
+                        studio
+                            .locale
+                            .tr_error("act-raw-disks-probe-failed", error.clone()),
+                    );
+                    studio.push_log(
+                        studio
+                            .locale
+                            .tr_error("act-raw-disks-probe-failed-log", error),
+                    );
+                }
+            }
+            Task::none()
+        }
+        Message::SelectRawDisk(device) => {
+            studio.form.raw_disk_path_draft = device;
             Task::none()
         }
         Message::SetVmResolution(value) => {
@@ -739,6 +944,81 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
                         "act-clipboard-policy-not-saved",
                         SaveTiming::Immediate,
                     );
+                }
+            }
+            Task::none()
+        }
+        Message::SetDnsMode(mode) => {
+            // Switching modes preserves the endpoint: into DoH the
+            // drafted (or saved) endpoint rides along, and the draft
+            // is re-synced to what is now effective so the field never
+            // shows a stale URL after the switch.
+            let mut config = current_dns_config(studio);
+            config.mode = mode;
+            if matches!(mode, reims_core::contracts::DnsMode::Doh) {
+                config.endpoint = dns_endpoint_for_save(studio, &config);
+                studio.bridge.dns_endpoint_draft = config.endpoint.clone();
+            }
+            apply_dns_config(studio, config);
+            Task::none()
+        }
+        Message::EditDnsEndpoint(value) => {
+            studio.bridge.dns_endpoint_draft = value;
+            Task::none()
+        }
+        Message::SaveDnsEndpoint => {
+            let mut config = current_dns_config(studio);
+            config.endpoint = dns_endpoint_for_save(studio, &config);
+            // UI-level validation before any write: under DoH the
+            // endpoint must satisfy the contract (an `https://` URL);
+            // a refusal names itself and writes nothing, draft intact.
+            let validation = if matches!(config.mode, reims_core::contracts::DnsMode::Doh) {
+                config.validate()
+            } else {
+                Ok(())
+            };
+            match validation {
+                Ok(()) => {
+                    studio.bridge.dns_endpoint_draft = config.endpoint.clone();
+                    apply_dns_config(studio, config);
+                }
+                Err(error) => {
+                    announce_vm_save(
+                        studio,
+                        Err(crate::AppError::Invalid(
+                            studio
+                                .locale
+                                .tr_error("dash-dns-endpoint-invalid", error.to_string()),
+                        )),
+                        "dash-dns-saved",
+                        "dash-dns-saved-log",
+                        "dash-dns-not-saved",
+                        SaveTiming::Immediate,
+                    );
+                }
+            }
+            Task::none()
+        }
+        Message::TestDnsLookup => {
+            if studio.bridge.dns_test_pending {
+                return Task::none();
+            }
+            studio.bridge.dns_test_pending = true;
+            crate::dns_test_task(current_dns_config(studio), String::from("example.com"))
+        }
+        Message::DnsLookupFinished(result) => {
+            studio.bridge.dns_test_pending = false;
+            match result {
+                Ok(line) => {
+                    studio.toasts.push(line.clone(), None, ToastKind::Success);
+                    studio.push_log(line);
+                }
+                Err(error) => {
+                    let text = studio
+                        .locale
+                        .tr_error("dash-dns-test-failed", error.clone());
+                    studio.toasts.push(text.clone(), None, ToastKind::Error);
+                    studio.push_log(text);
                 }
             }
             Task::none()

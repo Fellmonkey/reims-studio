@@ -127,6 +127,20 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         studio.update.check_pending = true;
         tasks.push(update_check_task());
     }
+    // Unattended-install worker: adopt its registry snapshot on the
+    // active-window cadence (every 8 ticks — about 2 s while the fast
+    // tick is on, which `needs_fast_tick` keeps on for a busy worker).
+    // The snapshot travels as a message so the adoption is the
+    // progress handler's one mapping (`AutoinstallUiState::apply_view`).
+    if studio.ticks.is_multiple_of(8)
+        && (studio.autoinstall.busy || studio.autoinstall.is_running())
+        && let Some(view) = crate::autoinstall::status(&studio.vm_name)
+    {
+        tasks.push(Task::done(Message::AutoInstallProgress {
+            vm_name: studio.vm_name.clone(),
+            view,
+        }));
+    }
     // Two seconds between host samples: sysinfo enumerates disks and CPUs, so
     // running it on every 250 ms tick would make the launcher do real work on
     // the UI cadence.
@@ -786,6 +800,32 @@ fn warn_guest_window_unreachable(studio: &mut Studio) {
     }
 }
 
+/// Surfaces an unsupported fullscreen toggle as an error notice —
+/// once per session, so the per-tick apply cannot spam it. Other
+/// toggle failures keep the silent fact-derived fallback in
+/// [`apply_guest_window_preferences`].
+fn warn_fullscreen_unsupported(studio: &mut Studio) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        studio.notify(
+            Tone::Error,
+            studio.locale.tr("act-guest-window-fullscreen-unsupported"),
+        );
+    }
+}
+
+/// Surfaces a borderless apply the platform refused as an error
+/// notice — once per session, like [`warn_fullscreen_unsupported`].
+fn warn_borderless_unsupported(studio: &mut Studio) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        studio.notify(
+            Tone::Error,
+            studio.locale.tr("act-guest-window-borderless-unsupported"),
+        );
+    }
+}
+
 /// Whether the aspect lock falls back to the launcher's own window snap
 /// for `config`: lock on, on a mode that supports it, no auto-resolution
 /// (whose stored size may not be the guest's actual one), and no shape
@@ -816,9 +856,12 @@ fn aspect_snap_allowed(fullscreen_on: bool, fullscreen_applied: bool) -> bool {
 
 /// Applies fullscreen, borderless and aspect-lock preferences to the
 /// running guest window, in that priority order. Window discovery is
-/// cached per boot; failures are silent by design (an engine build owns
-/// its window — the launcher only adjusts it when the user asked for a
-/// preference it can honor).
+/// cached per boot; ordinary failures stay silent by design (an engine
+/// build owns its window — the launcher only adjusts it when the user
+/// asked for a preference it can honor), but an *unsupported*
+/// fullscreen/borderless apply (Wayland-native sessions, platforms
+/// without the implementation) surfaces as an error notice once per
+/// session instead of failing silently forever.
 ///
 /// Fullscreen applied is *derived from the platform fact check* each
 /// tick while fullscreen is desired, so a fullscreen set by another
@@ -865,6 +908,10 @@ fn apply_guest_window_preferences(studio: &mut Studio) {
             // may resist the move, and applied must not claim otherwise.
             studio.vm.fullscreen_applied = match reims_platform::toggle_fullscreen(&window) {
                 Ok(now_fullscreen) => now_fullscreen,
+                Err(reims_platform::FullscreenError::Unsupported) => {
+                    warn_fullscreen_unsupported(studio);
+                    false
+                }
                 Err(_) => reims_platform::is_fullscreen(&window),
             };
         }
@@ -884,6 +931,10 @@ fn apply_guest_window_preferences(studio: &mut Studio) {
                         studio.vm.borderless_applied = false;
                     }
                 }
+                Err(reims_platform::FullscreenError::Unsupported) => {
+                    warn_fullscreen_unsupported(studio);
+                    studio.vm.fullscreen_applied = reims_platform::is_fullscreen(&window);
+                }
                 Err(_) => {
                     studio.vm.fullscreen_applied = reims_platform::is_fullscreen(&window);
                 }
@@ -899,8 +950,15 @@ fn apply_guest_window_preferences(studio: &mut Studio) {
     }
     if borderless_allowed(studio.vm.fullscreen_on) {
         if borderless_on {
-            if !studio.vm.borderless_applied && reims_platform::set_borderless(&window, true) {
-                studio.vm.borderless_applied = true;
+            if !studio.vm.borderless_applied {
+                if reims_platform::set_borderless(&window, true) {
+                    studio.vm.borderless_applied = true;
+                } else {
+                    // The platform refused the borderless apply
+                    // (unsupported session/implementation): say so
+                    // once instead of retrying silently every tick.
+                    warn_borderless_unsupported(studio);
+                }
             }
         } else if studio.vm.borderless_applied && reims_platform::set_borderless(&window, false) {
             studio.vm.borderless_applied = false;

@@ -27,6 +27,7 @@ use crate::ui::{format, tokens};
 use crate::{Field, Message, Stage, Studio, catalog, selected};
 use reims_core::prelude::Channel;
 use reims_core::prelude::DiskBus;
+use reims_core::prelude::DiskCache;
 use reims_core::prelude::GraphicsMode;
 use reims_core::prelude::KeymapConfig;
 use reims_core::prelude::KeymapPreset;
@@ -50,6 +51,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 (8.0, host_tuning(studio, theme)),
                 (9.0, ports(studio, theme)),
                 (4.0, maintenance(studio, theme)),
+                (7.0, data_folder_card(studio, theme)),
             ],
         ),]
         .spacing(tokens::GAP_LG)
@@ -304,6 +306,34 @@ fn ime_bridge_note(studio: &Studio) -> String {
     note
 }
 
+/// Whether the active engine bundle advertises Windows native-AIO
+/// support (the capability `host_drop_supported` mirrors for
+/// host-drop): without it, a non-default disk cache on Windows has
+/// no engine path to honor it.
+fn win32_native_aio_supported(studio: &Studio) -> bool {
+    studio.engine_id().is_some_and(|engine_id| {
+        crate::vm::engine_supports_win32_native_aio(&studio.portable_root, engine_id)
+    })
+}
+
+/// Whether the disk-cache section must warn that only the Default
+/// mode works: on Windows with an engine lacking `win32-native-aio`.
+fn disk_cache_windows_warning(supported: bool, is_windows: bool) -> bool {
+    is_windows && !supported
+}
+
+/// The fullscreen-hotkey row's note: the plain explanation plus,
+/// off Windows, the Windows-only sentence where the switch is
+/// disabled (the IME row's pattern).
+fn fullscreen_hotkey_note(studio: &Studio) -> String {
+    let mut note = studio.locale.tr("cfg-fullscreen-hotkey-note");
+    if !cfg!(windows) {
+        note.push(' ');
+        note.push_str(&studio.locale.tr("cfg-fullscreen-hotkey-windows-only"));
+    }
+    note
+}
+
 /// One engine-update channel subscription row: channel name at the
 /// reading start, a switch at the end edge, without the per-row note
 /// [`toggle_row`] carries (the three channels share the single
@@ -375,24 +405,55 @@ fn accent_color_of(studio: &Studio, accent: Accent) -> iced::Color {
     shadcn_iced::tokens(&theme).palette.primary
 }
 
-/// Base color picker: a swatch trigger whose list opens as a popover over
-/// the card (controlled open state, so picking, Escape and outside clicks
-/// all close it through the same toggle message).
-fn base_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+/// One color picker: a swatch trigger under a muted label whose list
+/// opens as a popover over the card (controlled open state, so
+/// picking, Escape and outside clicks all close it through the same
+/// toggle message). The base and accent pickers differ only in the
+/// `dropdown` they toggle, their label key, the trigger's current
+/// label/color, the option rows and the list height — all parameters
+/// here.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pickers differ in exactly these spellings; bundling them would hide the variant"
+)]
+fn color_dropdown<'a>(
+    studio: &'a Studio,
+    theme: &'a Theme,
+    dropdown: crate::state::Dropdown,
+    label_key: &str,
+    current_label: String,
+    current_color: iced::Color,
+    rows: Vec<Ui<'a>>,
+    list_height: f32,
+) -> Ui<'a> {
     let rtl = studio.locale.rtl();
-    let open = studio.theme.open_dropdown == Some(crate::state::Dropdown::Base);
+    let open = studio.theme.open_dropdown == Some(dropdown);
     let trigger = dropdown_trigger(
         rtl,
         open,
-        Some(t::swatch(
-            theme,
-            base_color_of(studio, studio.theme.base),
-            16.0,
-        )),
-        studio.theme.base.to_string(),
+        Some(t::swatch(theme, current_color, 16.0)),
+        current_label,
         None,
-        Message::ToggleDropdown(crate::state::Dropdown::Base),
+        Message::ToggleDropdown(dropdown),
     );
+    let picker = overlay_list(
+        rtl,
+        trigger,
+        rows,
+        260.0,
+        list_height,
+        open,
+        Message::ToggleDropdown(dropdown),
+    );
+    column![t::muted(theme, studio.locale.tr(label_key)), picker]
+        .spacing(tokens::GAP_XS)
+        .width(Length::Fill)
+        ._boxed()
+}
+
+/// Base color picker: [`color_dropdown`] over [`BaseColor::ALL`].
+fn base_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let rtl = studio.locale.rtl();
     let rows: Vec<Ui<'a>> = BaseColor::ALL
         .iter()
         .map(|base| {
@@ -406,29 +467,23 @@ fn base_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             )
         })
         .collect();
-    let picker = overlay_list(
-        rtl,
-        trigger,
+    color_dropdown(
+        studio,
+        theme,
+        crate::state::Dropdown::Base,
+        "appearance-base-color",
+        studio.theme.base.to_string(),
+        base_color_of(studio, studio.theme.base),
         rows,
-        260.0,
         320.0,
-        open,
-        Message::ToggleDropdown(crate::state::Dropdown::Base),
-    );
-    column![
-        t::muted(theme, studio.locale.tr("appearance-base-color")),
-        picker
-    ]
-    .spacing(tokens::GAP_XS)
-    .width(Length::Fill)
-    ._boxed()
+    )
 }
 
-/// Accent picker: like [`base_dropdown`], plus the `None` entry that
-/// follows the base color (its swatch is the current primary).
+/// Accent picker: [`color_dropdown`] over every `Accent`, plus the
+/// `None` entry that follows the base color (its swatch is the
+/// current primary).
 fn accent_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let rtl = studio.locale.rtl();
-    let open = studio.theme.open_dropdown == Some(crate::state::Dropdown::Accent);
     let current_label = studio.theme.accent.map_or_else(
         || studio.locale.tr("appearance-accent-none"),
         |accent| accent.to_string(),
@@ -436,14 +491,6 @@ fn accent_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let current_color = studio.theme.accent.map_or_else(
         || shadcn_iced::tokens(&studio.theme.theme).palette.primary,
         |accent| accent_color_of(studio, accent),
-    );
-    let trigger = dropdown_trigger(
-        rtl,
-        open,
-        Some(t::swatch(theme, current_color, 16.0)),
-        current_label,
-        None,
-        Message::ToggleDropdown(crate::state::Dropdown::Accent),
     );
     let mut rows: Vec<Ui<'a>> = vec![icon_choice_row(
         theme,
@@ -467,22 +514,16 @@ fn accent_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             Message::SetUiAccent(Some(*accent)),
         ));
     }
-    let picker = overlay_list(
-        rtl,
-        trigger,
+    color_dropdown(
+        studio,
+        theme,
+        crate::state::Dropdown::Accent,
+        "appearance-accent-label",
+        current_label,
+        current_color,
         rows,
-        260.0,
         254.0,
-        open,
-        Message::ToggleDropdown(crate::state::Dropdown::Accent),
-    );
-    column![
-        t::muted(theme, studio.locale.tr("appearance-accent-label")),
-        picker
-    ]
-    .spacing(tokens::GAP_XS)
-    .width(Length::Fill)
-    ._boxed()
+    )
 }
 
 /// Corner radius tab labels, in [`Radius::ALL`] order.
@@ -1122,13 +1163,14 @@ pub(crate) fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ),
             t::divider(),
             column![
-                toggle_row(
+                toggle_row_with_note_enabled(
                     studio,
                     theme,
                     "cfg-fullscreen-hotkey",
                     studio.fullscreen_hotkey.enabled,
+                    cfg!(windows),
                     Message::SetFullscreenHotkeyEnabled,
-                    "cfg-fullscreen-hotkey-note",
+                    fullscreen_hotkey_note(studio),
                 ),
                 field(
                     studio.locale.rtl(),
@@ -1374,6 +1416,9 @@ pub(crate) fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         };
     }
     let graphics_selector: Ui<'a> = graphics_tabs.into();
+    let disk_cache_windows_note =
+        disk_cache_windows_warning(win32_native_aio_supported(studio), cfg!(windows))
+            .then(|| tr.tr("settings-vm-disk-cache-windows"));
     t::card_headed(
         studio.locale.rtl(),
         tr.tr("settings-vm-eyebrow"),
@@ -1409,6 +1454,33 @@ pub(crate) fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         _ => DiskBus::SataLegacy,
                     },
                     Message::SetVmDiskBus,
+                ),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed(),
+            column![
+                t::muted(theme, tr.tr("settings-vm-disk-cache")),
+                enum_tabs(
+                    vec![
+                        tr.tr("cfg-disk-cache-default"),
+                        tr.tr("cfg-disk-cache-writeback"),
+                        tr.tr("cfg-disk-cache-none"),
+                        tr.tr("cfg-disk-cache-unsafe"),
+                    ],
+                    studio.form.disk_cache,
+                    |index| match index {
+                        0 => DiskCache::Default,
+                        1 => DiskCache::Writeback,
+                        2 => DiskCache::None,
+                        _ => DiskCache::Unsafe,
+                    },
+                    Message::SetVmDiskCache,
+                ),
+                t::muted(theme, tr.tr("cfg-disk-cache-note")),
+                format::maybe(
+                    disk_cache_windows_note
+                        .as_ref()
+                        .map(|text| t::muted(theme, text.clone()))
                 ),
             ]
             .spacing(tokens::GAP_XS)
@@ -1481,9 +1553,14 @@ fn maintenance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             Message::OpenPath(studio.portable_root.display().to_string()),
         ),
     ];
-    if cfg!(target_os = "linux") {
-        actions.push(t::secondary(tr.tr("set-create-arm"), Message::CreateArmVm));
-    }
+    // The arm64 button is always visible (parking it on Linux hid
+    // the feature entirely elsewhere): off Linux it renders
+    // disabled with the needs-host note — the handler's own refusal
+    // names the same requirement.
+    actions.push(t::secondary_enabled(
+        tr.tr("set-create-arm"),
+        cfg!(target_os = "linux").then_some(Message::CreateArmVm),
+    ));
     t::card_headed(
         studio.locale.rtl(),
         tr.tr("set-maint-eyebrow"),
@@ -1492,6 +1569,183 @@ fn maintenance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         column![
             t::muted(theme, tr.tr("set-maint-body")),
             row(actions).spacing(tokens::GAP_SM).wrap(),
+            format::maybe(
+                (!cfg!(target_os = "linux")).then(|| t::muted(theme, tr.tr("act-arm-needs-host")))
+            ),
+        ]
+        .spacing(tokens::GAP_MD)
+        ._boxed(),
+    )
+}
+
+/// Number of VM folders for the data-folder card's summary line:
+/// the cached inventory scan's entry count — the same value the
+/// Machines rail badge shows, refreshed when the scan lands —
+/// never a directory listing per render. Zero until the first
+/// scan completes.
+fn vm_folder_count(studio: &Studio) -> usize {
+    studio.vms.list.ready().map_or(0, |entries| entries.len())
+}
+
+/// Data folder: where the portable root lives, how many VM folders
+/// it holds, and the move to a new folder (destination field plus
+/// picker, optional delete-old behind its confirmation, progress
+/// while copying, and the done panel afterwards). The total size
+/// is deliberately not walked here — rendering must stay cheap;
+/// `data migrate --check` reports sizes on demand.
+fn data_folder_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    let state = &studio.data_migrate;
+    let running = state.running;
+    let copied = state.copied.load(std::sync::atomic::Ordering::Relaxed);
+    let total = state.total.load(std::sync::atomic::Ordering::Relaxed);
+    let confirm_row: Ui<'a> = if state.delete_old_confirm {
+        column![
+            t::muted(theme, tr.tr("set-data-delete-old-confirm")),
+            row![
+                t::secondary(
+                    tr.tr("set-data-delete-old-no"),
+                    Message::CancelDeleteOldData
+                ),
+                t::primary(
+                    tr.tr("set-data-delete-old-yes"),
+                    Message::ConfirmDeleteOldData
+                ),
+            ]
+            .spacing(tokens::GAP_SM)
+            .wrap(),
+        ]
+        .spacing(tokens::GAP_XS)
+        ._boxed()
+    } else {
+        crate::ui::widgets::placeholder()
+    };
+    let progress_row: Ui<'a> = if running {
+        column![
+            t::muted(
+                theme,
+                tr.tr_args(
+                    "set-data-running",
+                    &crate::i18n::make_args([
+                        ("done", crate::i18n::owned_arg(format::bytes(copied))),
+                        ("total", crate::i18n::owned_arg(format::bytes(total))),
+                    ]),
+                ),
+            ),
+            row![t::secondary(
+                tr.tr("set-data-cancel"),
+                Message::CancelDataMigration
+            )]
+            .spacing(tokens::GAP_SM),
+        ]
+        .spacing(tokens::GAP_XS)
+        ._boxed()
+    } else {
+        crate::ui::widgets::placeholder()
+    };
+    let done_panel: Ui<'a> = match (&state.report, &state.done_dst) {
+        (Some(report), Some(dst)) => {
+            let mut lines: Vec<Ui<'a>> = vec![t::body(
+                theme,
+                tr.tr_args(
+                    "set-data-done",
+                    &crate::i18n::make_args([(
+                        "path",
+                        crate::i18n::owned_arg(dst.display().to_string()),
+                    )]),
+                ),
+            )];
+            if report.old_root_cleaned {
+                lines.push(t::muted(theme, tr.tr("set-data-done-cleaned")));
+            }
+            if !report.warnings.is_empty() {
+                lines.push(t::muted(
+                    theme,
+                    tr.tr_args(
+                        "set-data-done-warnings",
+                        &crate::i18n::make_args([(
+                            "count",
+                            crate::i18n::num_arg(
+                                u64::try_from(report.warnings.len()).unwrap_or(u64::MAX),
+                            ),
+                        )]),
+                    ),
+                ));
+            }
+            column(lines).spacing(tokens::GAP_XS)._boxed()
+        }
+        _ => match &state.error {
+            Some(error) => t::muted(theme, error.clone()),
+            None => crate::ui::widgets::placeholder(),
+        },
+    };
+    t::card_headed(
+        tr.rtl(),
+        tr.tr("set-data-eyebrow"),
+        tr.tr("set-data-title"),
+        tr.tr("set-data-meta"),
+        column![
+            t::body(
+                theme,
+                tr.tr_args(
+                    "set-data-current",
+                    &crate::i18n::make_args([(
+                        "path",
+                        crate::i18n::owned_arg(studio.portable_root.display().to_string()),
+                    )]),
+                ),
+            ),
+            t::muted(
+                theme,
+                tr.tr_args(
+                    "set-data-vms",
+                    &crate::i18n::make_args([(
+                        "count",
+                        crate::i18n::num_arg(
+                            u64::try_from(vm_folder_count(studio)).unwrap_or(u64::MAX),
+                        ),
+                    )]),
+                ),
+            ),
+            t::muted(theme, tr.tr("set-data-note")),
+            t::divider(),
+            field(
+                tr.rtl(),
+                tr.tr("set-data-dest-label"),
+                &state.dest_text,
+                tr.tr("set-data-dest-placeholder"),
+                Message::DataDestEdited,
+            ),
+            row![
+                t::primary_enabled(
+                    tr.tr("set-data-move"),
+                    (!running).then_some(Message::StartDataMigration),
+                ),
+                t::secondary_enabled(
+                    tr.tr("set-data-browse"),
+                    (!running).then_some(Message::PickDataDest),
+                ),
+            ]
+            .spacing(tokens::GAP_SM)
+            .wrap(),
+            progress_row,
+            toggle_row_with_note_enabled(
+                studio,
+                theme,
+                "set-data-delete-old",
+                state.delete_old,
+                !running,
+                |on| {
+                    if on {
+                        Message::AskDeleteOldData
+                    } else {
+                        Message::ToggleDeleteOldData(false)
+                    }
+                },
+                tr.tr("set-data-delete-old-note"),
+            ),
+            confirm_row,
+            done_panel,
         ]
         .spacing(tokens::GAP_MD)
         ._boxed(),
@@ -1529,6 +1783,16 @@ mod tests {
     use reims_core::prelude::GraphicsMode;
     use reims_platform::Level;
     use std::time::Instant;
+
+    #[test]
+    fn disk_cache_windows_warning_fires_only_on_windows_without_native_aio() {
+        use crate::ui::screens::settings::disk_cache_windows_warning;
+
+        assert!(disk_cache_windows_warning(false, true));
+        assert!(!disk_cache_windows_warning(true, true));
+        assert!(!disk_cache_windows_warning(false, false));
+        assert!(!disk_cache_windows_warning(true, false));
+    }
 
     #[test]
     fn ages_are_readable_and_never_negative() {

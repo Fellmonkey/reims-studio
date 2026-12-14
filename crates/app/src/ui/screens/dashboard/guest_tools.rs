@@ -116,16 +116,25 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     };
     // IME bridge states, plainly: active (hook intercepting), on but
     // the guest agent cannot receive yet, or off with an active
-    // agent the hint is worth showing to (one line, only then).
-    let ime_active = studio.form.ime_bridge
+    // agent the hint is worth showing to (one line, only then). The
+    // IME hook is a Windows host feature, so none of its badges or
+    // hints render anywhere else.
+    let ime_supported = cfg!(windows);
+    let ime_active = ime_supported
+        && studio.form.ime_bridge
         && studio
             .bridge
             .ime_hook
             .as_ref()
             .is_some_and(|hook| hook.is_active());
-    let ime_needs_agent =
-        studio.form.ime_bridge && studio.vm.launched && !studio.bridge.agent_active;
-    let ime_hint = !studio.form.ime_bridge && studio.vm.launched && studio.bridge.agent_active;
+    let ime_needs_agent = ime_supported
+        && studio.form.ime_bridge
+        && studio.vm.launched
+        && !studio.bridge.agent_active;
+    let ime_hint = ime_supported
+        && !studio.form.ime_bridge
+        && studio.vm.launched
+        && studio.bridge.agent_active;
     // Guest-agent currency, derived from the last network report every
     // render: an outdated/legacy install badges with a reinstall button
     // beside it, a current or unknown agent shows nothing. After a

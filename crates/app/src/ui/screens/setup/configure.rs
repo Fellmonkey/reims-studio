@@ -17,6 +17,7 @@ use iced::{Length, Theme};
 use reims_core::contracts::Resolution;
 use reims_core::prelude::EngineRelease;
 use reims_core::prelude::KeymapPreset;
+use reims_core::prelude::NetworkMode;
 use reims_core::prelude::{SHAPE_STEP_MAX, nearest_shape, reduced_ratio, shape_step};
 
 /// Minimum guest RAM, in MiB; below this macOS refuses to feel usable.
@@ -123,36 +124,58 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 InstallerKind::ExistingDisk => tr.tr("cfg-existing-note"),
             }
         ),
+        format::maybe(existing_disk.then(|| {
+            display_row(
+                checkbox(studio.form.raw_disk_passthrough)
+                    .label(tr.tr("cfg-raw-disk-toggle"))
+                    .on_toggle(Message::ToggleRawDiskPassthrough)
+                    ._boxed(),
+                tr.tr("cfg-raw-disk-tip"),
+            )
+        })),
         format::maybe(
-            (studio.installer.kind == InstallerKind::Custom || existing_disk).then(|| {
-                row![
-                    container(field(
-                        studio.locale.rtl(),
-                        tr.tr(if existing_disk {
-                            "cfg-existing-path"
-                        } else {
-                            "cfg-image-path"
-                        }),
-                        &studio.installer.source,
-                        if existing_disk {
-                            "C:\\path\\to\\disk.qcow2"
-                        } else {
-                            "C:\\path\\to\\installer.dmg"
-                        },
-                        |value| Message::Edit(Field::InstallerSource, value),
-                    ))
-                    .width(Length::Fill),
-                    t::secondary(tr.tr("cfg-image-browse"), Message::PickInstallerImage),
-                ]
-                .spacing(tokens::GAP_SM)
-                .align_y(iced::Alignment::Center)
-                ._boxed()
-            }),
+            (existing_disk && studio.form.raw_disk_passthrough)
+                .then(|| { raw_disk_fields(studio, theme) }),
+        ),
+        format::maybe(
+            (studio.installer.kind == InstallerKind::Custom
+                || (existing_disk && !studio.form.raw_disk_passthrough))
+                .then(|| {
+                    row![
+                        container(field(
+                            studio.locale.rtl(),
+                            tr.tr(if existing_disk {
+                                "cfg-existing-path"
+                            } else {
+                                "cfg-image-path"
+                            }),
+                            &studio.installer.source,
+                            if existing_disk {
+                                tr.tr("cfg-existing-path-placeholder")
+                            } else {
+                                tr.tr("cfg-image-path-placeholder")
+                            },
+                            |value| Message::Edit(Field::InstallerSource, value),
+                        ))
+                        .width(Length::Fill),
+                        t::secondary(tr.tr("cfg-image-browse"), Message::PickInstallerImage),
+                    ]
+                    .spacing(tokens::GAP_SM)
+                    .align_y(iced::Alignment::Center)
+                    ._boxed()
+                }),
         ),
         t::divider(),
         ram,
         cpus,
         format::maybe((!existing_disk).then_some(disk)),
+        display_row(
+            checkbox(studio.form.disk_extended_l2)
+                .label(tr.tr("cfg-disk-extended-l2"))
+                .on_toggle(Message::ToggleExtendedL2)
+                ._boxed(),
+            tr.tr("cfg-disk-extended-l2-tip"),
+        ),
         resolution,
         display,
         network,
@@ -177,18 +200,135 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     )
 }
 
+/// Whether port forwards can be offered in `mode`: hostfwd exists
+/// only behind the NAT (user-net) listener, so bridge/off modes
+/// disable every forward control with the `net-forwards-nat-only`
+/// explanation beside them.
+pub(crate) fn forwards_enabled(mode: NetworkMode) -> bool {
+    matches!(mode, NetworkMode::Nat)
+}
+
+/// Whether `adapter` can be picked as a bridge uplink: a wired
+/// adapter that is up — or a host bridge interface, whose operstate
+/// on Linux reads `unknown` while it forwards fine. Wireless
+/// adapters are rejected by the packetbridge MVP and down adapters
+/// cannot carry traffic; the picker lists both disabled, with the
+/// reason in the label.
+pub(crate) fn uplink_eligible(adapter: &crate::host_facts::NetworkAdapterFact) -> bool {
+    !adapter.wireless && (adapter.status.trim().eq_ignore_ascii_case("Up") || adapter.is_bridge)
+}
+
+/// The NAT | Bridge | Off segment shared by the wizard's network
+/// presets and the dashboard network card. A pick is a
+/// [`Message::SetVmNetworkMode`]: form-only in the wizard, persisted
+/// at once on the dashboard.
+pub(crate) fn network_mode_tabs<'a>(studio: &'a Studio) -> Ui<'a> {
+    let tr = &studio.locale;
+    widgets::enum_tabs(
+        vec![
+            tr.tr("net-mode-nat"),
+            tr.tr("net-mode-bridge"),
+            tr.tr("net-mode-off"),
+        ],
+        studio.form.network_mode,
+        |index| match index {
+            0 => NetworkMode::Nat,
+            1 => NetworkMode::Bridge,
+            _ => NetworkMode::Off,
+        },
+        Message::SetVmNetworkMode,
+    )
+}
+
+/// The bridge-mode section under the mode tabs: the Npcap warning
+/// when the capture stack is missing (Windows, after a Doctor run
+/// said so), the uplink picker fed by that same run's adapter list,
+/// and the one-line explanation of what bridging does. Wireless and
+/// down adapters stay listed but disabled, with the reason in their
+/// label; a host with no enumerated adapters at all says so instead
+/// of showing an empty picker.
+pub(crate) fn bridge_section<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    let npcap_missing = reims_core::prelude::HostOs::current()
+        == reims_core::prelude::HostOs::Windows
+        && studio.doctor.ran_at.is_some()
+        && !studio.doctor.npcap_available;
+    let mut rows: Vec<Ui<'a>> = Vec::new();
+    if npcap_missing {
+        rows.push(t::callout(
+            tr.tr("net-mode-bridge"),
+            tr.tr("net-npcap-missing"),
+            "info",
+        ));
+    }
+    if studio.doctor.network_adapters.is_empty() {
+        if !npcap_missing {
+            rows.push(t::muted(theme, tr.tr("net-uplink-none")));
+        }
+    } else {
+        rows.push(uplink_picker(studio, npcap_missing));
+    }
+    rows.push(t::muted(theme, tr.tr("net-mode-bridge-note")));
+    column(rows).spacing(tokens::GAP_XS)._boxed()
+}
+
+/// The uplink adapter picker: every adapter the last Doctor run
+/// enumerated, eligible ones selectable, the rest disabled with
+/// their reason (wireless translation is not implemented in the
+/// packetbridge MVP; a down adapter carries nothing). The selected
+/// value is the picked adapter's `key` (the unbraced GUID on
+/// Windows, the interface name on Linux — `resolve_by_key`
+/// normalizes both at start); [`Message::SetVmNetworkUplink`]
+/// resolves its snapshot name back from the same list.
+fn uplink_picker<'a>(studio: &'a Studio, disabled: bool) -> Ui<'a> {
+    let tr = &studio.locale;
+    let mut select = shadcn_iced::select::select(
+        studio.form.network_uplink_guid.clone(),
+        Message::SetVmNetworkUplink,
+    )
+    .placeholder(tr.tr("net-uplink-pick"))
+    .label(tr.tr("net-uplink-label"))
+    .disabled(disabled);
+    for adapter in &studio.doctor.network_adapters {
+        let mut label = adapter.name.clone();
+        if !adapter.speed.trim().is_empty() {
+            label.push_str(&format!(" · {}", adapter.speed));
+        }
+        if adapter.wireless {
+            label.push_str(&format!(" — {}", tr.tr("net-wireless-unsupported")));
+        } else if !uplink_eligible(adapter) {
+            label.push_str(&format!(" · {}", adapter.status));
+        }
+        select = if uplink_eligible(adapter) {
+            select.option(adapter.key.clone(), label)
+        } else {
+            select.disabled_option(adapter.key.clone(), label)
+        };
+    }
+    Ui::from(select)
+}
+
 /// Reachable guest services: the three preset forwards. SSH stays on this
 /// host alone; file sharing and Screen Sharing bind every interface, so any
 /// device on the host's network can reach them at the forwarded port.
 fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
+    let mode = studio.form.network_mode;
+    let forwards_on = forwards_enabled(mode);
     column![
         t::body(theme, tr.tr("cfg-network-title")),
+        t::body(theme, tr.tr("net-mode-title")),
+        network_mode_tabs(studio),
+        format::maybe((mode == NetworkMode::Bridge).then(|| bridge_section(studio, theme))),
+        format::maybe(
+            (mode == NetworkMode::Off).then(|| t::muted(theme, tr.tr("net-mode-off-note")))
+        ),
+        format::maybe((!forwards_on).then(|| t::muted(theme, tr.tr("net-forwards-nat-only")))),
         t::hint(
             row![
                 checkbox(studio.form.forward_ssh)
                     .label(tr.tr("cfg-fwd-ssh"))
-                    .on_toggle(Message::ToggleSshForward),
+                    .on_toggle_maybe(forwards_on.then_some(Message::ToggleSshForward)),
                 t::badge(tr.tr("dash-scope-pc"), t::Tone::Info),
             ]
             .spacing(tokens::GAP_SM)
@@ -200,7 +340,7 @@ fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             row![
                 checkbox(studio.form.forward_smb)
                     .label(tr.tr("cfg-fwd-smb"))
-                    .on_toggle(Message::ToggleSmbForward),
+                    .on_toggle_maybe(forwards_on.then_some(Message::ToggleSmbForward)),
                 t::badge(tr.tr("dash-scope-net"), t::Tone::Warning),
             ]
             .spacing(tokens::GAP_SM)
@@ -212,7 +352,7 @@ fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             row![
                 checkbox(studio.form.forward_screen_sharing)
                     .label(tr.tr("cfg-fwd-screen"))
-                    .on_toggle(Message::ToggleScreenSharingForward),
+                    .on_toggle_maybe(forwards_on.then_some(Message::ToggleScreenSharingForward)),
                 t::badge(tr.tr("dash-scope-net"), t::Tone::Warning),
             ]
             .spacing(tokens::GAP_SM)
@@ -231,6 +371,102 @@ fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .align_y(iced::Alignment::Center)
             .wrap(),
             tr.tr("cfg-auto-tools-tip"),
+        ),
+        format::maybe(
+            (studio.installer.kind != InstallerKind::ExistingDisk).then(|| {
+                column![
+                    t::hint(
+                        checkbox(studio.form.autoinstall_enabled)
+                            .label(tr.tr("cfg-autoinstall"))
+                            .on_toggle(Message::ToggleAutoInstall),
+                        tr.tr("cfg-autoinstall-tip"),
+                    ),
+                    t::hint(
+                        row![
+                            checkbox(studio.form.autoinstall_sla_accepted)
+                                .label(tr.tr("cfg-autoinstall-sla"))
+                                .on_toggle(Message::ToggleAutoInstallSla),
+                        ]
+                        .spacing(tokens::GAP_SM)
+                        .align_y(iced::Alignment::Center)
+                        .wrap(),
+                        tr.tr("cfg-autoinstall-sla-tip"),
+                    ),
+                    field(
+                        studio.locale.rtl(),
+                        tr.tr("cfg-autoinstall-lang"),
+                        &studio.form.autoinstall_guest_lang,
+                        "en-US",
+                        |value| Message::Edit(Field::AutoInstallGuestLang, value),
+                    ),
+                    t::muted(theme, tr.tr("cfg-autoinstall-lang-tip")),
+                ]
+                .spacing(tokens::GAP_XS)
+                ._boxed()
+            })
+        ),
+        format::maybe(
+            (studio.installer.kind != InstallerKind::ExistingDisk).then(|| {
+                column![
+                    t::hint(
+                        checkbox(studio.form.provision_enabled)
+                            .label(tr.tr("cfg-provision"))
+                            .on_toggle(Message::ToggleProvision),
+                        tr.tr("cfg-provision-tip"),
+                    ),
+                    format::maybe(studio.form.provision_enabled.then(|| {
+                        column![
+                            t::muted(theme, tr.tr("cfg-provision-note")),
+                            field(
+                                studio.locale.rtl(),
+                                tr.tr("cfg-provision-full-name"),
+                                &studio.form.provision_full_name,
+                                tr.tr("cfg-provision-full-name-placeholder"),
+                                |value| Message::Edit(Field::ProvisionFullName, value),
+                            ),
+                            field(
+                                studio.locale.rtl(),
+                                tr.tr("cfg-provision-account"),
+                                &studio.form.provision_account_name,
+                                tr.tr("cfg-provision-account-placeholder"),
+                                |value| Message::Edit(Field::ProvisionAccountName, value),
+                            ),
+                            provision_password_field(studio),
+                            t::body(theme, tr.tr("cfg-provision-appearance")),
+                            widgets::enum_tabs(
+                                vec![
+                                    tr.tr("cfg-provision-appearance-auto"),
+                                    tr.tr("cfg-provision-appearance-light"),
+                                    tr.tr("cfg-provision-appearance-dark"),
+                                ],
+                                studio.form.provision_appearance,
+                                |index| match index {
+                                    0 => reims_core::contracts::ProvisionAppearance::Auto,
+                                    1 => reims_core::contracts::ProvisionAppearance::Light,
+                                    _ => reims_core::contracts::ProvisionAppearance::Dark,
+                                },
+                                provision_appearance_message,
+                            ),
+                            t::muted(theme, tr.tr("cfg-provision-appearance-tip")),
+                            t::hint(
+                                row![
+                                    checkbox(studio.form.provision_sla_accepted)
+                                        .label(tr.tr("cfg-provision-sla"))
+                                        .on_toggle(Message::ToggleProvisionSla),
+                                ]
+                                .spacing(tokens::GAP_SM)
+                                .align_y(iced::Alignment::Center)
+                                .wrap(),
+                                tr.tr("cfg-provision-sla-tip"),
+                            ),
+                        ]
+                        .spacing(tokens::GAP_XS)
+                        ._boxed()
+                    })),
+                ]
+                .spacing(tokens::GAP_XS)
+                ._boxed()
+            })
         ),
         column![
             t::body(theme, tr.tr("cfg-keymap-title")),
@@ -253,6 +489,43 @@ fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     ]
     .spacing(tokens::GAP_XS)
     ._boxed()
+}
+
+/// Maps an appearance tab pick onto the generic edit channel (the
+/// stored token `auto`/`light`/`dark` parses back in `apply_edit`).
+fn provision_appearance_message(appearance: reims_core::contracts::ProvisionAppearance) -> Message {
+    Message::Edit(
+        Field::ProvisionAppearance,
+        String::from(appearance.as_str()),
+    )
+}
+
+/// The masked guest-password field: the same labelled-row shape as
+/// [`field`], but the shadcn input echoes bullets (`secure`) so the
+/// password is never shown in plain text on screen. The value itself
+/// stays in the form state_edit channel like every other field.
+fn provision_password_field<'a>(studio: &'a Studio) -> Ui<'a> {
+    let tr = &studio.locale;
+    let input: Ui<'a> = shadcn_iced::prelude::input(
+        tr.tr("cfg-provision-password-placeholder"),
+        &studio.form.provision_password,
+    )
+    .secure(true)
+    .on_input(|value| Message::Edit(Field::ProvisionPassword, value))
+    .width(Length::Fill)
+    .into();
+    if studio.locale.rtl() {
+        let label: Ui<'a> = text(tr.tr("cfg-provision-password"))
+            .size(13.0)
+            .width(Length::Fill)
+            ._boxed();
+        return column![label, input].spacing(tokens::GAP_XS)._boxed();
+    }
+    let label: Ui<'a> = text(tr.tr("cfg-provision-password"))
+        .size(13.0)
+        .width(Length::Fixed(tokens::LABEL_W))
+        ._boxed();
+    row![label, input].spacing(tokens::GAP_SM)._boxed()
 }
 
 /// Display and clipboard preferences, saved into `vm.toml` with the VM.
@@ -416,6 +689,56 @@ fn display_row<'a>(control: Ui<'a>, tip: String) -> Ui<'a> {
         ._boxed()
 }
 
+/// The raw-passthrough branch of the ExistingDisk source: the probed
+/// candidate select (when a probe ran), the probe button, and the
+/// manual device-path fallback. The typed/picked path is the stored
+/// `raw_disk_path`; contract validation judges its spelling.
+fn raw_disk_fields<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    let mut items: Vec<Ui<'a>> = Vec::new();
+    if !studio.form.raw_disk_candidates.is_empty() {
+        let draft = studio.form.raw_disk_path_draft.trim();
+        let selected = (!draft.is_empty()).then(|| draft.to_owned());
+        let mut select = shadcn_iced::select::select(selected, Message::SelectRawDisk)
+            .placeholder(tr.tr("cfg-raw-disk-select"))
+            .label(tr.tr("cfg-raw-disk-select"));
+        for candidate in &studio.form.raw_disk_candidates {
+            let mut label = format!(
+                "{} · {} · {}",
+                candidate.label,
+                candidate.device_path,
+                crate::ui::format::bytes(candidate.size_bytes)
+            );
+            if candidate.is_apfs {
+                label.push_str(" · APFS");
+            }
+            select = select.option(candidate.device_path.clone(), label);
+        }
+        items.push(Ui::from(select));
+    }
+    items.push(
+        row![
+            t::secondary_enabled(
+                tr.tr("cfg-raw-disk-probe"),
+                (!studio.form.raw_disks_probing).then_some(Message::ProbeRawDisks),
+            ),
+            t::muted(theme, tr.tr("cfg-raw-disk-note")),
+        ]
+        .spacing(tokens::GAP_SM)
+        .align_y(iced::Alignment::Center)
+        .wrap()
+        ._boxed(),
+    );
+    items.push(field(
+        studio.locale.rtl(),
+        tr.tr("cfg-raw-disk-path"),
+        &studio.form.raw_disk_path_draft,
+        tr.tr("cfg-raw-disk-path-placeholder"),
+        |value| Message::Edit(Field::RawDiskPath, value),
+    ));
+    column(items).spacing(tokens::GAP_XS)._boxed()
+}
+
 /// macOS version select whose options come from the selected engine.
 fn macos_select<'a>(
     studio: &'a Studio,
@@ -451,20 +774,75 @@ fn macos_select<'a>(
         ._boxed()
 }
 
+/// Derived RAM bounds for one host-available-memory sample (MiB): the
+/// slider/host top (available minus headroom, floored at the minimum) and
+/// the recommended pick (8 GiB, or 3/4 of available below that, clamped
+/// into the range). Pure, so the CLI's host defaults share the wizard's
+/// math exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RamBounds {
+    pub(crate) available_mib: u64,
+    pub(crate) max_mib: u64,
+    pub(crate) recommended_mib: u64,
+}
+
+/// Pure RAM-bounds math for `available_mib` of host memory.
+pub(crate) fn ram_bounds(available_mib: u64) -> RamBounds {
+    let max_mib = available_mib
+        .saturating_sub(RAM_HEADROOM_MIB)
+        .max(MIN_RAM_MIB);
+    // 8 GiB is plenty for macOS; below that, recommend 3/4 of the free memory.
+    let base = if available_mib >= RECOMMENDED_RAM_MIB {
+        RECOMMENDED_RAM_MIB
+    } else {
+        available_mib.saturating_mul(LOW_MEMORY_NUMERATOR) / LOW_MEMORY_DENOMINATOR
+    };
+    RamBounds {
+        available_mib,
+        max_mib,
+        recommended_mib: base.clamp(MIN_RAM_MIB, max_mib),
+    }
+}
+
+/// Derived vCPU bounds for one host CPU sample: the logical top (with the
+/// no-probe fallback) and the recommended pick (physical cores capped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CpuBounds {
+    pub(crate) logical: usize,
+    pub(crate) physical: usize,
+    pub(crate) recommended_cpus: usize,
+}
+
+/// Pure vCPU-bounds math: a zero sample falls back (4 logical / 2
+/// physical, the no-Doctor values), the recommendation is the physical
+/// count clamped to 1..=8.
+pub(crate) fn cpu_bounds(logical: usize, physical: usize) -> CpuBounds {
+    let logical = if logical > 0 {
+        logical
+    } else {
+        FALLBACK_LOGICAL_CPUS
+    };
+    let physical = if physical > 0 {
+        physical
+    } else {
+        FALLBACK_PHYSICAL_CPUS
+    };
+    CpuBounds {
+        logical,
+        physical,
+        recommended_cpus: physical.clamp(1, RECOMMENDED_VCPUS_CAP),
+    }
+}
+
 /// RAM slider from 2 GiB up to the host's free memory minus headroom.
 fn ram_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let available = studio
         .metrics
         .host_available_mib
         .unwrap_or(FALLBACK_AVAILABLE_MIB);
-    let max = (available.saturating_sub(RAM_HEADROOM_MIB)).max(MIN_RAM_MIB);
-    // 8 GiB is plenty for macOS; below that, recommend 3/4 of the free memory.
-    let recommended = if available >= RECOMMENDED_RAM_MIB {
-        RECOMMENDED_RAM_MIB
-    } else {
-        (available * LOW_MEMORY_NUMERATOR / LOW_MEMORY_DENOMINATOR).max(MIN_RAM_MIB)
-    };
-    let recommended = recommended.clamp(MIN_RAM_MIB, max);
+    let bounds = ram_bounds(available);
+    let max = bounds.max_mib;
+    let recommended = bounds.recommended_mib;
     let current = studio
         .form
         .ram
@@ -518,17 +896,10 @@ fn ram_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// vCPU slider from 1 up to the host's logical processors.
 fn cpu_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let logical = if studio.metrics.cpu_logical > 0 {
-        studio.metrics.cpu_logical
-    } else {
-        FALLBACK_LOGICAL_CPUS
-    };
-    let physical = if studio.metrics.cpu_physical > 0 {
-        studio.metrics.cpu_physical
-    } else {
-        FALLBACK_PHYSICAL_CPUS
-    };
-    let recommended_cpus = physical.clamp(1, RECOMMENDED_VCPUS_CAP);
+    let bounds = cpu_bounds(studio.metrics.cpu_logical, studio.metrics.cpu_physical);
+    let logical = bounds.logical;
+    let physical = bounds.physical;
+    let recommended_cpus = bounds.recommended_cpus;
     let current = studio
         .form
         .vcpus
@@ -582,17 +953,17 @@ fn cpu_slider<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 /// (in GiB): the slider top, the recommended pick, and the effective free
 /// space the hint and the low-space warning judge against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DiskSliderBounds {
-    max_gib: u64,
-    recommended_gib: u64,
-    free_gib: u64,
+pub(crate) struct DiskSliderBounds {
+    pub(crate) max_gib: u64,
+    pub(crate) recommended_gib: u64,
+    pub(crate) free_gib: u64,
 }
 
 /// Pure disk-slider math: `max = clamp(max(512, free), 32, 4096)`, with the
 /// effective free space falling back to 512 GiB when no sample exists yet
 /// (`None`) or the sample read zero (an unmeasured volume). The recommended
 /// pick is the 128 GiB contract default, clamped into the slider range.
-fn disk_slider_bounds(free_gib: Option<u64>) -> DiskSliderBounds {
+pub(crate) fn disk_slider_bounds(free_gib: Option<u64>) -> DiskSliderBounds {
     let free_gib = match free_gib {
         Some(free) if free > 0 => free,
         _ => FALLBACK_FREE_DISK_GIB,
@@ -610,7 +981,7 @@ fn disk_slider_bounds(free_gib: Option<u64>) -> DiskSliderBounds {
 /// Whether the chosen size exceeds the effective free space. A thin qcow2
 /// grows on demand, so this is a soft warning only — it never blocks the
 /// choice.
-fn disk_exceeds_free(current_gib: u64, bounds: &DiskSliderBounds) -> bool {
+pub(crate) fn disk_exceeds_free(current_gib: u64, bounds: &DiskSliderBounds) -> bool {
     current_gib > bounds.free_gib
 }
 
@@ -871,5 +1242,68 @@ mod tests {
     #[test]
     fn default_resolution_is_a_standard_one() {
         assert!(RESOLUTIONS.contains(&DEFAULT_RESOLUTION));
+    }
+
+    fn adapter(
+        status: &str,
+        wireless: bool,
+        is_bridge: bool,
+    ) -> crate::host_facts::NetworkAdapterFact {
+        crate::host_facts::NetworkAdapterFact {
+            key: String::from("12345678-9abc-def0-1122-334455667788"),
+            guid: String::from("{12345678-9abc-def0-1122-334455667788}"),
+            name: String::from("Ethernet"),
+            status: String::from(status),
+            speed: String::from("1 Gbps"),
+            wireless,
+            loopback: false,
+            is_bridge,
+        }
+    }
+
+    /// Only a wired, up adapter can be picked as a bridge uplink:
+    /// wireless is rejected by the packetbridge MVP and a
+    /// disconnected adapter carries nothing. A bridge interface is
+    /// the exception — its operstate reads `unknown` on Linux while
+    /// it forwards — so it stays pickable.
+    #[test]
+    fn uplink_eligibility_is_wired_and_up_only() {
+        use crate::ui::screens::setup::configure::uplink_eligible;
+
+        assert!(uplink_eligible(&adapter("Up", false, false)));
+        assert!(
+            uplink_eligible(&adapter("up", false, false)),
+            "status case varies"
+        );
+        assert!(
+            uplink_eligible(&adapter("unknown", false, true)),
+            "a bridge interface forwards despite the unknown operstate"
+        );
+        assert!(
+            !uplink_eligible(&adapter("Up", true, false)),
+            "wireless is disabled"
+        );
+        assert!(
+            !uplink_eligible(&adapter("unknown", true, true)),
+            "wireless stays disabled even when marked as a bridge"
+        );
+        assert!(
+            !uplink_eligible(&adapter("Disconnected", false, false)),
+            "a down adapter is disabled"
+        );
+        assert!(!uplink_eligible(&adapter("", false, false)));
+    }
+
+    /// Port forwards exist only behind the NAT listener: bridge and
+    /// off disable them (the `net-forwards-nat-only` explanation
+    /// rides beside the disabled controls).
+    #[test]
+    fn forwards_exist_only_under_nat() {
+        use crate::ui::screens::setup::configure::forwards_enabled;
+        use reims_core::prelude::NetworkMode;
+
+        assert!(forwards_enabled(NetworkMode::Nat));
+        assert!(!forwards_enabled(NetworkMode::Bridge));
+        assert!(!forwards_enabled(NetworkMode::Off));
     }
 }

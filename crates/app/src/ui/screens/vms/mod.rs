@@ -42,6 +42,10 @@ pub(crate) struct VmCardActions {
     /// Delete the VM (Phase 1: never the active one, never while running,
     /// conflicting or suspended).
     pub delete: bool,
+    /// Clone the VM as a CoW overlay (stopped, usable, installed engine,
+    /// disk present, no attached installer). Offered on the active card
+    /// too: cloning never touches the source.
+    pub clone: bool,
     /// Prepare a missing installer image.
     pub prepare_installer: bool,
 }
@@ -49,6 +53,21 @@ pub(crate) struct VmCardActions {
 /// Computes the card actions from the entry alone. The active entry offers
 /// none of these (its buttons ride the dashboard messages instead).
 pub(crate) fn actions_for(entry: &VmEntry, busy: bool) -> VmCardActions {
+    // Cloneability is computed before the active early-return: the active
+    // card offers no dashboard-foreign actions, but cloning only reads the
+    // source, so it is offered there too.
+    let installed = entry.engine.installed_id().is_some();
+    let has_disk = entry.images.system_disk.is_some();
+    let installer_attached = entry
+        .config
+        .config()
+        .is_some_and(|config| config.installer_attached);
+    let clone = !busy
+        && matches!(entry.status, VmStatus::Stopped)
+        && entry.usable_config().is_some()
+        && installed
+        && has_disk
+        && !installer_attached;
     if entry.is_active || busy {
         return VmCardActions {
             start: false,
@@ -56,6 +75,7 @@ pub(crate) fn actions_for(entry: &VmEntry, busy: bool) -> VmCardActions {
             snapshot: false,
             compact: false,
             delete: false,
+            clone,
             prepare_installer: false,
         };
     }
@@ -63,13 +83,7 @@ pub(crate) fn actions_for(entry: &VmEntry, busy: bool) -> VmCardActions {
     let conflict = matches!(entry.status, VmStatus::Conflict);
     let suspended = matches!(entry.status, VmStatus::Suspended);
     let busy_disk = running || conflict || suspended;
-    let installed = entry.engine.installed_id().is_some();
-    let has_disk = entry.images.system_disk.is_some();
-    let installer_missing = entry
-        .config
-        .config()
-        .is_some_and(|config| config.installer_attached)
-        && entry.images.installer.is_none();
+    let installer_missing = installer_attached && entry.images.installer.is_none();
     VmCardActions {
         start: matches!(entry.status, VmStatus::Stopped)
             && entry.usable_config().is_some()
@@ -81,6 +95,7 @@ pub(crate) fn actions_for(entry: &VmEntry, busy: bool) -> VmCardActions {
         snapshot: !busy_disk && installed && has_disk,
         compact: !busy_disk && installed && has_disk,
         delete: !busy_disk,
+        clone,
         prepare_installer: !busy_disk && installed && entry.images.installer.is_none(),
     }
 }
@@ -287,6 +302,59 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     op: confirm.op,
                     tag: confirm.tag.clone(),
                 },
+            )
+            .into();
+    }
+    if let Some(confirm) = &studio.vms.clone {
+        // The dashboard resize dialog's shape: a modal whose body carries
+        // the text field, with the confirm button disabled while the draft
+        // is empty or still names the source. (The alert_dialog above has
+        // no content slot or disabled action, so the input needs the modal.)
+        let draft = confirm.draft.trim();
+        let valid = !draft.is_empty() && !draft.eq_ignore_ascii_case(&confirm.source);
+        let body: Ui<'a> = column![
+            iced::widget::container(widgets::field(
+                rtl,
+                tr.tr("vms-clone-name-label"),
+                &confirm.draft,
+                format!("{}-clone", confirm.source),
+                Message::VmListCloneDraft,
+            ))
+            .width(Length::Fill)
+            ._boxed(),
+        ]
+        .spacing(tokens::GAP_SM)
+        ._boxed();
+        return widgets::modal(
+            rtl,
+            base,
+            tr.tr_args(
+                "vms-clone-title",
+                &crate::i18n::make_args([("name", crate::i18n::str_arg(&confirm.source))]),
+            ),
+            tr.tr_args(
+                "vms-clone-desc",
+                &crate::i18n::make_args([("name", crate::i18n::str_arg(&confirm.source))]),
+            ),
+            body,
+            vec![
+                t::secondary_enabled(tr.tr("update-cancel"), Some(Message::VmListCancelClone)),
+                t::primary_enabled(
+                    tr.tr("vms-clone-action"),
+                    valid.then_some(Message::VmListConfirmClone),
+                ),
+            ],
+            Message::VmListCancelClone,
+        );
+    }
+    if studio.vm.vm_confirm == Some(crate::VmConfirm::DiskCacheUnsafe) {
+        return shadcn_iced::alert_dialog::alert_dialog(base, true)
+            .title(tr.tr("dash-disk-cache-unsafe-title"))
+            .description(tr.tr("dash-disk-cache-unsafe-desc"))
+            .cancel(tr.tr("update-cancel"), Message::CancelVmConfirm)
+            .destructive_action(
+                tr.tr("dash-disk-cache-unsafe-action"),
+                Message::SetVmDiskCache(reims_core::prelude::DiskCache::Unsafe),
             )
             .into();
     }
@@ -537,11 +605,11 @@ fn overflow_menu<'a>(studio: &'a Studio, entry: &'a VmEntry, actions: VmCardActi
         Message::ToggleVmOverflow(entry.name.clone()),
     );
     let open = studio.vms.overflow.as_deref() == Some(entry.name.as_str());
-    let vm_dir = studio.portable_root.join(&entry.dir_rel);
-    let shown_dir = std::fs::canonicalize(&vm_dir).unwrap_or(vm_dir);
+    // Canonicalized once at scan time (`VmEntry::canonical_path`):
+    // the render reads the field instead of canonicalizing per frame.
     let open_folder: Ui<'a> = t::secondary(
         tr.tr("vms-open-folder"),
-        Message::OpenPath(shown_dir.to_string_lossy().into_owned()),
+        Message::OpenPath(entry.canonical_path.to_string_lossy().into_owned()),
     );
     let rows: Vec<Ui<'a>> = if entry.is_active {
         let enabled = dashboard::actions(studio);
@@ -553,6 +621,12 @@ fn overflow_menu<'a>(studio: &'a Studio, entry: &'a VmEntry, actions: VmCardActi
             t::secondary_enabled(
                 tr.tr("dash-snap-compact"),
                 (enabled.snapshot && !studio.snapshots.busy).then_some(Message::CompactDisk),
+            ),
+            t::secondary_enabled(
+                tr.tr("vms-clone"),
+                actions
+                    .clone
+                    .then_some(Message::VmListAskClone(entry.name.clone())),
             ),
             open_folder,
             t::divider(),
@@ -576,6 +650,12 @@ fn overflow_menu<'a>(studio: &'a Studio, entry: &'a VmEntry, actions: VmCardActi
                 actions
                     .compact
                     .then_some(Message::VmListCompact(entry.name.clone())),
+            ),
+            t::secondary_enabled(
+                tr.tr("vms-clone"),
+                actions
+                    .clone
+                    .then_some(Message::VmListAskClone(entry.name.clone())),
             ),
             open_folder,
             t::divider(),
@@ -805,6 +885,7 @@ mod tests {
         VmEntry {
             name: String::from("vm1"),
             dir_rel: PathBuf::from("vms/vm1"),
+            canonical_path: PathBuf::from("vms/vm1"),
             config: VmConfigLoad::Ok(Box::new(config)),
             config_name_mismatch: false,
             engine: EngineBinding::Installed(String::from("eng-1")),
@@ -842,6 +923,8 @@ mod tests {
                 snapshot: true,
                 compact: true,
                 delete: true,
+                // entry() attaches the installer, so cloning is refused here.
+                clone: false,
                 prepare_installer: false,
             }
         );
@@ -905,5 +988,47 @@ mod tests {
         active.is_active = true;
         assert!(!actions_for(&active, false).start);
         assert!(!actions_for(&active, false).delete);
+
+        // Clone matrix: stopped + usable + installed + disk + no installer.
+        assert!(
+            actions_for(&entry_with(VmStatus::Stopped, false), false).clone,
+            "stopped, detached, installed, with disk clones"
+        );
+        assert!(
+            !actions_for(&entry(VmStatus::Stopped), false).clone,
+            "installer attached (even with its image present) blocks cloning"
+        );
+        assert!(
+            !actions_for(
+                &entry(VmStatus::Running {
+                    pid: 7,
+                    uptime_secs: None,
+                }),
+                false,
+            )
+            .clone
+        );
+        assert!(!actions_for(&entry(VmStatus::Suspended), false).clone);
+        // An attached installer blocks cloning (entry() attaches it in the
+        // missing-installer shape below); busy blocks it too.
+        assert!(!actions_for(&entry(VmStatus::Stopped), true).clone);
+        let mut no_disk = entry(VmStatus::Stopped);
+        no_disk.images.system_disk = None;
+        assert!(!actions_for(&no_disk, false).clone);
+        let attached = entry_with(VmStatus::Stopped, true);
+        assert!(attached.usable_config().is_some());
+        assert!(
+            !actions_for(&attached, false).clone,
+            "installer attached blocks cloning"
+        );
+        let mut no_engine_clone = entry(VmStatus::Stopped);
+        no_engine_clone.engine = EngineBinding::CatalogOnly(String::from("eng-1"));
+        assert!(!actions_for(&no_engine_clone, false).clone);
+        // The active card still offers clone (and nothing else here).
+        let mut active = entry_with(VmStatus::Stopped, false);
+        active.is_active = true;
+        let active_actions = actions_for(&active, false);
+        assert!(active_actions.clone, "active VM can be cloned");
+        assert!(!active_actions.start && !active_actions.delete);
     }
 }

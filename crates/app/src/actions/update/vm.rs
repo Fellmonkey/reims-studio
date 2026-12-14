@@ -83,9 +83,26 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     studio.form.vm_created = true;
                     // An existing-disk VM has no installer to prepare: the
                     // import runs now and hands to the registering start
-                    // on success, like `InstallerPrepared`.
-                    if studio.installer.kind == crate::InstallerKind::ExistingDisk {
+                    // on success, like `InstallerPrepared`. A raw
+                    // passthrough has nothing to import — its access was
+                    // already probed at creation — so it goes straight
+                    // to the registering start the import success arms.
+                    if studio.installer.kind == crate::InstallerKind::ExistingDisk
+                        && !studio.form.raw_disk_passthrough
+                    {
                         crate::start_disk_import_task(studio)
+                    } else if studio.form.raw_disk_passthrough
+                        && studio.installer.kind == crate::InstallerKind::ExistingDisk
+                    {
+                        studio.disk_import.state = crate::DiskImportState::Ready;
+                        studio.pending_action = Some(Job::start(ActionKind::Launch));
+                        studio.status =
+                            Notice::info(studio.locale.tr("act-vm-registered-starting"));
+                        studio.toasts.busy(
+                            studio.locale.tr("act-starting-vm"),
+                            Some(studio.locale.tr("act-registering-launching")),
+                        );
+                        start_vm_task(studio, true)
                     } else {
                         Task::none()
                     }
@@ -242,6 +259,15 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                                 current_bytes: list.disk_virtual_bytes,
                                 marker: marker.clone(),
                             });
+                    // The compact checkbox starts from the image's own
+                    // extended-L2 state, falling back to the saved
+                    // preference when qemu-img did not report one.
+                    studio.snapshots.extended_l2 = list.extended_l2.unwrap_or_else(|| {
+                        studio
+                            .vm_config
+                            .as_ref()
+                            .is_some_and(|config| config.disk_extended_l2)
+                    });
                     studio.snapshots.list = Load::Ready(list);
                 }
                 Err(error) => {
@@ -321,6 +347,14 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::DiscardSuspend => on_discard_suspend(studio),
         Message::CompactDisk => on_compact_disk(studio),
+        Message::ToggleExtendedL2(on) => {
+            // One preference, two surfaces: the wizard checkbox (disk
+            // creation) and the snapshots-card checkbox (compaction)
+            // both drive it, so the two states never disagree.
+            studio.snapshots.extended_l2 = on;
+            studio.form.disk_extended_l2 = on;
+            Task::none()
+        }
         Message::CompactFinished(result) => {
             studio.snapshots.busy = false;
             studio.snapshots.compacting = false;
@@ -352,6 +386,20 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     );
                     studio.status = Notice::success(text.clone());
                     studio.push_log(text);
+                    // The rewritten image's extended-L2 state becomes the
+                    // saved preference for future creations/compactions.
+                    if studio.vm_config.is_some()
+                        && studio.vm_config.as_ref().is_some_and(|config| {
+                            config.disk_extended_l2 != compacted.extended_l2_enabled
+                        })
+                        && let Err(error) =
+                            crate::set_vm_disk_extended_l2(studio, compacted.extended_l2_enabled)
+                    {
+                        studio.push_log(error.to_string());
+                    }
+                    if compacted.extended_l2_enabled {
+                        studio.push_log(studio.locale.tr("act-compacted-l2-log"));
+                    }
                     list_snapshots_task(studio)
                 }
                 Err(error) => {
@@ -410,6 +458,15 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::VmCommandDone { kind, result } => on_vm_command_done(studio, kind, result),
         Message::CreateArmVm => on_create_arm_vm(studio),
+        Message::ToggleAutoInstall(_)
+        | Message::ToggleAutoInstallSla(_)
+        | Message::AutoInstallStart
+        | Message::AutoInstallPause
+        | Message::AutoInstallResume
+        | Message::AutoInstallStop
+        | Message::AutoInstallProgress { .. } => {
+            super::autoinstall::on_autoinstall(studio, message)
+        }
         _ => Task::none(),
     }
 }

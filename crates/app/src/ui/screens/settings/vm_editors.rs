@@ -102,7 +102,7 @@ pub(super) fn usb_devices_section<'a>(studio: &'a Studio, theme: &'a Theme) -> U
     for (index, device) in devices.iter().enumerate() {
         items.push(
             row![
-                t::body(theme, format!("{}:{}", device.vid, device.pid)),
+                t::body(theme, device.canonical_id()),
                 t::secondary(tr.tr("dash-remove"), Message::RemoveUsbDevice(index)),
             ]
             .spacing(tokens::GAP_SM)

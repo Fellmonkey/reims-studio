@@ -75,6 +75,13 @@ pub(super) fn on_snapshot_vm(studio: &mut Studio) -> Task<Message> {
 
 /// Runs one snapshot operation for the stopped VM, on a worker thread.
 pub(super) fn on_snapshot_op(studio: &mut Studio, op: SnapshotOp, name: String) -> Task<Message> {
+    if let Some(config) = &studio.vm_config
+        && let Err(error) =
+            crate::disk::ensure_image_disk(config, &studio.locale.tr("disk-raw-unsupported"))
+    {
+        studio.status = Notice::error(error);
+        return Task::none();
+    }
     if studio.suspend.info.is_some() {
         studio.status = Notice::error(studio.locale.tr("act-resume-first-snapshots"));
         return Task::none();
@@ -249,6 +256,13 @@ pub(super) fn on_discard_suspend(studio: &mut Studio) -> Task<Message> {
 /// thread. The draft is validated against the loaded size first, so a bad
 /// size (or a dialog confirmed over a stale list) never spawns the tool.
 pub(super) fn on_resize_disk(studio: &mut Studio) -> Task<Message> {
+    if let Some(config) = &studio.vm_config
+        && let Err(error) =
+            crate::disk::ensure_image_disk(config, &studio.locale.tr("disk-raw-unsupported"))
+    {
+        studio.status = Notice::error(error);
+        return Task::none();
+    }
     if studio.suspend.info.is_some() {
         studio.status = Notice::error(studio.locale.tr("act-resume-first-resize"));
         return Task::none();
@@ -314,6 +328,13 @@ pub(super) fn on_mark_guest_expanded(studio: &mut Studio) -> Task<Message> {
 
 /// Compacts the stopped VM's disk on a worker thread.
 pub(super) fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
+    if let Some(config) = &studio.vm_config
+        && let Err(error) =
+            crate::disk::ensure_image_disk(config, &studio.locale.tr("disk-raw-unsupported"))
+    {
+        studio.status = Notice::error(error);
+        return Task::none();
+    }
     if studio.suspend.info.is_some() {
         studio.status = Notice::error(studio.locale.tr("act-resume-first-compact"));
         return Task::none();
@@ -336,6 +357,7 @@ pub(super) fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
         .compact_progress
         .store(0, Ordering::Relaxed);
     let progress = studio.snapshots.compact_progress.clone();
+    let enable_extended_l2 = studio.snapshots.extended_l2;
     studio.toasts.busy(
         studio.locale.tr("act-compacting-disk"),
         Some(studio.locale.tr("act-compacting-desc")),
@@ -344,7 +366,13 @@ pub(super) fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
     Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || {
-                crate::disk::compact_disk(&img, &disk, &progress, locale)
+                crate::disk::compact_disk_with_l2(
+                    &img,
+                    &disk,
+                    &progress,
+                    enable_extended_l2,
+                    locale,
+                )
             })
             .await
             {

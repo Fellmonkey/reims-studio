@@ -40,14 +40,20 @@ impl Area {
     /// from `reims_platform::preflight`; unknown codes land in `Other`.
     pub(crate) fn of(code: &str) -> Self {
         match code {
-            "host" | "filesystem" | "memory" | "virtualization" | "desktop" | "cpu_hybrid" => {
-                Self::Host
-            }
+            "host"
+            | "filesystem"
+            | "memory"
+            | "virtualization"
+            | "desktop"
+            | "cpu_hybrid"
+            | "host-dns"
+            | "data-paths-stale"
+            | "data-migrate-incomplete" => Self::Host,
             "whpx" | "hyperv_hypervisor" | "whpx_reset" => Self::Windows,
             "color_depth" | "wgpu" | "vulkan" | "vulkan_ge_13" | "gpu" | "wayland_nvidia"
             | "vm-suspend" | "xkbcommon_x11" => Self::Graphics,
             "kernel" | "kvm" | "udmabuf" | "vm.max_map_count" | "lru_gen min_ttl_ms" | "usb"
-            | "amd_debug_kernel" => Self::Linux,
+            | "amd_debug_kernel" | "bridge-linux" => Self::Linux,
             "audio" => Self::Audio,
             _ => Self::Other,
         }
@@ -477,10 +483,14 @@ mod tests {
     #[test]
     fn codes_map_to_their_areas() {
         assert_eq!(Area::of("virtualization"), Area::Host);
+        assert_eq!(Area::of("host-dns"), Area::Host);
+        assert_eq!(Area::of("data-paths-stale"), Area::Host);
+        assert_eq!(Area::of("data-migrate-incomplete"), Area::Host);
         assert_eq!(Area::of("whpx_reset"), Area::Windows);
         assert_eq!(Area::of("vulkan_ge_13"), Area::Graphics);
         assert_eq!(Area::of("vm-suspend"), Area::Graphics);
         assert_eq!(Area::of("kvm"), Area::Linux);
+        assert_eq!(Area::of("bridge-linux"), Area::Linux);
         assert_eq!(Area::of("audio"), Area::Audio);
         assert_eq!(Area::of("unknown_new_check"), Area::Other);
     }

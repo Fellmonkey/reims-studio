@@ -172,6 +172,20 @@ pub(crate) const HELP: &[HelpEntry] = &[
         docs: &[],
     },
     HelpEntry {
+        code: Some("raw-disks"),
+        title_key: "help-raw-disks-title",
+        description_key: "help-raw-disks-description",
+        steps: &["help-raw-disks-step-1", "help-raw-disks-step-2"],
+        docs: &[],
+    },
+    HelpEntry {
+        code: Some("bridge-prepare"),
+        title_key: "help-bridge-prepare-title",
+        description_key: "help-bridge-prepare-description",
+        steps: &["help-bridge-prepare-step-1", "help-bridge-prepare-step-2"],
+        docs: &[],
+    },
+    HelpEntry {
         code: Some("restart"),
         title_key: "help-restart-title",
         description_key: "help-restart-description",

@@ -8,9 +8,11 @@ use iced::Task;
 use crate::ui::theme::Notice;
 use crate::{Message, Studio};
 
+mod autoinstall;
 mod autoupdate;
 mod bridge;
 mod catalog;
+mod datamigrate;
 mod doctor;
 pub(crate) mod engine_update;
 mod form;
@@ -47,6 +49,8 @@ enum Domain {
     Form,
     /// Machines page: inventory scan and per-VM operations by name.
     Vms,
+    /// Settings data-folder move.
+    DataMigrate,
 }
 
 /// Routes one message to its domain handler.
@@ -61,6 +65,7 @@ pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
         Domain::Telemetry => telemetry::on_telemetry(studio, message),
         Domain::Form => form::on_form(studio, message),
         Domain::Vms => vms::on_vms(studio, message),
+        Domain::DataMigrate => datamigrate::on_datamigrate(studio, message),
     }
 }
 
@@ -234,6 +239,7 @@ fn domain(message: &Message) -> Domain {
         | Message::ResumeFinished(_)
         | Message::DiscardSuspend
         | Message::CompactDisk
+        | Message::ToggleExtendedL2(_)
         | Message::CompactFinished(_)
         | Message::AskResizeDisk
         | Message::CancelResizeDisk
@@ -241,7 +247,14 @@ fn domain(message: &Message) -> Domain {
         | Message::ResizeFinished(_)
         | Message::MarkGuestExpanded
         | Message::VmCommandDone { .. }
-        | Message::CreateArmVm => Domain::Vm,
+        | Message::CreateArmVm
+        | Message::ToggleAutoInstall(_)
+        | Message::ToggleAutoInstallSla(_)
+        | Message::AutoInstallStart
+        | Message::AutoInstallPause
+        | Message::AutoInstallResume
+        | Message::AutoInstallStop
+        | Message::AutoInstallProgress { .. } => Domain::Vm,
         Message::RefreshVms
         | Message::VmsScanned(_)
         | Message::VmListStart(_)
@@ -252,6 +265,10 @@ fn domain(message: &Message) -> Domain {
         | Message::VmListAskDelete(_)
         | Message::VmListCancelDelete
         | Message::VmListConfirmDelete
+        | Message::VmListAskClone(_)
+        | Message::VmListCloneDraft(_)
+        | Message::VmListConfirmClone
+        | Message::VmListCancelClone
         | Message::VmListDeleted { .. }
         | Message::VmListSnapshotOp { .. }
         | Message::VmListAskSnapshotConfirm { .. }
@@ -297,9 +314,18 @@ fn domain(message: &Message) -> Domain {
         | Message::ToggleSmbForward(_)
         | Message::ToggleScreenSharingForward(_)
         | Message::ToggleAutoGuestSetup(_)
+        | Message::ToggleProvision(_)
+        | Message::ToggleProvisionSla(_)
         | Message::ToggleVmAudio(_)
         | Message::SetVmGraphics(_)
         | Message::SetVmDiskBus(_)
+        | Message::SetVmDiskCache(_)
+        | Message::SetVmNetworkMode(_)
+        | Message::SetVmNetworkUplink(_)
+        | Message::ToggleRawDiskPassthrough(_)
+        | Message::ProbeRawDisks
+        | Message::RawDisksProbed(_)
+        | Message::SelectRawDisk(_)
         | Message::SetVmResolution(_)
         | Message::SaveVmSizing
         | Message::ToggleVmVerbose(_)
@@ -321,6 +347,11 @@ fn domain(message: &Message) -> Domain {
         | Message::EditFullscreenHotkeyChord(_)
         | Message::SetClipboardEnabled(_)
         | Message::SetClipboardDirection(_)
+        | Message::SetDnsMode(_)
+        | Message::EditDnsEndpoint(_)
+        | Message::SaveDnsEndpoint
+        | Message::TestDnsLookup
+        | Message::DnsLookupFinished(_)
         | Message::ToggleClipboardSyncText(_)
         | Message::ToggleClipboardSyncFiles(_)
         | Message::ToggleClipboardSyncImages(_)
@@ -339,6 +370,15 @@ fn domain(message: &Message) -> Domain {
         | Message::ForwardDraftUdp(_)
         | Message::ForwardDraftAll(_)
         | Message::AddForward => Domain::Form,
+        Message::PickDataDest
+        | Message::DataDestEdited(_)
+        | Message::ToggleDeleteOldData(_)
+        | Message::AskDeleteOldData
+        | Message::ConfirmDeleteOldData
+        | Message::CancelDeleteOldData
+        | Message::StartDataMigration
+        | Message::CancelDataMigration
+        | Message::DataMigrationFinished { .. } => Domain::DataMigrate,
     }
 }
 

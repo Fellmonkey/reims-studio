@@ -162,6 +162,7 @@ fn every_message() -> Vec<Message> {
             disk_virtual_bytes: 0,
             format: String::from("qcow2"),
             pending_resize: None,
+            extended_l2: None,
         })),
         Message::RestoreSnapshot(String::from("studio-1")),
         Message::DeleteSnapshot(String::from("studio-1")),
@@ -178,6 +179,7 @@ fn every_message() -> Vec<Message> {
             before_bytes: 10,
             after_bytes: 8,
             reclaimed_bytes: 2,
+            extended_l2_enabled: false,
         })),
         Message::AskResizeDisk,
         Message::CancelResizeDisk,
@@ -199,6 +201,18 @@ fn every_message() -> Vec<Message> {
             result: Ok(String::new()),
         },
         Message::CreateArmVm,
+        Message::ToggleAutoInstall(true),
+        Message::ToggleAutoInstallSla(true),
+        Message::ToggleProvision(true),
+        Message::ToggleProvisionSla(true),
+        Message::AutoInstallStart,
+        Message::AutoInstallPause,
+        Message::AutoInstallResume,
+        Message::AutoInstallStop,
+        Message::AutoInstallProgress {
+            vm_name: String::from("macos-tahoe"),
+            view: crate::autoinstall::StatusView::idle(),
+        },
         Message::RefreshVms,
         Message::VmsScanned(Err(String::from("x"))),
         Message::VmListStart(String::from("other")),
@@ -213,6 +227,10 @@ fn every_message() -> Vec<Message> {
         Message::VmListAskDelete(String::from("other")),
         Message::VmListCancelDelete,
         Message::VmListConfirmDelete,
+        Message::VmListAskClone(String::from("other")),
+        Message::VmListCloneDraft(String::from("other-clone")),
+        Message::VmListConfirmClone,
+        Message::VmListCancelClone,
         Message::VmListDeleted {
             name: String::from("other"),
             result: Err(String::from("x")),
@@ -256,6 +274,14 @@ fn every_message() -> Vec<Message> {
         Message::ToggleVmAudio(true),
         Message::SetVmGraphics(reims_core::prelude::GraphicsMode::Reims),
         Message::SetVmDiskBus(reims_core::prelude::DiskBus::Nvme),
+        Message::SetVmDiskCache(reims_core::prelude::DiskCache::None),
+        Message::SetVmNetworkMode(reims_core::prelude::NetworkMode::Bridge),
+        Message::SetVmNetworkUplink(String::from("{12345678-9abc-def0-1122-334455667788}")),
+        Message::ToggleExtendedL2(true),
+        Message::ToggleRawDiskPassthrough(false),
+        Message::ProbeRawDisks,
+        Message::RawDisksProbed(Ok(Vec::new())),
+        Message::SelectRawDisk(String::from(r"\\.\PhysicalDrive2")),
         Message::SetVmResolution(String::from("1920x1080")),
         Message::SaveVmSizing,
         Message::ToggleVmVerbose(true),
@@ -276,6 +302,11 @@ fn every_message() -> Vec<Message> {
         Message::EditFullscreenHotkeyChord(String::from("Ctrl+Shift+F")),
         Message::SetClipboardEnabled(false),
         Message::SetClipboardDirection(reims_core::prelude::ClipboardDirection::HostToGuest),
+        Message::SetDnsMode(reims_core::contracts::DnsMode::Doh),
+        Message::EditDnsEndpoint(String::from("https://dns.google/dns-query")),
+        Message::SaveDnsEndpoint,
+        Message::TestDnsLookup,
+        Message::DnsLookupFinished(Ok(String::from("example.com → 93.184.216.34"))),
         Message::ToggleClipboardSyncText(false),
         Message::ToggleClipboardSyncFiles(true),
         Message::ToggleClipboardSyncImages(false),
@@ -353,6 +384,19 @@ fn every_message() -> Vec<Message> {
         },
         Message::TrayScreenshot,
         Message::TrayScreenshotFinished(Ok(())),
+        Message::PickDataDest,
+        Message::DataDestEdited(String::from("D:/Reims")),
+        Message::ToggleDeleteOldData(true),
+        Message::AskDeleteOldData,
+        Message::ConfirmDeleteOldData,
+        Message::CancelDeleteOldData,
+        Message::StartDataMigration,
+        Message::CancelDataMigration,
+        Message::DataMigrationFinished {
+            dst: std::path::PathBuf::from("D:/Reims"),
+            cancelled: false,
+            result: Err(String::from("x")),
+        },
     ]
 }
 
@@ -487,6 +531,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::CancelSnapshotConfirm
         | Message::SnapshotFinished { .. }
         | Message::CompactDisk
+        | Message::ToggleExtendedL2(_)
         | Message::CompactFinished(_)
         | Message::AskResizeDisk
         | Message::CancelResizeDisk
@@ -499,7 +544,14 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ResumeFinished(_)
         | Message::DiscardSuspend
         | Message::VmCommandDone { .. }
-        | Message::CreateArmVm => Domain::Vm,
+        | Message::CreateArmVm
+        | Message::ToggleAutoInstall(_)
+        | Message::ToggleAutoInstallSla(_)
+        | Message::AutoInstallStart
+        | Message::AutoInstallPause
+        | Message::AutoInstallResume
+        | Message::AutoInstallStop
+        | Message::AutoInstallProgress { .. } => Domain::Vm,
         Message::BridgeExited(_)
         | Message::BridgeHealth(_)
         | Message::HostClipboardRead(_)
@@ -536,9 +588,18 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ToggleSmbForward(_)
         | Message::ToggleScreenSharingForward(_)
         | Message::ToggleAutoGuestSetup(_)
+        | Message::ToggleProvision(_)
+        | Message::ToggleProvisionSla(_)
         | Message::ToggleVmAudio(_)
         | Message::SetVmGraphics(_)
         | Message::SetVmDiskBus(_)
+        | Message::SetVmDiskCache(_)
+        | Message::SetVmNetworkMode(_)
+        | Message::SetVmNetworkUplink(_)
+        | Message::ToggleRawDiskPassthrough(_)
+        | Message::ProbeRawDisks
+        | Message::RawDisksProbed(_)
+        | Message::SelectRawDisk(_)
         | Message::SetVmResolution(_)
         | Message::SaveVmSizing
         | Message::ToggleVmVerbose(_)
@@ -560,6 +621,11 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::EditFullscreenHotkeyChord(_)
         | Message::SetClipboardEnabled(_)
         | Message::SetClipboardDirection(_)
+        | Message::SetDnsMode(_)
+        | Message::EditDnsEndpoint(_)
+        | Message::SaveDnsEndpoint
+        | Message::TestDnsLookup
+        | Message::DnsLookupFinished(_)
         | Message::ToggleClipboardSyncText(_)
         | Message::ToggleClipboardSyncFiles(_)
         | Message::ToggleClipboardSyncImages(_)
@@ -588,6 +654,10 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::VmListAskDelete(_)
         | Message::VmListCancelDelete
         | Message::VmListConfirmDelete
+        | Message::VmListAskClone(_)
+        | Message::VmListCloneDraft(_)
+        | Message::VmListConfirmClone
+        | Message::VmListCancelClone
         | Message::VmListDeleted { .. }
         | Message::VmListSnapshotOp { .. }
         | Message::VmListAskSnapshotConfirm { .. }
@@ -597,6 +667,15 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ToggleVmSettings(_)
         | Message::VmImagesLoaded { .. }
         | Message::ToggleVmOverflow(_) => Domain::Vms,
+        Message::PickDataDest
+        | Message::DataDestEdited(_)
+        | Message::ToggleDeleteOldData(_)
+        | Message::AskDeleteOldData
+        | Message::ConfirmDeleteOldData
+        | Message::CancelDeleteOldData
+        | Message::StartDataMigration
+        | Message::CancelDataMigration
+        | Message::DataMigrationFinished { .. } => Domain::DataMigrate,
     }
 }
 
@@ -619,6 +698,7 @@ fn every_message_has_a_handler() {
         Domain::Telemetry,
         Domain::Form,
         Domain::Vms,
+        Domain::DataMigrate,
     ] {
         assert!(
             messages.iter().any(|message| domain(message) == category),

@@ -338,3 +338,130 @@ fn usb_device_malformed_drafts_are_refused() {
         );
     }
 }
+
+#[test]
+fn dns_mode_messages_write_vm_toml_and_retune_the_bridge_handle() {
+    use reims_core::contracts::{DnsConfig, DnsMode, effective_dns_config};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = studio_with_saved_vm(directory.path());
+    let handle = std::sync::Arc::new(std::sync::RwLock::new(DnsConfig::off()));
+    studio.bridge.dns_policy_handle = Some(handle.clone());
+
+    // Off is the default: saving it writes no [dns] table and retunes
+    // the handle to off.
+    let _ = update(&mut studio, Message::SetDnsMode(DnsMode::Off));
+    assert_eq!(studio.status.tone, Tone::Success);
+    assert_eq!(*handle.read().expect("dns lock"), DnsConfig::off());
+
+    // DoH carries the drafted endpoint into the saved config and the
+    // live handle at once.
+    let _ = update(
+        &mut studio,
+        Message::EditDnsEndpoint(String::from("https://dns.google/dns-query")),
+    );
+    let _ = update(&mut studio, Message::SetDnsMode(DnsMode::Doh));
+    assert_eq!(studio.status.tone, Tone::Success);
+    let saved = saved_config(&studio);
+    let effective = effective_dns_config(&saved);
+    assert_eq!(effective.mode, DnsMode::Doh);
+    assert_eq!(effective.endpoint, "https://dns.google/dns-query");
+    assert_eq!(*handle.read().expect("dns lock"), effective);
+
+    // Switching back to System preserves the endpoint.
+    let _ = update(&mut studio, Message::SetDnsMode(DnsMode::System));
+    let effective = effective_dns_config(&saved_config(&studio));
+    assert_eq!(effective.mode, DnsMode::System);
+    assert_eq!(effective.endpoint, "https://dns.google/dns-query");
+    assert_eq!(*handle.read().expect("dns lock"), effective);
+}
+
+#[test]
+fn dns_endpoint_save_validates_at_the_ui_level_without_writing() {
+    use reims_core::contracts::{DnsMode, effective_dns_config};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = studio_with_saved_vm(directory.path());
+    let _ = update(&mut studio, Message::SetDnsMode(DnsMode::Doh));
+    assert_eq!(studio.status.tone, Tone::Success);
+    let before = std::fs::read_to_string(
+        studio
+            .portable_root
+            .join("vms")
+            .join(&studio.vm_name)
+            .join("vm.toml"),
+    )
+    .expect("vm.toml before the refused save");
+
+    // A plain-http endpoint is refused by the UI-level validation:
+    // nothing is written and the draft survives for correction.
+    let _ = update(
+        &mut studio,
+        Message::EditDnsEndpoint(String::from("http://dns.example/dns-query")),
+    );
+    let _ = update(&mut studio, Message::SaveDnsEndpoint);
+    assert_eq!(studio.status.tone, Tone::Error);
+    assert_eq!(
+        std::fs::read_to_string(
+            studio
+                .portable_root
+                .join("vms")
+                .join(&studio.vm_name)
+                .join("vm.toml"),
+        )
+        .expect("vm.toml after the refused save"),
+        before,
+        "a refused endpoint save writes nothing"
+    );
+    assert_eq!(
+        studio.bridge.dns_endpoint_draft, "http://dns.example/dns-query",
+        "the draft is kept so the user can fix it"
+    );
+
+    // A valid endpoint then saves under the kept DoH mode.
+    let _ = update(
+        &mut studio,
+        Message::EditDnsEndpoint(String::from("https://dns.alidns.com/dns-query")),
+    );
+    let _ = update(&mut studio, Message::SaveDnsEndpoint);
+    assert_eq!(studio.status.tone, Tone::Success);
+    let effective = effective_dns_config(&saved_config(&studio));
+    assert_eq!(effective.mode, DnsMode::Doh);
+    assert_eq!(effective.endpoint, "https://dns.alidns.com/dns-query");
+}
+
+#[test]
+fn dns_lookup_finished_maps_to_a_toast_and_clears_pending() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = studio_with_saved_vm(directory.path());
+
+    studio.bridge.dns_test_pending = true;
+    let _ = update(
+        &mut studio,
+        Message::DnsLookupFinished(Ok(String::from("example.com → 93.184.216.34"))),
+    );
+    assert!(!studio.bridge.dns_test_pending);
+    assert!(
+        studio
+            .toasts
+            .items()
+            .iter()
+            .any(|toast| toast.title == "example.com → 93.184.216.34"),
+        "the summary line is the toast: {:?}",
+        studio.toasts.items()
+    );
+
+    let _ = update(
+        &mut studio,
+        Message::DnsLookupFinished(Err(String::from("dns upstream failed: timeout"))),
+    );
+    assert!(
+        studio
+            .toasts
+            .items()
+            .iter()
+            .any(|toast| toast.title.contains("DNS test lookup failed")),
+        "a failed lookup toasts the localized failure: {:?}",
+        studio.toasts.items()
+    );
+}
