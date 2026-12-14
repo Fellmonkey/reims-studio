@@ -16,6 +16,8 @@ use std::io::{Read as _, Write as _};
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt as _;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -154,6 +156,11 @@ pub(super) fn write_as_parent(parsed: &ParsedArgs) -> XResult<()> {
     let exe = std::env::current_exe().map_err(err_str)?;
     let mut child = std::process::Command::new(exe)
         .args(["-selection", &parsed.selection, "-t", &parsed.mime])
+        // Own process group: the child outlives this parent, and a
+        // group inherited from a short-lived spawner (test harness,
+        // shell pipeline) must not be able to orphan-signal it away
+        // before it can serve. std-only (no setsid without libc).
+        .process_group(0)
         .env(crate::DAEMON_ENV, "1")
         .env(crate::READY_ENV, &ready)
         .env(crate::READY_NONCE_ENV, &nonce)

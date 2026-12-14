@@ -118,9 +118,9 @@ fn windows_autostart_script(exe: &Path, workdir: &Path, shortcut: &Path) -> Stri
 /// one token can never smuggle a second entry line.
 #[cfg_attr(
     not(any(target_os = "linux", test)),
-    expect(
+    allow(
         dead_code,
-        reason = "only the Linux backend uses it in production; compiled everywhere so tests cover it"
+        reason = "only the Linux backend uses it in production; compiled everywhere so tests cover it; expect unfulfilled on MSRV 1.95 where this lint does not fire yet"
     )
 )]
 fn desktop_exec_token(value: &str) -> String {

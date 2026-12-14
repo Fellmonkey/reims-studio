@@ -37,6 +37,27 @@ fn must<T>(result: Result<T, impl std::fmt::Display>, context: &str) -> T {
     }
 }
 
+/// Polls `try_wait` until the child exits or `deadline` passes.
+/// The write helper's serving grandchild inherits our
+/// stdio: waiting on a piped stderr (`wait_with_output`) would block
+/// until that grandchild exits — i.e. forever, it owns the selection.
+/// stderr is inherited instead, and every wait is bounded.
+fn wait_bounded(child: &mut std::process::Child, context: &str) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match must(child.try_wait(), context) {
+            Some(status) => return status,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    panic!("{context}: helper did not exit within 10s");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+}
+
 /// Spawns the helper, feeds `payload` on stdin, asserts exit 0.
 fn write_payload(helper: &std::path::Path, mime: &str, payload: &[u8]) {
     let mut child = must(
@@ -44,7 +65,7 @@ fn write_payload(helper: &std::path::Path, mime: &str, payload: &[u8]) {
             .args(["-selection", "clipboard", "-t", mime])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn(),
         "spawn helper write",
     );
@@ -53,31 +74,36 @@ fn write_payload(helper: &std::path::Path, mime: &str, payload: &[u8]) {
     };
     must(stdin.write_all(payload), "feed helper stdin");
     drop(stdin);
-    let output = must(child.wait_with_output(), "wait helper write");
-    assert!(
-        output.status.success(),
-        "helper write failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let status = wait_bounded(&mut child, "wait helper write");
+    assert!(status.success(), "helper write failed: {status}");
 }
 
 /// Spawns the helper read, asserts exit 0, returns stdout bytes.
 fn read_payload(helper: &std::path::Path, mime: &str) -> Vec<u8> {
-    let output = must(
+    use std::io::Read as _;
+
+    let mut child = must(
         Command::new(helper)
             .args(["-o", "-selection", "clipboard", "-t", mime])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output(),
-        "run helper read",
+            .stderr(Stdio::inherit())
+            .spawn(),
+        "spawn helper read",
     );
-    assert!(
-        output.status.success(),
-        "helper read of {mime} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output.stdout
+    // Drain stdout concurrently: reading it only after the child
+    // exits deadlocks once the payload exceeds the pipe buffer
+    // (the child blocks writing while we block waiting).
+    let drain = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let status = wait_bounded(&mut child, "run helper read");
+    assert!(status.success(), "helper read of {mime} failed: {status}");
+    drain.map_or_else(Vec::new, |handle| handle.join().unwrap_or_default())
 }
 
 #[test]

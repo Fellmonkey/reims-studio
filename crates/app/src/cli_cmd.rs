@@ -1224,6 +1224,9 @@ mod tests {
                 .join("argv.log"),
         )
         .expect("argv log");
+        // The Windows shim logs its arguments quoted (`resize "C:\…"`),
+        // so compare against the log with the quoting stripped.
+        let argv = argv.replace('"', "");
         assert!(
             argv.contains(&format!("resize {}", disk.to_string_lossy())),
             "resize must run on disk.qcow2: {argv}"

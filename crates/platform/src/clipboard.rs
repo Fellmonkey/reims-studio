@@ -1828,6 +1828,11 @@ mod tests {
     #[ignore = "needs the bundled clip helper and a session; run with --ignored"]
     #[allow(clippy::expect_used, reason = "live probe asserts via expect")]
     fn linux_clipboard_tools_round_trip() {
+        // Serializes against env-mutating clipboard tests in this
+        // binary: bundled_clip_tool() re-reads REIMS_CLIP_TOOL on
+        // every call, so a parallel stub test pointing it at its
+        // fake would silently redirect this probe's write/read.
+        let _env_lock = reims_testkit::lock_for_test();
         if super::linux_impl::bundled_clip_tool().is_none() {
             return;
         }

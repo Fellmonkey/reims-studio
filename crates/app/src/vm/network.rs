@@ -530,7 +530,7 @@ fn prepare_linux_bridge_tap(name: &str, stored_key: &str) -> Result<(String, boo
         &adapters,
         user_raw.as_deref(),
     )
-    .map_err(|detail| fail(detail))?;
+    .map_err(fail)?;
     let shell = plan.shell();
     if !shell.is_empty() {
         run_linux_pkexec(&shell).map_err(|detail| {

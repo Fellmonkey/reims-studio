@@ -55,6 +55,7 @@ pub mod main_window;
 pub mod metrics;
 pub(crate) mod monitors;
 pub mod mounts;
+pub mod paths;
 pub mod preflight;
 pub(crate) mod proc;
 pub mod raw_disks;

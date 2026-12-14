@@ -230,14 +230,27 @@ fn ctl_registration_is_repaired_across_separators_and_case() {
     let (src, _files) = fake_root(directory.path());
     // The same old prefix spelled three ways: upper-case backslashes
     // (disk), lower-case slashes (opencore, -L share), mixed (installer).
-    let upper_backslash = slash(&src).to_uppercase().replace('/', "\\");
-    let lower_slash = slash(&src).to_lowercase();
+    // Case variants are aliases of the same folder only where paths
+    // are case-insensitive (Windows): on a case-sensitive host an
+    // upper- or lower-cased spelling names a different, nonexistent
+    // path, and the repair must not rewrite it — the separator
+    // variants there keep the exact register instead. The installer
+    // line keeps the display spelling on every host.
+    let exact_slash = slash(&src);
+    let (disk_prefix, slash_prefix) = if cfg!(windows) {
+        (
+            exact_slash.to_uppercase().replace('/', "\\"),
+            exact_slash.to_lowercase(),
+        )
+    } else {
+        (exact_slash.replace('/', "\\"), exact_slash.clone())
+    };
     let mixed = src.display().to_string();
     let nasty = format!(
-        "disk = '{upper_backslash}\\vms\\{VM}\\disk.qcow2'\n\
-         opencore = \"{lower_slash}/vms/{VM}/OpenCore.qcow2\"\n\
+        "disk = '{disk_prefix}\\vms\\{VM}\\disk.qcow2'\n\
+         opencore = \"{slash_prefix}/vms/{VM}/OpenCore.qcow2\"\n\
          installer = '{mixed}/vms/{VM}/installer.img'\n\
-         extra_args = [\"-L\", \"{lower_slash}/engines/{ENGINE}/share/qemu\"]\n\
+         extra_args = [\"-L\", \"{slash_prefix}/engines/{ENGINE}/share/qemu\"]\n\
          resolution = \"1920x1080\"\n"
     );
     let ctl_toml = crate::actions::ctl::ctl_vm_dir(&src, VM).join("vm.toml");
@@ -248,20 +261,27 @@ fn ctl_registration_is_repaired_across_separators_and_case() {
 
     let text = std::fs::read_to_string(crate::actions::ctl::ctl_vm_dir(&dst, VM).join("vm.toml"))
         .expect("dst ctl vm.toml");
+    let text_lower = text.replace('\\', "/").to_lowercase();
     let old_prefix = slash(&src).to_lowercase();
     assert!(
-        !text.replace('\\', "/").to_lowercase().contains(&old_prefix),
+        !text_lower.contains(&old_prefix),
         "old prefix survives nowhere: {text}"
     );
+    // The repair writes the destination root in its canonical
+    // spelling; the temp-dir spelling supplied here can differ from
+    // it only by an 8.3 alias on CI, so either spelling of the same
+    // folder proves the new prefix landed.
+    let canonical_dst = reims_platform::paths::normalize_existing_ancestor(&dst);
     assert!(
-        text.replace('\\', "/")
-            .to_lowercase()
-            .contains(&slash(&dst).to_lowercase()),
+        text_lower.contains(&slash(&canonical_dst).to_lowercase())
+            || text_lower.contains(&slash(&dst).to_lowercase()),
         "new prefix present: {text}"
     );
 
     // The real staleness check now judges the registration fresh.
-    let expected_disk = slash(&dst.join(format!("vms/{VM}/disk.qcow2")));
+    // It is judged under the canonical destination spelling — the
+    // one the repair wrote — not the temp-dir spelling above.
+    let expected_disk = slash(&canonical_dst.join(format!("vms/{VM}/disk.qcow2")));
     let expectation = crate::actions::ctl::RegistrationExpectation {
         installer_attached: true,
         forwards: &[],
@@ -281,7 +301,7 @@ fn ctl_registration_is_repaired_across_separators_and_case() {
         network_mgmt_mac: None,
     };
     assert!(
-        !crate::actions::ctl::ctl_registration_stale(&dst, VM, ENGINE, &expectation),
+        !crate::actions::ctl::ctl_registration_stale(&canonical_dst, VM, ENGINE, &expectation),
         "registration still stale after repair: {text}"
     );
 
@@ -316,14 +336,107 @@ fn suspended_vm_media_and_hash_are_rewritten() {
         &std::fs::read(ctl_dir.join(crate::suspend::META_FILE)).expect("meta"),
     )
     .expect("repaired suspend metadata parses");
-    let new_media = slash(&dst.join(format!("vms/{VM}/disk.qcow2")));
-    assert_eq!(info.media, [new_media]);
+    // The rewritten medium carries the destination root's canonical
+    // spelling; compare normalized forms so an 8.3 alias in the
+    // temp-dir spelling supplied here cannot fail the equality.
+    let expected_media = dst.join(format!("vms/{VM}/disk.qcow2"));
+    assert_eq!(info.media.len(), 1, "{:?}", info.media);
+    assert_eq!(
+        reims_platform::paths::normalize_existing_ancestor(Path::new(&info.media[0])),
+        reims_platform::paths::normalize_existing_ancestor(&expected_media),
+        "media rewritten under the destination: {:?}",
+        info.media
+    );
     assert_eq!(info.config_hash, expected_hash(VM, &info.media));
     assert_eq!(info.vmstate_size, 13);
     assert_eq!(
         std::fs::read(ctl_dir.join(crate::suspend::STATE_FILE)).expect("state"),
         b"vmstate-bytes"
     );
+    assert!(
+        report
+            .repaired_suspend
+            .iter()
+            .any(|path| path.contains(crate::suspend::META_FILE)),
+        "suspend repair reported: {:?}",
+        report.repaired_suspend
+    );
+}
+
+/// Stored paths spelled through a link alias of the source root —
+/// the local stand-in for the 8.3 short-name spelling a CI temp dir
+/// carries (`RUNNER~1` vs the canonical `runneradmin`): the folder
+/// is the same, the string is not, and canonicalization is what
+/// proves it. The suspended gate, the ctl repair and the suspend
+/// media rewrite must all see through the alias.
+#[test]
+fn alias_spelled_src_paths_are_repaired() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let real_base = directory.path().join("realbase");
+    std::fs::create_dir_all(&real_base).expect("real base");
+    let (src, _files) = fake_root(&real_base);
+    let alias_base = directory.path().join("aliasbase-link");
+    if !reims_testkit::make_symlink(&real_base, &alias_base) {
+        // Host refused even a directory link (symlink, or the
+        // privilege-free junction fallback on Windows): skip.
+        return;
+    }
+    let alias_src = alias_base.join("srcdata");
+    let alias_toml = format!(
+        "disk = '{}/vms/{VM}/disk.qcow2'\n\
+         opencore = '{}/vms/{VM}/OpenCore.qcow2'\n\
+         installer = '{}/vms/{VM}/installer.img'\n\
+         extra_args = [\"-L\", \"{}/engines/{ENGINE}/share/qemu\"]\n",
+        slash(&alias_src),
+        slash(&alias_src),
+        slash(&alias_src),
+        slash(&alias_src),
+    );
+    let ctl_toml = crate::actions::ctl::ctl_vm_dir(&src, VM).join("vm.toml");
+    write_file(&ctl_toml, alias_toml.as_bytes());
+    add_suspended(
+        &src,
+        vec![slash(&alias_src.join(format!("vms/{VM}/disk.qcow2")))],
+    );
+    let dst = directory.path().join("dstdata");
+
+    let report = run(&src, &dst, &MigrateOptions::default(), &|_| false, None).expect("migration");
+
+    let text = std::fs::read_to_string(crate::actions::ctl::ctl_vm_dir(&dst, VM).join("vm.toml"))
+        .expect("dst ctl vm.toml");
+    let text_lower = text.replace('\\', "/").to_lowercase();
+    assert!(
+        !text_lower.contains(&slash(&alias_src).to_lowercase()),
+        "alias prefix survives nowhere: {text}"
+    );
+    let canonical_dst = reims_platform::paths::normalize_existing_ancestor(&dst);
+    assert!(
+        text_lower.contains(&slash(&canonical_dst).to_lowercase())
+            || text_lower.contains(&slash(&dst).to_lowercase()),
+        "destination prefix present: {text}"
+    );
+    assert!(
+        report
+            .repaired_ctl
+            .iter()
+            .any(|path| path.contains("vm.toml")),
+        "ctl repair reported: {:?}",
+        report.repaired_ctl
+    );
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(&dst, VM);
+    let info: crate::suspend::SuspendInfo = serde_json::from_slice(
+        &std::fs::read(ctl_dir.join(crate::suspend::META_FILE)).expect("meta"),
+    )
+    .expect("repaired suspend metadata parses");
+    let expected_media = dst.join(format!("vms/{VM}/disk.qcow2"));
+    assert_eq!(info.media.len(), 1, "{:?}", info.media);
+    assert_eq!(
+        reims_platform::paths::normalize_existing_ancestor(Path::new(&info.media[0])),
+        reims_platform::paths::normalize_existing_ancestor(&expected_media),
+        "media rewritten under the destination: {:?}",
+        info.media
+    );
+    assert_eq!(info.config_hash, expected_hash(VM, &info.media));
     assert!(
         report
             .repaired_suspend

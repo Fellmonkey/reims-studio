@@ -48,17 +48,8 @@ const TCP_DIAL_ADDR_IN_USE_ATTEMPTS: usize = 20;
 const TCP_DIAL_ADDR_IN_USE_PAUSE: Duration = Duration::from_millis(10);
 
 fn is_transient_addr_in_use(error: &std::io::Error) -> bool {
-    if error.kind() == std::io::ErrorKind::AddrInUse {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        error.raw_os_error() == Some(10048)
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    error.kind() == std::io::ErrorKind::AddrInUse
+        || (cfg!(windows) && error.raw_os_error() == Some(10048))
 }
 
 /// Runs `dial` until it succeeds, retrying only transient `AddrInUse`

@@ -58,9 +58,9 @@ fn is_light(pixel: &[u8; 4]) -> bool {
 #[inline]
 #[cfg_attr(
     not(test),
-    expect(
+    allow(
         dead_code,
-        reason = "phase 2 click targeting: only the accent-blue probes below use it, and the MVP runner never clicks blind"
+        reason = "phase 2 click targeting: only the accent-blue probes below use it, and the MVP runner never clicks blind; expect unfulfilled on MSRV 1.95 where this lint does not fire yet"
     )
 )]
 fn is_accent_blue(pixel: &[u8; 4]) -> bool {
@@ -71,9 +71,9 @@ fn is_accent_blue(pixel: &[u8; 4]) -> bool {
 /// the pixel buffer. Callers keep `x < width`, `y < height`.
 #[cfg_attr(
     not(test),
-    expect(
+    allow(
         dead_code,
-        reason = "phase 2 click targeting: only the accent-blue centroid below walks pixels this way, and the MVP runner never clicks blind"
+        reason = "phase 2 click targeting: only the accent-blue centroid below walks pixels this way, and the MVP runner never clicks blind; expect unfulfilled on MSRV 1.95 where this lint does not fire yet"
     )
 )]
 fn pixel_at(frame: &RgbaFrame, x: u32, y: u32) -> Option<&[u8; 4]> {
@@ -105,9 +105,9 @@ fn roi_bounds(frame: &RgbaFrame, roi: (f64, f64, f64, f64)) -> (u32, u32, u32, u
 #[must_use]
 #[cfg_attr(
     not(test),
-    expect(
+    allow(
         dead_code,
-        reason = "phase 2 click targeting: the accent-button probes below are for a future OCR/vision click; the MVP runner never clicks blind"
+        reason = "phase 2 click targeting: the accent-button probes below are for a future OCR/vision click; the MVP runner never clicks blind; expect unfulfilled on MSRV 1.95 where this lint does not fire yet"
     )
 )]
 #[expect(

@@ -310,7 +310,7 @@ impl DnsProxyConfig {
 /// Reads the daemon status heartbeat at `path` as of `now`:
 /// `(active, stale)`. A missing or inactive file is `(false, false)`;
 /// `active` is the file's `active=1` line, `stale` an mtime older
-/// than [`STATUS_STALE_AFTER`] (the daemon beats every reload tick).
+/// than `STATUS_STALE_AFTER` (the daemon beats every reload tick).
 #[must_use]
 pub fn dns_status_at(path: &Path, now: SystemTime) -> (bool, bool) {
     let Ok(meta) = std::fs::metadata(path) else {

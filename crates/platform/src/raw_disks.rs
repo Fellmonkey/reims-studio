@@ -11,7 +11,7 @@
 //! process (the `host_facts` pattern); Linux reads `lsblk -J`. Both go
 //! through the bounded runner, and any probe failure is an error, never
 //! an empty listing wearing a success's clothes. The filter itself is
-//! pure ([`filter_candidates`]) over the normalized probe rows, pinned
+//! pure (`filter_candidates`) over the normalized probe rows, pinned
 //! by unit tests over both probe shapes.
 //!
 //! On Linux the system disk is judged by the root mount's source device

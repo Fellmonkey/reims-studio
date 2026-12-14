@@ -82,7 +82,7 @@ pub fn ordered_dns_servers(adapters: &[(u32, u32, bool, Vec<IpAddr>)], cap: usiz
 /// false only when the underlying probe could not run at all (the
 /// file unreadable, the Win32 call failed) — an empty list with
 /// `probed = true` means the host genuinely configured none. The
-/// list is capped at [`DNS_CAP`] on every host, so the guest proxy
+/// list is capped at `DNS_CAP` on every host, so the guest proxy
 /// walks the same bounded failover chain regardless of platform.
 #[must_use]
 pub fn probe_host_dns_servers() -> (Vec<IpAddr>, bool) {

@@ -30,7 +30,13 @@ pub(crate) struct RepairReport {
 /// Rewrites every occurrence of the `old_root` prefix in `text` to
 /// `new_root`, across both separator spellings and — on Windows, where
 /// paths are case-insensitive (the same rule `paths_match` in the ctl
-/// registration check applies) — across case variants.
+/// registration check applies) — across case variants. The canonical
+/// spelling of `old_root` (its longest existing ancestor canonicalized
+/// via `normalize_existing_ancestor`, the long form where the stored
+/// text carries an 8.3 short name) is tried as a second needle;
+/// [`repair_ctl_vm_toml`] additionally matches each stored value by
+/// its own normalized form for spellings no root-derived needle can
+/// reconstruct.
 ///
 /// A match only counts at a path boundary: the character after the
 /// prefix must be a separator, a quote, whitespace, a TOML array
@@ -51,6 +57,19 @@ pub fn rewrite_path_prefix(text: &str, old_root: &Path, new_root: &Path) -> Stri
     if old_backslash != old_trimmed {
         variants.push((old_backslash, new_trimmed.replace('/', "\\")));
     }
+    let normalized_old = normalize_separators(
+        &reims_platform::paths::normalize_existing_ancestor(old_root)
+            .display()
+            .to_string(),
+    );
+    let normalized_trimmed = normalized_old.trim_end_matches('/');
+    if !normalized_trimmed.is_empty() && normalized_trimmed != old_trimmed {
+        variants.push((normalized_trimmed.to_owned(), new_trimmed.to_owned()));
+        let normalized_backslash = normalized_trimmed.replace('/', "\\");
+        if normalized_backslash != normalized_trimmed {
+            variants.push((normalized_backslash, new_trimmed.replace('/', "\\")));
+        }
+    }
     let mut result = text.to_owned();
     for (needle, replacement) in &variants {
         result = replace_prefix_at_boundary(&result, needle, replacement, cfg!(windows));
@@ -60,8 +79,26 @@ pub fn rewrite_path_prefix(text: &str, old_root: &Path, new_root: &Path) -> Stri
 
 /// Whether `value` (a stored path string, either separator spelling)
 /// sits under `root`, with the same boundary and case rules as
-/// [`rewrite_path_prefix`].
+/// [`rewrite_path_prefix`]. Spellings that differ only by an 8.3
+/// short name (or a symlink) from `root`'s spelling also count: both
+/// sides are normalized through their longest existing ancestor
+/// before the component-wise comparison.
 pub(crate) fn path_inside_root(value: &str, root: &Path) -> bool {
+    if spelled_path_inside_root(value, root) {
+        return true;
+    }
+    if !Path::new(value).is_absolute() {
+        return false;
+    }
+    let normalized_value = reims_platform::paths::normalize_existing_ancestor(Path::new(value));
+    let normalized_root = reims_platform::paths::normalize_existing_ancestor(root);
+    path_rest_after_prefix(&normalized_value, &normalized_root).is_some()
+}
+
+/// The textual half of [`path_inside_root`]: separator-normalized,
+/// boundary-checked, case-folded on Windows — no filesystem access,
+/// so it also judges paths whose folders no longer exist.
+fn spelled_path_inside_root(value: &str, root: &Path) -> bool {
     let root_norm = normalize_separators(&root.display().to_string());
     let root_trimmed = root_norm.trim_end_matches('/');
     let value_norm = normalize_separators(value);
@@ -74,6 +111,51 @@ pub(crate) fn path_inside_root(value: &str, root: &Path) -> bool {
         || value_cmp
             .strip_prefix(&root_cmp)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The remainder of `value` after the `prefix` path, compared
+/// component by component (case-insensitively on Windows, where the
+/// canonical spellings of the same folder can still differ in case
+/// inside a not-yet-existing tail). `None` when `value` does not sit
+/// under `prefix`; an empty remainder when the two name the same
+/// path.
+fn path_rest_after_prefix(value: &Path, prefix: &Path) -> Option<PathBuf> {
+    let mut rest = value.components();
+    for want in prefix.components() {
+        let got = rest.next()?;
+        if !components_match(got, want) {
+            return None;
+        }
+    }
+    let mut remainder = PathBuf::new();
+    for component in rest {
+        remainder.push(component.as_os_str());
+    }
+    Some(remainder)
+}
+
+/// Whether two path components name the same step: same kind, and
+/// equal text (case-folded on Windows).
+fn components_match(got: Component<'_>, want: Component<'_>) -> bool {
+    if std::mem::discriminant(&got) != std::mem::discriminant(&want) {
+        return false;
+    }
+    got.as_os_str() == want.as_os_str()
+        || (cfg!(windows)
+            && got.as_os_str().to_string_lossy().to_lowercase()
+                == want.as_os_str().to_string_lossy().to_lowercase())
+}
+
+/// A path as a stored string: forward slashes, no trailing separator
+/// (unless the path is a root made of nothing else).
+fn joined_slashed(path: &Path) -> String {
+    let text = normalize_separators(&path.display().to_string());
+    let trimmed = text.trim_end_matches('/');
+    if trimmed.is_empty() {
+        text
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// Replaces `needle` with `replacement` wherever the match ends at a
@@ -133,6 +215,41 @@ fn normalize_separators(text: &str) -> String {
     slashed
 }
 
+/// Rewrites each quoted absolute path value on `line` whose
+/// normalized form sits under `normalized_old`, substituting
+/// `new_root` plus the value's remainder in that same normalized
+/// spelling. Matching the stored value itself (rather than a needle
+/// derived from `old_root`) is what covers spellings no root-derived
+/// form can reconstruct — an 8.3 short name for one component of the
+/// stored path, say, whose short form differs from both its long
+/// form and the short form of any root. The caller runs this only
+/// after [`rewrite_path_prefix`] has had its pass, over the text it
+/// left alone.
+fn rewrite_line_by_normalized_values(
+    line: &str,
+    normalized_old: &Path,
+    normalized_new: &Path,
+    new_root: &Path,
+) -> String {
+    if normalized_old == normalized_new {
+        return line.to_owned();
+    }
+    let mut updated = line.to_owned();
+    for value in quoted_values(line) {
+        if !looks_absolute(&value) {
+            continue;
+        }
+        let normalized_value =
+            reims_platform::paths::normalize_existing_ancestor(Path::new(&value));
+        let Some(rest) = path_rest_after_prefix(&normalized_value, normalized_old) else {
+            continue;
+        };
+        let replacement = joined_slashed(&new_root.join(rest));
+        updated = updated.replacen(&value, &replacement, 1);
+    }
+    updated
+}
+
 /// Rewrites the absolute path values of one `reims-ctl` registration
 /// (`disk`, `opencore`, `installer`, the `-L` firmware share inside
 /// `extra_args`) from the `old_root` prefix to `new_root`. Lines that
@@ -150,7 +267,22 @@ pub(crate) fn repair_ctl_vm_toml(
 ) -> Result<bool, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let mut rewrite = |line: &str| rewrite_path_prefix(line, old_root, new_root);
+    let normalized_old = reims_platform::paths::normalize_existing_ancestor(old_root);
+    let normalized_new = reims_platform::paths::normalize_existing_ancestor(new_root);
+    let mut rewrite = |line: &str| {
+        // Textual prefix first: it is the long-standing path and, on a
+        // case-sensitive host, the only one that can tell a stored
+        // spelling apart from a different (foreign) path — the
+        // normalized form of a wrongly-cased spelling resolves through
+        // an existing ancestor and either misses or, worse, rewrites
+        // by filesystem canonicalization instead of by the stored
+        // text. The per-value normalized match runs second, only over
+        // whatever the textual pass left alone, and covers spellings
+        // (8.3 short names, link aliases) no root-derived needle can
+        // reconstruct.
+        let by_prefix = rewrite_path_prefix(line, old_root, new_root);
+        rewrite_line_by_normalized_values(&by_prefix, &normalized_old, &normalized_new, new_root)
+    };
     let (updated, changed) = rewrite_ctl_lines(&text, &mut rewrite);
     if changed {
         crate::fsutil::write_atomic(path, updated.as_bytes())
@@ -219,12 +351,21 @@ fn rewrite_media(
     old_root: &Path,
     new_root: &Path,
 ) -> Result<Vec<String>, String> {
+    let normalized_old = reims_platform::paths::normalize_existing_ancestor(old_root);
     let old_norm = normalize_separators(&old_root.display().to_string());
     let old_trimmed = old_norm.trim_end_matches('/');
     let new_norm = normalize_separators(&new_root.display().to_string());
     let new_trimmed = new_norm.trim_end_matches('/');
     let mut rewritten = Vec::with_capacity(media.len());
     for entry in media {
+        // Normalized match first: a medium spelled with an 8.3 short
+        // name (or any other alias) of the old root names the same
+        // file the canonical old root does.
+        let normalized_entry = reims_platform::paths::normalize_existing_ancestor(Path::new(entry));
+        if let Some(rest) = path_rest_after_prefix(&normalized_entry, &normalized_old) {
+            rewritten.push(joined_slashed(&new_root.join(rest)));
+            continue;
+        }
         let normalized = normalize_separators(entry);
         let (cmp_value, cmp_old) = if cfg!(windows) {
             (normalized.to_lowercase(), old_trimmed.to_lowercase())

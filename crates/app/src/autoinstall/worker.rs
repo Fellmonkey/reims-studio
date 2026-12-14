@@ -69,9 +69,9 @@ impl FrameSource for QemuFrameSource {
 /// Normalized `0..1` to QMP tablet device units (`0..=32767`).
 #[cfg_attr(
     not(test),
-    expect(
+    allow(
         dead_code,
-        reason = "only the phase-2 click path converts coordinates; the MVP input sink never clicks, and the helper is pinned by tests"
+        reason = "only the phase-2 click path converts coordinates; the MVP input sink never clicks, and the helper is pinned by tests; expect unfulfilled on MSRV 1.95 where this lint does not fire yet"
     )
 )]
 #[expect(
