@@ -103,11 +103,16 @@ pub(crate) fn validate_snapshot_name(
 /// `qemu-img snapshot` is a subcommand dispatcher: the tag is the value of the
 /// operation flag (`-c`/`-a`/`-d`), not a positional argument. Passing the tag
 /// positionally makes qemu-img answer "Expecting one image file name".
+///
+/// No `-f qcow2`: older system qemu-img builds (Ubuntu 22.04 ships 6.2)
+/// reject `-f` in the snapshot subcommand altogether ("unrecognized
+/// option '-f'"), while format probing — the default — identifies a
+/// qcow2 image unambiguously (internal snapshots exist only on qcow2).
+/// The bundled engine qemu-img accepts the flag, but probing keeps the
+/// command identical across both.
 pub(crate) fn snapshot_command(img: &Path, disk: &Path, op: SnapshotOp, tag: &str) -> Command {
     let mut command = Command::new(img);
-    command
-        .args(["snapshot", op.flag(), tag, "-f", "qcow2"])
-        .arg(disk);
+    command.args(["snapshot", op.flag(), tag]).arg(disk);
     output::no_console_window(&mut command);
     command
 }
@@ -225,16 +230,11 @@ mod tests {
                 .get_args()
                 .map(|argument| argument.to_string_lossy().into_owned())
                 .collect();
+            // No "-f qcow2": older qemu-img (6.2) rejects it in the
+            // snapshot subcommand; probing identifies qcow2 anyway.
             assert_eq!(
                 arguments,
-                [
-                    "snapshot",
-                    flag,
-                    "studio-1",
-                    "-f",
-                    "qcow2",
-                    &disk.to_string_lossy()
-                ]
+                ["snapshot", flag, "studio-1", &disk.to_string_lossy()]
             );
         }
     }

@@ -114,3 +114,4 @@ local/113	Linux sysfs monitor enumeration ignored the caller-resolved scale, rep
 local/114	Doctor warned about an unknown recording device even when a working output device was proven	sound_desktop_usb_warning_table
 local/115	Windows host facts defaulted an empty filesystem field to NTFS, misreporting an unknown filesystem as NTFS	windows_facts_empty_filesystem_reads_unknown_not_ntfs
 local/116	Windows monitor DPI scale truncated instead of rounding half-up, misreporting fractional scaling	windows_monitor_mapping_spans_names_and_scale
+local/117	qemu-img snapshot passed -f qcow2, which older builds (6.2) reject as an unrecognized option	snapshot_operations_map_to_the_qemu_img_flags

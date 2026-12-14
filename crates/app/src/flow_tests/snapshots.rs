@@ -94,15 +94,10 @@ fn snapshot_command_passes_the_tag_with_the_create_flag() {
         .get_args()
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
+    // No "-f qcow2": older qemu-img (6.2) rejects it in the snapshot
+    // subcommand; probing identifies qcow2 anyway.
     assert_eq!(
         arguments,
-        [
-            "snapshot",
-            "-c",
-            "studio-1234",
-            "-f",
-            "qcow2",
-            &disk.to_string_lossy(),
-        ]
+        ["snapshot", "-c", "studio-1234", &disk.to_string_lossy(),]
     );
 }
