@@ -45,16 +45,20 @@ use crate::bridge::{BridgeClient, percent_encode_path};
 /// `run_bounded` shapes mapped to Rust: `timed_out` is its rc 124,
 /// `code` the child's own exit code, `None` when it was killed by a
 /// signal or never started).
-pub(super) struct BoundedRun {
-    pub(super) code: Option<i32>,
-    pub(super) timed_out: bool,
-    pub(super) stdout: Vec<u8>,
+pub(crate) struct BoundedRun {
+    pub(crate) code: Option<i32>,
+    pub(crate) timed_out: bool,
+    pub(crate) stdout: Vec<u8>,
+    /// Whether the stdin payload (when the runner was given one) was
+    /// written completely; always true for the payload-free runners.
+    pub(crate) stdin_written: bool,
 }
 
 impl BoundedRun {
-    /// True only for a clean exit 0 inside the budget.
-    pub(super) fn success(&self) -> bool {
-        !self.timed_out && self.code == Some(0)
+    /// True only for a clean exit 0 inside the budget with any stdin
+    /// payload fully written.
+    pub(crate) fn success(&self) -> bool {
+        !self.timed_out && self.code == Some(0) && self.stdin_written
     }
 }
 
@@ -78,7 +82,9 @@ pub(super) fn terminate_child_grace(child: &mut Child) {
     #[cfg(unix)]
     {
         // SAFETY: `kill` with a valid pid and SIGTERM (15) is a
-        // plain signal send; the pid comes from the live `Child`.
+        // plain signal send; the pid comes from the live `Child`,
+        // which has not been reaped yet, so the pid cannot have been
+        // recycled to an unrelated process since the spawn.
         #[expect(
             unsafe_code,
             reason = "signalling our own spawned child for the TERM grace step"
@@ -159,6 +165,7 @@ pub(super) fn wait_bounded_child(
         },
         timed_out,
         stdout,
+        stdin_written: true,
     }
 }
 
@@ -189,7 +196,139 @@ pub(super) fn run_bounded(
             code: None,
             timed_out: false,
             stdout: Vec::new(),
+            stdin_written: true,
         },
+    }
+}
+
+/// Runs one command under the same budget as [`run_bounded`], feeding
+/// `stdin_payload` (when given) on a writer thread and capturing
+/// stdout on a reader thread, both reporting through channels the
+/// caller drains with `recv_timeout` bounded by the deadline
+/// (mirroring platform's `run_bounded` pipe pattern): a descendant
+/// that keeps the stdout pipe open after the child exits cannot
+/// stall the caller past `timeout` — the earlier poll-loop runners
+/// read stdout only after exit and could deadlock exactly there.
+/// On expiry the TERM→1 s-grace→KILL ladder of
+/// [`terminate_child_grace`] runs (`timed_out`, `code: None`); a
+/// spawn failure reads as a plain failed run, never a panic. The
+/// detached reader/writer threads end when their pipes close (at
+/// the latest when the grandchild holding them exits).
+pub(crate) fn run_bounded_with_stdin(
+    program: &str,
+    args: &[&OsStr],
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+) -> BoundedRun {
+    use std::io::{Read as _, Write as _};
+    use std::sync::mpsc::channel;
+
+    let spawned = Command::new(program)
+        .args(args)
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(_) => {
+            return BoundedRun {
+                code: None,
+                timed_out: false,
+                stdout: Vec::new(),
+                stdin_written: stdin_payload.is_none(),
+            };
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    let (stdin_tx, stdin_rx) = channel::<bool>();
+    match stdin_payload {
+        Some(bytes) => {
+            let Some(mut stdin) = child.stdin.take() else {
+                terminate_child_grace(&mut child);
+                let _ = child.wait();
+                return BoundedRun {
+                    code: None,
+                    timed_out: false,
+                    stdout: Vec::new(),
+                    stdin_written: false,
+                };
+            };
+            let bytes = bytes.to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin_tx.send(stdin.write_all(&bytes).is_ok());
+            });
+        }
+        None => {
+            let _ = stdin_tx.send(true);
+        }
+    }
+    let (stdout_tx, stdout_rx) = channel::<Vec<u8>>();
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        terminate_child_grace(&mut child);
+        let _ = child.wait();
+        return BoundedRun {
+            code: None,
+            timed_out: false,
+            stdout: Vec::new(),
+            stdin_written: false,
+        };
+    };
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut bytes);
+        let _ = stdout_tx.send(bytes);
+    });
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    terminate_child_grace(&mut child);
+                    break child.wait().ok();
+                }
+                std::thread::sleep(BOUNDED_POLL);
+            }
+            Err(_) => break None,
+        }
+    };
+    if timed_out {
+        let _ = child.wait();
+        return BoundedRun {
+            code: None,
+            timed_out: true,
+            stdout: Vec::new(),
+            stdin_written: stdin_rx.try_recv().unwrap_or(false),
+        };
+    }
+    let stdout = match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // The child exited inside the budget but a descendant
+            // still holds the stdout pipe open past the deadline:
+            // report the timeout instead of blocking on the reader.
+            return BoundedRun {
+                code: None,
+                timed_out: true,
+                stdout: Vec::new(),
+                stdin_written: stdin_rx.try_recv().unwrap_or(false),
+            };
+        }
+    };
+    let stdin_written = stdin_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(false);
+    BoundedRun {
+        code: status.and_then(|status| status.code()),
+        timed_out: false,
+        stdout,
+        stdin_written,
     }
 }
 
@@ -314,6 +453,11 @@ impl Drop for FileLockGuard {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd as _;
+            // SAFETY: `self.file` is the descriptor this guard opened
+            // in `try_acquire_file_lock`; it stays open until this
+            // `Drop` returns (the fields drop afterwards), and
+            // `LOCK_UN` on our own fd releases exactly the lock
+            // taken there.
             unsafe {
                 flock(self.file.as_raw_fd(), LOCK_UN);
             }
@@ -322,6 +466,11 @@ impl Drop for FileLockGuard {
         {
             use std::os::windows::io::AsRawHandle as _;
             let mut overlapped = Overlapped::zeroed();
+            // SAFETY: the handle comes from this guard's own `File`,
+            // which outlives the call (`Drop::drop` runs before the
+            // fields drop); `overlapped` is a zeroed stack value
+            // whose pointer is used only for this synchronous call
+            // on our own handle.
             unsafe {
                 UnlockFileEx(
                     self.file.as_raw_handle(),
@@ -377,6 +526,9 @@ pub fn try_acquire_file_lock(path: &Path) -> Option<FileLockGuard> {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd as _;
+            // SAFETY: `file` was just opened by this function and
+            // stays alive for the call; `LOCK_EX_NB` takes our own
+            // non-blocking exclusive lock on that descriptor.
             if unsafe { flock(file.as_raw_fd(), LOCK_EX_NB) } != 0 {
                 return None;
             }
@@ -385,6 +537,10 @@ pub fn try_acquire_file_lock(path: &Path) -> Option<FileLockGuard> {
         {
             use std::os::windows::io::AsRawHandle as _;
             let mut overlapped = Overlapped::zeroed();
+            // SAFETY: `file` was just opened by this function and
+            // stays alive for the call; the zeroed `overlapped` is
+            // passed by pointer only for this synchronous
+            // `LockFileEx` on our own handle.
             let locked = unsafe {
                 LockFileEx(
                     file.as_raw_handle(),
@@ -445,6 +601,34 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// True when a `mount` listing shows a filesystem mounted on `path`
+/// (the shell `is_mounted`: a literal `on <path> (` substring — the
+/// trailing ` (` keeps a sibling mount such as `<path>-extra` from
+/// matching `path`). The one predicate behind both the
+/// [`MountBackend::is_mounted`] default and the network report's
+/// mounted-roots scan.
+pub(super) fn listing_shows_mounted(listing: &str, path: &Path) -> bool {
+    listing.contains(&format!("on {} (", path.display()))
+}
+
+/// Builds the fd-3 credential blob of the shell `mount_webdav_fd3`
+/// attempt: five length-prefixed fields (`reims`, the bridge token,
+/// then three empties for the proxy user/password and the TLS blob).
+/// `None` when the token is 256 bytes or longer — `mount_webdav`
+/// rejects fields of 256 bytes or more, so the attempt refuses
+/// before any file is staged. Platform-free (the fd-3 inheritance
+/// itself is the unix-only part in `mount_webdav_bounded`).
+pub(super) fn cred_bytes(token: &str) -> Option<Vec<u8>> {
+    if token.len() >= 256 {
+        return None;
+    }
+    let mut blob = Vec::new();
+    for field in ["reims", token, "", "", ""] {
+        blob.extend_from_slice(&RealMountBackend::cred_field(field));
+    }
+    Some(blob)
+}
+
 /// The mount-machine subprocess seam (the shell's `mount` listing
 /// and `run_bounded` spawns): production runs the real macOS tools
 /// ([`RealMountBackend`]); tests inject a fake so no test ever
@@ -472,7 +656,7 @@ pub trait MountBackend: Send + Sync {
     /// True when the listing shows a filesystem mounted on `path`
     /// (the shell `is_mounted`: a literal `on <path> (` match).
     fn is_mounted(&self, path: &Path) -> bool {
-        self.listing().contains(&format!("on {} (", path.display()))
+        listing_shows_mounted(&self.listing(), path)
     }
 }
 
@@ -530,13 +714,9 @@ impl RealMountBackend {
         )
     )]
     fn mount_webdav_bounded(&self, root_id: &str, node: &Path) -> bool {
-        if self.token.len() >= 256 {
+        let Some(cred_bytes) = cred_bytes(&self.token) else {
             return false;
-        }
-        let mut cred_bytes = Vec::new();
-        for field in ["reims", self.token.as_str(), "", "", ""] {
-            cred_bytes.extend_from_slice(&Self::cred_field(field));
-        }
+        };
         static CRED_COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = CRED_COUNTER.fetch_add(1, Ordering::Relaxed);
         let cred_path = self
@@ -639,6 +819,24 @@ impl MountBackend for RealMountBackend {
     }
 }
 
+/// True when a manifest relative path must never be joined onto the
+/// sync directory: absolute paths, backslashes, a `..` component
+/// (the whole path, a `../` prefix, a `/..` suffix or a `/../`
+/// infix), or any control character including DEL (the shell
+/// `case` + `tr` checks in `sync_one_root`). Paths like `a/./b`,
+/// `a..b` or `.hidden/x` stay inside and pass, exactly as before.
+fn rel_escapes(rel: &str) -> bool {
+    rel.starts_with('/')
+        || rel.contains('\\')
+        || rel == ".."
+        || rel.starts_with("../")
+        || rel.ends_with("/..")
+        || rel.contains("/../")
+        || rel
+            .chars()
+            .any(|character| character < ' ' || character == '\u{7f}')
+}
+
 /// True when `id` is a usable named-root id: non-empty, not `.` or
 /// `..`, only `[A-Za-z0-9._-]` (the shell `valid_root_id`; the id
 /// `share` is the default root, handled by callers separately).
@@ -687,6 +885,27 @@ fn root_dav_path(id: &str) -> String {
         String::from("/dav")
     } else {
         format!("/davf/{id}")
+    }
+}
+
+/// One root's persisted mount mode: the `mount-mode-<id>` file
+/// content, `webdav` (the canonical link targets the kernel mount)
+/// or `sync` (the HTTP-sync backing dir). Anything else in the
+/// file — including a missing file — reads as the sync fallback,
+/// exactly like the shell `root_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootMode {
+    Webdav,
+    Sync,
+}
+
+impl RootMode {
+    /// The persisted spelling (`mount-mode-<id>` content, no newline).
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Webdav => "webdav",
+            Self::Sync => "sync",
+        }
     }
 }
 
@@ -848,6 +1067,52 @@ fn append_state_line(
     ));
 }
 
+/// The pass-1 decision of `sync_one_root` for one remote manifest
+/// entry: download it, upload the local copy, delete the remote
+/// copy (the local deletion is the intent), or skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncAction {
+    Download,
+    Upload,
+    DeleteRemote,
+    Skip,
+}
+
+/// Decides pass 1 from the presence/change flags computed against
+/// the persisted state line (with no state line both changed flags
+/// arrive as `true`, the caller's defaults): a missing local file
+/// deletes the remote copy only when the state proves we synced it
+/// and it has not changed remotely since, else it downloads; both
+/// changed downloads (host wins) with the conflict flag set exactly
+/// when a state line exists — counted only when the overwriting
+/// download actually lands, so a failed download preserving the
+/// state line cannot re-bump every pass; remote-only downloads,
+/// local-only uploads, neither skips.
+fn decide_sync_action(
+    local_present: bool,
+    has_state: bool,
+    remote_changed: bool,
+    local_changed: bool,
+) -> (SyncAction, bool) {
+    if !local_present {
+        return if has_state && !remote_changed {
+            (SyncAction::DeleteRemote, false)
+        } else {
+            (SyncAction::Download, false)
+        };
+    }
+    if remote_changed && local_changed {
+        return (SyncAction::Download, has_state);
+    }
+    if remote_changed {
+        return (SyncAction::Download, false);
+    }
+    if local_changed {
+        return (SyncAction::Upload, false);
+    }
+    (SyncAction::Skip, false)
+}
+
 /// The owned runtime the two background share workers (mount tick
 /// and HTTP sync) share: everything they need cloned out of the
 /// agent so they can run on spawned tasks while the 1 s tick keeps
@@ -875,17 +1140,17 @@ impl ShareRuntime {
     /// The persisted mode of a root (`mount-mode-<id>`: `webdav`
     /// or `sync`; anything else — including a missing file — reads
     /// as the sync fallback, exactly like the shell `root_mode`).
-    fn root_mode(&self, id: &str) -> &'static str {
+    fn root_mode(&self, id: &str) -> RootMode {
         match read_state_text(&self.state_path(&format!("mount-mode-{id}"))).as_str() {
-            "webdav" => "webdav",
-            _ => "sync",
+            "webdav" => RootMode::Webdav,
+            _ => RootMode::Sync,
         }
     }
 
     /// Persists a root's mode (no trailing newline, like the shell
     /// `printf`).
-    fn set_root_mode(&self, id: &str, mode: &str) {
-        let _ = fs::write(self.state_path(&format!("mount-mode-{id}")), mode);
+    fn set_root_mode(&self, id: &str, mode: RootMode) {
+        let _ = fs::write(self.state_path(&format!("mount-mode-{id}")), mode.as_str());
     }
 
     /// Atomically repoints the canonical symlink at `target`:
@@ -1020,7 +1285,7 @@ impl ShareRuntime {
             .is_ok_and(|metadata| metadata.file_type().is_symlink())
             || fs::symlink_metadata(&link).is_err();
         if link_is_symlink_or_missing {
-            let target = if self.root_mode(id) == "webdav" {
+            let target = if self.root_mode(id) == RootMode::Webdav {
                 &node
             } else {
                 &sync_dir
@@ -1218,19 +1483,9 @@ impl ShareRuntime {
                 bump("sync_errors");
                 continue;
             };
-            // Manifest rels must stay inside the sync dir: reject
-            // absolute paths, backslashes, control characters and
-            // `.`/`..` components (the shell case + tr checks).
-            let escapes = rel.starts_with('/')
-                || rel.contains('\\')
-                || rel == ".."
-                || rel.starts_with("../")
-                || rel.ends_with("/..")
-                || rel.contains("/../");
-            let has_control = rel
-                .chars()
-                .any(|character| character < ' ' || character == '\u{7f}');
-            if escapes || has_control {
+            // Manifest rels must stay inside the sync dir (see
+            // `rel_escapes` for the exact rejection class).
+            if rel_escapes(&rel) {
                 bump("sync_errors");
                 preserve_state(&mut newstate);
                 continue;
@@ -1256,34 +1511,14 @@ impl ShareRuntime {
                     local_changed = false;
                 }
             }
-            #[derive(PartialEq)]
-            enum Action {
-                Download,
-                Upload,
-                DeleteRemote,
-                Skip,
-            }
-            let (action, conflict) = match local_stats {
-                None => {
-                    if state_line.is_some() && !remote_changed {
-                        (Action::DeleteRemote, false)
-                    } else {
-                        (Action::Download, false)
-                    }
-                }
-                Some(_) if remote_changed && local_changed => {
-                    // Counted only when the overwriting download
-                    // actually lands (below): a failed download
-                    // preserves the state line and would otherwise
-                    // re-bump every pass.
-                    (Action::Download, state_line.is_some())
-                }
-                Some(_) if remote_changed => (Action::Download, false),
-                Some(_) if local_changed => (Action::Upload, false),
-                Some(_) => (Action::Skip, false),
-            };
+            let (action, conflict) = decide_sync_action(
+                local_stats.is_some(),
+                state_line.is_some(),
+                remote_changed,
+                local_changed,
+            );
             match action {
-                Action::Download => {
+                SyncAction::Download => {
                     if let Some(parent) = local_path.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
@@ -1324,7 +1559,7 @@ impl ShareRuntime {
                         preserve_state(&mut newstate);
                     }
                 }
-                Action::Upload => {
+                SyncAction::Upload => {
                     self.sync_upload_and_append(
                         &mut newstate,
                         rel_b64,
@@ -1336,7 +1571,7 @@ impl ShareRuntime {
                     )
                     .await;
                 }
-                Action::DeleteRemote => {
+                SyncAction::DeleteRemote => {
                     let url_path = format!("{dav_base}/{enc_rel}");
                     if self.client.dav_delete(&url_path).await.is_ok() {
                         bump("sync_uploaded");
@@ -1346,7 +1581,7 @@ impl ShareRuntime {
                         preserve_state(&mut newstate);
                     }
                 }
-                Action::Skip => {
+                SyncAction::Skip => {
                     if let Some(stats) = local_stats {
                         append_state_line(
                             &mut newstate,
@@ -1416,7 +1651,7 @@ impl ShareRuntime {
         if !self.ensure_root_layout(id).await {
             return;
         }
-        if self.root_mode(id) == "webdav" {
+        if self.root_mode(id) == RootMode::Webdav {
             return;
         }
         self.sync_one_root(id, counter_src).await;
@@ -1471,7 +1706,7 @@ impl ShareRuntime {
         if self.backend_is_mounted(&node).await {
             if self.backend_probe_live(&node).await {
                 let _ = fs::write(&fail_file, "0");
-                if self.root_mode(id) != "webdav" {
+                if self.root_mode(id) != RootMode::Webdav {
                     // Fresh mount: drain before flipping. Under
                     // the shared sync lock, held across set-mode +
                     // link: if the background pass is draining
@@ -1481,7 +1716,7 @@ impl ShareRuntime {
                         return;
                     };
                     self.sync_one_root(id, MOUNT_SRC).await;
-                    self.set_root_mode(id, "webdav");
+                    self.set_root_mode(id, RootMode::Webdav);
                     let _ = self.link_root(id, &node);
                     return;
                 }
@@ -1499,7 +1734,7 @@ impl ShareRuntime {
                 if !self.backend_is_mounted(&node).await {
                     let _ = fs::write(&fail_file, "0");
                     let _ = fs::write(&attempt_file, super::epoch_secs().to_string());
-                    self.set_root_mode(id, "sync");
+                    self.set_root_mode(id, RootMode::Sync);
                     let _ = self.link_root(id, &sync_dir);
                 }
             }
@@ -1517,8 +1752,8 @@ impl ShareRuntime {
             mount_last = 0;
         }
         if mount_last != 0 && mount_now.saturating_sub(mount_last) < MOUNT_RETRY_SECS {
-            if self.root_mode(id) != "sync" {
-                self.set_root_mode(id, "sync");
+            if self.root_mode(id) != RootMode::Sync {
+                self.set_root_mode(id, RootMode::Sync);
             }
             let _ = self.link_root(id, &sync_dir);
             return;
@@ -1530,12 +1765,12 @@ impl ShareRuntime {
             // drains next tick instead.
             if let Some(_lock) = try_acquire_file_lock(&self.state_path("sync.lock")) {
                 self.sync_one_root(id, MOUNT_SRC).await;
-                self.set_root_mode(id, "webdav");
+                self.set_root_mode(id, RootMode::Webdav);
                 let _ = fs::write(&fail_file, "0");
                 let _ = self.link_root(id, &node);
             }
         } else {
-            self.set_root_mode(id, "sync");
+            self.set_root_mode(id, RootMode::Sync);
             let _ = self.link_root(id, &sync_dir);
         }
     }
@@ -1809,21 +2044,233 @@ mod tests {
     fn root_mode_defaults_to_sync_and_persists_without_newline() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (runtime, _home) = test_runtime(dir.path());
-        assert_eq!(runtime.root_mode("share"), "sync", "missing file");
-        runtime.set_root_mode("share", "webdav");
-        assert_eq!(runtime.root_mode("share"), "webdav");
+        assert_eq!(runtime.root_mode("share"), RootMode::Sync, "missing file");
+        runtime.set_root_mode("share", RootMode::Webdav);
+        assert_eq!(runtime.root_mode("share"), RootMode::Webdav);
         assert_eq!(
             fs::read_to_string(runtime.state_path("mount-mode-share")).expect("mode file"),
             "webdav",
             "no trailing newline, like the shell printf"
         );
-        runtime.set_root_mode("share", "bogus");
-        assert_eq!(runtime.root_mode("share"), "sync", "unknown value");
+        runtime.set_root_mode("share", RootMode::Sync);
+        assert_eq!(
+            fs::read_to_string(runtime.state_path("mount-mode-share")).expect("mode file"),
+            "sync"
+        );
+        fs::write(runtime.state_path("mount-mode-share"), "bogus").expect("seed");
+        assert_eq!(runtime.root_mode("share"), RootMode::Sync, "unknown value");
         fs::write(runtime.state_path("mount-mode-share"), "webdav\n").expect("seed");
         assert_eq!(
             runtime.root_mode("share"),
-            "webdav",
+            RootMode::Webdav,
             "trailing newline tolerated like $(cat)"
+        );
+    }
+
+    #[test]
+    fn listing_shows_mounted_matches_only_the_exact_mountpoint() {
+        let listing = "\
+            /dev/disk1s1 on / (apfs, sealed, local, journaled)\n\
+            //reims@10.0.2.2/dav on /Users/guest/.local/share/reims/mount-node (webdav, nodev, nosuid)\n\
+            //reims@10.0.2.2/davf/x on /Users/guest/My Share (webdav, nodev)\n";
+        assert!(listing_shows_mounted(
+            listing,
+            Path::new("/Users/guest/.local/share/reims/mount-node")
+        ));
+        assert!(
+            listing_shows_mounted(listing, Path::new("/Users/guest/My Share")),
+            "a mountpoint with a space still matches literally"
+        );
+        // A sibling sharing the path as a prefix is not this mount:
+        // the required ` (` after the path keeps it out.
+        assert!(!listing_shows_mounted(
+            listing,
+            Path::new("/Users/guest/.local/share/reims/mount-nod")
+        ));
+        assert!(!listing_shows_mounted(
+            listing,
+            Path::new("/Users/guest/.local/share/reims/mount-node-extra")
+        ));
+        assert!(!listing_shows_mounted(
+            listing,
+            Path::new("/Users/guest/Share")
+        ));
+        assert!(!listing_shows_mounted("", Path::new("/")));
+    }
+
+    #[test]
+    fn cred_bytes_builds_the_golden_fd3_blob_and_refuses_long_tokens() {
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0, 0, 0, 5, b'r', b'e', b'i', b'm', b's']);
+        expected.extend_from_slice(&[0, 0, 0, 6, b's', b'e', b'c', b'r', b'e', b't']);
+        expected.extend_from_slice(&[0, 0, 0, 0]);
+        expected.extend_from_slice(&[0, 0, 0, 0]);
+        expected.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(cred_bytes("secret"), Some(expected));
+        assert!(cred_bytes(&"t".repeat(255)).is_some(), "255 bytes fits");
+        assert_eq!(cred_bytes(&"t".repeat(256)), None, "256+ refuses");
+    }
+
+    #[test]
+    fn rel_escapes_pins_the_manifest_rejection_class() {
+        for bad in [
+            "/abs/path",
+            "a\\b",
+            "..",
+            "../up",
+            "a/..",
+            "a/../b",
+            "a\tb",
+            "a\u{1f}b",
+            "a\u{7f}b",
+            "\u{0}name",
+        ] {
+            assert!(rel_escapes(bad), "reject {bad:?}");
+        }
+        for good in [
+            "a/b.txt",
+            "a..b",
+            ".hidden/x",
+            "a/./b",
+            "sub dir/отчёт.pdf",
+            "x",
+        ] {
+            assert!(!rel_escapes(good), "allow {good:?}");
+        }
+    }
+
+    #[test]
+    fn decide_sync_action_covers_the_presence_change_table() {
+        use SyncAction::{DeleteRemote, Download, Skip, Upload};
+        // (local_present, has_state, remote_changed, local_changed)
+        // -> (action, conflict). With no state line the caller
+        // defaults both changed flags to true.
+        let cases = [
+            // Missing locally.
+            ((false, false, false, false), (Download, false)),
+            ((false, false, false, true), (Download, false)),
+            ((false, false, true, false), (Download, false)),
+            ((false, false, true, true), (Download, false)),
+            ((false, true, false, false), (DeleteRemote, false)),
+            ((false, true, false, true), (DeleteRemote, false)),
+            ((false, true, true, false), (Download, false)),
+            ((false, true, true, true), (Download, false)),
+            // Present locally.
+            ((true, false, false, false), (Skip, false)),
+            ((true, false, false, true), (Upload, false)),
+            ((true, false, true, false), (Download, false)),
+            ((true, false, true, true), (Download, false)),
+            ((true, true, false, false), (Skip, false)),
+            ((true, true, false, true), (Upload, false)),
+            ((true, true, true, false), (Download, false)),
+            ((true, true, true, true), (Download, true)),
+        ];
+        for ((present, state, remote, local), expected) in cases {
+            assert_eq!(
+                decide_sync_action(present, state, remote, local),
+                expected,
+                "present={present} state={state} remote_changed={remote} local_changed={local}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_bounded_with_stdin_missing_binary_reads_as_failed_run() {
+        let run = run_bounded_with_stdin(
+            "reims-guest-agent-nonexistent-binary",
+            &[],
+            Some(b"payload"),
+            Duration::from_secs(1),
+        );
+        assert!(!run.timed_out);
+        assert_eq!(run.code, None);
+        assert!(run.stdout.is_empty());
+        assert!(
+            !run.stdin_written,
+            "nothing could be fed to a missing binary"
+        );
+        assert!(!run.success());
+    }
+
+    #[cfg(unix)]
+    fn write_stub_script(dir: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        fs::write(&path, script).expect("write stub script");
+        let mut permissions = fs::metadata(&path).expect("stub stat").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).expect("stub chmod");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_with_stdin_echoes_the_payload_to_stdout() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = write_stub_script(dir.path(), "echo-stdin", "#!/bin/sh\ncat\n");
+        let run = run_bounded_with_stdin(
+            script.to_str().expect("script path"),
+            &[],
+            Some(b"hello stdin"),
+            Duration::from_secs(5),
+        );
+        assert!(
+            run.success(),
+            "code={:?} timed_out={}",
+            run.code,
+            run.timed_out
+        );
+        assert!(run.stdin_written);
+        assert_eq!(run.stdout, b"hello stdin");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_with_stdin_kills_a_child_past_the_deadline() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = write_stub_script(dir.path(), "sleeper", "#!/bin/sh\nsleep 30\n");
+        let started = Instant::now();
+        let run = run_bounded_with_stdin(
+            script.to_str().expect("script path"),
+            &[],
+            None,
+            Duration::from_millis(300),
+        );
+        assert!(run.timed_out, "the sleeper must be killed as timed out");
+        assert_eq!(run.code, None);
+        assert!(!run.success());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "TERM grace plus kill must stay bounded: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_with_stdin_grandchild_holding_stdout_still_returns() {
+        // The child exits at once, but its background grandchild
+        // inherits (and holds) the stdout pipe: the reader thread
+        // never sees EOF, so the run must come back at the deadline
+        // as timed out instead of blocking on the pipe.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = write_stub_script(dir.path(), "spawner", "#!/bin/sh\nsleep 5 &\necho done\n");
+        let started = Instant::now();
+        let run = run_bounded_with_stdin(
+            script.to_str().expect("script path"),
+            &[],
+            None,
+            Duration::from_secs(1),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            run.timed_out,
+            "stdout held by the grandchild reads as timed out"
+        );
+        assert!(!run.success());
+        assert!(
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(4),
+            "returns at the deadline, not when the grandchild ends: {elapsed:?}"
         );
     }
 

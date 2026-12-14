@@ -81,36 +81,21 @@ pub(super) fn deliver_files_to_folder(paths: &[PathBuf], folder: &Path) -> bool 
 }
 
 /// The first free destination for `file_name` inside `folder`:
-/// the name itself, then Finder-paste-style ` copy` suffixes.
-/// Occupancy reads `symlink_metadata`, so even a dangling symlink
-/// counts as taken instead of being replaced by the rename.
+/// the name itself, then Finder-paste-style ` copy` suffixes (the
+/// shared `macos_copy_name` scheme — only the occupancy source
+/// differs from the in-memory guest-upload naming: `symlink_metadata`
+/// on disk, so even a dangling symlink counts as taken instead of
+/// being replaced by the rename).
 fn unique_destination(folder: &Path, file_name: &OsStr) -> PathBuf {
     let occupied = |path: &Path| fs::symlink_metadata(path).is_ok();
-    let plain = folder.join(file_name);
-    if !occupied(&plain) {
-        return plain;
-    }
-    let name_path = Path::new(file_name);
-    let stem = name_path
-        .file_stem()
-        .unwrap_or(file_name)
-        .to_string_lossy()
-        .into_owned();
-    let extension = name_path
-        .extension()
-        .map_or_else(String::new, |ext| format!(".{}", ext.to_string_lossy()));
-    for counter in 1..10_000u32 {
-        let suffix = if counter == 1 {
-            String::from(" copy")
-        } else {
-            format!(" copy {counter}")
-        };
-        let candidate = folder.join(format!("{stem}{suffix}{extension}"));
+    let base = file_name.to_string_lossy();
+    for counter in 0..10_000u32 {
+        let candidate = folder.join(macos_copy_name(&base, counter));
         if !occupied(&candidate) {
             return candidate;
         }
     }
-    plain
+    folder.join(file_name)
 }
 
 #[cfg(test)]

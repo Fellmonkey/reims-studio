@@ -14,26 +14,76 @@ use std::path::{Path, PathBuf};
 use super::DEFAULT_MAX_BYTES;
 use crate::bridge::PolicyHeader;
 
+/// The slirp gateway the guest reaches the host bridge through
+/// (QEMU user networking): the `REIMS_BRIDGE_HOST` fallback of the
+/// DNS proxy daemon when neither the environment nor its config file
+/// names a host. Mirrors the host-side `SLIRP_GATEWAY` by value —
+/// this crate deliberately takes no `reims-core` dependency.
+pub(crate) const SLIRP_GATEWAY_HOST: &str = "10.0.2.2";
+/// Default bridge port on the slirp gateway (see
+/// [`SLIRP_GATEWAY_HOST`]): the fallback port of both guest binaries
+/// when the environment/plist names none.
+pub(crate) const SLIRP_BRIDGE_PORT: u16 = 8080;
+
+/// The digit slice of `text` after stripping the trailing CR/LF run
+/// the shell captures tolerate, or `None` when what remains is empty
+/// or holds a non-digit. Shared by `read_number_file` and
+/// `parse_digits_option` so the two numeric readers can only ever
+/// differ in their overflow behaviour, never in validation.
+fn digits_slice(text: &str) -> Option<&str> {
+    let text = text.trim_end_matches(['\r', '\n']);
+    (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())).then_some(text)
+}
+
+/// Parses a digits-only string with the shell validators' shape:
+/// one trailing CR/LF run tolerated, empty or non-digit text and
+/// overflow read as `None`. The canonical digits parser the pidfile
+/// reader (`supervision::read_pidfile`, narrowed to `u32` there) and
+/// the staged changeCount parser delegate to.
+#[must_use]
+pub(super) fn parse_digits_option(text: &str) -> Option<u64> {
+    digits_slice(text)?.parse().ok()
+}
+
+/// True when a `ps -ww -p <pid> -o command=` capture (already
+/// trimmed by the caller, like the shell's command substitution)
+/// names exactly the helper binary `bin` — a recycled pid running
+/// anything else does not count as the helper. Its only production
+/// caller is the unix supervision probe; the predicate itself is
+/// platform-free so its unit test runs everywhere.
+#[must_use]
+#[cfg_attr(
+    not(any(unix, test)),
+    expect(
+        dead_code,
+        reason = "only the unix supervision probe calls this in production; the platform-free predicate is unit-tested on every host"
+    )
+)]
+pub(super) fn ps_command_matches(command: &str, bin: &Path) -> bool {
+    command == bin.to_string_lossy()
+}
+
 /// Reads the numeric contents of a state file: the plain non-negative
 /// integer in `path`, or `default` when the file is missing or holds
 /// anything else (the shell `read_number_file`). One trailing CR/LF
 /// pair is tolerated; every file this agent writes itself is digits
-/// with no newline, byte-identical to the shell forms.
+/// with no newline, byte-identical to the shell forms. Overflow
+/// saturates (unlike `parse_digits_option`, which reads it as
+/// absent): a counter file is only ever incremented by this agent,
+/// so a saturating read can never invent a reset.
 #[must_use]
 pub fn read_number_file(path: &Path, default: u64) -> u64 {
     let Ok(bytes) = fs::read(path) else {
         return default;
     };
-    let text = String::from_utf8_lossy(&bytes);
-    let text = text.trim_end_matches(['\r', '\n']);
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return default;
+    match digits_slice(&String::from_utf8_lossy(&bytes)) {
+        Some(digits) => digits.bytes().fold(0u64, |value, byte| {
+            value
+                .saturating_mul(10)
+                .saturating_add(u64::from(byte - b'0'))
+        }),
+        None => default,
     }
-    text.bytes().fold(0u64, |value, byte| {
-        value
-            .saturating_mul(10)
-            .saturating_add(u64::from(byte - b'0'))
-    })
 }
 
 /// Escapes one string for embedding in a JSON string exactly like the
@@ -96,12 +146,15 @@ pub(super) fn is_reims_staged_path(home: &Path, path: &str) -> bool {
         .is_some_and(|rest| rest.contains('/'))
 }
 
-/// True when `base` may upload/register under its original basename —
-/// the shell `guest_clip_name_ok` mirror: non-empty, not `.`/`..`, no
-/// edge space, no trailing dot, within 255 bytes, and no
-/// separator/reserved/control characters (the perl class
-/// `[/\\:*?"<>|\x00-\x1f\x7f]`). Unicode and internal spaces pass.
-pub(super) fn guest_clip_name_ok(base: &str) -> bool {
+/// True when `base` may upload/register under its original basename.
+/// Mirrors `reims-core`'s `is_valid_clipboard_name` semantics by
+/// value (this crate takes no core dependency): non-empty, at most
+/// 255 bytes, not `.`/`..` (a leading dot otherwise passes), no
+/// leading/trailing space, no trailing dot, and no character that is
+/// control (`char::is_control`, so the C1 range U+0080..=U+009F is
+/// rejected too) or one of the reserved `/ \ : * ? " < > |`. Unicode
+/// and internal spaces pass.
+pub(crate) fn guest_clip_name_ok(base: &str) -> bool {
     if base.is_empty()
         || base == "."
         || base == ".."
@@ -115,10 +168,11 @@ pub(super) fn guest_clip_name_ok(base: &str) -> bool {
         return false;
     }
     !base.chars().any(|character| {
-        matches!(
-            character,
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\u{0}'..='\u{1f}' | '\u{7f}'
-        )
+        character.is_control()
+            || matches!(
+                character,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
     })
 }
 
@@ -299,7 +353,11 @@ impl AgentConfig {
             .filter(|value| !value.is_empty())
             .ok_or(AgentConfigError::MissingToken)?;
         let non_empty = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-        let port = non_empty("REIMS_BRIDGE_PORT").unwrap_or_else(|| String::from("8080"));
+        let port = non_empty("REIMS_BRIDGE_PORT").unwrap_or_else(|| SLIRP_BRIDGE_PORT.to_string());
+        // The host placeholder is rewritten to the slirp gateway by
+        // the launcher when it generates the guest plist (the same
+        // token substitution the DNS proxy's default documents), so
+        // it stays a literal token rather than the gateway value.
         let host = non_empty("REIMS_BRIDGE_HOST")
             .unwrap_or_else(|| String::from("REPLACE_WITH_SLIRP_GATEWAY"));
         let max_bytes = non_empty("REIMS_CLIPBOARD_MAX_BYTES")

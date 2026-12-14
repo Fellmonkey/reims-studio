@@ -150,18 +150,18 @@ impl Agent {
             }
             // Original basename; an intra-batch collision (the same
             // name copied from different folders) takes the macOS
-            // ` copy` / ` copy 2` names instead.
-            let mut upload_name = macos_copy_name(&base, 0);
-            let mut counter = 0u32;
-            while used_names.contains(&upload_name) {
-                counter = counter.saturating_add(1);
-                upload_name = macos_copy_name(&base, counter);
-            }
+            // ` copy` / ` copy 2` names instead — the shared
+            // `unique_macos_name` scheme, which also records the
+            // chosen name in `used_names`.
+            let upload_name = unique_macos_name(&base, &mut used_names);
             if upload_name.len() > 255 {
+                // Refused overlong candidates must not consume the
+                // collision slot: hand the recorded name back so a
+                // later same-basename file retries this candidate.
+                used_names.pop();
                 self.guest_note_reject(&base, entry.size, "bad-name");
                 continue;
             }
-            used_names.push(upload_name.clone());
             if first_upload_base.is_empty() {
                 first_upload_base.clone_from(&base);
                 first_upload_path.clone_from(&entry.path);

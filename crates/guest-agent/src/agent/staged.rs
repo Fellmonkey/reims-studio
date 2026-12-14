@@ -32,12 +32,12 @@ pub(super) fn paste_hold_for_bundle(bundle_id: Option<&str>) -> Duration {
 /// Parses a persisted staged changeCount exactly like the shell
 /// validators: non-empty and digits only, else the value is treated
 /// as unseen (falling back to the next cc source, or to an
-/// unconditional restore).
+/// unconditional restore). Delegates to the canonical
+/// `config::parse_digits_option` — identical on the `read_state_text`
+/// inputs used here (that reader already strips the trailing CR/LF
+/// run the shared parser also tolerates).
 fn parse_cc_text(text: &str) -> Option<u64> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse::<u64>().ok()
+    parse_digits_option(text)
 }
 
 /// The six-bit value of one standard-alphabet base64 byte.
@@ -111,48 +111,20 @@ const KEYSTROKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// reports whether it answered `ok` — a denied keystroke (missing
 /// Accessibility) must surface as failure so `input_failed` counts
 /// it instead of looking typed. The run is bounded like the shell
-/// `run_bounded` (10 s, then the child is killed).
+/// `run_bounded` (10 s, then the child is killed) through the shared
+/// channel-drained runner, so a descendant holding stdout open
+/// after `osascript` exits cannot stall the drain past the budget.
 fn run_keystroke_snippet(text_path: &Path) -> bool {
-    use std::io::{Read as _, Write as _};
-    use std::process::{Command, Stdio};
-    let mut child = match Command::new("osascript")
-        .arg("-")
-        .arg(text_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return false,
-    };
-    if let Some(mut stdin) = child.stdin.take()
-        && stdin.write_all(KEYSTROKE_SNIPPET.as_bytes()).is_err()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    }
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if started.elapsed() >= KEYSTROKE_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => return false,
-        }
-    };
-    let mut output = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut output);
-    }
-    status.success() && output.trim_end_matches(['\r', '\n']) == "ok"
+    let args: [&OsStr; 2] = [OsStr::new("-"), text_path.as_os_str()];
+    let run = run_bounded_with_stdin(
+        "osascript",
+        &args,
+        Some(KEYSTROKE_SNIPPET.as_bytes()),
+        KEYSTROKE_TIMEOUT,
+    );
+    run.success()
+        && String::from_utf8(run.stdout)
+            .is_ok_and(|output| output.trim_end_matches(['\r', '\n']) == "ok")
 }
 
 /// One successful staged-paste stage: the pasteboard changeCount

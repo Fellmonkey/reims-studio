@@ -41,21 +41,25 @@ mod supervision;
 mod typed;
 
 pub use config::{AgentConfig, AgentConfigError, json_escape, read_number_file};
+pub(crate) use share::run_bounded_with_stdin;
 pub use share::{
     FileLockGuard, MountBackend, RealMountBackend, cksum_signature, file_checksum_bytes,
     posix_cksum, try_acquire_file_lock,
 };
 pub use supervision::ShutdownHandle;
 
+#[cfg(any(unix, test))]
+use config::ps_command_matches;
 use config::{
-    ClipPolicy, guest_clip_name_ok, is_reims_staged_path, path_basename, read_state_text,
+    ClipPolicy, is_reims_staged_path, parse_digits_option, path_basename, read_state_text,
     sanitize_tag,
 };
+pub(crate) use config::{SLIRP_BRIDGE_PORT, SLIRP_GATEWAY_HOST, guest_clip_name_ok};
 
 use crate::Pasteboard;
 use crate::bridge::{
     BridgeClient, ClipboardMetaWire, ExchangeError, PORTAL_UPLOAD_ID_HEADER, TransferOutcome,
-    is_safe_download_name, macos_copy_name, percent_encode_segment,
+    is_safe_download_name, macos_copy_name, percent_encode_segment, unique_macos_name,
 };
 
 /// Default legacy-text size cap in bytes (the shell agent's
@@ -119,12 +123,27 @@ fn run_capture(program: &str, args: &[&str]) -> String {
     }
 }
 
-/// True when the `mount` listing shows a filesystem mounted on `path`
-/// (the shell `is_mounted`: a literal `on <path> (` substring).
-#[must_use]
-pub fn is_mounted(path: &Path) -> bool {
-    let needle = format!("on {} (", path.display());
-    run_capture("mount", &[]).contains(&needle)
+/// Parses one `ipconfig getifaddr <iface>` capture: the trimmed
+/// address, or `None` when the capture is empty (the shell report
+/// prints the iface line only for a non-empty answer).
+fn parse_iface_addr(ipconfig_output: &str) -> Option<&str> {
+    let addr = ipconfig_output.trim();
+    (!addr.is_empty()).then_some(addr)
+}
+
+/// Parses the default gateway out of one `route -n get default`
+/// capture: the token after the first line whose first token is
+/// exactly `gateway:`. Absent (no such line, or the line carries no
+/// value) reads as `None` and the report omits the gateway line,
+/// exactly like the shell grep pipeline.
+fn parse_default_gateway(route_text: &str) -> Option<&str> {
+    for line in route_text.lines() {
+        let mut tokens = line.split_whitespace();
+        if tokens.next() == Some("gateway:") {
+            return tokens.next();
+        }
+    }
+    None
 }
 
 /// What one [`Agent::tick`] did, for callers and tests.
@@ -489,21 +508,14 @@ impl Agent {
         report.push_str("agent_impl=rust\n");
         report.push_str(&format!("agent_version={}\n", env!("CARGO_PKG_VERSION")));
         for iface in ["en0", "en1", "en2"] {
-            let addr = run_capture("ipconfig", &["getifaddr", iface]);
-            let addr = addr.trim();
-            if !addr.is_empty() {
+            let capture = run_capture("ipconfig", &["getifaddr", iface]);
+            if let Some(addr) = parse_iface_addr(&capture) {
                 report.push_str(&format!("{iface}={addr}\n"));
             }
         }
         let route = run_capture("route", &["-n", "get", "default"]);
-        for line in route.lines() {
-            let mut tokens = line.split_whitespace();
-            if tokens.next() == Some("gateway:") {
-                if let Some(gateway) = tokens.next() {
-                    report.push_str(&format!("gateway={gateway}\n"));
-                }
-                break;
-            }
+        if let Some(gateway) = parse_default_gateway(&route) {
+            report.push_str(&format!("gateway={gateway}\n"));
         }
         for counter_name in REPORT_COUNTERS {
             let value = self.counter_sum(counter_name);
@@ -534,8 +546,7 @@ impl Agent {
         // One listing for the whole report (the shell re-runs its
         // `mount | grep` per root; the listing text is identical).
         let listing = self.mount_backend.listing();
-        let listing_shows = |path: &Path| listing.contains(&format!("on {} (", path.display()));
-        if listing_shows(&self.state_path("mount-node")) {
+        if share::listing_shows_mounted(&listing, &self.state_path("mount-node")) {
             mounted.push(String::from("ReimsShare"));
         }
         let mut extras: Vec<String> = Vec::new();
@@ -549,7 +560,7 @@ impl Agent {
                 else {
                     continue;
                 };
-                if entry.path().is_dir() && listing_shows(&entry.path()) {
+                if entry.path().is_dir() && share::listing_shows_mounted(&listing, &entry.path()) {
                     extras.push(format!("ReimsShare-{suffix}"));
                 }
             }
@@ -1347,6 +1358,81 @@ mod tests {
     }
 
     #[test]
+    fn parse_default_gateway_reads_canned_route_output() {
+        // The macOS `route -n get default` shape.
+        let present = "\
+            route to: default\n\
+            destination: default\n\
+                   mask: default\n\
+                gateway: 10.0.2.2\n\
+              interface: en0\n\
+            flags: <UP,GATEWAY,DONE>\n";
+        assert_eq!(parse_default_gateway(present), Some("10.0.2.2"));
+        // No gateway line at all.
+        assert_eq!(
+            parse_default_gateway("route to: default\ndestination: default\n"),
+            None
+        );
+        // A gateway token glued to other text is not the anchor.
+        assert_eq!(
+            parse_default_gateway("xgateway: 10.0.2.2\n"),
+            None,
+            "the first token must be exactly gateway:"
+        );
+        // First gateway line wins, even when it carries no value:
+        // the shell loop breaks there and prints nothing.
+        assert_eq!(parse_default_gateway("gateway:\ngateway: 10.0.2.2\n"), None);
+        assert_eq!(
+            parse_default_gateway("gateway: 10.0.2.2\ngateway: 192.168.1.1\n"),
+            Some("10.0.2.2")
+        );
+        // Empty and whitespace-only captures (a failed probe reads
+        // as empty upstream).
+        assert_eq!(parse_default_gateway(""), None);
+        assert_eq!(parse_default_gateway("  \n\t\n"), None);
+    }
+
+    #[test]
+    fn parse_iface_addr_trims_and_rejects_empty() {
+        assert_eq!(parse_iface_addr("192.168.1.10\n"), Some("192.168.1.10"));
+        assert_eq!(parse_iface_addr("  10.0.0.5 \r\n"), Some("10.0.0.5"));
+        assert_eq!(parse_iface_addr(""), None);
+        assert_eq!(parse_iface_addr("\n"), None);
+        assert_eq!(parse_iface_addr("  \t \n"), None);
+    }
+
+    #[test]
+    fn parse_digits_option_is_the_shared_pidfile_and_cc_shape() {
+        assert_eq!(parse_digits_option("4242"), Some(4242));
+        assert_eq!(parse_digits_option("4242\n"), Some(4242));
+        assert_eq!(parse_digits_option("4242\r\n"), Some(4242));
+        assert_eq!(parse_digits_option(""), None);
+        assert_eq!(parse_digits_option("abc"), None);
+        assert_eq!(parse_digits_option("42x"), None);
+        assert_eq!(parse_digits_option("-3"), None);
+        assert_eq!(parse_digits_option(" 42"), None);
+        assert_eq!(
+            parse_digits_option("99999999999999999999999"),
+            None,
+            "overflow reads as absent (unlike read_number_file's saturating counters)"
+        );
+    }
+
+    #[test]
+    fn ps_command_matches_requires_the_exact_binary_path() {
+        let bin = Path::new("/state/wingeom");
+        assert!(ps_command_matches("/state/wingeom", bin));
+        assert!(!ps_command_matches("/state/wingeom-helper", bin));
+        assert!(!ps_command_matches("/state/winge", bin));
+        assert!(!ps_command_matches("/state/wingeom --flag", bin));
+        assert!(!ps_command_matches("", bin));
+        assert!(!ps_command_matches(
+            "/state/wingeom",
+            Path::new("/state/overlayd")
+        ));
+    }
+
+    #[test]
     fn posix_cksum_matches_the_system_tool() {
         // Golden vectors captured from the real `cksum` binary
         // (Git's coreutils build), `<crc> <len>` pairs.
@@ -1370,11 +1456,15 @@ mod tests {
     fn guest_clip_name_ok_mirrors_the_shell_validator() {
         assert!(guest_clip_name_ok("отчёт (1).pdf"));
         assert!(guest_clip_name_ok("a+b#c[d].txt"));
+        // A leading dot passes (only the exact "." and ".." refuse),
+        // matching core's clipboard-name semantics.
+        assert!(guest_clip_name_ok(".hidden"));
         for bad in ["", ".", "..", " lead.txt", "trail.txt ", "trail."] {
             assert!(!guest_clip_name_ok(bad), "reject {bad:?}");
         }
         for bad_char in [
-            '/', '\\', ':', '*', '?', '"', '<', '>', '|', '\t', '\u{1f}', '\u{7f}',
+            '/', '\\', ':', '*', '?', '"', '<', '>', '|', '\t', '\u{1f}', '\u{7f}', '\u{80}',
+            '\u{85}', '\u{9f}',
         ] {
             let name = format!("a{bad_char}b.txt");
             assert!(!guest_clip_name_ok(&name), "reject {name:?}");

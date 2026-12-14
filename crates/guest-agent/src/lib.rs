@@ -57,8 +57,8 @@ mod macos;
 
 pub use agent::{
     Agent, AgentConfig, AgentConfigError, FileLockGuard, MountBackend, RealMountBackend,
-    ShutdownHandle, TickOutcome, file_checksum_bytes, is_mounted, json_escape, posix_cksum,
-    read_number_file, try_acquire_file_lock,
+    ShutdownHandle, TickOutcome, file_checksum_bytes, json_escape, posix_cksum, read_number_file,
+    try_acquire_file_lock,
 };
 pub use bridge::{
     ApplyOutcome, BridgeClient, ClipboardMetaWire, ExchangeError, FileMetaWire, GuestExchangeState,
@@ -180,6 +180,27 @@ pub struct SnapshotFlavor {
     pub type_name: String,
     /// The flavour's detached data bytes.
     pub data: Vec<u8>,
+}
+
+/// Groups captured flavours by consecutive `item_index`: one group
+/// per run of equal indices, in order (a non-consecutive repeat of
+/// an earlier index starts a fresh group, exactly like the shell
+/// restore's manifest walk). Shared by the fake's restore and the
+/// macOS backend's restore so both publish identical groupings.
+#[must_use]
+pub(crate) fn group_flavors(flavors: &[SnapshotFlavor]) -> Vec<Vec<&SnapshotFlavor>> {
+    let mut groups: Vec<Vec<&SnapshotFlavor>> = Vec::new();
+    let mut current: Option<usize> = None;
+    for flavor in flavors {
+        if current != Some(flavor.item_index) {
+            groups.push(Vec::new());
+            current = Some(flavor.item_index);
+        }
+        if let Some(group) = groups.last_mut() {
+            group.push(flavor);
+        }
+    }
+    groups
 }
 
 /// The result of one [`Pasteboard::snapshot_flavors`] capture: every
@@ -760,20 +781,18 @@ impl Pasteboard for FakePasteboard {
             )));
         }
         inner.replace();
-        // One item per consecutive item_index group, mirroring the
-        // shell restore's manifest grouping.
-        let mut items: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
-        let mut current: Option<usize> = None;
-        for flavor in flavors {
-            if current != Some(flavor.item_index) {
-                items.push(Vec::new());
-                current = Some(flavor.item_index);
-            }
-            if let Some(item) = items.last_mut() {
-                item.push((flavor.type_name.clone(), flavor.data.clone()));
-            }
-        }
-        inner.items = items;
+        // One item per consecutive item_index group (see
+        // `group_flavors`), mirroring the shell restore's manifest
+        // grouping.
+        inner.items = group_flavors(flavors)
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|flavor| (flavor.type_name.clone(), flavor.data.clone()))
+                    .collect()
+            })
+            .collect();
         Ok(())
     }
 
@@ -1127,6 +1146,52 @@ mod tests {
         );
         fake.set_finder_folder(None);
         assert_eq!(fake.finder_frontmost_folder().expect("folder"), None);
+    }
+
+    #[test]
+    fn group_flavors_groups_consecutive_indices_only() {
+        let flavor = |item_index: usize, type_name: &str| SnapshotFlavor {
+            item_index,
+            type_name: type_name.to_owned(),
+            data: Vec::new(),
+        };
+        fn names<'a>(groups: &[Vec<&'a SnapshotFlavor>]) -> Vec<Vec<&'a str>> {
+            groups
+                .iter()
+                .map(|group| {
+                    group
+                        .iter()
+                        .map(|flavor| flavor.type_name.as_str())
+                        .collect()
+                })
+                .collect()
+        }
+        assert!(group_flavors(&[]).is_empty(), "no flavours, no groups");
+        let consecutive = vec![
+            flavor(0, "a"),
+            flavor(0, "b"),
+            flavor(1, "c"),
+            flavor(2, "d"),
+            flavor(2, "e"),
+        ];
+        assert_eq!(
+            names(&group_flavors(&consecutive)),
+            vec![vec!["a", "b"], vec!["c"], vec!["d", "e"]]
+        );
+        // A non-consecutive repeat of index 0 starts a fresh group
+        // (the shell manifest walk never merges across groups).
+        let interleaved = vec![
+            flavor(0, "a"),
+            flavor(1, "b"),
+            flavor(0, "c"),
+            flavor(0, "d"),
+        ];
+        assert_eq!(
+            names(&group_flavors(&interleaved)),
+            vec![vec!["a"], vec!["b"], vec!["c", "d"]]
+        );
+        let single = vec![flavor(7, "only")];
+        assert_eq!(names(&group_flavors(&single)), vec![vec!["only"]]);
     }
 
     #[test]

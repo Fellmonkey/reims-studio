@@ -34,6 +34,7 @@ mod tests;
 pub use dav::percent_encode_segment;
 pub use http::base64_encode;
 pub use reims_core::contracts::SLIRP_GATEWAY;
+pub use reims_core::contracts::is_valid_clipboard_name;
 pub use server::dns::{DnsError, DnsResolver};
 pub use server::{serve, serve_on};
 
@@ -195,37 +196,6 @@ pub(crate) fn is_valid_safe_segment(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-/// Returns true for a safe clipboard file basename: a single path
-/// segment of 1 to 255 bytes (the file-portal segment cap, and the
-/// common filesystem component limit on both sides), neither `.` nor
-/// `..`, with no leading or trailing space and no trailing dot (the
-/// line-based guest protocols and Windows path handling would not
-/// preserve those), and no control characters or separator/reserved
-/// characters (`/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`). Unicode
-/// letters, brackets, `+`, `#` and internal spaces are all welcome —
-/// real guest file names (`отчёт (1).pdf`) must round-trip, so the
-/// name is validated against the characters that are invalid on BOTH
-/// filesystems rather than restricted to an ASCII safe set. `pub`
-/// because the launcher re-validates guest-supplied names with this
-/// same predicate before writing them to disk, so the bridge and host
-/// policies cannot drift apart.
-pub fn is_valid_clipboard_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 255
-        && value != "."
-        && value != ".."
-        && !value.starts_with(' ')
-        && !value.ends_with(' ')
-        && !value.ends_with('.')
-        && value.chars().all(|character| {
-            !character.is_control()
-                && !matches!(
-                    character,
-                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-                )
-        })
 }
 
 /// One shared folder exposed over WebDAV.

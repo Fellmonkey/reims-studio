@@ -25,6 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{RwLock, Semaphore};
 
+use crate::agent::{SLIRP_BRIDGE_PORT, SLIRP_GATEWAY_HOST};
 use crate::bridge::BridgeClient;
 
 /// Listen port when `REIMS_DNS_PROXY_PORT` names none: the DNS port
@@ -213,8 +214,8 @@ impl DnsProxyConfig {
                 DnsProxyError::Config(format!("REIMS_BRIDGE_PORT '{value}' is not a port number"))
             })?);
         }
-        let host = host.unwrap_or_else(|| String::from("10.0.2.2"));
-        let bridge_port = bridge_port.unwrap_or(8080);
+        let host = host.unwrap_or_else(|| String::from(SLIRP_GATEWAY_HOST));
+        let bridge_port = bridge_port.unwrap_or(SLIRP_BRIDGE_PORT);
         let token = token.ok_or_else(|| {
             DnsProxyError::Config(String::from(
                 "REIMS_BRIDGE_TOKEN is required (env or REIMS_DNS_PROXY_CONF file)",

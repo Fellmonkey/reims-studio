@@ -1,6 +1,6 @@
 use tokio::net::TcpStream;
 
-use reims_core::contracts::PNG_SIGNATURE;
+use reims_core::contracts::has_png_signature;
 
 use reims_core::contracts::ClipboardPolicy;
 
@@ -9,10 +9,6 @@ use crate::{
     BridgeError, ClipboardKind, ClipboardMethod, ClipboardPayload, PASTE_REQUEST_TIMEOUT, State,
     cap_to_usize, is_valid_clipboard_name, portal_upload_dir,
 };
-
-fn has_png_signature(bytes: &[u8]) -> bool {
-    bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
-}
 
 /// True when a strictly padded base64 string is longer than any encoding of
 /// `max_decoded` bytes, so oversize payloads are rejected before decoding.
@@ -176,12 +172,12 @@ async fn ensure_write_allowed(
     request_header: &str,
     kind: ClipboardKind,
 ) -> Result<Option<(ClipboardPolicy, bool)>, BridgeError> {
-    let policy = policy_snapshot(state);
-    if !policy.enabled {
-        respond_clipboard_disabled(stream, state, &policy).await?;
+    // The master gate is `ensure_enabled`'s: one policy snapshot, the
+    // disabled `503` (with its error counter) and the revoke of a
+    // kind switched off entirely all come from there.
+    let Some(policy) = ensure_enabled(stream, state).await? else {
         return Ok(None);
-    }
-    state.clipboard.lock().await.revoke_if_forbidden(&policy);
+    };
     let host_origin = header_value(request_header, "x-reims-clip-origin").is_some();
     let allowed = if host_origin {
         policy.allows_host_to_guest(kind.core_kind())

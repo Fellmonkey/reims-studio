@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::agent::guest_clip_name_ok;
 use crate::{Pasteboard, PasteboardError, has_png_signature};
 
 /// Overall per-request budget (a 128 MiB download on a good link is
@@ -55,9 +56,10 @@ const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 /// the share (isolated per batch; the name outside stays the original
 /// basename) and the matching `/clipboard/from-files` registration —
 /// whose `id=` line carries the same batch id — reads them back from
-/// there. Header absent: legacy flat portal storage. The bridge reads
-/// it case-insensitively (see `reims_guest_bridge`'s dispatch).
-pub const PORTAL_UPLOAD_ID_HEADER: &str = "X-Reims-Upload-Id";
+/// there. Header absent: legacy flat portal storage. Spelled exactly
+/// like the bridge's own constant (`x-reims-upload-id`); the bridge
+/// reads it case-insensitively either way.
+pub const PORTAL_UPLOAD_ID_HEADER: &str = "x-reims-upload-id";
 
 /// The macOS collision name for `base` at collision `counter` (0-based:
 /// 0 is the name itself, 1 is `name copy.ext`, 2 is `name copy 2.ext`,
@@ -514,6 +516,45 @@ fn parse_meta_body(body: &[u8]) -> Result<ClipboardMetaWire, ExchangeError> {
     })
 }
 
+/// The `/clipboard/from-files` registration body shared by both
+/// registration calls: the `id=` line (the requested payload id for
+/// wire compatibility; the bridge assigns the real id) followed by
+/// one `name=` line per portal file, in order.
+fn from_files_body(id: u64, names: &[String]) -> String {
+    let mut body = format!("id={id}\n");
+    for name in names {
+        body.push_str(&format!("name={name}\n"));
+    }
+    body
+}
+
+/// Which failures [`BridgeClient::request_retrying`] re-attempts:
+/// the shell retrying posters split into retry-everything helpers
+/// and the paste signal, which retries only its transient set
+/// (transport failures and the bridge's 504).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryClass {
+    /// Every failure retries (the `bridge_post_stdin` /
+    /// `bridge_download` posters).
+    All,
+    /// Only transport failures (`Io`/`Timeout`) and HTTP 504 retry
+    /// (the paste signal: 504 is "held, never confirmed"; any other
+    /// status is a definitive answer).
+    TransientAnd504,
+}
+
+impl RetryClass {
+    fn accepts(self, error: &ExchangeError) -> bool {
+        match self {
+            Self::All => true,
+            Self::TransientAnd504 => {
+                matches!(error, ExchangeError::Io(_) | ExchangeError::Timeout)
+                    || matches!(error, ExchangeError::Status { status: 504, .. })
+            }
+        }
+    }
+}
+
 /// A minimal bridge client: one authenticated HTTP/1.1 request per
 /// connection against `authority` (a `host:port` such as
 /// `10.0.2.2:8080` in the guest, `127.0.0.1:<port>` in tests).
@@ -558,6 +599,30 @@ impl BridgeClient {
         .await
     }
 
+    /// The request head shared by every exchange site (the one
+    /// connection-per-request wire shape): request line, the two
+    /// stamped headers, `Content-Length`, close, any extra headers,
+    /// and the blank line that ends the head. Body bytes follow
+    /// separately for buffered posts; streaming senders write the
+    /// file/memory body right after the head.
+    fn request_head(
+        &self,
+        method: &str,
+        path: &str,
+        content_len: u64,
+        extra_headers: &[(&str, &str)],
+    ) -> String {
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {content_len}\r\nConnection: close\r\n",
+            self.token
+        );
+        for (name, value) in extra_headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        head
+    }
+
     /// One request with the shell helpers' connect/total timeout split:
     /// `connect_timeout` bounds only the TCP connect, `total_timeout`
     /// bounds the whole exchange (connect included).
@@ -570,16 +635,10 @@ impl BridgeClient {
         connect_timeout: Duration,
         total_timeout: Duration,
     ) -> Result<HttpResponse, ExchangeError> {
-        let mut raw = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-            self.token,
-            body.len()
-        )
-        .into_bytes();
-        for (name, value) in extra_headers {
-            raw.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
-        }
-        raw.extend_from_slice(b"\r\n");
+        let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let mut raw = self
+            .request_head(method, path, body_len, extra_headers)
+            .into_bytes();
         raw.extend_from_slice(body);
         let authority = self.authority.clone();
         let exchange = async {
@@ -739,35 +798,58 @@ impl BridgeClient {
         response.ensure_success()
     }
 
-    /// Posts one guest network report (`POST /network`) with the shell
-    /// retrying poster's classification (`bridge_post_stdin`:
-    /// connect 3 s, max 10 s per attempt, 3 attempts total with a 1 s
-    /// pause between them).
-    pub async fn post_network(&self, report: &str) -> Result<(), ExchangeError> {
+    /// One request behind the shell retrying helpers (`bridge_post_stdin`
+    /// shape: connect 3 s, max 10 s per attempt, 3 attempts with a 1 s
+    /// pause between them), returning the first success response. A
+    /// failure — transport error or non-2xx status — retries exactly
+    /// when `retry` accepts it (see [`RetryClass`]) and returns at
+    /// once otherwise; the final failure is the last attempt's error.
+    async fn request_retrying(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        extra_headers: &[(&str, &str)],
+        retry: RetryClass,
+    ) -> Result<HttpResponse, ExchangeError> {
         let mut last_error = ExchangeError::Timeout;
         for attempt in 0..RETRY_ATTEMPTS {
-            match self
+            let failure = match self
                 .request_timed(
-                    "POST",
-                    "/network",
-                    report.as_bytes(),
-                    &[],
+                    method,
+                    path,
+                    body,
+                    extra_headers,
                     CONNECT_TIMEOUT,
                     RETRY_TOTAL_TIMEOUT,
                 )
                 .await
             {
                 Ok(response) => match response.ensure_success() {
-                    Ok(()) => return Ok(()),
-                    Err(error) => last_error = error,
+                    Ok(()) => return Ok(response),
+                    Err(error) => error,
                 },
-                Err(error) => last_error = error,
+                Err(error) => error,
+            };
+            if !retry.accepts(&failure) {
+                return Err(failure);
             }
+            last_error = failure;
             if attempt + 1 < RETRY_ATTEMPTS {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
         Err(last_error)
+    }
+
+    /// Posts one guest network report (`POST /network`) with the shell
+    /// retrying poster's classification (`bridge_post_stdin`:
+    /// connect 3 s, max 10 s per attempt, 3 attempts total with a 1 s
+    /// pause between them).
+    pub async fn post_network(&self, report: &str) -> Result<(), ExchangeError> {
+        self.request_retrying("POST", "/network", report.as_bytes(), &[], RetryClass::All)
+            .await?;
+        Ok(())
     }
 
     /// Forwards one raw DNS wire query to the host bridge
@@ -844,36 +926,16 @@ impl BridgeClient {
     /// return at once. The caller classifies `504`/`Timeout` as the
     /// signal-timeout tag, like the shell's status-file check.
     pub async fn post_paste_signal(&self, seq: u64) -> Result<(), ExchangeError> {
-        let mut last_error = ExchangeError::Timeout;
-        for attempt in 0..RETRY_ATTEMPTS {
-            match self
-                .request_timed(
-                    "POST",
-                    "/input/paste",
-                    seq.to_string().as_bytes(),
-                    &[],
-                    CONNECT_TIMEOUT,
-                    RETRY_TOTAL_TIMEOUT,
-                )
-                .await
-            {
-                Ok(response) => match response.ensure_success() {
-                    Ok(()) => return Ok(()),
-                    Err(error @ ExchangeError::Status { status: 504, .. }) => {
-                        last_error = error;
-                    }
-                    Err(error) => return Err(error),
-                },
-                Err(error @ (ExchangeError::Io(_) | ExchangeError::Timeout)) => {
-                    last_error = error;
-                }
-                Err(error) => return Err(error),
-            }
-            if attempt + 1 < RETRY_ATTEMPTS {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-        Err(last_error)
+        let seq_text = seq.to_string();
+        self.request_retrying(
+            "POST",
+            "/input/paste",
+            seq_text.as_bytes(),
+            &[],
+            RetryClass::TransientAnd504,
+        )
+        .await?;
+        Ok(())
     }
 
     /// The last acked payload id (`GET /clipboard/ack`).
@@ -974,10 +1036,7 @@ impl BridgeClient {
                 "no files to register",
             )));
         }
-        let mut body = String::from("id=1\n");
-        for name in names {
-            body.push_str(&format!("name={name}\n"));
-        }
+        let body = from_files_body(1, names);
         let response = self
             .request("POST", "/clipboard/from-files", body.as_bytes(), &[])
             .await?;
@@ -1005,44 +1064,25 @@ impl BridgeClient {
                 "no files to register",
             )));
         }
-        let mut body = format!("id={requested_id}\n");
-        for name in names {
-            body.push_str(&format!("name={name}\n"));
-        }
-        let mut last_error = ExchangeError::Timeout;
-        for attempt in 0..RETRY_ATTEMPTS {
-            match self
-                .request_timed(
-                    "POST",
-                    "/clipboard/from-files",
-                    body.as_bytes(),
-                    &[],
-                    CONNECT_TIMEOUT,
-                    RETRY_TOTAL_TIMEOUT,
-                )
-                .await
-            {
-                Ok(response) => match response.ensure_success() {
-                    Ok(()) => {
-                        let digits: Vec<u8> = response
-                            .body
-                            .iter()
-                            .copied()
-                            .filter(|byte| byte.is_ascii_digit())
-                            .take(20)
-                            .collect();
-                        let text = String::from_utf8_lossy(&digits).into_owned();
-                        return Ok(text.parse::<u64>().unwrap_or(requested_id));
-                    }
-                    Err(error) => last_error = error,
-                },
-                Err(error) => last_error = error,
-            }
-            if attempt + 1 < RETRY_ATTEMPTS {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-        Err(last_error)
+        let body = from_files_body(requested_id, names);
+        let response = self
+            .request_retrying(
+                "POST",
+                "/clipboard/from-files",
+                body.as_bytes(),
+                &[],
+                RetryClass::All,
+            )
+            .await?;
+        let digits: Vec<u8> = response
+            .body
+            .iter()
+            .copied()
+            .filter(|byte| byte.is_ascii_digit())
+            .take(20)
+            .collect();
+        let text = String::from_utf8_lossy(&digits).into_owned();
+        Ok(text.parse::<u64>().unwrap_or(requested_id))
     }
 
     /// Opens one bridge connection under the shell background
@@ -1110,10 +1150,7 @@ impl BridgeClient {
     ) -> Result<TransferOutcome, ExchangeError> {
         let started = Instant::now();
         let mut stream = Self::connect_stream(&self.authority).await?;
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            self.token
-        );
+        let request = self.request_head("GET", path, 0, &[]);
         stream.write_all(request.as_bytes()).await?;
         if on_progress(0) {
             return Ok(TransferOutcome::Cancelled { bytes: 0 });
@@ -1263,14 +1300,7 @@ impl BridgeClient {
         let started = Instant::now();
         let total = tokio::fs::metadata(src).await?.len();
         let mut stream = Self::connect_stream(&self.authority).await?;
-        let mut request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {total}\r\nConnection: close\r\n",
-            self.token
-        );
-        for (name, value) in extra_headers {
-            request.push_str(&format!("{name}: {value}\r\n"));
-        }
-        request.push_str("\r\n");
+        let request = self.request_head(method, path, total, extra_headers);
         stream.write_all(request.as_bytes()).await?;
         if on_progress(0) {
             return Ok(TransferOutcome::Cancelled { bytes: 0 });
@@ -1312,11 +1342,8 @@ impl BridgeClient {
     ) -> Result<TransferOutcome, ExchangeError> {
         let started = Instant::now();
         let mut stream = Self::connect_stream(&self.authority).await?;
-        let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.token,
-            body.len()
-        );
+        let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let request = self.request_head("POST", path, body_len, &[]);
         stream.write_all(request.as_bytes()).await?;
         if on_progress(0) {
             return Ok(TransferOutcome::Cancelled { bytes: 0 });
@@ -1346,23 +1373,10 @@ impl BridgeClient {
     /// fetch use it — bulk/background work whose callers already run
     /// off the 1s loop.
     pub async fn fetch_bytes_retrying(&self, path: &str) -> Result<Vec<u8>, ExchangeError> {
-        let mut last_error = ExchangeError::Timeout;
-        for attempt in 0..RETRY_ATTEMPTS {
-            match self
-                .request_timed("GET", path, b"", &[], CONNECT_TIMEOUT, RETRY_TOTAL_TIMEOUT)
-                .await
-            {
-                Ok(response) => match response.ensure_success() {
-                    Ok(()) => return Ok(response.body),
-                    Err(error) => last_error = error,
-                },
-                Err(error) => last_error = error,
-            }
-            if attempt + 1 < RETRY_ATTEMPTS {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-        Err(last_error)
+        let response = self
+            .request_retrying("GET", path, b"", &[], RetryClass::All)
+            .await?;
+        Ok(response.body)
     }
 
     /// Fetches one root's manifest (`GET /dav-manifest/<id>`, the
@@ -1434,14 +1448,15 @@ impl BridgeClient {
 
 /// True when `name` is a single safe path segment (the guest-side
 /// mirror of the bridge's basename validation for names it is about
-/// to join onto a download directory).
+/// to join onto a download directory). Delegates to the clipboard
+/// name predicate (`guest_clip_name_ok`, aligned with core's
+/// `is_valid_clipboard_name`): at most 255 bytes, not `.`/`..`, no
+/// edge space or trailing dot, and no control or reserved
+/// (`/ \ : * ? " < > |`) characters — a tighter gate than the
+/// separator-only check this replaces, so a hostile or garbled meta
+/// name refuses the payload before any path is joined.
 pub(crate) fn is_safe_download_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
+    guest_clip_name_ok(name)
 }
 
 /// One longpoll tick of the exchange: poll, and when the host posted
@@ -1769,9 +1784,43 @@ mod tests {
     fn download_names_must_be_single_segments() {
         assert!(is_safe_download_name("a.txt"));
         assert!(is_safe_download_name("отчёт (1).pdf"));
+        assert!(is_safe_download_name(".hidden"), "a leading dot passes");
         assert!(!is_safe_download_name("a/b.txt"));
         assert!(!is_safe_download_name("a\\b.txt"));
         assert!(!is_safe_download_name(".."));
         assert!(!is_safe_download_name(""));
+        // The tightened clipboard predicate: reserved characters,
+        // controls (incl. C1), edge spaces, a trailing dot and
+        // overlong names all refuse now.
+        for bad in [
+            "a:b.txt", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "trail.", "trail ", " lead",
+            "a\tb", "a\u{1f}b", "a\u{7f}b", "a\u{85}b",
+        ] {
+            assert!(!is_safe_download_name(bad), "reject {bad:?}");
+        }
+        assert!(!is_safe_download_name(&"a".repeat(256)));
+        assert!(is_safe_download_name(&"a".repeat(255)));
+    }
+
+    #[test]
+    fn request_head_matches_the_wire_shape() {
+        let client = BridgeClient::new("127.0.0.1:9", "tok");
+        assert_eq!(
+            client.request_head("POST", "/x", 3, &[("A", "b"), ("C", "d")]),
+            "POST /x HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nContent-Length: 3\r\nConnection: close\r\nA: b\r\nC: d\r\n\r\n"
+        );
+        assert_eq!(
+            client.request_head("GET", "/y", 0, &[]),
+            "GET /y HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn from_files_body_carries_the_id_and_name_lines() {
+        assert_eq!(
+            from_files_body(7, &[String::from("a.txt"), String::from("b c.bin")]),
+            "id=7\nname=a.txt\nname=b c.bin\n"
+        );
+        assert_eq!(from_files_body(1, &[]), "id=1\n");
     }
 }

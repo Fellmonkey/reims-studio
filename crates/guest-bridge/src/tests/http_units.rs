@@ -370,6 +370,11 @@ fn http_dates_and_basic_auth_units() {
     assert!(authorized("Authorization: Basic c2VjcmV0Og==", "secret"));
     assert!(authorized("Authorization: Bearer secret", "secret"));
     assert!(!authorized("Authorization: Basic c2VjcmV0Og==", "other"));
+    // The constant-time compare must still reject near-misses in both
+    // directions (guessed prefix, guessed extension, wrong last byte).
+    assert!(!authorized("Authorization: Bearer secre", "secret"));
+    assert!(!authorized("Authorization: Bearer secretx", "secret"));
+    assert!(!authorized("Authorization: Bearer secr3t", "secret"));
     assert_eq!(base64_decode("YWI=").expect("decode"), b"ab");
     assert_eq!(base64_decode("YWI").expect("decode"), b"ab");
 }

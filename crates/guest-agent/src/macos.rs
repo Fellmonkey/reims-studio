@@ -29,7 +29,10 @@ fn general() -> Retained<NSPasteboard> {
     NSPasteboard::generalPasteboard()
 }
 
-#[allow(unsafe_code, reason = "reads an AppKit-exported static reference")]
+#[expect(
+    unsafe_code,
+    reason = "reads the AppKit-exported NSPasteboardTypeString static and retains it immediately"
+)]
 fn string_type() -> Retained<NSString> {
     // SAFETY: `NSPasteboardTypeString` is a valid `&'static NSString`
     // exported by AppKit; copying the reference out of the unsafe
@@ -38,24 +41,30 @@ fn string_type() -> Retained<NSString> {
     ty.to_owned()
 }
 
-#[allow(unsafe_code, reason = "reads an AppKit-exported static reference")]
+#[expect(
+    unsafe_code,
+    reason = "reads the AppKit-exported NSPasteboardTypePNG static and retains it immediately"
+)]
 fn png_type() -> Retained<NSString> {
     // SAFETY: as `string_type`, for `NSPasteboardTypePNG`.
     let ty: &NSPasteboardType = unsafe { objc2_app_kit::NSPasteboardTypePNG };
     ty.to_owned()
 }
 
-#[allow(unsafe_code, reason = "reads an AppKit-exported static reference")]
+#[expect(
+    unsafe_code,
+    reason = "reads the AppKit-exported NSPasteboardTypeTIFF static and retains it immediately"
+)]
 fn tiff_type() -> Retained<NSString> {
     // SAFETY: as `string_type`, for `NSPasteboardTypeTIFF`.
     let ty: &NSPasteboardType = unsafe { objc2_app_kit::NSPasteboardTypeTIFF };
     ty.to_owned()
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     deprecated,
-    reason = "reads the deprecated filenames static Finder still publishes"
+    reason = "reads the deprecated NSFilenamesPboardType static Finder still publishes and retains it immediately"
 )]
 fn filenames_type() -> Retained<NSString> {
     // SAFETY: as `string_type`, for the deprecated
@@ -88,9 +97,9 @@ fn filenames_of(pasteboard: &NSPasteboard) -> Vec<String> {
         .collect()
 }
 
-#[allow(
+#[expect(
     unsafe_code,
-    reason = "readObjectsForClasses_options is unsafe; see SAFETY"
+    reason = "readObjectsForClasses_options is unsafe; the classes array holds exactly NSURL::class (see SAFETY)"
 )]
 fn url_paths_of(pasteboard: &NSPasteboard) -> Vec<String> {
     let classes = NSArray::<AnyClass>::from_slice(&[NSURL::class()]);
@@ -132,9 +141,9 @@ fn write_objects(
 /// bitmap rep, so the pixels are preserved by construction; only the
 /// container bytes change. `None` when the TIFF cannot be decoded as
 /// a bitmap rep or the PNG encode fails.
-#[allow(
+#[expect(
     unsafe_code,
-    reason = "representationUsingType_properties is unsafe; the empty properties dictionary cannot mismatch the declared generic types"
+    reason = "representationUsingType_properties is unsafe; the empty properties dictionary cannot mismatch the declared generic types (see SAFETY)"
 )]
 fn tiff_to_png(tiff: &NSData) -> Option<Vec<u8>> {
     let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), tiff)?;
@@ -171,44 +180,17 @@ const FINDER_FOLDER_TIMEOUT: Duration = Duration::from_secs(10);
 /// output — reads as unresolved (`None`); the caller falls back to
 /// the pasteboard delivery.
 fn run_finder_folder_snippet() -> Option<PathBuf> {
-    use std::io::{Read as _, Write as _};
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("osascript")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take()
-        && stdin.write_all(FINDER_FOLDER_SNIPPET.as_bytes()).is_err()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
+    let args: [&std::ffi::OsStr; 1] = [std::ffi::OsStr::new("-")];
+    let run = crate::agent::run_bounded_with_stdin(
+        "osascript",
+        &args,
+        Some(FINDER_FOLDER_SNIPPET.as_bytes()),
+        FINDER_FOLDER_TIMEOUT,
+    );
+    if !run.success() {
         return None;
     }
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if started.elapsed() >= FINDER_FOLDER_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => return None,
-        }
-    };
-    let mut output = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut output);
-    }
-    if !status.success() {
-        return None;
-    }
+    let output = String::from_utf8(run.stdout).ok()?;
     finder_folder_from_script_output(&output)
 }
 
@@ -385,22 +367,20 @@ impl Pasteboard for MacPasteboard {
     }
 
     fn restore_flavors(&self, flavors: &[SnapshotFlavor]) -> Result<(), PasteboardError> {
-        // One item per consecutive item_index group, mirroring the
-        // shell restore's manifest walk. `setData:forType:` results
-        // are ignored there too; only the final `writeObjects:` gates
-        // the restore.
+        // One item per consecutive item_index group (see
+        // `crate::group_flavors`), mirroring the shell restore's
+        // manifest walk. `setData:forType:` results are ignored
+        // there too; only the final `writeObjects:` gates the
+        // restore.
         let mut items: Vec<Retained<NSPasteboardItem>> = Vec::new();
-        let mut current: Option<usize> = None;
-        for flavor in flavors {
-            if current != Some(flavor.item_index) {
-                items.push(NSPasteboardItem::new());
-                current = Some(flavor.item_index);
-            }
-            if let Some(item) = items.last() {
+        for group in crate::group_flavors(flavors) {
+            let item = NSPasteboardItem::new();
+            for flavor in group {
                 let data = NSData::with_bytes(&flavor.data);
                 let ty = NSString::from_str(&flavor.type_name);
                 item.setData_forType(&data, &ty);
             }
+            items.push(item);
         }
         let pasteboard = general();
         pasteboard.clearContents();

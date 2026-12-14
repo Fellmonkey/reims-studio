@@ -9,7 +9,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use reims_core::units::{MONTH_ABBR, civil_from_days, split_unix};
+use reims_core::units::{MONTH_ABBR, base64_decode_lenient, civil_from_days, split_unix};
+
+pub use reims_core::units::base64_encode;
 
 use crate::{BridgeError, REQUEST_TIMEOUT};
 
@@ -111,31 +113,6 @@ pub(crate) async fn respond_extra(
 pub(crate) fn bearer(header: &str) -> Option<&str> {
     header_value(header, "authorization")?.strip_prefix("Bearer ")
 }
-/// Encodes standard-alphabet base64 with padding (for the input drain,
-/// whose consumer is a shell `base64 -d`).
-pub fn base64_encode(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(char::from(ALPHABET[(triple >> 18) as usize & 63]));
-        out.push(char::from(ALPHABET[(triple >> 12) as usize & 63]));
-        out.push(if chunk.len() > 1 {
-            char::from(ALPHABET[(triple >> 6) as usize & 63])
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            char::from(ALPHABET[triple as usize & 63])
-        } else {
-            '='
-        });
-    }
-    out
-}
 /// The six-bit value of one standard-alphabet base64 byte.
 fn base64_value(byte: u8) -> Option<u32> {
     match byte {
@@ -147,29 +124,13 @@ fn base64_value(byte: u8) -> Option<u32> {
         _ => None,
     }
 }
-/// Decodes standard-alphabet base64, tolerating missing padding.
+/// Decodes standard-alphabet base64, tolerating missing padding: the
+/// core lenient decoder (see `reims_core::units::base64_decode_lenient`),
+/// whose `=`-ignoring and one-character-quantum quirks this wrapper
+/// historically spelled inline. The strict clipboard decoder below
+/// stays local — it is the only strict spelling.
 pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = input.bytes().filter(|byte| *byte != b'=').collect();
-    let mut output = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        let mut accumulator: u32 = 0;
-        for (index, byte) in chunk.iter().enumerate() {
-            accumulator |= base64_value(*byte)? << (18 - 6 * index);
-        }
-        let full = chunk.len() == 4;
-        // The accumulator packs three 8-bit groups into its low 24 bits
-        // (six bits per input byte, shifted 18/12/6/0); the big-endian
-        // bytes are exactly the three groups, top byte is zero padding.
-        let packed = accumulator.to_be_bytes();
-        output.push(packed[1]);
-        if full || chunk.len() > 2 {
-            output.push(packed[2]);
-        }
-        if full {
-            output.push(packed[3]);
-        }
-    }
-    Some(output)
+    base64_decode_lenient(input.as_bytes())
 }
 /// Decodes standard-alphabet base64 strictly, for clipboard JSON payloads:
 /// the input length must be a multiple of four, padding (`=` up to two) may
@@ -232,11 +193,27 @@ pub(crate) fn base64_decode_strict(input: &str) -> Option<Vec<u8>> {
     }
     Some(output)
 }
+/// Constant-time byte equality for token comparison: the fold never
+/// short-circuits on a mismatching byte, so response timing does not
+/// leak how much of a guessed token was right. Length difference is
+/// folded in (lengths are not secret here — every legitimate token
+/// has the same minted length).
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut accumulator = left.len() ^ right.len();
+    let longest = left.len().max(right.len());
+    for index in 0..longest {
+        let left_byte = left.get(index).copied().unwrap_or(0);
+        let right_byte = right.get(index).copied().unwrap_or(0);
+        accumulator |= usize::from(left_byte ^ right_byte);
+    }
+    accumulator == 0
+}
+
 /// Accepts the bridge token as a Bearer credential or as the username (or
 /// password) of HTTP Basic credentials, which is how the guest's WebDAV
 /// client (`mount_webdav` / Finder) presents the shared-folder token.
 pub(crate) fn authorized(header: &str, token: &str) -> bool {
-    if bearer(header) == Some(token) {
+    if bearer(header).is_some_and(|value| constant_time_eq(value.as_bytes(), token.as_bytes())) {
         return true;
     }
     let Some(encoded) =
@@ -248,9 +225,10 @@ pub(crate) fn authorized(header: &str, token: &str) -> bool {
         return false;
     };
     let credentials = String::from_utf8_lossy(&decoded);
-    credentials
-        .split_once(':')
-        .is_some_and(|(user, password)| user == token || password == token)
+    credentials.split_once(':').is_some_and(|(user, password)| {
+        constant_time_eq(user.as_bytes(), token.as_bytes())
+            || constant_time_eq(password.as_bytes(), token.as_bytes())
+    })
 }
 /// Formats Unix seconds as an IMF-fixdate (`Mon, 05 Jan 2026 12:00:00 GMT`).
 pub(crate) fn http_date(unix_seconds: i64) -> String {

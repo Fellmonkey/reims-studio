@@ -42,7 +42,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::thread::JoinHandle;
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 /// Borrowed supervisor state for the resident helpers: the owned
@@ -79,15 +78,14 @@ fn reap_child(slot: &mut Option<std::process::Child>) -> bool {
 
 /// Reads a pidfile the shell way: the file's digits only (one
 /// trailing CR/LF pair tolerated), else `None` (the shell's
-/// `''|*[!0-9]*` case on the captured contents).
+/// `''|*[!0-9]*` case on the captured contents). Delegates the
+/// digits parse to the canonical `config::parse_digits_option`,
+/// narrowed to the `u32` pid range here (overflow above `u32`
+/// reads as absent, like the shell's non-numeric cases).
 #[cfg(unix)]
 fn read_pidfile(path: &Path) -> Option<u32> {
     let text = fs::read_to_string(path).ok()?;
-    let text = text.trim_end_matches(['\r', '\n']);
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
+    u32::try_from(parse_digits_option(&text)?).ok()
 }
 
 /// Writes a pidfile best-effort in the shell form: digits, no
@@ -156,8 +154,7 @@ fn pidfile_helper_alive(pidfile: &Path, bin: &Path) -> bool {
     let Some(pid) = read_pidfile(pidfile) else {
         return false;
     };
-    process_alive(pid)
-        && ps_command(pid).is_some_and(|command| command == bin.to_string_lossy().into_owned())
+    process_alive(pid) && ps_command(pid).is_some_and(|command| ps_command_matches(&command, bin))
 }
 
 /// Creates a FIFO at `path` through the external `mkfifo` tool
@@ -174,14 +171,21 @@ fn mkfifo(path: &Path) -> bool {
 /// shell reader's `wg_last_forward` epoch-second check: a line is
 /// forwarded only when at least a second has passed since the
 /// previous forward; intermediate lines are dropped/coalesced).
-#[cfg(unix)]
+/// Platform-free on purpose (only the reader thread consuming it
+/// is unix-only), so the gate is unit-tested on every host.
 #[derive(Debug, Default)]
 struct ForwardThrottle {
     last_forward: Option<Instant>,
 }
 
-#[cfg(unix)]
 impl ForwardThrottle {
+    #[cfg_attr(
+        not(any(unix, test)),
+        expect(
+            dead_code,
+            reason = "only the unix wingeom reader consumes the throttle in production; the platform-free gate is unit-tested on every host"
+        )
+    )]
     fn allow(&mut self, now: Instant) -> bool {
         if self
             .last_forward
@@ -695,7 +699,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn forward_throttle_allows_first_then_once_per_second() {
         let mut throttle = ForwardThrottle::default();
