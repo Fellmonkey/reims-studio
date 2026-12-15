@@ -11,10 +11,13 @@ pub(crate) use message::Message;
 pub(crate) use setup::{
     CatalogState, Diagnosis, Field, InstallerKind, InstallerState, KeyMod, VmCreateJob,
 };
+#[cfg(test)]
+pub(crate) use ui_state::GithubStarPhase;
 pub(crate) use ui_state::{
     BridgeUiState, DataMigrateUiState, DiagnosticsDialogData, DoctorUiState, Dropdown,
-    EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState, GpuUiState, LocaleState,
-    LogUiState, MetricsState, PendingFrontmostPaste, ThemeState, TrayState, UpdateUiState,
+    EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState, GithubStarUiState, GpuUiState,
+    LocaleState, LogUiState, MetricsState, PendingFrontmostPaste, ThemeState, TrayState,
+    UpdateUiState,
 };
 pub(crate) use vm_state::{
     AutoinstallUiState, DiskImportState, DiskImportUiState, EngineInstallState, InstallerUiState,
@@ -90,6 +93,8 @@ pub(crate) struct Studio {
     pub(crate) fullscreen_hotkey: FullscreenHotkeyState,
     /// Settings data-folder move state.
     pub(crate) data_migrate: DataMigrateUiState,
+    /// GitHub-star header button and floating popup state.
+    pub(crate) github_star: GithubStarUiState,
 }
 
 /// The single blocking overlay the launcher can show.

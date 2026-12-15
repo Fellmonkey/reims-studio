@@ -5,6 +5,7 @@ use reims_core::prelude::VmConfig;
 use reims_engine_mgr::Tool;
 
 use super::form::announce_applies_next_start;
+use super::maybe_show_github_star_popup;
 use super::shell::rerun_setup;
 use super::snapshots::{
     list_snapshots_task, on_compact_disk, on_discard_suspend, on_mark_guest_expanded,
@@ -818,6 +819,12 @@ fn vm_started_effects(studio: &mut Studio, config: &VmConfig, message: &str) -> 
     studio.vm.launch_error = None;
     studio.status = Notice::success(String::from(message));
     studio.push_log(String::from(message));
+    // A successful VM start is the star popup's positive milestone:
+    // record it for this session and let the eligibility predicate
+    // decide (starred / cooldown still suppress it). This only reads
+    // and stamps star state; the start flow below is untouched.
+    studio.github_star.milestone_seen = true;
+    maybe_show_github_star_popup(studio);
     let bridge = start_bridge(studio);
     Task::batch([bridge, vm_tuning_task(studio)])
 }

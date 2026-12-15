@@ -370,6 +370,8 @@ fn every_message() -> Vec<Message> {
         Message::InstallUpdate,
         Message::CancelUpdateDownload,
         Message::DismissUpdate,
+        Message::StarOnGithub,
+        Message::DismissGithubStarPopup,
         Message::ToggleUpdateCard,
         Message::SetAutoUpdate(true),
         Message::TrayOpen,
@@ -453,6 +455,8 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::InstallUpdate
         | Message::CancelUpdateDownload
         | Message::DismissUpdate
+        | Message::StarOnGithub
+        | Message::DismissGithubStarPopup
         | Message::ToggleUpdateCard
         | Message::SetAutoUpdate(_)
         | Message::TrayOpen

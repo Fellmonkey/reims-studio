@@ -87,10 +87,21 @@ const NAV: [NavItem; 5] = [
 /// `LocaleState::start_align`; text shaping handles the script itself.
 pub(crate) fn frame<'a>(studio: &'a Studio, theme: &Theme, content: Ui<'a>) -> Ui<'a> {
     let rtl = studio.locale.rtl();
+    // The GitHub star sits at the header's end side on every page while
+    // unstarred: the one always-visible home for the persistent
+    // affordance. The fill space pushes it there; reversing for RTL
+    // mirrors it to the left. Once starred the button is gone entirely.
     let mut header_items: Vec<Ui<'a>> = vec![
         text("Reims Studio").size(20.0)._boxed(),
         theme::muted(theme, studio.stage.title(&studio.locale.translator)),
+        Space::new()
+            .width(Length::Fill)
+            .height(Length::Shrink)
+            ._boxed(),
     ];
+    if let Some(star) = crate::ui::github_star::persistent_button(studio) {
+        header_items.push(star);
+    }
     if rtl {
         header_items.reverse();
     }
@@ -110,6 +121,7 @@ pub(crate) fn frame<'a>(studio: &'a Studio, theme: &Theme, content: Ui<'a>) -> U
             row(header_items)
                 .spacing(tokens::GAP_MD)
                 .align_y(iced::Alignment::Center)
+                .width(Length::Fill)
         )
         .width(Length::Fill)
         .align_x(if rtl {

@@ -1135,6 +1135,10 @@ pub(crate) fn boot_from(
             done_dst: None,
             error: None,
         },
+        github_star: crate::state::GithubStarUiState::new(
+            prefs.github_starred,
+            prefs.star_popup_dismissed_unix,
+        ),
     };
     // A newer subscribed build already in the boot cache is offered on
     // the first frame; the background refresh re-evaluates when it lands.
@@ -1231,8 +1235,12 @@ pub(crate) fn subscription(studio: &Studio) -> Subscription<Message> {
     let mut subscriptions = vec![tick, window_events, closes];
     // ~60 fps: the toast's canvas spinner follows these full redraws, so the
     // stream only exists while a toast actually animates — or while the
-    // update card's progress ring is downloading.
-    if animation_frames_needed(&studio.toasts) || studio.update.state.is_downloading() {
+    // update card's progress ring is downloading, or while the GitHub-star
+    // popup is entering/exiting.
+    if animation_frames_needed(&studio.toasts)
+        || studio.update.state.is_downloading()
+        || studio.github_star.needs_animation()
+    {
         subscriptions
             .push(iced::time::every(constants::ANIMATION_TICK).map(|_| Message::AnimationTick));
     }

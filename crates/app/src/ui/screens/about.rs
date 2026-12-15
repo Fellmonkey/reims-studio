@@ -5,10 +5,11 @@
 //! running. Links to the repository and releases sit next to it.
 
 use iced::advanced::Widget as _;
-use iced::widget::{column, row};
+use iced::widget::{column, container, row};
 use iced::{Length, Theme};
 
 use crate::ui::element::Ui;
+use crate::ui::github_star;
 use crate::ui::theme as t;
 use crate::ui::theme::Tone;
 use crate::ui::{tokens, widgets};
@@ -53,6 +54,24 @@ const HIGHLIGHTS: [(&str, &str); 5] = [
     ("about-hl-diagnostics", "about-hl-diagnostics-desc"),
     ("about-hl-portable", "about-hl-portable-desc"),
 ];
+
+/// The star row of the project card: the action while unstarred, the
+/// done indicator once starred. The shell header drops its star button
+/// after starring, so this page is where the state stays visible.
+fn star_affordance<'a>(studio: &Studio) -> Ui<'a> {
+    let affordance = github_star::StarAffordance::for_state(studio.github_star.starred);
+    let label = studio.locale.tr(affordance.label_key());
+    let inner: Ui<'a> = match affordance {
+        github_star::StarAffordance::Action => {
+            t::primary_icon(label, "star", Some(Message::StarOnGithub))
+        }
+        github_star::StarAffordance::Done => t::badge(label, Tone::Info),
+    };
+    container(inner)
+        .width(Length::Fill)
+        .align_x(t::align_for(studio.locale.rtl()))
+        ._boxed()
+}
 
 /// Renders the about page.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
@@ -282,6 +301,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     ]
                     .spacing(tokens::GAP_SM)
                     .wrap(),
+                    star_affordance(studio),
                 ]
                 .spacing(tokens::GAP_SM)
                 ._boxed(),
@@ -337,6 +357,18 @@ mod tests {
     fn repository_links_are_https() {
         assert!(REPOSITORY.starts_with("https://"));
         assert!(!REPOSITORY.ends_with('/'));
+    }
+
+    #[test]
+    fn star_row_builds_in_both_states() {
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        let theme = iced::Theme::Dark;
+        // Unstarred: the action button. Starred: the done badge. Both
+        // branches must build; the state decision itself is asserted in
+        // github_star's tests.
+        let _ = super::view(&studio, &theme);
+        studio.github_star.starred = true;
+        let _ = super::view(&studio, &theme);
     }
 
     #[test]

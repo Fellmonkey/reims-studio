@@ -688,6 +688,13 @@ pub(crate) enum Message {
     CancelUpdateDownload,
     /// Hide the update card until a newer version is found.
     DismissUpdate,
+    /// Star the project on GitHub: open the repository in the browser
+    /// and record the starred state (the header star and the floating
+    /// popup's star button both send this; opening counts as acting).
+    StarOnGithub,
+    /// Dismiss the floating GitHub-star popup ("Later" / close cross):
+    /// starts its exit and refreshes the persisted cooldown stamp.
+    DismissGithubStarPopup,
     /// Expand or collapse the floating update card.
     ToggleUpdateCard,
     /// Enable or disable the periodic update check.

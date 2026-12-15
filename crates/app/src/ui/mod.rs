@@ -4,6 +4,7 @@ mod appearance;
 pub mod doctor;
 pub mod element;
 pub mod format;
+pub mod github_star;
 pub mod help;
 mod prefs;
 pub mod screens;
@@ -60,6 +61,7 @@ pub fn view(studio: &Studio) -> Ui<'_> {
         Some(Modal::DiagnosticsExport) => screens::diagnostics_dialog::view(page, studio, theme),
     };
     let modal = update_card_overlay(modal, studio, theme);
+    let modal = github_star::overlay(modal, studio, theme);
     toast::toaster(
         modal,
         &studio.toasts,

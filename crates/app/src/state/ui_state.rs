@@ -741,3 +741,130 @@ pub(crate) struct DataMigrateUiState {
     /// The last failed/cancelled migration's message, when any.
     pub(crate) error: Option<String>,
 }
+
+/// Entrance duration of the GitHub-star popup (occasional, rare tier:
+/// a short ease-out slide, well under the 300 ms UI ceiling).
+pub(crate) const STAR_POPUP_ENTER: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Exit duration of the star popup: shorter than the entrance, along
+/// the same path it entered (downward).
+pub(crate) const STAR_POPUP_EXIT: std::time::Duration = std::time::Duration::from_millis(180);
+
+/// Presence phase of the GitHub-star popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum GithubStarPhase {
+    /// Not on screen.
+    #[default]
+    Hidden,
+    /// Sliding in; `progress` runs 0→1.
+    Entering,
+    /// Fully shown, waiting for the user.
+    Visible,
+    /// Sliding out; `progress` runs 1→0.
+    Exiting,
+}
+
+/// GitHub-star affordance state: the persisted starred flag and popup
+/// cooldown stamp (mirrors of `ui_settings.toml`) plus the session-only
+/// popup presence machine. The persistent header button reads
+/// `starred`; the floating popup reads the phase.
+pub(crate) struct GithubStarUiState {
+    /// Whether the user already starred the project (persisted).
+    pub(crate) starred: bool,
+    /// Unix time the popup last showed, refreshed on dismiss
+    /// (persisted); `0` means never shown.
+    pub(crate) popup_dismissed_unix: u64,
+    /// A VM started successfully at least once this session — the
+    /// popup's positive-milestone trigger.
+    pub(crate) milestone_seen: bool,
+    /// Current popup presence phase.
+    pub(crate) phase: GithubStarPhase,
+    /// Presence amount, 0 (hidden) at 1 (shown); eased only at render.
+    pub(crate) progress: f32,
+    /// Baseline instant of the last animation advance, so each
+    /// animation tick moves progress by its real elapsed time.
+    pub(crate) last_tick: Option<std::time::Instant>,
+}
+
+impl GithubStarUiState {
+    /// Fresh session state from the persisted prefs values.
+    pub(crate) fn new(starred: bool, popup_dismissed_unix: u64) -> Self {
+        Self {
+            starred,
+            popup_dismissed_unix,
+            milestone_seen: false,
+            phase: GithubStarPhase::Hidden,
+            progress: 0.0,
+            last_tick: None,
+        }
+    }
+
+    /// Whether the popup is on screen in any phase.
+    pub(crate) fn is_showing(&self) -> bool {
+        self.phase != GithubStarPhase::Hidden
+    }
+
+    /// Whether the popup is moving right now, and therefore wants the
+    /// gated ~60 fps animation ticks (never while merely visible).
+    pub(crate) fn needs_animation(&self) -> bool {
+        matches!(
+            self.phase,
+            GithubStarPhase::Entering | GithubStarPhase::Exiting
+        )
+    }
+
+    /// Starts the entrance from hidden. A show request while the popup
+    /// is already up (or leaving) is ignored, so the show time that
+    /// arms the cooldown is stamped exactly once per appearance.
+    pub(crate) fn begin_show(&mut self, now: std::time::Instant) {
+        if self.phase == GithubStarPhase::Hidden {
+            self.phase = GithubStarPhase::Entering;
+            self.progress = 0.0;
+            self.last_tick = Some(now);
+        }
+    }
+
+    /// Starts the exit from the current progress, so dismissing
+    /// mid-entrance retargets from where the card is instead of
+    /// restarting the motion (a transition, not a keyframe).
+    pub(crate) fn begin_exit(&mut self, now: std::time::Instant) {
+        if matches!(
+            self.phase,
+            GithubStarPhase::Entering | GithubStarPhase::Visible
+        ) {
+            self.phase = GithubStarPhase::Exiting;
+            self.last_tick = Some(now);
+        }
+    }
+
+    /// Advances the entrance/exit by the time since the last advance.
+    /// Called from the animation tick only while
+    /// [`Self::needs_animation`]; settles into `Visible`/`Hidden`.
+    pub(crate) fn advance(&mut self, now: std::time::Instant) {
+        let Some(last) = self.last_tick else {
+            self.last_tick = Some(now);
+            return;
+        };
+        let elapsed = now.duration_since(last).as_secs_f32();
+        self.last_tick = Some(now);
+        match self.phase {
+            GithubStarPhase::Entering => {
+                self.progress += elapsed / STAR_POPUP_ENTER.as_secs_f32();
+                if self.progress >= 1.0 {
+                    self.progress = 1.0;
+                    self.phase = GithubStarPhase::Visible;
+                    self.last_tick = None;
+                }
+            }
+            GithubStarPhase::Exiting => {
+                self.progress -= elapsed / STAR_POPUP_EXIT.as_secs_f32();
+                if self.progress <= 0.0 {
+                    self.progress = 0.0;
+                    self.phase = GithubStarPhase::Hidden;
+                    self.last_tick = None;
+                }
+            }
+            GithubStarPhase::Hidden | GithubStarPhase::Visible => {}
+        }
+    }
+}

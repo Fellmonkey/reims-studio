@@ -60,6 +60,16 @@ pub struct UiPrefs {
     /// this list to tell genuinely new warnings from the ones already
     /// known; `Some(vec![])` means the last completed run was clean.
     pub doctor_finding_ids: Option<Vec<String>>,
+    /// Whether the user already starred the project on GitHub (clicked
+    /// through from the persistent header star or the popup). Once true
+    /// the popup never shows again. Defaults to `false` when the
+    /// persisted file predates the setting.
+    pub github_starred: bool,
+    /// Unix time the star popup last showed (refreshed on dismiss), or
+    /// `0` when it never showed. The popup's 7-day cooldown runs from
+    /// this stamp. Defaults to `0` when the persisted file predates
+    /// the setting.
+    pub star_popup_dismissed_unix: u64,
 }
 
 /// Smallest persisted log pane height.
@@ -97,6 +107,8 @@ impl Default for UiPrefs {
             fullscreen_hotkey_enabled: false,
             fullscreen_hotkey: String::from(reims_platform::DEFAULT_FULLSCREEN_HOTKEY),
             doctor_finding_ids: None,
+            github_starred: false,
+            star_popup_dismissed_unix: 0,
         }
     }
 }
@@ -122,6 +134,8 @@ struct UiPreferences {
     /// Absent (pre-setting files, or no completed Doctor run yet)
     /// reads as `None` — the next completed run is a first run.
     doctor_finding_ids: Option<Vec<String>>,
+    github_starred: Option<bool>,
+    star_popup_dismissed_unix: Option<u64>,
 }
 
 /// Engine channels in subscription order: the canonical order the
@@ -193,6 +207,8 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         fullscreen_hotkey_enabled: None,
         fullscreen_hotkey: None,
         doctor_finding_ids: None,
+        github_starred: None,
+        star_popup_dismissed_unix: None,
     });
     let (mode, follow_system) = match stored.theme.as_deref() {
         Some("light") => (Mode::Light, false),
@@ -276,6 +292,8 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         // update reports counts only, never "new". Present-but-empty
         // is a real previous clean run and stays `Some(vec![])`.
         doctor_finding_ids: stored.doctor_finding_ids,
+        github_starred: stored.github_starred.unwrap_or(false),
+        star_popup_dismissed_unix: stored.star_popup_dismissed_unix.unwrap_or(0),
     }
 }
 
@@ -327,10 +345,26 @@ pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), Stri
         }
         None => String::new(),
     };
+    // Same rule as the Doctor line: the defaults (`false` / `0`) store
+    // no key, so a file written before the star setting existed keeps
+    // its exact shape until the user acts on the star affordance.
+    let github_star_line = if prefs.github_starred {
+        String::from("github_starred = true\n")
+    } else {
+        String::new()
+    };
+    let star_popup_line = if prefs.star_popup_dismissed_unix > 0 {
+        format!(
+            "star_popup_dismissed_unix = {}\n",
+            prefs.star_popup_dismissed_unix
+        )
+    } else {
+        String::new()
+    };
     crate::fsutil::write_atomic(
         &root.join("ui_settings.toml"),
         format!(
-            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_hide = {}\nautostart_app = {}\nautostart_vm = {}\nengine_update_channels = \"{}\"\n{language_line}{log_height_line}fullscreen_hotkey_enabled = {}\nfullscreen_hotkey = \"{chord_escaped}\"\n{doctor_ids_line}",
+            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_hide = {}\nautostart_app = {}\nautostart_vm = {}\nengine_update_channels = \"{}\"\n{language_line}{log_height_line}fullscreen_hotkey_enabled = {}\nfullscreen_hotkey = \"{chord_escaped}\"\n{doctor_ids_line}{github_star_line}{star_popup_line}",
             prefs.base.name(),
             prefs.radius.to_string().to_lowercase(),
             prefs.autoupdate,
@@ -707,6 +741,44 @@ mod tests {
         save_ui_prefs(directory.path(), &never).expect("save prefs");
         let raw = std::fs::read_to_string(&settings).expect("read prefs");
         assert!(!raw.contains("doctor_finding_ids"), "{raw}");
+        assert_eq!(load_ui_prefs(directory.path()), never);
+    }
+
+    #[test]
+    fn github_star_defaults_off_and_round_trips_when_set() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let settings = directory.path().join("ui_settings.toml");
+        // Absent from a pre-existing file: not starred, never shown.
+        std::fs::write(&settings, "theme = \"dark\"\n").expect("write fixture");
+        let loaded = load_ui_prefs(directory.path());
+        assert!(!loaded.github_starred);
+        assert_eq!(loaded.star_popup_dismissed_unix, 0);
+
+        let starred = UiPrefs {
+            follow_system: false,
+            github_starred: true,
+            star_popup_dismissed_unix: 1_700_000_100,
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &starred).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(raw.contains("github_starred = true"), "{raw}");
+        assert!(
+            raw.contains("star_popup_dismissed_unix = 1700000100"),
+            "{raw}"
+        );
+        assert_eq!(load_ui_prefs(directory.path()), starred);
+
+        // Back to the defaults the keys disappear again, keeping the
+        // pre-setting file shape byte for byte.
+        let never = UiPrefs {
+            follow_system: false,
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &never).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(!raw.contains("github_starred"), "{raw}");
+        assert!(!raw.contains("star_popup_dismissed_unix"), "{raw}");
         assert_eq!(load_ui_prefs(directory.path()), never);
     }
 }

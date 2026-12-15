@@ -89,6 +89,40 @@ pub(crate) fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
         fullscreen_hotkey_enabled: studio.fullscreen_hotkey.enabled,
         fullscreen_hotkey: studio.fullscreen_hotkey.saved_chord.clone(),
         doctor_finding_ids: studio.doctor.previous_finding_ids.clone(),
+        github_starred: studio.github_star.starred,
+        star_popup_dismissed_unix: studio.github_star.popup_dismissed_unix,
+    }
+}
+
+/// Persists the GitHub-star prefs (starred flag and popup cooldown
+/// stamp) through the shared prefs builder. A save failure is logged,
+/// never fatal: the in-memory state already applied.
+pub(crate) fn persist_github_star_prefs(studio: &mut Studio) {
+    let prefs = current_ui_prefs(studio);
+    if let Err(error) = crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
+        studio.push_log(
+            studio
+                .locale
+                .tr_error("appearance-not-saved", error.to_string()),
+        );
+    }
+}
+
+/// Shows the floating GitHub-star popup when the pure eligibility
+/// predicate allows it (not starred, milestone seen this session,
+/// cooldown expired). The show stamps the persisted cooldown at once,
+/// so closing the app mid-popup still counts as shown.
+pub(crate) fn maybe_show_github_star_popup(studio: &mut Studio) {
+    let now_unix = crate::ui::github_star::now_unix();
+    if crate::ui::github_star::star_popup_eligible(
+        studio.github_star.starred,
+        studio.github_star.popup_dismissed_unix,
+        now_unix,
+        studio.github_star.milestone_seen,
+    ) {
+        studio.github_star.popup_dismissed_unix = now_unix;
+        studio.github_star.begin_show(std::time::Instant::now());
+        persist_github_star_prefs(studio);
     }
 }
 
@@ -156,6 +190,8 @@ fn domain(message: &Message) -> Domain {
         | Message::InstallUpdate
         | Message::CancelUpdateDownload
         | Message::DismissUpdate
+        | Message::StarOnGithub
+        | Message::DismissGithubStarPopup
         | Message::ToggleUpdateCard
         | Message::SetAutoUpdate(_)
         | Message::TrayOpen

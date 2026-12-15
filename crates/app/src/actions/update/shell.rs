@@ -10,7 +10,7 @@ use super::autoupdate::{
 };
 use super::list_snapshots_task;
 use super::tick::{on_guest_window_discovered, on_tick};
-use super::{apply_ui_prefs, current_ui_prefs};
+use super::{apply_ui_prefs, current_ui_prefs, persist_github_star_prefs};
 use crate::state::Job;
 use crate::ui::theme::Notice;
 use crate::ui::toast::Kind as ToastKind;
@@ -27,7 +27,13 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::GuestWindowDiscovered(generation, pid, window) => {
             on_guest_window_discovered(studio, generation, pid, window)
         }
-        Message::AnimationTick => Task::none(),
+        Message::AnimationTick => {
+            // The gated ~60 fps stream exists while a spinner, the
+            // update ring or the star popup animates (see `boot`); the
+            // popup's presence machine is the only state it advances.
+            studio.github_star.advance(std::time::Instant::now());
+            Task::none()
+        }
         Message::DismissToast(id) => {
             studio.toasts.dismiss(id);
             Task::none()
@@ -433,6 +439,14 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::DismissUpdate => on_dismiss_update(studio),
+        Message::StarOnGithub => on_star_on_github(studio),
+        Message::DismissGithubStarPopup => {
+            let now = std::time::Instant::now();
+            studio.github_star.popup_dismissed_unix = crate::ui::github_star::now_unix();
+            studio.github_star.begin_exit(now);
+            persist_github_star_prefs(studio);
+            Task::none()
+        }
         Message::ToggleUpdateCard => {
             studio.update.card_open = !studio.update.card_open;
             Task::none()
@@ -713,6 +727,29 @@ fn persist_log_height(studio: &mut Studio) {
                 .tr_error("appearance-not-saved", error.to_string()),
         );
     }
+}
+
+/// Stars the project: records the starred state and persists it (the
+/// click itself is the action, so the state stands even if the browser
+/// fails to open), starts the popup's exit when it is showing, then
+/// opens the repository through the one sanctioned opener.
+fn on_star_on_github(studio: &mut Studio) -> Task<Message> {
+    studio.github_star.starred = true;
+    studio.github_star.begin_exit(std::time::Instant::now());
+    persist_github_star_prefs(studio);
+    let url = crate::ui::github_star::GITHUB_REPOSITORY_URL;
+    match open_url(url) {
+        Ok(()) => {
+            studio.status = Notice::success(studio.locale.tr_args(
+                "act-opened-doc",
+                &crate::i18n::make_args([("url", crate::i18n::str_arg(url))]),
+            ));
+        }
+        Err(error) => {
+            studio.status = Notice::error(studio.locale.tr_error("act-browser-failed", error));
+        }
+    }
+    Task::none()
 }
 
 /// Drops the setup-done flag and reopens the setup wizard at Welcome: the
