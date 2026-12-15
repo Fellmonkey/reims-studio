@@ -130,50 +130,70 @@ fn ranked(mut result: Probe) -> Probe {
 }
 
 /// Runs `reims-ctl __vulkan-probe` once per ICD manifest.
+///
+/// The per-manifest spawns run concurrently (each pays full loader
+/// initialisation, and the manifests are independent — the env pins
+/// this manifest alone); absorption below stays in manifest order, so
+/// the outcome is identical to the former serial loop.
 pub fn probe(ctl: Option<&Path>) -> Probe {
     let Some(ctl) = ctl.filter(|path| path.is_file()) else {
         return Probe::default();
     };
+    let manifests = icd_files();
+    let per_manifest: Vec<Vec<RawGpu>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = manifests
+            .iter()
+            .map(|manifest| {
+                scope.spawn(move || {
+                    // Bounded like every other host probe (the shared probe
+                    // budget): a wedged loader in the child cannot stall the
+                    // Doctor worker. The env sets pin this manifest alone; the
+                    // device-id filter is removed so no inherited loader filter
+                    // can hide a device from the probe.
+                    let sets: Vec<(OsString, OsString)> = vec![
+                        (
+                            OsString::from("VK_DRIVER_FILES"),
+                            manifest.as_os_str().to_os_string(),
+                        ),
+                        (
+                            OsString::from("VK_ICD_FILENAMES"),
+                            manifest.as_os_str().to_os_string(),
+                        ),
+                        (
+                            OsString::from("VK_LOADER_LAYERS_DISABLE"),
+                            OsString::from("~all~"),
+                        ),
+                    ];
+                    let removes = [OsString::from("VK_LOADER_DEVICE_ID_FILTER")];
+                    let Some(output) = reims_platform::run_bounded_output_env(
+                        ctl,
+                        &["__vulkan-probe"],
+                        &sets,
+                        &removes,
+                        crate::output::PROBE_TIMEOUT,
+                    ) else {
+                        return Vec::new();
+                    };
+                    if !output.status.success() {
+                        return Vec::new();
+                    }
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<RawGpu>(line).ok())
+                        .collect()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
     let mut result = Probe::default();
     let mut seen = std::collections::BTreeSet::new();
-    for manifest in icd_files() {
-        // Bounded like every other host probe (the shared probe
-        // budget): a wedged loader in the child cannot stall the
-        // Doctor worker. The env sets pin this manifest alone; the
-        // device-id filter is removed so no inherited loader filter
-        // can hide a device from the probe.
-        let sets: Vec<(OsString, OsString)> = vec![
-            (
-                OsString::from("VK_DRIVER_FILES"),
-                manifest.as_os_str().to_os_string(),
-            ),
-            (
-                OsString::from("VK_ICD_FILENAMES"),
-                manifest.as_os_str().to_os_string(),
-            ),
-            (
-                OsString::from("VK_LOADER_LAYERS_DISABLE"),
-                OsString::from("~all~"),
-            ),
-        ];
-        let removes = [OsString::from("VK_LOADER_DEVICE_ID_FILTER")];
-        let Some(output) = reims_platform::run_bounded_output_env(
-            ctl,
-            &["__vulkan-probe"],
-            &sets,
-            &removes,
-            crate::output::PROBE_TIMEOUT,
-        ) else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let Ok(raw) = serde_json::from_str::<RawGpu>(line) else {
-                continue;
-            };
-            absorb(&mut result, &mut seen, &manifest, raw);
+    for (manifest, gpus) in manifests.iter().zip(per_manifest) {
+        for raw in gpus {
+            absorb(&mut result, &mut seen, manifest, raw);
         }
     }
     ranked(result)

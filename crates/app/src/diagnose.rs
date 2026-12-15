@@ -380,15 +380,47 @@ pub(crate) fn diagnose_with_dns(
     dns_ctx: DnsDoctorContext,
 ) -> Diagnosis {
     let os = HostOs::current();
-    let engine = cli::check(root, cli::Mode::Check);
-    let tools = engine.as_ref().ok().map(|value| value.engine_id.clone());
-    let ctl = tools.as_ref().map(|id| tool(root, id, Tool::ReimsCtl));
-    let gpu = gpu_probe::probe(ctl.as_deref());
-    let facts = host_facts::collect(root);
-    // On Windows this probes WHPX through PowerShell: do it once here, not
-    // on every rendered frame. Calling it from `view()` froze the app.
     let planned_memory = ram.trim().parse::<u64>().ok();
-    let fixes = host_setup::fixes(os, planned_memory.unwrap_or(DEFAULT_RAM_MIB));
+    let fixes_memory = planned_memory.unwrap_or(DEFAULT_RAM_MIB);
+    // The expensive probe groups are independent and process-bound
+    // (PowerShell batches, per-ICD `reims-ctl` spawns, `Get-Disk`):
+    // run them on scoped threads and assemble the findings in exactly
+    // the historical order below. A panicked probe thread degrades to
+    // the same neutral result its own failure paths produce (the
+    // facts thread recomputes inline, the rest fall back to empty).
+    let (engine, gpu, engine_versions, facts, fixes, raw_disks) = std::thread::scope(|scope| {
+        let facts_thread = scope.spawn(|| host_facts::collect(root));
+        let fixes_thread = scope.spawn(move || host_setup::fixes(os, fixes_memory));
+        let raw_thread = scope.spawn(move || reims_platform::list_raw_disks(root));
+        let engine_thread = scope.spawn(move || {
+            let engine = cli::check(root, cli::Mode::Check);
+            let tools = engine.as_ref().ok().map(|value| value.engine_id.clone());
+            let ctl = tools.as_ref().map(|id| tool(root, id, Tool::ReimsCtl));
+            let gpu = gpu_probe::probe(ctl.as_deref());
+            let versions = tools.as_ref().map(|id| {
+                (
+                    tool_version(&tool(root, id, Tool::Qemu)),
+                    tool_version(&tool(root, id, Tool::ReimsUtil)),
+                    CtlClient::at(root, id.clone()).stream_supported(),
+                )
+            });
+            (engine, gpu, versions)
+        });
+        let facts = facts_thread
+            .join()
+            .unwrap_or_else(|_| host_facts::collect(root));
+        let fixes = fixes_thread.join().unwrap_or_default();
+        let raw_disks = raw_thread.join().unwrap_or_else(|_| Ok(Vec::new()));
+        let (engine, gpu, engine_versions) = engine_thread.join().unwrap_or_else(|_| {
+            (
+                Err(String::from("engine check thread panicked")),
+                gpu_probe::Probe::default(),
+                None,
+            )
+        });
+        (engine, gpu, engine_versions, facts, fixes, raw_disks)
+    });
+    let tools = engine.as_ref().ok().map(|value| value.engine_id.clone());
     let auto_gpu = gpu.best();
     let available_memory_mib = available_memory_mib();
     let mut input = preflight_input(
@@ -468,7 +500,9 @@ pub(crate) fn diagnose_with_dns(
         },
     });
     if let Some(engine_id) = &tools {
-        if let Some(version) = tool_version(&tool(root, engine_id, Tool::Qemu)) {
+        let (qemu_version, util_version, _stream_supported) =
+            engine_versions.clone().unwrap_or((None, None, false));
+        if let Some(version) = &qemu_version {
             report.findings.push(Finding {
                 code: "qemu",
                 level: Level::Ok,
@@ -478,7 +512,7 @@ pub(crate) fn diagnose_with_dns(
             });
         }
         let util = tool(root, engine_id, Tool::ReimsUtil);
-        let util_version = tool_version(&util);
+        let util_version = util_version.clone();
         report.findings.push(Finding {
             code: "reims-util",
             level: if util.is_file() {
@@ -543,11 +577,9 @@ pub(crate) fn diagnose_with_dns(
         // above — it rides outside `PreflightInput`, which is built from
         // host facts alone.
         report.findings.push(stream_finding(
-            CtlClient::at(root, engine_id.clone()).stream_supported(),
+            engine_versions.as_ref().is_some_and(|versions| versions.2),
         ));
-        report
-            .findings
-            .push(raw_disks_finding(&reims_platform::list_raw_disks(root)));
+        report.findings.push(raw_disks_finding(&raw_disks));
     }
     if planned_memory.is_none() {
         report.findings.push(Finding {

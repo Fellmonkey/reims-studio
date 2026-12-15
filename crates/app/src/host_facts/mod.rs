@@ -285,13 +285,24 @@ pub fn collect(root: &Path) -> Facts {
     let os = HostOs::current();
     let linux = os == HostOs::Linux;
     let windows = os == HostOs::Windows;
-    let win = if windows { windows_facts(root) } else { None };
-    // Primary: load the system Vulkan loader ourselves. This is what
-    // reims-ctl does; it needs no CLI tool and works when vulkaninfo is absent.
-    let direct = direct_vulkan_probe();
-    // Secondary: vulkaninfo, when the SDK happens to be installed, gives
-    // device names and the loader version.
-    let vulkan = vulkan_probe();
+    // The Windows facts batch (one PowerShell process), the direct
+    // ash enumeration and the vulkaninfo spawn are independent and
+    // process/driver-bound: run them concurrently instead of paying
+    // each one's latency in series (the Doctor wall clock).
+    let (win, direct, vulkan) = std::thread::scope(|scope| {
+        let win_thread = scope.spawn(move || if windows { windows_facts(root) } else { None });
+        // Primary: load the system Vulkan loader ourselves. This is what
+        // reims-ctl does; it needs no CLI tool and works when vulkaninfo is absent.
+        let direct_thread = scope.spawn(direct_vulkan_probe);
+        // Secondary: vulkaninfo, when the SDK happens to be installed, gives
+        // device names and the loader version.
+        let vulkan_thread = scope.spawn(vulkan_probe);
+        (
+            win_thread.join().unwrap_or(None),
+            direct_thread.join().unwrap_or_default(),
+            vulkan_thread.join().unwrap_or_default(),
+        )
+    });
     let sound = sound_probe(win.as_ref(), windows);
     let kvm = openable("/dev/kvm");
     let udmabuf = openable("/dev/udmabuf");

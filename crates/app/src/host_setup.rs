@@ -99,43 +99,64 @@ const KVM_IGNORE_MSRS_MODPROBE: &str = "options kvm ignore_msrs=Y";
 /// Host fixes for this OS, in the order the upstream scripts handle them.
 pub fn fixes(os: HostOs, memory_mib: u64) -> Vec<HostFix> {
     match os {
-        HostOs::Windows => vec![whpx_fix(), hyperv_hypervisor_fix()],
+        HostOs::Windows => {
+            let (hypervisor_platform, hyperv_hypervisor) = windows_feature_states();
+            vec![
+                whpx_fix(hypervisor_platform == Some(1)),
+                hyperv_hypervisor_fix(hyperv_hypervisor == Some(1)),
+            ]
+        }
         HostOs::Linux => linux_fixes(memory_mib),
         #[allow(unreachable_patterns, reason = "future host operating systems")]
         _ => Vec::new(),
     }
 }
 
-/// The PowerShell probe reading one Windows optional feature's
-/// `InstallState` (`1` = enabled). `feature` is an internal constant,
-/// never user input.
-fn windows_feature_probe_command(feature: &str) -> String {
-    format!("(Get-CimInstance Win32_OptionalFeature -Filter \"Name='{feature}'\").InstallState")
+/// The PowerShell probe reading both Windows optional features'
+/// `InstallState` (`1` = enabled) in one process: one cold
+/// PowerShell start serves the whole fixes list instead of one
+/// start per feature. Feature names are internal constants, never
+/// user input.
+fn windows_feature_probe_command() -> String {
+    String::from(
+        "(Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform' OR Name='Microsoft-Hyper-V-Hypervisor'\") | ForEach-Object { \"$($_.Name)=$($_.InstallState)\" }",
+    )
 }
 
-fn windows_feature_state(feature: &str) -> Option<u32> {
+/// `(HypervisorPlatform, Microsoft-Hyper-V-Hypervisor)` install
+/// states from one bounded PowerShell probe.
+fn windows_feature_states() -> (Option<u32>, Option<u32>) {
     // Bounded like every other host probe: a wedged PowerShell must
     // not stall the Doctor worker forever. `run_bounded_output` also
     // carries the no-console-window flag on Windows, so no separate
     // `no_console_window` step is needed. 15 s covers a cold
     // PowerShell start plus the CIM query with room to spare.
-    let output = reims_platform::run_bounded_output(
+    let Some(output) = reims_platform::run_bounded_output(
         "powershell.exe",
-        &[
-            "-NoProfile",
-            "-Command",
-            &windows_feature_probe_command(feature),
-        ],
+        &["-NoProfile", "-Command", &windows_feature_probe_command()],
         Duration::from_secs(15),
-    )?;
+    ) else {
+        return (None, None);
+    };
     if !output.status.success() {
-        return None;
+        return (None, None);
     }
-    crate::output::stdout(&output).parse::<u32>().ok()
+    let mut states = (None, None);
+    for line in crate::output::stdout(&output).lines() {
+        let Some((name, state)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let parsed = state.trim().parse::<u32>().ok();
+        match name.trim() {
+            "HypervisorPlatform" => states.0 = parsed,
+            "Microsoft-Hyper-V-Hypervisor" => states.1 = parsed,
+            _ => {}
+        }
+    }
+    states
 }
 
-fn whpx_fix() -> HostFix {
-    let done = windows_feature_state("HypervisorPlatform") == Some(1);
+fn whpx_fix(done: bool) -> HostFix {
     // Only this step is elevated; Windows asks for administrator rights and
     // the feature takes effect at the next restart.
     let inner = "try { Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart -ErrorAction Stop | Out-Null; exit 0 } catch { exit 1 }";
@@ -173,8 +194,7 @@ fn hyperv_hypervisor_command() -> String {
     )
 }
 
-fn hyperv_hypervisor_fix() -> HostFix {
-    let done = windows_feature_state("Microsoft-Hyper-V-Hypervisor") == Some(1);
+fn hyperv_hypervisor_fix(done: bool) -> HostFix {
     HostFix {
         code: "hyperv_hypervisor",
         title: String::from("Microsoft Hyper-V Hypervisor"),
@@ -648,12 +668,12 @@ mod tests {
 
     #[test]
     fn windows_feature_probe_names_the_requested_feature() {
-        let probe =
-            crate::host_setup::windows_feature_probe_command("Microsoft-Hyper-V-Hypervisor");
+        let probe = crate::host_setup::windows_feature_probe_command();
         assert!(
             probe.contains("Name='Microsoft-Hyper-V-Hypervisor'"),
             "{probe}"
         );
+        assert!(probe.contains("Name='HypervisorPlatform'"), "{probe}");
         assert!(probe.contains("InstallState"), "{probe}");
     }
 

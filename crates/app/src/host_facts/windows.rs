@@ -31,30 +31,51 @@ pub(super) struct WinFacts {
     pub(super) elevated: bool,
 }
 
-/// One PowerShell process reads every Windows fact. `Get-Volume` is avoided:
-/// on hosts with slow or offline volumes it alone takes about fifteen seconds,
-/// while the CIM query used here answers in well under a second.
-fn windows_facts_script(drive: char) -> String {
+/// The fast Windows facts (filesystem, display, hypervisor presence,
+/// sound count, session flags) in one PowerShell process;
+/// `Get-Volume` is avoided: on hosts with slow or offline volumes it
+/// alone takes about fifteen seconds, while the CIM query used here
+/// answers in well under a second. Output fields, in order:
+/// filesystem, bits-per-pixel, horizontal/vertical resolution,
+/// HypervisorPresent, HvHost status, sound-device count,
+/// interactive, elevated.
+fn windows_facts_fast_script(drive: char) -> String {
     format!(
         "$f=(Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='{drive}:'\" -ErrorAction SilentlyContinue).FileSystem; \
          if(-not $f){{$f='unknown'}}; \
-         $d=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBitsPerPixel; \
-         $rw=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentHorizontalResolution; \
-         $rh=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentVerticalResolution; \
-         $cpu=(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1); \
+         $vc=(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1); \
+         $d=$vc.CurrentBitsPerPixel; \
+         $rw=$vc.CurrentHorizontalResolution; \
+         $rh=$vc.CurrentVerticalResolution; \
+         $hp=(Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).HypervisorPresent; \
+         $svc=(Get-Service HvHost -ErrorAction SilentlyContinue).Status; \
+         $sc=(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Measure-Object).Count; \
+         $i=[Environment]::UserInteractive; \
+         $e=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
+         Write-Output ($f,$d,$rw,$rh,$hp,$svc,$sc,$i,$e -join '|')"
+    )
+}
+
+/// The slow Windows facts (processor virtualization fields and the
+/// optional-feature states — each CIM query dominates the fast
+/// script's whole latency) in their own PowerShell process, run
+/// concurrently with it by [`windows_facts`]. Output fields, in
+/// order: manufacturer, VirtualizationFirmwareEnabled,
+/// VMMonitorModeExtensions, logical processors, physical cores,
+/// HypervisorPlatform InstallState,
+/// Microsoft-Hyper-V-Hypervisor InstallState.
+fn windows_facts_slow_script() -> String {
+    String::from(
+        "$cpu=(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1); \
          $m=$cpu.Manufacturer; \
          $fw=$cpu.VirtualizationFirmwareEnabled; \
          $vm=$cpu.VMMonitorModeExtensions; \
          $lc=$cpu.NumberOfLogicalProcessors; \
          $cc=$cpu.NumberOfOfCores; \
-         $hp=(Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).HypervisorPresent; \
-         $s=(Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform'\" -ErrorAction SilentlyContinue).InstallState; \
-         $hv=(Get-CimInstance Win32_OptionalFeature -Filter \"Name='Microsoft-Hyper-V-Hypervisor'\" -ErrorAction SilentlyContinue).InstallState; \
-         $svc=(Get-Service HvHost -ErrorAction SilentlyContinue).Status; \
-         $sc=(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Measure-Object).Count; \
-         $i=[Environment]::UserInteractive; \
-         $e=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
-         Write-Output ($f,$d,$rw,$rh,$m,$s,$hv,$fw,$vm,$hp,$svc,$sc,$i,$e,$lc,$cc -join '|')"
+         $of=Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform' OR Name='Microsoft-Hyper-V-Hypervisor'\" -ErrorAction SilentlyContinue; \
+         $s=($of | Where-Object Name -eq 'HypervisorPlatform').InstallState; \
+         $hv=($of | Where-Object Name -eq 'Microsoft-Hyper-V-Hypervisor').InstallState; \
+         Write-Output ($m,$fw,$vm,$lc,$cc,$s,$hv -join '|')",
     )
 }
 
@@ -65,9 +86,22 @@ pub(super) fn windows_facts(root: &Path) -> Option<WinFacts> {
         .and_then(|path| path.as_os_str().to_str().map(str::to_owned))
         .and_then(|path| path.chars().next().filter(char::is_ascii_alphabetic))
         .unwrap_or('C');
-    let script = windows_facts_script(drive);
-    let output = run("powershell.exe", &["-NoProfile", "-Command", &script])?;
-    parse_windows_facts(&output)
+    let fast_script = windows_facts_fast_script(drive);
+    let slow_script = windows_facts_slow_script();
+    // Two PowerShell processes in parallel: the slow script's CIM
+    // queries dominate the latency, so serializing them behind the
+    // fast script's startup paid both costs in series.
+    let (fast, slow) = std::thread::scope(|scope| {
+        let fast_thread =
+            scope.spawn(|| run("powershell.exe", &["-NoProfile", "-Command", &fast_script]));
+        let slow_thread =
+            scope.spawn(|| run("powershell.exe", &["-NoProfile", "-Command", &slow_script]));
+        (
+            fast_thread.join().ok().flatten(),
+            slow_thread.join().ok().flatten(),
+        )
+    });
+    parse_windows_facts(&fast?, &slow?)
 }
 
 /// Reads one WMI boolean. A missing or null property stays unknown.
@@ -101,59 +135,64 @@ fn windows_virtualization(
     }
 }
 
-/// Parses the sixteen pipe-separated fields printed by the Windows probe.
-fn parse_windows_facts(output: &str) -> Option<WinFacts> {
-    let parts: Vec<&str> = output.split('|').collect();
-    if parts.len() < 16 {
+/// Parses the two pipe-separated lines printed by the Windows probes:
+/// the fast script's nine fields (filesystem, depth, resolution,
+/// hypervisor-present, HvHost status, sound count, interactive,
+/// elevated) and the slow script's seven (manufacturer, firmware
+/// virtualization flags, processor counts, feature states).
+fn parse_windows_facts(fast_output: &str, slow_output: &str) -> Option<WinFacts> {
+    let fast: Vec<&str> = fast_output.trim().split('|').collect();
+    let slow: Vec<&str> = slow_output.trim().split('|').collect();
+    if fast.len() < 9 || slow.len() < 7 {
         return None;
     }
-    let firmware = wmi_bool(parts[7]);
-    let supported = wmi_bool(parts[8]);
-    let hypervisor_present = wmi_bool(parts[9]) == Some(true);
+    let firmware = wmi_bool(slow[1]);
+    let supported = wmi_bool(slow[2]);
+    let hypervisor_present = wmi_bool(fast[4]) == Some(true);
     let virtualization = windows_virtualization(firmware, supported, hypervisor_present);
-    let state = parts[5].trim();
+    let state = slow[5].trim();
     // The WHPX feature and firmware virtualization are separate facts. A
     // disabled feature must not be read as "VT-x is off in the firmware".
     let whpx = if state != "1" {
         WhpxState::Disabled
     } else if virtualization == Some(false) {
         WhpxState::NoHypervisor
-    } else if parts[10].trim() == "Running" {
+    } else if fast[5].trim() == "Running" {
         WhpxState::Active
     } else {
         WhpxState::PendingReboot
     };
-    let devices = parts[11].trim().parse::<usize>().unwrap_or(0);
-    let logical = parts[14].trim().parse::<usize>().unwrap_or(0);
-    let physical = parts[15].trim().parse::<usize>().unwrap_or(0);
-    let width = parts[2].trim().parse::<u32>().ok();
-    let height = parts[3].trim().parse::<u32>().ok();
+    let devices = fast[6].trim().parse::<usize>().unwrap_or(0);
+    let logical = slow[3].trim().parse::<usize>().unwrap_or(0);
+    let physical = slow[4].trim().parse::<usize>().unwrap_or(0);
+    let width = fast[2].trim().parse::<u32>().ok();
+    let height = fast[3].trim().parse::<u32>().ok();
     Some(WinFacts {
         // An empty field is a failed filesystem query, not NTFS: say
         // "unknown" like the Linux probe does (`filesystem_at` miss),
         // so Doctor never reports a supported FS it did not read.
         filesystem: {
-            let field = parts[0].trim();
+            let field = fast[0].trim();
             if field.is_empty() {
                 String::from("unknown")
             } else {
                 field.to_owned()
             }
         },
-        color_depth: parts[1].trim().parse().ok(),
+        color_depth: fast[1].trim().parse().ok(),
         screen_resolution: match (width, height) {
             (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
             _ => None,
         },
         logical_cpus: logical,
         physical_cpus: if physical == 0 { logical } else { physical },
-        cpu_vendor: if parts[4].contains("Intel") {
+        cpu_vendor: if slow[0].contains("Intel") {
             CpuVendor::Intel
         } else {
             CpuVendor::Amd
         },
         virtualization_enabled: virtualization,
-        hyperv_hypervisor_enabled: parts[6].trim() == "1",
+        hyperv_hypervisor_enabled: slow[6].trim() == "1",
         whpx,
         sound_output: Some(devices > 0),
         // The device count says nothing about recording devices, so
@@ -161,49 +200,52 @@ fn parse_windows_facts(output: &str) -> Option<WinFacts> {
         // output with unknown recording (and still warns on a proven
         // absence), instead of mirroring the output answer here.
         sound_input: None,
-        desktop_session: parts[12].trim() == "True",
-        elevated: parts[13].trim() == "True",
+        desktop_session: fast[7].trim() == "True",
+        elevated: fast[8].trim() == "True",
     })
 }
 
 #[cfg(test)]
 mod tests {
     use crate::host_facts::windows::parse_windows_facts;
-    use crate::host_facts::windows::windows_facts_script;
+    use crate::host_facts::windows::windows_facts_fast_script;
+    use crate::host_facts::windows::windows_facts_slow_script;
     use crate::host_facts::windows::windows_virtualization;
     use reims_core::prelude::CpuVendor;
     use reims_platform::WhpxState;
 
     #[test]
     fn windows_facts_script_uses_the_fast_disk_query() {
-        let script = windows_facts_script('C');
-        assert!(script.contains("Win32_LogicalDisk"), "{script}");
-        assert!(script.contains("DeviceID='C:'"), "{script}");
-        assert!(!script.contains("Get-Volume"), "{script}");
-        assert!(script.contains("VirtualizationFirmwareEnabled"), "{script}");
-        assert!(script.contains("VMMonitorModeExtensions"), "{script}");
-        assert!(script.contains("HypervisorPresent"), "{script}");
-        assert!(script.contains("NumberOfLogicalProcessors"), "{script}");
-        assert!(script.contains("NumberOfOfCores"), "{script}");
-        assert!(script.contains("CurrentHorizontalResolution"), "{script}");
+        let fast = windows_facts_fast_script('C');
+        let slow = windows_facts_slow_script();
+        assert!(fast.contains("Win32_LogicalDisk"), "{fast}");
+        assert!(fast.contains("DeviceID='C:'"), "{fast}");
+        assert!(!fast.contains("Get-Volume"), "{fast}");
+        assert!(slow.contains("VirtualizationFirmwareEnabled"), "{slow}");
+        assert!(slow.contains("VMMonitorModeExtensions"), "{slow}");
+        assert!(fast.contains("HypervisorPresent"), "{fast}");
+        assert!(slow.contains("NumberOfLogicalProcessors"), "{slow}");
+        assert!(slow.contains("NumberOfOfCores"), "{slow}");
+        assert!(fast.contains("CurrentHorizontalResolution"), "{fast}");
         assert!(
-            !script.contains("$d=32"),
-            "no invented depth fallback: {script}"
+            !fast.contains("$d=32"),
+            "no invented depth fallback: {fast}"
         );
         assert!(
-            script.contains("$f='unknown'"),
-            "a failed filesystem query reports unknown, never an invented NTFS: {script}"
+            fast.contains("$f='unknown'"),
+            "a failed filesystem query reports unknown, never an invented NTFS: {fast}"
         );
         assert!(
-            !script.contains("$f='NTFS'"),
-            "no invented filesystem fallback: {script}"
+            !fast.contains("$f='NTFS'"),
+            "no invented filesystem fallback: {fast}"
         );
-        assert!(script.contains("CurrentVerticalResolution"), "{script}");
+        assert!(fast.contains("CurrentVerticalResolution"), "{fast}");
     }
     #[test]
     fn windows_facts_parses_a_powershell_line() {
         let facts = parse_windows_facts(
-            "NTFS|32|1920|1080|GenuineIntel|1|1|True|True|False|Running|2|True|True|8|4",
+            "NTFS|32|1920|1080|False|Running|2|True|True",
+            "GenuineIntel|True|True|8|4|1|1",
         )
         .expect("fixture");
         assert_eq!(facts.filesystem, "NTFS");
@@ -223,13 +265,15 @@ mod tests {
     }
     #[test]
     fn windows_facts_rejects_a_short_line() {
-        assert!(parse_windows_facts("NTFS|32").is_none());
+        assert!(parse_windows_facts("NTFS|32", "").is_none());
+        assert!(parse_windows_facts("NTFS|32|1920|1080|False|Running|2|True|True", "x").is_none());
     }
 
     #[test]
     fn windows_facts_empty_filesystem_reads_unknown_not_ntfs() {
         let facts = parse_windows_facts(
-            "|32|1920|1080|GenuineIntel|1|1|True|True|False|Running|2|True|True|8|4",
+            "|32|1920|1080|False|Running|2|True|True",
+            "GenuineIntel|True|True|8|4|1|1",
         )
         .expect("fixture with an empty filesystem field");
         assert_eq!(facts.filesystem, "unknown");
@@ -260,7 +304,8 @@ mod tests {
     #[test]
     fn firmware_flag_false_with_hypervisor_is_not_no_hypervisor() {
         let facts = parse_windows_facts(
-            "NTFS|32|1920|1080|GenuineIntel|1|1|False|True|True|Running|2|True|True|8|4",
+            "NTFS|32|1920|1080|True|Running|2|True|True",
+            "GenuineIntel|False|True|8|4|1|1",
         )
         .expect("fixture");
         assert_eq!(facts.virtualization_enabled, Some(true));
@@ -269,33 +314,41 @@ mod tests {
     }
     #[test]
     fn windows_facts_state_matrix() {
+        // (fast line, slow line, expected) — fast fields:
+        // fs|depth|w|h|hypervisor-present|hvhost|sound|interactive|elevated;
+        // slow fields: vendor|firmware|vm-ext|logical|physical|hp-state|hv-state.
         let cases = [
             (
-                "NTFS|32|1280|720|GenuineIntel|1|1|True|True|False|Running|2|True|True|4|2",
+                "NTFS|32|1280|720|False|Running|2|True|True",
+                "GenuineIntel|True|True|4|2|1|1",
                 Some((WhpxState::Active, CpuVendor::Intel)),
             ),
             (
-                "NTFS|32|1280|720|GenuineIntel|0|1|True|True|False|Running|0|False|False|4|2",
+                "NTFS|32|1280|720|False|Running|0|False|False",
+                "GenuineIntel|True|True|4|2|0|1",
                 Some((WhpxState::Disabled, CpuVendor::Intel)),
             ),
             (
-                "NTFS|32|1280|720|AuthenticAMD|1|0|False|False|False|Running|1|True|False|4|2",
+                "NTFS|32|1280|720|False|Running|1|True|False",
+                "AuthenticAMD|False|False|4|2|1|0",
                 Some((WhpxState::NoHypervisor, CpuVendor::Amd)),
             ),
             (
-                "NTFS|32|1280|720|AuthenticAMD|1|1|True|True|False|Stopped|1|True|True|4|2",
+                "NTFS|32|1280|720|False|Stopped|1|True|True",
+                "AuthenticAMD|True|True|4|2|1|1",
                 Some((WhpxState::PendingReboot, CpuVendor::Amd)),
             ),
             (
-                "NTFS|32|1280|720|Garbage Vendor|1|1|True|True|False|Running|1|True|True|4|2",
+                "NTFS|32|1280|720|False|Running|1|True|True",
+                "Garbage Vendor|True|True|4|2|1|1",
                 Some((WhpxState::Active, CpuVendor::Amd)),
             ),
-            ("NTFS|32|GenuineIntel|1|True|Running|1", None),
-            ("garbage", None),
-            ("", None),
+            ("NTFS|32|GenuineIntel", "1|True|Running|1", None),
+            ("garbage", "", None),
+            ("", "", None),
         ];
-        for (line, expected) in cases {
-            match (parse_windows_facts(line), expected) {
+        for (line, slow, expected) in cases {
+            match (parse_windows_facts(line, slow), expected) {
                 (Some(facts), Some((whpx, vendor))) => {
                     assert_eq!(facts.whpx, whpx, "{line}");
                     assert_eq!(facts.cpu_vendor, vendor, "{line}");
@@ -305,7 +358,8 @@ mod tests {
             }
         }
         let facts = parse_windows_facts(
-            "exfat|bogus|notnum|notnum|GenuineIntel|1|0|True|True|False|Running|bogus|maybe|True|0|0\n",
+            "exfat|bogus|notnum|notnum|False|Running|bogus|maybe|True\n",
+            "GenuineIntel|True|True|0|0|1|0",
         )
         .expect("extra fields and garbage numbers still parse");
         // A malformed depth stays unknown rather than inventing 32.

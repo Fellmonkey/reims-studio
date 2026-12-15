@@ -30,6 +30,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 /// busy GUI looks absent and the caller falls back to dialing QMP
 /// directly — where it collides with the GUI's own session.
 const CONNECT_GRACE: Duration = Duration::from_secs(5);
+/// Short spin for an endpoint that does not exist at all: a just-launching
+/// instance binds within this window, so only a demonstrably busy
+/// endpoint (pipe exists, every instance taken) earns the full grace
+/// above. Without the split, every headless `--cli` invocation burned
+/// the whole grace before running in-process.
+const CONNECT_SPIN: Duration = Duration::from_millis(300);
 
 /// One command request from a `--cli` invocation to the running GUI.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -602,7 +608,7 @@ pub(crate) fn connect(endpoint: &str) -> Option<std::fs::File> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
 
-    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, GetLastError};
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
     use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
@@ -611,9 +617,14 @@ pub(crate) fn connect(endpoint: &str) -> Option<std::fs::File> {
         .chain(std::iter::once(0))
         .collect();
     // SAFETY: `name` is NUL-terminated and outlives the calls. Retry in
-    // slices until the grace deadline: a just-starting or busy instance
-    // must look "busy", not "absent".
-    let deadline = std::time::Instant::now() + CONNECT_GRACE;
+    // slices: a short spin while the pipe does not exist yet (no
+    // instance, or one still starting), the full grace once the pipe
+    // demonstrably exists but every instance is busy
+    // (ERROR_SEM_TIMEOUT) — a just-starting or busy instance must look
+    // "busy", not "absent", but an absent one must not cost the grace.
+    let spin_deadline = std::time::Instant::now() + CONNECT_SPIN;
+    let grace_deadline = std::time::Instant::now() + CONNECT_GRACE;
+    let mut busy_seen = false;
     loop {
         let waited = unsafe {
             WaitNamedPipeW(
@@ -641,10 +652,19 @@ pub(crate) fn connect(endpoint: &str) -> Option<std::fs::File> {
                 return Some(unsafe { std::fs::File::from_raw_handle(handle as _) });
             }
         }
+        // SAFETY: GetLastError has no preconditions.
+        if unsafe { GetLastError() } == windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT {
+            busy_seen = true;
+        }
+        let deadline = if busy_seen {
+            grace_deadline
+        } else {
+            spin_deadline
+        };
         if std::time::Instant::now() >= deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -652,19 +672,33 @@ pub(crate) fn connect(endpoint: &str) -> Option<std::fs::File> {
 pub(crate) fn connect(endpoint: &str) -> Option<std::os::unix::net::UnixStream> {
     use std::os::unix::net::UnixStream;
 
-    // Mirror the Windows wait: give a just-launching (or busy) instance a
-    // grace period to bind the socket before reporting "no instance".
-    let deadline = std::time::Instant::now() + CONNECT_GRACE;
+    // Mirror the Windows wait: a short spin while no socket exists
+    // (no instance, or one still starting), the full grace once a
+    // refused connection proves a socket file is there but nobody
+    // accepts yet (busy/starting instance).
+    let spin_deadline = std::time::Instant::now() + CONNECT_SPIN;
+    let grace_deadline = std::time::Instant::now() + CONNECT_GRACE;
+    let mut busy_seen = false;
     loop {
         match UnixStream::connect(endpoint) {
             Ok(stream) => {
                 let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
                 return Some(stream);
             }
-            Err(_) if std::time::Instant::now() < deadline => {
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::ConnectionRefused {
+                    busy_seen = true;
+                }
+                let deadline = if busy_seen {
+                    grace_deadline
+                } else {
+                    spin_deadline
+                };
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => return None,
         }
     }
 }
