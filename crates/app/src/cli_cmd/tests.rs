@@ -824,7 +824,7 @@ fn type_maps_characters_to_key_chords() {
     assert_eq!(commands.len(), 5);
     for command in &commands {
         assert_eq!(
-            command["arguments"]["hold-time"], 100,
+            command["arguments"]["hold-time"], 40,
             "typed keys hold like key chords so guest polling cannot drop them"
         );
     }
@@ -852,7 +852,7 @@ fn key_chord_parses_aliases_and_rejects_empty_parts() {
     let keys_of = |chord: &str, keymap: &KeymapConfig| -> Vec<String> {
         let command = key_chord_command(chord, keymap).expect("chord");
         assert_eq!(
-            command["arguments"]["hold-time"], 100,
+            command["arguments"]["hold-time"], 40,
             "key chords hold like the guest-setup typer's"
         );
         command["arguments"]["keys"]
@@ -959,7 +959,7 @@ fn key_without_chord_is_a_usage_error() {
 
 /// Regression `local/069`: a `cmd+c` chord (and a `ctrl+c` under a
 /// macOS keymap saved in `vm.toml`) reaches the fake QMP peer as
-/// exactly `send-key [meta_l, c]` with the 100 ms hold, instead of
+/// exactly `send-key [meta_l, c]` with the 40 ms hold, instead of
 /// the bare `cmd`/`ctrl` spellings QEMU rejects or sends as Ctrl.
 #[test]
 fn fake_qmp_cmd_chord_sends_meta_l_with_hold_time() {
@@ -1053,7 +1053,7 @@ fn fake_qmp_cmd_chord_sends_meta_l_with_hold_time() {
             .map(|key| key["data"].as_str().expect("qcode"))
             .collect();
         assert_eq!(keys, ["meta_l", "c"], "{request}");
-        assert_eq!(request["arguments"]["hold-time"], 100, "{request}");
+        assert_eq!(request["arguments"]["hold-time"], 40, "{request}");
     }
     let _ = std::fs::remove_file(&socket);
 }
@@ -1208,7 +1208,7 @@ fn fake_qmp_type_sends_each_character_once_on_one_connection() {
         .map(|request| {
             let frames = request["arguments"]["keys"].as_array().expect("keys");
             assert_eq!(frames.len(), 1, "{request}");
-            assert_eq!(request["arguments"]["hold-time"], 100, "{request}");
+            assert_eq!(request["arguments"]["hold-time"], 40, "{request}");
             frames[0]["data"].as_str().expect("qcode").to_owned()
         })
         .collect();
