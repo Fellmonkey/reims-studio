@@ -149,12 +149,11 @@ struct ProdFinish {
     gpu_select: String,
 }
 
-impl FinishAction for ProdFinish {
-    fn finish(&mut self) -> Result<(), String> {
-        crate::vm::apply_vm_update(&self.root, &self.vm_name, |config| {
-            config.installer_attached = false;
-            config.scan_policy = crate::constants::SCAN_POLICY;
-        })?;
+impl ProdFinish {
+    /// One ordinary VM restart through the lifecycle path (stop,
+    /// then start with re-registration judged by the usual stale
+    /// check inside `start_vm_sync`).
+    fn restart_vm(&self) -> Result<(), String> {
         crate::vm::restart_vm_sync(&crate::vm::VmRestartJob {
             start: crate::vm::VmStartJob {
                 root: self.root.clone(),
@@ -170,17 +169,51 @@ impl FinishAction for ProdFinish {
     }
 }
 
+impl FinishAction for ProdFinish {
+    fn finish(&mut self) -> Result<(), String> {
+        crate::vm::apply_vm_update(&self.root, &self.vm_name, |config| {
+            config.installer_attached = false;
+            config.scan_policy = crate::constants::SCAN_POLICY;
+        })?;
+        self.restart_vm()
+    }
+
+    fn restart(&mut self) -> Result<(), String> {
+        self.restart_vm()
+    }
+}
+
 /// Spawns the install worker for one VM on its own thread, registers its
 /// handle (replacing any previous one for the VM), and returns it.
 ///
 /// The thread owns the runner end to end; cancel/pause/status travel
 /// through the [`WorkerHandle`]. A failed spawn publishes a `failed`
 /// status instead of vanishing.
+/// Stages the Recovery install script into the bridge share dir,
+/// where the public `/reims-install` route serves it to the guest
+/// (the runner types one short curl line instead of the whole
+/// script). Best-effort: a failed write surfaces as fetch failures
+/// in the guest, never as a spawn failure here.
+fn write_install_script(root: &Path) {
+    let share = root.join("share");
+    if std::fs::create_dir_all(&share).is_err() {
+        return;
+    }
+    let mut script = super::runner::install_script();
+    script.push('\n');
+    let _ = reims_core::fsutil::write_atomic(&share.join("reims-install.sh"), script.as_bytes());
+}
+
 pub(crate) fn spawn_worker(params: WorkerParams) -> Arc<WorkerHandle> {
     let handle = Arc::new(WorkerHandle::new());
     register(&params.vm_name, Arc::clone(&handle));
     let control = handle.control_flags();
     let sink = handle.status_sink();
+    write_install_script(&params.root);
+    let limits = RunnerConfig {
+        bridge_port: crate::bridge_port_in(&params.root),
+        ..RunnerConfig::default()
+    };
     let key = SessionKey::new(Some(params.qmp_socket.clone()), 0);
     let mut runner = Runner::new(
         Box::new(QemuFrameSource {
@@ -202,7 +235,7 @@ pub(crate) fn spawn_worker(params: WorkerParams) -> Arc<WorkerHandle> {
         Box::new(SystemClock),
         Box::new(NoneEngine),
         params.config.clone(),
-        RunnerConfig::default(),
+        limits,
         control,
         Some(sink),
         super::runner::Checkpoint::path_for(&params.vm_dir),
@@ -246,5 +279,16 @@ mod tests {
         assert_eq!(to_device_units(1.0), 32_767);
         assert_eq!(to_device_units(-0.25), 0);
         assert_eq!(to_device_units(1.5), 32_767);
+    }
+
+    #[test]
+    fn install_script_is_staged_into_the_share_dir() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        super::write_install_script(directory.path());
+        let staged = std::fs::read_to_string(directory.path().join("share/reims-install.sh"))
+            .expect("staged");
+        assert!(staged.contains("eraseDisk APFS"), "{staged}");
+        assert!(staged.contains("startosinstall"), "{staged}");
+        assert!(staged.ends_with('\n'), "{staged:?}");
     }
 }

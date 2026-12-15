@@ -141,6 +141,22 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
             view,
         }));
     }
+    // First-launch automation: a launched VM whose saved config carries
+    // an accepted autoinstall intent and which was never started (no
+    // checkpoint file) spawns its worker once — ticking the checkbox at
+    // creation must not also demand a manual Start press. Existing
+    // checkpoints (gate-paused, paused-for-user, cancelled, finished)
+    // stay explicit panel actions only.
+    if studio.ticks.is_multiple_of(8)
+        && super::autoinstall::autostart_pending(studio)
+        && super::autoinstall::spawn_autoinstall_worker(studio).is_ok()
+    {
+        let name = studio.vm_name.clone();
+        studio.push_log(studio.locale.tr_args(
+            "act-autoinstall-started-log",
+            &crate::i18n::make_args([("name", crate::i18n::str_arg(&name))]),
+        ));
+    }
     // Two seconds between host samples: sysinfo enumerates disks and CPUs, so
     // running it on every 250 ms tick would make the launcher do real work on
     // the UI cadence.

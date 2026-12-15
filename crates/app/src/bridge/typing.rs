@@ -12,7 +12,13 @@ pub(crate) fn press_keys(
     reader: &mut std::io::BufReader<crate::qmp::QmpStream>,
     keys: &[&str],
 ) -> Result<(), String> {
-    let label = keys.join("+");
+    // An empty chord is QEMU's release-all-keys: the typer uses it to
+    // clear any modifier a previous run left stuck in the guest.
+    let label = if keys.is_empty() {
+        String::from("release-all")
+    } else {
+        keys.join("+")
+    };
     crate::qmp::send(reader, &crate::qmp::send_key_command(keys))
         .and_then(|()| crate::qmp::expect_success(crate::qmp::read_reply(reader)?))
         .map_err(|error| format!("send-key {label} failed: {error}"))
@@ -38,16 +44,22 @@ pub(crate) fn click_at(
 }
 
 /// Types `text` into the guest keystroke by keystroke.
+///
+/// Releases every key before the first character and after the last:
+/// a modifier left stuck by an earlier chord (a lost hold-time
+/// release) would otherwise corrupt the whole run — observed live
+/// as an endless `?` flood when Shift stayed down into a `/`.
 pub(crate) fn type_text(
     reader: &mut std::io::BufReader<crate::qmp::QmpStream>,
     text: &str,
 ) -> Result<(), String> {
+    press_keys(reader, &[])?;
     for character in text.chars() {
         let keys = key_combos(character)?;
         press_keys(reader, &keys)?;
         std::thread::sleep(crate::qmp::KEY_PACE);
     }
-    Ok(())
+    press_keys(reader, &[])
 }
 
 /// Best-effort one-time guest setup without touching the guest by hand:

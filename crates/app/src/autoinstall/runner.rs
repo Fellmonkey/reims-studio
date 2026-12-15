@@ -46,6 +46,10 @@ pub(crate) enum Stage {
     OfflineTerminal,
     /// `startosinstall` running; waiting out the installer.
     InstallWait,
+    /// Installer finished (Setup Assistant seen); rebooting into
+    /// Recovery to run the offline provision script before the
+    /// finish action ejects the installer.
+    ProvisionBoot,
     /// Installer done; running the one-time host finish action.
     FinishInstall,
     /// Installed; paused here for the user's own Setup Assistant (MVP end).
@@ -69,6 +73,7 @@ impl Stage {
             | Stage::BootRecovery
             | Stage::OfflineTerminal
             | Stage::InstallWait
+            | Stage::ProvisionBoot
             | Stage::FinishInstall => RunStatus::Running,
             Stage::SetupAssistant | Stage::PausedForUser => RunStatus::Paused,
             Stage::Completed => RunStatus::Completed,
@@ -85,6 +90,7 @@ impl Stage {
             Stage::BootRecovery => "boot_recovery",
             Stage::OfflineTerminal => "offline_terminal",
             Stage::InstallWait => "install_wait",
+            Stage::ProvisionBoot => "provision_boot",
             Stage::FinishInstall => "finish_install",
             Stage::SetupAssistant => "setup_assistant",
             Stage::Completed => "completed",
@@ -101,6 +107,7 @@ impl Stage {
                 | Stage::BootRecovery
                 | Stage::OfflineTerminal
                 | Stage::InstallWait
+                | Stage::ProvisionBoot
                 | Stage::FinishInstall
         )
     }
@@ -159,6 +166,10 @@ pub(crate) struct Checkpoint {
     /// Whether the one-time finish action already ran (idempotency guard).
     #[serde(default)]
     pub finish_done: bool,
+    /// Whether the offline provision script already ran in Recovery
+    /// (idempotency guard, mirroring `finish_done`).
+    #[serde(default)]
+    pub provision_done: bool,
 }
 
 impl Checkpoint {
@@ -172,6 +183,7 @@ impl Checkpoint {
             started_at: now_iso.to_owned(),
             updated_at: now_iso.to_owned(),
             finish_done: false,
+            provision_done: false,
         }
     }
 
@@ -293,7 +305,10 @@ pub(crate) fn is_stale(checkpoint: &Checkpoint, now_unix: i64) -> bool {
 
 /// The stage a resumed run enters: a finished run stays finished, a stale
 /// running one restarts at recovery, a user-paused one retries at recovery
-/// (a human has presumably looked at the screen by then), and anything
+/// (a human has presumably looked at the screen by then), a stopped or
+/// failed one starts over at preflight (the runner is only respawned by
+/// an explicit Start/Resume — autostart never respawns past a
+/// checkpoint — so a fresh run is what the user asked for), and anything
 /// else continues where it left off.
 #[must_use]
 pub(crate) fn resume_stage(checkpoint: &Checkpoint, now_unix: i64) -> Stage {
@@ -308,6 +323,8 @@ pub(crate) fn resume_stage(checkpoint: &Checkpoint, now_unix: i64) -> Stage {
         }
     } else if matches!(checkpoint.stage, Stage::PausedForUser) {
         Stage::BootRecovery
+    } else if matches!(checkpoint.stage, Stage::Stopped | Stage::Failed) {
+        Stage::Preflight
     } else {
         checkpoint.stage
     }
@@ -335,6 +352,20 @@ pub(crate) struct RunnerConfig {
     /// settled" (the alternate finish signal when no second reboot was
     /// observed).
     pub stable_polls: usize,
+    /// Polls budget for the Recovery utilities window to settle
+    /// (two consecutive near-identical frames) before the terminal
+    /// chord is pressed.
+    pub terminal_settle_polls: usize,
+    /// Polls per terminal-chord attempt waiting for the screen to
+    /// change (the terminal window opening).
+    pub terminal_confirm_polls: usize,
+    /// Total poll budget for the provision-boot detour (picker
+    /// navigation, Recovery boot, terminal, script run) before the
+    /// runner falls back to the plain finish action.
+    pub provision_max_polls: usize,
+    /// Guest-bridge portal port the typed fetch line dials (the
+    /// settings' bridge port; the worker fills it from the root).
+    pub bridge_port: u16,
     /// Consecutive capture/input failures before pausing for the user.
     pub error_max: usize,
     /// Disk growth over the pre-install baseline that proves the installer
@@ -354,6 +385,10 @@ impl Default for RunnerConfig {
             stall_polls: 300,
             settle_polls: 2,
             stable_polls: 12,
+            terminal_settle_polls: 40,
+            terminal_confirm_polls: 10,
+            provision_max_polls: 300,
+            bridge_port: 8080,
             error_max: 12,
             disk_growth_min_bytes: 256 * 1024 * 1024,
             frame_diff_epsilon: 0.5,
@@ -397,6 +432,11 @@ pub(crate) trait DiskGrowthProbe: Send {
 pub(crate) trait FinishAction: Send {
     /// Runs the finish actions once.
     fn finish(&mut self) -> Result<(), String>;
+
+    /// Restarts the VM in place (installer still attached), for the
+    /// provision detour's Recovery boot. No eject, no registration
+    /// change.
+    fn restart(&mut self) -> Result<(), String>;
 }
 
 /// Time for the runner: stamps checkpoints and paces polls. Tests use a
@@ -485,10 +525,32 @@ enum Flow {
     Paused,
 }
 
-/// The offline-terminal script typed into Recovery, line by line: find the
-/// internal disk, erase it as APFS "Macintosh HD" (GPT), find the Install
-/// app on an attached volume, and start `startosinstall` onto the erased
-/// volume. Every character is in the US-layout typer's table.
+/// The single line typed into the Recovery terminal: fetch the
+/// install script from the host bridge portal (public route, same
+/// SLIRP trust boundary as `/bootstrap`) and run it, retrying while
+/// Recovery networking comes up. One short line with only typer-safe
+/// characters replaces typing the whole multi-line script keystroke
+/// by keystroke — every character is a conflict opportunity removed.
+/// The per-attempt `-m 10` cap matters: the first guestfwd
+/// connection after a QEMU start can hang waiting for a response
+/// that never comes (stale chardev accepted before the bridge
+/// server/portal was reachable in that shape); without a cap the
+/// loop would sit on attempt one forever instead of retrying onto
+/// a fresh connection.
+#[must_use]
+pub(crate) fn install_fetch_line(bridge_port: u16) -> String {
+    format!(
+        "for i in $(seq 1 10); do curl -fsS -m 10 -o /tmp/reims-install.sh \
+         http://10.222.0.2:{bridge_port}/reims-install && sh /tmp/reims-install.sh && break; \
+         sleep 3; done"
+    )
+}
+
+/// The offline-terminal script fetched by [`install_fetch_line`]:
+/// find the internal disk, erase it as APFS "Macintosh HD" (GPT),
+/// find the Install app on an attached volume, and start
+/// `startosinstall` onto the erased volume. Written into the bridge
+/// share dir by the worker before the run starts.
 #[must_use]
 pub(crate) fn install_script() -> String {
     [
@@ -525,6 +587,17 @@ pub(crate) struct Runner {
     /// The save failure already surfaced in the status view, so a
     /// persistently failing write is reported once, not on every beat.
     checkpoint_error_reported: Option<String>,
+}
+
+/// How opening the Recovery terminal ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalOpen {
+    /// The chord opened the terminal window.
+    Opened,
+    /// The utilities window never settled within budget.
+    SettleTimeout,
+    /// The chord did not visibly open a terminal within retries.
+    NotOpened,
 }
 
 impl Runner {
@@ -605,6 +678,7 @@ impl Runner {
                 Stage::BootRecovery => self.step_boot_recovery(),
                 Stage::OfflineTerminal => self.step_offline_terminal(),
                 Stage::InstallWait => self.step_install_wait(),
+                Stage::ProvisionBoot => self.step_provision_boot(),
                 Stage::FinishInstall => self.step_finish_install(),
                 resting => return resting,
             };
@@ -860,14 +934,217 @@ impl Runner {
         }
     }
 
+    /// Settles on the Recovery utilities window and opens its
+    /// terminal with the confirmed chord. Shared by the install
+    /// script entry and the provision detour: the chord typed while
+    /// the window still loads lands nowhere (and the following
+    /// Return would activate the preselected utility), so settle
+    /// first, then chord with change-confirmation retries.
+    fn open_recovery_terminal(&mut self, errors: &mut usize) -> Result<TerminalOpen, Flow> {
+        let mut prev: Option<RgbaFrame> = None;
+        let mut stable = 0usize;
+        let mut polls = 0usize;
+        let settled = loop {
+            self.gate()?;
+            let Some(frame) = self.next_frame(errors)? else {
+                continue;
+            };
+            polls += 1;
+            if polls > self.limits.terminal_settle_polls {
+                return Ok(TerminalOpen::SettleTimeout);
+            }
+            let unchanged = prev.as_ref().is_some_and(|prev| {
+                vision::frame_diff(prev, &frame) < self.limits.frame_diff_epsilon
+            });
+            let settled_frame = frame.clone();
+            prev = Some(frame);
+            stable = if unchanged { stable + 1 } else { 0 };
+            if stable >= 2 {
+                break settled_frame;
+            }
+            self.clock.sleep(self.limits.poll_interval);
+        };
+        for _attempt in 0..3 {
+            self.press(&["shift", "meta_l", "t"])?;
+            let mut confirm_polls = 0usize;
+            loop {
+                self.gate()?;
+                let Some(frame) = self.next_frame(errors)? else {
+                    continue;
+                };
+                confirm_polls += 1;
+                if vision::frame_diff(&settled, &frame) >= self.limits.frame_diff_epsilon {
+                    return Ok(TerminalOpen::Opened);
+                }
+                if confirm_polls >= self.limits.terminal_confirm_polls {
+                    break;
+                }
+                self.clock.sleep(self.limits.poll_interval);
+            }
+        }
+        Ok(TerminalOpen::NotOpened)
+    }
+
     fn step_offline_terminal(&mut self) -> Result<(), Flow> {
-        self.press(&["shift", "meta_l", "t"])?;
-        self.clock.sleep(Duration::from_secs(2));
-        self.type_text(&install_script())?;
+        let mut errors = 0usize;
+        match self.open_recovery_terminal(&mut errors)? {
+            TerminalOpen::Opened => {}
+            TerminalOpen::SettleTimeout => {
+                self.pause_for_user(
+                    "terminal_not_seen",
+                    "the Recovery utilities window never settled",
+                );
+                return Ok(());
+            }
+            TerminalOpen::NotOpened => {
+                self.pause_for_user(
+                    "terminal_not_opened",
+                    "the Recovery terminal did not open; check the guest screen",
+                );
+                return Ok(());
+            }
+        }
+        self.clock.sleep(Duration::from_secs(1));
+        self.type_text(&install_fetch_line(self.limits.bridge_port))?;
         self.press(&["ret"])?;
         self.transition(
             Stage::InstallWait,
             "install script running; waiting for the installer reboot",
+        );
+        Ok(())
+    }
+
+    /// Provision detour between the installer's finish and the
+    /// finish action: restart into Recovery (installer still
+    /// attached, so the REIMSPROV volume is present), run the
+    /// offline provision script in its terminal, then finish
+    /// normally (eject + restart into the installed system, which
+    /// now boots straight to the provisioned account's login).
+    /// Best-effort by design: any missed step (picker navigation,
+    /// terminal, script) falls back to the plain finish — the old
+    /// behaviour of landing on Setup Assistant by hand.
+    fn step_provision_boot(&mut self) -> Result<(), Flow> {
+        if self.checkpoint.provision_done {
+            self.transition(Stage::FinishInstall, "provision already ran");
+            return Ok(());
+        }
+        // Restart first; the picker appears during the boot that
+        // follows, so the ESC spam starts with the restart call's
+        // return and runs through the first polls.
+        if let Err(error) = self.finish.restart() {
+            self.beat(format!("provision restart failed: {error}"));
+            self.transition(Stage::FinishInstall, "provision skipped: restart failed");
+            return Ok(());
+        }
+        let mut errors = 0usize;
+        let mut polls = 0usize;
+        // Phase 1: catch the OpenCore picker (ESC held through the
+        // boot scan), then step right onto the Recovery entry and
+        // confirm. The default selection is the installed system;
+        // one Right lands on Recovery in the observed layout, and a
+        // wrong pick is caught by the phases below falling back.
+        let mut picker_polls = 0usize;
+        let mut picker_seen = false;
+        while polls <= self.limits.provision_max_polls {
+            self.gate()?;
+            let Some(frame) = self.next_frame(&mut errors)? else {
+                continue;
+            };
+            polls += 1;
+            self.press(&["esc"])?;
+            if vision::looks_like_oc_picker(&frame) {
+                picker_seen = true;
+                break;
+            }
+            if vision::classify(&frame) == FrameClass::LightWindow {
+                // Booted straight into a light screen (the picker
+                // timeout already handed over the default entry):
+                // if that is the language chooser we still drive on
+                // below; anything else is the addled fallback.
+                break;
+            }
+            picker_polls += 1;
+            if picker_polls > 60 {
+                break;
+            }
+            self.clock.sleep(self.limits.poll_interval);
+        }
+        if picker_seen {
+            self.press(&["right"])?;
+            self.clock.sleep(Duration::from_millis(400));
+            self.press(&["ret"])?;
+        }
+        // Phase 2: Recovery language chooser (only when it actually
+        // shows one — Enter on the utilities window would activate
+        // the preselected utility).
+        let mut language_done = false;
+        while polls <= self.limits.provision_max_polls {
+            self.gate()?;
+            let Some(frame) = self.next_frame(&mut errors)? else {
+                continue;
+            };
+            polls += 1;
+            if vision::is_language_chooser(&frame) {
+                self.press(&["ret"])?;
+                self.clock.sleep(Duration::from_secs(2));
+                language_done = true;
+                break;
+            }
+            if vision::classify(&frame) == FrameClass::LightWindow {
+                // Utilities already up (language remembered).
+                language_done = true;
+                break;
+            }
+            self.clock.sleep(self.limits.poll_interval);
+        }
+        if !language_done {
+            self.transition(
+                Stage::FinishInstall,
+                "provision skipped: Recovery not reached",
+            );
+            return Ok(());
+        }
+        // Phase 3: terminal + offline provision script.
+        match self.open_recovery_terminal(&mut errors)? {
+            TerminalOpen::Opened => {}
+            TerminalOpen::SettleTimeout | TerminalOpen::NotOpened => {
+                self.transition(
+                    Stage::FinishInstall,
+                    "provision skipped: Recovery terminal did not open",
+                );
+                return Ok(());
+            }
+        }
+        self.type_text("sh /Volumes/REIMSPROV/provision-offline.sh")?;
+        self.press(&["ret"])?;
+        // Wait for the script to run its course: terminal output
+        // keeps the frames changing while it works; a short run of
+        // unchanged frames (prompt back) ends the wait. Exhausting
+        // the budget proceeds anyway — the finish restart either
+        // way, and a half-run script only costs the manual fallback.
+        let mut prev: Option<RgbaFrame> = None;
+        let mut stable = 0usize;
+        while polls <= self.limits.provision_max_polls {
+            self.gate()?;
+            let Some(frame) = self.next_frame(&mut errors)? else {
+                continue;
+            };
+            polls += 1;
+            let unchanged = prev.as_ref().is_some_and(|prev| {
+                vision::frame_diff(prev, &frame) < self.limits.frame_diff_epsilon
+            });
+            prev = Some(frame);
+            stable = if unchanged { stable + 1 } else { 0 };
+            if stable >= 4 {
+                break;
+            }
+            self.clock.sleep(self.limits.poll_interval);
+        }
+        self.checkpoint.provision_done = true;
+        self.persist(true);
+        self.transition(
+            Stage::FinishInstall,
+            "provision script ran; finishing install",
         );
         Ok(())
     }
@@ -935,7 +1212,12 @@ impl Runner {
                 }
                 FrameClass::LightWindow => {
                     content_since_blank = true;
-                    if reboot_seen {
+                    // Only the Setup Assistant's own chrome counts
+                    // toward the finish: the phase-2 installer UI is
+                    // also a light window, and treating it as finished
+                    // ejects the installer mid-install (the target
+                    // volume is still unsealed and unbootable).
+                    if reboot_seen && vision::looks_like_setup_assistant(&frame) {
                         good_run += 1;
                     }
                 }
@@ -961,11 +1243,20 @@ impl Runner {
             let rebooted_again = episodes >= 1;
             let disk_settled = stable_run >= self.limits.stable_polls;
             // The finish guard: a reboot was seen after the script, the
-            // screen stayed a post-install light window for the settle
-            // polls, the disk provably grew, and either the installer
-            // rebooted a second time or the disk stopped growing.
+            // screen stayed on the Setup Assistant chrome for the
+            // settle polls, the disk provably grew, and either the
+            // installer rebooted a second time or the disk stopped
+            // growing. The provision detour runs next (its fallback
+            // is the plain finish), unless it already ran.
             if settled && grown && (rebooted_again || disk_settled) {
-                self.transition(Stage::FinishInstall, "installer finished");
+                if self.checkpoint.provision_done {
+                    self.transition(Stage::FinishInstall, "installer finished");
+                } else {
+                    self.transition(
+                        Stage::ProvisionBoot,
+                        "installer finished; provisioning the account",
+                    );
+                }
                 return Ok(());
             }
             if stall_run >= self.limits.stall_polls && bytes == stall_start_bytes {
@@ -996,11 +1287,12 @@ impl Runner {
                 }
             }
         }
-        self.pause_at(
-            Stage::SetupAssistant,
-            "needs_user_setup",
-            "install finished; complete Setup Assistant by hand",
-        );
+        let message = if self.checkpoint.provision_done {
+            "install finished and provisioned; sign in with the created account"
+        } else {
+            "install finished; complete Setup Assistant by hand"
+        };
+        self.pause_at(Stage::SetupAssistant, "needs_user_setup", message);
         Ok(())
     }
 }
@@ -1009,8 +1301,8 @@ impl Runner {
 mod tests {
     use super::{
         Checkpoint, Clock, ControlFlags, DiskGrowthProbe, FinishAction, FrameSource, InputSink,
-        RunStatus, Runner, RunnerConfig, Stage, install_script, iso_from_unix, resume_stage,
-        unix_from_iso,
+        RunStatus, Runner, RunnerConfig, Stage, install_fetch_line, install_script, iso_from_unix,
+        resume_stage, unix_from_iso,
     };
     use crate::screen::RgbaFrame;
     use reims_core::contracts::AutoInstallConfig;
@@ -1056,6 +1348,13 @@ mod tests {
 
     fn light() -> RgbaFrame {
         solid(rgb(235, 235, 235))
+    }
+
+    /// Setup Assistant chrome: blue gradient field, big white card.
+    fn setup_assistant() -> RgbaFrame {
+        let mut frame = solid(rgb(8, 96, 184));
+        rect(&mut frame, 40, 15, 160, 85, rgb(245, 245, 245));
+        frame
     }
 
     fn blank() -> RgbaFrame {
@@ -1187,6 +1486,10 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
+
+        fn restart(&mut self) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     struct FakeClock {
@@ -1284,6 +1587,10 @@ mod tests {
             stall_polls: 40,
             settle_polls: 2,
             stable_polls: 2,
+            terminal_settle_polls: 20,
+            terminal_confirm_polls: 1,
+            provision_max_polls: 200,
+            bridge_port: 8080,
             error_max: 12,
             disk_growth_min_bytes: 100,
             frame_diff_epsilon: 0.5,
@@ -1336,19 +1643,29 @@ mod tests {
         // Terminal stages stay.
         let done = Checkpoint::new(Stage::Completed, &iso_from_unix(now));
         assert_eq!(resume_stage(&done, now), Stage::Completed);
+        // An explicit respawn after cancel/failure starts over: the
+        // worker only respawns on Start/Resume, never automatically.
+        let stopped = Checkpoint::new(Stage::Stopped, &iso_from_unix(now));
+        assert_eq!(resume_stage(&stopped, now), Stage::Preflight);
+        let failed = Checkpoint::new(Stage::Failed, &iso_from_unix(now));
+        assert_eq!(resume_stage(&failed, now), Stage::Preflight);
     }
 
     #[test]
     fn happy_path_records_the_expected_input_sequence() {
         let frames = vec![
-            apple(), // boot: Apple screen
-            light(), // Recovery language screen -> Enter
-            blank(), // installer reboot signal
-            apple(), // installer booting
-            light(), // installer UI
-            blank(), // second reboot (into the installed system)
-            light(), // Setup Assistant
-            light(), // settled (2 consecutive)
+            apple(),           // boot: Apple screen
+            light(),           // Recovery language screen -> Enter
+            light(),           // utilities settling (1)
+            light(),           // utilities settling (2)
+            light(),           // utilities settled -> chord
+            blank(),           // terminal window opens (frame changes)
+            blank(),           // installer reboot signal
+            apple(),           // installer booting
+            light(),           // installer UI
+            blank(),           // second reboot (into the installed system)
+            setup_assistant(), // Setup Assistant
+            setup_assistant(), // settled (2 consecutive)
         ];
         // Baseline at wait start, then steady growth past the threshold.
         let disk = FakeDisk::seq(&[1000, 1000, 2000, 5000, 9000, 9000, 9000, 9000]);
@@ -1376,25 +1693,166 @@ mod tests {
         );
 
         let events = harness.events.lock().expect("events").clone();
-        assert_eq!(events.len(), 4, "{events:?}");
+        // ret, chord, type, ret — then the provision detour's picker
+        // ESC and its three unconfirmed terminal chords (the fake
+        // source only repeats the last frame, so the terminal never
+        // "opens" there and the detour falls back to the finish).
+        assert_eq!(events.len(), 8, "{events:?}");
+        assert!(!checkpoint.provision_done);
         assert_eq!(
             events[0], "keys:ret",
             "language screen confirmed with Enter"
         );
         assert_eq!(events[1], "keys:shift+meta_l+t", "Recovery terminal chord");
-        let typed = events[2].strip_prefix("type:").expect("typed script");
-        assert!(typed.contains("eraseDisk APFS"), "{typed}");
-        assert!(typed.contains("\"Macintosh HD\""), "{typed}");
-        assert!(typed.contains("GPT"), "{typed}");
-        assert!(typed.contains("startosinstall"), "{typed}");
-        assert!(typed.contains("--agreetolicense"), "{typed}");
-        assert!(typed.contains("--volume"), "{typed}");
+        let typed = events[2].strip_prefix("type:").expect("typed fetch line");
+        assert!(typed.contains("curl -fsS"), "{typed}");
+        assert!(typed.contains("10.222.0.2:8080/reims-install"), "{typed}");
+        assert!(typed.contains("sh /tmp/reims-install.sh"), "{typed}");
+        assert!(
+            !typed.contains("eraseDisk"),
+            "the script body is fetched, not typed: {typed}"
+        );
         assert_eq!(events[3], "keys:ret", "script executed");
 
         // The checkpoint file on disk matches the final in-memory record.
         let path: PathBuf = harness.dir.path().join("autoinstall.json");
         let loaded = Checkpoint::load(&path).expect("checkpoint file");
         assert_eq!(loaded, *checkpoint);
+    }
+
+    #[test]
+    fn provision_boot_runs_the_offline_script_before_finish() {
+        // OC picker shape: black field, bright icon row, no bar.
+        let mut picker = solid(rgb(0, 0, 0));
+        for x0 in [55, 85, 115, 140] {
+            rect(&mut picker, x0, 40, x0 + 14, 52, rgb(200, 200, 200));
+        }
+        // Recovery language chooser shape: dark card, accent row.
+        let mut language = solid(rgb(10, 10, 10));
+        rect(&mut language, 80, 40, 120, 50, rgb(0, 122, 255));
+        let frames = vec![
+            apple(),
+            light(), // language -> Enter
+            light(),
+            light(),
+            light(), // settled utilities -> chord
+            blank(), // terminal opens
+            blank(), // installer reboot signal
+            apple(),
+            light(), // installer UI (must NOT count as finished)
+            blank(), // second reboot
+            setup_assistant(),
+            setup_assistant(), // settle -> ProvisionBoot
+            picker.clone(),
+            language,
+            light(), // utilities settling (1)
+            light(), // (2)
+            light(), // settled -> chord
+            blank(), // terminal opens
+            blank(),
+            blank(),
+            blank(),
+            blank(),
+            blank(),
+            blank(),
+        ];
+        let disk = FakeDisk::seq(&[1000, 1000, 2000, 5000, 9000, 9000, 9000, 9000]);
+        let mut harness = harness(
+            frames,
+            disk,
+            fast_limits(),
+            AutoInstallConfig::recovery_only(),
+        );
+        let stage = harness.runner.run();
+        assert_eq!(
+            stage,
+            Stage::SetupAssistant,
+            "{:?}",
+            harness.runner.checkpoint()
+        );
+        let checkpoint = harness.runner.checkpoint();
+        assert!(
+            checkpoint.provision_done,
+            "provision ran once: {checkpoint:?}"
+        );
+        assert!(checkpoint.finish_done);
+        assert_eq!(
+            harness.finish_calls.load(Ordering::Relaxed),
+            1,
+            "finish runs once"
+        );
+        let events = harness.events.lock().expect("events").clone();
+        assert!(
+            events
+                .iter()
+                .any(|event| event == "type:sh /Volumes/REIMSPROV/provision-offline.sh"),
+            "provision script typed in Recovery: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event == "keys:esc"),
+            "picker shown with ESC: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event == "keys:right"),
+            "Recovery entry selected: {events:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_chord_retries_until_the_screen_changes() {
+        // The first chord lands on a still-unfocused utilities window
+        // (frame unchanged); the retry opens the terminal. The script
+        // must be typed only after the change confirms focus.
+        let frames = vec![
+            apple(),
+            light(), // language -> Enter
+            light(),
+            light(),
+            light(), // settled utilities
+            light(), // first chord missed: still utilities
+            blank(), // second chord: terminal window
+            blank(),
+            apple(),
+            light(),
+            blank(),
+            setup_assistant(),
+            setup_assistant(),
+        ];
+        let disk = FakeDisk::seq(&[1000, 1000, 2000, 5000, 9000, 9000, 9000, 9000]);
+        let mut harness = harness(
+            frames,
+            disk,
+            fast_limits(),
+            AutoInstallConfig::recovery_only(),
+        );
+        let stage = harness.runner.run();
+        assert_eq!(
+            stage,
+            Stage::SetupAssistant,
+            "{:?}",
+            harness.runner.checkpoint()
+        );
+        let events = harness.events.lock().expect("events").clone();
+        assert_eq!(events[0], "keys:ret");
+        assert_eq!(events[1], "keys:shift+meta_l+t", "first chord");
+        assert_eq!(events[2], "keys:shift+meta_l+t", "retry chord");
+        assert!(
+            events[3].starts_with("type:"),
+            "script typed only after the change: {events:?}"
+        );
+        assert_eq!(events[4], "keys:ret", "script executed");
+    }
+
+    #[test]
+    fn install_fetch_line_dials_the_portal_with_retries() {
+        let line = install_fetch_line(18080);
+        assert!(line.contains("10.222.0.2:18080/reims-install"), "{line}");
+        assert!(line.contains("seq 1 10"), "{line}");
+        assert!(line.contains("sleep 3"), "{line}");
+        assert!(
+            line.contains("curl -fsS -m 10 -o /tmp/reims-install.sh"),
+            "per-attempt timeout so a stale first guestfwd connection retries instead of hanging: {line}"
+        );
     }
 
     #[test]
@@ -1414,6 +1872,10 @@ mod tests {
         let frames = vec![
             apple(),
             light(),
+            light(),
+            light(),
+            light(),
+            blank(),
             half(false),
             half(true),
             half(false),
@@ -1450,8 +1912,11 @@ mod tests {
         let frames = vec![
             apple(),
             light(),
-            blank(),
             light(),
+            light(),
+            light(),
+            blank(),
+            blank(),
             light(),
             light(),
             light(),

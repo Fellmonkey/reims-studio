@@ -77,12 +77,19 @@ pub(crate) fn char_qcodes(character: char) -> Option<Vec<&'static str>> {
 /// Pause between successive keystrokes of one typed run. Sent
 /// back-to-back, keys are lost between the guest keyboard device's polls
 /// (observed live as dropped characters mid-string); every typer paces
-/// with this one value so they cannot drift apart.
-pub(crate) const KEY_PACE: Duration = Duration::from_millis(35);
+/// with this one value so they cannot drift apart. The pace must also
+/// exceed the send-key hold time below: with overlapping holds the
+/// guest sees the next keydown while a modifier from the previous
+/// character is still down, and a lost release then sticks the
+/// modifier (observed live as an endless `?` flood in a Recovery
+/// terminal after a `*`/`/` sequence).
+pub(crate) const KEY_PACE: Duration = Duration::from_millis(60);
 
 /// Builds the one `send-key` command shape every typer uses, hold time
 /// included: with none, the guest's keyboard polling can miss keys sent
-/// back-to-back (observed live as dropped characters).
+/// back-to-back (observed live as dropped characters). 40 ms spans
+/// several guest USB polls so no keystroke is missed, while staying
+/// below [`KEY_PACE`] so successive chords never overlap.
 pub(crate) fn send_key_command(keys: &[&str]) -> serde_json::Value {
     serde_json::json!({
         "execute": "send-key",
@@ -91,7 +98,7 @@ pub(crate) fn send_key_command(keys: &[&str]) -> serde_json::Value {
                 .iter()
                 .map(|key| serde_json::json!({ "type": "qcode", "data": key }))
                 .collect::<Vec<_>>(),
-            "hold-time": 100,
+            "hold-time": 40,
         },
     })
 }
@@ -441,7 +448,7 @@ mod tests {
                         {"type": "qcode", "data": "shift"},
                         {"type": "qcode", "data": "a"},
                     ],
-                    "hold-time": 100,
+                    "hold-time": 40,
                 },
             })
         );
@@ -449,7 +456,7 @@ mod tests {
             send_key_command(&[]),
             serde_json::json!({
                 "execute": "send-key",
-                "arguments": { "keys": [], "hold-time": 100 },
+                "arguments": { "keys": [], "hold-time": 40 },
             }),
             "an empty chord still carries the hold time"
         );

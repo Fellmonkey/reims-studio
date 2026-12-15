@@ -447,6 +447,13 @@ pub(crate) fn autoinstall_pipe_spawn(root: &Path, vm_name: &str, resume: bool) -
     autoinstall::pipe_spawn_outcome(root, vm_name, resume)
 }
 
+/// First-launch autoinstall automation after a pipe-driven VM start
+/// (see `autoinstall::autostart_after_vm_start`); called by the pipe
+/// server on its handler thread inside the GUI process.
+pub(crate) fn autoinstall_after_vm_start(root: &Path, vm_name: &str) {
+    autoinstall::autostart_after_vm_start(root, vm_name);
+}
+
 /// Usage text shared by `help` and unknown-command errors.
 pub(crate) const HELP: &str = "\
 Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [--skip-cache] [--delete-old] [--repair-only] [--extended-l2|--no-extended-l2] [--keymap <raw|mac>] [--vm <name>] [--portable <dir>] <command>

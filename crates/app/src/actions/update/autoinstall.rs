@@ -28,7 +28,7 @@ fn effective_config(studio: &Studio) -> Option<reims_core::contracts::AutoInstal
 /// Spawns the production worker for the active VM and adopts its first
 /// status. Every refusal is an honest, localized no-go (checked in the
 /// order a user would fix them); `Err` carries the i18n key.
-fn spawn_autoinstall_worker(studio: &mut Studio) -> Result<(), &'static str> {
+pub(super) fn spawn_autoinstall_worker(studio: &mut Studio) -> Result<(), &'static str> {
     if studio.suspend.info.is_some() {
         return Err("act-autoinstall-suspended");
     }
@@ -69,6 +69,27 @@ fn spawn_autoinstall_worker(studio: &mut Studio) -> Result<(), &'static str> {
     // lands a poll later; busy keeps the tick (and fast tick) on it.
     studio.autoinstall.busy = true;
     Ok(())
+}
+
+/// Whether the tick should auto-spawn the worker for a first launch:
+/// the VM is running, its saved config carries an accepted
+/// autoinstall intent, no worker is registered, and no checkpoint
+/// exists yet (the run was never started). Every later state —
+/// gate-paused, paused-for-user, cancelled, finished — stays an
+/// explicit panel action so automation never fights the user.
+pub(super) fn autostart_pending(studio: &Studio) -> bool {
+    studio.vm.launched
+        && studio.suspend.info.is_none()
+        && crate::autoinstall::worker(&studio.vm_name).is_none()
+        && studio
+            .vm_config
+            .as_ref()
+            .and_then(|config| config.autoinstall.as_ref())
+            .is_some_and(|config| config.sla_accepted)
+        && !crate::autoinstall::checkpoint_path(
+            &studio.portable_root.join("vms").join(&studio.vm_name),
+        )
+        .exists()
 }
 
 /// Persists the just-toggled form fields into an existing VM config
@@ -332,5 +353,33 @@ mod tests {
             crate::autoinstall::worker(&name).is_none(),
             "a stopped VM registers no worker"
         );
+    }
+
+    #[test]
+    fn autostart_pending_only_for_a_never_started_launched_vm() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = autoinstall_ready_studio(directory.path());
+        studio.vm_name = String::from("autoinstall-pending-test");
+        let name = studio.vm_name.clone();
+        let _ = crate::autoinstall::unregister(&name);
+
+        // Launched + saved SLA-accepted intent + no checkpoint: pending.
+        assert!(super::autostart_pending(&studio));
+        // A checkpoint from any earlier run (paused/cancelled/finished)
+        // makes every later start explicit again.
+        let vm_dir = directory.path().join("vms").join(&name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let checkpoint = crate::autoinstall::runner::Checkpoint::new(
+            crate::autoinstall::Stage::Preflight,
+            "2026-12-14T00:00:00Z",
+        );
+        checkpoint
+            .save(&crate::autoinstall::checkpoint_path(&vm_dir))
+            .expect("checkpoint");
+        assert!(!super::autostart_pending(&studio));
+        // A stopped VM never autostarts either.
+        let _ = std::fs::remove_file(crate::autoinstall::checkpoint_path(&vm_dir));
+        studio.vm.launched = false;
+        assert!(!super::autostart_pending(&studio));
     }
 }

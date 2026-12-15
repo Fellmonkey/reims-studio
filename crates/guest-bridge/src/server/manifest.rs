@@ -9,7 +9,27 @@ pub(super) async fn handle_bootstrap(
     stream: &mut TcpStream,
     state: &State,
 ) -> Result<(), BridgeError> {
-    match tokio::fs::read(state.share_dir.join("install.sh")).await {
+    serve_share_file(stream, state, "install.sh").await
+}
+
+/// `GET /reims-install`: the autoinstall runner's Recovery-phase
+/// script (erase + `startosinstall`), fetched by the single curl
+/// line typed into the Recovery terminal. Public like `/bootstrap`
+/// (same SLIRP trust boundary; the script carries no secrets — it
+/// only drives `diskutil`/`startosinstall` on the guest itself).
+pub(super) async fn handle_reims_install(
+    stream: &mut TcpStream,
+    state: &State,
+) -> Result<(), BridgeError> {
+    serve_share_file(stream, state, "reims-install.sh").await
+}
+
+async fn serve_share_file(
+    stream: &mut TcpStream,
+    state: &State,
+    name: &str,
+) -> Result<(), BridgeError> {
+    match tokio::fs::read(state.share_dir.join(name)).await {
         Ok(content) => respond(stream, "200 OK", "text/x-shellscript", &content).await,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             respond(stream, "404 Not Found", "text/plain", b"not found").await

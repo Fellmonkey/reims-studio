@@ -229,6 +229,24 @@ fn handle_line(
     if op.is_some() {
         op_inflight.store(false, Ordering::Relaxed);
     }
+    // First-launch automation: a successful pipe-driven start of a VM
+    // whose saved config carries an accepted autoinstall intent (and
+    // which was never started) spawns its worker right here, in the
+    // GUI process. The GUI tick hook covers dashboard/wizard starts
+    // of the active VM; this covers starts of any other VM by name.
+    if outcome.code == 0
+        && request.cmd.first().map(String::as_str) == Some("vm")
+        && matches!(
+            request.cmd.get(1).map(String::as_str),
+            Some("start" | "restart")
+        )
+    {
+        let target_vm = flags
+            .vm
+            .clone()
+            .unwrap_or_else(|| String::from(reims_engine_mgr::DEFAULT_VM));
+        crate::cli_cmd::autoinstall_after_vm_start(root, &target_vm);
+    }
     // Record the just-finished lifecycle operation for the GUI tick to
     // consume (the next step; here it is only plumbing): 1 = deleted full,
     // 2 = deleted keep-files, 3 = restarted, 4 = created/imported/changed

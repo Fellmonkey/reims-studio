@@ -42,6 +42,12 @@ pub(super) async fn dispatch(
     if target == "/bootstrap" && method == "GET" {
         return manifest::handle_bootstrap(stream, state).await;
     }
+    // Recovery-phase autoinstall script: public for the same
+    // SLIRP-boundary reason as `/bootstrap` above (the guest in
+    // Recovery has no token yet); it carries no secrets.
+    if target == "/reims-install" && method == "GET" {
+        return manifest::handle_reims_install(stream, state).await;
+    }
     // Engine host-drop reports carry their own token (the guest never
     // learns it), so this route is authorized against the drop token
     // before the guest bridge-token gate below.

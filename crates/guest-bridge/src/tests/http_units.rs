@@ -48,6 +48,30 @@ async fn bootstrap_script_is_public() {
 }
 
 #[tokio::test]
+async fn reims_install_script_is_public_and_404s_when_absent() {
+    let fixture = fixture().await;
+    let missing = request(
+        fixture.address,
+        b"GET /reims-install HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert!(missing.contains("404 Not Found"), "{missing}");
+    tokio::fs::create_dir_all(&fixture.share)
+        .await
+        .expect("share dir");
+    tokio::fs::write(fixture.share.join("reims-install.sh"), b"echo install")
+        .await
+        .expect("write script");
+    let response = request(
+        fixture.address,
+        b"GET /reims-install HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert!(response.contains("200 OK"));
+    assert!(response.ends_with("echo install"));
+}
+
+#[tokio::test]
 async fn token_is_required() {
     let fixture = fixture().await;
     let response = request(

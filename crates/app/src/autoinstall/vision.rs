@@ -18,8 +18,10 @@ pub(crate) enum FrameClass {
     Blank,
     /// The Apple-logo boot screen with its progress bar.
     AppleProgress,
-    /// A mostly light window: Recovery language chooser, installer UI or
-    /// Setup Assistant — indistinguishable without OCR (phase 2).
+    /// A mostly light window (Recovery language chooser, installer UI,
+    /// Setup Assistant) or a dark window carrying accent-blue
+    /// selection (the Tahoe language chooser) — indistinguishable
+    /// without OCR (phase 2) at the granularity the runner needs.
     LightWindow,
     /// Anything else: a screen this build does not claim to read.
     Unknown,
@@ -38,6 +40,12 @@ const APPLE_CENTER_LIGHT_FRACTION: f64 = 0.001;
 const APPLE_BAR_LIGHT_FRACTION: f64 = 0.003;
 /// Light fraction above which a frame is a light window.
 const LIGHT_WINDOW_FRACTION: f64 = 0.40;
+/// Accent-blue fraction that marks a windowed screen: the Tahoe
+/// Recovery language chooser is a near-black card (it satisfies the
+/// Apple dark-fraction rule) whose selected row and globe are accent
+/// blue — measured 0.21% of a live frame, against 0% on the Apple
+/// boot screen. Checked before the Apple test.
+const ACCENT_WINDOW_FRACTION: f64 = 0.0008;
 /// Centre region of interest (logo sits in the middle of the boot screen).
 const CENTER_ROI: (f64, f64, f64, f64) = (0.35, 0.35, 0.65, 0.65);
 /// Progress-bar band (below centre, spanning the middle of the width).
@@ -237,7 +245,7 @@ pub(crate) fn classify(frame: &RgbaFrame) -> FrameClass {
     let pixels = frame.pixels.as_chunks::<4>().0;
     let extent = width.saturating_mul(usize::try_from(frame.height).unwrap_or(usize::MAX));
     let limit = pixels.len().min(extent);
-    let (mut total, mut dark, mut light) = (0u64, 0u64, 0u64);
+    let (mut total, mut dark, mut light, mut accent) = (0u64, 0u64, 0u64, 0u64);
     let (mut center_total, mut center_light) = (0u64, 0u64);
     let (mut bar_total, mut bar_light) = (0u64, 0u64);
     for (index, pixel) in pixels.iter().take(limit).enumerate() {
@@ -249,6 +257,9 @@ pub(crate) fn classify(frame: &RgbaFrame) -> FrameClass {
         }
         if pixel_light {
             light += 1;
+        }
+        if is_accent_blue(pixel) {
+            accent += 1;
         }
         if (cx0..cx1).contains(&x) && (cy0..cy1).contains(&y) {
             center_total += 1;
@@ -270,6 +281,9 @@ pub(crate) fn classify(frame: &RgbaFrame) -> FrameClass {
             hits as f64 / count as f64
         }
     };
+    if fraction(accent, total) >= ACCENT_WINDOW_FRACTION {
+        return FrameClass::LightWindow;
+    }
     let is_apple = fraction(dark, total) > APPLE_DARK_FRACTION
         && (fraction(center_light, center_total) > APPLE_CENTER_LIGHT_FRACTION
             || fraction(bar_light, bar_total) > APPLE_BAR_LIGHT_FRACTION);
@@ -282,9 +296,108 @@ pub(crate) fn classify(frame: &RgbaFrame) -> FrameClass {
     }
 }
 
+/// Fraction of `pixels` in `roi` matching `pred`, over the same
+/// in-extent quadruple set [`classify`] counts.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "pixel counters fit the f64 mantissa exactly (frames are at most a few megapixels, far below 2^53)"
+)]
+fn roi_fraction(
+    frame: &RgbaFrame,
+    roi: (f64, f64, f64, f64),
+    pred: &dyn Fn(&[u8; 4]) -> bool,
+) -> f64 {
+    if frame.width == 0 || frame.height == 0 {
+        return 0.0;
+    }
+    let (x0, x1, y0, y1) = roi_bounds(frame, roi);
+    let width = usize::try_from(frame.width).unwrap_or(usize::MAX);
+    let pixels = frame.pixels.as_chunks::<4>().0;
+    let extent = width.saturating_mul(usize::try_from(frame.height).unwrap_or(usize::MAX));
+    let limit = pixels.len().min(extent);
+    let (mut total, mut hits) = (0u64, 0u64);
+    for (index, pixel) in pixels.iter().take(limit).enumerate() {
+        let (x, y) = (index % width, index / width);
+        if (usize::try_from(x0).unwrap_or(usize::MAX)..usize::try_from(x1).unwrap_or(usize::MAX))
+            .contains(&x)
+            && (usize::try_from(y0).unwrap_or(usize::MAX)
+                ..usize::try_from(y1).unwrap_or(usize::MAX))
+                .contains(&y)
+        {
+            total += 1;
+            if pred(pixel) {
+                hits += 1;
+            }
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        hits as f64 / total as f64
+    }
+}
+
+/// The macOS Setup Assistant chrome, distinguished from the
+/// installer UI (the screen the runner must not mistake for it):
+/// a saturated blue gradient fills the corners while a white card
+/// dominates the centre. The installer's own windows are light
+/// edge-to-edge with no blue corners.
+#[must_use]
+pub(crate) fn looks_like_setup_assistant(frame: &RgbaFrame) -> bool {
+    const CORNERS: [(f64, f64, f64, f64); 4] = [
+        (0.0, 0.0, 0.14, 0.14),
+        (0.86, 0.0, 1.0, 0.14),
+        (0.0, 0.86, 0.14, 1.0),
+        (0.86, 0.86, 1.0, 1.0),
+    ];
+    const CENTER: (f64, f64, f64, f64) = (0.30, 0.25, 0.70, 0.75);
+    let is_blue = |pixel: &[u8; 4]| {
+        u16::from(pixel[2]) >= 100
+            && u16::from(pixel[2]) >= u16::from(pixel[0]) + 40
+            && u16::from(pixel[2]) >= u16::from(pixel[1]) + 15
+    };
+    let corner_blue: f64 = CORNERS
+        .iter()
+        .map(|roi| roi_fraction(frame, *roi, &is_blue))
+        .sum::<f64>()
+        / 4.0;
+    corner_blue >= 0.5 && roi_fraction(frame, CENTER, &is_light) >= 0.35
+}
+
+/// The OpenCore boot picker: a near-black screen carrying a row of
+/// bright entry icons in the centre band and no progress bar (which
+/// separates it from the Apple boot screen, whose bar band lights
+/// up). The runner's provision step watches for exactly this shape
+/// after a restart before pressing keys at it.
+#[must_use]
+pub(crate) fn looks_like_oc_picker(frame: &RgbaFrame) -> bool {
+    const FULL: (f64, f64, f64, f64) = (0.0, 0.0, 1.0, 1.0);
+    const CENTER_BAND: (f64, f64, f64, f64) = (0.25, 0.35, 0.75, 0.65);
+    let dark = roi_fraction(frame, FULL, &is_dark);
+    let center_non_dark = 1.0 - roi_fraction(frame, CENTER_BAND, &is_dark);
+    let bar_light = roi_fraction(frame, BAR_ROI, &is_light);
+    // The boot progress bar alone fills roughly a tenth of its band;
+    // picker icons may touch the band's top edge but never fill it.
+    dark >= 0.70 && center_non_dark >= 0.02 && bar_light < 0.05
+}
+
+/// The Recovery language chooser specifically: a dark card carrying
+/// accent-blue selection (the same probe [`classify`] uses), which
+/// separates it from the Recovery utilities window that follows it
+/// (pressing Enter there would activate the preselected utility).
+#[must_use]
+pub(crate) fn is_language_chooser(frame: &RgbaFrame) -> bool {
+    const FULL: (f64, f64, f64, f64) = (0.0, 0.0, 1.0, 1.0);
+    accent_blue_fraction(frame) >= ACCENT_WINDOW_FRACTION
+        && roi_fraction(frame, FULL, &is_dark) >= 0.5
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FrameClass, accent_blue_center, accent_blue_fraction, classify, frame_diff};
+    use super::{
+        FrameClass, accent_blue_center, accent_blue_fraction, classify, frame_diff,
+        is_language_chooser, looks_like_oc_picker, looks_like_setup_assistant,
+    };
     use crate::screen::RgbaFrame;
 
     fn rgb(r: u8, g: u8, b: u8) -> [u8; 4] {
@@ -337,6 +450,22 @@ mod tests {
     }
 
     #[test]
+    fn dark_accented_window_is_a_window_not_apple_progress() {
+        // The Tahoe language chooser shape: near-black card on black,
+        // white text rows, one accent-blue selection row. The dark
+        // fraction alone would read as the Apple boot screen; the
+        // accent row is what marks it as a window.
+        let mut frame = solid(200, 100, [0, 0, 0, 255]);
+        rect(&mut frame, 40, 15, 160, 85, [28, 28, 30, 255]);
+        rect(&mut frame, 70, 60, 130, 66, [0, 122, 255, 255]);
+        rect(&mut frame, 70, 30, 130, 34, [235, 235, 235, 255]);
+        assert_eq!(classify(&frame), FrameClass::LightWindow);
+        // Without the accent row the same dark card stays unclaimed.
+        rect(&mut frame, 70, 60, 130, 66, [235, 235, 235, 255]);
+        assert_ne!(classify(&frame), FrameClass::LightWindow);
+    }
+
+    #[test]
     fn blank_and_light_frames_classify() {
         assert_eq!(classify(&solid(64, 64, rgb(0, 0, 0))), FrameClass::Blank);
         assert_eq!(classify(&solid(64, 64, rgb(8, 8, 8))), FrameClass::Blank);
@@ -379,5 +508,48 @@ mod tests {
         assert!((frame_diff(&black, &half) - 127.5).abs() < 0.01);
         // A size change is maximally different, never a panic.
         assert_eq!(frame_diff(&black, &solid(5, 10, rgb(0, 0, 0))), 255.0);
+    }
+
+    #[test]
+    fn setup_assistant_probe_needs_blue_corners_and_white_card() {
+        // Blue gradient corners + white centre card.
+        let mut frame = solid(200, 100, rgb(8, 96, 184));
+        rect(&mut frame, 60, 25, 140, 75, rgb(245, 245, 245));
+        assert!(looks_like_setup_assistant(&frame));
+        // Plain light window (installer UI shape): no blue corners.
+        assert!(!looks_like_setup_assistant(&solid(
+            200,
+            100,
+            rgb(240, 240, 240)
+        )));
+        // Blue field without the card.
+        assert!(!looks_like_setup_assistant(&solid(
+            200,
+            100,
+            rgb(8, 96, 184)
+        )));
+        // Boot screen.
+        assert!(!looks_like_setup_assistant(&apple_progress()));
+    }
+
+    #[test]
+    fn oc_picker_probe_needs_dark_screen_with_centre_icons_and_no_bar() {
+        let mut frame = solid(200, 100, rgb(0, 0, 0));
+        for x0 in [55, 85, 115, 140] {
+            rect(&mut frame, x0, 40, x0 + 14, 52, rgb(200, 200, 200));
+        }
+        assert!(looks_like_oc_picker(&frame));
+        // The Apple boot screen has the progress bar (and a tiny logo).
+        assert!(!looks_like_oc_picker(&apple_progress()));
+        assert!(!looks_like_oc_picker(&solid(200, 100, rgb(0, 0, 0))));
+    }
+
+    #[test]
+    fn language_chooser_probe_needs_dark_card_with_accent() {
+        let mut frame = solid(200, 100, rgb(10, 10, 10));
+        rect(&mut frame, 80, 40, 120, 50, rgb(0, 122, 255));
+        assert!(is_language_chooser(&frame));
+        assert!(!is_language_chooser(&solid(200, 100, rgb(0, 0, 0))));
+        assert!(!is_language_chooser(&solid(200, 100, rgb(240, 240, 240))));
     }
 }

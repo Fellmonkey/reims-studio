@@ -322,6 +322,24 @@ pub(super) fn pipe_spawn_outcome(root: &Path, vm_name: &str, resume: bool) -> Cm
     )
 }
 
+/// First-launch automation after a pipe-driven VM start: a VM whose
+/// saved config carries an accepted autoinstall intent and which was
+/// never started (no checkpoint file, no live worker) gets its worker
+/// spawned here, in the GUI process that owns the pipe. Every later
+/// state (paused, cancelled, finished) stays an explicit panel/CLI
+/// action. Best-effort: `pipe_spawn_outcome` re-validates intent,
+/// engine and running state and its refusals are silent here — the
+/// start that triggered this already succeeded on its own merits.
+pub(super) fn autostart_after_vm_start(root: &Path, vm_name: &str) {
+    if crate::autoinstall::worker(vm_name).is_some() {
+        return;
+    }
+    if crate::autoinstall::checkpoint_path(&root.join("vms").join(vm_name)).exists() {
+        return;
+    }
+    let _ = pipe_spawn_outcome(root, vm_name, false);
+}
+
 /// The `vm autoinstall <sub>` dispatcher. `args[0]` is the subcommand
 /// (the parser keeps `vm autoinstall` as the two-word path and the
 /// subcommand in the trailing args).
@@ -364,6 +382,19 @@ mod tests {
         checkpoint.pause_reason = Some(String::from("needs_user_setup"));
         let path = crate::autoinstall::checkpoint_path(&root.join("vms").join(name));
         checkpoint.save(&path).expect("checkpoint");
+    }
+
+    #[test]
+    fn autostart_after_vm_start_skips_unconfigured_and_checkpointed_vms() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        // No vm.toml at all: the hook is a silent no-op.
+        super::autostart_after_vm_start(directory.path(), "ghost-vm");
+        assert!(crate::autoinstall::worker("ghost-vm").is_none());
+        // A written checkpoint (any earlier run) keeps later starts
+        // explicit: the hook must not spawn here either.
+        write_checkpoint(directory.path(), "ckpt-vm");
+        super::autostart_after_vm_start(directory.path(), "ckpt-vm");
+        assert!(crate::autoinstall::worker("ckpt-vm").is_none());
     }
 
     #[test]
