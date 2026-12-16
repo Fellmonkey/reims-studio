@@ -66,7 +66,7 @@ fn input(os: HostOs) -> PreflightInput {
             sound_input: Some(true),
         },
         network: NetworkInput {
-            npcap_available: Some(true),
+            capture_available: Some(true),
             linux_iproute2: Some(true),
             linux_tun_device: Some(true),
             linux_bridge_present: Some(true),
@@ -697,7 +697,7 @@ fn grouped_input_reproduces_the_flat_scenario() {
             sound_input: Some(true),
         },
         network: NetworkInput {
-            npcap_available: Some(true),
+            capture_available: Some(true),
             linux_iproute2: Some(true),
             linux_tun_device: Some(true),
             linux_bridge_present: Some(true),
@@ -843,67 +843,66 @@ fn vulkan_below_1_3_warns_not_blocks() {
     assert!(finding.message.contains("1.3"), "{}", finding.message);
 }
 
-/// Npcap backs bridge mode only: missing or unknown warns on Windows
-/// (never blocks — NAT/off VMs must still start), present stays
-/// silent like the WHPX-reset note, and Linux never reports it.
+/// The capture driver (TAP-Windows or Npcap) backs bridge mode only:
+/// missing or unknown warns on Windows (never blocks — NAT/off VMs
+/// must still start), present stays silent like the WHPX-reset note,
+/// and Linux never reports it.
 #[test]
-fn npcap_missing_warns_on_windows_without_blocking() {
+fn capture_missing_warns_on_windows_without_blocking() {
     let mut missing = input(HostOs::Windows);
-    missing.network.npcap_available = Some(false);
+    missing.network.capture_available = Some(false);
     let report = PreflightDoctor.check(&missing);
-    assert_eq!(level_of(&report, "npcap"), Some(Level::Warning));
+    assert_eq!(level_of(&report, "capture-driver"), Some(Level::Warning));
     assert!(
         !report.has_blocker(),
-        "missing Npcap must not block NAT VMs"
+        "missing capture driver must not block NAT VMs"
     );
     let finding = report
         .findings
         .iter()
-        .find(|finding| finding.code == "npcap")
-        .expect("npcap finding");
+        .find(|finding| finding.code == "capture-driver")
+        .expect("capture-driver finding");
     assert_eq!(finding.variant, "missing");
     assert!(
-        finding.message.contains("Npcap is not installed"),
+        finding.message.contains("No capture driver is installed"),
         "{}",
         finding.message
     );
 
     let mut unknown = input(HostOs::Windows);
-    unknown.network.npcap_available = None;
+    unknown.network.capture_available = None;
     let report = PreflightDoctor.check(&unknown);
-    assert_eq!(level_of(&report, "npcap"), Some(Level::Warning));
+    assert_eq!(level_of(&report, "capture-driver"), Some(Level::Warning));
     assert!(!report.has_blocker());
     assert_eq!(
         report
             .findings
             .iter()
-            .find(|finding| finding.code == "npcap")
-            .expect("npcap unknown finding")
+            .find(|finding| finding.code == "capture-driver")
+            .expect("capture-driver unknown finding")
             .variant,
         "unknown"
     );
 
     // Present: silent, so the pinned healthy-host order stands.
     let present = PreflightDoctor.check(&input(HostOs::Windows));
-    assert_eq!(level_of(&present, "npcap"), None);
+    assert_eq!(level_of(&present, "capture-driver"), None);
 
-    // Linux: Npcap is a Windows capture stack; the rule stays silent
-    // whatever the injected fact says.
+    // Linux: the capture driver is a Windows stack; the rule stays
+    // silent whatever the injected fact says.
     for available in [Some(true), Some(false), None] {
         let mut linux = input(HostOs::Linux);
-        linux.network.npcap_available = available;
+        linux.network.capture_available = available;
         let report = PreflightDoctor.check(&linux);
         assert_eq!(
-            level_of(&report, "npcap"),
+            level_of(&report, "capture-driver"),
             None,
-            "Linux must not report npcap ({available:?})"
+            "Linux must not report capture-driver ({available:?})"
         );
     }
 }
 
-/// Linux TAP bridge prerequisites: silent without bridge VMs or
-/// when everything is present; one Warning naming every missing
-/// piece (never a blocker — NAT/off still start); Windows never
+/// The TAP backend needs the TAP adapter in the Windows network
 /// reports it.
 #[test]
 fn bridge_linux_rule_warns_only_for_bridge_vms_with_missing_prerequisites() {

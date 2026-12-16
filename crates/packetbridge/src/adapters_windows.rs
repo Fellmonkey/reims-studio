@@ -236,16 +236,25 @@ pub fn list_adapters() -> Result<Vec<crate::Adapter>, Error> {
     let rows = read_all_rows()?;
     let mut result: Vec<crate::Adapter> = Vec::new();
     for row in &rows {
-        if row.interface_and_oper_status_flags & IF_FLAG_HARDWARE == 0
-            || row.interface_and_oper_status_flags & IF_FLAG_CONNECTOR_PRESENT == 0
-            || row.oper_status == IF_OPER_STATUS_NOT_PRESENT
-        {
-            continue;
-        }
         if row.interface_index == 0 || row.interface_guid.is_zero() {
             continue;
         }
         let guid = row.interface_guid.format();
+        // A TAP-Windows adapter is a virtual miniport: it carries
+        // neither the hardware nor the connector-present flag, so
+        // the physical-adapter filters would hide it — yet it is a
+        // first-class uplink choice (the TAP backend captures on it
+        // directly, and with the media status down it reads
+        // Disconnected until opened). List it by its registry
+        // identity instead of the hardware flags.
+        let is_tap = crate::tap_windows::is_tap_adapter_guid(&guid);
+        if !is_tap
+            && (row.interface_and_oper_status_flags & IF_FLAG_HARDWARE == 0
+                || row.interface_and_oper_status_flags & IF_FLAG_CONNECTOR_PRESENT == 0
+                || row.oper_status == IF_OPER_STATUS_NOT_PRESENT)
+        {
+            continue;
+        }
         result.push(crate::Adapter {
             key: crate::normalize_adapter_key(&guid),
             index: row.interface_index,

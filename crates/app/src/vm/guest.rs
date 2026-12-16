@@ -7,6 +7,7 @@
 use crate::AppError;
 use crate::AppResult;
 use crate::constants;
+use reims_core::prelude::NetworkMode;
 use std::path::{Path, PathBuf};
 
 /// Applies the host-side OpenCore settings right after VM creation, off the
@@ -111,7 +112,7 @@ pub(crate) fn xml_escape(value: &str) -> String {
 }
 
 /// Renders the LaunchAgent plist for the guest: the bridge token and the
-/// SLIRP gateway are substituted into the template's environment and the
+/// guest-to-host bridge address are substituted into the template's environment and the
 /// bridge port replaces the template's `8080`. A non-default clipboard
 /// text limit rides along as `REIMS_CLIPBOARD_MAX_BYTES` (the guest
 /// agent's legacy-text cap), inserted right after the port entry — the
@@ -126,12 +127,13 @@ pub(crate) fn render_guest_plist(
     token: &str,
     bridge_port: u16,
     clipboard_text_max_bytes: u64,
+    mode: NetworkMode,
 ) -> String {
     let plist = GUEST_AGENT_PLIST
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace("REPLACE_WITH_GENERATED_TOKEN", &xml_escape(token))
-        .replace("REPLACE_WITH_SLIRP_GATEWAY", constants::SLIRP_GATEWAY)
+        .replace("REPLACE_WITH_SLIRP_GATEWAY", constants::bridge_host(mode))
         .replace(
             &format!("<string>{}</string>", constants::DEFAULT_BRIDGE_PORT),
             &format!("<string>{bridge_port}</string>"),
@@ -163,13 +165,13 @@ pub(crate) const GUEST_CURL_OPTS: &str =
 /// `set -eu`, the bridge `base=` URL and the single-quoted bearer
 /// `token=` line. `guest_install_script` and
 /// [`guest_dns_apply_script`] both open with exactly these lines.
-fn guest_script_header(token: &str, bridge_port: u16) -> String {
+fn guest_script_header(token: &str, bridge_port: u16, mode: NetworkMode) -> String {
     format!(
         "#!/bin/sh\n\
          set -eu\n\
          base=http://{}:{bridge_port}\n\
          token={}\n",
-        constants::SLIRP_GATEWAY,
+        constants::bridge_host(mode),
         shell_quote(token)
     )
 }
@@ -199,8 +201,8 @@ fn guest_smoke_block(binary: &str, message: &str) -> String {
 /// shell-era script and lock files, and loads the new LaunchAgent.
 /// There is no shell or `swiftc` fallback: a
 /// missing binary fails the download/`curl -f` steps loudly.
-pub(crate) fn guest_install_script(token: &str, bridge_port: u16) -> String {
-    let header = guest_script_header(token, bridge_port);
+pub(crate) fn guest_install_script(token: &str, bridge_port: u16, mode: NetworkMode) -> String {
+    let header = guest_script_header(token, bridge_port, mode);
     let curl_opts = GUEST_CURL_OPTS;
     let smoke = guest_smoke_block(
         "\"$HOME/.local/share/reims/guest-agent.tmp\"",
@@ -254,7 +256,7 @@ pub(crate) const GUEST_DNS_LABEL: &str = "studio.reims.dns-proxy";
 /// `KeepAlive`, and only the conf path + bridge host in the
 /// environment — the bearer token never rides the plist, it lives in
 /// the mode-0600 conf file the apply script writes.
-pub(crate) fn guest_dns_plist() -> String {
+pub(crate) fn guest_dns_plist(mode: NetworkMode) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -286,7 +288,7 @@ pub(crate) fn guest_dns_plist() -> String {
          \t<string>{GUEST_DNS_DIR}/dns-proxy.log</string>\n\
          </dict>\n\
          </plist>\n",
-        constants::SLIRP_GATEWAY
+        constants::bridge_host(mode)
     )
 }
 
@@ -299,9 +301,9 @@ pub(crate) fn guest_dns_plist() -> String {
 /// primary service at 127.0.0.1. Every failure before that switch
 /// aborts with the guest DNS untouched (the daemon bootout in the
 /// self-test failure path is the rollback).
-pub(crate) fn guest_dns_apply_script(token: &str, bridge_port: u16) -> String {
-    let header = guest_script_header(token, bridge_port);
-    let gateway = constants::SLIRP_GATEWAY;
+pub(crate) fn guest_dns_apply_script(token: &str, bridge_port: u16, mode: NetworkMode) -> String {
+    let header = guest_script_header(token, bridge_port, mode);
+    let gateway = constants::bridge_host(mode);
     let curl_opts = GUEST_CURL_OPTS;
     let smoke = guest_smoke_block(
         "\"/tmp/reims-dns-guest-agent.tmp\"",
@@ -420,6 +422,7 @@ pub(crate) fn prepare_guest_agent(
     token: &str,
     bridge_port: &str,
     clipboard_text_max_bytes: u64,
+    mode: NetworkMode,
 ) -> AppResult<()> {
     // The port is interpolated into a shell script and a plist: parse it
     // to the numeric value actually used, never trust the raw text.
@@ -439,11 +442,11 @@ pub(crate) fn prepare_guest_agent(
     }
     let share = root.join("share");
     std::fs::create_dir_all(&share).map_err(AppError::io)?;
-    let plist = render_guest_plist(token, bridge_port, clipboard_text_max_bytes);
-    let install = guest_install_script(token, bridge_port);
-    let dns_apply = guest_dns_apply_script(token, bridge_port);
+    let plist = render_guest_plist(token, bridge_port, clipboard_text_max_bytes, mode);
+    let install = guest_install_script(token, bridge_port, mode);
+    let dns_apply = guest_dns_apply_script(token, bridge_port, mode);
     let dns_disable = guest_dns_disable_script();
-    let dns_plist = guest_dns_plist();
+    let dns_plist = guest_dns_plist(mode);
     for (name, content) in [
         ("reims-clip-agent.plist", plist.as_str()),
         ("install.sh", install.as_str()),

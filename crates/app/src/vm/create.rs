@@ -334,6 +334,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         reims_core::contracts::effective_clipboard_policy(&config)
             .limits
             .max_text_bytes,
+        reims_core::contracts::effective_network_config(&config).mode,
     )?;
     Ok(config)
 }

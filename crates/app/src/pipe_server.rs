@@ -92,7 +92,9 @@ pub(crate) fn serve(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VmPipeOp {
     Delete,
+    Start,
     Restart,
+    Resume,
     ForceStop,
     Create,
     Import,
@@ -100,14 +102,19 @@ enum VmPipeOp {
 }
 
 /// The lifecycle operation a request asks for, if any: `vm delete`,
-/// `vm restart`, `vm force-stop`, `vm stop` carrying `--force`, or a
-/// `vm create` / `vm import` / `vm set` (the last three hold the
-/// in-flight flag for their whole run and raise the inventory-rescan
-/// event on success).
+/// `vm start` / `vm restart` / `vm resume` (the adoption event makes
+/// the GUI start its guest bridge for the just-launched VM — the
+/// tick's pidfile adoption alone missed pipe starts whenever the
+/// stage gate did not fire), `vm force-stop`, `vm stop` carrying
+/// `--force`, or a `vm create` / `vm import` / `vm set` (the last
+/// three hold the in-flight flag for their whole run and raise the
+/// inventory-rescan event on success).
 fn vm_pipe_op(cmd: &[String], force: bool) -> Option<VmPipeOp> {
     match cmd {
         [verb, sub] if verb == "vm" && sub == "delete" => Some(VmPipeOp::Delete),
+        [verb, sub] if verb == "vm" && sub == "start" => Some(VmPipeOp::Start),
         [verb, sub] if verb == "vm" && sub == "restart" => Some(VmPipeOp::Restart),
+        [verb, sub] if verb == "vm" && sub == "resume" => Some(VmPipeOp::Resume),
         [verb, sub] if verb == "vm" && sub == "force-stop" => Some(VmPipeOp::ForceStop),
         [verb, sub] if verb == "vm" && sub == "stop" && force => Some(VmPipeOp::ForceStop),
         [verb, sub] if verb == "vm" && sub == "create" => Some(VmPipeOp::Create),
@@ -249,7 +256,8 @@ fn handle_line(
     }
     // Record the just-finished lifecycle operation for the GUI tick to
     // consume (the next step; here it is only plumbing): 1 = deleted full,
-    // 2 = deleted keep-files, 3 = restarted, 4 = created/imported/changed
+    // 2 = deleted keep-files, 3 = started/restarted/resumed (adopt +
+    // guest bridge), 4 = created/imported/changed
     // (the inventory is rescanned from disk on the next scan). Force-stop
     // raises no event, and a failed operation raises none either.
     if outcome.code == 0 {
@@ -261,7 +269,7 @@ fn handle_line(
                     1
                 }
             }
-            Some(VmPipeOp::Restart) => 3,
+            Some(VmPipeOp::Start | VmPipeOp::Restart | VmPipeOp::Resume) => 3,
             Some(VmPipeOp::Create | VmPipeOp::Import | VmPipeOp::Set) => 4,
             _ => 0,
         };
@@ -853,8 +861,16 @@ mod tests {
             Some(VmPipeOp::Delete)
         );
         assert_eq!(
+            vm_pipe_op(&cmd(&["vm", "start"]), false),
+            Some(VmPipeOp::Start)
+        );
+        assert_eq!(
             vm_pipe_op(&cmd(&["vm", "restart"]), false),
             Some(VmPipeOp::Restart)
+        );
+        assert_eq!(
+            vm_pipe_op(&cmd(&["vm", "resume"]), false),
+            Some(VmPipeOp::Resume)
         );
         assert_eq!(
             vm_pipe_op(&cmd(&["vm", "force-stop"]), false),

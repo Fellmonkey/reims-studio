@@ -650,6 +650,19 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
             tasks.push(crate::start_bridge(studio));
         }
     }
+    // A bridge that exited at adoption (e.g. its bind raced the
+    // previous launcher listener's TIME_WAIT sockets after a GUI
+    // restart) retries on the periodic tick while its VM stays
+    // launched; `stop` returning to `None` is the exited signal, and
+    // VM stop clears `launched` so this never resurrects a stopped
+    // VM's bridge.
+    if studio.stage == Stage::Dashboard
+        && studio.vm.launched
+        && studio.bridge.stop.is_none()
+        && studio.ticks.is_multiple_of(periodic)
+    {
+        tasks.push(crate::start_bridge(studio));
+    }
     // Log tail-follow: a VM boot change invalidates any in-flight tail
     // read (its generation no longer matches), and a followed file tab
     // of a running VM polls its log at most once a second, one read in

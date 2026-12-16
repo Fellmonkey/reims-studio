@@ -13,7 +13,7 @@ The first setup step is **Doctor**. It reports every host finding with a level (
 | `/dev/kvm` or `/dev/udmabuf` not accessible | Add your user to the `kvm` group, reload the session |
 | No `vulkaninfo` | Optional: install the Vulkan SDK so Doctor can list GPUs |
 | `libxkbcommon-x11.so.0` missing (Linux) | Install it — Debian/Ubuntu: `sudo apt install libxkbcommon-x11-0`. The base `libxkbcommon.so.0` does not satisfy winit's loader; Doctor names the package as a blocker instead of the GUI panicking |
-| Npcap not installed (Windows, warning) | Bridge mode only: install Npcap ≥ 1.83, then re-run Doctor. NAT and off modes are unaffected — see [Bridge networking](#bridge-mode-windows-npcap-missing-or-too-old) |
+| No capture driver (Windows, warning) | Bridge mode only: apply the Doctor TAP-Windows fix (silent install, no reboot) or install Npcap ≥ 1.83, then re-run Doctor. NAT and off modes are unaffected — see [Bridge networking](#bridge-mode-windows-capture-driver-missing-or-npcap-too-old) |
 | Linux TAP bridge prerequisites missing (warning) | Apply the **bridge-prepare** fix (creates `reimsbr0`) and/or install `iproute2` / load `tun`. NAT and off still work — see [Linux bridge prerequisites](#linux-bridge-prerequisites) |
 | Engine QEMU lacks the `stream` netdev (warning) | The installed engine cannot render bridge/off networking; update the engine. NAT still works |
 | Raw disks not accessible (Linux) | Apply the **raw-disks** fix (adds your account to the `disk` group + udev rule), then log in again — see [Raw disk list is empty](#raw-disk-list-is-empty-on-linux) |
@@ -72,14 +72,14 @@ After the VM is created the wizard shows the mandatory Recovery steps on the sam
 
 These errors mean the engine bundle does not match the host. Use an official release for your platform rather than a locally assembled bundle. On Linux, a `GLIBC_2.xx not found` message indicates a bundle built for a newer distribution.
 
-## Bridge mode: Windows Npcap missing or too old
+## Bridge mode: Windows capture driver missing or Npcap too old
 
-Bridge mode on Windows captures frames from the physical adapter through Npcap; NAT and off modes never touch it. Two refusals, both raised before QEMU starts:
+Bridge mode on Windows captures frames through a capture driver — TAP-Windows (installed silently by the Doctor `tap-windows` fix, no reboot) or Npcap; NAT and off modes never touch it. Refusals, all raised before QEMU starts:
 
-- `npcap is not installed (wpcap.dll/Packet.dll missing)` — install Npcap, then re-run Doctor and start again.
-- `npcap does not support per-handle send modes (needs Npcap 1.83+)` — the installed Npcap is too old for the capture hub's per-handle send modes; upgrade to Npcap 1.83 or newer.
+- No usable capture driver — apply the Doctor **Install TAP-Windows** fix (or install Npcap ≥ 1.83), then re-run Doctor and start again. The fix also joins the TAP adapter to your physical adapter automatically; selecting the TAP adapter as the uplink then gives the guest direct LAN access.
+- `npcap does not support per-handle send modes (needs Npcap 1.83+)` — the installed Npcap is too old for the capture hub's per-handle send modes; upgrade Npcap, or use the TAP-Windows path instead.
 
-Doctor's `npcap` finding is a warning in both cases (it also warns "unknown" when presence cannot be verified) and never blocks NAT/off VMs.
+Doctor's `capture-driver` finding is a warning in both cases (it also warns "unknown" when presence cannot be verified) and never blocks NAT/off VMs.
 
 ## Linux bridge prerequisites
 

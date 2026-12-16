@@ -491,20 +491,24 @@ fn network_socket_args(
                         "bridge network mode needs a bridge socket path",
                     )));
                 };
-                pairs.push((
-                    "-chardev",
-                    format!("socket,id=reimsbridge0-chardev,path={bridge_socket}"),
-                ));
+                // The engine QEMU's stream netdev takes a SocketAddress
+                // (`addr`), not a chardev: `chardev=` is rejected as an
+                // unexpected parameter. The launcher binds the unix
+                // listener before start, so QEMU connects as a client.
                 pairs.push((
                     "-netdev",
-                    String::from("stream,id=reimsbridge0,chardev=reimsbridge0-chardev"),
+                    format!("stream,id=reimsbridge0,addr.type=unix,addr.path={bridge_socket}"),
                 ));
             }
         }
+        // No PCI `addr=`: reims-ctl's own devices (graphics) claim
+        // slots first, so a pinned slot collides at device init.
+        // QEMU auto-assigns the lowest free slot deterministically
+        // for a given command shape.
         pairs.push((
             "-device",
             format!(
-                "virtio-net-pci,addr=0x4,netdev=reimsbridge0,ctrl_vq=off,mac={},romfile=",
+                "virtio-net-pci,netdev=reimsbridge0,ctrl_vq=off,mac={},romfile=",
                 spec.vm.mac
             ),
         ));
@@ -517,24 +521,38 @@ fn network_socket_args(
         "-chardev",
         format!("socket,id=reimstools-in-chardev,path={mgmt_in}"),
     ));
-    pairs.push(("-netdev", String::from("user,id=reimstools-net,ipv6=off")));
+    // The management SLIRP network lives on its own subnet
+    // (10.222.0.0/24, host alias 10.222.0.2): the guest reaches the
+    // launcher's guest-bridge server through the guestfwd rule to
+    // 127.0.0.1:{bridge_port}. No filter-redirector sits on this
+    // netdev: every redirector wiring tried on the engine fork
+    // (tx loopback, rx sink) starved SLIRP's DHCP replies before
+    // they reached the guest, while plain SLIRP on the dedicated
+    // subnet just works (the portal address is on-link, so no
+    // relay route-stripping is needed). The relay listeners below
+    // therefore stay unconnected in this shape.
+    // reconnect-ms: the guest-bridge server is started by the GUI
+    // around the same pipe start; QEMU must not die when its first
+    // connect attempt lands before the listener exists.
+    pairs.push((
+        "-chardev",
+        format!(
+            "socket,id=reimstools-guestfwd,host=127.0.0.1,port={},reconnect-ms=2000",
+            spec.bridge_port
+        ),
+    ));
+    pairs.push((
+        "-netdev",
+        format!(
+            "user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,\
+             dhcpstart=10.222.0.15,\
+             guestfwd=tcp:10.222.0.2:{0}-chardev:reimstools-guestfwd",
+            spec.bridge_port
+        ),
+    ));
     pairs.push((
         "-device",
         format!("virtio-net-pci,netdev=reimstools-net,mac={mgmt_mac},romfile="),
-    ));
-    pairs.push((
-        "-object",
-        String::from(
-            "filter-redirector,id=reimstools-filter-tx,netdev=reimstools-net,\
-             chardev=reimstools-out-chardev,queue=tx",
-        ),
-    ));
-    pairs.push((
-        "-object",
-        String::from(
-            "filter-redirector,id=reimstools-filter-rx,netdev=reimstools-net,\
-             chardev=reimstools-in-chardev,queue=rx",
-        ),
     ));
     Ok(pairs)
 }

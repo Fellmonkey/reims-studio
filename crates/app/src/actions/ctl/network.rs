@@ -17,6 +17,9 @@ pub(crate) struct NetworkSockets {
     pub mgmt_out: PathBuf,
     /// Management relay input socket (frames injected to the guest).
     pub mgmt_in: PathBuf,
+    /// The guest-bridge server port on the host loopback (the
+    /// management netdev's guestfwd target).
+    pub bridge_port: u16,
 }
 
 /// The [`NetworkSockets`] of `name` under `root`: inside the VM's ctl
@@ -49,6 +52,7 @@ pub(crate) fn network_socket_paths(root: &Path, name: &str) -> NetworkSockets {
         bridge: socket_in(&dir, "bridge.sock", "bridge", SOCKET_PATH_MAX),
         mgmt_out: socket_in(&dir, "mgmt-out.sock", "mgmt-out", SOCKET_PATH_MAX),
         mgmt_in: socket_in(&dir, "mgmt-in.sock", "mgmt-in", SOCKET_PATH_MAX),
+        bridge_port: crate::bridge_port_in(root),
     }
 }
 
@@ -56,8 +60,9 @@ pub(crate) fn network_socket_paths(root: &Path, name: &str) -> NetworkSockets {
 /// as one `extra_args` string: bridge mode's main netdev (a `stream`
 /// netdev on the packetbridge chardev, or a kernel `tap` netdev on
 /// Linux), plus (bridge and off) the management pair
-/// — a `user` netdev (`ipv6=off`) whose TX the relay strips DHCP routes
-/// from and whose injected frames come back through the second
+/// — a `user` netdev on the 10.222.0.0/24 management subnet
+/// (`ipv6=off`, guestfwd to the guest-bridge server) whose incoming
+/// DHCP replies the relay strips routes from via the rx
 /// `filter-redirector`. NAT owns nothing (empty string): its `user`
 /// netdev and forwards are the tool's own registration.
 ///
@@ -67,18 +72,59 @@ pub(crate) fn network_socket_paths(root: &Path, name: &str) -> NetworkSockets {
 /// listeners before the VM starts.
 pub(crate) fn owned_network_fragments(config: &VmConfig, sockets: &NetworkSockets) -> String {
     // On Linux the main NIC is a kernel TAP device on the host bridge
-    // (no packetbridge chardev exists on that path); everywhere else
-    // it is the packetbridge `stream` netdev. Pure dispatch here so
-    // both shapes are testable on every host.
+    // (no packetbridge chardev exists on that path). On Windows a
+    // TAP-Windows uplink renders the same direct tap netdev shape —
+    // QEMU opens the TAP adapter itself and the Windows OS bridge
+    // carries frames to the physical adapter, so no capture hub is
+    // involved; every other uplink keeps the packetbridge `stream`
+    // netdev. Pure dispatch here so both shapes are testable on
+    // every host.
     #[cfg(target_os = "linux")]
     let tap_ifname = Some(reims_packetbridge::tap_ifname_for(&config.name));
     #[cfg(not(target_os = "linux"))]
-    let tap_ifname: Option<String> = None;
+    let tap_ifname = bridge_tap_ifname(config);
     owned_network_fragments_with_tap(config, sockets, tap_ifname.as_deref())
 }
 
+/// The direct-TAP decision core: bridge mode on a TAP-Windows uplink
+/// renders the tap netdev; everything else (NAT/off, a physical
+/// uplink, an unresolvable alias) keeps the packetbridge stream.
+/// Pure, so the decision is pinned by tests on every host.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(super) fn tap_ifname_decision(
+    mode: NetworkMode,
+    is_tap_uplink: bool,
+    alias: Option<String>,
+) -> Option<String> {
+    if mode == NetworkMode::Bridge && is_tap_uplink {
+        alias.filter(|alias| !alias.trim().is_empty())
+    } else {
+        None
+    }
+}
+
+/// The TAP connection alias to name in QEMU's `tap,ifname=` for this
+/// config, when its bridge uplink is a TAP-Windows adapter. The
+/// alias is the adapter's connection name (`Connection\Name`): the
+/// engine QEMU's tap-win32 backend compares `ifname` against that
+/// name — a GUID there never matches (verified against the fork and
+/// upstream `tap-win32.c`).
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn bridge_tap_ifname(config: &VmConfig) -> Option<String> {
+    let network = effective_network_config(config);
+    let guid = network.uplink_guid.as_deref()?;
+    let is_tap = reims_packetbridge::is_tap_adapter_guid(guid);
+    let alias = if is_tap {
+        reims_packetbridge::adapter_alias_for_guid(guid)
+    } else {
+        None
+    };
+    tap_ifname_decision(network.mode, is_tap, alias)
+}
+
 /// [`owned_network_fragments`] with the bridge main-NIC shape chosen
-/// by the caller: `Some(tap)` renders the Linux kernel-TAP netdev,
+/// by the caller: `Some(tap)` renders a direct tap netdev (the Linux
+/// kernel TAP, or a Windows TAP-Windows adapter named by alias),
 /// `None` the packetbridge `stream` chardev. The netdev id is
 /// `reimsbridge0` either way, so [`strip_owned_fragments`] and the
 /// stale check recognize both shapes as owned.
@@ -102,20 +148,23 @@ pub(super) fn owned_network_fragments_with_tap(
                 ));
             }
             None => {
-                tokens.push(String::from("-chardev"));
-                tokens.push(format!(
-                    "socket,id=reimsbridge0-chardev,path={}",
-                    slash(&sockets.bridge)
-                ));
+                // The engine QEMU's stream netdev takes a
+                // SocketAddress (`addr`), not a chardev — `chardev=`
+                // is rejected as an unexpected parameter. The
+                // launcher binds the unix listener before start, so
+                // QEMU connects as a client.
                 tokens.push(String::from("-netdev"));
-                tokens.push(String::from(
-                    "stream,id=reimsbridge0,chardev=reimsbridge0-chardev",
+                tokens.push(format!(
+                    "stream,id=reimsbridge0,addr.type=unix,addr.path={}",
+                    slash(&sockets.bridge)
                 ));
             }
         }
+        // No PCI `addr=`: reims-ctl's own devices (graphics) claim
+        // slots first, so a pinned slot collides at device init.
         tokens.push(String::from("-device"));
         tokens.push(format!(
-            "virtio-net-pci,addr=0x4,netdev=reimsbridge0,ctrl_vq=off,mac={},romfile=",
+            "virtio-net-pci,netdev=reimsbridge0,ctrl_vq=off,mac={},romfile=",
             config.mac
         ));
     }
@@ -137,20 +186,28 @@ pub(super) fn owned_network_fragments_with_tap(
         "socket,id=reimstools-in-chardev,path={}",
         slash(&sockets.mgmt_in)
     ));
+    // Management SLIRP network on its own subnet (see the platform
+    // adapter for the full rationale): guestfwd reaches the
+    // guest-bridge server at 10.222.0.2:{bridge_port}; no
+    // filter-redirector sits on this netdev (every wiring starved
+    // SLIRP DHCP on the engine fork).
+    tokens.push(String::from("-chardev"));
+    // reconnect-ms: the guest-bridge server starts around the same
+    // pipe start; QEMU must not die when its first connect attempt
+    // lands before the listener exists.
+    tokens.push(format!(
+        "socket,id=reimstools-guestfwd,host=127.0.0.1,port={},reconnect-ms=2000",
+        sockets.bridge_port
+    ));
     tokens.push(String::from("-netdev"));
-    tokens.push(String::from("user,id=reimstools-net,ipv6=off"));
+    tokens.push(format!(
+        "user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,\
+         dhcpstart=10.222.0.15,\
+         guestfwd=tcp:10.222.0.2:{0}-chardev:reimstools-guestfwd",
+        sockets.bridge_port
+    ));
     tokens.push(String::from("-device"));
     tokens.push(mgmt_device);
-    tokens.push(String::from("-object"));
-    tokens.push(String::from(
-        "filter-redirector,id=reimstools-filter-tx,netdev=reimstools-net,\
-         chardev=reimstools-out-chardev,queue=tx",
-    ));
-    tokens.push(String::from("-object"));
-    tokens.push(String::from(
-        "filter-redirector,id=reimstools-filter-rx,netdev=reimstools-net,\
-         chardev=reimstools-in-chardev,queue=rx",
-    ));
     join_shell_tokens(&tokens)
 }
 

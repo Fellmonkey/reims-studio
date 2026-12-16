@@ -60,6 +60,15 @@ pub mod preflight;
 pub(crate) mod proc;
 pub mod raw_disks;
 pub mod session;
+#[cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        clippy::cast_possible_truncation,
+        reason = "SetupAPI FFI edge for silent TAP adapter creation; every block carries a SAFETY comment and all sizes are far below u32::MAX"
+    )
+)]
+pub mod tap_create;
 
 pub use adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
 pub use autostart::apply_autostart;
@@ -108,3 +117,4 @@ pub use session::{
     FULLSCREEN_HOTKEY_SUPPORTED, IME_BRIDGE_SUPPORTED, guest_window_session_is_wayland,
     guest_window_session_is_wayland_live,
 };
+pub use tap_create::create_tap_adapter;

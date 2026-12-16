@@ -44,19 +44,17 @@ args:
   -netdev
   tap,ifname=reims-maco-4c16,script=no,downscript=no,id=reimsbridge0
   -device
-  virtio-net-pci,addr=0x4,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33,romfile=
+  virtio-net-pci,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33,romfile=
   -chardev
   socket,id=reimstools-out-chardev,path=/tmp/vm/mgmt-out.sock
   -chardev
   socket,id=reimstools-in-chardev,path=/tmp/vm/mgmt-in.sock
+  -chardev
+  socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080,reconnect-ms=2000
   -netdev
-  user,id=reimstools-net,ipv6=off
+  user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,dhcpstart=10.222.0.15,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd
   -device
   virtio-net-pci,netdev=reimstools-net,mac=52:54:00:aa:bb:cc,romfile=
-  -object
-  filter-redirector,id=reimstools-filter-tx,netdev=reimstools-net,chardev=reimstools-out-chardev,queue=tx
-  -object
-  filter-redirector,id=reimstools-filter-rx,netdev=reimstools-net,chardev=reimstools-in-chardev,queue=rx
   -device
   qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7
   -device

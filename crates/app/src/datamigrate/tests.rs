@@ -297,8 +297,8 @@ fn ctl_registration_is_repaired_across_separators_and_case() {
         expected_disk: &expected_disk,
         usb_devices: &[],
         network_mode: reims_core::contracts::NetworkMode::Nat,
-        network_uplink_guid: None,
         network_mgmt_mac: None,
+        network_fragments: "",
     };
     assert!(
         !crate::actions::ctl::ctl_registration_stale(&canonical_dst, VM, ENGINE, &expectation),

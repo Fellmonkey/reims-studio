@@ -82,3 +82,18 @@ pub const DEFAULT_DISK_SIZE_GIB: u64 = 128;
 pub const DEFAULT_VCPUS: u32 = 4;
 /// Address QEMU user networking (SLIRP) gives the host, as seen from the guest.
 pub const SLIRP_GATEWAY: &str = "10.0.2.2";
+/// Host alias of the management NIC's SLIRP subnet (`10.222.0.0/24`),
+/// rendered in bridge/off modes where the main NIC is a TAP/bridge or
+/// absent and this subnet is the only guest-to-host path.
+pub const MGMT_GATEWAY: &str = "10.222.0.2";
+
+/// Address the guest uses to reach the launcher's guest bridge: the main
+/// SLIRP gateway under NAT, the management NIC's host alias under
+/// bridge/off (the main SLIRP NIC does not exist there).
+#[must_use]
+pub fn bridge_host(mode: NetworkMode) -> &'static str {
+    match mode {
+        NetworkMode::Nat => SLIRP_GATEWAY,
+        NetworkMode::Bridge | NetworkMode::Off => MGMT_GATEWAY,
+    }
+}

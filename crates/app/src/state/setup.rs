@@ -155,9 +155,9 @@ pub(crate) struct Diagnosis {
     /// host (the uplink pickers' source; empty until a Doctor run or
     /// on hosts where enumeration cannot run).
     pub(crate) network_adapters: Vec<crate::host_facts::NetworkAdapterFact>,
-    /// Whether the Npcap capture stack is installed (bridge mode
+    /// Whether a capture driver (Npcap or TAP-Windows) is installed (bridge mode
     /// needs it; Windows only — `false` elsewhere by construction).
-    pub(crate) npcap_available: bool,
+    pub(crate) capture_available: bool,
 }
 
 /// Where the macOS installer image comes from.

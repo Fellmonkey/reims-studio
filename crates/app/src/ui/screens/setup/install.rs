@@ -156,7 +156,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 theme,
                 format!(
                     "curl -fsS http://{}:{}/bootstrap | sh",
-                    crate::constants::SLIRP_GATEWAY,
+                    crate::constants::bridge_host(studio.form.network_mode),
                     studio.form.bridge_port
                 ),
             ),

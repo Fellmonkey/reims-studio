@@ -1,8 +1,9 @@
 //! Capture-device abstraction behind the hub.
 //!
 //! One capture handle pair per uplink (physical RX/TX plus a host-injection
-//! handle) is shared by every VM bridge on that uplink. The Windows backend
-//! lives in `pcap_windows`; other platforms get an honest unsupported stub.
+//! handle) is shared by every VM bridge on that uplink. The Windows
+//! backends live in `pcap_windows` (Npcap) and `tap_windows`
+//! (TAP-Windows fallback); other platforms get an honest unsupported stub.
 
 use crate::Error;
 

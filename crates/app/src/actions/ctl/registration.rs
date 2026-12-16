@@ -273,8 +273,8 @@ pub(crate) fn ctl_registration_stale(
         || ctl_network_stale(
             &text,
             expected.network_mode,
-            expected.network_uplink_guid,
             expected.network_mgmt_mac,
+            expected.network_fragments,
         )
 }
 
@@ -314,16 +314,18 @@ pub(crate) struct RegistrationExpectation<'a> {
     /// carry owned QEMU fragments in `extra_args` (see
     /// [`ctl_network_stale`]); NAT registrations must carry none.
     pub(crate) network_mode: NetworkMode,
-    /// The configured bridge uplink GUID. Recorded in the expectation
-    /// for completeness: the uplink itself lives outside the ctl
-    /// registration (the packetbridge opens it at start), so no
-    /// registration text can disagree with it — changing the uplink
-    /// needs no re-registration, only a bridge reopen.
-    pub(crate) network_uplink_guid: Option<&'a str>,
     /// The configured management NIC MAC, when one was generated. The
     /// owned fragments spell it, so a registration holding a different
     /// (or no) management MAC is stale.
     pub(crate) network_mgmt_mac: Option<&'a str>,
+    /// The owned QEMU fragments the next registration would write for
+    /// this config (`owned_network_fragments` output; empty for NAT).
+    /// Staleness judges the fragment *shape*, not just owned ids:
+    /// a registration written by an older launcher build (old stream
+    /// chardev spelling, pre-guestfwd management netdev, tx filter)
+    /// is stale even though its ids still match, so the current
+    /// shape is re-registered instead of booting the old one forever.
+    pub(crate) network_fragments: &'a str,
 }
 
 /// Whether a registration text mentions `path`: separators are normalized
@@ -538,33 +540,62 @@ pub(crate) fn ctl_gpu_stale(text: &str, gpu_select: &str) -> bool {
 }
 
 /// Whether the owned network fragments in a registration's `extra_args`
-/// match the configured network mode.
+/// match the configured network mode *and the current fragment shape*.
 ///
 /// Bridge/off modes register their QEMU networking as owned fragments
-/// (`reimsbridge0*` for the main `stream` netdev, `reimstools-*` for the
+/// (`reimsbridge0*` for the main netdev, `reimstools-*` for the
 /// management pair) through `set --extra-args`; NAT registers none. So:
 /// NAT is stale when any owned id survived a mode switch back, bridge
 /// is stale when either owned set is absent (or the recorded management
 /// MAC is not the configured one), and off is stale when the main bridge
-/// id appears or the management set vanishes. The check is a substring
-/// scan of the ctl text: the ids are launcher-owned and appear nowhere
-/// else in a registration. The uplink GUID is deliberately not judged
-/// here (see [`RegistrationExpectation::network_uplink_guid`]).
+/// id appears or the management set vanishes. Beyond ids, the expected
+/// fragment tokens themselves (`expected_fragments`, the caller-computed
+/// `owned_network_fragments` output) must all be present and no obsolete
+/// spelling may remain — otherwise a registration written by an older
+/// launcher build stays "fresh" forever and boots its stale shape.
+/// The uplink choice itself is encoded by the caller in the expected
+/// fragments, so changing it re-registers only when the shape changes.
 pub(crate) fn ctl_network_stale(
     text: &str,
     mode: NetworkMode,
-    uplink_guid: Option<&str>,
     mgmt_mac: Option<&str>,
+    expected_fragments: &str,
 ) -> bool {
-    let _ = uplink_guid;
-    let lower = text.to_lowercase();
+    /// Spellings no current registration may carry: the tx redirector
+    /// (removed — it looped guest TX through the relay), the single
+    /// `chardev=` filter spelling, and the stream chardev bridge.
+    const OBSOLETE: &[&str] = &[
+        "filter-redirector",
+        "chardev=reimsbridge0",
+        "id=reimsbridge0,chardev",
+        "chardev=reimstools-",
+    ];
+    // Quotes are stripped on both sides so a token quoted in the TOML
+    // (`"socket,id=..."`) or in the expected fragments (paths with
+    // spaces) compares by content; separators fold as elsewhere.
+    let normalize = |s: &str| s.replace('\\', "/").replace('"', "").to_lowercase();
+    let lower = normalize(text);
     let has_bridge = lower.contains("reimsbridge0");
     let has_mgmt = lower.contains("reimstools-");
     let mac_stale = mgmt_mac.is_some_and(|mac| !lower.contains(&mac.to_lowercase()));
+    let obsolete = OBSOLETE.iter().any(|marker| lower.contains(marker));
     match mode {
         NetworkMode::Nat => has_bridge || has_mgmt,
-        NetworkMode::Bridge => !has_bridge || !has_mgmt || mac_stale,
-        NetworkMode::Off => has_bridge || !has_mgmt || mac_stale,
+        NetworkMode::Bridge | NetworkMode::Off => {
+            if obsolete || mac_stale || !has_mgmt {
+                return true;
+            }
+            if mode == NetworkMode::Bridge && !has_bridge {
+                return true;
+            }
+            if mode == NetworkMode::Off && has_bridge {
+                return true;
+            }
+            let expected = normalize(expected_fragments);
+            expected
+                .split_whitespace()
+                .any(|token| !lower.contains(token))
+        }
     }
 }
 
@@ -638,8 +669,8 @@ mod tests {
                 expected_disk: &disk,
                 usb_devices: &[],
                 network_mode: NetworkMode::Nat,
-                network_uplink_guid: None,
                 network_mgmt_mac: None,
+                network_fragments: "",
             },
         )
     }
@@ -679,50 +710,97 @@ mod tests {
         ));
     }
 
-    /// Owned-fragment staleness by mode: NAT must hold none of the owned
-    /// ids, bridge needs both sets (and the configured management MAC),
-    /// off needs the management set without the main bridge id.
+    /// Owned-fragment staleness by mode AND shape: NAT must hold none
+    /// of the owned ids, bridge needs both sets (and the configured
+    /// management MAC), off needs the management set without the main
+    /// bridge id — and every expected current-shape token must be
+    /// present with no obsolete spelling left behind.
     #[test]
     fn network_owned_fragments_gate_staleness_by_mode() {
         use super::ctl_network_stale;
         use reims_core::contracts::NetworkMode;
 
         let nat_text = "extra_args = [\"-L\", \"C:/engines/e/share/qemu\"]\n";
+        // Current shapes (direct tap/stream main netdev, management
+        // subnet with guestfwd, no filter-redirector).
         let bridge_text = "extra_args = [\"-L\", \"C:/x\", \"-netdev\", \
+            \"stream,id=reimsbridge0,addr.type=unix,addr.path=C:/x/bridge.sock\", \
+            \"-chardev\", \"socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080\", \
+            \"-netdev\", \"user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd\", \
+            \"-device\", \"virtio-net-pci,netdev=reimstools-net,mac=52:54:00:AA:BB:CC,romfile=\",\"]\n";
+        let off_text = "extra_args = [\"-netdev\", \"user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd\"]\n";
+        // The pre-rework shape: plain user netdev + tx filter +
+        // single-chardev spelling. Ids all present, shape obsolete.
+        let legacy_bridge_text = "extra_args = [\"-netdev\", \
             \"stream,id=reimsbridge0,chardev=reimsbridge0-chardev\", \
             \"-netdev\", \"user,id=reimstools-net,ipv6=off\", \
-            \"-device\", \"virtio-net-pci,netdev=reimstools-net,mac=52:54:00:AA:BB:CC,romfile=\"]\n";
-        let off_text = "extra_args = [\"-netdev\", \"user,id=reimstools-net,ipv6=off\"]\n";
+            \"-device\", \"virtio-net-pci,netdev=reimstools-net,mac=52:54:00:AA:BB:CC,romfile=\", \
+            \"-object\", \"filter-redirector,id=reimstools-filter-tx,netdev=reimstools-net,chardev=reimstools-out-chardev,queue=tx\"]\n";
+        let bridge_fragments = "-netdev stream,id=reimsbridge0,addr.type=unix,addr.path=C:/x/bridge.sock \
+            -netdev user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd";
+        let off_fragments = "-netdev user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd";
 
         // NAT: clean text is fresh; any owned id left by a mode switch
         // back to NAT is stale.
-        assert!(!ctl_network_stale(nat_text, NetworkMode::Nat, None, None));
-        assert!(ctl_network_stale(bridge_text, NetworkMode::Nat, None, None));
-        assert!(ctl_network_stale(off_text, NetworkMode::Nat, None, None));
+        assert!(!ctl_network_stale(nat_text, NetworkMode::Nat, None, ""));
+        assert!(ctl_network_stale(bridge_text, NetworkMode::Nat, None, ""));
+        assert!(ctl_network_stale(off_text, NetworkMode::Nat, None, ""));
 
-        // Bridge: both owned sets plus the management MAC (matched
-        // case-insensitively) are fresh; missing either set, or a
-        // different management MAC, is stale.
+        // Bridge: both owned sets, configured management MAC
+        // (case-insensitive) and every expected token present: fresh.
         assert!(!ctl_network_stale(
             bridge_text,
             NetworkMode::Bridge,
-            Some("{12345678-9abc-def0-1122-334455667788}"),
             Some("52:54:00:aa:bb:cc"),
+            bridge_fragments,
         ));
-        assert!(ctl_network_stale(nat_text, NetworkMode::Bridge, None, None));
-        assert!(ctl_network_stale(off_text, NetworkMode::Bridge, None, None));
+        assert!(ctl_network_stale(
+            nat_text,
+            NetworkMode::Bridge,
+            None,
+            bridge_fragments
+        ));
+        assert!(ctl_network_stale(
+            off_text,
+            NetworkMode::Bridge,
+            None,
+            bridge_fragments
+        ));
         assert!(ctl_network_stale(
             bridge_text,
             NetworkMode::Bridge,
-            None,
             Some("52:54:00:11:22:33"),
+            bridge_fragments,
+        ));
+        // Shape: a legacy registration (ids present, tokens/obsolete
+        // markers wrong) is stale even with the right MAC.
+        assert!(ctl_network_stale(
+            legacy_bridge_text,
+            NetworkMode::Bridge,
+            Some("52:54:00:aa:bb:cc"),
+            bridge_fragments,
         ));
 
-        // Off: management set present and no main bridge id is fresh;
-        // a surviving main bridge id is stale.
-        assert!(!ctl_network_stale(off_text, NetworkMode::Off, None, None));
-        assert!(ctl_network_stale(bridge_text, NetworkMode::Off, None, None));
-        assert!(ctl_network_stale(nat_text, NetworkMode::Off, None, None));
+        // Off: management set present, no main bridge id, current
+        // shape: fresh; a surviving main bridge id is stale.
+        assert!(!ctl_network_stale(
+            off_text,
+            NetworkMode::Off,
+            None,
+            off_fragments
+        ));
+        assert!(ctl_network_stale(
+            bridge_text,
+            NetworkMode::Off,
+            None,
+            off_fragments
+        ));
+        assert!(ctl_network_stale(
+            nat_text,
+            NetworkMode::Off,
+            None,
+            off_fragments
+        ));
     }
 
     #[test]

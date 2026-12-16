@@ -311,7 +311,7 @@ fn linux_bridge_callout_text(studio: &Studio) -> Option<String> {
     ))
 }
 
-/// The bridge-mode section under the mode tabs: the Npcap warning
+/// The bridge-mode section under the mode tabs: the capture-driver warning
 /// when the capture stack is missing (Windows, after a Doctor run
 /// said so), the Linux prerequisite warning under the same shape
 /// (Linux, after a Doctor run), the uplink picker fed by that same
@@ -322,28 +322,44 @@ fn linux_bridge_callout_text(studio: &Studio) -> Option<String> {
 /// picker.
 pub(crate) fn bridge_section<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
-    let npcap_missing = reims_core::prelude::HostOs::current()
+    let capture_missing = reims_core::prelude::HostOs::current()
         == reims_core::prelude::HostOs::Windows
         && studio.doctor.ran_at.is_some()
-        && !studio.doctor.npcap_available;
+        && !studio.doctor.capture_available;
     let linux_missing = linux_bridge_callout_text(studio);
     let mut rows: Vec<Ui<'a>> = Vec::new();
-    if npcap_missing {
+    if capture_missing {
         rows.push(t::callout(
             tr.tr("net-mode-bridge"),
-            tr.tr("net-npcap-missing"),
+            tr.tr("net-capture-missing"),
             "info",
         ));
+        rows.push(t::secondary_icon(
+            tr.tr("net-tap-install"),
+            "download",
+            (!studio.doctor.fix_busy).then(|| Message::ApplyDoctorFix(String::from("tap-windows"))),
+        ));
+    }
+    // Direct TAP is the recommended uplink where available: it
+    // installs silently and carries LAN traffic in the kernel.
+    // Show the measured speedup next to the picker that selects it.
+    let tap_uplink_selected = studio
+        .form
+        .network_uplink_guid
+        .as_deref()
+        .is_some_and(reims_packetbridge::is_tap_adapter_guid);
+    if tap_uplink_selected {
+        rows.push(t::muted(theme, tr.tr("net-tap-speed-note")));
     }
     if let Some(text) = &linux_missing {
         rows.push(t::callout(tr.tr("net-mode-bridge"), text.clone(), "info"));
     }
     if studio.doctor.network_adapters.is_empty() {
-        if !npcap_missing && linux_missing.is_none() {
+        if !capture_missing && linux_missing.is_none() {
             rows.push(t::muted(theme, tr.tr("net-uplink-none")));
         }
     } else {
-        rows.push(uplink_picker(studio, npcap_missing));
+        rows.push(uplink_picker(studio, capture_missing));
     }
     rows.push(t::muted(theme, tr.tr("net-mode-bridge-note")));
     column(rows).spacing(tokens::GAP_XS)._boxed()

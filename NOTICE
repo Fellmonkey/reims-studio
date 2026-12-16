@@ -10,3 +10,12 @@ licenses are listed in deny.toml. Exact versions are recorded in Cargo.lock.
 Engine bundles built from steelbrain/reims-vgpu and steelbrain/qemu-reims-vgpu
 are published as separate artifacts under their upstream licenses. This
 project does not claim authorship of those engines or of their guest assets.
+
+The TAP-Windows 9.24.2 driver package bundled under
+crates/app/assets/tap0901 (oemvista.inf, tap0901.sys, tap0901.cat) is
+from the OpenVPN tap-windows6 project, licensed under the GNU General
+Public License v2. Its corresponding source is available from the
+upstream project at https://github.com/OpenVPN/tap-windows6 (tag
+release-9.24.2). The package is installed unmodified and only staged
+by the launcher's Doctor fix; the driver itself is not part of this
+project's Apache-2.0 code.

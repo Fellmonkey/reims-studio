@@ -1882,6 +1882,7 @@ fn owned_fragments_merge_is_idempotent_and_strip_removes_leftovers() {
         bridge: PathBuf::from("/tmp/vm/bridge.sock"),
         mgmt_out: PathBuf::from("/tmp/vm/mgmt-out.sock"),
         mgmt_in: PathBuf::from("/tmp/vm/mgmt-in.sock"),
+        bridge_port: 8080,
     };
     let mut bridge = planner_config(GraphicsMode::Reims);
     bridge.set_network_config(NetworkConfig {
@@ -1905,9 +1906,15 @@ fn owned_fragments_merge_is_idempotent_and_strip_removes_leftovers() {
     #[cfg(not(target_os = "linux"))]
     assert!(once.contains("stream,id=reimsbridge0"), "{once}");
     assert!(once.contains("user,id=reimstools-net,ipv6=off"), "{once}");
+    assert!(
+        once.contains("guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd"),
+        "{once}"
+    );
     assert!(once.contains("mac=52:54:00:aa:bb:cc"), "{once}");
-    assert!(once.contains("queue=tx"), "{once}");
-    assert!(once.contains("queue=rx"), "{once}");
+    assert!(
+        !once.contains("filter-redirector"),
+        "no redirector on the management netdev (every wiring starved SLIRP DHCP): {once}"
+    );
 
     // Idempotent: merging the merged result changes nothing.
     let twice = super::merge_owned_fragments(&once, &bridge, &sockets);
@@ -1935,7 +1942,7 @@ fn owned_fragments_merge_is_idempotent_and_strip_removes_leftovers() {
     {
         assert!(merged.contains("/tmp/vm/bridge.sock"), "{merged}");
         assert_eq!(
-            merged.matches("id=reimsbridge0,chardev").count(),
+            merged.matches("id=reimsbridge0,addr").count(),
             1,
             "exactly one main netdev survives: {merged}"
         );
@@ -1965,6 +1972,7 @@ fn owned_fragments_tap_shape_keeps_the_owned_id() {
         bridge: PathBuf::from("/tmp/vm/bridge.sock"),
         mgmt_out: PathBuf::from("/tmp/vm/mgmt-out.sock"),
         mgmt_in: PathBuf::from("/tmp/vm/mgmt-in.sock"),
+        bridge_port: 8080,
     };
     let mut bridge = planner_config(GraphicsMode::Reims);
     bridge.set_network_config(NetworkConfig {
@@ -1979,10 +1987,7 @@ fn owned_fragments_tap_shape_keeps_the_owned_id() {
         tap.contains("-netdev tap,ifname=reims-maco-4c16,script=no,downscript=no,id=reimsbridge0"),
         "{tap}"
     );
-    assert!(
-        tap.contains("virtio-net-pci,addr=0x4,netdev=reimsbridge0"),
-        "{tap}"
-    );
+    assert!(tap.contains("virtio-net-pci,netdev=reimsbridge0"), "{tap}");
     assert!(tap.contains("user,id=reimstools-net,ipv6=off"), "{tap}");
     assert!(!tap.contains("stream,id=reimsbridge0"), "{tap}");
     assert!(!tap.contains("bridge.sock"), "{tap}");
@@ -2008,6 +2013,44 @@ fn owned_fragments_tap_shape_keeps_the_owned_id() {
         "{off_fragments}"
     );
     assert!(!off_fragments.contains("reimsbridge0"), "{off_fragments}");
+}
+
+/// The direct-TAP decision: bridge mode on a TAP uplink with a
+/// resolvable alias renders the tap netdev; a physical uplink, a
+/// missing/blank alias, or any non-bridge mode keeps the hub stream.
+#[test]
+fn tap_ifname_decision_renders_only_for_tap_bridge_uplinks() {
+    use reims_core::contracts::NetworkMode;
+
+    assert_eq!(
+        super::tap_ifname_decision(
+            NetworkMode::Bridge,
+            true,
+            Some(String::from("Local Area Connection"))
+        ),
+        Some(String::from("Local Area Connection"))
+    );
+    assert_eq!(
+        super::tap_ifname_decision(NetworkMode::Bridge, false, Some(String::from("Ethernet"))),
+        None,
+        "physical uplinks keep the capture hub"
+    );
+    assert_eq!(
+        super::tap_ifname_decision(NetworkMode::Bridge, true, None),
+        None,
+        "an unresolvable alias falls back to the hub, never a guessed ifname"
+    );
+    assert_eq!(
+        super::tap_ifname_decision(NetworkMode::Bridge, true, Some(String::from("  "))),
+        None
+    );
+    for mode in [NetworkMode::Nat, NetworkMode::Off] {
+        assert_eq!(
+            super::tap_ifname_decision(mode, true, Some(String::from("Local Area Connection"))),
+            None,
+            "{mode:?} never renders the main tap netdev"
+        );
+    }
 }
 
 /// Socket paths: a short VM dir keeps the sockets inside it; a dir

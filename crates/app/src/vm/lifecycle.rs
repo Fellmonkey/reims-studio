@@ -101,6 +101,9 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
         .to_string_lossy()
         .into_owned();
     let start_network = effective_network_config(&start_config);
+    let network_sockets = crate::actions::ctl::network_socket_paths(&job.root, &job.name);
+    let network_fragments =
+        crate::actions::ctl::owned_network_fragments(&start_config, &network_sockets);
     let register = job.register
         || crate::actions::ctl::ctl_registration_stale(
             &job.root,
@@ -121,8 +124,8 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
                 expected_disk: &expected_disk,
                 usb_devices: &config.usb_devices,
                 network_mode: start_network.mode,
-                network_uplink_guid: start_network.uplink_guid.as_deref(),
                 network_mgmt_mac: start_network.mgmt_mac.as_deref(),
+                network_fragments: &network_fragments,
             },
         );
     if register {
@@ -146,7 +149,7 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
         crate::actions::ctl::legacy_aspect_lock_env(&config, shape_supported);
     // Bridge/off: bind the packetbridge listeners *before* QEMU starts
     // (its chardevs connect as clients), and refuse here — before any
-    // QEMU process exists — when Npcap or the uplink cannot open. A
+    // QEMU process exists — when the capture driver or the uplink cannot open. A
     // failed start closes the just-opened session again.
     open_network_session(&job.root, &job.name, &start_config)?;
     if let Err(error) = client.start(&job.name, set_legacy_aspect_lock_env) {
@@ -521,7 +524,7 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
     // Bridge/off: reopen the packetbridge session before the incoming
     // start (a suspend sealed while it was up, or this session never
     // opened it): QEMU's chardevs connect as clients at launch, and an
-    // unavailable Npcap is refused here, before QEMU exists.
+    // unavailable capture driver is refused here, before QEMU exists.
     if let Ok(config) = read_vm_config(&job.root, &job.name) {
         open_network_session(&job.root, &job.name, &config)?;
     }

@@ -376,3 +376,26 @@ fn guest_bridge_runs_in_process_and_reports_health() {
     assert!(studio.bridge.stop.is_none());
     assert!(!studio.bridge.healthy);
 }
+
+#[test]
+fn tick_restarts_an_exited_bridge_for_a_launched_vm() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.form.bridge_port = String::from("18082");
+    studio.stage = crate::Stage::Dashboard;
+    studio.vm.launched = true;
+    // Bridge is down (stop cleared, as after a failed bind at
+    // adoption): a periodic tick must bring it back while the VM
+    // stays launched.
+    for _ in 0..24 {
+        let _ = update(&mut studio, Message::Tick);
+        if studio.bridge.stop.is_some() {
+            break;
+        }
+    }
+    assert!(
+        studio.bridge.stop.is_some(),
+        "tick restarted the exited bridge"
+    );
+    stop_bridge(&mut studio);
+}

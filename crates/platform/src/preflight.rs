@@ -58,7 +58,7 @@
 //!         sound_input: Some(true),
 //!     },
 //!     network: NetworkInput {
-//!         npcap_available: Some(true),
+//!         capture_available: Some(true),
 //!         linux_iproute2: Some(true),
 //!         linux_tun_device: Some(true),
 //!         linux_bridge_present: Some(true),
@@ -322,10 +322,11 @@ pub struct AudioInput {
 }
 
 /// Packetbridge networking facts. The bridge mode forwards guest frames
-/// through Npcap capture on a physical uplink, so the Windows-only
-/// `npcap` rule judges it; every other mode (NAT, off) runs without it,
-/// which is why a missing Npcap only warns here — the bridge *plan*
-/// refuses at VM start instead of the Doctor blocking every VM.
+/// through a capture driver on the selected uplink, so the Windows-only
+/// `capture-driver` rule judges it; every other mode (NAT, off) runs
+/// without it, which is why a missing capture driver only warns here —
+/// the bridge *plan* refuses at VM start instead of the Doctor blocking
+/// every VM.
 ///
 /// On Linux bridge mode instead attaches the guest NIC to a kernel TAP
 /// device on a host bridge, so the `bridge-linux` rule judges the TAP
@@ -340,7 +341,7 @@ pub struct NetworkInput {
     /// under `System32\Npcap`). `None` when no probe could tell (a
     /// non-Windows host never asks), which warns as unknown rather than
     /// inventing either answer.
-    pub npcap_available: Option<bool>,
+    pub capture_available: Option<bool>,
     /// Whether iproute2's `ip` command is on `PATH` (Linux TAP path).
     /// `None` off Linux / when unprobed, which counts as missing.
     pub linux_iproute2: Option<bool>,
@@ -440,7 +441,7 @@ const WINDOWS_RULES: &[Rule] = &[
     whpx_rule,
     hyperv_hypervisor_rule,
     whpx_reset_rule,
-    npcap_rule,
+    capture_rule,
 ];
 
 /// Rules that only Linux runs: the kernel and its device nodes.
@@ -704,34 +705,36 @@ fn probe_whpx_reset_partition() -> bool {
 /// [`whpx_reset_rule`], a present Npcap stays silent (no Ok row), so a
 /// healthy host's finding order is unchanged. `None` (the probe could
 /// not tell) warns as unknown rather than inventing installed/missing.
-fn npcap_rule(input: &PreflightInput, context: &mut CheckContext) {
+fn capture_rule(input: &PreflightInput, context: &mut CheckContext) {
     if input.host.os != HostOs::Windows {
         return;
     }
-    match input.network.npcap_available {
+    match input.network.capture_available {
         Some(true) => {}
         Some(false) => context.push(Finding::keyed(
-            "npcap",
+            "capture-driver",
             Level::Warning,
             "missing",
-            "Npcap is not installed: bridge networking mode is unavailable \
-             (NAT and off modes are unaffected). Install Npcap to bridge a \
-             guest to a physical uplink.",
+            "No capture driver is installed (Npcap or TAP-Windows): bridge \
+             networking mode is unavailable (NAT and off modes are \
+             unaffected). Install a capture driver to bridge a guest to \
+             a physical uplink.",
             Vec::new(),
         )),
         None => context.push(Finding::keyed(
-            "npcap",
+            "capture-driver",
             Level::Warning,
             "unknown",
-            "Npcap presence could not be verified: bridge networking mode \
-             may be unavailable. NAT and off modes are unaffected.",
+            "Capture driver presence could not be verified (Npcap or \
+             TAP-Windows): bridge networking mode may be unavailable. \
+             NAT and off modes are unaffected.",
             Vec::new(),
         )),
     }
 }
 
 /// Linux bridge networking runs the guest NIC over a kernel TAP device
-/// attached to a host bridge — no capture stack, hence no `npcap` rule
+/// attached to a host bridge — no capture stack, hence no `capture-driver` rule
 /// here. The path still needs host prerequisites: iproute2 (`ip`), the
 /// `/dev/net/tun` device, and a bridge interface to attach to (the
 /// shared `reimsbr0` the `bridge-prepare` fix creates, or a bridge the

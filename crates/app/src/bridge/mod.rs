@@ -233,6 +233,7 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
         crate::current_clipboard_policy(studio)
             .limits
             .max_text_bytes,
+        studio.form.network_mode,
     ) {
         studio.push_log(
             studio

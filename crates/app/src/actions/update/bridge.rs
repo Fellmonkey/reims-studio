@@ -49,7 +49,7 @@ pub(super) fn type_guest_setup_task(studio: &Studio) -> Task<Message> {
     let socket = crate::vm_qmp_socket(studio);
     let command = format!(
         "curl -fsS http://{}:{port}/bootstrap | sh",
-        crate::constants::SLIRP_GATEWAY
+        crate::constants::bridge_host(studio.form.network_mode)
     );
     Task::perform(
         async move {
@@ -841,6 +841,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                 &token,
                 &port.to_string(),
                 current_clipboard_policy(studio).limits.max_text_bytes,
+                studio.form.network_mode,
             ) {
                 Err(error) => {
                     let text = studio
@@ -856,7 +857,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     studio.push_log(text);
                     let command = format!(
                         "curl -fsS http://{}:{port}/bootstrap | sh",
-                        crate::constants::SLIRP_GATEWAY
+                        crate::constants::bridge_host(studio.form.network_mode)
                     );
                     clipboard::write(command).map(|_| Message::ClipboardWritten)
                 }

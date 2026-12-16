@@ -38,14 +38,15 @@ pub(crate) use env::{
     ASPECT_LOCK_ENV, HOST_DROP_TOKEN_ENV, HOST_DROP_URL_ENV, graphics_flag_value,
     host_drop_env_enabled, legacy_aspect_lock_env, win32_native_aio_refusal,
 };
+#[cfg(not(target_os = "linux"))]
+pub(crate) use network::bridge_tap_ifname;
+pub(crate) use network::{merge_owned_fragments, network_socket_paths, owned_network_fragments};
 #[cfg(test)]
-use network::owned_network_fragments_with_tap;
-pub(crate) use network::{merge_owned_fragments, network_socket_paths};
+use network::{owned_network_fragments_with_tap, tap_ifname_decision};
 
-// Test-only network names the ctl tests reach through `super::`
-// (production registration uses the two names above).
+// Test-only network names the ctl tests reach through `super::`.
 #[cfg(test)]
-use network::{NetworkSockets, owned_network_fragments, strip_owned_fragments};
+use network::{NetworkSockets, strip_owned_fragments};
 
 #[cfg(test)]
 use socket::{OWN_QMP_SOCKET, hashed_socket_name, qmp_socket_made};

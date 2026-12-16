@@ -23,7 +23,7 @@ pub(crate) const CTL_QEMU_COMPAT_ENV: &str = "REIMS_CTL__QEMU";
 ///
 /// Verified against the bundled QEMU with `info network`: `net=10.0.2.0`,
 /// so the guest reaches the host bridge at `10.0.2.2`.
-pub(crate) use reims_core::contracts::SLIRP_GATEWAY;
+pub(crate) use reims_core::contracts::bridge_host;
 
 /// Default guest bridge port, mirrored in the bundled guest LaunchAgent.
 pub(crate) const DEFAULT_BRIDGE_PORT: &str = "8080";

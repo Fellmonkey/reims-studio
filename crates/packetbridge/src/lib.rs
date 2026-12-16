@@ -30,7 +30,7 @@
 //! `ws2_32.dll` instead of `windows-sys` because the workspace
 //! architecture gate confines the `windows-sys` bindings to the platform
 //! layer. All `unsafe` is confined to the FFI modules (`pcap_windows`,
-//! `adapters_windows`, `uplink_windows`, `unix_sock`).
+//! `tap_windows`, `adapters_windows`, `uplink_windows`, `unix_sock`).
 
 pub mod frame;
 pub mod host;
@@ -60,6 +60,8 @@ mod adapters_windows;
 mod pcap_other;
 #[cfg(windows)]
 mod pcap_windows;
+#[cfg(windows)]
+mod tap_windows;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -530,14 +532,98 @@ pub fn list_adapters() -> Result<Vec<Adapter>, Error> {
     adapters_impl::list_adapters()
 }
 
-/// Whether the Windows capture backend (Npcap binaries) is installed
-/// (no DLL is loaded by this probe on Windows). On Linux this stays the
-/// capture answer — `Unsupported` — and is *not* the bridge
-/// availability signal: Linux callers use [`linux_tap_available`] /
-/// [`linux_prerequisites`] instead, because the Linux main NIC runs
-/// over a kernel TAP device, never through the capture hub.
+/// Whether a Windows capture backend is usable: Npcap present **or**
+/// any TAP-Windows adapter registered (no DLL is loaded by this probe
+/// on Windows). On Linux this stays the capture answer —
+/// `Unsupported` — and is *not* the bridge availability signal: Linux
+/// callers use [`linux_tap_available`] / [`linux_prerequisites`]
+/// instead, because the Linux main NIC runs over a kernel TAP device,
+/// never through the capture hub.
 pub fn available() -> Result<(), Error> {
-    pcap_impl::available()
+    #[cfg(windows)]
+    {
+        match pcap_impl::available() {
+            Ok(()) => Ok(()),
+            Err(npcap_err) => tap_windows::available().map_err(|_| npcap_err),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        pcap_impl::available()
+    }
+}
+
+/// GUIDs (`{...}` form) of every registered TAP-Windows adapter.
+/// Empty off Windows or when none is registered. The app layer uses
+/// this to recognize the TAP adapter in host probes (for example the
+/// Windows network-bridge membership check) without duplicating the
+/// registry enumeration.
+#[cfg(windows)]
+pub fn tap_adapter_guids() -> Vec<String> {
+    tap_windows::list_tap_adapters()
+        .iter()
+        .map(|adapter| adapter.guid.clone())
+        .collect()
+}
+
+/// GUIDs of every registered TAP-Windows adapter (non-Windows: none).
+#[cfg(not(windows))]
+pub fn tap_adapter_guids() -> Vec<String> {
+    Vec::new()
+}
+
+/// Whether `guid` (any spelling) names a TAP-Windows adapter.
+/// Always `false` off Windows.
+#[cfg(windows)]
+pub fn is_tap_adapter_guid(guid: &str) -> bool {
+    tap_windows::is_tap_adapter_guid(guid)
+}
+
+/// Whether `guid` names a TAP-Windows adapter (non-Windows: never).
+#[cfg(not(windows))]
+pub fn is_tap_adapter_guid(_guid: &str) -> bool {
+    false
+}
+
+/// The connection alias (the `Connection\Name` registry value, as
+/// [`list_adapters`] reports it) of the adapter named by `guid`, in
+/// any spelling. This is the spelling QEMU's Windows tap netdev
+/// looks up (`tap-win32.c` compares `ifname` against the connection
+/// name — a GUID there never matches). `None` off Windows, for an
+/// unknown GUID, or when enumeration fails.
+#[cfg(windows)]
+pub fn adapter_alias_for_guid(guid: &str) -> Option<String> {
+    let want = normalize_adapter_key(guid);
+    if want.is_empty() {
+        return None;
+    }
+    list_adapters()
+        .ok()?
+        .into_iter()
+        .find(|adapter| adapter.key == want)
+        .map(|adapter| adapter.name)
+}
+
+/// The connection alias of `guid` (non-Windows: none).
+#[cfg(not(windows))]
+pub fn adapter_alias_for_guid(_guid: &str) -> Option<String> {
+    None
+}
+
+/// Opens the capture backend for one adapter: the TAP-Windows backend
+/// when `guid` names a TAP adapter, the Npcap backend otherwise.
+#[cfg(windows)]
+fn open_capture_backend(guid: &str, promiscuous: bool) -> Result<Arc<dyn CaptureDevice>, Error> {
+    if tap_windows::is_tap_adapter_guid(guid) {
+        return tap_windows::open_capture(guid, promiscuous);
+    }
+    pcap_impl::open_capture(guid, promiscuous)
+}
+
+/// Opens the capture backend for one adapter (non-Windows: the stub).
+#[cfg(not(windows))]
+fn open_capture_backend(guid: &str, promiscuous: bool) -> Result<Arc<dyn CaptureDevice>, Error> {
+    pcap_impl::open_capture(guid, promiscuous)
 }
 
 /// Validates that the selected adapter can serve as an uplink without
@@ -552,7 +638,7 @@ pub fn check_adapter(guid: &str, index: u32) -> Result<(), Error> {
     }
     #[cfg(windows)]
     {
-        let capture = pcap_impl::open_capture(&resolved.capture_guid, true)?;
+        let capture = open_capture_backend(&resolved.capture_guid, true)?;
         capture.close();
     }
     #[cfg(not(windows))]
@@ -906,7 +992,7 @@ fn acquire_hub(cfg: &BridgeConfig) -> Result<Arc<HubInner>, Error> {
             return Ok(existing);
         }
     }
-    let capture = pcap_impl::open_capture(&resolved.capture_guid, !resolved.wireless)?;
+    let capture = open_capture_backend(&resolved.capture_guid, !resolved.wireless)?;
     let carrier_index = resolved.carrier_index;
     let provider: host::AddressProvider = Arc::new(move || {
         #[cfg(windows)]

@@ -60,6 +60,7 @@ pub struct HostFix {
 pub(crate) const FIX_CODES: &[&str] = &[
     "whpx",
     "hyperv_hypervisor",
+    "tap-windows",
     "udmabuf",
     "kvm",
     "vm.max_map_count",
@@ -97,13 +98,16 @@ const MIN_TTL_TMPFILES: &str = "w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0";
 const KVM_IGNORE_MSRS_MODPROBE: &str = "options kvm ignore_msrs=Y";
 
 /// Host fixes for this OS, in the order the upstream scripts handle them.
-pub fn fixes(os: HostOs, memory_mib: u64) -> Vec<HostFix> {
+/// `root` is the portable root (the TAP-Windows fix stages its
+/// bundled driver files under it at apply time).
+pub fn fixes(os: HostOs, memory_mib: u64, root: &Path) -> Vec<HostFix> {
     match os {
         HostOs::Windows => {
             let (hypervisor_platform, hyperv_hypervisor) = windows_feature_states();
             vec![
                 whpx_fix(hypervisor_platform == Some(1)),
                 hyperv_hypervisor_fix(hyperv_hypervisor == Some(1)),
+                tap_fix(root, tap_done()),
             ]
         }
         HostOs::Linux => linux_fixes(memory_mib),
@@ -208,6 +212,139 @@ fn hyperv_hypervisor_fix(done: bool) -> HostFix {
         command: hyperv_hypervisor_command(),
         done,
         restart: true,
+    }
+}
+
+/// Whether a packet-capture backend is already usable on Windows:
+/// Npcap present or a TAP-Windows adapter registered (the same
+/// probe packetbridge's `available()` runs), so the fix's done
+/// state and the bridge plan can never disagree.
+fn tap_done() -> bool {
+    reims_packetbridge::available().is_ok()
+}
+
+/// PowerShell body (with `$tap` preset to the TAP adapter GUID)
+/// joining that adapter to the physical adapter carrying the
+/// default IPv4 route in the Windows network bridge: `netsh bridge
+/// create`, falling back to `netsh bridge add` into the first
+/// existing bridge when create refuses (the physical side already
+/// bridged). Idempotent — an already-bridged TAP exits 0 untouched —
+/// and success is re-verified against `netsh bridge show adapter`
+/// before the script may exit 0. Failure exits 1. This is an
+/// invisible implementation detail of the TAP paths (the install
+/// fix and the first bridge-mode start), never a separate user step.
+const TAP_BRIDGE_BODY: &str = r#"function Test-Bridged { $row = (netsh bridge show adapter | Where-Object { $_ -match [regex]::Escape($tap) } | Select-Object -First 1); if (-not $row) { return $false }; $t = ($row -split '\s+'); return ($t[$t.Count-3] -eq 'Yes') }; if (Test-Bridged) { exit 0 }; $phys = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Sort-Object RouteMetric | Select-Object -First 1; if (-not $phys) { exit 1 }; $adapter = Get-NetAdapter -InterfaceIndex $phys.InterfaceIndex; if (-not $adapter.HardwareInterface -or $adapter.MediaType -ne '802.3') { $adapter = Get-NetAdapter | Where-Object { $_.HardwareInterface -and $_.Status -eq 'Up' -and $_.MediaType -eq '802.3' } | Select-Object -First 1 }; if (-not $adapter) { exit 1 }; $pg = $adapter.InterfaceGuid; if (-not $pg) { exit 1 }; netsh bridge create "$tap" "$pg" | Out-Null; if ($LASTEXITCODE -ne 0) { $list = (netsh bridge list) -join "`n"; $m = [regex]::Matches($list, '\{[0-9A-Fa-f-]+\}') | Select-Object -First 1; if (-not $m) { exit 1 }; netsh bridge add "$tap" to "$($m.Value)" | Out-Null; if ($LASTEXITCODE -ne 0) { exit 1 } }; if (Test-Bridged) { } else { exit 1 }"#;
+
+/// The elevated command joining `tap_guid` to the physical adapter
+/// (see [`TAP_BRIDGE_BODY`]), for the start-time prepare below.
+#[cfg(any(not(target_os = "linux"), test))]
+fn tap_bridge_command(tap_guid: &str) -> String {
+    let inner = format!("try {{ $tap = \"{tap_guid}\"; {TAP_BRIDGE_BODY} }} catch {{ exit 1 }}");
+    format!(
+        "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command','{inner}' | Out-Null"
+    )
+}
+
+/// Ensures the TAP-Windows adapter named by `tap_guid` (any
+/// spelling) is a member of the Windows network bridge, creating
+/// the membership elevated when missing (one UAC prompt; a warm,
+/// already-bridged adapter still pays the prompt because the check
+/// itself runs elevated — callers probe cheaply first). This is the
+/// bridge-mode start's prepare step, mirroring the Linux TAP
+/// preparation: the user never bridges adapters by hand.
+///
+/// # Errors
+///
+/// Returns the elevated command's failure text (prompt cancelled,
+/// timeout, or the membership could not be created/verified).
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn ensure_tap_bridged(tap_guid: &str) -> Result<(), String> {
+    let fix = HostFix {
+        code: "tap-windows",
+        title: String::from("TAP-Windows network membership"),
+        detail: String::new(),
+        variant: "pending",
+        params: Vec::new(),
+        command: tap_bridge_command(tap_guid),
+        done: false,
+        restart: false,
+    };
+    apply(HostOs::Windows, &fix)?;
+    Ok(())
+}
+
+/// The elevated command installing the TAP-Windows driver silently:
+/// stage the bundled driver package with `pnputil`, let the
+/// launcher's own `--tap-create` helper (SetupAPI) create the
+/// adapter instance if none exists yet, then join that adapter to
+/// the physical adapter in the Windows network bridge (see
+/// [`TAP_BRIDGE_BODY`]) — all behind the one elevated prompt. No
+/// installer wizard, no reboot, no manual bridge step: the device
+/// starts as soon as it is registered. The driver files are
+/// extracted next to the command's fixed paths by
+/// [`extract_tap_driver`] before this runs (see `apply` callers).
+fn tap_install_command(root: &Path) -> String {
+    let dir = root.join("cache").join("tap0901");
+    let exe = std::env::current_exe().unwrap_or_default();
+    let inner = format!(
+        "try {{ $d = \"{}\"; pnputil.exe /add-driver \"$d\\oemvista.inf\" /install | Out-Null; if ($LASTEXITCODE -ne 0) {{ exit 1 }}; & \"{}\" --tap-create \"$d\\oemvista.inf\"; if ($LASTEXITCODE -ne 0) {{ exit 1 }}; $ta = Get-NetAdapter | Where-Object {{ $_.InterfaceDescription -like '*TAP-Windows*' }} | Select-Object -First 1; if (-not $ta) {{ exit 1 }}; $tap = $ta.InterfaceGuid; {TAP_BRIDGE_BODY} exit 0 }} catch {{ exit 1 }}",
+        dir.display(),
+        exe.display()
+    );
+    format!(
+        "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command','{inner}' | Out-Null"
+    )
+}
+
+/// The bundled TAP-Windows 9.24.2 driver package (OpenVPN
+/// tap-windows6, GPLv2 — see NOTICE), embedded so the fix needs no
+/// download at apply time.
+const TAP_INF: &[u8] = include_bytes!("../assets/tap0901/oemvista.inf");
+const TAP_SYS: &[u8] = include_bytes!("../assets/tap0901/tap0901.sys");
+const TAP_CAT: &[u8] = include_bytes!("../assets/tap0901/tap0901.cat");
+
+/// Stages the bundled TAP-Windows driver files under
+/// `<root>/cache/tap0901/` for [`tap_install_command`]. Idempotent
+/// (atomic replace per file).
+///
+/// # Errors
+///
+/// Returns the first staging failure as text.
+pub(crate) fn extract_tap_driver(root: &Path) -> Result<(), String> {
+    let dir = root.join("cache").join("tap0901");
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    for (name, bytes) in [
+        ("oemvista.inf", TAP_INF),
+        ("tap0901.sys", TAP_SYS),
+        ("tap0901.cat", TAP_CAT),
+    ] {
+        reims_core::fsutil::write_atomic(&dir.join(name), bytes)
+            .map_err(|error| format!("cannot stage {name}: {error}"))?;
+    }
+    Ok(())
+}
+
+fn tap_fix(root: &Path, done: bool) -> HostFix {
+    HostFix {
+        code: "tap-windows",
+        title: String::from("TAP-Windows packet driver"),
+        detail: if done {
+            String::from(
+                "A capture driver is already installed. Bridge networking can capture frames.",
+            )
+        } else {
+            String::from(
+                "Installs the TAP-Windows driver silently (driver staging, \
+                 adapter creation, and joining the physical adapter; \
+                 administrator rights asked once); no installer wizard.",
+            )
+        },
+        variant: if done { "done" } else { "pending" },
+        params: Vec::new(),
+        command: tap_install_command(root),
+        done,
+        restart: false,
     }
 }
 
@@ -663,6 +800,83 @@ mod tests {
         assert!(
             crate::host_setup::FIX_CODES.contains(&"hyperv_hypervisor"),
             "the new fix code must be registered for the help ratchet"
+        );
+    }
+
+    #[test]
+    fn tap_fix_installs_the_driver_silently() {
+        let root = std::path::Path::new("C:/portable");
+        let fix = crate::host_setup::tap_fix(root, false);
+        assert_eq!(fix.code, "tap-windows");
+        assert!(!fix.done);
+        assert!(
+            fix.command.contains("pnputil.exe /add-driver"),
+            "silent driver staging, no wizard: {}",
+            fix.command
+        );
+        assert!(
+            fix.command.contains("oemvista.inf"),
+            "bundled driver package: {}",
+            fix.command
+        );
+        assert!(
+            fix.command.contains("--tap-create"),
+            "adapter creation via the launcher helper: {}",
+            fix.command
+        );
+        assert!(
+            fix.command.contains("netsh bridge create"),
+            "the same elevated run joins the adapter to the physical one: {}",
+            fix.command
+        );
+        assert!(
+            fix.command
+                .contains("Start-Process powershell.exe -Verb RunAs -Wait"),
+            "one elevated UAC prompt, like the whpx fix: {}",
+            fix.command
+        );
+        assert!(
+            crate::host_setup::FIX_CODES.contains(&"tap-windows"),
+            "the new fix code must be registered for the help ratchet"
+        );
+        // Extraction stages exactly the three catalog-bound files.
+        let directory = tempfile::tempdir().expect("temp dir");
+        crate::host_setup::extract_tap_driver(directory.path()).expect("extract");
+        let dir = directory.path().join("cache/tap0901");
+        assert!(dir.join("oemvista.inf").is_file());
+        assert_eq!(
+            std::fs::read(dir.join("tap0901.sys")).expect("sys"),
+            crate::host_setup::TAP_SYS
+        );
+        assert_eq!(
+            std::fs::read(dir.join("tap0901.cat")).expect("cat"),
+            crate::host_setup::TAP_CAT
+        );
+    }
+
+    #[test]
+    fn tap_bridge_command_joins_via_netsh_idempotently() {
+        let command =
+            crate::host_setup::tap_bridge_command("{12345678-9ABC-DEF0-1122-334455667788}");
+        assert!(
+            command.contains("netsh bridge create"),
+            "silent membership creation: {command}"
+        );
+        assert!(
+            command.contains("netsh bridge add"),
+            "fallback into an existing bridge: {command}"
+        );
+        assert!(
+            command.contains("netsh bridge show adapter"),
+            "idempotence + verification probe: {command}"
+        );
+        assert!(
+            command.contains("12345678-9ABC-DEF0-1122-334455667788"),
+            "the TAP GUID is interpolated: {command}"
+        );
+        assert!(
+            command.contains("Start-Process powershell.exe -Verb RunAs -Wait"),
+            "one elevated UAC prompt, like the other fixes: {command}"
         );
     }
 

@@ -75,6 +75,9 @@ pub(crate) enum BootArgs {
     Cli(Vec<String>),
     /// `--mcp …`: MCP server over stdio, with its arguments (`--portable`).
     Mcp(Vec<String>),
+    /// `--tap-create <inf>`: internal elevated helper for the
+    /// TAP-Windows install fix (creates the adapter instance).
+    TapCreate(std::path::PathBuf),
     /// `--help`/`-h`: print the usage and exit.
     Help,
 }
@@ -92,7 +95,7 @@ pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
         if let Some(other) = args.iter().find(|arg| {
             matches!(
                 arg.as_str(),
-                "--cli" | "--check" | "--e2e" | "--mcp" | "--help" | "-h"
+                "--cli" | "--check" | "--e2e" | "--mcp" | "--help" | "-h" | "--tap-create"
             )
         }) {
             return Err(format!(
@@ -113,6 +116,12 @@ pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
         Some("--e2e") => Ok(BootArgs::E2e),
         Some("--cli") => Ok(BootArgs::Cli(args[1..].to_vec())),
         Some("--mcp") => Ok(BootArgs::Mcp(args[1..].to_vec())),
+        Some("--tap-create") => match args.get(1..) {
+            Some([inf]) => Ok(BootArgs::TapCreate(std::path::PathBuf::from(inf))),
+            _ => Err(String::from(
+                "Usage: reims-studio --tap-create <driver-inf-path>",
+            )),
+        },
         Some("--help" | "-h") => Ok(BootArgs::Help),
         Some(other) => Err(format!("Unknown option: {other}")),
     }
@@ -170,6 +179,19 @@ pub fn run() -> iced::Result {
         Ok(BootArgs::Mcp(rest)) => {
             console::attach_for_cli();
             std::process::exit(crate::mcp::run(&rest));
+        }
+        Ok(BootArgs::TapCreate(inf)) => {
+            console::attach_for_cli();
+            match reims_platform::create_tap_adapter(&inf) {
+                Ok(()) => {
+                    println!("TAP-Windows adapter ready");
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
         }
         Ok(BootArgs::Help) => {
             console::attach_for_cli();
@@ -1055,7 +1077,7 @@ pub(crate) fn boot_from(
             whpx_pending_reboot: false,
             // Filled by the launch Doctor run (see `run_doctor`).
             network_adapters: Vec::new(),
-            npcap_available: false,
+            capture_available: false,
         },
         metrics: MetricsState {
             host_available_mib: None,
@@ -1322,6 +1344,26 @@ mod tests {
             words(&["--background", "--mcp"]),
             words(&["--mcp", "--start-vm"]),
             words(&["--start-vm", "--mcp", "--portable=/tmp/x"]),
+        ] {
+            assert!(
+                parse_boot_args(&args).is_err(),
+                "{args:?} must be a usage error"
+            );
+        }
+    }
+
+    #[test]
+    fn tap_create_mode_takes_exactly_one_inf_argument() {
+        assert_eq!(
+            parse_boot_args(&words(&["--tap-create", "C:/drv/oemvista.inf"])),
+            Ok(BootArgs::TapCreate(std::path::PathBuf::from(
+                "C:/drv/oemvista.inf"
+            )))
+        );
+        for args in [
+            words(&["--tap-create"]),
+            words(&["--tap-create", "a.inf", "b.inf"]),
+            words(&["--background", "--tap-create", "a.inf"]),
         ] {
             assert!(
                 parse_boot_args(&args).is_err(),

@@ -21,6 +21,12 @@ use std::sync::{Mutex, OnceLock};
 struct PacketBridgeSession {
     bridge: Option<reims_packetbridge::Bridge>,
     relay: Option<reims_packetbridge::relay::ManagementRelay>,
+    /// Windows direct-TAP holder key (the normalized TAP adapter
+    /// GUID) when this session's main NIC is a QEMU tap netdev on
+    /// that adapter: the TAP driver admits one opener, so the
+    /// registry doubles as the exclusivity check for a second VM
+    /// naming the same adapter. `None` on every other path.
+    windows_tap: Option<String>,
     /// The TAP interface this session prepared for the VM (Linux
     /// bridge mode only).
     linux_tap: Option<String>,
@@ -85,6 +91,11 @@ pub(crate) fn bridge_stats(name: &str) -> Option<(u64, u64, u64, bool)> {
         if let Some(bridge) = session.bridge.as_ref() {
             let (sent, received) = bridge.stats();
             return Some((sent, received, bridge.dropped(), false));
+        }
+        if session.windows_tap.is_some() {
+            // Direct Windows TAP: QEMU owns the adapter; no hub (and
+            // currently no counter source) stands behind it.
+            return None;
         }
         session.linux_tap.clone()?
     };
@@ -161,9 +172,12 @@ pub(crate) fn close_network_session(name: &str) {
 /// guest chardevs can connect as clients. On Linux bridge mode opens
 /// no listener at all: it prepares the VM's kernel TAP device on the
 /// selected bridge instead (see `prepare_linux_bridge_tap`), and only
-/// the relay binds. An unavailable Npcap (on Windows) or a
-/// down/wireless/missing uplink (everywhere) is refused here, before
-/// QEMU exists.
+/// the relay binds. On Windows a TAP-Windows uplink opens no hub at
+/// all (QEMU's tap netdev owns the adapter; this session only records
+/// the holder and checks the OS bridge membership). An unavailable
+/// capture driver (on Windows hub paths), an unbridged or doubly-held
+/// TAP adapter, or a down/wireless/missing uplink (everywhere) is
+/// refused here, before QEMU exists.
 pub(super) fn open_network_session(
     root: &Path,
     name: &str,
@@ -179,6 +193,7 @@ pub(super) fn open_network_session(
     let mut session = PacketBridgeSession {
         bridge: None,
         relay: None,
+        windows_tap: None,
         linux_tap: None,
         linux_tap_created: false,
     };
@@ -199,44 +214,83 @@ pub(super) fn open_network_session(
             session.linux_tap = Some(tap);
             session.linux_tap_created = created;
         }
-        // Windows (and every other non-Linux host): the packetbridge
-        // capture hub. Adapter matching is delegated to the crate's
-        // `resolve_by_key` — the single point that keeps stored
-        // `"{GUID}"` spellings matching — instead of re-implementing
-        // GUID normalization here.
+        // Windows (and every other non-Linux host): a TAP-Windows
+        // uplink renders the direct tap netdev — QEMU opens the TAP
+        // adapter itself (by connection alias) and the Windows OS
+        // bridge carries frames to the physical adapter, so no
+        // capture hub is opened. Every other uplink keeps the
+        // packetbridge capture hub. Adapter matching is delegated to
+        // the crate's `resolve_by_key` — the single point that keeps
+        // stored `"{GUID}"` spellings matching — instead of
+        // re-implementing GUID normalization here.
         #[cfg(not(target_os = "linux"))]
         {
-            reims_packetbridge::available()
-                .map_err(|error| format!("cannot start bridge networking for {name}: {error}"))?;
             if network.needs_uplink() {
                 return Err(format!(
                     "cannot start bridge networking for {name}: no uplink adapter is configured"
                 ));
             }
             let stored_key = network.uplink_guid.as_deref().unwrap_or_default();
-            let resolved = reims_packetbridge::resolve_by_key(stored_key).map_err(|error| {
-                format!(
-                    "cannot start bridge networking for {name}: uplink adapter {stored_key} was not found or cannot bridge: {error}"
-                )
-            })?;
-            if resolved.wireless {
-                return Err(format!(
-                    "cannot start bridge networking for {name}: {}",
-                    reims_packetbridge::WIRELESS_UPLINK_UNSUPPORTED
-                ));
+            if reims_packetbridge::is_tap_adapter_guid(stored_key) {
+                // Direct TAP: refuse a second simultaneous opener
+                // (the TAP driver admits one) here, before QEMU
+                // exists. The alias lookup doubles as the
+                // adapter-still-exists check. Bridge membership is
+                // created automatically when missing (the elevated
+                // netsh prepare, mirroring the Linux TAP prep) — the
+                // user never bridges adapters by hand.
+                if reims_packetbridge::adapter_alias_for_guid(stored_key).is_none() {
+                    return Err(format!(
+                        "cannot start bridge networking for {name}: TAP-Windows adapter {stored_key} was not found"
+                    ));
+                }
+                if crate::host_facts::tap_adapter_bridged() == Some(false) {
+                    crate::host_setup::ensure_tap_bridged(stored_key).map_err(|error| {
+                        format!(
+                            "cannot start bridge networking for {name}: joining the TAP-Windows adapter to the physical adapter failed: {error}"
+                        )
+                    })?;
+                }
+                let holder_key = reims_packetbridge::normalize_adapter_key(stored_key);
+                if let Ok(sessions) = network_sessions().lock()
+                    && let Some((other, _)) = sessions.iter().find(|(other_name, other_session)| {
+                        other_name.as_str() != name
+                            && other_session.windows_tap.as_deref() == Some(holder_key.as_str())
+                    })
+                {
+                    return Err(format!(
+                        "cannot start bridge networking for {name}: TAP-Windows adapter {stored_key} is already in use by {other}"
+                    ));
+                }
+                session.windows_tap = Some(holder_key);
+            } else {
+                reims_packetbridge::available().map_err(|error| {
+                    format!("cannot start bridge networking for {name}: {error}")
+                })?;
+                let resolved = reims_packetbridge::resolve_by_key(stored_key).map_err(|error| {
+                    format!(
+                        "cannot start bridge networking for {name}: uplink adapter {stored_key} was not found or cannot bridge: {error}"
+                    )
+                })?;
+                if resolved.wireless {
+                    return Err(format!(
+                        "cannot start bridge networking for {name}: {}",
+                        reims_packetbridge::WIRELESS_UPLINK_UNSUPPORTED
+                    ));
+                }
+                let mac = reims_packetbridge::parse_mac(&config.mac)
+                    .map_err(|error| format!("invalid guest MAC for {name}: {error}"))?;
+                let cfg = reims_packetbridge::BridgeConfig::new(
+                    sockets.bridge.clone(),
+                    mac,
+                    resolved.capture_guid,
+                    resolved.physical_index,
+                );
+                session.bridge =
+                    Some(reims_packetbridge::Bridge::open(cfg).map_err(|error| {
+                        format!("cannot open packetbridge for {name}: {error}")
+                    })?);
             }
-            let mac = reims_packetbridge::parse_mac(&config.mac)
-                .map_err(|error| format!("invalid guest MAC for {name}: {error}"))?;
-            let cfg = reims_packetbridge::BridgeConfig::new(
-                sockets.bridge.clone(),
-                mac,
-                resolved.capture_guid,
-                resolved.physical_index,
-            );
-            session.bridge = Some(
-                reims_packetbridge::Bridge::open(cfg)
-                    .map_err(|error| format!("cannot open packetbridge for {name}: {error}"))?,
-            );
         }
     }
     match reims_packetbridge::relay::ManagementRelay::open(&sockets.mgmt_out, &sockets.mgmt_in) {

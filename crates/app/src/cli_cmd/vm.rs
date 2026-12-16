@@ -839,6 +839,8 @@ fn set_requires_reregister(
         .to_string_lossy()
         .into_owned();
     let network = reims_core::contracts::effective_network_config(config);
+    let network_sockets = crate::actions::ctl::network_socket_paths(root, name);
+    let network_fragments = crate::actions::ctl::owned_network_fragments(config, &network_sockets);
     crate::actions::ctl::ctl_registration_stale(
         root,
         name,
@@ -858,8 +860,8 @@ fn set_requires_reregister(
             expected_disk: &expected_disk,
             usb_devices: &config.usb_devices,
             network_mode: network.mode,
-            network_uplink_guid: network.uplink_guid.as_deref(),
             network_mgmt_mac: network.mgmt_mac.as_deref(),
+            network_fragments: &network_fragments,
         },
     )
 }

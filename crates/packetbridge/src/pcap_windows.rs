@@ -127,7 +127,7 @@ unsafe impl Send for PcapProcs {}
 )]
 unsafe impl Sync for PcapProcs {}
 
-fn npcap_dir() -> PathBuf {
+fn npcap_bin_dir() -> PathBuf {
     let root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -153,7 +153,7 @@ fn is_regular_nonempty(meta: &Metadata) -> bool {
 /// the MVP keeps the file check and relies on `pcap_create` failing loudly
 /// when the driver is absent.
 pub fn available() -> Result<(), Error> {
-    let dir = npcap_dir();
+    let dir = npcap_bin_dir();
     check_file(&dir.join("wpcap.dll"))?;
     check_file(&dir.join("Packet.dll"))
 }
@@ -171,7 +171,7 @@ fn load_procs() -> Result<Arc<PcapProcs>, Error> {
     {
         return Ok(Arc::clone(procs));
     }
-    let path = npcap_dir().join("wpcap.dll");
+    let path = npcap_bin_dir().join("wpcap.dll");
     let wide: Vec<u16> = path
         .as_os_str()
         .to_string_lossy()

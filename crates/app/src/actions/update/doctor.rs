@@ -65,7 +65,7 @@ pub(super) fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> 
                     )),
                 )]),
             ));
-            apply_fix_task(fix, &studio.locale.translator)
+            apply_fix_task(fix, &studio.locale.translator, &studio.portable_root)
         }
         Message::ApplyAllFixes => {
             if studio.doctor.fix_busy {
@@ -213,5 +213,5 @@ fn apply_next_quick_fix(studio: &mut Studio) -> Task<Message> {
             )),
         )]),
     ));
-    apply_fix_task(fix, &studio.locale.translator)
+    apply_fix_task(fix, &studio.locale.translator, &studio.portable_root)
 }

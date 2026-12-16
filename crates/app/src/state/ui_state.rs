@@ -240,10 +240,10 @@ pub(crate) struct DoctorUiState {
     /// (the bridge uplink pickers' source; Doctor runs on launch, so
     /// the pickers are populated before either is reached).
     pub(crate) network_adapters: Vec<crate::host_facts::NetworkAdapterFact>,
-    /// Whether that run found the Npcap capture stack installed
+    /// Whether that run found a capture driver (Npcap or TAP-Windows) installed
     /// (bridge mode needs it). `false` before the first run and on
     /// every non-Windows host.
-    pub(crate) npcap_available: bool,
+    pub(crate) capture_available: bool,
 }
 
 /// Periodic host/VM resource samples behind the dashboard meters.

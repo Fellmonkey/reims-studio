@@ -3,7 +3,7 @@ use super::{
     guest_dns_disable_script, guest_dns_plist, guest_install_script, prepare_guest_agent,
     preset_forwards, render_guest_plist, shell_quote, vm_config, xml_escape,
 };
-use reims_core::prelude::KeymapConfig;
+use reims_core::prelude::{KeymapConfig, NetworkMode};
 
 #[test]
 fn guest_scripts_use_the_qemu_default_gateway() {
@@ -11,8 +11,8 @@ fn guest_scripts_use_the_qemu_default_gateway() {
     // text out), so their shapes stay pinned even in dev builds whose
     // embedded guest binaries are empty placeholders; prepare_guest_agent
     // itself refuses those builds (see the embed test below).
-    let install = guest_install_script("token-123", 8080);
-    let plist = render_guest_plist("token-123", 8080, 1_048_576);
+    let install = guest_install_script("token-123", 8080, NetworkMode::Nat);
+    let plist = render_guest_plist("token-123", 8080, 1_048_576, NetworkMode::Nat);
     // Guest shells choke on CR: a Windows checkout must not leak CRLF through.
     assert!(!install.contains('\r'));
     assert!(!plist.contains('\r'));
@@ -88,14 +88,54 @@ fn guest_scripts_use_the_qemu_default_gateway() {
     assert!(install.contains("[ -f \"$HOME/.local/share/reims/overlay.conf\" ] || printf 'position=top-right\\nautohide_secs=6\\nclickthrough=0\\nshow_on_start=1\\n' > \"$HOME/.local/share/reims/overlay.conf\""));
 }
 
+/// The guest reaches the launcher's bridge at the address the running
+/// network shape actually provides: the main SLIRP gateway under NAT,
+/// the management NIC's host alias in bridge/off mode (where the main
+/// SLIRP NIC does not exist). Every guest artefact carries the same
+/// address, so a bootstrap typed in the guest never points at a subnet
+/// that is not there.
+#[test]
+fn guest_artefacts_use_the_mode_specific_bridge_host() {
+    for (mode, host) in [
+        (NetworkMode::Nat, "10.0.2.2"),
+        (NetworkMode::Bridge, "10.222.0.2"),
+        (NetworkMode::Off, "10.222.0.2"),
+    ] {
+        let install = guest_install_script("token-123", 8080, mode);
+        let plist = render_guest_plist("token-123", 8080, 1_048_576, mode);
+        let apply = guest_dns_apply_script("token-123", 8080, mode);
+        let dns_plist = guest_dns_plist(mode);
+        assert!(
+            install.contains(&format!("http://{host}:8080")),
+            "{mode:?} install.sh:\n{install}"
+        );
+        assert!(
+            plist.contains(&format!("<string>{host}</string>")),
+            "{mode:?} plist:\n{plist}"
+        );
+        assert!(
+            apply.contains(&format!("http://{host}:8080")),
+            "{mode:?} apply-dns.sh:\n{apply}"
+        );
+        assert!(
+            apply.contains(&format!("host={host}")),
+            "{mode:?} apply-dns.sh conf line:\n{apply}"
+        );
+        assert!(
+            dns_plist.contains(&format!("<string>{host}</string>")),
+            "{mode:?} dns plist:\n{dns_plist}"
+        );
+    }
+}
+
 /// A hostile bridge token (shell + XML metacharacters) must reach
 /// install.sh only single-quoted and the plist only XML-escaped — never
 /// bare, where it would break the script or the plist structure.
 #[test]
 fn guest_agent_escapes_a_hostile_token() {
     let hostile = "tok'en<&>|\\$`x`";
-    let install = guest_install_script(hostile, 8080);
-    let plist = render_guest_plist(hostile, 8080, 1_048_576);
+    let install = guest_install_script(hostile, 8080, NetworkMode::Nat);
+    let plist = render_guest_plist(hostile, 8080, 1_048_576, NetworkMode::Nat);
     let quoted = shell_quote(hostile);
     assert!(
         install.contains(&format!("token={quoted}")),
@@ -117,7 +157,7 @@ fn guest_agent_escapes_a_hostile_token() {
 
     // The DNS apply script carries the token only single-quoted,
     // like install.sh (it lands in the mode-0600 conf file).
-    let apply = guest_dns_apply_script(hostile, 8080);
+    let apply = guest_dns_apply_script(hostile, 8080, NetworkMode::Nat);
     assert!(
         apply.contains(&format!("token={quoted}")),
         "apply-dns.sh must carry the single-quoted token:\n{apply}"
@@ -136,7 +176,7 @@ fn guest_agent_escapes_a_hostile_token() {
 /// untouched. The plist carries no token at all.
 #[test]
 fn guest_dns_scripts_render_in_the_safe_order() {
-    let apply = guest_dns_apply_script("token-123", 8091);
+    let apply = guest_dns_apply_script("token-123", 8091, NetworkMode::Nat);
     let position = |needle: &str| {
         apply
             .find(needle)
@@ -193,7 +233,7 @@ fn guest_dns_scripts_render_in_the_safe_order() {
         "no placeholders left: {disable}"
     );
 
-    let plist = guest_dns_plist();
+    let plist = guest_dns_plist(NetworkMode::Nat);
     assert!(
         plist.contains("<string>studio.reims.dns-proxy</string>"),
         "{plist}"
@@ -221,14 +261,14 @@ fn guest_dns_scripts_render_in_the_safe_order() {
 #[test]
 fn guest_plist_carries_a_nondefault_text_cap_only() {
     for cap in [2 * 1024 * 1024_u64, 1024] {
-        let plist = render_guest_plist("token-123", 8091, cap);
+        let plist = render_guest_plist("token-123", 8091, cap, NetworkMode::Nat);
         let entry = format!(
             "<string>8091</string>\n    <key>REIMS_CLIPBOARD_MAX_BYTES</key>\n    <string>{cap}</string>"
         );
         assert!(plist.contains(&entry), "plist:\n{plist}");
         assert!(!plist.contains('\r'));
     }
-    let default_plist = render_guest_plist("token-123", 8091, 1_048_576);
+    let default_plist = render_guest_plist("token-123", 8091, 1_048_576, NetworkMode::Nat);
     assert!(!default_plist.contains("REIMS_CLIPBOARD_MAX_BYTES"));
     assert!(default_plist.contains("<string>8091</string>"));
 }
@@ -241,7 +281,13 @@ fn guest_plist_carries_a_nondefault_text_cap_only() {
 #[test]
 fn prepare_guest_agent_requires_embedded_binaries() {
     let directory = tempfile::tempdir().expect("temp dir");
-    let result = prepare_guest_agent(directory.path(), "token-123", "8080", 1_048_576);
+    let result = prepare_guest_agent(
+        directory.path(),
+        "token-123",
+        "8080",
+        1_048_576,
+        NetworkMode::Nat,
+    );
     if GUEST_AGENT_BIN.is_empty() {
         let error = result.expect_err("empty embed must be refused");
         assert!(

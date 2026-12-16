@@ -1237,7 +1237,7 @@ fn facts_fixture() -> host_facts::Facts {
         xkbcommon_x11_present: true,
         dns_servers: vec!["192.168.1.1".parse().expect("fixture dns")],
         dns_probed: true,
-        npcap_available: false,
+        capture_available: false,
         network_adapters: Vec::new(),
         linux_iproute2_present: false,
         linux_tun_present: false,

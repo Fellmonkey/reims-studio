@@ -1022,15 +1022,16 @@ fn production_lines_stay_reviewable() {
         "crates/app/src/actions/update/vms.rs",  // {1026}
         "crates/app/src/autoinstall/runner.rs",  // {1007}
         // Non-app production debt (core/platform/guest crates).
-        "crates/core/src/contracts/vm.rs",       // {2199}
-        "crates/guest-agent/src/agent/share.rs", // {1959}
-        "crates/guest-agent/src/bridge.rs",      // {1648}
-        "crates/platform/src/preflight.rs",      // {1364}
-        "crates/packetbridge/src/lib.rs",        // {1312}
-        "crates/guest-bridge/src/dav.rs",        // {1244}
-        "crates/platform/src/clipboard.rs",      // {1272}
-        "crates/guest-bridge/src/lib.rs",        // {1048}
-        "crates/guest-agent/src/agent/mod.rs",   // {1036}
+        "crates/core/src/contracts/vm.rs",        // {2199}
+        "crates/guest-agent/src/agent/share.rs",  // {1959}
+        "crates/guest-agent/src/bridge.rs",       // {1648}
+        "crates/platform/src/preflight.rs",       // {1364}
+        "crates/packetbridge/src/lib.rs",         // {1312}
+        "crates/packetbridge/src/tap_windows.rs", // {1309}
+        "crates/guest-bridge/src/dav.rs",         // {1244}
+        "crates/platform/src/clipboard.rs",       // {1272}
+        "crates/guest-bridge/src/lib.rs",         // {1048}
+        "crates/guest-agent/src/agent/mod.rs",    // {1036}
         "crates/guest-bridge/src/server/clipboard_http.rs", // {1016}
         // Test-only sibling files: behind #[cfg(test)] in the parent,
         // so stripping cannot see their test regions and the whole

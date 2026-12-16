@@ -73,7 +73,11 @@ pub fn resolve_uplink(
     if row.interface_guid != expected || row.physical_address_length != 6 {
         return Err(Error::AdapterMissing);
     }
-    if row.oper_status != 1 {
+    // A TAP-Windows adapter reads Disconnected until its backend raises
+    // the media status on open (TAP_WIN_IOCTL_SET_MEDIA_STATUS), so the
+    // down-check must not refuse it before the capture opens; every other
+    // adapter keeps the strict up requirement.
+    if row.oper_status != 1 && !crate::tap_windows::is_tap_adapter_guid(guid) {
         return Err(Error::UplinkDown);
     }
     let wireless = match wireless_override {
@@ -82,6 +86,26 @@ pub fn resolve_uplink(
     };
     let mut mac = [0u8; 6];
     mac.copy_from_slice(&row.physical_address[..6]);
+
+    // TAP-Windows uplink: the capture backend opens the TAP device
+    // itself, so resolution must name the TAP GUID directly. The
+    // IP/stack walk below would otherwise resolve a Windows-bridged
+    // TAP to the bridge's carrier interface and silently switch the
+    // capture to the Npcap backend on that carrier.
+    if crate::tap_windows::is_tap_adapter_guid(guid) {
+        return Ok(ResolvedUplink {
+            key: crate::normalize_adapter_key(guid),
+            name: utf16_alias(&row),
+            physical_index: index,
+            carrier_index: index,
+            capture_guid: row.interface_guid.format(),
+            mac,
+            mtu: row.mtu,
+            wireless,
+            is_bridge: false,
+            bridge_of: None,
+        });
+    }
 
     // Direct carrier: the physical interface itself carries IP addresses.
     if interface_ip_addresses(index).is_ok_and(|addrs| !addrs.is_empty()) {

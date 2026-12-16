@@ -79,6 +79,14 @@ All notable changes to Reims Studio are recorded here. The format follows
   bridge Linux bridge-mode VMs attach to) and `raw-disks` (grants
   the account disk-device access via the `disk` group + udev rule).
 
+### Fixed
+
+- Guest bridge address in bridge/off mode: the clipboard bootstrap
+  command shown in the UI, the guest agent plist and the DNS scripts
+  now point at the management NIC's host alias (`10.222.0.2`) instead
+  of the SLIRP gateway, which does not exist when the main NIC is
+  bridged or absent.
+
 ## [0.5.3] - 2026-12-13
 
 ### Highlights

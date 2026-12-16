@@ -232,7 +232,7 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     #[cfg(target_os = "linux")]
     let tap_ifname = Some(reims_packetbridge::tap_ifname_for(&vm.name));
     #[cfg(not(target_os = "linux"))]
-    let tap_ifname: Option<String> = None;
+    let tap_ifname = crate::actions::ctl::bridge_tap_ifname(&vm);
     render_mgmt_mac_fallback(&mut vm);
     // The REIMSPROV drive renders only when a start would attach it:
     // the image is on disk, its intent is not wiped, and no wipe is

@@ -41,7 +41,7 @@ Our goal is a **predictable, cross-platform macOS VM manager** without runtime b
 </p>
 
 <p align="center">
-  <img src="crates/app/assets/reims-overview-guest.svg" alt="Overview 3 of 4 — wired into your desktop: clipboard sync with per-VM policies (text by default, files and PNG opt-in, original names preserved, Finder-style copy suffixes on collisions); drag and drop onto the Studio window into share/incoming or engine host-drop straight into the front Finder folder, Desktop or app, confirmed in the overlay journal; a WebDAV share at ~/ReimsShare plus port-forward presets (SSH 127.0.0.1:2222, SMB, Screen Sharing); three network modes per VM — NAT, a true bridge to a wired uplink (Npcap on Windows, kernel TAP on Linux) and network-off with a management link; key remapping, an off-by-default IME bridge (Windows), CLI guest input and an MCP server (27 tools) for agent clients" width="100%">
+  <img src="crates/app/assets/reims-overview-guest.svg" alt="Overview 3 of 4 — wired into your desktop: clipboard sync with per-VM policies (text by default, files and PNG opt-in, original names preserved, Finder-style copy suffixes on collisions); drag and drop onto the Studio window into share/incoming or engine host-drop straight into the front Finder folder, Desktop or app, confirmed in the overlay journal; a WebDAV share at ~/ReimsShare plus port-forward presets (SSH 127.0.0.1:2222, SMB, Screen Sharing); three network modes per VM — NAT, a true bridge to a wired uplink (TAP-Windows or Npcap on Windows, kernel TAP on Linux) and network-off with a management link; key remapping, an off-by-default IME bridge (Windows), CLI guest input and an MCP server (27 tools) for agent clients" width="100%">
 </p>
 
 <p align="center">
@@ -94,7 +94,7 @@ The launcher's sizing presets are **recommendations**, not hard limits—you can
 - **RAM:** **2 GB minimum** (8–16 GB recommended for smoother macOS multitasking)
 - **Storage:** 60+ GB of free disk space recommended for the VM disk and Apple installer
 - **GPU (for the guest):** Vulkan 1.3-capable GPU (discrete or integrated) for hardware acceleration; otherwise falls back to `VMware SVGA`. The launcher's own UI is software-rendered and needs no GPU.
-- **Bridge mode only:** Windows needs **Npcap ≥ 1.83**; Linux needs `iproute2` (the `ip` command) and `/dev/net/tun`, and a bridge-mode cold start raises a `pkexec` prompt to prepare the TAP device (see [docs/BRIDGE.md](docs/BRIDGE.md)). NAT and network-off modes need neither. Wi-Fi uplinks are refused — bridge mode is wired-only.
+- **Bridge mode only:** Windows needs a capture driver — the bundled **TAP-Windows** adapter (installed silently by the Doctor fix, one UAC prompt) for the direct-TAP path, or **Npcap ≥ 1.83** when bridging a physical adapter through the capture hub; Linux needs `iproute2` (the `ip` command) and `/dev/net/tun`, and a bridge-mode cold start raises a `pkexec` prompt to prepare the TAP device (see [docs/BRIDGE.md](docs/BRIDGE.md)). NAT and network-off modes need neither. Wi-Fi uplinks are refused — bridge mode is wired-only.
 - **Raw disk passthrough on Linux:** the account needs access to disk devices (the Doctor `raw-disks` fix adds it to the `disk` group via a udev rule; log in again afterwards).
 
 *Verified hosts: **Windows 10** on an **Intel Pentium Gold 7505** (using its **integrated UHD graphics**, 2 GB RAM minimum tested) and **Windows 11** on an **AMD Ryzen 7 5800X**.*

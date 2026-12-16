@@ -173,11 +173,12 @@ pub struct Facts {
     /// none (Doctor warns for system DNS); without it, nothing is
     /// known.
     pub dns_probed: bool,
-    /// Whether Npcap binaries are installed (`wpcap.dll` and
-    /// `Packet.dll` under `System32\Npcap`). Windows only: `false` on
-    /// every other host, where the Doctor's npcap rule never runs.
-    /// Bridge networking mode needs it; NAT/off do not.
-    pub npcap_available: bool,
+    /// Whether a Windows capture backend is usable: Npcap binaries
+    /// installed (`wpcap.dll` + `Packet.dll`) or a TAP-Windows
+    /// adapter registered. Windows only: `false` on every other
+    /// host, where the Doctor's capture-driver rule never runs. Bridge
+    /// networking mode needs one; NAT/off do not.
+    pub capture_available: bool,
     /// Physical network adapters usable as packetbridge uplinks, as the
     /// crate enumerates them (empty when the probe could not run).
     /// On Linux the listing comes from sysfs, so the uplink picker and
@@ -241,12 +242,70 @@ fn adapter_fact(adapter: &reims_packetbridge::Adapter) -> NetworkAdapterFact {
 
 /// Whether `dir` holds both Npcap binaries. Pure over the directory, so
 /// the probe is testable without a real Npcap install.
-pub(crate) fn npcap_available_in(dir: &Path) -> bool {
+pub(crate) fn npcap_binaries_present(dir: &Path) -> bool {
     dir.join("wpcap.dll").is_file() && dir.join("Packet.dll").is_file()
 }
 
+/// Parses one `netsh bridge show adapter` row: whether the adapter
+/// whose GUID token equals `guid` (any case) reports IsBridged = Yes.
+/// The columns after the GUID are IfIndex-free: GUID, then the
+/// possibly multi-word localized adapter name, then
+/// IsBridged/Bridgeable/Compatibility — so IsBridged is the
+/// third-from-last whitespace token. `None` when no row matches or
+/// the token is neither `Yes` nor `No`. Pure over the text, so the
+/// parse is tested without a real bridge.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(crate) fn netsh_adapter_bridged(text: &str, guid: &str) -> Option<bool> {
+    let want = guid.trim().to_lowercase();
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(position) = tokens
+            .iter()
+            .position(|token| token.starts_with('{') && token.ends_with('}'))
+        else {
+            continue;
+        };
+        if tokens[position].to_lowercase() != want {
+            continue;
+        }
+        if tokens.len() < 3 {
+            return None;
+        }
+        return match tokens[tokens.len() - 3] {
+            "Yes" => Some(true),
+            "No" => Some(false),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Whether any registered TAP-Windows adapter is bridged with a
+/// physical adapter in the Windows network bridge (`Some(true)`),
+/// none is (`Some(false)`), or the question has no answer (no TAP
+/// adapter, or the netsh probe failed → `None`). Raw fact with no
+/// backend policy: the direct-TAP start path refuses on
+/// `Some(false)` for its own VM even when Npcap also exists.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn tap_adapter_bridged() -> Option<bool> {
+    let guids = reims_packetbridge::tap_adapter_guids();
+    if guids.is_empty() {
+        return None;
+    }
+    let text = crate::output::run_trimmed("netsh", &["bridge", "show", "adapter"])?;
+    let mut saw_unbridged = false;
+    for guid in &guids {
+        match netsh_adapter_bridged(&text, guid) {
+            Some(true) => return Some(true),
+            Some(false) => saw_unbridged = true,
+            None => {}
+        }
+    }
+    saw_unbridged.then_some(false)
+}
+
 /// The `System32\Npcap` directory of this Windows host.
-fn npcap_dir() -> PathBuf {
+fn npcap_bin_dir() -> PathBuf {
     let root = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
         .map(PathBuf::from)
@@ -432,12 +491,17 @@ pub fn collect(root: &Path) -> Facts {
         },
         dns_servers,
         dns_probed,
-        // Npcap is a Windows capture stack: the binary check runs only
-        // there (elsewhere the fact stays false and the Doctor rule,
-        // gated on Windows, never reads it). The adapter listing comes
-        // from the packetbridge crate itself, so the Doctor and the
-        // uplink picker share one enumeration.
-        npcap_available: windows && npcap_available_in(&npcap_dir()),
+        // The capture-backend fact: Npcap binaries OR a registered
+        // TAP-Windows adapter (packetbridge's `available()` probe, the
+        // same one the bridge start gates on), so the Doctor rule and
+        // the bridge plan can never disagree about reachability.
+        // Windows only: elsewhere the fact stays false and the Doctor
+        // rule, gated on Windows, never reads it. The adapter listing
+        // comes from the packetbridge crate itself, so the Doctor and
+        // the uplink picker share one enumeration.
+        capture_available: windows
+            && (npcap_binaries_present(&npcap_bin_dir())
+                || reims_packetbridge::available().is_ok()),
         network_adapters,
         // Linux TAP bridge prerequisites (see the fields): probed only
         // on Linux, where the Doctor's bridge-linux rule reads them.
@@ -561,17 +625,51 @@ mod tests {
 
     #[test]
     fn npcap_probe_needs_both_binaries() {
-        use super::npcap_available_in;
+        use super::npcap_binaries_present;
 
         let dir = std::env::temp_dir().join(format!("reims-npcap-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("npcap test dir");
-        assert!(!npcap_available_in(&dir), "empty dir has no Npcap");
+        assert!(!npcap_binaries_present(&dir), "empty dir has no Npcap");
         std::fs::write(dir.join("wpcap.dll"), b"").expect("wpcap");
-        assert!(!npcap_available_in(&dir), "one binary is not Npcap");
+        assert!(!npcap_binaries_present(&dir), "one binary is not Npcap");
         std::fs::write(dir.join("Packet.dll"), b"").expect("packet");
-        assert!(npcap_available_in(&dir), "both binaries mean Npcap");
+        assert!(npcap_binaries_present(&dir), "both binaries mean Npcap");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn netsh_bridge_parse_reads_isbridged_by_guid() {
+        use super::netsh_adapter_bridged;
+
+        // Shaped like real `netsh bridge show adapter` output on a
+        // localized Windows: multi-word adapter names, Yes/No last
+        // columns (IsBridged, Bridgeable, Compatibility).
+        let text = "\
+             IfIndex GUID                                    Adapter Name                 IsBridged Bridgeable Compatibility
+             ------ ---------------------------------------- ---------------------------- --------- ---------- -------------
+             7       {4B03FA05-AD77-464B-8598-B5468E57A379}  Local Area Connection            Yes    Yes         disabled
+             14      {7DBB31A8-618C-445E-8713-987F3BEB20A0}  Ethernet                         No     Yes         disabled
+            ";
+        assert_eq!(
+            netsh_adapter_bridged(text, "{4b03fa05-ad77-464b-8598-b5468e57a379}"),
+            Some(true),
+            "case-insensitive GUID match, bridged row"
+        );
+        assert_eq!(
+            netsh_adapter_bridged(text, "{7DBB31A8-618C-445E-8713-987F3BEB20A0}"),
+            Some(false),
+            "unbridged row"
+        );
+        assert_eq!(
+            netsh_adapter_bridged(text, "{11111111-2222-3333-4444-555555555555}"),
+            None,
+            "unknown GUID"
+        );
+        assert_eq!(
+            netsh_adapter_bridged("", "{4B03FA05-AD77-464B-8598-B5468E57A379}"),
+            None
+        );
     }
 
     #[test]

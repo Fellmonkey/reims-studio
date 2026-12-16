@@ -9,7 +9,7 @@ operating system; the management link does not.
 | Mode | Windows | Linux |
 |---|---|---|
 | `nat` (default) | QEMU user networking (SLIRP `10.0.2.15`); host port `forwards` terminate on the tool's own user netdev | same |
-| `bridge` | User-space Ethernet bridge in the launcher (`reims-packetbridge`): QEMU's main NIC is a `stream` netdev on an AF_UNIX chardev, frames are captured from the physical uplink with Npcap and translated to/from the guest MAC | Kernel TAP: the main NIC is a `tap` netdev on a per-VM TAP device enslaved to a host bridge (`reimsbr0` by default, or the bridge the user picked as uplink); no capture stack runs |
+| `bridge` | TAP uplink: QEMU `tap` netdev directly on the TAP-Windows adapter (bridged to the physical adapter in Windows; no hub). Physical uplink: user-space Ethernet bridge in the launcher (`reims-packetbridge`) — QEMU's main NIC is a `stream` netdev on an AF_UNIX chardev, frames are captured through Npcap and translated to/from the guest MAC | Kernel TAP: the main NIC is a `tap` netdev on a per-VM TAP device enslaved to a host bridge (`reimsbr0` by default, or the bridge the user picked as uplink); no capture stack runs |
 | `off` | No main NIC at all; only the management NIC (below) connects the guest to the launcher | same |
 
 In **bridge** and **off** modes a second, management NIC is always
@@ -21,32 +21,53 @@ management NIC; the SLIRP gateway `10.0.2.2` carries the bridge traffic.
 ## Management NIC and relay
 
 Bridge/off VMs get a second `virtio-net-pci` device on its own QEMU
-`user` netdev (`reimstools-net`, `ipv6=off`), with a stable management
-MAC (`52:54:00:xx:xx:xx`) minted and persisted into `vm.toml` at the
-first bridge/off start (never in NAT mode, never minted by
-`VmConfig::new`).
+`user` netdev (`reimstools-net`) on a dedicated SLIRP subnet
+(`net=10.222.0.0/24`, `host=10.222.0.2`, `dhcpstart=10.222.0.15`),
+with a stable management MAC (`52:54:00:xx:xx:xx`) minted and
+persisted into `vm.toml` at the first bridge/off start (never in
+NAT mode, never minted by `VmConfig::new`). A `guestfwd` rule maps
+guest connections to `10.222.0.2:<bridge_port>` onto the launcher's
+guest-bridge server at `127.0.0.1:<bridge_port>` over a socket
+chardev (with reconnect, because the server starts around the same
+pipe-driven VM start), so the portal is reachable on-link via the
+management NIC in every mode. No filter-redirector sits on this
+netdev — every wiring tried on the engine QEMU fork starved SLIRP
+DHCP — and the launcher's `ManagementRelay` listeners
+(`mgmt-out.sock`, `mgmt-in.sock`) therefore stay unconnected in
+this shape.
 
-The launcher's `ManagementRelay` sits between the two chardevs of that
-netdev (`mgmt-out.sock`, `mgmt-in.sock`). Frames the guest sends toward
-the launcher pass through; frames injected back arrive through the
-second chardev. The relay strips DHCP options that would publish a
-default route, DNS servers, search domains or a WPAD proxy on the
-management link, so the guest can never mistake the management network
-for a real uplink. Frames that arrive before the input side connects
-are buffered (32 max) to absorb the QEMU startup race.
+## Windows: direct TAP, or capture hub (Npcap)
 
-## Windows: Npcap capture hub
+Bridge mode needs a capture driver: **TAP-Windows** (the bundled
+driver the Doctor `tap-windows` fix installs silently — `pnputil`
+staging plus SetupAPI adapter creation behind one administrator
+prompt, no installer wizard and no reboot) or an already-installed
+**Npcap 1.83+**. Doctor warns (`capture-driver` finding) when none
+is usable but never blocks: only bridge VMs need one, and NAT/off
+modes never touch a capture driver.
 
-Bridge mode needs **Npcap 1.83 or newer**. One capture pair is opened
-per physical uplink and shared by a hub (one capture, many VM
-sockets); Npcap ≥ 1.83 is required for the per-handle send modes the
-hub relies on — an older install refuses with "npcap does not support
-per-handle send modes (needs Npcap 1.83+)". A missing Npcap refuses the
-start before QEMU exists ("npcap is not installed"); NAT and off modes
-never touch Npcap. Doctor warns when Npcap is absent but never blocks:
-only bridge VMs need it.
+Selecting the **TAP-Windows adapter** as the uplink renders the
+main NIC exactly like Linux: a QEMU `tap` netdev on the TAP device
+(`tap,ifname=<connection alias>,script=no,downscript=no` — QEMU's
+tap-win32 backend looks the adapter up by its connection name, not
+its GUID). QEMU opens the TAP itself and raises its media status;
+for LAN access the TAP adapter needs membership in the Windows
+network bridge with the physical adapter — created automatically
+by the TAP install fix and by the bridge-mode start's prepare step
+(`netsh bridge`, one administrator prompt at most), never by hand.
+The TAP driver admits one opener, so one
+TAP adapter serves one running VM (a second VM naming it is refused
+by name); guest frames then ride the kernel bridge at wire speed
+with the guest's own MAC learned natively — no userspace hub, no
+frame translation.
 
-The hub learns guest MACs, delivers guest-to-guest frames locally,
+Selecting a **physical adapter** keeps the capture hub: one capture
+pair is opened per uplink and shared by a hub (one capture, many VM
+sockets) through Npcap, which needs ≥ 1.83 for the per-handle send
+modes the hub relies on — an older install refuses with "npcap does
+not support per-handle send modes (needs Npcap 1.83+)". With neither
+driver present the start is refused before QEMU exists. The hub
+learns guest MACs, delivers guest-to-guest frames locally,
 translates host-destined frames to the physical adapter's MAC/upstream
 shape, and rewrites inbound replies back to the guest MAC. Guest
 chardevs speak QEMU stream framing (4-byte big-endian length-prefixed
@@ -54,10 +75,9 @@ Ethernet frames, 14–65536 bytes) over AF_UNIX sockets. Peer
 authorization is the closed-directory model: the socket lives in the
 VM's ctl directory, so any AF_UNIX peer that can connect is that VM's
 QEMU (the full PID/image/pidfile authorization of the reference design
-is a follow-up).
-
-Bridge traffic counters on Windows are the hub's own frame counts
-(sent / received / dropped), shown in the dashboard network card.
+is a follow-up). Bridge traffic counters on the hub path are the
+hub's own frame counts (sent / received / dropped), shown in the
+dashboard network card; the direct-TAP path has no hub counters.
 
 ## Linux: kernel TAP on `reimsbr0`
 

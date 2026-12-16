@@ -112,6 +112,16 @@ pub(crate) const HELP: &[HelpEntry] = &[
         ],
     },
     HelpEntry {
+        code: Some("tap-windows"),
+        title_key: "help-tap-windows-title",
+        description_key: "help-tap-windows-description",
+        steps: &["help-tap-windows-step-1", "help-tap-windows-step-2"],
+        docs: &[(
+            "help-tap-windows-doc-1",
+            "https://github.com/OpenVPN/tap-windows6",
+        )],
+    },
+    HelpEntry {
         code: Some("vulkan"),
         title_key: "help-vulkan-title",
         description_key: "help-vulkan-description",

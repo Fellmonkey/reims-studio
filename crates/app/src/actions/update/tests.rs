@@ -458,7 +458,7 @@ fn doctor_finished_records_signature() {
         physical_cpus: 4,
         screen_resolution: Some((1920, 1080)),
         network_adapters: Vec::new(),
-        npcap_available: false,
+        capture_available: false,
     };
     let _ = update(&mut studio, Message::DoctorFinished(Ok(diagnosis)));
 

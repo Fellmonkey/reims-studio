@@ -465,29 +465,38 @@ fn bridge_mode_renders_stream_main_and_management_pair() {
     let command = adapter.build(&input).expect("bridge command");
     assert!(has_arg(
         &command,
-        "socket,id=reimsbridge0-chardev,path=/tmp/vm/bridge.sock"
+        "stream,id=reimsbridge0,addr.type=unix,addr.path=/tmp/vm/bridge.sock"
+    ));
+    assert!(
+        !has_arg(&command, "reimsbridge0-chardev"),
+        "the engine QEMU rejects chardev= on the stream netdev"
+    );
+    assert!(has_arg(
+        &command,
+        "virtio-net-pci,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33"
     ));
     assert!(has_arg(
         &command,
-        "stream,id=reimsbridge0,chardev=reimsbridge0-chardev"
+        "user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,\
+         dhcpstart=10.222.0.15,\
+         guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd"
     ));
     assert!(has_arg(
         &command,
-        "virtio-net-pci,addr=0x4,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33"
+        "socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080,reconnect-ms=2000"
     ));
-    assert!(has_arg(&command, "user,id=reimstools-net,ipv6=off"));
     assert!(has_arg(
         &command,
         "virtio-net-pci,netdev=reimstools-net,mac=52:54:00:aa:bb:cc,romfile="
     ));
-    assert!(has_arg(
-        &command,
-        "filter-redirector,id=reimstools-filter-tx,netdev=reimstools-net,chardev=reimstools-out-chardev,queue=tx"
-    ));
-    assert!(has_arg(
-        &command,
-        "filter-redirector,id=reimstools-filter-rx,netdev=reimstools-net,chardev=reimstools-in-chardev,queue=rx"
-    ));
+    assert!(
+        !command
+            .args
+            .iter()
+            .any(|arg| arg.contains("filter-redirector")),
+        "no redirector on the management netdev (every wiring starved SLIRP DHCP): {:?}",
+        command.args
+    );
     assert!(
         !has_arg(&command, "host=10.0.2.2"),
         "no SLIRP main netdev under bridge: {:?}",
@@ -541,7 +550,7 @@ fn linux_bridge_mode_renders_tap_main_without_stream() {
     ));
     assert!(has_arg(
         &command,
-        "virtio-net-pci,addr=0x4,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33"
+        "virtio-net-pci,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33"
     ));
     assert!(has_arg(&command, "user,id=reimstools-net,ipv6=off"));
     assert!(

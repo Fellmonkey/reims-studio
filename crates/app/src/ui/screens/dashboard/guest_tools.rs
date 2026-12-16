@@ -21,7 +21,10 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .display()
         .to_string();
     let bridge_port = studio.form.bridge_port.trim();
-    let bridge_url = format!("http://{}:{bridge_port}", crate::constants::SLIRP_GATEWAY);
+    let bridge_url = format!(
+        "http://{}:{bridge_port}",
+        crate::constants::bridge_host(studio.form.network_mode)
+    );
     let dav_url = format!("{bridge_url}/dav");
     let bootstrap = format!("curl -fsS {bridge_url}/bootstrap | sh");
     let tr = &studio.locale;

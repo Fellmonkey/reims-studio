@@ -123,7 +123,7 @@ pub(crate) fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, Strin
             studio.doctor.fixes = diagnosis.fixes;
             studio.doctor.whpx_pending_reboot = diagnosis.whpx_pending_reboot;
             studio.doctor.network_adapters = diagnosis.network_adapters;
-            studio.doctor.npcap_available = diagnosis.npcap_available;
+            studio.doctor.capture_available = diagnosis.capture_available;
             studio.metrics.host_available_mib = Some(diagnosis.available_memory_mib);
             studio.metrics.cpu_logical = diagnosis.logical_cpus;
             studio.metrics.cpu_physical = diagnosis.physical_cpus;
@@ -272,7 +272,7 @@ pub(crate) fn preflight_input(
             // The probe answers only on Windows; elsewhere the fact is
             // `false` by construction and the gated rule never reads it,
             // so map it to unknown instead of a confident "missing".
-            npcap_available: (os == HostOs::Windows).then_some(facts.npcap_available),
+            capture_available: (os == HostOs::Windows).then_some(facts.capture_available),
             // The Linux TAP prerequisites mirror the same convention:
             // probed facts on Linux, unknown elsewhere (the rule counts
             // non-true as missing, but it only runs on Linux). The
@@ -390,7 +390,7 @@ pub(crate) fn diagnose_with_dns(
     // facts thread recomputes inline, the rest fall back to empty).
     let (engine, gpu, engine_versions, facts, fixes, raw_disks) = std::thread::scope(|scope| {
         let facts_thread = scope.spawn(|| host_facts::collect(root));
-        let fixes_thread = scope.spawn(move || host_setup::fixes(os, fixes_memory));
+        let fixes_thread = scope.spawn(move || host_setup::fixes(os, fixes_memory, root));
         let raw_thread = scope.spawn(move || reims_platform::list_raw_disks(root));
         let engine_thread = scope.spawn(move || {
             let engine = cli::check(root, cli::Mode::Check);
@@ -659,7 +659,7 @@ pub(crate) fn diagnose_with_dns(
         physical_cpus: facts.physical_cpus,
         screen_resolution: facts.screen_resolution,
         network_adapters: facts.network_adapters,
-        npcap_available: facts.npcap_available,
+        capture_available: facts.capture_available,
     }
 }
 
@@ -846,14 +846,26 @@ fn doctor_results_stage(studio: &Studio) -> crate::Page {
 pub(crate) fn apply_fix_task(
     fix: host_setup::HostFix,
     tr: &crate::i18n::Translator,
+    root: &Path,
 ) -> Task<Message> {
     let label = crate::ui::doctor::localized_fix_title(&fix, tr);
     let code = fix.code.to_owned();
     let restart = fix.restart;
     let os = HostOs::current();
+    let root = root.to_path_buf();
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || host_setup::apply(os, &fix)).await {
+            match tokio::task::spawn_blocking(move || {
+                // The TAP-Windows fix runs its bundled driver files
+                // from the portable cache: stage them first (the
+                // elevated command then installs from those paths).
+                if fix.code == "tap-windows" {
+                    host_setup::extract_tap_driver(&root)?;
+                }
+                host_setup::apply(os, &fix)
+            })
+            .await
+            {
                 Ok(result) => result,
                 Err(error) => Err(format!("fix task failed: {error}")),
             }
@@ -877,10 +889,14 @@ pub(crate) fn apply_fix_task(
 /// because the finding names the whole prerequisite set while the fix
 /// only creates the bridge.
 fn doctor_fix<'a>(fixes: &'a [host_setup::HostFix], code: &str) -> Option<&'a host_setup::HostFix> {
-    let wanted = if code == "bridge-linux" {
-        "bridge-prepare"
-    } else {
-        code
+    // The `capture-driver` finding is answered by the `tap-windows`
+    // silent driver install (the free Npcap installer's wizard cannot
+    // be driven unattended, and bundling it would be a redistribution
+    // its license does not allow).
+    let wanted = match code {
+        "bridge-linux" => "bridge-prepare",
+        "capture-driver" => "tap-windows",
+        _ => code,
     };
     fixes.iter().find(|fix| fix.code == wanted)
 }
@@ -900,7 +916,7 @@ pub(crate) fn apply_doctor_fix(studio: &mut Studio, code: &str) -> Task<Message>
                 )),
             )]),
         ));
-        return apply_fix_task(fix, &studio.locale.translator);
+        return apply_fix_task(fix, &studio.locale.translator, &studio.portable_root);
     }
     studio.status = match code {
         "virtualization" => Notice::warning(studio.locale.tr("act-no-autofix-virtualization")),
@@ -1645,7 +1661,7 @@ mod tests {
         assert!(!fix.restart, "creating a bridge needs no reboot");
         // Direct codes still resolve as themselves, unknown codes not at all.
         assert_eq!(super::doctor_fix(&fixes, "bridge-prepare"), Some(fix));
-        assert!(super::doctor_fix(&fixes, "npcap").is_none());
+        assert!(super::doctor_fix(&fixes, "capture-driver").is_none());
     }
 
     #[test]
