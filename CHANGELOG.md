@@ -20,6 +20,12 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+## [0.6.0] - 2026-12-16
+
+### Highlights
+
+**This release makes Windows networking fully automatic - the bundled TAP-Windows driver, invisible bridge membership, a direct QEMU tap netdev and a management NIC on its own subnet - completes the unattended macOS install by provisioning the guest account before Setup Assistant, and lands VM cloning, offline provisioning, headless VM authoring, a DNS bridge, an MCP server and a reviewed translation set; the launcher now satisfies the engine gate (`min_launcher_version = "0.6.0"`).**
+
 ### Added
 
 - VM cloning: `vm clone` (CLI, GUI and MCP session clones) creates a
@@ -42,6 +48,10 @@ All notable changes to Reims Studio are recorded here. The format follows
   running GUI (the worker lives in the GUI process); a direct
   headless `--cli start` refuses, while status/stop/pause/preflight
   read the checkpoint without one.
+- Automatic guest account provisioning: after the unattended install
+  reaches Setup Assistant the runner restarts into Recovery, runs the
+  provision script and boots the installed system - first login lands on
+  the login window with the account already created.
 - MCP server over stdio (`reims-studio --mcp`): 27 tools for
   screenshots, console input, VM lifecycle and snapshots, per-VM
   targeting, held key/button state with TTL release, env-sourced
@@ -51,9 +61,16 @@ All notable changes to Reims Studio are recorded here. The format follows
   `key-down`/`key-up`, `button-down`/`button-up` and `release`
   (120 s TTL), and `--vm=<name>` now reaches the newer per-VM
   surfaces too (clone sources, provision, autoinstall, held input).
-- Bridge networking: a true bridge mode on Windows (Npcap) and
-  Linux (TAP), alongside the existing NAT and a network-off mode;
-  `host raw-disks` lists raw disks for passthrough.
+- Bridge networking: a true bridge mode on Windows (TAP-Windows, or
+  Npcap for a physical uplink) and Linux (TAP), alongside the
+  existing NAT and a network-off mode; `host raw-disks` lists raw
+  disks for passthrough.
+- Automatic Windows bridge setup: the TAP-Windows driver is bundled and
+  installed silently (one UAC prompt), TAP adapter creation is
+  idempotent, bridge membership is created invisibly, the main NIC is a
+  direct QEMU tap netdev, and the management NIC runs on its own
+  10.222.0.0/24 subnet with a guestfwd to the bridge - the UI shows the
+  measured TAP-vs-SLIRP speedup in all seven locales.
 - Disk options: extended-L2 qcow2 control (`--extended-l2` /
   `--no-extended-l2` on compact, and at VM creation, where a fresh
   image takes `-o extended_l2=on` with no compat upgrade), disk-cache
@@ -67,6 +84,11 @@ All notable changes to Reims Studio are recorded here. The format follows
   pass and Doctor.
 - DNS control: a host DNS/DoH bridge with a guest-side DNS proxy
   and dashboard UI for the mode and upstreams.
+- GitHub star affordances: a header button, a first-start card on the
+  dashboard, and an About row that takes over once starred.
+- Setup skip door and running-VM binding: an existing VM registration
+  counts as setup-complete, the wizard footer can skip to the
+  dashboard, and boot binds the dashboard to the actually running VM.
 
 ### Changed
 
@@ -78,6 +100,11 @@ All notable changes to Reims Studio are recorded here. The format follows
   one-click fixes — `bridge-prepare` (creates the shared `reimsbr0`
   bridge Linux bridge-mode VMs attach to) and `raw-disks` (grants
   the account disk-device access via the `disk` group + udev rule).
+- Doctor probes run in parallel and Windows feature queries are
+  batched, so a Doctor run finishes noticeably faster.
+- All six translations were reviewed against `en.ftl`: meaning
+  preserved, terminology unified per language, quoted button labels
+  aligned with the real UI.
 
 ### Fixed
 
@@ -86,6 +113,9 @@ All notable changes to Reims Studio are recorded here. The format follows
   now point at the management NIC's host alias (`10.222.0.2`) instead
   of the SLIRP gateway, which does not exist when the main NIC is
   bridged or absent.
+- The guest bridge retries on the periodic tick while its VM stays
+  launched, so a bridge that died at adoption (e.g. a bind racing a
+  previous launcher's TIME_WAIT sockets) recovers without a VM restart.
 
 ## [0.5.3] - 2026-12-13
 

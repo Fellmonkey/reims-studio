@@ -1,6 +1,6 @@
 [package]
 name = "reims-guest-agent"
-version = "0.5.3"
+version = "0.6.0"
 description = "Rust guest agent for macOS guests: pasteboard boundary and host/guest clipboard exchange"
 edition.workspace = true
 rust-version.workspace = true
@@ -23,9 +23,9 @@ objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 
 [dev-dependencies]
-reims-core = { version = "0.5.1", path = "../core" }
-reims-testkit = { version = "0.5.1", path = "../testkit" }
-reims-guest-bridge = { version = "0.5.1", path = "../guest-bridge" }
+reims-core = { version = "0.6.0", path = "../core" }
+reims-testkit = { version = "0.6.0", path = "../testkit" }
+reims-guest-bridge = { version = "0.6.0", path = "../guest-bridge" }
 # Integration tests only: the host side of a fixture bridge and the
 # wire types the launcher parses its meta replies with.
 serde_json.workspace = true
