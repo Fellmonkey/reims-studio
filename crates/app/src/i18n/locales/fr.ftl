@@ -99,6 +99,7 @@ action-continue = Continuer
 action-create-vm = Créer la VM et continuer
 action-continue-installer = Continuer vers l'installateur macOS
 action-open-dashboard = Ouvrir le tableau de bord
+action-skip-setup = Passer la configuration
 
 continue-doctor-running = Les vérifications de l'ordinateur sont encore en cours.
 continue-doctor-first = Lancez d'abord les vérifications de l'ordinateur.
@@ -1249,6 +1250,7 @@ set-create-arm = Créer une VM arm64
 
 act-setup-incomplete = La configuration n'est pas terminée : la VM doit démarrer avec succès.
 act-setup-complete = Configuration terminée. Vous pouvez maintenant utiliser le tableau de bord.
+act-setup-skipped = Configuration ignorée — les VM existantes sont ouvertes sur le tableau de bord
 act-setup-flag-written = impossible d'écrire setup_done.flag : { $error }
 act-setup-complete-log = configuration terminée
 act-setup-flag-removed = impossible de supprimer setup_done.flag : { $error }

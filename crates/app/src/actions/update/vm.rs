@@ -82,6 +82,9 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     // Stay on step Configure so the Recovery checklist is visible
                     // before the installer starts downloading.
                     studio.form.vm_created = true;
+                    // The wizard's name field is the explicit VM choice:
+                    // remember it so the next boot keeps this VM.
+                    super::persist_active_vm_pref(studio);
                     // An existing-disk VM has no installer to prepare: the
                     // import runs now and hands to the registering start
                     // on success, like `InstallerPrepared`. A raw

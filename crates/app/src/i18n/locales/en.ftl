@@ -103,6 +103,7 @@ action-continue = Continue
 action-create-vm = Create VM and continue
 action-continue-installer = Continue to macOS installer
 action-open-dashboard = Open dashboard
+action-skip-setup = Skip setup
 
 continue-doctor-running = Host checks are still running.
 continue-doctor-first = Run the host checks first.
@@ -1245,6 +1246,7 @@ set-create-arm = Create arm64 VM
 
 act-setup-incomplete = Setup is not complete yet: the VM must start successfully.
 act-setup-complete = Setup complete. You can now use the dashboard.
+act-setup-skipped = Setup skipped — existing VMs opened on the dashboard
 act-setup-flag-written = setup_done.flag not written: { $error }
 act-setup-complete-log = setup complete
 act-setup-flag-removed = setup_done.flag not removed: { $error }

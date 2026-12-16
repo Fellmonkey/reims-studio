@@ -64,6 +64,9 @@ pub(crate) enum Message {
     SetupBack,
     /// Finish setup and open the dashboard.
     FinishSetup,
+    /// Leave setup immediately for the dashboard (offered when VMs
+    /// already exist; records setup as done without the wizard).
+    ExitSetup,
     /// Reopen the setup flow.
     RerunSetup,
     /// Run host checks.

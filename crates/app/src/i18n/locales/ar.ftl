@@ -99,6 +99,7 @@ action-continue = متابعة
 action-create-vm = إنشاء الجهاز الظاهري والمتابعة
 action-continue-installer = المتابعة إلى مثبّت macOS
 action-open-dashboard = فتح لوحة التحكم
+action-skip-setup = تخطي الإعداد
 
 continue-doctor-running = فحوصات المضيف ما زالت قيد التشغيل.
 continue-doctor-first = شغّل فحوصات المضيف أولًا.
@@ -1333,6 +1334,7 @@ set-create-arm = إنشاء جهاز arm64 الظاهري
 
 act-setup-incomplete = الإعداد غير مكتمل بعد: يجب أن يبدأ الجهاز الظاهري بنجاح.
 act-setup-complete = اكتمل الإعداد. يمكنك الآن استخدام لوحة التحكم.
+act-setup-skipped = تم تخطي الإعداد — فُتحت الآلات الافتراضية الموجودة على لوحة التحكم
 act-setup-flag-written = تعذّر كتابة setup_done.flag: { $error }
 act-setup-complete-log = اكتمل الإعداد
 act-setup-flag-removed = تعذّر حذف setup_done.flag: { $error }

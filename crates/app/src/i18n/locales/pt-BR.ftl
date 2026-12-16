@@ -99,6 +99,7 @@ action-continue = Continuar
 action-create-vm = Criar VM e continuar
 action-continue-installer = Continuar para o instalador do macOS
 action-open-dashboard = Abrir o painel
+action-skip-setup = Pular configuração
 
 continue-doctor-running = As verificações do anfitrião ainda estão em execução.
 continue-doctor-first = Execute primeiro as verificações do anfitrião.
@@ -1249,6 +1250,7 @@ set-create-arm = Criar VM arm64
 
 act-setup-incomplete = A configuração ainda não está concluída: a VM precisa iniciar com sucesso.
 act-setup-complete = Configuração concluída. Agora você pode usar o painel.
+act-setup-skipped = Configuração pulada — VMs existentes abertas no painel
 act-setup-flag-written = não foi possível escrever setup_done.flag: { $error }
 act-setup-complete-log = configuração concluída
 act-setup-flag-removed = não foi possível remover setup_done.flag: { $error }

@@ -359,9 +359,9 @@ fn image_file(vm_dir: &Path, name: &str) -> Option<ImageFile> {
     })
 }
 
-/// Pid named by a ctl folder's `qemu.pid`, when it parses.
-fn pidfile_pid(ctl_dir: &Path) -> Option<u32> {
-    std::fs::read_to_string(ctl_dir.join("qemu.pid"))
+/// Pid named by a folder's `qemu.pid`, when it parses.
+fn pidfile_pid(dir: &Path) -> Option<u32> {
+    std::fs::read_to_string(dir.join("qemu.pid"))
         .ok()?
         .trim()
         .parse()
@@ -524,6 +524,86 @@ pub(crate) fn scan_with(
     scanned
 }
 
+/// One VM folder considered when boot binds the dashboard to a VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BootVmCandidate {
+    /// Folder name under `vms/`.
+    pub name: String,
+    /// A pidfile for this VM names a live QEMU process.
+    pub running: bool,
+}
+
+/// Every VM folder under `vms/` with its running flag, for [`pick_boot_vm`].
+/// A missing folder scans empty.
+///
+/// Liveness is the same per-VM pidfile probe the inventory and adoption
+/// use, so a stale pidfile never counts as running. The probe is a
+/// parameter so tests can inject one (the real probe also matches the
+/// process name, which no test process can be).
+pub(crate) fn boot_vm_candidates_with(
+    root: &Path,
+    qemu_alive: &dyn Fn(u32) -> bool,
+) -> Vec<BootVmCandidate> {
+    let Ok(entries) = std::fs::read_dir(root.join("vms")) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<BootVmCandidate> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+        })
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|name| is_safe_name(name))
+        .map(|name| BootVmCandidate {
+            running: vm_running(root, &name, qemu_alive),
+            name,
+        })
+        .collect();
+    candidates.sort_by(|left, right| left.name.cmp(&right.name));
+    candidates
+}
+
+/// Whether `name`'s QEMU is alive right now, from either pidfile location
+/// in use: the launcher's copy under `vms/<name>` or reims-ctl's
+/// registration under `reims-ctl/vms/<name>` (the one adoption reads).
+fn vm_running(root: &Path, name: &str, qemu_alive: &dyn Fn(u32) -> bool) -> bool {
+    [root.join("vms").join(name), ctl_vm_dir(root, name)]
+        .iter()
+        .any(|dir| pidfile_pid(dir).is_some_and(qemu_alive))
+}
+
+/// The VM the dashboard binds to after boot.
+///
+/// A running VM wins over everything: the dashboard and guest-bridge
+/// adoption both read the active VM's pidfile, so staying on a stopped
+/// folder while another VM runs strands that VM's bridge.
+///
+/// Among several running VMs the remembered one is preferred. Otherwise the
+/// lexicographically first folder name is taken on purpose: `read_dir`
+/// order is filesystem-dependent, and a deterministic pick keeps the choice
+/// (and the tests) stable. With none running the remembered VM is kept,
+/// falling back to `default`.
+pub(crate) fn pick_boot_vm(
+    candidates: &[BootVmCandidate],
+    remembered: Option<&str>,
+    default: &str,
+) -> String {
+    let running: Vec<&str> = candidates
+        .iter()
+        .filter(|candidate| candidate.running)
+        .map(|candidate| candidate.name.as_str())
+        .collect();
+    if let Some(remembered) = remembered.filter(|name| running.contains(name)) {
+        return remembered.to_owned();
+    }
+    if let Some(first) = running.iter().min() {
+        return (*first).to_owned();
+    }
+    remembered.unwrap_or(default).to_owned()
+}
+
 /// One clean pass computing duplicate-MAC, duplicate-host-port and
 /// attached-installer-missing warnings across the scanned entries.
 fn add_warnings(entries: &mut [VmEntry]) {
@@ -597,8 +677,8 @@ pub(crate) fn load_disk_info(
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveHint, EngineBinding, ImageFile, ImagesMeta, VmConfigLoad, VmEntry, VmStatus,
-        VmWarning, scan_with, status_for,
+        ActiveHint, BootVmCandidate, EngineBinding, ImageFile, ImagesMeta, VmConfigLoad, VmEntry,
+        VmStatus, VmWarning, boot_vm_candidates_with, pick_boot_vm, scan_with, status_for,
     };
     use reims_core::prelude::VmConfig;
     use std::path::{Path, PathBuf};
@@ -908,6 +988,70 @@ mod tests {
         // also matches the process name, which no test process can be).
         let entries = scan_with(root, "macos-tahoe", &[], None, &|pid| pid == own_pid);
         assert!(matches!(entries[0].status, VmStatus::Running { pid, .. } if pid == own_pid));
+    }
+
+    #[test]
+    fn boot_vm_choice_matrix() {
+        let candidate = |name: &str, running: bool| BootVmCandidate {
+            name: String::from(name),
+            running,
+        };
+        // Nothing discovered: the remembered VM, else the default.
+        assert_eq!(pick_boot_vm(&[], None, "macos-tahoe"), "macos-tahoe");
+        assert_eq!(
+            pick_boot_vm(&[], Some("macos-27"), "macos-tahoe"),
+            "macos-27"
+        );
+        // A running VM outranks a remembered stopped one.
+        let mixed = [candidate("macos-tahoe", false), candidate("macos-27", true)];
+        assert_eq!(
+            pick_boot_vm(&mixed, Some("macos-tahoe"), "macos-tahoe"),
+            "macos-27"
+        );
+        // Several running: the remembered one wins when it is among them,
+        // otherwise the lexicographically first name (input order must not
+        // matter: "b" is listed first on purpose).
+        let two = [candidate("b", true), candidate("a", true)];
+        assert_eq!(pick_boot_vm(&two, Some("b"), "z"), "b");
+        assert_eq!(pick_boot_vm(&two, Some("c"), "z"), "a");
+        assert_eq!(pick_boot_vm(&two, None, "z"), "a");
+        // None running keeps the remembered VM even when the default differs.
+        let stopped = [candidate("a", false), candidate("b", false)];
+        assert_eq!(pick_boot_vm(&stopped, Some("b"), "a"), "b");
+        assert_eq!(pick_boot_vm(&stopped, None, "a"), "a");
+    }
+
+    #[test]
+    fn boot_candidates_read_both_pidfile_locations() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        for name in ["from-vms", "from-ctl", "stale"] {
+            write_vm(root, name, name);
+        }
+        let own_pid = std::process::id();
+        // The launcher's copy under the VM folder...
+        std::fs::write(root.join("vms/from-vms/qemu.pid"), own_pid.to_string()).expect("pidfile");
+        // ...and reims-ctl's registration, the one adoption reads.
+        let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, "from-ctl");
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        std::fs::write(ctl_dir.join("qemu.pid"), own_pid.to_string()).expect("pidfile");
+        // A pidfile naming a dead process never counts.
+        std::fs::write(root.join("vms/stale/qemu.pid"), "4294967295").expect("pidfile");
+        // A plain file under vms/ is not a VM folder.
+        std::fs::write(root.join("vms/notes.txt"), b"x").expect("file");
+
+        let candidates = boot_vm_candidates_with(root, &|pid| pid == own_pid);
+        let running = |name: &str| {
+            candidates
+                .iter()
+                .find(|candidate| candidate.name == name)
+                .expect("candidate")
+                .running
+        };
+        assert!(running("from-vms"));
+        assert!(running("from-ctl"));
+        assert!(!running("stale"));
+        assert_eq!(candidates.len(), 3);
     }
 
     fn bare_entry(name: &str) -> VmEntry {

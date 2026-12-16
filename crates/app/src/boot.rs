@@ -12,7 +12,7 @@ use crate::Message;
 use crate::SetupStep;
 use crate::Stage;
 use crate::Studio;
-use crate::adopted_vm_started_at;
+use crate::adopted_vm_started_at_with;
 use crate::catalog;
 use crate::cli;
 use crate::cli_cmd;
@@ -39,6 +39,7 @@ use crate::ui;
 use crate::ui::theme::Notice;
 use crate::ui::toast::Store;
 use crate::update;
+use crate::vm_inventory;
 
 use crate::update_check;
 use iced::Size;
@@ -556,11 +557,39 @@ pub(crate) fn boot_with_flags(flags: GuiFlags) -> (Studio, Task<Message>) {
     )
 }
 
+/// Whether `root` already holds at least one VM registration
+/// (`vms/<name>/vm.toml` present). An existing setup must never be
+/// trapped in the first-run wizard just because the
+/// `setup_done.flag` file is missing (deleted, or the VMs were
+/// created outside the wizard): boot goes straight to the dashboard
+/// and the wizard offers the same door explicitly.
+fn has_existing_vm(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root.join("vms")) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.path().join("vm.toml").is_file())
+}
+
 /// Builds initial state from explicit inputs so tests never write to the repo.
 pub(crate) fn boot_from(
     portable_root: PathBuf,
     settings: StudioSettings,
     settings_notice: Option<Notice>,
+) -> (Studio, Task<Message>) {
+    let qemu_alive: &dyn Fn(u32) -> bool = &reims_platform::qemu_process_is_alive;
+    boot_from_with_probe(portable_root, settings, settings_notice, qemu_alive)
+}
+
+/// [`boot_from`] with the QEMU liveness probe injected, so the running-VM
+/// binding is testable without a real QEMU process (the platform probe also
+/// matches the process name, which no test process can be).
+fn boot_from_with_probe(
+    portable_root: PathBuf,
+    settings: StudioSettings,
+    settings_notice: Option<Notice>,
+    qemu_alive: &dyn Fn(u32) -> bool,
 ) -> (Studio, Task<Message>) {
     let sentinel = portable_root.join("ui_booting.flag");
     if let Some(parent) = sentinel.parent()
@@ -571,8 +600,26 @@ pub(crate) fn boot_from(
         let _ = std::fs::write(&sentinel, b"booting");
     }
     let setup_done = portable_root.join("setup_done.flag").exists();
+    let has_existing_vms = has_existing_vm(&portable_root);
     let bridge_token = crate::vm::new_bridge_token();
     let prefs = ui::load_ui_prefs(&portable_root);
+    // Bind the dashboard to a VM that is actually running: the guest-bridge
+    // adoption in the tick reads the active VM's pidfile, so a stopped
+    // default while another VM runs would strand that VM's bridge. The
+    // remembered VM keeps explicit choices stable across restarts.
+    let boot_vm = vm_inventory::pick_boot_vm(
+        &vm_inventory::boot_vm_candidates_with(&portable_root, qemu_alive),
+        prefs.active_vm.as_deref(),
+        DEFAULT_VM,
+    );
+    // Remember the binding for the next boot: the previous pick wins among
+    // several running VMs, and the same VM is kept when none runs. A failed
+    // write costs only that preference, never the boot.
+    if prefs.active_vm.as_deref() != Some(boot_vm.as_str()) {
+        let mut remembered_prefs = prefs.clone();
+        remembered_prefs.active_vm = Some(boot_vm.clone());
+        let _ = ui::save_ui_prefs(&portable_root, &remembered_prefs);
+    }
     let locale_state = LocaleState::resolve(prefs.language);
     let mut logs = LogBuffer::new(256);
     logs.push(locale_state.tr_args(
@@ -641,11 +688,11 @@ pub(crate) fn boot_from(
     let selected_engine =
         catalog::preferred_engine_index(&engines, &portable_root, settings.channel);
     let installed_engine_id =
-        catalog::installed_engine_id(&portable_root, settings.channel, &engines);
+        catalog::installed_engine_id(&portable_root, &boot_vm, settings.channel, &engines);
     let status = settings_notice.unwrap_or(status);
     let mode = prefs.mode;
     let ui_theme = ui::theme_for(&prefs);
-    let vm_config = load_vm_config(&portable_root, DEFAULT_VM);
+    let vm_config = load_vm_config(&portable_root, &boot_vm);
     // An installer already attached to the VM is ready on boot. Deriving the
     // badge from the stored VM state instead of leaving it Idle keeps the
     // dashboard honest for an existing, prepared machine.
@@ -663,7 +710,7 @@ pub(crate) fn boot_from(
     // A sealed suspend pair survives launcher restarts. An unreadable record
     // still counts as present so it can be discarded explicitly instead of
     // being silently ignored by a fresh start.
-    let ctl_dir = crate::actions::ctl::ctl_vm_dir(&portable_root, DEFAULT_VM);
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(&portable_root, &boot_vm);
     // Boot auto-repair of stored absolute paths, before adoption reads
     // any registration: a portable folder moved by hand (or copied
     // without the migration) still names its old prefix in the
@@ -703,14 +750,14 @@ pub(crate) fn boot_from(
     // A QEMU that outlived the launcher (closed mid-run, crash) is adopted:
     // the pidfile plus the OS process creation time restore the running
     // state and the real uptime instead of claiming the VM is stopped.
-    let adopted_started_at = adopted_vm_started_at(&ctl_dir);
+    let adopted_started_at = adopted_vm_started_at_with(&ctl_dir, qemu_alive);
     let suspended = if adopted_started_at.is_some() {
         None
     } else {
         suspend::read_suspend_info(&ctl_dir).or_else(|| {
             suspend::has_suspend_state(&ctl_dir).then(|| suspend::SuspendInfo {
                 schema_version: 0,
-                vm_name: String::from(DEFAULT_VM),
+                vm_name: boot_vm.clone(),
                 ram_mib: 0,
                 vcpus: 0,
                 resolution: String::new(),
@@ -825,12 +872,12 @@ pub(crate) fn boot_from(
         || String::from(reims_core::contracts::DEFAULT_DOH_ENDPOINT),
         |config| reims_core::contracts::effective_dns_config(config).endpoint,
     );
-    let mut autoinstall_state = AutoinstallUiState::new(DEFAULT_VM);
+    let mut autoinstall_state = AutoinstallUiState::new(boot_vm.clone());
     if let Some(checkpoint) = crate::autoinstall::runner::Checkpoint::load(
-        &crate::autoinstall::checkpoint_path(&portable_root.join("vms").join(DEFAULT_VM)),
+        &crate::autoinstall::checkpoint_path(&portable_root.join("vms").join(&boot_vm)),
     ) {
         autoinstall_state.apply_view(
-            DEFAULT_VM,
+            boot_vm.clone(),
             crate::autoinstall::StatusView::from_checkpoint(&checkpoint),
         );
     }
@@ -847,18 +894,19 @@ pub(crate) fn boot_from(
         booted_at: std::time::Instant::now(),
         channel: settings.channel,
         bridge_token,
-        stage: if setup_done {
+        stage: if setup_done || has_existing_vms {
             Stage::Dashboard
         } else {
             Stage::Setup(SetupStep::Welcome)
         },
+        has_existing_vms,
         engines,
         selected_engine,
         catalog_state,
         pending_action: None,
         last_action: None,
         installed_engine_id,
-        vm_name: String::from(DEFAULT_VM),
+        vm_name: boot_vm.clone(),
         status,
         toasts: Store::default(),
         logs,
@@ -1279,6 +1327,13 @@ mod tests {
         list.iter().map(|word| (*word).to_owned()).collect()
     }
 
+    /// Creates a VM folder boot can discover (`vms/<name>/vm.toml`).
+    fn write_vm_folder(root: &std::path::Path, name: &str) {
+        let dir = root.join("vms").join(name);
+        std::fs::create_dir_all(&dir).expect("vm dir");
+        std::fs::write(dir.join("vm.toml"), format!("name = \"{name}\"\n")).expect("vm.toml");
+    }
+
     #[test]
     fn parses_gui_flags_alone_and_combined() {
         assert_eq!(parse_boot_args(&[]), Ok(BootArgs::Gui(GuiFlags::default())));
@@ -1424,6 +1479,88 @@ mod tests {
             root.join(crate::datamigrate::MARKER_FILE).is_file(),
             "the marker is left in place"
         );
+    }
+
+    #[test]
+    fn boot_skips_setup_when_vms_exist_without_flag() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let vm_toml = root.join("vms/demo/vm.toml");
+        std::fs::create_dir_all(vm_toml.parent().expect("parent")).expect("vm dir");
+        std::fs::write(&vm_toml, b"name = \"demo\"\n").expect("vm.toml");
+        assert!(!root.join("setup_done.flag").exists());
+        let studio = crate::test_support::boot_with_root(root);
+        assert!(studio.has_existing_vms);
+        assert_eq!(
+            studio.stage,
+            Stage::Dashboard,
+            "an existing setup must not be trapped in first-run"
+        );
+    }
+
+    #[test]
+    fn boot_binds_the_running_vm_instead_of_the_default() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        for name in ["stopped-vm", "running-vm"] {
+            write_vm_folder(root, name);
+        }
+        let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, "running-vm");
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        let own_pid = std::process::id();
+        std::fs::write(ctl_dir.join("qemu.pid"), own_pid.to_string()).expect("pidfile");
+
+        // The real probe also matches the process name; the injected one
+        // treats this live test process as the running QEMU.
+        let settings =
+            reims_core::prelude::Settings::for_host(reims_core::prelude::HostOs::current());
+        let (studio, _task) =
+            super::boot_from_with_probe(root.to_path_buf(), settings, None, &|pid| pid == own_pid);
+
+        assert_eq!(studio.vm_name, "running-vm", "a running VM wins at boot");
+        assert!(
+            studio.vm.launched,
+            "the running VM is adopted at boot, so its bridge can start"
+        );
+    }
+
+    #[test]
+    fn boot_keeps_the_remembered_vm_when_nothing_runs() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        write_vm_folder(root, "macos-tahoe");
+        write_vm_folder(root, "macos-27");
+        crate::ui::save_ui_prefs(
+            root,
+            &crate::ui::UiPrefs {
+                active_vm: Some(String::from("macos-27")),
+                ..crate::ui::UiPrefs::default()
+            },
+        )
+        .expect("save prefs");
+
+        let studio = crate::test_support::boot_with_root(root);
+        assert_eq!(studio.vm_name, "macos-27");
+        assert!(!studio.vm.launched, "nothing is running");
+    }
+
+    #[test]
+    fn boot_ignores_an_unsafe_remembered_vm() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        // The remembered name is joined into the portable root at boot, so
+        // an escaping value from a hand-edited prefs file is dropped.
+        crate::ui::save_ui_prefs(
+            root,
+            &crate::ui::UiPrefs {
+                active_vm: Some(String::from("../escape")),
+                ..crate::ui::UiPrefs::default()
+            },
+        )
+        .expect("save prefs");
+
+        let studio = crate::test_support::boot_with_root(root);
+        assert_eq!(studio.vm_name, reims_engine_mgr::DEFAULT_VM);
     }
 
     #[test]

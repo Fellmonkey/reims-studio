@@ -39,6 +39,11 @@ pub struct UiPrefs {
     /// Explicit interface language, or `None` to follow the system
     /// language (re-resolved at every launch, like the theme).
     pub language: Option<crate::i18n::Locale>,
+    /// VM the dashboard was bound to when preferences were last saved.
+    /// Boot prefers it among several running VMs and keeps it when none
+    /// runs; absent means no previous binding (boot falls back to the
+    /// default VM).
+    pub active_vm: Option<String>,
     /// Engine channels whose updates the user subscribes to, persisted as
     /// the comma-separated `engine_update_channels` string. Absent from
     /// the file means Master only; an empty string means no offers.
@@ -102,6 +107,7 @@ impl Default for UiPrefs {
             autostart_app: false,
             autostart_vm: false,
             language: None,
+            active_vm: None,
             engine_update_channels: vec![reims_core::prelude::Channel::Master],
             log_height_px: None,
             fullscreen_hotkey_enabled: false,
@@ -127,6 +133,7 @@ struct UiPreferences {
     autostart_app: Option<bool>,
     autostart_vm: Option<bool>,
     language: Option<String>,
+    active_vm: Option<String>,
     engine_update_channels: Option<String>,
     log_height_px: Option<f32>,
     fullscreen_hotkey_enabled: Option<bool>,
@@ -202,6 +209,7 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         autostart_app: None,
         autostart_vm: None,
         language: None,
+        active_vm: None,
         engine_update_channels: None,
         log_height_px: None,
         fullscreen_hotkey_enabled: None,
@@ -281,6 +289,12 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
             .language
             .as_deref()
             .and_then(crate::i18n::Locale::from_tag),
+        // The remembered VM is joined into the portable root's paths at
+        // boot, so an unsafe name (a separator, `..`, a NUL) is dropped
+        // instead of ever reaching `ctl_vm_dir`.
+        active_vm: stored
+            .active_vm
+            .filter(|name| reims_core::contracts::is_safe_name(name)),
         engine_update_channels: parse_engine_update_channels(
             stored.engine_update_channels.as_deref(),
         ),
@@ -319,6 +333,17 @@ pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), Stri
     // Same rule as the theme: following the system stores no choice.
     let language_line = match prefs.language {
         Some(locale) => format!("language = \"{}\"\n", locale.tag()),
+        None => String::new(),
+    };
+    // No remembered VM stores no key, so a file written before the setting
+    // existed keeps its exact shape. The name is a single safe path
+    // component by construction; escape defensively anyway so a hand-built
+    // prefs value can never break the TOML.
+    let active_vm_line = match &prefs.active_vm {
+        Some(name) => format!(
+            "active_vm = \"{}\"\n",
+            name.replace('\\', "\\\\").replace('"', "\\\"")
+        ),
         None => String::new(),
     };
     let log_height_line = match prefs.log_height_px {
@@ -364,7 +389,7 @@ pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), Stri
     crate::fsutil::write_atomic(
         &root.join("ui_settings.toml"),
         format!(
-            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_hide = {}\nautostart_app = {}\nautostart_vm = {}\nengine_update_channels = \"{}\"\n{language_line}{log_height_line}fullscreen_hotkey_enabled = {}\nfullscreen_hotkey = \"{chord_escaped}\"\n{doctor_ids_line}{github_star_line}{star_popup_line}",
+            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_hide = {}\nautostart_app = {}\nautostart_vm = {}\nengine_update_channels = \"{}\"\n{language_line}{active_vm_line}{log_height_line}fullscreen_hotkey_enabled = {}\nfullscreen_hotkey = \"{chord_escaped}\"\n{doctor_ids_line}{github_star_line}{star_popup_line}",
             prefs.base.name(),
             prefs.radius.to_string().to_lowercase(),
             prefs.autoupdate,
@@ -485,6 +510,30 @@ mod tests {
         // An unshipped tag is "follow the system", never a phantom bundle.
         std::fs::write(&settings, "language = \"ja\"\n").expect("write fixture");
         assert_eq!(load_ui_prefs(directory.path()).language, None);
+    }
+
+    #[test]
+    fn active_vm_round_trips_and_unsafe_names_are_dropped() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let settings = directory.path().join("ui_settings.toml");
+        // A file written before the setting existed remembers nothing.
+        assert_eq!(load_ui_prefs(directory.path()).active_vm, None);
+
+        // follow_system off so the round-trip equality holds on every host.
+        let bound = UiPrefs {
+            active_vm: Some(String::from("macos-27")),
+            follow_system: false,
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &bound).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(raw.contains("active_vm = \"macos-27\""), "{raw}");
+        assert_eq!(load_ui_prefs(directory.path()), bound);
+
+        // A stored name is joined into the portable root at boot: an
+        // escaping value must never survive the load.
+        std::fs::write(&settings, "active_vm = \"../escape\"\n").expect("write fixture");
+        assert_eq!(load_ui_prefs(directory.path()).active_vm, None);
     }
 
     #[test]

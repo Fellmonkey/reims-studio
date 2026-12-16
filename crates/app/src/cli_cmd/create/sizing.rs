@@ -213,10 +213,15 @@ pub(super) fn preflight_engine_with(
 ) -> Result<EnginePreflight, String> {
     let settings = settings(root)?;
     let engines = crate::catalog::load_channel(root, settings.channel).unwrap_or_default();
-    let engine_id = crate::catalog::installed_engine_id(root, settings.channel, &engines)
-        .ok_or_else(|| {
-            String::from("no installed engine found (open the GUI once or install an engine first)")
-        })?;
+    let engine_id = crate::catalog::installed_engine_id(
+        root,
+        reims_engine_mgr::DEFAULT_VM,
+        settings.channel,
+        &engines,
+    )
+    .ok_or_else(|| {
+        String::from("no installed engine found (open the GUI once or install an engine first)")
+    })?;
     let missing =
         |tool_name: &str| format!("engine tool {tool_name} is missing from the installed bundle");
     if !resolve_tool(root, &engine_id, Tool::QemuImg).is_file() {

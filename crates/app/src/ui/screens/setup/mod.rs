@@ -88,6 +88,15 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
 
     let (allowed, reason) = can_continue(studio, step);
     let mut controls: Vec<Ui<'a>> = Vec::new();
+    // Existing VMs mean setup already happened once: never trap the
+    // user in the wizard (e.g. a missing setup_done.flag) — offer the
+    // direct door to the dashboard on every step.
+    if studio.has_existing_vms {
+        controls.push(t::secondary(
+            studio.locale.tr("action-skip-setup"),
+            Message::ExitSetup,
+        ));
+    }
     if step.previous().is_some() {
         controls.push(t::secondary(
             studio.locale.tr("action-back"),

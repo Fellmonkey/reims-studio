@@ -99,6 +99,7 @@ action-continue = Weiter
 action-create-vm = VM erstellen und weiter
 action-continue-installer = Weiter zum macOS-Installer
 action-open-dashboard = Übersicht öffnen
+action-skip-setup = Einrichtung überspringen
 
 continue-doctor-running = Die Prüfungen des Wirtsystems laufen noch.
 continue-doctor-first = Führen Sie zuerst die Prüfungen des Wirtsystems aus.
@@ -1249,6 +1250,7 @@ set-create-arm = arm64-VM erstellen
 
 act-setup-incomplete = Die Einrichtung ist noch nicht abgeschlossen: Die VM muss erfolgreich starten.
 act-setup-complete = Einrichtung abgeschlossen. Sie können jetzt die Übersicht verwenden.
+act-setup-skipped = Einrichtung übersprungen — vorhandene VMs im Dashboard geöffnet
 act-setup-flag-written = setup_done.flag konnte nicht geschrieben werden: { $error }
 act-setup-complete-log = Einrichtung abgeschlossen
 act-setup-flag-removed = setup_done.flag konnte nicht entfernt werden: { $error }

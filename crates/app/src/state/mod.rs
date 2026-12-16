@@ -53,6 +53,11 @@ pub(crate) struct Studio {
     pub(crate) channel: Channel,
     pub(crate) bridge_token: String,
     pub(crate) stage: Stage,
+    /// Whether the portable root already held VMs at boot. Gates the
+    /// setup wizard's exit-to-dashboard door (and boot skips the
+    /// wizard outright) so an existing setup is never trapped in
+    /// first-run when the flag file is missing.
+    pub(crate) has_existing_vms: bool,
     pub(crate) engines: Vec<EngineRelease>,
     pub(crate) selected_engine: Option<usize>,
     pub(crate) catalog_state: CatalogState,

@@ -408,12 +408,22 @@ pub(crate) fn start_disk_import_task(studio: &mut Studio) -> Task<Message> {
 /// adoption at boot: the pidfile names the process and the OS reports its
 /// creation time, restoring real uptime instead of claiming "just started".
 pub(crate) fn adopted_vm_started_at(ctl_dir: &Path) -> Option<std::time::Instant> {
+    adopted_vm_started_at_with(ctl_dir, reims_platform::qemu_process_is_alive)
+}
+
+/// [`adopted_vm_started_at`] with the liveness probe injected, so the
+/// pidfile reading is testable without a real QEMU process (the platform
+/// probe also matches the process name, which no test process can be).
+pub(crate) fn adopted_vm_started_at_with(
+    ctl_dir: &Path,
+    qemu_alive: impl Fn(u32) -> bool,
+) -> Option<std::time::Instant> {
     let pid: u32 = std::fs::read_to_string(ctl_dir.join("qemu.pid"))
         .ok()?
         .trim()
         .parse()
         .ok()?;
-    if !reims_platform::qemu_process_is_alive(pid) {
+    if !qemu_alive(pid) {
         return None;
     }
     let started = reims_platform::process_created_at(pid)

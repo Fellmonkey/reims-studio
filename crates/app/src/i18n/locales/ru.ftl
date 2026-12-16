@@ -100,6 +100,7 @@ action-continue = Продолжить
 action-create-vm = Создать ВМ и продолжить
 action-continue-installer = Продолжить к установщику macOS
 action-open-dashboard = Открыть панель
+action-skip-setup = Пропустить настройку
 
 continue-doctor-running = Проверка ПК ещё выполняется.
 continue-doctor-first = Сначала запустите проверку ПК.
@@ -1264,6 +1265,7 @@ set-create-arm = Создать arm64 ВМ
 
 act-setup-incomplete = Настройка ещё не завершена: ВМ должна успешно запуститься.
 act-setup-complete = Настройка завершена. Теперь можно пользоваться панелью.
+act-setup-skipped = Настройка пропущена — существующие ВМ открыты на главной панели
 act-setup-flag-written = setup_done.flag не записан: { $error }
 act-setup-complete-log = настройка завершена
 act-setup-flag-removed = setup_done.flag не удалён: { $error }

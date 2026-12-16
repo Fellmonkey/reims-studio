@@ -17,8 +17,25 @@ use crate::ui::toast::Kind as ToastKind;
 use crate::{
     ActionKind, Message, SetupStep, Stage, Studio, apply_host_settings_sync, can_continue,
     create_vm, load_vm_config, open_url, prepare_installer_task, run_doctor, setup_succeeded,
-    start_disk_import_task, stop_bridge, vm_create_job,
+    start_bridge, start_disk_import_task, stop_bridge, vm_create_job,
 };
+
+/// Records first-run setup as done (`setup_done.flag`), logging once
+/// on failure. Shared by the wizard finish and the
+/// exit-to-dashboard door for existing setups.
+fn write_setup_done_flag(studio: &mut Studio) {
+    let flag = studio.portable_root.join("setup_done.flag");
+    if let Some(parent) = flag.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+        && let Err(error) = std::fs::write(&flag, b"done")
+    {
+        studio.push_log(
+            studio
+                .locale
+                .tr_error("act-setup-flag-written", error.to_string()),
+        );
+    }
+}
 
 /// Window, navigation, logs and the setup wizard.
 pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
@@ -136,22 +153,31 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
                 studio.status = Notice::error(studio.locale.tr("act-setup-incomplete"));
                 return Task::none();
             }
-            let flag = studio.portable_root.join("setup_done.flag");
-            if let Some(parent) = flag.parent()
-                && std::fs::create_dir_all(parent).is_ok()
-                && let Err(error) = std::fs::write(&flag, b"done")
-            {
-                studio.push_log(
-                    studio
-                        .locale
-                        .tr_error("act-setup-flag-written", error.to_string()),
-                );
-            }
+            write_setup_done_flag(studio);
             studio.stage = Stage::Dashboard;
             studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
             studio.status = Notice::success(studio.locale.tr("act-setup-complete"));
             studio.push_log(studio.locale.tr("act-setup-complete-log"));
             Task::none()
+        }
+        Message::ExitSetup => {
+            // Existing VMs are already set up — the wizard's job is
+            // done by definition. Record the flag, land on the
+            // dashboard, and run the same launch-time kicks boot
+            // runs there (Doctor probes, guest bridge for an
+            // already-launched VM).
+            write_setup_done_flag(studio);
+            studio.stage = Stage::Dashboard;
+            studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
+            studio.status = Notice::success(studio.locale.tr("act-setup-skipped"));
+            studio.push_log(studio.locale.tr("act-setup-skipped"));
+            let doctor = run_doctor(studio);
+            let bridge = if studio.vm.launched {
+                start_bridge(studio)
+            } else {
+                Task::none()
+            };
+            Task::batch([doctor, bridge])
         }
         Message::RerunSetup => rerun_setup(studio),
         Message::OpenDoc(url) => {

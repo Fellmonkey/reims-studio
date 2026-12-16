@@ -50,6 +50,7 @@ fn every_message() -> Vec<Message> {
         Message::SetupNext,
         Message::SetupBack,
         Message::FinishSetup,
+        Message::ExitSetup,
         Message::RerunSetup,
         Message::RunDoctor,
         Message::DoctorFinished(Err(String::from("x"))),
@@ -423,6 +424,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::SetupNext
         | Message::SetupBack
         | Message::FinishSetup
+        | Message::ExitSetup
         | Message::RerunSetup
         | Message::OpenDoc(_)
         | Message::CopyLogsVisible

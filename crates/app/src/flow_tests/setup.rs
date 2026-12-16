@@ -175,6 +175,17 @@ fn finish_setup_refuses_a_failed_installer() {
 }
 
 #[test]
+fn exit_setup_lands_on_dashboard_and_records_done() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    assert_eq!(studio.stage, Stage::Setup(SetupStep::Welcome));
+    studio.has_existing_vms = true;
+    let _ = update(&mut studio, Message::ExitSetup);
+    assert_eq!(studio.stage, Stage::Dashboard);
+    assert!(directory.path().join("setup_done.flag").exists());
+}
+
+#[test]
 fn boot_creates_a_default_settings_file() {
     let directory = tempfile::tempdir().expect("temp dir");
     let english = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);

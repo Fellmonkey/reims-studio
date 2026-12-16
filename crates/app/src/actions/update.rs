@@ -84,6 +84,7 @@ pub(crate) fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
         autostart_app: studio.tray.autostart_app,
         autostart_vm: studio.tray.autostart_vm,
         language: studio.locale.stored(),
+        active_vm: Some(studio.vm_name.clone()),
         engine_update_channels: studio.engine_update.subscribed.clone(),
         log_height_px: Some(crate::ui::clamp_log_height(studio.logs_ui.height_px)),
         fullscreen_hotkey_enabled: studio.fullscreen_hotkey.enabled,
@@ -91,6 +92,20 @@ pub(crate) fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
         doctor_finding_ids: studio.doctor.previous_finding_ids.clone(),
         github_starred: studio.github_star.starred,
         star_popup_dismissed_unix: studio.github_star.popup_dismissed_unix,
+    }
+}
+
+/// Persists the dashboard's VM binding (`active_vm`) so the next boot can
+/// prefer it among several running VMs, or keep it when none runs. A save
+/// failure is logged, never fatal: the in-memory binding already applied.
+pub(crate) fn persist_active_vm_pref(studio: &mut Studio) {
+    let prefs = current_ui_prefs(studio);
+    if let Err(error) = crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
+        studio.push_log(
+            studio
+                .locale
+                .tr_error("appearance-not-saved", error.to_string()),
+        );
     }
 }
 
@@ -158,6 +173,7 @@ fn domain(message: &Message) -> Domain {
         | Message::SetupNext
         | Message::SetupBack
         | Message::FinishSetup
+        | Message::ExitSetup
         | Message::RerunSetup
         | Message::OpenDoc(_)
         | Message::CopyLogsVisible

@@ -289,14 +289,15 @@ pub(crate) fn preferred_engine_index(
         .or_else(|| engines.iter().position(|engine| engine.channel == channel))
 }
 
-/// The installed engine to act on: the VM's recorded engine when its bundle
-/// is present, else the first unpacked build on `channel`.
+/// The installed engine to act on for `vm_name`: the VM's recorded engine
+/// when its bundle is present, else the first unpacked build on `channel`.
 pub(crate) fn installed_engine_id(
     root: &Path,
+    vm_name: &str,
     channel: Channel,
     engines: &[EngineRelease],
 ) -> Option<String> {
-    recorded_engine_id(root, DEFAULT_VM).or_else(|| {
+    recorded_engine_id(root, vm_name).or_else(|| {
         engines
             .iter()
             .find(|engine| engine.channel == channel && engine_is_installed(root, engine))
@@ -304,15 +305,16 @@ pub(crate) fn installed_engine_id(
     })
 }
 
-/// The engine a headless command should target: [`installed_engine_id`],
-/// falling back to the first catalog build on `channel` even before it is
-/// unpacked (the caller then reports the missing bundle itself).
+/// The engine a headless command should target: [`installed_engine_id`]
+/// for the default VM, falling back to the first catalog build on `channel`
+/// even before it is unpacked (the caller then reports the missing bundle
+/// itself).
 pub(crate) fn resolve_engine_id(
     root: &Path,
     channel: Channel,
     engines: &[EngineRelease],
 ) -> Option<String> {
-    installed_engine_id(root, channel, engines).or_else(|| {
+    installed_engine_id(root, DEFAULT_VM, channel, engines).or_else(|| {
         engines
             .iter()
             .find(|engine| engine.channel == channel)
@@ -803,6 +805,7 @@ mod tests {
     use crate::catalog::host_engines;
     use crate::catalog::index_url;
     use crate::catalog::install_with_cancel;
+    use crate::catalog::installed_engine_id;
     use crate::catalog::load;
     use crate::catalog::master_fallback;
     use crate::catalog::parse_changelog;
@@ -1578,6 +1581,21 @@ mod tests {
         std::fs::write(vm_dir.join("engine.id"), "win64-master-installed\n").expect("engine.id");
         assert_eq!(
             resolve_engine_id(root, Channel::Master, &[]).as_deref(),
+            Some("win64-master-installed")
+        );
+
+        // The recorded engine follows the named VM, not the default one:
+        // boot can bind to another running VM and must act through its engine.
+        write_installed_bundle(root, "win64-master-other");
+        let other_dir = root.join("vms").join("other-vm");
+        std::fs::create_dir_all(&other_dir).expect("vm dir");
+        std::fs::write(other_dir.join("engine.id"), "win64-master-other\n").expect("engine.id");
+        assert_eq!(
+            installed_engine_id(root, "other-vm", Channel::Master, &[]).as_deref(),
+            Some("win64-master-other")
+        );
+        assert_eq!(
+            installed_engine_id(root, DEFAULT_VM, Channel::Master, &[]).as_deref(),
             Some("win64-master-installed")
         );
     }

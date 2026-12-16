@@ -1015,7 +1015,7 @@ fn set_theme_saves_file() {
         .expect("ui_settings.toml");
     assert_eq!(
         raw,
-        "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_hide = true\nautostart_app = false\nautostart_vm = false\nengine_update_channels = \"master\"\nlog_height_px = 220\nfullscreen_hotkey_enabled = false\nfullscreen_hotkey = \"Ctrl+Shift+F\"\n"
+        "theme = \"light\"\nbase = \"zinc\"\naccent = \"blue\"\nradius = \"default\"\nautoupdate = true\ntray_hide = true\nautostart_app = false\nautostart_vm = false\nengine_update_channels = \"master\"\nactive_vm = \"macos-tahoe\"\nlog_height_px = 220\nfullscreen_hotkey_enabled = false\nfullscreen_hotkey = \"Ctrl+Shift+F\"\n"
     );
     assert_eq!(studio.status.tone, Tone::Success);
 
