@@ -194,6 +194,15 @@ pub(crate) fn format_engine_update_channels(channels: &[reims_core::prelude::Cha
         .join(",")
 }
 
+/// Whether the fullscreen hotkey is effectively armed. A stored `true`
+/// carried over from a Windows folder means nothing where the service
+/// cannot run (the platform capability const gates it), so it loads as
+/// off there; the stored chord is kept so moving back to Windows
+/// restores the setting.
+fn effective_fullscreen_hotkey_enabled(stored: bool, supported: bool) -> bool {
+    stored && supported
+}
+
 /// Reads the persisted appearance preferences; missing or unknown values
 /// fall back to the defaults (dark zinc with a blue accent).
 pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
@@ -299,7 +308,10 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
             stored.engine_update_channels.as_deref(),
         ),
         log_height_px: stored.log_height_px.map(clamp_log_height),
-        fullscreen_hotkey_enabled,
+        fullscreen_hotkey_enabled: effective_fullscreen_hotkey_enabled(
+            fullscreen_hotkey_enabled,
+            reims_platform::FULLSCREEN_HOTKEY_SUPPORTED,
+        ),
         fullscreen_hotkey,
         // Absent key (file predates the setting, no run completed
         // yet) stays `None`: the first completed run after this
@@ -829,5 +841,47 @@ mod tests {
         assert!(!raw.contains("github_starred"), "{raw}");
         assert!(!raw.contains("star_popup_dismissed_unix"), "{raw}");
         assert_eq!(load_ui_prefs(directory.path()), never);
+    }
+
+    /// A portable folder moved from Windows keeps
+    /// `fullscreen_hotkey_enabled = true`, but the service cannot run where
+    /// the platform capability const is false: the state loads as off while
+    /// the chord survives for the move back.
+    #[test]
+    fn fullscreen_hotkey_loads_disabled_where_the_service_cannot_run() {
+        for (stored, supported, expected) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            assert_eq!(
+                super::effective_fullscreen_hotkey_enabled(stored, supported),
+                expected,
+                "stored={stored} supported={supported}"
+            );
+        }
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join("ui_settings.toml"),
+            "fullscreen_hotkey_enabled = true\nfullscreen_hotkey = \"Ctrl+Shift+F\"\n",
+        )
+        .expect("write fixture");
+        let prefs = load_ui_prefs(directory.path());
+        assert_eq!(
+            prefs.fullscreen_hotkey_enabled,
+            reims_platform::FULLSCREEN_HOTKEY_SUPPORTED,
+            "a carried-over arm state only survives where the service exists"
+        );
+        assert_eq!(prefs.fullscreen_hotkey, "Ctrl+Shift+F", "the chord is kept");
+
+        // An invalid chord disarms everywhere, even where supported.
+        std::fs::write(
+            directory.path().join("ui_settings.toml"),
+            "fullscreen_hotkey_enabled = true\nfullscreen_hotkey = \"not a chord\"\n",
+        )
+        .expect("write fixture");
+        assert!(!load_ui_prefs(directory.path()).fullscreen_hotkey_enabled);
     }
 }

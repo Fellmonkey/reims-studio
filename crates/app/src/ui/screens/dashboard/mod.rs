@@ -75,11 +75,12 @@ pub(crate) struct Actions {
 }
 
 /// Whether fullscreen can be offered in a display session:
-/// native Wayland (WAYLAND_DISPLAY set, DISPLAY unset) exposes no
-/// window to fullscreen, so the button stays disabled there;
-/// XWayland and every non-Linux session keep it.
+/// native Wayland exposes no window to fullscreen, so the button stays
+/// disabled there; XWayland and every non-Linux session keep it.
+/// Delegates the decision to the one platform spelling of the
+/// native-Wayland predicate (empty values already count as unset).
 fn fullscreen_session_supported(wayland_display: bool, x11_display: bool) -> bool {
-    !wayland_display || x11_display
+    !reims_platform::guest_window_session_is_wayland(wayland_display, x11_display)
 }
 
 /// Computes the enabled dashboard actions from the cached state.

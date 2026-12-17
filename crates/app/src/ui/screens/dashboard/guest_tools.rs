@@ -122,7 +122,7 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     // agent the hint is worth showing to (one line, only then). The
     // IME hook is a Windows host feature, so none of its badges or
     // hints render anywhere else.
-    let ime_supported = cfg!(windows);
+    let ime_supported = reims_platform::IME_BRIDGE_SUPPORTED;
     let ime_active = ime_supported
         && studio.form.ime_bridge
         && studio

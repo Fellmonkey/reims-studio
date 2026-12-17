@@ -16,11 +16,11 @@ pub(super) fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
     let tr = &studio.locale;
     let graphics = studio.vm_config.as_ref().map_or_else(
         || tr.tr("dash-insp-no-vm-toml"),
-        |config| format!("{:?}", config.graphics),
+        |config| crate::vm::graphics_name(config.graphics).to_owned(),
     );
     let disk = studio.vm_config.as_ref().map_or_else(
         || tr.tr("dash-unknown"),
-        |config| format!("{:?}", config.disk_bus),
+        |config| crate::vm::disk_bus_name(config.disk_bus).to_owned(),
     );
     let cpu = studio.metrics.host.as_ref().map_or_else(
         || tr.tr("dash-insp-not-sampled"),

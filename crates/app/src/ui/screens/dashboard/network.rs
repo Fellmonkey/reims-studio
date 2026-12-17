@@ -71,14 +71,16 @@ pub(super) fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
             studio, theme,
         ));
         if let Some((sent, received, dropped, is_tap)) = crate::vm::bridge_stats(&studio.vm_name) {
-            // The Linux TAP path has no dropped-frame counter: its
-            // line says sent/received byte counts and marks TAP.
+            // Both sources have a real dropped-frame counter: the hub's
+            // own count on the capture path, the TAP device's
+            // `rx_dropped + tx_dropped` on Linux.
             let text = if is_tap {
                 tr.tr_args(
                     "net-tap-stats",
                     &crate::i18n::make_args([
                         ("sent", crate::i18n::num_arg(sent)),
                         ("received", crate::i18n::num_arg(received)),
+                        ("dropped", crate::i18n::num_arg(dropped)),
                     ]),
                 )
             } else {
