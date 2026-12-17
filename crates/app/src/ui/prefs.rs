@@ -726,7 +726,13 @@ mod tests {
         let raw = std::fs::read_to_string(&settings).expect("read prefs");
         assert!(raw.contains("fullscreen_hotkey_enabled = true"), "{raw}");
         assert!(raw.contains("fullscreen_hotkey = \"Ctrl+Alt+F5\""), "{raw}");
-        assert_eq!(load_ui_prefs(directory.path()), custom);
+        // Where the hotkey service cannot run (Linux) the stored flag is
+        // kept on disk but loads off; the chord itself is preserved.
+        let expected = UiPrefs {
+            fullscreen_hotkey_enabled: reims_platform::FULLSCREEN_HOTKEY_SUPPORTED,
+            ..custom
+        };
+        assert_eq!(load_ui_prefs(directory.path()), expected);
 
         // An invalid stored chord loads as the default with the hotkey
         // OFF, whatever the stored enabled flag says — a chord that
