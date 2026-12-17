@@ -4,6 +4,7 @@
     {
       "engine_id": "__ENGINE_ID__",
       "os": "__OS__",
+      "arch": "__ARCH__",
       "channel": "development",
       "abi_version": 1,
       "archive_sha256": "__ARCHIVE_SHA256__",

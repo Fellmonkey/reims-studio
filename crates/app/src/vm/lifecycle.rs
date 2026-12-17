@@ -67,6 +67,9 @@ fn resolved_for_start(config: &VmConfig) -> VmConfig {
 /// Registration runs `reims-ctl` subprocesses and the launch spawns QEMU, so
 /// both must never run inside an `update` tick on the UI thread.
 pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
+    // The x86_64 engine path is the only VM path the launcher starts itself;
+    // an ARM host runs arm64 macOS VMs through reims-ctl instead.
+    super::ensure_x86_64_vm_host(super::x86_64_vm_supported())?;
     let client = CtlClient::at(&job.root, &job.engine_id);
     let mut config = read_vm_config(&job.root, &job.name).map_err(|error| error.to_string())?;
     // Bridge/off modes need a stable management MAC in the owned

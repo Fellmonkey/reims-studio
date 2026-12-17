@@ -48,14 +48,16 @@ fn fetch_text(url: &str, max_bytes: usize) -> Result<String, String> {
     Ok(text)
 }
 
-/// Fetches the latest release and returns its candidate for `os`, if the
-/// release is newer than `current_version`. Runs on a blocking thread.
+/// Fetches the latest release and returns its candidate for `os`/`arch`,
+/// if the release is newer than `current_version`. Runs on a blocking
+/// thread.
 ///
 /// # Errors
 ///
 /// Returns the network or metadata failure; callers keep the card hidden.
 pub(crate) fn fetch_latest_candidate(
     os: &str,
+    arch: &str,
     current_version: &str,
 ) -> Result<Option<UpdateCandidate>, String> {
     let agent = crate::http::agent(crate::constants::INDEX_TIMEOUT);
@@ -69,7 +71,7 @@ pub(crate) fn fetch_latest_candidate(
         .body_mut()
         .read_to_string()
         .map_err(|error| format!("read failed: {error}"))?;
-    parse_latest_release(&raw, os, current_version)
+    parse_latest_release(&raw, os, arch, current_version)
 }
 
 /// Copies a response body into `file` via the shared

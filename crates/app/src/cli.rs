@@ -7,9 +7,9 @@ use std::fmt;
 use std::path::Path;
 
 use reims_core::prelude::{
-    Channel, EngineIndex, EngineManifest, HostOs, NetworkConfig, NetworkMode, ProvisionState,
-    Settings as StudioSettings, StoredProvision, Validate, VmConfig, effective_network_config,
-    load_json, load_toml,
+    Channel, EngineIndex, EngineManifest, HostArch, HostOs, NetworkConfig, NetworkMode,
+    ProvisionState, Settings as StudioSettings, StoredProvision, Validate, VmConfig,
+    effective_network_config, load_json, load_toml,
 };
 use reims_engine_mgr::{
     bundle_ovmf_code, check_ovmf_pair, engine_dir, select_release, verify_archive, vm_dir,
@@ -124,13 +124,19 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
             .engines
             .iter()
             .find(|release| &release.engine_id == engine_id),
-        None => select_release(&index, HostOs::current(), settings.channel),
+        None => select_release(
+            &index,
+            HostOs::current(),
+            HostArch::current(),
+            settings.channel,
+        ),
     };
     let Some(engine_id) = recorded.or_else(|| release.map(|r| r.engine_id.clone())) else {
         return Err(format!(
-            "no {} engine for {} in catalog index",
+            "no {} engine for {}/{} in catalog index",
             settings.channel,
-            HostOs::current()
+            HostOs::current(),
+            HostArch::current()
         ));
     };
 
@@ -138,12 +144,14 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     let manifest: EngineManifest =
         load_json(&bundle.join("manifest.json")).map_err(|error| error.to_string())?;
     manifest.validate().map_err(|error| error.to_string())?;
-    if manifest.os != HostOs::current() {
+    if !manifest.runs_on(HostOs::current(), HostArch::current()) {
         return Err(format!(
-            "engine {} targets {} but this host is {}",
+            "engine {} was built for {}/{} but this host is {}/{}",
             manifest.engine_id,
             manifest.os,
-            HostOs::current()
+            manifest.arch.unwrap_or_default(),
+            HostOs::current(),
+            HostArch::current()
         ));
     }
     if manifest.launcher_too_old(env!("CARGO_PKG_VERSION")) {
@@ -246,6 +254,7 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
     .then(|| String::from(crate::provision::PROVISION_IMAGE_FILENAME));
     let spec = VmSpec {
         os: manifest.os,
+        arch: HostArch::current(),
         engine_id: manifest.engine_id.clone(),
         manifest,
         vm,
@@ -278,14 +287,25 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
 #[cfg(test)]
 mod tests {
     use crate::cli::CheckReport;
+    #[cfg(target_arch = "x86_64")]
     use crate::cli::Mode;
+    #[cfg(target_arch = "x86_64")]
     use crate::cli::check;
     use reims_core::prelude::Channel;
+    #[cfg(target_arch = "x86_64")]
     use reims_core::prelude::EngineIndex;
+    #[cfg(target_arch = "x86_64")]
+    use reims_core::prelude::HostArch;
+    #[cfg(target_arch = "x86_64")]
     use reims_core::prelude::HostOs;
+    #[cfg(target_arch = "x86_64")]
     use reims_core::prelude::Settings as StudioSettings;
+    #[cfg(target_arch = "x86_64")]
     use reims_core::prelude::VmConfig;
 
+    // The platform adapter only renders the x86_64 QEMU command; on ARM hosts
+    // the correct product behavior is a refusal (arm64 VMs run through reims-ctl).
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn check_prefers_the_recorded_engine_over_the_settings_channel() {
         use std::collections::BTreeMap;
@@ -311,6 +331,7 @@ mod tests {
         let mut release = reims_testkit::release();
         release.engine_id = engine_id.clone();
         release.os = host;
+        release.arch = Some(HostArch::current());
         release.archive_sha256 = "0".repeat(64);
         release.archive_size = 1;
         release.url = String::from("https://example.invalid/engine.tar.zst");
@@ -329,6 +350,7 @@ mod tests {
         let mut manifest = reims_testkit::manifest();
         manifest.engine_id = engine_id.clone();
         manifest.os = host;
+        manifest.arch = Some(HostArch::current());
         manifest.source_revision = String::from("abc");
         manifest.qemu_revision = String::from("def");
         manifest.video_prop_name = None;
@@ -354,6 +376,7 @@ mod tests {
         assert_eq!(report.channel, Channel::Development);
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn write_check_root(
         root: &std::path::Path,
         manifest_min_launcher_version: Option<&str>,
@@ -375,6 +398,7 @@ mod tests {
         let mut release = reims_testkit::release();
         release.engine_id = engine_id.clone();
         release.os = host;
+        release.arch = Some(HostArch::current());
         release.min_launcher_version = release_min_launcher_version.map(ToOwned::to_owned);
         release.archive_sha256 = "0".repeat(64);
         release.archive_size = 1;
@@ -394,6 +418,7 @@ mod tests {
         let mut manifest = reims_testkit::manifest();
         manifest.engine_id = engine_id.clone();
         manifest.os = host;
+        manifest.arch = Some(HostArch::current());
         manifest.min_launcher_version = manifest_min_launcher_version.map(ToOwned::to_owned);
         manifest.source_revision = String::from("abc");
         manifest.qemu_revision = String::from("def");
@@ -417,6 +442,8 @@ mod tests {
         engine_id
     }
 
+    // Same x86_64-only gate: the final assertion renders the VM command.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn check_refuses_engine_requiring_a_newer_launcher() {
         let directory = tempfile::tempdir().expect("tempdir");
@@ -438,11 +465,13 @@ mod tests {
         check(directory.path(), Mode::Check).expect("a met minimum passes the check");
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn rewrite_vm(root: &std::path::Path, config: &VmConfig) {
         let vm_dir = root.join("vms").join("macos-tahoe");
         crate::fsutil::write_toml(&vm_dir.join("vm.toml"), config).expect("vm.toml");
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn check_renders_bridge_and_off_vms() {
         use reims_core::prelude::{NetworkConfig, NetworkMode};
@@ -512,6 +541,7 @@ mod tests {
         assert!(!provision_rendered(None, true, false));
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn check_renders_provision_drive_only_with_its_image() {
         use reims_core::prelude::{ProvisionState, StoredProvision};

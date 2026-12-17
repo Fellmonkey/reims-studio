@@ -92,6 +92,7 @@ pub(super) fn runtime_check_outcome(root: &Path) -> CmdOutcome {
 pub(super) fn update_check_outcome() -> CmdOutcome {
     match crate::update_check::fetch_latest_candidate(
         std::env::consts::OS,
+        std::env::consts::ARCH,
         env!("CARGO_PKG_VERSION"),
     ) {
         Ok(Some(candidate)) => CmdOutcome::ok(

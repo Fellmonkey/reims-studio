@@ -1,6 +1,8 @@
 use crate::catalog::MAX_INDEX_BYTES;
+use crate::catalog::cache_path_for;
 use crate::catalog::changelog_summary;
 use crate::catalog::fetch;
+use crate::catalog::fetch_index;
 use crate::catalog::host_engines;
 use crate::catalog::index_url;
 use crate::catalog::install_with_cancel;
@@ -16,6 +18,7 @@ use crate::catalog::supports_macos;
 use reims_core::prelude::Channel;
 use reims_core::prelude::EngineIndex;
 use reims_core::prelude::EngineRelease;
+use reims_core::prelude::HostArch;
 use reims_core::prelude::HostOs;
 use reims_engine_mgr::DEFAULT_VM;
 use std::fs::File;
@@ -51,44 +54,84 @@ fn generated_header_is_not_a_summary() {
     );
 }
 
+const NOT_FOUND: &str = "download failed: http status: 404";
+
 #[test]
-fn channel_caches_are_separate_files() {
+fn x64_index_url_and_cache_keep_the_existing_names() {
+    let root = Path::new("/portable");
     assert_eq!(
-        crate::catalog::cache_path(Path::new("/portable"), Channel::Master)
-            .file_name()
-            .expect("file name"),
-        "index-master.json"
+        index_url(Channel::Master, HostArch::X86_64),
+        "https://github.com/Fellmonkey/reims-studio/releases/download/engines-master/index.json"
     );
-    assert!(
-        crate::catalog::cache_path(Path::new("/portable"), Channel::Patched)
-            .ends_with("index-patched.json")
+    assert!(cache_path_for(root, Channel::Master, HostArch::X86_64).ends_with("index-master.json"));
+}
+
+#[test]
+fn aarch64_index_url_and_cache_use_the_arm_tag() {
+    let root = Path::new("/portable");
+    assert_eq!(
+        index_url(Channel::Master, HostArch::Aarch64),
+        "https://github.com/Fellmonkey/reims-studio/releases/download/engines-arm-master/index.json"
     );
+    let path = cache_path_for(root, Channel::Master, HostArch::Aarch64);
+    assert!(path.ends_with("index-master-aarch64.json"));
 }
 
 #[test]
 fn unpublished_channels_fall_back_to_master_index() {
-    let not_found = "download failed: http status: 404";
     for channel in [Channel::Development, Channel::Patched] {
         assert_eq!(
-            master_fallback(channel, not_found),
-            Some(String::from(
-                "https://github.com/Fellmonkey/reims-studio/releases/download/engines-master/index.json"
-            )),
+            master_fallback(channel, NOT_FOUND, HostArch::X86_64),
+            Some(index_url(Channel::Master, HostArch::X86_64)),
             "{channel}"
         );
     }
-    assert!(master_fallback(Channel::Master, not_found).is_none());
-    assert!(master_fallback(Channel::Development, "download failed: dns error").is_none());
+    assert!(master_fallback(Channel::Master, NOT_FOUND, HostArch::X86_64).is_none());
+    assert!(master_fallback(Channel::Development, "dns error", HostArch::X86_64).is_none());
+}
+#[test]
+fn arm_master_fallback_never_points_at_the_x64_master() {
+    for channel in [Channel::Development, Channel::Patched] {
+        assert_eq!(
+            master_fallback(channel, NOT_FOUND, HostArch::Aarch64),
+            Some(index_url(Channel::Master, HostArch::Aarch64)),
+            "{channel}"
+        );
+    }
+    assert!(master_fallback(Channel::Master, NOT_FOUND, HostArch::Aarch64).is_none());
+}
+#[test]
+fn arm_master_404_yields_an_empty_catalog() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    for channel in [Channel::Master, Channel::Development] {
+        let engines = fetch_index(root, channel, HostArch::Aarch64, |_| {
+            Err(String::from(NOT_FOUND))
+        })
+        .expect("a missing ARM master index is an empty catalog, not an error");
+        assert!(engines.is_empty(), "{channel}");
+    }
+    // Nothing was cached: the next refresh must hit the network again.
+    assert!(!root.join("index-master-aarch64.json").exists());
+    assert!(!root.join("index-development-aarch64.json").exists());
+}
+#[test]
+fn x64_master_404_stays_an_error() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let error = fetch_index(directory.path(), Channel::Master, HostArch::X86_64, |_| {
+        Err(String::from(NOT_FOUND))
+    })
+    .expect_err("x64 keeps the hard catalog error");
+    assert!(error.to_string().contains("engines-master"), "{error}");
 }
 
 #[test]
 fn every_channel_has_its_own_release_asset() {
-    assert_eq!(
-        index_url(Channel::Master),
-        "https://github.com/Fellmonkey/reims-studio/releases/download/engines-master/index.json"
-    );
-    assert!(index_url(Channel::Patched).contains("/engines-patched/"));
-    assert!(index_url(Channel::Development).contains("/engines-development/"));
+    for channel in [Channel::Master, Channel::Development, Channel::Patched] {
+        assert!(index_url(channel, HostArch::X86_64).contains(&format!("/engines-{channel}/")));
+        let cache = cache_path_for(Path::new("/portable"), channel, HostArch::X86_64);
+        assert!(cache.ends_with(format!("index-{channel}.json")));
+    }
 }
 
 #[test]
@@ -97,7 +140,7 @@ fn fetches_the_real_release_index() {
     let directory = tempfile::tempdir().expect("temp dir");
     let engines = fetch(directory.path(), Channel::Master).expect("fetch release index");
     assert!(!engines.is_empty());
-    assert!(directory.path().join("index-master.json").exists());
+    assert!(crate::catalog::cache_path(directory.path(), Channel::Master).exists());
 }
 
 #[test]
@@ -110,13 +153,9 @@ fn installs_a_real_engine_archive() {
         .find(|engine| engine.os == HostOs::current())
         .expect("host engine");
     let counter = Arc::new(AtomicU64::new(0));
-    install_with_cancel(
-        directory.path(),
-        &engine,
-        counter.clone(),
-        Arc::new(AtomicBool::new(false)),
-    )
-    .expect("install engine");
+    let cancel = Arc::new(AtomicBool::new(false));
+    install_with_cancel(directory.path(), &engine, counter.clone(), cancel)
+        .expect("install engine");
     assert!(counter.load(Ordering::Relaxed) > 0);
     let bundle = reims_engine_mgr::engine_dir(directory.path(), &engine.engine_id);
     assert!(bundle.join("manifest.json").exists());
@@ -187,6 +226,9 @@ fn engine(id: &str, os: HostOs) -> EngineRelease {
     let mut engine = reims_testkit::release();
     engine.engine_id = String::from(id);
     engine.os = os;
+    // Fixtures target this host's architecture unless a test overrides
+    // it: an absent arch counts as x86_64.
+    engine.arch = Some(HostArch::current());
     engine.channel = Channel::Master;
     engine.archive_sha256 = "a".repeat(64);
     engine.archive_size = 1;
@@ -570,11 +612,19 @@ fn engine_update_skips_abi_out_of_range() {
 #[test]
 fn host_engines_filters_and_sorts_newest_first() {
     let host = HostOs::current();
+    let arch = HostArch::current();
     let other = if host == HostOs::Windows {
         HostOs::Linux
     } else {
         HostOs::Windows
     };
+    let foreign_arch = if arch == HostArch::X86_64 {
+        HostArch::Aarch64
+    } else {
+        HostArch::X86_64
+    };
+    let mut foreign = engine("host-master-foreign-arch", host);
+    foreign.arch = Some(foreign_arch);
     let index = EngineIndex {
         schema_version: 1,
         engines: vec![
@@ -582,6 +632,7 @@ fn host_engines_filters_and_sorts_newest_first() {
             engine("host-master-zzz", host),
             engine("host-development-mmm", host),
             engine("other-master-bbb", other),
+            foreign,
         ],
     };
     let engines = host_engines(index).expect("host engines");
@@ -590,10 +641,42 @@ fn host_engines_filters_and_sorts_newest_first() {
         ids,
         ["host-master-zzz", "host-master-aaa", "host-development-mmm"]
     );
-    assert!(engines.iter().all(|engine| engine.os == host));
+    assert!(engines.iter().all(|engine| engine.runs_on(host, arch)));
     let mut descending = ids.clone();
     descending.sort_by(|left, right| right.cmp(left));
     assert_eq!(ids, descending);
+}
+
+#[test]
+fn incompatibility_messages_name_the_bundle_and_host_arch() {
+    let host_arch = HostArch::current();
+    let foreign = if host_arch == HostArch::X86_64 {
+        HostArch::Aarch64
+    } else {
+        HostArch::X86_64
+    };
+
+    let mut release = engine("win64-master-arch", HostOs::current());
+    release.arch = Some(foreign);
+    let reason = crate::catalog::release_incompatibility(&release, "0.6.0")
+        .expect("an arch-mismatched release is incompatible");
+    assert!(reason.contains("win64-master-arch"), "{reason}");
+    assert!(reason.contains(&foreign.to_string()), "{reason}");
+    assert!(reason.contains(&host_arch.to_string()), "{reason}");
+
+    let mut manifest = bundle_manifest("win64-master-arch");
+    manifest.arch = Some(foreign);
+    let reason = crate::catalog::manifest_incompatibility(&manifest, "0.6.0")
+        .expect("an arch-mismatched manifest is incompatible");
+    assert!(reason.contains(&foreign.to_string()), "{reason}");
+    assert!(reason.contains(&host_arch.to_string()), "{reason}");
+
+    // An absent arch counts as x86_64: compatible exactly on an x86_64 host.
+    manifest.arch = None;
+    assert_eq!(
+        crate::catalog::manifest_incompatibility(&manifest, "0.6.0").is_none(),
+        host_arch == HostArch::X86_64
+    );
 }
 
 fn write_installed_bundle(root: &Path, engine_id: &str) {
@@ -628,6 +711,9 @@ fn write_bundle_manifest(root: &Path, manifest: &reims_core::prelude::EngineMani
 fn bundle_manifest(engine_id: &str) -> reims_core::prelude::EngineManifest {
     let mut manifest = reims_testkit::manifest();
     manifest.engine_id = String::from(engine_id);
+    // The bundle must be usable by this host: the catalog rejects another
+    // architecture (an absent arch counts as x86_64).
+    manifest.arch = Some(HostArch::current());
     manifest.channel = Channel::Master;
     manifest.video_prop_name = None;
     manifest.ovmf_code_size = 1;

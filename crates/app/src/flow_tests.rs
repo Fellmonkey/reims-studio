@@ -13,6 +13,7 @@ use crate::Studio;
 use crate::catalog;
 use reims_core::prelude::Channel;
 use reims_core::prelude::EngineManifest;
+use reims_core::prelude::HostArch;
 use reims_core::prelude::HostOs;
 use reims_core::prelude::load_json;
 
@@ -36,6 +37,8 @@ fn write_index(root: &std::path::Path) {
         HostOs::Linux
     };
     engine.channel = Channel::Master;
+    // The catalog only shows bundles built for this host's architecture.
+    engine.arch = Some(HostArch::current());
     engine.archive_sha256 = "a".repeat(64);
     engine.archive_size = 14;
     engine.url = String::from("https://example.invalid/a.tar.zst");
@@ -56,6 +59,7 @@ fn write_manifest(root: &std::path::Path, engine_id: &str) {
         HostOs::Linux
     };
     manifest.channel = Channel::Master;
+    manifest.arch = Some(HostArch::current());
     manifest.source_revision = String::from("test");
     manifest.qemu_revision = String::from("test");
     manifest.va_driver_name = None;

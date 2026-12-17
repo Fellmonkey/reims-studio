@@ -8,7 +8,8 @@
 //! - every mapped name is defined as a real test (`#[test]`,
 //!   `#[tokio::test]`, ...) somewhere under `crates/`;
 //! - the whole attribute stack directly above the definition is read, so a
-//!   multi-line `#[expect(...)]` cannot hide `#[ignore]` or an OS `cfg`;
+//!   multi-line `#[expect(...)]` cannot hide `#[ignore]` or an OS or
+//!   architecture `cfg`;
 //! - an `#[ignore]`d guard must be in [`IGNORED_TEST_ALLOWLIST`] with a reason
 //!   and a workflow step that runs it;
 //! - a test that guards several regressions must be in
@@ -16,6 +17,10 @@
 //! - an OS-gated guard must be in [`OS_SCOPED_TESTS`] with the exact set of
 //!   OSes its `cfg` predicate allows and the CI legs that execute it, so a
 //!   Windows-only guard is not silently green on the Linux leg;
+//! - an architecture-gated guard must be in [`ARCH_SCOPED_TESTS`] with the
+//!   exact set of architectures its `cfg` predicate allows and the CI legs
+//!   that execute it, so an x86_64-only guard is not silently green on an ARM
+//!   leg;
 //! - every `fn regression_*` test has a registry row.
 //!
 //! Known limits of the line scan: a `cfg` on an enclosing module (rather than
@@ -56,6 +61,29 @@ impl Os {
             Self::Windows => "windows",
             Self::Linux => "linux",
             Self::Macos => "macos",
+        }
+    }
+}
+
+/// One host architecture the scan evaluates `cfg` predicates against.
+///
+/// Both architectures are included even though the app tests run on x86_64 CI
+/// legs today: `cfg(target_arch = "aarch64")` must be classified correctly,
+/// and an [`ARCH_SCOPED_TESTS`] entry must say which CI legs really run the
+/// test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    const ALL: [Self; 2] = [Self::X86_64, Self::Aarch64];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
         }
     }
 }
@@ -145,6 +173,7 @@ enum CfgAtom {
     Unix,
     TargetOs(String),
     TargetFamily(String),
+    TargetArch(String),
     /// A predicate the evaluator does not know; evaluating it fails loudly.
     Unknown(String),
 }
@@ -163,6 +192,7 @@ impl CfgAtom {
         match key {
             "target_os" => Self::TargetOs(value.to_owned()),
             "target_family" => Self::TargetFamily(value.to_owned()),
+            "target_arch" => Self::TargetArch(value.to_owned()),
             other => Self::Unknown(format!("{other} = \"{value}\"")),
         }
     }
@@ -178,6 +208,7 @@ impl CfgAtom {
                 "unix" => Some(host.os != Os::Windows),
                 _ => None,
             },
+            Self::TargetArch(arch) => Some(arch == host.arch.name()),
             Self::Unknown(_) => None,
         }
     }
@@ -217,12 +248,35 @@ impl Cfg {
             Self::Not(inner) => Some(!inner.evaluate(host)?),
         }
     }
+
+    /// Whether the predicate can hold on `arch` under some modeled OS.
+    ///
+    /// OS atoms do not constrain the answer here: `cfg(windows)` is
+    /// satisfiable on every architecture because Windows exists on each one,
+    /// and [`Definition::active_os`] classifies the OS side separately.
+    /// Unknown atoms still fail loudly instead of being guessed, and `test`
+    /// stays true.
+    fn eval_arch(&self, arch: Arch) -> Result<bool, String> {
+        for os in Os::ALL {
+            match self.evaluate(CfgHost {
+                os,
+                arch,
+                test: true,
+            }) {
+                Some(true) => return Ok(true),
+                Some(false) => {}
+                None => return Err(format!("{self:?}")),
+            }
+        }
+        Ok(false)
+    }
 }
 
-/// The `cfg` facts assumed for one OS while classifying a test.
+/// The `cfg` facts assumed for one host while classifying a test.
 #[derive(Clone, Copy)]
 struct CfgHost {
     os: Os,
+    arch: Arch,
     test: bool,
 }
 
@@ -442,26 +496,49 @@ impl Definition {
         self.attrs.is_ignored
     }
 
-    /// The set of OSes on which this definition exists in a test build.
+    /// The set of hosts (OS, architecture) on which this definition exists in
+    /// a test build.
     ///
     /// `Err` carries the first predicate the evaluator does not understand;
     /// the validator fails loudly instead of guessing a gate.
-    fn active_os(&self) -> Result<BTreeSet<Os>, String> {
+    fn active_hosts(&self) -> Result<BTreeSet<(Os, Arch)>, String> {
         let mut active = BTreeSet::new();
         for os in Os::ALL {
-            let host = CfgHost { os, test: true };
-            let mut enabled = true;
-            for cfg in self.file_cfgs.iter().chain(&self.attrs.cfgs) {
-                match cfg.evaluate(host) {
-                    Some(value) => enabled &= value,
-                    None => return Err(format!("{cfg:?}")),
+            for arch in Arch::ALL {
+                let host = CfgHost {
+                    os,
+                    arch,
+                    test: true,
+                };
+                let mut enabled = true;
+                for cfg in self.file_cfgs.iter().chain(&self.attrs.cfgs) {
+                    match cfg.evaluate(host) {
+                        Some(value) => enabled &= value,
+                        None => return Err(format!("{cfg:?}")),
+                    }
                 }
-            }
-            if enabled {
-                active.insert(os);
+                if enabled {
+                    active.insert((os, arch));
+                }
             }
         }
         Ok(active)
+    }
+
+    /// The set of OSes on which this definition exists in a test build,
+    /// projected from [`Self::active_hosts`].
+    fn active_os(&self) -> Result<BTreeSet<Os>, String> {
+        Ok(self.active_hosts()?.into_iter().map(|(os, _)| os).collect())
+    }
+
+    /// The set of architectures on which this definition exists in a test
+    /// build, projected from [`Self::active_hosts`].
+    fn active_arch(&self) -> Result<BTreeSet<Arch>, String> {
+        Ok(self
+            .active_hosts()?
+            .into_iter()
+            .map(|(_, arch)| arch)
+            .collect())
     }
 }
 
@@ -715,9 +792,35 @@ const OS_SCOPED_TESTS: &[OsScopedGuard] = &[
     },
 ];
 
+/// A mapped test whose `cfg` limits it to some architectures.
+struct ArchScopedGuard {
+    test: &'static str,
+    /// Exact set of architectures on which the test's `cfg` predicate is true
+    /// in a test build. The validator compares it to the evaluated predicate,
+    /// so a changed gate cannot drift from this declaration.
+    arch: &'static [Arch],
+    /// Workflow runner labels that actually execute the test. Every label
+    /// must appear in .github/workflows, so a renamed or removed leg fails the
+    /// validator instead of leaving a guard that nothing runs.
+    legs: &'static [&'static str],
+}
+
+const ARCH_SCOPED_TESTS: &[ArchScopedGuard] = &[ArchScopedGuard {
+    test: "check_prefers_the_recorded_engine_over_the_settings_channel",
+    arch: &[Arch::X86_64],
+    legs: &["ubuntu-22.04", "windows-latest"],
+}];
+
 fn os_names(set: &BTreeSet<Os>) -> String {
     set.iter()
         .map(|os| os.name())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn arch_names(set: &BTreeSet<Arch>) -> String {
+    set.iter()
+        .map(|arch| arch.name())
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -821,6 +924,71 @@ fn os_scope_violations(
         if !scopes.contains_key(guard.test) {
             violations.push(format!(
                 "OS_SCOPED_TESTS entry `{}` is not mapped in tests/regressions.tsv",
+                guard.test
+            ));
+        }
+    }
+    violations
+}
+
+/// Every problem with the arch-scope declarations, as human-readable lines.
+fn arch_scope_violations(
+    scopes: &BTreeMap<String, BTreeSet<Arch>>,
+    allowlist: &[ArchScopedGuard],
+    workflows: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let all: BTreeSet<Arch> = Arch::ALL.into_iter().collect();
+    for (test, active) in scopes {
+        if active.is_empty() {
+            violations.push(format!(
+                "`{test}` is gated off on every architecture (x86_64 and aarch64); \
+                 the registry guard would never run"
+            ));
+            continue;
+        }
+        let entry = allowlist.iter().find(|guard| guard.test == test);
+        if *active != all {
+            match entry {
+                None => violations.push(format!(
+                    "`{test}` is architecture-gated to {} but is not in ARCH_SCOPED_TESTS; \
+                     declare the exact active set and the CI legs that run it",
+                    arch_names(active)
+                )),
+                Some(guard) => {
+                    let declared: BTreeSet<Arch> = guard.arch.iter().copied().collect();
+                    if declared != *active {
+                        violations.push(format!(
+                            "ARCH_SCOPED_TESTS entry `{test}` declares {} but its cfg allows {}",
+                            arch_names(&declared),
+                            arch_names(active)
+                        ));
+                    }
+                    if guard.legs.is_empty() {
+                        violations.push(format!(
+                            "ARCH_SCOPED_TESTS entry `{test}` must name the CI legs that run it"
+                        ));
+                    }
+                    for &leg in guard.legs {
+                        if !workflows.contains(leg) {
+                            violations.push(format!(
+                                "ARCH_SCOPED_TESTS entry `{test}` names CI leg `{leg}`, \
+                                 which no workflow uses"
+                            ));
+                        }
+                    }
+                }
+            }
+        } else if entry.is_some() {
+            violations.push(format!(
+                "ARCH_SCOPED_TESTS entry `{test}` is stale: the test is not architecture-gated"
+            ));
+        }
+    }
+    for guard in allowlist {
+        if !scopes.contains_key(guard.test) {
+            violations.push(format!(
+                "ARCH_SCOPED_TESTS entry `{}` is not mapped in tests/regressions.tsv",
                 guard.test
             ));
         }
@@ -962,6 +1130,7 @@ fn every_entry_has_a_matching_test() {
     let mut mapped = BTreeSet::new();
     let mut ignored = BTreeSet::new();
     let mut scopes: BTreeMap<String, BTreeSet<Os>> = BTreeMap::new();
+    let mut arch_scopes: BTreeMap<String, BTreeSet<Arch>> = BTreeMap::new();
     let mut rows_per_test: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (id, test) in &rows {
@@ -988,6 +1157,7 @@ fn every_entry_has_a_matching_test() {
             .push(id.clone());
 
         let mut active = BTreeSet::new();
+        let mut active_arch = BTreeSet::new();
         for definition in test_definitions {
             if definition.is_ignored() {
                 ignored.insert(test.clone());
@@ -1000,8 +1170,17 @@ fn every_entry_has_a_matching_test() {
                     definition.location()
                 ),
             }
+            match definition.active_arch() {
+                Ok(set) => active_arch.extend(set),
+                Err(cfg) => panic!(
+                    "regression {id} maps to `{test}` at {}, whose cfg `{cfg}` is not understood \
+                     by this validator; extend the cfg evaluator in crates/core/tests/regressions.rs",
+                    definition.location()
+                ),
+            }
         }
         scopes.entry(test.clone()).or_insert(active);
+        arch_scopes.entry(test.clone()).or_insert(active_arch);
     }
 
     for (name, definitions_for_name) in &definitions {
@@ -1020,6 +1199,11 @@ fn every_entry_has_a_matching_test() {
         SHARED_GUARD_ALLOWLIST,
     ));
     violations.extend(os_scope_violations(&scopes, OS_SCOPED_TESTS));
+    violations.extend(arch_scope_violations(
+        &arch_scopes,
+        ARCH_SCOPED_TESTS,
+        &workflows,
+    ));
     violations.extend(ignored_guard_violations(
         &ignored,
         IGNORED_TEST_ALLOWLIST,
@@ -1199,14 +1383,17 @@ fn fixture_after_const() {}
 fn cfg_evaluator_matches_all_any_not_and_os_atoms() {
     let linux = CfgHost {
         os: Os::Linux,
+        arch: Arch::X86_64,
         test: true,
     };
     let windows = CfgHost {
         os: Os::Windows,
+        arch: Arch::X86_64,
         test: true,
     };
     let macos = CfgHost {
         os: Os::Macos,
+        arch: Arch::X86_64,
         test: true,
     };
 
@@ -1231,11 +1418,84 @@ fn cfg_evaluator_matches_all_any_not_and_os_atoms() {
 }
 
 #[test]
+fn cfg_evaluator_matches_target_arch_atoms() {
+    let x86_64 = Arch::X86_64;
+    let aarch64 = Arch::Aarch64;
+
+    let cfg = parse_cfg("cfg(target_arch = \"x86_64\")").expect("parse");
+    assert_eq!(cfg.eval_arch(x86_64), Ok(true));
+    assert_eq!(cfg.eval_arch(aarch64), Ok(false));
+
+    let cfg = parse_cfg("cfg(all(target_arch = \"aarch64\", test))").expect("parse");
+    assert_eq!(cfg.eval_arch(aarch64), Ok(true));
+    assert_eq!(cfg.eval_arch(x86_64), Ok(false));
+
+    // OS atoms are satisfiable on both architectures and do not narrow the
+    // arch answer; active_os classifies the OS side separately.
+    let cfg = parse_cfg("cfg(any(target_arch = \"x86_64\", windows))").expect("parse");
+    assert_eq!(cfg.eval_arch(x86_64), Ok(true));
+    assert_eq!(cfg.eval_arch(aarch64), Ok(true));
+
+    let cfg = parse_cfg("cfg(not(target_arch = \"x86_64\"))").expect("parse");
+    assert_eq!(cfg.eval_arch(x86_64), Ok(false));
+    assert_eq!(cfg.eval_arch(aarch64), Ok(true));
+
+    // An architecture the enum does not model matches no known arch.
+    let cfg = parse_cfg("cfg(target_arch = \"riscv64\")").expect("parse");
+    assert_eq!(cfg.eval_arch(x86_64), Ok(false));
+    assert_eq!(cfg.eval_arch(aarch64), Ok(false));
+
+    // Unknown predicates still fail loudly.
+    let cfg = parse_cfg("cfg(feature = \"extra\")").expect("parse");
+    assert!(cfg.eval_arch(x86_64).is_err());
+}
+
+#[test]
+fn arch_cfg_scopes_definition_activity() {
+    let text = "\
+#[cfg(target_arch = \"x86_64\")]
+#[test]
+fn fixture_x86_only() {}
+
+#[cfg(all(windows, target_arch = \"x86_64\"))]
+#[test]
+fn fixture_windows_x86() {}
+";
+    let sources = vec![Source {
+        path: PathBuf::from("fixture.rs"),
+        text: text.to_owned(),
+    }];
+    let definitions = index_definitions(&sources);
+
+    let x86_only = &definitions["fixture_x86_only"][0];
+    assert_eq!(
+        x86_only.active_arch().expect("arch cfg"),
+        BTreeSet::from([Arch::X86_64])
+    );
+    assert_eq!(
+        x86_only.active_os().expect("arch cfg"),
+        BTreeSet::from(Os::ALL),
+        "an arch gate does not restrict the OS projection"
+    );
+
+    let windows_x86 = &definitions["fixture_windows_x86"][0];
+    assert_eq!(
+        windows_x86.active_arch().expect("cfg"),
+        BTreeSet::from([Arch::X86_64])
+    );
+    assert_eq!(
+        windows_x86.active_os().expect("cfg"),
+        BTreeSet::from([Os::Windows])
+    );
+}
+
+#[test]
 fn unknown_cfg_atoms_are_reported_not_guessed() {
     let cfg = parse_cfg("cfg(feature = \"extra\")").expect("parse");
     assert_eq!(
         cfg.evaluate(CfgHost {
             os: Os::Linux,
+            arch: Arch::X86_64,
             test: true,
         }),
         None
@@ -1245,6 +1505,7 @@ fn unknown_cfg_atoms_are_reported_not_guessed() {
     assert_eq!(
         cfg.evaluate(CfgHost {
             os: Os::Windows,
+            arch: Arch::X86_64,
             test: true,
         }),
         Some(true)
@@ -1298,6 +1559,40 @@ fn os_scope_allowlist_must_match_the_cfg_predicate() {
         ci_legs: "Linux PR gates",
     }];
     assert!(!os_scope_violations(&scopes, &stale).is_empty());
+}
+
+#[test]
+fn arch_scope_allowlist_must_match_the_cfg_predicate() {
+    let scopes = BTreeMap::from([
+        ("fixture_x86".to_owned(), BTreeSet::from([Arch::X86_64])),
+        ("fixture_all".to_owned(), BTreeSet::from(Arch::ALL)),
+    ]);
+    let workflows = "runs-on: ubuntu-22.04";
+    let allowlist = [ArchScopedGuard {
+        test: "fixture_x86",
+        arch: &[Arch::X86_64],
+        legs: &["ubuntu-22.04"],
+    }];
+    assert!(arch_scope_violations(&scopes, &allowlist, workflows).is_empty());
+    assert!(!arch_scope_violations(&scopes, &[], workflows).is_empty());
+    let wrong = [ArchScopedGuard {
+        test: "fixture_x86",
+        arch: &[Arch::Aarch64],
+        legs: &["ubuntu-22.04"],
+    }];
+    assert!(!arch_scope_violations(&scopes, &wrong, workflows).is_empty());
+    let unknown_leg = [ArchScopedGuard {
+        test: "fixture_x86",
+        arch: &[Arch::X86_64],
+        legs: &["windows-2019"],
+    }];
+    assert!(!arch_scope_violations(&scopes, &unknown_leg, workflows).is_empty());
+    let stale = [ArchScopedGuard {
+        test: "fixture_all",
+        arch: &[Arch::X86_64],
+        legs: &["ubuntu-22.04"],
+    }];
+    assert!(!arch_scope_violations(&scopes, &stale, workflows).is_empty());
 }
 
 #[test]

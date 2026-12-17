@@ -8,12 +8,13 @@ use crate::error::{AppError, AppResult};
 use crate::fsutil;
 use crate::i18n::Translator;
 use reims_core::prelude::{
-    Channel, EngineIndex, EngineManifest, EngineRelease, HostOs, Validate, load_json, parse_json,
-    size,
+    Channel, EngineIndex, EngineManifest, EngineRelease, HostArch, HostOs, Validate, load_json,
+    parse_json, size,
 };
 use reims_engine_mgr::{DEFAULT_VM, engine_dir, unpack_tar_zst, verify_archive, vm_dir};
 
-/// Release download root; each channel publishes `engines-<channel>/index.json`.
+/// Release download root; each channel publishes `engines-<channel>/index.json`
+/// and ARM bundles a separate `engines-arm-<channel>/index.json`.
 const INDEX_BASE: &str = "https://github.com/Fellmonkey/reims-studio/releases/download";
 /// Refuse absurdly large indexes before parsing them.
 const MAX_INDEX_BYTES: usize = 1024 * 1024;
@@ -31,16 +32,28 @@ pub fn load(path: &Path) -> Result<Vec<EngineRelease>, String> {
 /// Cache file of one channel's index next to the portable executable.
 ///
 /// Every channel keeps its own file (`index-<channel>.json`) so refreshing
-/// or switching channels never evicts another channel's catalog.
+/// or switching channels never evicts another channel's catalog. ARM hosts
+/// use `index-<channel>-aarch64.json` instead (see [`cache_path_for`]), so
+/// one portable folder shared between an x64 and an ARM host never clobbers
+/// the other's catalog.
 pub(crate) fn cache_path(root: &Path, channel: Channel) -> PathBuf {
-    root.join(format!("index-{channel}.json"))
+    cache_path_for(root, channel, HostArch::current())
+}
+
+/// [`cache_path`] for an explicit host architecture: the x86_64 name is the
+/// existing on-disk contract and stays unchanged; aarch64 adds the suffix.
+fn cache_path_for(root: &Path, channel: Channel, arch: HostArch) -> PathBuf {
+    match arch {
+        HostArch::X86_64 => root.join(format!("index-{channel}.json")),
+        HostArch::Aarch64 => root.join(format!("index-{channel}-aarch64.json")),
+    }
 }
 
 /// Loads one channel's cached catalog.
 ///
 /// Falls back to the master channel's cache, then to the legacy single
-/// `index.json` written by older builds, so an upgrade keeps working
-/// offline before the first per-channel refresh.
+/// `index.json` written by older builds (read on every architecture), so an
+/// upgrade keeps working offline before the first per-channel refresh.
 pub(crate) fn load_channel(root: &Path, channel: Channel) -> Result<Vec<EngineRelease>, String> {
     let path = cache_path(root, channel);
     if path.exists() {
@@ -327,43 +340,64 @@ pub(crate) fn resolve_engine_id(
 /// # Errors
 ///
 /// Returns a network, size or contract error; callers fall back to [`load`].
+/// On aarch64 a missing ARM master index is not an error: no ARM engine has
+/// been published yet, so the catalog is simply empty.
 pub fn fetch(root: &Path, channel: Channel) -> AppResult<Vec<EngineRelease>> {
-    let url = index_url(channel);
-    let (raw, actual_channel) = match crate::http::get_with_retry(
-        &url,
-        crate::constants::INDEX_TIMEOUT,
-    ) {
+    fetch_index(root, channel, HostArch::current(), |url| {
+        crate::http::get_with_retry(url, crate::constants::INDEX_TIMEOUT)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// [`fetch`] for an explicit host architecture and an injectable URL reader.
+///
+/// On aarch64 a 404 from the ARM master index is a legitimate "no ARM engine
+/// published yet" state: the result is an empty catalog and nothing is
+/// cached. x86_64 keeps the hard catalog error, and any other failure behaves
+/// as before on both architectures.
+fn fetch_index(
+    root: &Path,
+    channel: Channel,
+    arch: HostArch,
+    get: impl Fn(&str) -> Result<String, String>,
+) -> AppResult<Vec<EngineRelease>> {
+    let url = index_url(channel, arch);
+    let (raw, actual_channel) = match get(&url) {
         Ok(raw) => (raw, channel),
-        Err(error) => {
-            let error = error.to_string();
-            match master_fallback(channel, &error) {
-                Some(fallback) => {
-                    let raw = crate::http::get_with_retry(
-                        &fallback,
-                        crate::constants::INDEX_TIMEOUT,
-                    )
-                    .map_err(|fallback_error| {
-                        AppError::Task(format!(
-                            "{channel} catalog unavailable ({error}); {fallback} also failed: {fallback_error}"
-                        ))
-                    })?;
-                    (raw, Channel::Master)
+        Err(error) => match master_fallback(channel, &error, arch) {
+            Some(fallback) => match get(&fallback) {
+                Ok(raw) => (raw, Channel::Master),
+                Err(fallback_error) if missing_arm_master(arch, &fallback_error) => {
+                    return Ok(Vec::new());
                 }
-                None => return Err(AppError::Task(format!("{url}: {error}"))),
-            }
-        }
+                Err(fallback_error) => {
+                    return Err(AppError::Task(format!(
+                        "{channel} catalog unavailable ({error}); {fallback} also failed: {fallback_error}"
+                    )));
+                }
+            },
+            None if missing_arm_master(arch, &error) => return Ok(Vec::new()),
+            None => return Err(AppError::Task(format!("{url}: {error}"))),
+        },
     };
     let index = parse_index(&raw)?;
     // Cache under the channel actually fetched: a master fallback must not
     // overwrite (or masquerade as) the requested channel's cache file.
-    cache(root, actual_channel, raw.as_bytes())?;
+    cache(root, actual_channel, arch, raw.as_bytes())?;
     host_engines(index)
+}
+
+/// Whether `error` means the ARM master index does not exist: on aarch64
+/// that is the expected state before the first ARM engine is published.
+fn missing_arm_master(arch: HostArch, error: &str) -> bool {
+    arch == HostArch::Aarch64 && error.contains("404")
 }
 
 /// Only `engines-master` is published today. A 404 from another channel means
 /// its release was never created, not that the network is down; retry master.
-fn master_fallback(channel: Channel, error: &str) -> Option<String> {
-    (channel != Channel::Master && error.contains("404")).then(|| index_url(Channel::Master))
+/// On aarch64 that is the ARM master index, never the x86_64 one.
+fn master_fallback(channel: Channel, error: &str, arch: HostArch) -> Option<String> {
+    (channel != Channel::Master && error.contains("404")).then(|| index_url(Channel::Master, arch))
 }
 
 /// Rejects an implausibly large body before parsing the release index contract.
@@ -374,16 +408,21 @@ fn parse_index(raw: &str) -> AppResult<EngineIndex> {
     Ok(parse_json(raw, Path::new("release/index.json"))?)
 }
 
-/// Release asset for a channel; tags are published as `engines-<channel>`.
-fn index_url(channel: Channel) -> String {
-    format!("{INDEX_BASE}/engines-{channel}/index.json")
+/// Release index URL for `channel` on `arch`; x86_64 bundles live under
+/// `engines-<channel>`, ARM bundles under the separate `engines-arm-<channel>`
+/// tag (old launchers reject a shared index carrying the `arch` field).
+fn index_url(channel: Channel, arch: HostArch) -> String {
+    match arch {
+        HostArch::X86_64 => format!("{INDEX_BASE}/engines-{channel}/index.json"),
+        HostArch::Aarch64 => format!("{INDEX_BASE}/engines-arm-{channel}/index.json"),
+    }
 }
 
 /// Writes the downloaded index to the portable folder atomically, under the
-/// channel it was fetched from.
-fn cache(root: &Path, channel: Channel, raw: &[u8]) -> AppResult<()> {
+/// channel and architecture it was fetched from.
+fn cache(root: &Path, channel: Channel, arch: HostArch, raw: &[u8]) -> AppResult<()> {
     std::fs::create_dir_all(root)?;
-    fsutil::write_atomic(&cache_path(root, channel), raw)?;
+    fsutil::write_atomic(&cache_path_for(root, channel, arch), raw)?;
     Ok(())
 }
 
@@ -457,6 +496,17 @@ pub(crate) fn verify_unpacked_install(
 /// Why a catalog entry cannot be used by launcher `app_version`, spelled out
 /// for the user; `None` when the entry is compatible.
 pub(crate) fn release_incompatibility(engine: &EngineRelease, app_version: &str) -> Option<String> {
+    let arch = engine.arch.unwrap_or_default();
+    if arch != HostArch::current() {
+        return Some(format!(
+            "engine {} was built for {}/{} but this host is {}/{}",
+            engine.engine_id,
+            engine.os,
+            arch,
+            HostOs::current(),
+            HostArch::current(),
+        ));
+    }
     if engine.launcher_too_old(app_version) {
         return Some(format!(
             "engine {} requires launcher >= {} (this launcher is {app_version})",
@@ -481,6 +531,17 @@ pub(crate) fn manifest_incompatibility(
     manifest: &EngineManifest,
     app_version: &str,
 ) -> Option<String> {
+    let arch = manifest.arch.unwrap_or_default();
+    if arch != HostArch::current() {
+        return Some(format!(
+            "engine {} was built for {}/{} but this host is {}/{}",
+            manifest.engine_id,
+            manifest.os,
+            arch,
+            HostOs::current(),
+            HostArch::current(),
+        ));
+    }
     if manifest.launcher_too_old(app_version) {
         return Some(format!(
             "engine {} requires launcher >= {} (this launcher is {app_version})",
@@ -539,11 +600,12 @@ pub(crate) fn verify_unpacked_manifest(
 /// was the same shape).
 fn host_engines(index: EngineIndex) -> AppResult<Vec<EngineRelease>> {
     index.validate()?;
-    let host = HostOs::current();
+    let os = HostOs::current();
+    let arch = HostArch::current();
     let mut engines: Vec<EngineRelease> = index
         .engines
         .into_iter()
-        .filter(|engine| engine.os == host)
+        .filter(|engine| engine.runs_on(os, arch))
         .collect();
     engines.sort_by(build_newest_first);
     Ok(engines)

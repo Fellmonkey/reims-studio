@@ -37,7 +37,7 @@ use crate::Studio;
 use crate::catalog::engine_is_installed;
 use crate::constants;
 use crate::selected;
-use reims_core::prelude::{VmConfig, load_toml};
+use reims_core::prelude::{HostArch, HostOs, VmConfig, load_toml};
 use std::path::{Path, PathBuf};
 
 // The tests module imports the core contract types through
@@ -160,9 +160,53 @@ pub(crate) fn arm64_vm_supported() -> bool {
     cfg!(target_os = "linux")
 }
 
+/// Whether this host can run x86_64 macOS VMs: the engine hands the guest
+/// x86_64 hardware, so it needs an x86_64 host. An ARM host can only run
+/// arm64 macOS VMs through `reims-ctl`; an x86_64 macOS VM needs an
+/// x86_64 host.
+pub(crate) fn x86_64_vm_supported() -> bool {
+    cfg!(target_arch = "x86_64")
+}
+
+/// Refuses the x86_64 VM path when `supported` is false, naming the host
+/// the VM needs and the host we are on. The fact is injected so the
+/// refusal stays testable on an x86_64 CI host.
+fn ensure_x86_64_vm_host(supported: bool) -> Result<(), String> {
+    if supported {
+        return Ok(());
+    }
+    Err(format!(
+        "x86_64 macOS VMs need an x86_64 host, but this host is {}/{}; on an arm64 host use an arm64 VM through reims-ctl",
+        HostOs::current(),
+        HostArch::current()
+    ))
+}
+
 /// Builds the full QEMU invocation, including the environment, for the current VM.
 pub(crate) fn render_command(studio: &Studio) -> AppResult<String> {
     CtlClient::for_studio(studio)?.run(&["command", &studio.vm_name])
+}
+
+#[cfg(test)]
+mod host_arch_tests {
+    use super::{ensure_x86_64_vm_host, x86_64_vm_supported};
+    use reims_core::prelude::HostArch;
+
+    /// The x86 VM path is guarded once: an x86_64 host runs x86_64 VMs,
+    /// any other host is refused with both sides named (an ARM host uses
+    /// reims-ctl's arm64 VM path instead).
+    #[test]
+    fn x86_64_vm_support_follows_the_host_arch() {
+        assert_eq!(x86_64_vm_supported(), cfg!(target_arch = "x86_64"));
+        ensure_x86_64_vm_host(true).expect("an x86_64 host runs x86_64 VMs");
+        let error = ensure_x86_64_vm_host(false).expect_err("a non-x86_64 host must refuse");
+        assert!(error.contains("x86_64"), "{error}");
+        assert!(error.contains("reims-ctl"), "{error}");
+        assert!(
+            error.contains(&HostArch::current().to_string()),
+            "the refusal names this host's architecture: {error}"
+        );
+    }
 }
 
 #[cfg(test)]

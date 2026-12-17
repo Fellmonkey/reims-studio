@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,12 @@ def host_os() -> str:
     raise SystemExit(f"E2E FAIL: unsupported host OS {sys.platform}")
 
 
+def host_arch() -> str:
+    """Maps the current machine onto the launcher's HostArch values."""
+    machine = platform.machine().lower()
+    return "aarch64" if machine in ("arm64", "aarch64") else "x86_64"
+
+
 def write(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
@@ -55,6 +62,7 @@ def render_fixture(name: str, *, engine: str, host: str, digest: str) -> bytes:
     replacements = {
         "__ENGINE_ID__": engine,
         "__OS__": host,
+        "__ARCH__": host_arch(),
         "__ARCHIVE_SHA256__": digest,
         "__ARCHIVE_SIZE__": str(len(ARCHIVE_BYTES)),
         "__ARCHIVE_URL__": FIXTURE_ARCHIVE_URL,

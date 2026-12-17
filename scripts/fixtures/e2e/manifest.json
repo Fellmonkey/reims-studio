@@ -3,6 +3,7 @@
   "abi_version": 1,
   "engine_id": "__ENGINE_ID__",
   "os": "__OS__",
+  "arch": "__ARCH__",
   "channel": "development",
   "source_revision": "e2e",
   "qemu_revision": "e2e",

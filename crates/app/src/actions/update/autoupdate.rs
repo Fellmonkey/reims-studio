@@ -18,6 +18,7 @@ pub(super) fn update_check_task() -> Task<Message> {
             match tokio::task::spawn_blocking(|| {
                 update_check::fetch_latest_candidate(
                     std::env::consts::OS,
+                    std::env::consts::ARCH,
                     env!("CARGO_PKG_VERSION"),
                 )
             })

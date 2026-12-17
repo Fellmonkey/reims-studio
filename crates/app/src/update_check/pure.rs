@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use reims_core::contracts::is_sha256;
-use reims_core::prelude::HostOs;
+use reims_core::prelude::{HostArch, HostOs};
 
 use super::{BOOT_CHECK_DELAY, CHECK_INTERVAL, UpdateCandidate, UpdateState};
 
@@ -64,11 +64,15 @@ pub(crate) fn is_newer(candidate: &str, current: &str) -> bool {
     compare_versions(candidate, current) == Some(std::cmp::Ordering::Greater)
 }
 
-/// Asset file name published for a host OS.
-pub(crate) fn asset_name_for_os(os: HostOs) -> Option<&'static str> {
-    Some(match os {
-        HostOs::Windows => "reims-studio-windows-x64.exe",
-        HostOs::Linux => "reims-studio-linux-x64.tar.gz",
+/// Asset file name published for a host OS and CPU architecture.
+///
+/// x86_64 keeps the long-published names; arm64 builds are beta assets.
+pub(crate) fn asset_name_for_host(os: HostOs, arch: HostArch) -> Option<&'static str> {
+    Some(match (os, arch) {
+        (HostOs::Windows, HostArch::X86_64) => "reims-studio-windows-x64.exe",
+        (HostOs::Linux, HostArch::X86_64) => "reims-studio-linux-x64.tar.gz",
+        (HostOs::Windows, HostArch::Aarch64) => "reims-studio-windows-arm64-beta.exe",
+        (HostOs::Linux, HostArch::Aarch64) => "reims-studio-linux-arm64-beta.tar.gz",
     })
 }
 
@@ -84,13 +88,14 @@ pub(crate) fn checksum_name_for_os(_os: HostOs) -> &'static str {
 /// Builds an update candidate from the GitHub `releases/latest` JSON.
 ///
 /// Returns `None` when the tag is unparseable or not newer than `current`,
-/// when the OS is unknown, or when the release has no asset for this OS.
-/// A release without a checksum asset still yields a candidate (with
-/// `checksum_url: None`): the download then fails fast with a clear error
-/// instead of streaming an unverifiable binary.
+/// when the OS or architecture is unknown, or when the release has no asset
+/// for this host. A release without a checksum asset still yields a
+/// candidate (with `checksum_url: None`): the download then fails fast with
+/// a clear error instead of streaming an unverifiable binary.
 pub(crate) fn candidate_from_release(
     release: &serde_json::Value,
     os: HostOs,
+    arch: HostArch,
     current_version: &str,
 ) -> Option<UpdateCandidate> {
     let tag = release.get("tag_name")?.as_str()?.trim();
@@ -102,7 +107,7 @@ pub(crate) fn candidate_from_release(
         .or_else(|| tag.strip_prefix('V'))
         .unwrap_or(tag)
         .to_owned();
-    let asset_name = asset_name_for_os(os)?;
+    let asset_name = asset_name_for_host(os, arch)?;
     let assets = release.get("assets")?.as_array()?;
     let find = |name: &str| {
         assets
@@ -142,6 +147,7 @@ pub(crate) fn candidate_from_release(
 pub(crate) fn parse_latest_release(
     raw: &str,
     os: &str,
+    arch: &str,
     current_version: &str,
 ) -> Result<Option<UpdateCandidate>, String> {
     if raw.len() > MAX_RELEASE_BYTES {
@@ -149,14 +155,17 @@ pub(crate) fn parse_latest_release(
     }
     let value: serde_json::Value = serde_json::from_str(raw)
         .map_err(|error| format!("release metadata is invalid: {error}"))?;
-    // The fetch boundary still hands over `std::env::consts::OS`
-    // spellings (`fetch_latest_candidate`'s callers); convert once
-    // here — an unknown OS name (macos, freebsd, ...) stays quiet
+    // The fetch boundary still hands over `std::env::consts` spellings
+    // (`fetch_latest_candidate`'s callers); convert once here. An unknown
+    // OS or architecture name (macos, riscv64, ...) stays quiet
     // (`Ok(None)`), exactly as the old string match read it.
     let Ok(os) = os.parse::<HostOs>() else {
         return Ok(None);
     };
-    Ok(candidate_from_release(&value, os, current_version))
+    let Ok(arch) = arch.parse::<HostArch>() else {
+        return Ok(None);
+    };
+    Ok(candidate_from_release(&value, os, arch, current_version))
 }
 
 /// Whether the `dismissed` version suppresses showing this candidate.

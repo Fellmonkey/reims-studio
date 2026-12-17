@@ -129,11 +129,11 @@ mod tests {
         windows_install_script,
     };
     use super::pure::{
-        MAX_RELEASE_BYTES, asset_name_for_os, candidate_from_release, checksum_name_for_os,
+        MAX_RELEASE_BYTES, asset_name_for_host, candidate_from_release, checksum_name_for_os,
         compare_versions, ema_speed_bps, is_dismissed, is_newer, parse_checksum,
         parse_latest_release, parse_version, ring_fraction, ring_percent, should_check,
     };
-    use reims_core::prelude::HostOs;
+    use reims_core::prelude::{HostArch, HostOs};
 
     use super::{
         BOOT_CHECK_DELAY, CHECK_INTERVAL, UpdateCandidate, UpdateState, cache_update_dir,
@@ -163,6 +163,16 @@ mod tests {
                     "name": "reims-studio-linux-x64.tar.gz",
                     "browser_download_url": "https://example.invalid/reims-studio-linux-x64.tar.gz",
                     "size": 43
+                },
+                {
+                    "name": "reims-studio-windows-arm64-beta.exe",
+                    "browser_download_url": "https://example.invalid/reims-studio-windows-arm64-beta.exe",
+                    "size": 44
+                },
+                {
+                    "name": "reims-studio-linux-arm64-beta.tar.gz",
+                    "browser_download_url": "https://example.invalid/reims-studio-linux-arm64-beta.tar.gz",
+                    "size": 45
                 },
                 {
                     "name": "SHA256SUMS",
@@ -224,14 +234,25 @@ mod tests {
     }
 
     #[test]
-    fn asset_selection_picks_the_published_names_per_os() {
+    fn asset_selection_picks_the_published_names_per_host() {
+        // x86_64 names are the long-published ones and must stay EXACTLY
+        // unchanged.
         assert_eq!(
-            asset_name_for_os(HostOs::Windows),
+            asset_name_for_host(HostOs::Windows, HostArch::X86_64),
             Some("reims-studio-windows-x64.exe")
         );
         assert_eq!(
-            asset_name_for_os(HostOs::Linux),
+            asset_name_for_host(HostOs::Linux, HostArch::X86_64),
             Some("reims-studio-linux-x64.tar.gz")
+        );
+        // arm64 builds are published as beta assets.
+        assert_eq!(
+            asset_name_for_host(HostOs::Windows, HostArch::Aarch64),
+            Some("reims-studio-windows-arm64-beta.exe")
+        );
+        assert_eq!(
+            asset_name_for_host(HostOs::Linux, HostArch::Aarch64),
+            Some("reims-studio-linux-arm64-beta.tar.gz")
         );
         // One merged SHA256SUMS for every platform; each OS selects its own
         // line from it by asset name (see parse_checksum tests).
@@ -240,12 +261,27 @@ mod tests {
         // An OS name with no HostOs spelling stays quiet at the
         // string boundary (`parse_latest_release` converts it).
         assert!(
-            parse_latest_release(&release("v0.2.0").to_string(), "macos", "0.1.1")
+            parse_latest_release(&release("v0.2.0").to_string(), "macos", "x86_64", "0.1.1")
                 .is_ok_and(|found| found.is_none())
         );
+        // An unknown architecture is quiet too: no candidate, no error.
+        assert!(
+            parse_latest_release(
+                &release("v0.2.0").to_string(),
+                "windows",
+                "riscv64",
+                "0.1.1"
+            )
+            .is_ok_and(|found| found.is_none())
+        );
 
-        let windows = candidate_from_release(&release("v0.2.0"), HostOs::Windows, "0.1.1")
-            .expect("windows candidate");
+        let windows = candidate_from_release(
+            &release("v0.2.0"),
+            HostOs::Windows,
+            HostArch::X86_64,
+            "0.1.1",
+        )
+        .expect("windows candidate");
         assert_eq!(windows.version, "0.2.0");
         assert_eq!(windows.asset_name, "reims-studio-windows-x64.exe");
         assert_eq!(windows.asset_size, 42);
@@ -254,8 +290,9 @@ mod tests {
             Some("https://example.invalid/SHA256SUMS")
         );
 
-        let linux = candidate_from_release(&release("v0.2.0"), HostOs::Linux, "0.1.1")
-            .expect("linux candidate");
+        let linux =
+            candidate_from_release(&release("v0.2.0"), HostOs::Linux, HostArch::X86_64, "0.1.1")
+                .expect("linux candidate");
         assert_eq!(linux.asset_name, "reims-studio-linux-x64.tar.gz");
         assert_eq!(linux.asset_size, 43);
         assert_eq!(
@@ -263,9 +300,55 @@ mod tests {
             Some("https://example.invalid/SHA256SUMS")
         );
 
-        assert!(candidate_from_release(&release("v0.1.1"), HostOs::Windows, "0.1.1").is_none());
-        assert!(candidate_from_release(&release("v0.1.0"), HostOs::Windows, "0.1.1").is_none());
-        assert!(candidate_from_release(&release("nightly"), HostOs::Windows, "0.1.1").is_none());
+        let windows_arm = candidate_from_release(
+            &release("v0.2.0"),
+            HostOs::Windows,
+            HostArch::Aarch64,
+            "0.1.1",
+        )
+        .expect("windows arm64 candidate");
+        assert_eq!(
+            windows_arm.asset_name,
+            "reims-studio-windows-arm64-beta.exe"
+        );
+        assert_eq!(windows_arm.asset_size, 44);
+        let linux_arm = candidate_from_release(
+            &release("v0.2.0"),
+            HostOs::Linux,
+            HostArch::Aarch64,
+            "0.1.1",
+        )
+        .expect("linux arm64 candidate");
+        assert_eq!(linux_arm.asset_name, "reims-studio-linux-arm64-beta.tar.gz");
+        assert_eq!(linux_arm.asset_size, 45);
+
+        assert!(
+            candidate_from_release(
+                &release("v0.1.1"),
+                HostOs::Windows,
+                HostArch::X86_64,
+                "0.1.1"
+            )
+            .is_none()
+        );
+        assert!(
+            candidate_from_release(
+                &release("v0.1.0"),
+                HostOs::Windows,
+                HostArch::X86_64,
+                "0.1.1"
+            )
+            .is_none()
+        );
+        assert!(
+            candidate_from_release(
+                &release("nightly"),
+                HostOs::Windows,
+                HostArch::X86_64,
+                "0.1.1"
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -275,7 +358,9 @@ mod tests {
             .as_array_mut()
             .expect("assets")
             .retain(|asset| asset["name"] != "reims-studio-windows-x64.exe");
-        assert!(candidate_from_release(&no_asset, HostOs::Windows, "0.1.1").is_none());
+        assert!(
+            candidate_from_release(&no_asset, HostOs::Windows, HostArch::X86_64, "0.1.1").is_none()
+        );
 
         // Missing checksums still produce a candidate; the download fails
         // fast instead of streaming an unverifiable binary.
@@ -284,27 +369,31 @@ mod tests {
             .as_array_mut()
             .expect("assets")
             .retain(|asset| asset["name"] != "SHA256SUMS");
-        let candidate = candidate_from_release(&no_sums, HostOs::Windows, "0.1.1")
-            .expect("candidate without checksums");
+        let candidate =
+            candidate_from_release(&no_sums, HostOs::Windows, HostArch::X86_64, "0.1.1")
+                .expect("candidate without checksums");
         assert_eq!(candidate.checksum_url, None);
 
         let no_url = serde_json::json!({
             "tag_name": "v0.2.0",
             "assets": [{"name": "reims-studio-windows-x64.exe", "size": 1}]
         });
-        assert!(candidate_from_release(&no_url, HostOs::Windows, "0.1.1").is_none());
+        assert!(
+            candidate_from_release(&no_url, HostOs::Windows, HostArch::X86_64, "0.1.1").is_none()
+        );
     }
 
     #[test]
     fn parse_latest_release_rejects_oversized_and_invalid_bodies() {
-        let found = parse_latest_release(&release("v0.2.0").to_string(), "windows", "0.1.1")
-            .expect("valid body")
-            .expect("candidate");
+        let found =
+            parse_latest_release(&release("v0.2.0").to_string(), "windows", "x86_64", "0.1.1")
+                .expect("valid body")
+                .expect("candidate");
         assert_eq!(found.version, "0.2.0");
-        assert!(parse_latest_release("not json", "windows", "0.1.1").is_err());
+        assert!(parse_latest_release("not json", "windows", "x86_64", "0.1.1").is_err());
         let oversized = "x".repeat(MAX_RELEASE_BYTES + 1);
-        let error =
-            parse_latest_release(&oversized, "windows", "0.1.1").expect_err("oversized body");
+        let error = parse_latest_release(&oversized, "windows", "x86_64", "0.1.1")
+            .expect_err("oversized body");
         assert!(error.contains("too large"), "{error}");
     }
 

@@ -5,6 +5,8 @@
 
 use std::path::Path;
 
+use reims_core::prelude::HostArch;
+
 const SETTINGS: &str = include_str!("../../../scripts/fixtures/e2e/settings.toml");
 const VM: &str = include_str!("../../../scripts/fixtures/e2e/vm.toml");
 const INDEX: &str = include_str!("../../../scripts/fixtures/e2e/index.json");
@@ -29,6 +31,7 @@ fn render(template: &str, digest: &str) -> String {
     template
         .replace("__ENGINE_ID__", &engine_id())
         .replace("__OS__", os_name())
+        .replace("__ARCH__", &HostArch::current().to_string())
         .replace("__ARCHIVE_SHA256__", digest)
         .replace("__ARCHIVE_SIZE__", &ARCHIVE.len().to_string())
         .replace("__ARCHIVE_URL__", ARCHIVE_URL)
@@ -61,6 +64,9 @@ fn run(root: &Path, mode: &str) -> (bool, String) {
     )
 }
 
+// The platform adapter only renders the x86_64 QEMU command; on ARM hosts
+// the correct product behavior is a refusal (arm64 VMs run through reims-ctl).
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn launcher_sees_the_built_engine() {
     let directory = reims_testkit::temp_root();
@@ -79,6 +85,9 @@ fn launcher_sees_the_built_engine() {
     assert!(output.contains("bridge_port: 8080"));
 }
 
+// The archive check runs after the VM command renders, and rendering is
+// x86_64-only: on ARM this test could only fail for the wrong reason.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn e2e_detects_a_corrupted_archive() {
     let directory = reims_testkit::temp_root();
