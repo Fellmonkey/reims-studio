@@ -1,0 +1,353 @@
+//! Host clipboard capture, typed posts and the guest longpoll.
+
+use iced::{Task, clipboard};
+
+use reims_core::prelude::{ClipKind, ClipboardPolicy};
+
+use crate::bridge::ClipboardWrite;
+use crate::ui::theme::Notice;
+use crate::{Message, Studio, current_clipboard_policy, post_clipboard};
+
+use super::bridge_credentials;
+
+/// Pushes one changed host text value to the bridge.
+fn post_host_text_task(studio: &Studio, port: u16, token: String, value: String) -> Task<Message> {
+    let locale = studio.locale.active;
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                post_clipboard(port, &token, &value, &crate::i18n::Translator::new(locale))
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
+        },
+        Message::ClipboardPosted,
+    )
+}
+
+/// Starts one guest-to-host longpoll with this host's echo guards and
+/// the current policy applied, marking the guest contour in flight.
+fn guest_typed_task(studio: &mut Studio, port: u16, token: String) -> Task<Message> {
+    studio.bridge.clipboard_guest_pending = true;
+    crate::guest_typed_clipboard_task(
+        port,
+        token,
+        studio.portable_root.clone(),
+        studio.bridge.clipboard_posted_fingerprint.clone(),
+        studio.bridge.clipboard_guest_since,
+        current_clipboard_policy(studio),
+    )
+}
+
+/// Restarts the guest longpoll when the current policy still lets any
+/// kind travel guest-to-host; otherwise the contour parks until a tick
+/// (or a policy change) makes it worthwhile again.
+pub(super) fn restart_guest_longpoll(studio: &mut Studio) -> Task<Message> {
+    if !current_clipboard_policy(studio).allows_any_guest_to_host() {
+        return Task::none();
+    }
+    let Some((port, token)) = bridge_credentials(studio) else {
+        return Task::none();
+    };
+    guest_typed_task(studio, port, token)
+}
+
+/// The host-text decision shared by the plain read and the typed-capture
+/// answers: post a changed text only when text may travel
+/// host-to-guest, and close the capture contour either way.
+fn host_text_decision(
+    studio: &mut Studio,
+    port: u16,
+    token: String,
+    text: Option<String>,
+    policy: &ClipboardPolicy,
+) -> Task<Message> {
+    let changed = policy.allows_host_to_guest(ClipKind::Text)
+        && text.as_deref().is_some_and(|value| {
+            !value.is_empty()
+                && value != studio.bridge.clipboard_local
+                && value != studio.bridge.clipboard_remote
+        });
+    if let Some(value) = text.filter(|_| changed) {
+        studio.bridge.clipboard_local = value.clone();
+        studio.bridge.clipboard_remote = value.clone();
+        post_host_text_task(studio, port, token, value)
+    } else {
+        studio.bridge.clipboard_capture_pending = false;
+        Task::none()
+    }
+}
+
+/// Clipboard messages: the host capture contour, typed posts and the
+/// guest longpoll answers.
+pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Message> {
+    match message {
+        Message::HostClipboardRead(text) => {
+            let Some((port, token)) = bridge_credentials(studio) else {
+                studio.bridge.clipboard_capture_pending = false;
+                studio.bridge.clipboard_pending_text = None;
+                return Task::none();
+            };
+            let policy = current_clipboard_policy(studio);
+            if !policy.enabled {
+                studio.bridge.clipboard_capture_pending = false;
+                studio.bridge.clipboard_pending_text = None;
+                return Task::none();
+            }
+            // With files or images allowed host-to-guest, the typed
+            // capture runs first in the same capture slot: files/image
+            // win over text, and the text decision is deferred to the
+            // capture's answer (its sequence guard means an unchanged
+            // clipboard costs one cheap probe). With neither typed kind
+            // allowed the capture never spawns at all.
+            if policy.allows_host_to_guest(ClipKind::Files)
+                || policy.allows_host_to_guest(ClipKind::Image)
+            {
+                studio.bridge.clipboard_pending_text = text;
+                return crate::host_typed_capture_task(studio.bridge.clipboard_sequence, policy);
+            }
+            host_text_decision(studio, port, token, text, &policy)
+        }
+        Message::HostTypedClipboard(capture) => {
+            let Some((port, token)) = bridge_credentials(studio) else {
+                studio.bridge.clipboard_capture_pending = false;
+                studio.bridge.clipboard_pending_text = None;
+                return Task::none();
+            };
+            let policy = current_clipboard_policy(studio);
+            match capture {
+                crate::HostTypedCapture::Unchanged(sequence) => {
+                    studio.bridge.clipboard_sequence = sequence;
+                    let text = studio.bridge.clipboard_pending_text.take();
+                    host_text_decision(studio, port, token, text, &policy)
+                }
+                crate::HostTypedCapture::Files { sequence, entries }
+                    if policy.allows_host_to_guest(ClipKind::Files) =>
+                {
+                    studio.bridge.clipboard_pending_text = None;
+                    // Neither sequence nor echo fingerprint is stamped
+                    // here: both land only when the post succeeds (see
+                    // TypedClipboardPosted below), so a failed post
+                    // re-captures/reposts on the next tick. The method
+                    // is decided here, while the pending frontmost
+                    // send (if this capture is its payload coming
+                    // back) still names its origin.
+                    let capture = crate::HostTypedCapture::Files { sequence, entries };
+                    let method = crate::method_for_capture(
+                        &capture,
+                        studio.bridge.frontmost_paste.as_ref(),
+                        studio
+                            .bridge
+                            .frontmost_write_pending
+                            .then_some(studio.bridge.frontmost_write_method),
+                    );
+                    crate::typed_clipboard_post_task(
+                        port,
+                        token,
+                        capture,
+                        method,
+                        studio.locale.active,
+                    )
+                }
+                crate::HostTypedCapture::Image { sequence, png }
+                    if policy.allows_host_to_guest(ClipKind::Image) =>
+                {
+                    studio.bridge.clipboard_pending_text = None;
+                    // Sequence + echo fingerprint stamp on successful
+                    // post only (see TypedClipboardPosted below); the
+                    // method decision rides along like the Files arm.
+                    let capture = crate::HostTypedCapture::Image { sequence, png };
+                    let method = crate::method_for_capture(
+                        &capture,
+                        studio.bridge.frontmost_paste.as_ref(),
+                        studio
+                            .bridge
+                            .frontmost_write_pending
+                            .then_some(studio.bridge.frontmost_write_method),
+                    );
+                    crate::typed_clipboard_post_task(
+                        port,
+                        token,
+                        capture,
+                        method,
+                        studio.locale.active,
+                    )
+                }
+                // The policy changed between capture and answer: spend
+                // the sequence (re-capturing would only re-find the
+                // same disallowed payload) and let the text decision run.
+                crate::HostTypedCapture::Files { sequence, .. }
+                | crate::HostTypedCapture::Image { sequence, .. } => {
+                    studio.bridge.clipboard_sequence = sequence;
+                    let text = studio.bridge.clipboard_pending_text.take();
+                    host_text_decision(studio, port, token, text, &policy)
+                }
+            }
+        }
+        Message::TypedClipboardPosted(result) => {
+            match result {
+                Ok((fingerprint, sequence)) => {
+                    // Stamp the sequence always; the fingerprint only
+                    // when the post carried a payload (empty is the
+                    // `Unchanged` sentinel — nothing was posted).
+                    studio.bridge.clipboard_sequence = sequence;
+                    if !fingerprint.is_empty() {
+                        studio.bridge.clipboard_posted_fingerprint = fingerprint;
+                    }
+                    studio.push_log(studio.locale.tr("act-clipboard-pushed-log"));
+                }
+                // Stamp nothing: the next tick re-captures and reposts.
+                Err(error) => studio.push_log(
+                    studio
+                        .locale
+                        .tr_error("act-clipboard-push-failed-log", error),
+                ),
+            }
+            // The capture contour ends here; the guest contour runs on
+            // its own longpoll and is not chained from a host post.
+            studio.bridge.clipboard_capture_pending = false;
+            Task::none()
+        }
+        Message::GuestTypedClipboard(result) => {
+            studio.bridge.clipboard_guest_pending = false;
+            let Ok(outcome) = result else {
+                return Task::none();
+            };
+            let policy = current_clipboard_policy(studio);
+            match outcome {
+                // A `304` timeout (or an echo already consumed): restart
+                // the longpoll at once instead of waiting for a tick.
+                crate::GuestTypedClipboard::Unchanged => restart_guest_longpoll(studio),
+                // Policy forbids this kind guest-to-host: never applied,
+                // only the longpoll since advances past it.
+                crate::GuestTypedClipboard::Forbidden { id } => {
+                    studio.bridge.clipboard_guest_since = id;
+                    restart_guest_longpoll(studio)
+                }
+                crate::GuestTypedClipboard::Text { id, text } => {
+                    // Re-check before the OS write: the policy may have
+                    // changed between the worker's read and this answer.
+                    if !policy.allows_guest_to_host(ClipKind::Text) {
+                        studio.bridge.clipboard_guest_since = id;
+                        return restart_guest_longpoll(studio);
+                    }
+                    studio.bridge.clipboard_applied_id = id;
+                    studio.bridge.clipboard_guest_since = id;
+                    if text.is_empty()
+                        || text == studio.bridge.clipboard_remote
+                        || text == studio.bridge.clipboard_local
+                    {
+                        return Task::none();
+                    }
+                    studio.push_log(studio.locale.tr_count(
+                        "act-clipboard-applied-log",
+                        u64::try_from(text.len()).unwrap_or(u64::MAX),
+                    ));
+                    studio.bridge.clipboard_remote = text.clone();
+                    studio.bridge.clipboard_local = text.clone();
+                    studio.bridge.agent_active = true;
+                    clipboard::write(text).map(|_| Message::ClipboardWritten)
+                }
+                crate::GuestTypedClipboard::Files { id, dir, write } => {
+                    if !policy.allows_guest_to_host(ClipKind::Files) {
+                        studio.bridge.clipboard_guest_since = id;
+                        return restart_guest_longpoll(studio);
+                    }
+                    // Only a settled write may mark the payload consumed:
+                    // `Applied` landed on the OS clipboard and
+                    // `Unsupported` means no backend exists (the staged
+                    // folder IS the delivery). `Failed` keeps the payload
+                    // for the next poll instead of acking it away.
+                    if write.is_settled() {
+                        studio.bridge.clipboard_applied_id = id;
+                        studio.bridge.clipboard_guest_since = id;
+                    }
+                    studio.bridge.agent_active = true;
+                    studio.bridge.clipboard_sequence = reims_platform::clipboard_sequence();
+                    match write {
+                        ClipboardWrite::Applied => {
+                            let count =
+                                std::fs::read_dir(&dir).map_or(0, |entries| entries.count());
+                            studio.push_log(studio.locale.tr_args(
+                                "act-clipboard-files-applied-log",
+                                &crate::i18n::make_args([
+                                    ("count", crate::i18n::num_arg(count as u64)),
+                                    ("path", crate::i18n::owned_arg(dir.display().to_string())),
+                                ]),
+                            ));
+                        }
+                        ClipboardWrite::Unsupported => {
+                            studio.status = Notice::warning(studio.locale.tr_args(
+                                "act-clipboard-files-staged",
+                                &crate::i18n::make_args([(
+                                    "path",
+                                    crate::i18n::owned_arg(dir.display().to_string()),
+                                )]),
+                            ));
+                        }
+                        ClipboardWrite::Failed => {
+                            studio.status = Notice::warning(studio.locale.tr_args(
+                                "act-clipboard-files-not-applied",
+                                &crate::i18n::make_args([(
+                                    "path",
+                                    crate::i18n::owned_arg(dir.display().to_string()),
+                                )]),
+                            ));
+                        }
+                    }
+                    Task::none()
+                }
+                crate::GuestTypedClipboard::Image { id, dir, write } => {
+                    if !policy.allows_guest_to_host(ClipKind::Image) {
+                        studio.bridge.clipboard_guest_since = id;
+                        return restart_guest_longpoll(studio);
+                    }
+                    // Same contract as Files above: a settled write is
+                    // marked consumed; a failed one waits for the next
+                    // poll and retries.
+                    if write.is_settled() {
+                        studio.bridge.clipboard_applied_id = id;
+                        studio.bridge.clipboard_guest_since = id;
+                    }
+                    studio.bridge.agent_active = true;
+                    studio.bridge.clipboard_sequence = reims_platform::clipboard_sequence();
+                    match write {
+                        ClipboardWrite::Applied => {
+                            studio.push_log(studio.locale.tr("act-clipboard-image-applied-log"));
+                        }
+                        ClipboardWrite::Unsupported => {
+                            studio.status = Notice::warning(studio.locale.tr_args(
+                                "act-clipboard-image-staged",
+                                &crate::i18n::make_args([(
+                                    "path",
+                                    crate::i18n::owned_arg(
+                                        dir.join("image.png").display().to_string(),
+                                    ),
+                                )]),
+                            ));
+                        }
+                        ClipboardWrite::Failed => {
+                            studio.status = Notice::warning(
+                                studio.locale.tr("act-clipboard-image-not-applied"),
+                            );
+                        }
+                    }
+                    Task::none()
+                }
+            }
+        }
+        Message::ClipboardPosted(result) => {
+            match result {
+                Ok(()) => studio.push_log(studio.locale.tr("act-clipboard-pushed-log")),
+                Err(error) => studio.push_log(
+                    studio
+                        .locale
+                        .tr_error("act-clipboard-push-failed-log", error),
+                ),
+            }
+            studio.bridge.clipboard_capture_pending = false;
+            Task::none()
+        }
+        _ => Task::none(),
+    }
+}

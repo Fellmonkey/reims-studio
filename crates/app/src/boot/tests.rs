@@ -1,0 +1,281 @@
+use super::{BootArgs, GuiFlags, autostart_vm_message, parse_boot_args};
+use crate::test_support::{suspended_info, test_studio};
+use crate::{Message, Stage};
+
+fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|word| (*word).to_owned()).collect()
+}
+
+/// Creates a VM folder boot can discover (`vms/<name>/vm.toml`).
+fn write_vm_folder(root: &std::path::Path, name: &str) {
+    let dir = root.join("vms").join(name);
+    std::fs::create_dir_all(&dir).expect("vm dir");
+    std::fs::write(dir.join("vm.toml"), format!("name = \"{name}\"\n")).expect("vm.toml");
+}
+
+#[test]
+fn parses_gui_flags_alone_and_combined() {
+    assert_eq!(parse_boot_args(&[]), Ok(BootArgs::Gui(GuiFlags::default())));
+    assert_eq!(
+        parse_boot_args(&words(&["--background"])),
+        Ok(BootArgs::Gui(GuiFlags {
+            start_hidden: true,
+            start_vm_once: false
+        }))
+    );
+    assert_eq!(
+        parse_boot_args(&words(&["--start-vm"])),
+        Ok(BootArgs::Gui(GuiFlags {
+            start_hidden: false,
+            start_vm_once: true
+        }))
+    );
+    assert_eq!(
+        parse_boot_args(&words(&["--background", "--start-vm"])),
+        Ok(BootArgs::Gui(GuiFlags {
+            start_hidden: true,
+            start_vm_once: true
+        }))
+    );
+    assert_eq!(
+        parse_boot_args(&words(&["--start-vm", "--background"])),
+        Ok(BootArgs::Gui(GuiFlags {
+            start_hidden: true,
+            start_vm_once: true
+        }))
+    );
+}
+
+#[test]
+fn gui_flags_reject_exclusive_modes_and_unknown_words() {
+    for args in [
+        words(&["--background", "--cli", "vm", "start"]),
+        words(&["--cli", "vm", "start", "--background"]),
+        words(&["--background", "--check"]),
+        words(&["--start-vm", "--e2e"]),
+        words(&["--background", "--help"]),
+        words(&["--background", "--bogus"]),
+        words(&["--bogus"]),
+    ] {
+        assert!(
+            parse_boot_args(&args).is_err(),
+            "{args:?} must be a usage error"
+        );
+    }
+}
+
+#[test]
+fn mcp_mode_collects_its_rest_and_conflicts_with_gui_flags() {
+    assert_eq!(
+        parse_boot_args(&words(&["--mcp"])),
+        Ok(BootArgs::Mcp(Vec::new()))
+    );
+    assert_eq!(
+        parse_boot_args(&words(&["--mcp", "--portable=/tmp/x"])),
+        Ok(BootArgs::Mcp(words(&["--portable=/tmp/x"])))
+    );
+    for args in [
+        words(&["--background", "--mcp"]),
+        words(&["--mcp", "--start-vm"]),
+        words(&["--start-vm", "--mcp", "--portable=/tmp/x"]),
+    ] {
+        assert!(
+            parse_boot_args(&args).is_err(),
+            "{args:?} must be a usage error"
+        );
+    }
+}
+
+#[test]
+fn tap_create_mode_takes_exactly_one_inf_argument() {
+    assert_eq!(
+        parse_boot_args(&words(&["--tap-create", "C:/drv/oemvista.inf"])),
+        Ok(BootArgs::TapCreate(std::path::PathBuf::from(
+            "C:/drv/oemvista.inf"
+        )))
+    );
+    for args in [
+        words(&["--tap-create"]),
+        words(&["--tap-create", "a.inf", "b.inf"]),
+        words(&["--background", "--tap-create", "a.inf"]),
+    ] {
+        assert!(
+            parse_boot_args(&args).is_err(),
+            "{args:?} must be a usage error"
+        );
+    }
+}
+
+#[test]
+fn headless_modes_keep_their_historical_shape() {
+    assert_eq!(parse_boot_args(&words(&["--check"])), Ok(BootArgs::Check));
+    assert_eq!(parse_boot_args(&words(&["--e2e"])), Ok(BootArgs::E2e));
+    assert_eq!(
+        parse_boot_args(&words(&["--cli", "vm", "start"])),
+        Ok(BootArgs::Cli(words(&["vm", "start"])))
+    );
+    assert_eq!(parse_boot_args(&words(&["--help"])), Ok(BootArgs::Help));
+    assert_eq!(parse_boot_args(&words(&["-h"])), Ok(BootArgs::Help));
+}
+
+#[test]
+fn boot_repairs_stale_data_paths_before_adoption() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path().join("newdata");
+    let old_root = directory.path().join("olddata");
+    let disk = root.join("vms/vm1/disk.qcow2");
+    std::fs::create_dir_all(disk.parent().expect("parent")).expect("vm dir");
+    std::fs::write(&disk, b"disk").expect("disk");
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(&root, "vm1");
+    std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+    let old = old_root.display().to_string().replace('\\', "/");
+    let registration = ctl_dir.join("vm.toml");
+    std::fs::write(
+        &registration,
+        format!("disk = '{old}/vms/vm1/disk.qcow2'\n"),
+    )
+    .expect("ctl vm.toml");
+    // An incomplete-migration marker in the root must not block
+    // the boot or be removed by it.
+    std::fs::write(
+        root.join(crate::datamigrate::MARKER_FILE),
+        b"migration in progress\n",
+    )
+    .expect("marker");
+
+    let settings = reims_core::prelude::Settings::for_host(reims_core::prelude::HostOs::current());
+    let _studio = super::boot_from(root.clone(), settings, None).0;
+
+    let text = std::fs::read_to_string(&registration).expect("repaired ctl");
+    let new = root.display().to_string().replace('\\', "/");
+    assert!(text.contains(&new), "boot repaired the prefix: {text}");
+    assert!(
+        crate::datamigrate::stale_paths_at(&root).is_empty(),
+        "no stale paths remain after boot repair"
+    );
+    assert!(
+        root.join(crate::datamigrate::MARKER_FILE).is_file(),
+        "the marker is left in place"
+    );
+}
+
+#[test]
+fn boot_skips_setup_when_vms_exist_without_flag() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let vm_toml = root.join("vms/demo/vm.toml");
+    std::fs::create_dir_all(vm_toml.parent().expect("parent")).expect("vm dir");
+    std::fs::write(&vm_toml, b"name = \"demo\"\n").expect("vm.toml");
+    assert!(!root.join("setup_done.flag").exists());
+    let studio = crate::test_support::boot_with_root(root);
+    assert!(studio.has_existing_vms);
+    assert_eq!(
+        studio.stage,
+        Stage::Dashboard,
+        "an existing setup must not be trapped in first-run"
+    );
+}
+
+#[test]
+fn boot_binds_the_running_vm_instead_of_the_default() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    for name in ["stopped-vm", "running-vm"] {
+        write_vm_folder(root, name);
+    }
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, "running-vm");
+    std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+    let own_pid = std::process::id();
+    std::fs::write(ctl_dir.join("qemu.pid"), own_pid.to_string()).expect("pidfile");
+
+    // The real probe also matches the process name; the injected one
+    // treats this live test process as the running QEMU.
+    let settings = reims_core::prelude::Settings::for_host(reims_core::prelude::HostOs::current());
+    let (studio, _task) =
+        super::boot_from_with_probe(root.to_path_buf(), settings, None, &|pid| pid == own_pid);
+
+    assert_eq!(studio.vm_name, "running-vm", "a running VM wins at boot");
+    assert!(
+        studio.vm.launched,
+        "the running VM is adopted at boot, so its bridge can start"
+    );
+}
+
+#[test]
+fn boot_keeps_the_remembered_vm_when_nothing_runs() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    write_vm_folder(root, "macos-tahoe");
+    write_vm_folder(root, "macos-27");
+    crate::ui::save_ui_prefs(
+        root,
+        &crate::ui::UiPrefs {
+            active_vm: Some(String::from("macos-27")),
+            ..crate::ui::UiPrefs::default()
+        },
+    )
+    .expect("save prefs");
+
+    let studio = crate::test_support::boot_with_root(root);
+    assert_eq!(studio.vm_name, "macos-27");
+    assert!(!studio.vm.launched, "nothing is running");
+}
+
+#[test]
+fn boot_ignores_an_unsafe_remembered_vm() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    // The remembered name is joined into the portable root at boot, so
+    // an escaping value from a hand-edited prefs file is dropped.
+    crate::ui::save_ui_prefs(
+        root,
+        &crate::ui::UiPrefs {
+            active_vm: Some(String::from("../escape")),
+            ..crate::ui::UiPrefs::default()
+        },
+    )
+    .expect("save prefs");
+
+    let studio = crate::test_support::boot_with_root(root);
+    assert_eq!(studio.vm_name, reims_engine_mgr::DEFAULT_VM);
+}
+
+#[test]
+fn autostart_vm_message_gates() {
+    let (_directory, mut studio) = test_studio();
+    // Setup stage: no autostart.
+    assert!(autostart_vm_message(&studio, true).is_none());
+    studio.stage = Stage::Dashboard;
+    assert!(matches!(
+        autostart_vm_message(&studio, true),
+        Some(Message::StartVm)
+    ));
+    assert!(autostart_vm_message(&studio, false).is_none(), "not wanted");
+
+    studio.suspend.info = Some(suspended_info(&studio));
+    assert!(matches!(
+        autostart_vm_message(&studio, true),
+        Some(Message::ResumeVm)
+    ));
+    studio.suspend.info = None;
+
+    studio.vm.launched = true;
+    assert!(
+        autostart_vm_message(&studio, true).is_none(),
+        "already launched"
+    );
+    studio.vm.launched = false;
+
+    studio.pending_action = Some(crate::state::Job::start(crate::ActionKind::Launch));
+    assert!(
+        autostart_vm_message(&studio, true).is_none(),
+        "pending action"
+    );
+    studio.pending_action = None;
+
+    studio.snapshots.start_confirm_installer = true;
+    assert!(
+        autostart_vm_message(&studio, true).is_none(),
+        "pending installer confirm"
+    );
+}

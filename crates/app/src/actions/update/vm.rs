@@ -899,7 +899,7 @@ fn on_vm_command_done(
 
 /// Creates the arm64 VM with the bundled `reims-ctl` (Linux only).
 fn on_create_arm_vm(studio: &mut Studio) -> Task<Message> {
-    if !cfg!(target_os = "linux") {
+    if !crate::vm::arm64_vm_supported() {
         studio.status = Notice::error(studio.locale.tr("act-arm-needs-host"));
         return Task::none();
     }

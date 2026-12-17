@@ -416,13 +416,13 @@ fn saved_theme_is_restored_at_boot() {
 fn tick_rate_relaxes_only_when_idle() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    let slow = std::time::Duration::from_secs(1);
+    let slow = std::time::Duration::from_secs(2);
     assert!(!crate::needs_fast_tick(&studio), "stopped VM ticks slowly");
     assert_eq!(crate::tick_interval(&studio), slow);
 
     // A launched VM alone no longer forces the fast tick: off the
-    // Dashboard nothing consumes sub-second cadence (the periodic
-    // divisor keeps the two-second work at two seconds there).
+    // Dashboard nothing consumes sub-second cadence (tick-counted
+    // probes simply run once per relaxed tick there).
     studio.vm.launched = true;
     assert!(
         !crate::needs_fast_tick(&studio),

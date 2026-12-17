@@ -1,0 +1,782 @@
+//! Tick phases for jobs, meters, liveness, the tray menu and the log tail.
+
+use std::cell::RefCell;
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use iced::Task;
+
+use super::super::autoupdate::update_check_task;
+use super::super::bridge::bridge_health_task;
+use crate::state::Job;
+use crate::ui::theme::Tone;
+use crate::update_check;
+use crate::{
+    ActionKind, InstallerState, Message, SetupStep, Stage, Studio, TICKS_TO_CLEAR_SENTINEL,
+    progress_detail, stop_bridge, vm_is_running, vm_qmp_socket,
+};
+
+/// Host-metrics refresh while a VM runs: the dashboard guest segments
+/// follow the live QEMU process.
+const HOST_METRICS_RUNNING: Duration = Duration::from_secs(2);
+
+/// Host-metrics refresh while no VM runs: memory, CPU load and free disk
+/// move slowly, and the sample enumerates every process and disk.
+const HOST_METRICS_STOPPED: Duration = Duration::from_secs(5);
+
+/// Cadence between pidfile adopt probes: adoption is a fallback for VMs
+/// started outside this launcher (or by `--cli vm start`), so a few
+/// seconds of latency are fine.
+const ADOPT_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// UI-thread cadence memory for the time-based tick phases and the tray
+/// render cache.
+///
+/// This is pure scheduling state that no view or handler reads, so it stays
+/// out of [`Studio`] and thread-local to the UI thread (each test thread
+/// starts fresh). Keeping the cadence here instead of in a tick divisor is
+/// what lets the tick rate change without changing the sample rate.
+#[derive(Default)]
+struct TickMemo {
+    /// When the host-metrics sample was last spawned.
+    last_host_sample: Option<Instant>,
+    /// When the adopt probe was last spawned.
+    last_adopt_probe: Option<Instant>,
+    /// Inputs of the tray render last accepted by the platform tray.
+    tray_key: Option<crate::tray::TrayRenderKey>,
+    /// Consecutive failed tray creations, for the retry backoff.
+    tray_retry_level: u8,
+}
+
+thread_local! {
+    static TICK_MEMO: RefCell<TickMemo> = RefCell::new(TickMemo::default());
+}
+
+/// Runs `f` against this thread's tick memory.
+fn memo<T>(f: impl FnOnce(&mut TickMemo) -> T) -> T {
+    TICK_MEMO.with(|memo| f(&mut memo.borrow_mut()))
+}
+
+/// Sentinel lifetime and live progress in the busy toast.
+pub(super) fn tick_progress(studio: &mut Studio) {
+    if studio.ticks == TICKS_TO_CLEAR_SENTINEL {
+        match std::fs::remove_file(&studio.sentinel) {
+            Ok(()) => studio.push_log(studio.locale.tr("act-flag-cleared-log")),
+            Err(error) => studio.push_log(
+                studio
+                    .locale
+                    .tr_error("act-flag-not-cleared-log", error.to_string()),
+            ),
+        }
+    }
+    if studio.engine_install.installing {
+        studio.engine_install.downloaded = studio.engine_install.counter.load(Ordering::Relaxed);
+        if let Some(job) = studio.pending_action.as_mut()
+            && job.kind == ActionKind::Install
+        {
+            job.set_progress(
+                studio.engine_install.downloaded,
+                studio.engine_install.total,
+            );
+        }
+        let (done, total) = studio
+            .pending_action
+            .as_ref()
+            .and_then(Job::progress)
+            .unwrap_or((
+                studio.engine_install.downloaded,
+                studio.engine_install.total,
+            ));
+        if let Some(id) = studio.toasts.busy_id() {
+            studio
+                .toasts
+                .describe(id, progress_detail(done, total, &studio.locale.translator));
+        }
+    }
+    if matches!(studio.installer.state, InstallerState::Downloading(_)) {
+        studio.installer.progress = studio.installer.done.load(Ordering::Relaxed);
+        studio.installer.progress_total = studio.installer.total.load(Ordering::Relaxed);
+        if let Some(id) = studio.toasts.busy_id() {
+            studio.toasts.describe(
+                id,
+                progress_detail(
+                    studio.installer.progress,
+                    studio.installer.progress_total,
+                    &studio.locale.translator,
+                ),
+            );
+        }
+    }
+    if studio.suspend.busy
+        && let Some(id) = studio.toasts.busy_id()
+    {
+        let percent = studio.suspend.progress.load(Ordering::Relaxed) / 10;
+        studio.toasts.describe(id, format!("{percent}%"));
+    }
+    if studio.snapshots.compacting
+        && let Some(id) = studio.toasts.busy_id()
+    {
+        let percent = studio.snapshots.compact_progress.load(Ordering::Relaxed) / 10;
+        studio.toasts.describe(id, format!("{percent}%"));
+    }
+}
+
+/// GitHub release check: shortly after boot, then every 15 minutes while
+/// the kill-switch is on.
+pub(super) fn tick_update_check(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
+    // GitHub release check: shortly after boot, then every 15 minutes while
+    // the kill-switch is on. The attempt time is stamped up front so a
+    // failed check does not retry on the next tick.
+    if update_check::should_check(
+        studio.update.autoupdate,
+        studio.update.last_check.map(|checked| checked.elapsed()),
+        studio.booted_at.elapsed(),
+        studio.update.check_pending,
+        &studio.update.state,
+    ) {
+        studio.update.last_check = Some(std::time::Instant::now());
+        studio.update.check_pending = true;
+        tasks.push(update_check_task());
+    }
+}
+
+/// Unattended-install status adoption and first-launch autoinstall start.
+pub(super) fn tick_autoinstall(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
+    // Unattended-install worker: adopt its registry snapshot on the
+    // active-window cadence (every 8 ticks — about 2 s while the fast
+    // tick is on, which `needs_fast_tick` keeps on for a busy worker).
+    // The snapshot travels as a message so the adoption is the
+    // progress handler's one mapping (`AutoinstallUiState::apply_view`).
+    if studio.ticks.is_multiple_of(8)
+        && (studio.autoinstall.busy || studio.autoinstall.is_running())
+        && let Some(view) = crate::autoinstall::status(&studio.vm_name)
+    {
+        tasks.push(Task::done(Message::AutoInstallProgress {
+            vm_name: studio.vm_name.clone(),
+            view,
+        }));
+    }
+    // First-launch automation: a launched VM whose saved config carries
+    // an accepted autoinstall intent and which was never started (no
+    // checkpoint file) spawns its worker once — ticking the checkbox at
+    // creation must not also demand a manual Start press. Existing
+    // checkpoints (gate-paused, paused-for-user, cancelled, finished)
+    // stay explicit panel actions only.
+    if studio.ticks.is_multiple_of(8)
+        && super::super::autoinstall::autostart_pending(studio)
+        && super::super::autoinstall::spawn_autoinstall_worker(studio).is_ok()
+    {
+        let name = studio.vm_name.clone();
+        studio.push_log(studio.locale.tr_args(
+            "act-autoinstall-started-log",
+            &crate::i18n::make_args([("name", crate::i18n::str_arg(&name))]),
+        ));
+    }
+}
+
+/// Stages whose screen shows host metrics: the dashboard meters and the
+/// configure step's sizing/disk hints.
+fn shows_host_metrics(stage: Stage) -> bool {
+    stage == Stage::Dashboard || stage == Stage::Setup(SetupStep::Configure)
+}
+
+/// Whether the host-metrics phase may sample now: only where the values are
+/// on screen, only while the window is visible, and no sooner than
+/// [`HOST_METRICS_RUNNING`] (VM running) or [`HOST_METRICS_STOPPED`] after
+/// the previous spawn. Time-based, so a slower tick never slows the meters
+/// further.
+#[must_use]
+fn host_metrics_due(
+    stage: Stage,
+    hidden: bool,
+    vm_running: bool,
+    busy: bool,
+    last_sample: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if busy || hidden || !shows_host_metrics(stage) {
+        return false;
+    }
+    let min = if vm_running {
+        HOST_METRICS_RUNNING
+    } else {
+        HOST_METRICS_STOPPED
+    };
+    last_sample.is_none_or(|last| now.saturating_duration_since(last) >= min)
+}
+
+/// Host metrics sample on its own wall-clock cadence.
+pub(super) fn tick_host_metrics(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
+    // The sample enumerates disks and CPUs (`sysinfo`), so it only runs
+    // where its values are visible and never more often than the meter
+    // needs: 2 s while a VM runs, 5 s stopped. Off-screen or hidden, the
+    // clock is not advanced, so the first tick after the dashboard opens
+    // samples immediately (brings the meters back fresh) and the cadence
+    // restarts from there.
+    let now = Instant::now();
+    let due = memo(|memo| {
+        host_metrics_due(
+            studio.stage,
+            studio.tray.hidden,
+            studio.vm.launched,
+            studio.metrics.busy,
+            memo.last_host_sample,
+            now,
+        )
+    });
+    if !due {
+        return;
+    }
+    memo(|memo| memo.last_host_sample = Some(now));
+    studio.metrics.busy = true;
+    let root = studio.portable_root.clone();
+    let disk = root.join("vms").join(&studio.vm_name).join("disk.qcow2");
+    tasks.push(Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || reims_platform::sample(&root, Some(&disk)))
+                .await
+            {
+                Ok(metrics) => metrics,
+                Err(error) => {
+                    // A worker panic is reported, not silently turned into
+                    // a zero-valued host meter.
+                    let mut metrics = reims_platform::HostMetrics {
+                        total_memory_mib: 0,
+                        available_memory_mib: 0,
+                        logical_cpus: 0,
+                        physical_cpus: None,
+                        cpu_usage_percent: 0,
+                        volume_total_bytes: 0,
+                        volume_free_bytes: 0,
+                        volume_mount: String::new(),
+                        tracked_file_bytes: 0,
+                    };
+                    metrics.volume_mount = format!("sample failed: {error}");
+                    metrics
+                }
+            }
+        },
+        Message::MetricsFetched,
+    ));
+}
+
+/// Bridge health probe on the periodic cadence.
+pub(super) fn tick_bridge_health(
+    studio: &mut Studio,
+    tasks: &mut Vec<Task<Message>>,
+    periodic: u64,
+) {
+    // The bridge is in-process, but its badge reports a real probe and the
+    // clipboard loop only runs while it answers on loopback.
+    if studio.bridge.stop.is_some()
+        && !studio.bridge.health_pending
+        && studio.ticks.is_multiple_of(periodic)
+    {
+        studio.bridge.health_pending = true;
+        if let Ok(port) = studio.form.bridge_port.trim().parse::<u16>() {
+            tasks.push(bridge_health_task(port));
+        } else {
+            studio.bridge.health_pending = false;
+        }
+    }
+}
+
+/// Fast ticks between two preview screendumps (3 s at the 250 ms tick; the
+/// 900 ms minimum interval in [`super::should_capture_preview`] still
+/// applies).
+const PREVIEW_TICKS: u64 = 12;
+
+/// Whether a preview screendump may start now: VM launched, on the
+/// [`PREVIEW_TICKS`] cadence, no capture in flight, and the shared
+/// page/visibility/minimum gate. A window hidden to the tray counts as
+/// minimized: nobody can see the frame, so the QMP dump, PPM read and
+/// downsample are skipped and the last frame stays cached.
+#[must_use]
+fn preview_capture_due(studio: &Studio, now: Instant) -> bool {
+    studio.vm.launched
+        && studio.ticks.is_multiple_of(PREVIEW_TICKS)
+        && !studio.preview.busy
+        && super::should_capture_preview(
+            studio.stage == Stage::Dashboard,
+            studio.tray.hidden,
+            studio.preview.last_capture,
+            now,
+        )
+}
+
+/// VM liveness watchdog and dashboard preview capture.
+pub(super) fn tick_liveness_and_preview(
+    studio: &mut Studio,
+    tasks: &mut Vec<Task<Message>>,
+    periodic: u64,
+) {
+    if studio.stage == Stage::Dashboard && studio.vm.launched {
+        // `reims-ctl` owns QEMU and does not publish a TCP QMP port: its
+        // `qemu.pid` and Unix socket are the authoritative liveness signals.
+        // Count consecutive misses so one short-lived probe failure cannot
+        // turn a running VM into a "stopped" badge while QEMU is still alive.
+        // A lifecycle operation in flight explains a missing QEMU pid: our
+        // own restart briefly has no process between stop and start, and a
+        // pipe (CLI) delete/restart/force-stop is mid-flight on its worker.
+        // Counting those ticks as liveness misses would stop the badge
+        // from work that is supposed to be happening.
+        let lifecycle_pending = studio
+            .pending_action
+            .as_ref()
+            .is_some_and(|job| matches!(job.kind, ActionKind::Launch | ActionKind::Restart))
+            || studio.tray.pipe_op_inflight.load(Ordering::Relaxed);
+        if studio.ticks.is_multiple_of(periodic) {
+            if vm_is_running(studio) {
+                studio.vm.liveness_misses = 0;
+            } else if !lifecycle_pending {
+                let past_grace = studio
+                    .vm
+                    .started_at
+                    .is_none_or(|started| started.elapsed() >= crate::constants::VM_LIVENESS_GRACE);
+                if past_grace {
+                    studio.vm.liveness_misses = studio.vm.liveness_misses.saturating_add(1);
+                }
+                if studio.vm.liveness_misses >= crate::constants::VM_LIVENESS_MISSES_TO_STOP {
+                    stop_bridge(studio);
+                    studio.vm.mark_stopped();
+                    studio.reset_vm_run_state();
+                    studio.notify(
+                        Tone::Error,
+                        studio.locale.tr("act-qemu-stopped-unexpectedly"),
+                    );
+                    studio.push_log(studio.locale.tr("act-qemu-gone-log"));
+                }
+            }
+        }
+        // The minimized probe: a tray-hidden window is the only hide this
+        // launcher records (`tray.hidden`; iced's window events have no
+        // minimized variant), and it suppresses the capture through
+        // `preview_capture_due`. The taskbar-minimize case is not tracked.
+        if preview_capture_due(studio, Instant::now())
+            && let Ok(port) = studio.form.qmp_port.trim().parse::<u16>()
+        {
+            studio.preview.busy = true;
+            studio.preview.last_capture = Some(Instant::now());
+            let socket = vm_qmp_socket(studio);
+            let target = studio.portable_root.join("preview.ppm");
+            tasks.push(Task::perform(
+                async move {
+                    match tokio::task::spawn_blocking(move || {
+                        crate::screen::capture(Some(&socket), port, &target)
+                    })
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => Err(format!("screen task failed: {error}")),
+                    }
+                },
+                Message::ScreenCaptured,
+            ));
+        }
+    }
+}
+
+/// Live QEMU process sample for the dashboard guest segments.
+pub(super) fn tick_vm_metrics(studio: &mut Studio, tasks: &mut Vec<Task<Message>>, periodic: u64) {
+    // Live QEMU-process sample: the dashboard's guest segments switch from
+    // reserved values to what the guest actually uses once it runs.
+    if studio.stage == Stage::Dashboard
+        && studio.vm.launched
+        && studio.ticks.is_multiple_of(periodic)
+        && !studio.metrics.vm_busy
+    {
+        studio.metrics.vm_busy = true;
+        tasks.push(Task::perform(
+            async move {
+                tokio::task::spawn_blocking(reims_platform::sample_vm)
+                    .await
+                    .unwrap_or(None)
+            },
+            Message::VmMetricsFetched,
+        ));
+    }
+}
+
+/// Tray menu rebuild/retry and CLI focus forwarding.
+pub(super) fn tick_tray(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
+    // System tray: tray interactions themselves arrive event-driven through
+    // the tray subscription, never on this tick; the tick only keeps the
+    // rendered menu/tooltip/icon in sync with the studio state. The render
+    // inputs are hashed into a cheap key first, so an unchanged state costs
+    // one comparison instead of a full menu model (Fluent lookups and
+    // allocations) per tick.
+    let key = crate::tray::tray_render_key(studio);
+    let key_changed = memo(|memo| memo.tray_key != Some(key));
+    if studio.tray.available {
+        if key_changed {
+            render_tray(studio, key);
+        }
+    } else if studio.tray.init_retry_ticks > 0 {
+        studio.tray.init_retry_ticks -= 1;
+    } else {
+        retry_tray_init(studio, tasks, key);
+    }
+    // A `--cli focus` (or a second GUI launch) asked this instance forward.
+    if studio.tray.pipe_focus.swap(false, Ordering::Relaxed) {
+        tasks.push(crate::tray::tray_open_task(studio));
+    }
+}
+
+/// Rebuilds the tray menu, tooltip and status icon for `key` and records the
+/// key once the platform accepted the render: a failed rebuild keeps the old
+/// key so the next tick retries instead of believing the new render is in
+/// place.
+fn render_tray(studio: &mut Studio, key: crate::tray::TrayRenderKey) {
+    let tray_model = crate::tray::tray_menu_model(studio);
+    let tray_status = crate::tray::vm_tray_status(studio);
+    let tray_tooltip = crate::tray::tray_tooltip(studio, tray_status);
+    let signature = crate::tray::tray_render_signature(&tray_model, tray_status);
+    if signature != studio.tray.menu_signature {
+        if !crate::tray::rebuild_tray(&tray_model, tray_status, &tray_tooltip) {
+            return;
+        }
+        studio.tray.menu_signature = signature;
+    }
+    memo(|memo| memo.tray_key = Some(key));
+}
+
+/// One tray-creation retry (boot already tried once): on Linux the session
+/// bus is probed for a `StatusNotifierWatcher` on a worker first (the tick
+/// only ever spawns the probe, never runs `gdbus` itself), and a failed
+/// creation backs off exponentially instead of retrying at the tick rate.
+fn retry_tray_init(
+    studio: &mut Studio,
+    tasks: &mut Vec<Task<Message>>,
+    key: crate::tray::TrayRenderKey,
+) {
+    // The probe answer comes back as an ordinary tick (`Message::Tick`),
+    // so this branch runs again with `take_watcher_probe` filled.
+    if let Some(task) = crate::tray::watcher_probe_task() {
+        tasks.push(task);
+        return;
+    }
+    let Some(watcher) = crate::tray::take_watcher_probe() else {
+        return;
+    };
+    let tray_model = crate::tray::tray_menu_model(studio);
+    let tray_status = crate::tray::vm_tray_status(studio);
+    let tray_tooltip = crate::tray::tray_tooltip(studio, tray_status);
+    studio.tray.available =
+        crate::tray::init_tray_with_watcher(&tray_model, tray_status, &tray_tooltip, watcher);
+    if studio.tray.available {
+        studio.tray.menu_signature = crate::tray::tray_render_signature(&tray_model, tray_status);
+        studio.tray.init_retry_ticks = 0;
+        memo(|memo| {
+            memo.tray_key = Some(key);
+            memo.tray_retry_level = 0;
+        });
+        // Only the unavailable-to-available transition is announced, once
+        // (boot already explained the absent or unverified host).
+        if studio.tray.tray_watcher_absent_logged {
+            studio.tray.tray_watcher_absent_logged = false;
+            studio.push_log(studio.locale.tr("act-boot-tray-ready-log"));
+        }
+        return;
+    }
+    let level = memo(|memo| {
+        let level = memo.tray_retry_level;
+        memo.tray_retry_level = level.saturating_add(1);
+        level
+    });
+    studio.tray.init_retry_ticks = crate::tray::tray_retry_delay(level);
+}
+
+/// Reconcile a CLI-driven VM operation reported over the pipe.
+pub(super) fn tick_pipe_vm_event(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
+    // A CLI-driven VM delete/restart over the pipe finished: reconcile the
+    // cached run state with what the pipe thread just did to the VM.
+    let pipe_event = studio.tray.pipe_vm_event.swap(0, Ordering::Relaxed);
+    if pipe_event != 0 {
+        tasks.push(Task::done(Message::PipeVmEvent(pipe_event)));
+    }
+}
+
+/// Off-thread adopt-probe state: the worker writes the answer and the next
+/// tick consumes it (an ordinary tick is the wake-up message).
+#[derive(Default)]
+enum AdoptProbe {
+    /// Nothing spawned, nothing pending.
+    #[default]
+    Idle,
+    /// A worker is reading the pidfile; do not spawn a second one.
+    InFlight,
+    /// The worker finished with this answer.
+    Answered(Option<Instant>),
+}
+
+static ADOPT_PROBE: Mutex<AdoptProbe> = Mutex::new(AdoptProbe::Idle);
+
+fn adopt_probe_lock() -> std::sync::MutexGuard<'static, AdoptProbe> {
+    ADOPT_PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the next adopt probe is due after `last_probe`.
+#[must_use]
+fn adopt_probe_due(last_probe: Option<Instant>, now: Instant) -> bool {
+    last_probe.is_none_or(|last| now.saturating_duration_since(last) >= ADOPT_PROBE_INTERVAL)
+}
+
+/// Spawns one blocking pidfile probe on a worker. The answer lands in
+/// [`ADOPT_PROBE`] and re-enters the UI as an ordinary tick.
+fn adopt_probe_task(ctl_dir: std::path::PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            // A panicking worker loses only this probe; the next one retries.
+            tokio::task::spawn_blocking(move || crate::adopted_vm_started_at(&ctl_dir))
+                .await
+                .unwrap_or(None)
+        },
+        |started| {
+            *adopt_probe_lock() = AdoptProbe::Answered(started);
+            Message::Tick
+        },
+    )
+}
+
+/// Adopt an externally started VM and retry a bridge that exited.
+pub(super) fn tick_adopt_vm_and_retry_bridge(
+    studio: &mut Studio,
+    tasks: &mut Vec<Task<Message>>,
+    periodic: u64,
+) {
+    // Adopt a VM that started while this launcher was closed or through a
+    // `--cli vm start`: the pidfile is authoritative over the cached state.
+    // The probe (a blocking file read plus a process probe) runs on a
+    // worker, at most every ADOPT_PROBE_INTERVAL; its answer arrives as a
+    // tick. A stale answer is dropped when the gate no longer holds, so it
+    // can never adopt a VM the user has since stopped.
+    let probe_active = studio.stage == Stage::Dashboard && !studio.vm.launched;
+    let answered = {
+        let mut slot = adopt_probe_lock();
+        match std::mem::take(&mut *slot) {
+            AdoptProbe::Answered(started) => Some(started),
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    };
+    if let Some(Some(started)) = answered {
+        if probe_active {
+            studio.vm.launched = true;
+            studio.vm.started_at = Some(started);
+            studio.vm.launch_error = None;
+            studio.suspend.info = None;
+            studio.push_log(studio.locale.tr("act-vm-adopted-log"));
+            tasks.push(crate::start_bridge(studio));
+        }
+    } else if answered.is_none() && probe_active {
+        let now = Instant::now();
+        let due = memo(|memo| adopt_probe_due(memo.last_adopt_probe, now));
+        if due {
+            let spawn = {
+                let mut slot = adopt_probe_lock();
+                if matches!(*slot, AdoptProbe::InFlight) {
+                    false
+                } else {
+                    *slot = AdoptProbe::InFlight;
+                    true
+                }
+            };
+            if spawn {
+                memo(|memo| memo.last_adopt_probe = Some(now));
+                let ctl_dir =
+                    crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
+                tasks.push(adopt_probe_task(ctl_dir));
+            }
+        }
+    }
+    // A bridge that exited at adoption (e.g. its bind raced the
+    // previous launcher listener's TIME_WAIT sockets after a GUI
+    // restart) retries on the periodic tick while its VM stays
+    // launched; `stop` returning to `None` is the exited signal, and
+    // VM stop clears `launched` so this never resurrects a stopped
+    // VM's bridge.
+    if studio.stage == Stage::Dashboard
+        && studio.vm.launched
+        && studio.bridge.stop.is_none()
+        && studio.ticks.is_multiple_of(periodic)
+    {
+        tasks.push(crate::start_bridge(studio));
+    }
+}
+
+/// Log tail generation invalidation, filter refresh and follow poll.
+pub(super) fn tick_logs(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
+    // Log tail-follow: a VM boot change invalidates any in-flight tail
+    // read (its generation no longer matches), and a followed file tab
+    // of a running VM polls its log at most once a second, one read in
+    // flight. A stopped VM never polls — switching to its tab already
+    // did the single initial read.
+    if studio.vm.window_generation != studio.logs_ui.tail_boot_seen {
+        studio.logs_ui.tail_boot_seen = studio.vm.window_generation;
+        studio.logs_ui.tail_generation = studio.logs_ui.tail_generation.wrapping_add(1);
+        studio.logs_ui.tail_in_flight = false;
+    }
+    // The App buffer grows outside message handling (direct pushes), so
+    // its filtered cache refreshes here while the panel is open.
+    if studio.show_logs && studio.logs_ui.tab == crate::log_view::LogTab::App {
+        super::super::shell::recompute_log_filter(studio);
+    }
+    if studio.show_logs
+        && studio.vm.launched
+        && studio.logs_ui.follow
+        && !studio.logs_ui.tail_in_flight
+        && let Some(index) = studio.logs_ui.tab.file_index()
+        && studio.logs_ui.tails_loaded[index]
+        && studio
+            .logs_ui
+            .last_tail_poll
+            .is_none_or(|polled| polled.elapsed() >= std::time::Duration::from_secs(1))
+    {
+        studio.logs_ui.last_tail_poll = Some(std::time::Instant::now());
+        tasks.push(super::super::shell::spawn_tail_read(
+            studio,
+            studio.logs_ui.tab,
+            false,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ADOPT_PROBE_INTERVAL, adopt_probe_due, host_metrics_due, preview_capture_due};
+    use crate::{SetupStep, Stage};
+    use std::time::{Duration, Instant};
+
+    /// Host metrics sample only where they are shown, only while visible,
+    /// and on the 2 s (running) / 5 s (stopped) cadence.
+    #[test]
+    fn host_metrics_gate_table() {
+        let now = Instant::now();
+        let at = |ago: Duration| Some(now - ago);
+
+        // Dashboard, visible, stopped: 5 s cadence.
+        assert!(host_metrics_due(
+            Stage::Dashboard,
+            false,
+            false,
+            false,
+            None,
+            now
+        ));
+        assert!(!host_metrics_due(
+            Stage::Dashboard,
+            false,
+            false,
+            false,
+            at(Duration::from_secs(4)),
+            now
+        ));
+        assert!(host_metrics_due(
+            Stage::Dashboard,
+            false,
+            false,
+            false,
+            at(Duration::from_secs(5)),
+            now
+        ));
+
+        // A running VM samples at 2 s (live guest segments).
+        assert!(!host_metrics_due(
+            Stage::Dashboard,
+            false,
+            true,
+            false,
+            at(Duration::from_secs(1)),
+            now
+        ));
+        assert!(host_metrics_due(
+            Stage::Dashboard,
+            false,
+            true,
+            false,
+            at(Duration::from_secs(2)),
+            now
+        ));
+
+        // The configure step shows the disk slider and sizing hints.
+        assert!(host_metrics_due(
+            Stage::Setup(SetupStep::Configure),
+            false,
+            false,
+            false,
+            None,
+            now
+        ));
+        // Every other screen never samples.
+        for stage in [
+            Stage::Settings,
+            Stage::Engine,
+            Stage::About,
+            Stage::Vms,
+            Stage::Setup(SetupStep::Welcome),
+        ] {
+            assert!(
+                !host_metrics_due(stage, false, false, false, None, now),
+                "{stage:?} does not show host metrics"
+            );
+        }
+        // Hidden or busy never samples, whatever the stage.
+        assert!(!host_metrics_due(
+            Stage::Dashboard,
+            true,
+            false,
+            false,
+            None,
+            now
+        ));
+        assert!(!host_metrics_due(
+            Stage::Dashboard,
+            false,
+            true,
+            true,
+            None,
+            now
+        ));
+    }
+
+    /// The adopt probe runs every [`ADOPT_PROBE_INTERVAL`], not per tick.
+    #[test]
+    fn adopt_probe_cadence_table() {
+        let now = Instant::now();
+        assert!(adopt_probe_due(None, now), "first probe is immediate");
+        assert!(!adopt_probe_due(Some(now - Duration::from_secs(4)), now));
+        assert!(adopt_probe_due(Some(now - ADOPT_PROBE_INTERVAL), now));
+    }
+
+    /// The preview capture passes the real hidden state: a tray-hidden
+    /// window never dumps the screen, a visible one does on its cadence.
+    #[test]
+    fn preview_capture_is_skipped_while_hidden() {
+        let (_root, mut studio) = crate::test_support::test_studio();
+        studio.stage = Stage::Dashboard;
+        studio.vm.launched = true;
+        studio.ticks = super::PREVIEW_TICKS;
+        studio.preview.busy = false;
+        studio.preview.last_capture = None;
+        studio.tray.hidden = false;
+        assert!(preview_capture_due(&studio, Instant::now()));
+
+        studio.tray.hidden = true;
+        assert!(!preview_capture_due(&studio, Instant::now()));
+
+        // Off the 12-tick cadence, even visible.
+        studio.tray.hidden = false;
+        studio.ticks += 1;
+        assert!(!preview_capture_due(&studio, Instant::now()));
+
+        // No VM, no capture.
+        studio.ticks = super::PREVIEW_TICKS;
+        studio.vm.launched = false;
+        assert!(!preview_capture_due(&studio, Instant::now()));
+    }
+}

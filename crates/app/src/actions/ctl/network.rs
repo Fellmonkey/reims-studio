@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use reims_core::contracts::MGMT_GATEWAY;
 use reims_core::prelude::{NetworkMode, VmConfig, effective_network_config};
 
 use super::ctl_vm_dir;
@@ -201,9 +202,9 @@ pub(super) fn owned_network_fragments_with_tap(
     ));
     tokens.push(String::from("-netdev"));
     tokens.push(format!(
-        "user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,\
+        "user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host={MGMT_GATEWAY},\
          dhcpstart=10.222.0.15,\
-         guestfwd=tcp:10.222.0.2:{0}-chardev:reimstools-guestfwd",
+         guestfwd=tcp:{MGMT_GATEWAY}:{0}-chardev:reimstools-guestfwd",
         sockets.bridge_port
     ));
     tokens.push(String::from("-device"));

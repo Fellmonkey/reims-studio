@@ -27,14 +27,9 @@ use crate::ui::theme::Notice;
 use crate::vm_inventory::{ActiveHint, VmEntry, VmStatus, load_disk_info, scan_with};
 use crate::{InstallerKind, Message, Studio};
 
-/// Entry for `name` from the last scan, cloned out of the list borrow.
-fn entry_named(studio: &Studio, name: &str) -> Option<VmEntry> {
-    studio
-        .vms
-        .list
-        .ready()
-        .and_then(|entries| entries.iter().find(|entry| entry.name == name).cloned())
-}
+mod gates;
+
+use gates::*;
 
 /// Scans the inventory on a blocking worker; the active entry's status
 /// comes from the studio hint, never from a second pidfile mechanism.
@@ -128,77 +123,6 @@ fn load_snapshots_task(studio: &mut Studio, entry: &VmEntry) -> Task<Message> {
     )
 }
 
-/// Whether the cached images still match the entry's current stamp.
-fn images_stale(studio: &Studio, entry: &VmEntry) -> bool {
-    let current = entry.image_stamp();
-    match (current, studio.vms.image_stamps.get(&entry.name)) {
-        (None, _) => false,
-        (Some(current), Some(loaded)) => &current != loaded,
-        (Some(_), None) => !matches!(
-            studio.vms.images.get(&entry.name),
-            Some(Load::Loading { .. })
-        ),
-    }
-}
-
-/// Refusal text when `entry` cannot be started, or `None` to proceed. The
-/// guards read the entry alone: usable contract, installed engine, both
-/// boot files present, and no attached-but-missing installer (registration
-/// would otherwise pass a nonexistent path to `reims-ctl`).
-fn start_block_reason(studio: &Studio, entry: &VmEntry) -> Option<String> {
-    if entry.is_active {
-        return Some(studio.locale.tr("vms-active-manage"));
-    }
-    match &entry.status {
-        VmStatus::Running { .. } => {
-            return Some(studio.locale.tr_args(
-                "vms-already-running",
-                &make_args([("name", str_arg(&entry.name))]),
-            ));
-        }
-        VmStatus::Conflict => {
-            return Some(
-                studio
-                    .locale
-                    .tr_args("vms-conflict", &make_args([("name", str_arg(&entry.name))])),
-            );
-        }
-        VmStatus::Suspended => return Some(studio.locale.tr("vms-suspended-hint")),
-        VmStatus::Broken { .. } | VmStatus::Stopped => {}
-    }
-    let Some(config) = entry.usable_config() else {
-        return Some(studio.locale.tr_args(
-            "vms-start-broken",
-            &make_args([
-                ("name", str_arg(&entry.name)),
-                (
-                    "reason",
-                    owned_arg(entry.broken_reason().unwrap_or_default()),
-                ),
-            ]),
-        ));
-    };
-    if entry.engine.installed_id().is_none() {
-        return Some(studio.locale.tr_args(
-            "vms-start-needs-engine",
-            &make_args([("name", str_arg(&entry.name))]),
-        ));
-    }
-    if entry.images.system_disk.is_none() || entry.images.boot.is_none() {
-        return Some(studio.locale.tr_args(
-            "vms-start-missing-files",
-            &make_args([("name", str_arg(&entry.name))]),
-        ));
-    }
-    if config.installer_attached && entry.images.installer.is_none() {
-        return Some(studio.locale.tr_args(
-            "vms-start-blocked-installer",
-            &make_args([("name", str_arg(&entry.name))]),
-        ));
-    }
-    None
-}
-
 /// Marks `kind` running for `name` and hands back the installed engine id
 /// the operation acts through; refuses (with a notice) when a block reason
 /// already decided, or silently when the VM is already busy. Every caller's
@@ -220,43 +144,6 @@ fn begin_op(
     let engine_id = entry.engine.installed_id()?.to_owned();
     studio.vms.busy.insert(entry.name.clone(), kind);
     Some(engine_id)
-}
-
-/// The installed engine id of an entry owner, or the refusal text.
-fn installed_engine_or_refuse(studio: &Studio, entry: &VmEntry) -> Result<String, String> {
-    entry
-        .engine
-        .installed_id()
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| {
-            studio.locale.tr_args(
-                "vms-start-needs-engine",
-                &make_args([("name", str_arg(&entry.name))]),
-            )
-        })
-}
-
-/// Refusal when a disk-mutating op meets a running/conflicting/suspended
-/// VM, using the same sentences as the dashboard's own guards.
-fn disk_op_block(studio: &Studio, entry: &VmEntry, verb: &str) -> Option<String> {
-    match &entry.status {
-        VmStatus::Running { .. } => Some(studio.locale.tr(match verb {
-            "compact" => "act-stop-vm-compact",
-            "snapshot" => "act-stop-vm-snapshots",
-            _ => "act-stop-vm-resize",
-        })),
-        VmStatus::Conflict => Some(
-            studio
-                .locale
-                .tr_args("vms-conflict", &make_args([("name", str_arg(&entry.name))])),
-        ),
-        VmStatus::Suspended => Some(studio.locale.tr(match verb {
-            "compact" => "act-resume-first-compact",
-            "snapshot" => "act-resume-first-snapshots",
-            _ => "act-resume-first-resize",
-        })),
-        VmStatus::Broken { .. } | VmStatus::Stopped => None,
-    }
 }
 
 /// Machines-page messages.
