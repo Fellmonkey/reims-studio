@@ -54,7 +54,8 @@ fn src_files(root: &Path) -> Vec<PathBuf> {
 }
 
 fn read(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
 }
 
 /// Removes `#[cfg(test)]` regions from Rust source so test-only code
@@ -282,8 +283,21 @@ fn strip_cfg_test_regions(text: &str) -> String {
         // after the attribute (`#[cfg(test)] // fixture probe`) — the
         // item then starts on the next line, as with a bare attribute.
         let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-        if let Some(rest) = compact.strip_prefix("#[cfg(test)]") {
-            if rest.is_empty() || rest.starts_with("//") {
+        if pending_test_attr && compact.starts_with("#[") {
+            // Stacked attributes belong to the same item: `#[cfg(test)]`
+            // followed by `#[must_use]` (or another cfg) must keep
+            // waiting for the real item, not treat the attribute as one.
+            continue;
+        }
+        if let Some(rest) = compact
+            .strip_prefix("#[cfg(test)]")
+            .or_else(|| compact.strip_prefix("#[cfg(all(test"))
+        {
+            if rest.is_empty()
+                || rest.starts_with("//")
+                || rest.starts_with(',')
+                || rest.starts_with(')')
+            {
                 pending_test_attr = true;
                 continue;
             }
@@ -325,14 +339,33 @@ fn strip_cfg_test_regions(text: &str) -> String {
 }
 
 fn offenders(root: &Path, files: &[PathBuf], needle: &str, allow: &[&str]) -> Vec<String> {
-    files
+    let mut needed = Vec::new();
+    let mut bad = Vec::new();
+    for path in files {
+        let rel = relative(root, path);
+        if strip_cfg_test_regions(&read(path)).contains(needle) {
+            if allow.contains(&rel.as_str()) {
+                needed.push(rel);
+            } else {
+                bad.push(rel);
+            }
+        }
+    }
+    // An allowlist entry is a ratchet, not a comment: it must still name a
+    // real offender. A split or a refactor that removes the last crossing
+    // makes the entry stale, and a stale entry silently disables the rule
+    // for that file forever.
+    let stale: Vec<&str> = allow
         .iter()
-        .filter(|path| {
-            let rel = relative(root, path);
-            !allow.contains(&rel.as_str()) && strip_cfg_test_regions(&read(path)).contains(needle)
-        })
-        .map(|path| relative(root, path))
-        .collect()
+        .copied()
+        .filter(|entry| !needed.iter().any(|path| path == entry))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "stale allowlist entries (file gone or no longer crossing the boundary):\n{}",
+        stale.join("\n")
+    );
+    bad
 }
 
 /// Console-print needles: `print!` is a substring of `eprint!` and
@@ -365,15 +398,29 @@ fn win32_bindings_stay_in_the_platform_layer() {
         // convention as the flow_tests/engine.rs entries below).
         "crates/app/src/bridge/tests.rs",
     ];
+    let mut needed = Vec::new();
     for path in &files {
         let rel = relative(&root, path);
-        if rel.starts_with("crates/platform/") || APP_ALLOWLIST.contains(&rel.as_str()) {
+        if rel.starts_with("crates/platform/") {
             continue;
         }
-        if strip_cfg_test_regions(&read(path)).contains("windows_sys") {
+        if !strip_cfg_test_regions(&read(path)).contains("windows_sys") {
+            continue;
+        }
+        if APP_ALLOWLIST.contains(&rel.as_str()) {
+            needed.push(rel);
+        } else {
             bad.push(rel);
         }
     }
+    let stale: Vec<&&str> = APP_ALLOWLIST
+        .iter()
+        .filter(|entry| !needed.iter().any(|path| path.as_str() == **entry))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "stale win32 allowlist entries (file gone or no longer naming the bindings):\n{stale:?}"
+    );
     assert!(
         bad.is_empty(),
         "windows_sys used outside the platform layer:\n{}",
@@ -389,7 +436,12 @@ fn process_spawning_stays_in_known_modules() {
     // a deliberate decision (the host-action modules own their commands);
     // anywhere else, spawning belongs behind one of these doors.
     const ALLOWLIST: &[&str] = &[
-        "crates/app/src/actions/ctl.rs",
+        // actions/ctl split: mod.rs owns the CtlClient command plumbing
+        // and the create/register command, lifecycle.rs the start/heal
+        // paths, probe.rs the `--help` capability probes.
+        "crates/app/src/actions/ctl/mod.rs",
+        "crates/app/src/actions/ctl/lifecycle.rs",
+        "crates/app/src/actions/ctl/probe.rs",
         // Test-only: submodule of the `#[cfg(test)] mod flow_tests`
         // (lib.rs), split out of flow_tests.rs in the flow_tests split.
         // Its #[test] fns spawn the bundled reims-util, a failing
@@ -421,32 +473,13 @@ fn process_spawning_stays_in_known_modules() {
         // taskset-exited wording; as a separate file it is outside
         // the inline stripping.
         "crates/platform/src/cpu/tests.rs",
-        "crates/app/src/gpu_probe.rs",
-        "crates/app/src/host_facts/mod.rs",
-        "crates/app/src/host_setup.rs",
         "crates/app/src/installer.rs",
-        "crates/app/src/qmp.rs",
         "crates/app/src/snapshot.rs",
-        // Moved from ui/mod.rs in the ui split: appearance.rs owns the
-        // OS appearance probes (reg.exe/gsettings) that spawn processes.
-        "crates/app/src/ui/appearance.rs",
         "crates/app/src/update_check/install.rs",
-        // vm/mod.rs keeps the `tool_version` probe (a bounded
-        // `--version` spawn) that lived in vm.rs before the vm split.
-        "crates/app/src/vm/mod.rs",
         // vm/create.rs owns `provision_vm`'s spawns, moved verbatim
         // from vm.rs in the vm split: the bundled reims-util firmware
         // setup and the qemu-img system-disk creation run there.
         "crates/app/src/vm/create.rs",
-        // Linux clipboard/monitor discovery shells out to system tools
-        // (wl-copy/wl-paste/xclip, xrandr) by design; the Windows paths
-        // in those files spawn nothing.
-        "crates/platform/src/clipboard.rs",
-        "crates/platform/src/monitors.rs",
-        // Linux QEMU-process tuning shells out to taskset by design
-        // (affinity only, non-fatal on failure); the Windows path in
-        // that file spawns nothing.
-        "crates/platform/src/cpu.rs",
         // Test-only: the guest-window live probe, split out of
         // guest_window.rs into its own file behind
         // `#[cfg(test)] mod tests` (guest_window/mod.rs). It spawns
@@ -460,10 +493,6 @@ fn process_spawning_stays_in_known_modules() {
         // shim self-check spawn by design — shared test plumbing,
         // never production code.
         "crates/testkit/src/lib.rs",
-        // output.rs is the designated leaf all host probes funnel
-        // through (`run_bounded`/`run_trimmed`): host_facts delegates
-        // here instead of spawning unbounded output() itself.
-        "crates/app/src/output.rs",
         // qimg.rs owns the single `qemu-img info` invocation shared by
         // disk compaction and snapshot listing (deduplicated from both).
         "crates/app/src/qimg.rs",
@@ -473,26 +502,8 @@ fn process_spawning_stays_in_known_modules() {
         // reims-clip-tool delegates to wl-copy/wl-paste on Wayland by
         // design (the bundled helper owns the session-tool choice) and
         // self-spawns its serving daemon (x11/daemon.rs).
-        "crates/clip-tool/src/main.rs",
         "crates/clip-tool/src/wayland.rs",
         "crates/clip-tool/src/x11/daemon.rs",
-        // The guest agent's network report shells out to the same
-        // short-lived macOS probes the shell agent used (ipconfig,
-        // route, mount); they remain subprocesses by design.
-        "crates/guest-agent/src/agent/mod.rs",
-        // The staged-paste module owns the one remaining subprocess
-        // of the queued-typing flow: the bounded `osascript -`
-        // keystroke-fallback spawn (the shell agent's snippet 07,
-        // kept as a standalone .applescript under the osacompile
-        // gate). Split out of agent.rs for the 2800-line cap.
-        "crates/guest-agent/src/agent/staged.rs",
-        // The macOS pasteboard backend owns the one Finder-scripting
-        // spawn: the bounded `osascript -` front-window-folder probe
-        // behind the trait's `finder_frontmost_folder` (the stock
-        // keystroke snippet's sibling, kept as a standalone
-        // .applescript under the same osacompile gate). AppKit has no
-        // public API for another app's window folders.
-        "crates/guest-agent/src/macos.rs",
         // The share module owns the mount machine's spawns (the
         // `mount_webdav` fd-3 credential attempt; listing/probe/
         // unmount go through agent.rs's bounded runner). Split
@@ -519,15 +530,10 @@ fn ui_layer_does_not_spawn_processes() {
         .into_iter()
         .filter(|path| relative(&root, path).starts_with("crates/app/src/ui/"))
         .collect();
-    // ui/appearance.rs detects the OS appearance with reg.exe/gsettings
-    // (moved from ui/mod.rs in the ui split); nothing else in the widget
-    // layer may reach for a subprocess.
-    let bad = offenders(
-        &root,
-        &files,
-        "Command::new(",
-        &["crates/app/src/ui/appearance.rs"],
-    );
+    // Nothing in the widget layer may reach for a subprocess: the OS
+    // appearance probe moved behind `crate::output`, so the allowlist is
+    // empty on purpose.
+    let bad = offenders(&root, &files, "Command::new(", &[]);
     assert!(
         bad.is_empty(),
         "the UI layer spawns processes outside its appearance probe:\n{}",
@@ -543,7 +549,7 @@ fn console_printing_stays_at_the_cli_surface() {
     // log buffer and return values instead. Doc-comment examples are not
     // printing and are skipped line by line.
     const ALLOWLIST: &[&str] = &[
-        "crates/app/src/boot.rs",
+        "crates/app/src/boot/mod.rs",
         "crates/app/src/cli_cmd.rs",
         // Test-only: submodule of the `#[cfg(test)] mod flow_tests`
         // (lib.rs), split out of flow_tests.rs in the flow_tests
@@ -558,8 +564,6 @@ fn console_printing_stays_at_the_cli_surface() {
         // unavailable, no window within 30s) — test diagnostics,
         // never production output.
         "crates/platform/src/guest_window/tests.rs",
-        "crates/app/src/gpu_probe.rs",
-        "crates/app/src/host_facts/vulkan.rs",
         // The stdio MCP server must write only to stderr: its call audit
         // (`tool=… vm=… len=…`, no text or pixels) goes there so stdout
         // stays pure NDJSON JSON-RPC. The print ratchet does not
@@ -578,6 +582,13 @@ fn console_printing_stays_at_the_cli_surface() {
         // `println!` in dns_proxy.rs remains forbidden by protocol:
         // stdout is not the daemon's log surface.
         "crates/guest-agent/src/dns_proxy.rs",
+        // Same daemon rule for the agent's state-publish paths: a lost
+        // sync-state rename (share.rs) or a lost marker write (typed.rs)
+        // is reported to stderr instead of being discarded, and stderr is
+        // the launchd log surface. `println!` there remains forbidden by
+        // protocol: stdout is not the daemon's log surface.
+        "crates/guest-agent/src/agent/share.rs",
+        "crates/guest-agent/src/agent/typed.rs",
         // reims-clip-tool is a headless CLI binary by design: its
         // stdout/stderr IS the xclip-compatible interface.
         "crates/clip-tool/src/main.rs",
@@ -585,6 +596,7 @@ fn console_printing_stays_at_the_cli_surface() {
         "crates/clip-tool/src/x11/daemon.rs",
     ];
     let mut bad = Vec::new();
+    let mut needed = Vec::new();
     for path in &files {
         let rel = relative(&root, path);
         if ALLOWLIST.contains(&rel.as_str()) || rel.contains("/bin/") {
@@ -602,6 +614,24 @@ fn console_printing_stays_at_the_cli_surface() {
             }
         }
     }
+    for entry in ALLOWLIST {
+        let path = root.join(entry);
+        if path.exists()
+            && strip_cfg_test_regions(&read(&path))
+                .lines()
+                .any(|line| line_prints(line.trim_start()) && !line.trim_start().starts_with("//"))
+        {
+            needed.push(*entry);
+        }
+    }
+    let stale: Vec<&&str> = ALLOWLIST
+        .iter()
+        .filter(|entry| !needed.iter().any(|path| *path == **entry))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "stale print allowlist entries (file gone or no longer printing):\n{stale:?}"
+    );
     assert!(
         bad.is_empty(),
         "console printing outside the CLI surface:\n{}",
@@ -890,6 +920,24 @@ fn after() {}\n";
     assert!(!stripped.contains("fn probe"), "{stripped}");
     assert!(!stripped.contains("spaced_helper"), "{stripped}");
 
+    // Stacked attributes on the same item (`#[cfg(test)]` then
+    // `#[must_use]`) and `#[cfg(all(test, ...))]` are test-only too: the
+    // attribute in between must not end the wait, and `all(test, ..)`
+    // implies test.
+    let stacked = "fn prod() {}\n\
+        #[cfg(test)]\n\
+        #[must_use]\n\
+        fn stacked_helper() -> usize { 1 }\n\
+        #[cfg(all(test, windows))]\n\
+        fn all_helper() { Command::new(\"powershell.exe\"); }\n\
+        fn after() {}\n";
+    let stripped = strip_cfg_test_regions(stacked);
+    assert!(stripped.contains("fn prod()"), "{stripped}");
+    assert!(stripped.contains("fn after()"), "{stripped}");
+    assert!(!stripped.contains("stacked_helper"), "{stripped}");
+    assert!(!stripped.contains("all_helper"), "{stripped}");
+    assert!(!stripped.contains("powershell.exe"), "{stripped}");
+
     // Braces inside strings, char literals, raw strings, and comments
     // must not skew the depth: production code after the test module
     // stays visible to the ratchets.
@@ -965,7 +1013,7 @@ fn print_needles_cover_every_spelling() {
 #[test]
 fn source_files_stay_reviewable() {
     let root = workspace_root();
-    const MAX_LINES: usize = 2800;
+    const MAX_LINES: usize = 2400;
     let mut bad = Vec::new();
     for path in src_files(&root) {
         let lines = read(&path).lines().count();
@@ -1003,63 +1051,75 @@ fn production_lines_stay_reviewable() {
     // in braces). Each entry is a debt to split, not headroom to grow
     // into: shrink an entry's file below the budget and delete the
     // entry in the same change.
-    const ALLOWLIST: &[&str] = &[
-        // App production debt. create/input/disk left this list in the
-        // same change that added the ratchet (their splits landed
-        // first); ctl.rs stays because plan_registration + register
-        // are kept together by design, env/network already extracted.
-        "crates/app/src/ui/screens/settings.rs", // {1841}
-        "crates/app/src/actions/ctl.rs",         // {1359}
-        "crates/app/src/diagnose.rs",            // {1289}
-        "crates/app/src/actions/update/form.rs", // {1328}
-        "crates/app/src/tray.rs",                // {1289}
-        "crates/app/src/boot.rs",                // {1239}
-        "crates/app/src/suspend/migrate.rs",     // {1234}
-        "crates/app/src/ui/screens/setup/configure.rs", // {1230}
-        "crates/app/src/actions/update/bridge.rs", // {1131}
-        "crates/app/src/actions/update/tick.rs", // {1121}
-        "crates/app/src/actions/update/shell.rs", // {1027}
-        "crates/app/src/actions/update/vms.rs",  // {1026}
-        "crates/app/src/autoinstall/runner.rs",  // {1007}
-        // Non-app production debt (core/platform/guest crates).
-        "crates/core/src/contracts/vm.rs",        // {2199}
-        "crates/guest-agent/src/agent/share.rs",  // {1959}
-        "crates/guest-agent/src/bridge.rs",       // {1648}
-        "crates/platform/src/preflight.rs",       // {1364}
-        "crates/packetbridge/src/lib.rs",         // {1312}
-        "crates/packetbridge/src/tap_windows.rs", // {1309}
-        "crates/guest-bridge/src/dav.rs",         // {1244}
-        "crates/platform/src/clipboard.rs",       // {1272}
-        "crates/guest-bridge/src/lib.rs",         // {1048}
-        "crates/guest-agent/src/agent/mod.rs",    // {1036}
-        "crates/guest-bridge/src/server/clipboard_http.rs", // {1016}
+    const ALLOWLIST: &[(&str, usize)] = &[
+        // Non-app production debt (core/platform/guest crates). The cap is
+        // the file's size when it was allowlisted (or last re-measured):
+        // the entry is a ratchet, so the file may shrink and lose the
+        // entry, but never grow past its cap. Re-measured 2026-12-17 after
+        // the second analysis wave; the handful of raised caps are real
+        // code growth from that wave (bounded runner, DAV path hardening,
+        // proptest suite, new guards), not formatting.
+        ("crates/core/src/contracts/vm.rs", 2253),
+        ("crates/guest-agent/src/agent/share.rs", 2041),
+        ("crates/guest-agent/src/bridge.rs", 1658),
+        ("crates/platform/src/preflight.rs", 1367),
+        ("crates/packetbridge/src/lib.rs", 1410),
+        ("crates/packetbridge/src/tap_windows.rs", 1309),
+        ("crates/guest-bridge/src/dav.rs", 1263),
+        ("crates/platform/src/clipboard.rs", 1272),
+        ("crates/guest-bridge/src/lib.rs", 1048),
+        ("crates/guest-agent/src/agent/mod.rs", 1044),
+        ("crates/guest-bridge/src/server/clipboard_http.rs", 1016),
         // Test-only sibling files: behind #[cfg(test)] in the parent,
         // so stripping cannot see their test regions and the whole
         // file counts as production (the flow_tests/engine.rs spawn
-        // precedent). Their size is bounded by the 2800-line backstop.
-        "crates/app/src/actions/update/tests.rs", // {2184}
-        "crates/app/src/actions/ctl/tests.rs",    // {2061}
-        "crates/app/src/mcp/tests.rs",            // {1948}
-        "crates/app/src/cli_cmd/tests.rs",        // {1477}
-        "crates/app/src/flow_tests/setup.rs",     // {1368}
-        "crates/app/src/http/tests.rs",           // {1328}
-        "crates/core/src/contracts/vm/tests.rs",  // {1242}
-        "crates/app/src/bridge/tests.rs",         // {1178}
-        "crates/app/src/vm/tests.rs",             // {1060}
-        "crates/platform/src/preflight/tests.rs", // {1009}
-        "crates/app/src/suspend/tests.rs",        // {1002}
+        // precedent). Their size is bounded by the 2400-line backstop.
+        ("crates/app/src/actions/update/tests.rs", 2184),
+        ("crates/app/src/actions/ctl/tests.rs", 2104),
+        ("crates/app/src/mcp/tests.rs", 1952),
+        ("crates/app/src/cli_cmd/tests.rs", 1477),
+        ("crates/app/src/flow_tests/setup.rs", 1379),
+        ("crates/app/src/http/tests.rs", 1328),
+        ("crates/core/src/contracts/vm/tests.rs", 1294),
+        ("crates/app/src/bridge/tests.rs", 1178),
+        ("crates/app/src/vm/tests.rs", 1115),
+        ("crates/platform/src/preflight/tests.rs", 1009),
+        ("crates/app/src/suspend/tests.rs", 1108),
     ];
     let mut bad = Vec::new();
+    let mut grew = Vec::new();
+    let mut stale = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
     for path in src_files(&root) {
         let rel = relative(&root, &path);
-        if ALLOWLIST.contains(&rel.as_str()) {
-            continue;
-        }
         let (prod, _total) = prod_and_total_lines(&read(&path));
-        if prod > MAX_PROD_LINES {
+        if let Some((entry, cap)) = ALLOWLIST.iter().find(|(entry, _)| *entry == rel.as_str()) {
+            seen.push(*entry);
+            if prod <= MAX_PROD_LINES {
+                stale.push(format!("{entry} ({prod}, at or under the budget)"));
+            } else if prod > *cap {
+                grew.push(format!("{entry} ({prod} > cap {cap})"));
+            }
+        } else if prod > MAX_PROD_LINES {
             bad.push(format!("{rel} ({prod} prod lines)"));
         }
     }
+    for (entry, _) in ALLOWLIST {
+        if !seen.contains(entry) {
+            stale.push(format!("{entry} (no such file)"));
+        }
+    }
+    assert!(
+        grew.is_empty(),
+        "allowlisted files grew past their cap (split them; raising a cap \
+         needs a recorded reason):\n{}",
+        grew.join("\n")
+    );
+    assert!(
+        stale.is_empty(),
+        "stale production allowlist entries (delete them):\n{}",
+        stale.join("\n")
+    );
     assert!(
         bad.is_empty(),
         "source files over {MAX_PROD_LINES} production lines (split the module \
@@ -1079,25 +1139,44 @@ fn inline_test_lines_stay_reviewable() {
     // preflight/clipboard/monitors/adapter files left this list as
     // their tests moved to sibling tests.rs files; disk keeps its
     // tests inline in the facade until a later extraction wave.
-    const ALLOWLIST: &[&str] = &[
-        "crates/app/src/disk/mod.rs",           // {929}
-        "crates/app/src/catalog.rs",            // {905}
-        "crates/app/src/tray.rs",               // {842}
-        "crates/app/src/vm_clone.rs",           // {753}
-        "crates/app/src/autoinstall/runner.rs", // {662}
-    ];
+    // Empty: every inline test block over the budget moved to a sibling
+    // tests.rs. New debt must be split, not allowlisted; entries are
+    // `(path, cap)` ratchets if a real exception ever appears.
+    const ALLOWLIST: &[(&str, usize)] = &[];
     let mut bad = Vec::new();
+    let mut grew = Vec::new();
+    let mut stale = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
     for path in src_files(&root) {
         let rel = relative(&root, &path);
-        if ALLOWLIST.contains(&rel.as_str()) {
-            continue;
-        }
         let (prod, total) = prod_and_total_lines(&read(&path));
         let inline_test = total - prod;
-        if inline_test > MAX_INLINE_TEST_LINES {
+        if let Some((entry, cap)) = ALLOWLIST.iter().find(|(entry, _)| *entry == rel.as_str()) {
+            seen.push(*entry);
+            if inline_test <= MAX_INLINE_TEST_LINES {
+                stale.push(format!("{entry} ({inline_test}, at or under the budget)"));
+            } else if inline_test > *cap {
+                grew.push(format!("{entry} ({inline_test} > cap {cap})"));
+            }
+        } else if inline_test > MAX_INLINE_TEST_LINES {
             bad.push(format!("{rel} ({inline_test} inline-test lines)"));
         }
     }
+    for (entry, _) in ALLOWLIST {
+        if !seen.contains(entry) {
+            stale.push(format!("{entry} (no such file)"));
+        }
+    }
+    assert!(
+        grew.is_empty(),
+        "inline-test debt grew past its cap:\n{}",
+        grew.join("\n")
+    );
+    assert!(
+        stale.is_empty(),
+        "stale inline-test allowlist entries (delete them):\n{}",
+        stale.join("\n")
+    );
     assert!(
         bad.is_empty(),
         "source files over {MAX_INLINE_TEST_LINES} inline-test lines (move tests \

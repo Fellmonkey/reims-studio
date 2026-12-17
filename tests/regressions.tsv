@@ -116,3 +116,33 @@ local/115	Windows host facts defaulted an empty filesystem field to NTFS, misrep
 local/116	Windows monitor DPI scale truncated instead of rounding half-up, misreporting fractional scaling	windows_monitor_mapping_spans_names_and_scale
 local/117	qemu-img snapshot passed -f qcow2, which older builds (6.2) reject as an unrecognized option	snapshot_operations_map_to_the_qemu_img_flags
 local/118	Clone overlays recorded a relative ../ backing path, which QEMU cannot open under the verbatim disk path reims-ctl builds on Windows	clone_backing_heal_rebases_relative_and_stale_spellings_only
+local/119	CLI suspend parsed manifest.json with the TOML loader, so the QEMU-build guard never saw a revision	suspend_expectation_reads_the_json_manifest_qemu_revision
+local/120	A sealed suspend snapshot with a changed QEMU revision was accepted	sealed_snapshot_rejects_a_changed_qemu_revision
+local/121	Legacy Debug-spelled suspend identities stopped validating after the identity format changed	legacy_debug_labels_and_form_resolution_still_validate
+local/122	The GUI and the CLI built different suspend identities from the same vm.toml	expectation_from_one_contract_is_canonical_for_gui_and_cli
+local/123	Windows host facts read a nonexistent NumberOfOfCores property and always reported logical cores as physical	windows_facts_zero_physical_cores_falls_back_to_logical
+local/124	A portable Windows config kept the fullscreen hotkey armed on Linux where its service is a no-op stub	fullscreen_hotkey_loads_disabled_where_the_service_cannot_run
+local/125	Direct-TAP start skipped bridge membership when the adapter probe answered None, silently losing LAN	tap_prepare_decision_only_skips_a_proven_bridged_adapter
+local/126	A failed Linux clipboard write was acknowledged as applied and never retried	clipboard_write_classification_only_settles_applied_or_unsupported
+local/127	xrandr parsing aborted on the first line without current instead of skipping it	xrandr_current_line_parses_resolution
+local/128	DAV share paths accepted traversal, separators, control bytes and colon segments that escape the share root	resolve_share_path_rejects_traversal_separators_controls_and_colons
+local/129	On Windows a C: segment made PathBuf::push replace the share root entirely	resolve_share_path_refuses_windows_push_replacement
+local/130	The bounded runner joined stdout without a deadline, wedging the agent when a grandchild held the pipe	run_bounded_grandchild_holding_stdout_still_returns
+local/131	The staged paste hold slept synchronously inside async and blocked the agent runtime	paste_hold_awaits_the_timer_without_blocking_the_runtime
+local/132	The Overlapped FFI struct was 24 bytes while the real Win32 OVERLAPPED is 32 on x64	overlapped_matches_the_win32_layout
+local/133	osascript argv put arguments before the stdin script marker, breaking every argv script on the guest	finder_folder_via_pins_the_argv_stdin_and_parse
+local/134	The guest http-date parser drifted from the host civil-date math	http_date_parser_agrees_with_core_days_from_civil
+local/135	TAP wait codes were mapped ad hoc in the I/O loop without a table	wait_outcome_maps_every_wait_code_class
+local/136	The stdin bounded runner was compiled only off Windows, so its contract was never tested there	run_bounded_feeds_stdin_and_captures_stdout
+local/137	X11 INCR replies and oversized selections were accumulated without a tested state machine	incr_reply_is_refused_cleanly
+local/138	Every poisoned lock was recovered by hand with unwrap_or_else into_inner	poisoned_mutex_is_recovered_with_its_value
+local/139	Three app modules hand-parsed the same WxH resolution spelling	resolution_parses_formats_and_round_trips
+local/140	deny_unknown_fields was only tested at the top level, not nested in a VmConfig section	vm_config_denies_unknown_keys_nested_too
+local/141	Ignored TAP probes panicked in nightly when REIMS_TAP_TEST_GUID was unset instead of self-skipping	tap_probe_guid_skips_absent_and_blank_values
+local/142	Windows and Linux rendered link speed with two different policies	link_speed_table_pins_the_shared_policy
+local/143	Form message routing was one giant match with no per-group guard	form_messages_route_to_their_group
+local/144	Bridge message routing was one giant match with no per-group guard	bridge_messages_route_to_their_group
+local/145	Tick phase order lived only inside one 600-line function	on_tick_runs_its_phases_on_an_idle_studio
+local/146	Shell message routing was one giant match with no per-group guard	log_messages_reach_the_logs_group
+local/147	VM start/disk blocking decisions were inline and untested as a table	entry_named_reads_only_a_ready_scan
+local/148	Frontmost paste deadlines were untested decision logic	frontmost_paste_presses_only_after_publication_grace_and_soft_deadline
