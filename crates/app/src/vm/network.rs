@@ -165,6 +165,31 @@ pub(crate) fn close_network_session(name: &str) {
     }
 }
 
+/// What the direct-TAP start path must do about Windows bridge
+/// membership, from the cheap probe's answer.
+#[cfg(any(not(target_os = "linux"), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TapPrepare {
+    /// Membership is proven: nothing to do.
+    Skip,
+    /// Membership is missing or unproven: run the idempotent elevated
+    /// prepare.
+    Prepare,
+}
+
+/// The decision table: only a proven membership skips the prepare.
+/// `None` means the probe could not answer (netsh failed, timed out, or
+/// the adapter has no row); the prepare is idempotent and re-verifies,
+/// so attempting it is strictly better than starting an unbridged TAP
+/// with no LAN and no message.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(super) fn tap_prepare_decision(bridged: Option<bool>) -> TapPrepare {
+    match bridged {
+        Some(true) => TapPrepare::Skip,
+        Some(false) | None => TapPrepare::Prepare,
+    }
+}
+
 /// Opens `name`'s packetbridge session for `config`'s network mode,
 /// replacing any previous one: NAT opens nothing, off opens only the
 /// management relay, bridge additionally opens the main bridge on the
@@ -244,12 +269,15 @@ pub(super) fn open_network_session(
                         "cannot start bridge networking for {name}: TAP-Windows adapter {stored_key} was not found"
                     ));
                 }
-                if crate::host_facts::tap_adapter_bridged() == Some(false) {
-                    crate::host_setup::ensure_tap_bridged(stored_key).map_err(|error| {
-                        format!(
-                            "cannot start bridge networking for {name}: joining the TAP-Windows adapter to the physical adapter failed: {error}"
-                        )
-                    })?;
+                match tap_prepare_decision(crate::host_facts::tap_adapter_bridged()) {
+                    TapPrepare::Skip => {}
+                    TapPrepare::Prepare => {
+                        crate::host_setup::ensure_tap_bridged(stored_key).map_err(|error| {
+                            format!(
+                                "cannot start bridge networking for {name}: joining the TAP-Windows adapter to the physical adapter failed: {error}"
+                            )
+                        })?;
+                    }
                 }
                 let holder_key = reims_packetbridge::normalize_adapter_key(stored_key);
                 if let Ok(sessions) = network_sessions().lock()
@@ -837,5 +865,21 @@ mod tests {
         assert!(!created);
         assert!(!plan.create_tap && !plan.attach_uplink && !plan.attach_tap && !plan.tap_up);
         assert!(plan.commands().is_empty(), "{:?}", plan.commands());
+    }
+
+    /// Only a proven bridge membership skips the elevated prepare: an
+    /// unbridged adapter and an unanswerable probe both prepare (the
+    /// operation is idempotent), so a `netsh` failure can never start an
+    /// unbridged TAP silently.
+    #[test]
+    fn tap_prepare_decision_only_skips_a_proven_bridged_adapter() {
+        use super::{TapPrepare, tap_prepare_decision};
+        for (bridged, expected) in [
+            (Some(true), TapPrepare::Skip),
+            (Some(false), TapPrepare::Prepare),
+            (None, TapPrepare::Prepare),
+        ] {
+            assert_eq!(tap_prepare_decision(bridged), expected, "{bridged:?}");
+        }
     }
 }

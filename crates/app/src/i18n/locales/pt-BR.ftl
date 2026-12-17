@@ -650,7 +650,7 @@ net-bridge-linux-missing = Faltam pré-requisitos para a ponte TAP no Linux: { $
 net-wireless-unsupported = Uplink Wi-Fi ainda não suportado
 net-forwards-nat-only = O encaminhamento de portas só funciona com a rede NAT, então está desativado neste modo.
 net-bridge-stats = Tráfego da ponte: { $sent } enviados · { $received } recebidos · { $dropped } descartados
-net-tap-stats = Tráfego TAP: { $sent } bytes enviados · { $received } bytes recebidos
+net-tap-stats = Tráfego TAP: { $sent } bytes enviados · { $received } bytes recebidos · { $dropped } descartados
 act-vm-network-saved = Modo de rede salvo — será aplicado na próxima inicialização.
 act-vm-network-saved-log = Modo de rede salvo em vm.toml.
 act-vm-network-not-saved = Não foi possível salvar o modo de rede: { $error }
@@ -1004,6 +1004,7 @@ act-clipboard-files-applied-log =
         *[other] { $count } arquivos em { $path }
     })
 act-clipboard-files-staged = Arquivos do convidado salvos em { $path }
+act-clipboard-files-not-applied = Não foi possível copiar os arquivos do convidado para a área de transferência do anfitrião; haverá nova tentativa (salvos em { $path })
 act-clipboard-image-applied-log = Imagem da área de transferência do convidado copiada para a área de transferência do anfitrião
 act-clipboard-image-not-applied = Não foi possível copiar a imagem do convidado para a área de transferência do anfitrião
 act-clipboard-image-staged = Imagem do convidado salva em { $path } (copiar imagens para a área de transferência do anfitrião está indisponível aqui)

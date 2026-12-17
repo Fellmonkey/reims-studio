@@ -139,6 +139,112 @@ fn sealed_snapshots_validate_and_detect_config_changes() {
     assert!(error.contains("engine build"), "{error}");
 }
 
+/// The sealed identity is the contract's canonical spelling, so the GUI
+/// and the CLI producers of one VM config are identical: stable serde
+/// labels (never `Debug`) and the canonical `WxH` resolution.
+#[test]
+fn expectation_from_one_contract_is_canonical_for_gui_and_cli() {
+    let mut config = reims_core::prelude::VmConfig::new("macos-tahoe");
+    config.ram_mib = 8192;
+    config.vcpus = 4;
+    config.resolution = reims_core::prelude::Resolution {
+        width: 1920,
+        height: 1080,
+    };
+    config.graphics = reims_core::prelude::GraphicsMode::SvgaSafe;
+    config.disk_bus = reims_core::prelude::DiskBus::SataLegacy;
+    let expected = SuspendExpectation::from_config(
+        &config,
+        String::from("linux64-master-fake"),
+        String::from("rev"),
+    );
+    assert_eq!(expected.vm_name, "macos-tahoe");
+    assert_eq!(expected.ram_mib, 8192);
+    assert_eq!(expected.vcpus, 4);
+    assert_eq!(expected.resolution, "1920x1080");
+    assert_eq!(expected.graphics, "svga_safe");
+    assert_eq!(expected.disk_bus, "sata_legacy");
+}
+
+/// The form text the old GUI sealed (`1920X1080`, stray spaces) and the
+/// canonical contract value parse to one label; unparsable text is kept.
+#[test]
+fn resolution_labels_normalize_every_spelling() {
+    for raw in ["1920x1080", "1920X1080", " 1920 x 1080 "] {
+        assert_eq!(
+            crate::suspend::resolution_label(raw),
+            "1920x1080",
+            "{raw:?}"
+        );
+    }
+    assert_eq!(crate::suspend::resolution_label("unknown"), "unknown");
+    assert_eq!(crate::suspend::resolution_label("  "), "");
+}
+
+/// A record sealed by an older build (Debug labels, raw form resolution)
+/// still validates against the canonical contract expectation: the
+/// comparison migrates historical spellings instead of invalidating
+/// every sealed snapshot.
+#[test]
+fn legacy_debug_labels_and_form_resolution_still_validate() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let legacy = SuspendExpectation {
+        resolution: String::from("1920X1080"),
+        graphics: String::from("SvgaSafe"),
+        disk_bus: String::from("SataLegacy"),
+        ..expectation(dir)
+    };
+    let tmp_state = sibling_path(&state_path(dir), "tmp");
+    std::fs::write(&tmp_state, b"vmstate-bytes").expect("state tmp");
+    seal_suspend(dir, &tmp_state, &["C:/vm/disk.qcow2".to_owned()], &legacy).expect("seal legacy");
+
+    let mut current = expectation(dir);
+    current.resolution = String::from("1920x1080");
+    current.graphics = String::from("svga_safe");
+    current.disk_bus = String::from("sata_legacy");
+    assert!(
+        validate_suspend(dir, &current).is_ok(),
+        "historical spellings name the same hardware"
+    );
+
+    let mut changed = current.clone();
+    changed.graphics = String::from("lavapipe");
+    let error =
+        validate_suspend(dir, &changed).expect_err("a different graphics mode is a mismatch");
+    assert!(error.contains("graphics"), "{error}");
+
+    let mut changed = current;
+    changed.resolution = String::from("1280x720");
+    let error = validate_suspend(dir, &changed).expect_err("a different resolution is a mismatch");
+    assert!(error.contains("resolution"), "{error}");
+}
+
+/// A sealed snapshot from a different QEMU build is refused; an unknown
+/// revision on either side (older records, unreadable manifest) skips the
+/// comparison rather than failing it.
+#[test]
+fn sealed_snapshot_rejects_a_changed_qemu_revision() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dir = directory.path();
+    let expected = expectation(dir);
+    let tmp_state = sibling_path(&state_path(dir), "tmp");
+    std::fs::write(&tmp_state, b"vmstate-bytes").expect("state tmp");
+    seal_suspend(dir, &tmp_state, &["C:/vm/disk.qcow2".to_owned()], &expected).expect("seal");
+
+    let mut changed = expected.clone();
+    changed.qemu_revision = String::from("fedcba9876543210fedcba9876543210fedcba98");
+    let error = validate_suspend(dir, &changed).expect_err("a different QEMU build is a mismatch");
+    assert!(error.contains("QEMU build"), "{error}");
+
+    let mut unknown = expected;
+    unknown.qemu_revision = String::new();
+    assert!(
+        validate_suspend(dir, &unknown).is_ok(),
+        "an unknown revision cannot be compared"
+    );
+}
+
 #[test]
 fn seal_suspend_treats_a_published_state_as_source_when_the_tmp_is_gone() {
     // A first seal renamed the state into place, then failed

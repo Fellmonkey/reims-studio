@@ -1129,6 +1129,10 @@ fn env_source_reads_the_process_environment_and_misses_cleanly() {
         "an unset REIMS_MCP_SECRET_* variable must miss"
     );
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test sets one probe variable under the env lock and removes it on exit"
+    )]
     unsafe {
         std::env::set_var(&env_name, "probe-secret-value");
     }

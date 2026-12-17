@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use format::{
     clear_pending, format_unix_label, has_suspend_state, read_suspend_info, remove_suspend_state,
-    seal_config_hash, suspend_files, validate_suspend,
+    resolution_label, seal_config_hash, suspend_files, validate_suspend,
 };
 #[cfg(test)]
 use format::{meta_path, pending_path, read_pending, seal_suspend, state_path, write_pending};
@@ -101,7 +101,7 @@ pub(crate) struct SuspendInfo {
 }
 
 /// Hardware and configuration fingerprint a suspend/resume must match.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SuspendExpectation {
     /// VM name.
     pub vm_name: String,
@@ -119,6 +119,32 @@ pub(crate) struct SuspendExpectation {
     pub engine_id: String,
     /// QEMU revision of that bundle.
     pub qemu_revision: String,
+}
+
+impl SuspendExpectation {
+    /// Builds the sealed identity from the VM contract, the one source
+    /// both the GUI and the CLI hold: the labels are the stable serde
+    /// spellings ([`crate::vm::graphics_name`]/[`crate::vm::disk_bus_name`])
+    /// and the resolution is the canonical `WxH` of the stored values, never
+    /// free-form form text or `Debug` output. Validation still accepts the
+    /// historical spellings (see `validate_suspend`), so snapshots sealed by
+    /// older builds stay resumable.
+    pub(crate) fn from_config(
+        config: &reims_core::contracts::VmConfig,
+        engine_id: String,
+        qemu_revision: String,
+    ) -> Self {
+        Self {
+            vm_name: config.name.clone(),
+            ram_mib: config.ram_mib,
+            vcpus: config.vcpus,
+            resolution: format!("{}x{}", config.resolution.width, config.resolution.height),
+            graphics: crate::vm::graphics_name(config.graphics).to_owned(),
+            disk_bus: crate::vm::disk_bus_name(config.disk_bus).to_owned(),
+            engine_id,
+            qemu_revision,
+        }
+    }
 }
 
 /// Pending marker: written before the migration is dispatched, removed once

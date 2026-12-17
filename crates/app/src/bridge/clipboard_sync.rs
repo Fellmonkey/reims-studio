@@ -57,6 +57,50 @@ pub(crate) enum HostTypedCapture {
     Unchanged(u32),
 }
 
+/// What the OS clipboard write of a staged guest payload did, as far as
+/// the host can tell. The distinction matters for the ack: a payload that
+/// could not be written because no backend exists is still delivered as
+/// the staged folder, but a write that failed must be retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipboardWrite {
+    /// The OS clipboard now holds the payload.
+    Applied,
+    /// No clipboard write backend exists on this host: nothing was
+    /// attempted, and the staged folder is the delivery.
+    Unsupported,
+    /// A backend exists but the write failed: keep the payload unacked
+    /// so the next poll retries it.
+    Failed,
+}
+
+impl ClipboardWrite {
+    /// Whether this outcome settles the payload: the handler may mark it
+    /// consumed for `Applied` (it landed) and `Unsupported` (the staged
+    /// folder is the delivery). `Failed` stays unacked and is retried.
+    pub(crate) fn is_settled(self) -> bool {
+        matches!(self, Self::Applied | Self::Unsupported)
+    }
+}
+
+/// Whether an OS clipboard write can be attempted on this host: the Win32
+/// clipboard always exists on Windows, and on Linux the bundled
+/// `reims-clip-tool` helper is the only write backend (the platform crate
+/// exposes no capability const for it, so this mirrors its Linux
+/// implementation's one dependency).
+fn clipboard_write_supported() -> bool {
+    cfg!(windows) || reims_platform::bundled_clip_tool_resolved()
+}
+
+/// Classifies one platform write. `applied` is the backend's `bool`;
+/// only a host with a backend can call a `false` one "failed".
+fn classify_clipboard_write(applied: bool, supported: bool) -> ClipboardWrite {
+    match (applied, supported) {
+        (true, _) => ClipboardWrite::Applied,
+        (false, true) => ClipboardWrite::Failed,
+        (false, false) => ClipboardWrite::Unsupported,
+    }
+}
+
 /// Outcome of reading the typed bridge clipboard for the guest-to-host
 /// direction. Applying to the OS clipboard already happened on the worker;
 /// the handler only updates UI state.
@@ -71,15 +115,15 @@ pub(crate) enum GuestTypedClipboard {
         /// The text.
         text: String,
     },
-    /// Guest files downloaded to a staging folder; `applied` says whether
-    /// they also reached the OS clipboard.
+    /// Guest files downloaded to a staging folder; `write` says what the
+    /// OS clipboard write did.
     Files {
         /// Bridge payload id.
         id: u64,
         /// Staging folder holding the downloaded files.
         dir: PathBuf,
-        /// Whether the OS clipboard now holds the files.
-        applied: bool,
+        /// What the OS clipboard write did (see [`ClipboardWrite`]).
+        write: ClipboardWrite,
     },
     /// The payload's kind is forbidden for the guest-to-host direction
     /// by the current policy: nothing was downloaded or applied, and the
@@ -89,18 +133,18 @@ pub(crate) enum GuestTypedClipboard {
         /// Bridge payload id.
         id: u64,
     },
-    /// Guest image downloaded to a staging folder; `applied` says whether
-    /// it also reached the OS clipboard. The staged `image.png` is the
-    /// delivery when the platform clipboard write is unavailable (neither
-    /// the bundled helper nor a system clipboard tool on Linux), so the
-    /// payload is never lost.
+    /// Guest image downloaded to a staging folder; `write` says what the
+    /// OS clipboard write did. The staged `image.png` is the delivery when
+    /// the platform clipboard write is unavailable (neither the bundled
+    /// helper nor a system clipboard tool on Linux), so the payload is
+    /// never lost.
     Image {
         /// Bridge payload id.
         id: u64,
         /// Staging folder holding `image.png`.
         dir: PathBuf,
-        /// Whether the OS clipboard now holds the image.
-        applied: bool,
+        /// What the OS clipboard write did (see [`ClipboardWrite`]).
+        write: ClipboardWrite,
     },
 }
 
@@ -723,7 +767,15 @@ pub(crate) fn guest_typed_clipboard(
             );
             let applied =
                 !paths.is_empty() && reims_platform::write_clipboard_files(&absolute_paths);
-            if applied {
+            // An empty list means every guest name was rejected: there is
+            // nothing to hand to the OS clipboard, so the staged folder is
+            // the delivery, exactly like a host with no backend.
+            let write = if paths.is_empty() {
+                ClipboardWrite::Unsupported
+            } else {
+                classify_clipboard_write(applied, clipboard_write_supported())
+            };
+            if write == ClipboardWrite::Applied {
                 post_clipboard_ack(&agent, port, token, id);
             }
             // Bound the staging dirs whether or not the OS write landed
@@ -731,7 +783,7 @@ pub(crate) fn guest_typed_clipboard(
             // the previous one, and a host without a working platform
             // write must not leak one dir per guest payload.
             cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
-            Ok(GuestTypedClipboard::Files { id, dir, applied })
+            Ok(GuestTypedClipboard::Files { id, dir, write })
         }
         reims_guest_bridge::ClipboardKind::Image => {
             let size = meta.size.unwrap_or(0);
@@ -759,14 +811,15 @@ pub(crate) fn guest_typed_clipboard(
             std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
             std::fs::write(dir.join("image.png"), &png).map_err(|error| error.to_string())?;
             let applied = reims_platform::write_clipboard_png(&png);
-            if applied {
+            let write = classify_clipboard_write(applied, clipboard_write_supported());
+            if write == ClipboardWrite::Applied {
                 post_clipboard_ack(&agent, port, token, id);
             }
             // Same bound as the Files branch: staging a new payload
             // supersedes the previous one even when the platform write
             // is unavailable and the staged PNG is the delivery.
             cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
-            Ok(GuestTypedClipboard::Image { id, dir, applied })
+            Ok(GuestTypedClipboard::Image { id, dir, write })
         }
     }
 }
@@ -1010,5 +1063,31 @@ mod tests {
                 .is_symlink(),
             "the symlink itself is left alone"
         );
+    }
+
+    /// The ack contract: a payload is consumed only for a settled write.
+    /// A backend that exists but failed must stay unacked for a retry.
+    #[test]
+    fn clipboard_write_classification_only_settles_applied_or_unsupported() {
+        use super::{ClipboardWrite, classify_clipboard_write};
+
+        let table = [
+            (true, true, ClipboardWrite::Applied),
+            (true, false, ClipboardWrite::Applied),
+            (false, true, ClipboardWrite::Failed),
+            (false, false, ClipboardWrite::Unsupported),
+        ];
+        for (applied, supported, expected) in table {
+            let write = classify_clipboard_write(applied, supported);
+            assert_eq!(write, expected, "applied={applied} supported={supported}");
+            assert_eq!(
+                write.is_settled(),
+                matches!(
+                    expected,
+                    ClipboardWrite::Applied | ClipboardWrite::Unsupported
+                ),
+                "only applied/unsupported may be acked: {write:?}"
+            );
+        }
     }
 }

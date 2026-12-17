@@ -650,7 +650,7 @@ net-bridge-linux-missing = Il manque des prérequis pour le pont TAP sous Linux 
 net-wireless-unsupported = Liaison Wi-Fi pas encore prise en charge
 net-forwards-nat-only = Les redirections de ports ne fonctionnent qu'avec le réseau NAT : elles sont désactivées dans ce mode.
 net-bridge-stats = Trafic du pont : { $sent } envoyées · { $received } reçues · { $dropped } abandonnées
-net-tap-stats = Trafic TAP : { $sent } octets envoyés · { $received } octets reçus
+net-tap-stats = Trafic TAP : { $sent } octets envoyés · { $received } octets reçus · { $dropped } perdus
 act-vm-network-saved = Mode réseau enregistré — il s'applique au prochain démarrage.
 act-vm-network-saved-log = Mode réseau enregistré dans vm.toml.
 act-vm-network-not-saved = Impossible d'enregistrer le mode réseau : { $error }
@@ -1004,6 +1004,7 @@ act-clipboard-files-applied-log =
         *[other] { $count } fichiers dans { $path }
     })
 act-clipboard-files-staged = Fichiers de l'invité enregistrés dans { $path }
+act-clipboard-files-not-applied = Impossible de copier les fichiers de l'invité dans le presse-papiers de l'hôte ; une nouvelle tentative suivra (enregistrés dans { $path })
 act-clipboard-image-applied-log = Image du presse-papiers de l'invité copiée dans le presse-papiers de l'hôte
 act-clipboard-image-not-applied = Impossible de copier l'image de l'invité dans le presse-papiers de l'hôte
 act-clipboard-image-staged = Image de l'invité enregistrée dans { $path } (la copie d'images dans le presse-papiers de l'hôte n'est pas disponible ici)

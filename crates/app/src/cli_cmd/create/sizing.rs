@@ -212,16 +212,29 @@ pub(super) fn preflight_engine_with(
     resolve_tool: &ToolResolver<'_>,
 ) -> Result<EnginePreflight, String> {
     let settings = settings(root)?;
-    let engines = crate::catalog::load_channel(root, settings.channel).unwrap_or_default();
+    // The catalog is only the fallback for an engine the default VM has not
+    // recorded: a recorded engine.id stays usable when the catalog cannot
+    // be read, but when nothing resolves the refusal names the catalog's
+    // own error instead of claiming no engine is installed.
+    let loaded = crate::catalog::load_channel(root, settings.channel);
     let engine_id = crate::catalog::installed_engine_id(
         root,
         reims_engine_mgr::DEFAULT_VM,
         settings.channel,
-        &engines,
-    )
-    .ok_or_else(|| {
-        String::from("no installed engine found (open the GUI once or install an engine first)")
-    })?;
+        loaded.as_deref().unwrap_or_default(),
+    );
+    let engine_id = match (engine_id, &loaded) {
+        (Some(engine_id), _) => engine_id,
+        (None, Ok(_)) => {
+            return Err(String::from(
+                "no installed engine found (open the GUI once or install an engine first)",
+            ));
+        }
+        (None, Err(error)) => {
+            return Err(format!("cannot read the engine catalog: {error}"));
+        }
+    };
+    let engines = loaded.unwrap_or_default();
     let missing =
         |tool_name: &str| format!("engine tool {tool_name} is missing from the installed bundle");
     if !resolve_tool(root, &engine_id, Tool::QemuImg).is_file() {

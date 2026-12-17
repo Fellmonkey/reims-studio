@@ -45,6 +45,29 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use reims_core::prelude::GuestForward;
 
+/// Stable label of a graphics mode for records that outlive one build
+/// (the suspend identity and the sizing JSON): the serde spelling, never
+/// `Debug` output, so a variant rename cannot invalidate a sealed
+/// snapshot or change a machine-readable field.
+pub(crate) fn graphics_name(graphics: reims_core::contracts::GraphicsMode) -> &'static str {
+    use reims_core::contracts::GraphicsMode;
+    match graphics {
+        GraphicsMode::Reims => "reims",
+        GraphicsMode::SvgaSafe => "svga_safe",
+        GraphicsMode::Lavapipe => "lavapipe",
+    }
+}
+
+/// Stable label of a disk controller, like [`graphics_name`]: the serde
+/// spelling shared by records and machine-readable output.
+pub(crate) fn disk_bus_name(bus: reims_core::contracts::DiskBus) -> &'static str {
+    use reims_core::contracts::DiskBus;
+    match bus {
+        DiskBus::Nvme => "nvme",
+        DiskBus::SataLegacy => "sata_legacy",
+    }
+}
+
 /// Number of configured VMs whose graphics would open a reims-vgpu window.
 pub(crate) fn count_windowed_vms(root: &Path) -> usize {
     let Ok(directories) = std::fs::read_dir(root.join("vms")) else {
@@ -92,10 +115,7 @@ pub(crate) fn engine_ready(studio: &Studio) -> bool {
 /// VM name, with no TCP fallback and no global process scan.
 pub(crate) fn vm_is_running_for(root: &Path, name: &str) -> bool {
     let vm_dir = crate::actions::ctl::ctl_vm_dir(root, name);
-    std::fs::read_to_string(vm_dir.join("qemu.pid"))
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
-        .is_some_and(reims_platform::qemu_process_is_alive)
+    crate::vm_inventory::pidfile_pid(&vm_dir).is_some_and(reims_platform::qemu_process_is_alive)
 }
 
 /// Whether this VM's QEMU process is still alive.
@@ -129,6 +149,15 @@ pub(crate) fn vm_is_running(studio: &Studio) -> bool {
 /// Path of the QMP socket `reims-ctl` gives this VM's QEMU process.
 pub(crate) fn vm_qmp_socket(studio: &Studio) -> PathBuf {
     crate::actions::ctl::qmp_socket_path(&studio.portable_root, &studio.vm_name)
+}
+
+/// Whether this build can create arm64 VMs: the bundled `reims-ctl`
+/// create-arm path exists only on Linux hosts, independent of the CPU
+/// architecture the launcher itself was built for (the engine runs the
+/// guest). The settings button, its needs-host note and the ambrosia
+/// firmware check all read this one predicate.
+pub(crate) fn arm64_vm_supported() -> bool {
+    cfg!(target_os = "linux")
 }
 
 /// Builds the full QEMU invocation, including the environment, for the current VM.

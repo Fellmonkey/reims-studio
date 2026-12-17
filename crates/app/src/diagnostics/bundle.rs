@@ -51,12 +51,70 @@ pub(crate) struct ExportOutcome {
     pub log_findings: Vec<LogFinding>,
 }
 
+/// Host facts recorded in `summary.txt`: OS, architecture, display
+/// session, monitor count and interface locale. All non-personal, so a
+/// Linux-only bug can be told apart from a Windows one in the bundle
+/// alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostSummary {
+    /// `std::env::consts::OS` (`windows`, `linux`).
+    pub os: String,
+    /// `std::env::consts::ARCH` (`x86_64`, `aarch64`).
+    pub arch: String,
+    /// Display session: `wayland` (native), `x11` (X11 or XWayland) or
+    /// `none`.
+    pub session: String,
+    /// Monitors the platform enumeration found.
+    pub monitors: usize,
+    /// Interface language from `ui_settings.toml`, or `auto` when it
+    /// follows the system.
+    pub locale: String,
+}
+
+impl HostSummary {
+    /// Probes the live host: cheap environment facts plus the saved
+    /// language preference.
+    pub(crate) fn probe(root: &std::path::Path) -> Self {
+        let session = if reims_platform::guest_window_session_is_wayland_live() {
+            "wayland"
+        } else if std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()) {
+            "x11"
+        } else {
+            "none"
+        };
+        Self {
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            session: session.to_owned(),
+            monitors: reims_platform::enumerate_monitors().len(),
+            locale: crate::ui::load_ui_prefs(root)
+                .language
+                .map_or_else(|| String::from("auto"), |locale| locale.tag().to_owned()),
+        }
+    }
+}
+
+impl Default for HostSummary {
+    /// The unknown host, for tests that only exercise text assembly.
+    fn default() -> Self {
+        Self {
+            os: String::from("unknown"),
+            arch: String::from("unknown"),
+            session: String::from("none"),
+            monitors: 0,
+            locale: String::from("auto"),
+        }
+    }
+}
+
 /// Raw inputs for [`crate::diagnostics::build_bundle`].
 pub(crate) struct DiagnosticsInput {
     /// Generation time as Unix seconds, recorded in `summary.txt`.
     pub generated_at_unix: i64,
     /// Application version string, recorded in `summary.txt`.
     pub app_version: String,
+    /// Host facts recorded in `summary.txt`.
+    pub host: HostSummary,
     /// Already serialized configuration value to redact and place in
     /// `vm.json`. `None` omits that entry.
     pub config_json: Option<Value>,
@@ -166,8 +224,13 @@ pub(super) fn build_summary(
         doctor_text
     };
     let body = format!(
-        "app_version: {}\ngenerated_at_unix: {}\nentries: {}\nbundle_bytes: {}\nfindings:\n{}\ndoctor:\n{}\n",
+        "app_version: {}\nhost_os: {}\nhost_arch: {}\nsession: {}\nmonitors: {}\nlocale: {}\ngenerated_at_unix: {}\nentries: {}\nbundle_bytes: {}\nfindings:\n{}\ndoctor:\n{}\n",
         input.app_version,
+        input.host.os,
+        input.host.arch,
+        input.host.session,
+        input.host.monitors,
+        input.host.locale,
         input.generated_at_unix,
         entry_count,
         bundle_bytes,
@@ -234,6 +297,7 @@ pub(crate) fn write_export_detailed(
     let input = DiagnosticsInput {
         generated_at_unix,
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        host: HostSummary::probe(root),
         config_json,
         doctor_findings,
         logs,

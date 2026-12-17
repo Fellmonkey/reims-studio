@@ -36,6 +36,13 @@ pub(crate) fn xkbcommon_x11_present() -> bool {
 use vulkan::{direct_vulkan_probe, vulkan_probe};
 use windows::{WinFacts, windows_facts};
 
+/// Whether an optional environment value counts as set: present and
+/// non-empty. An exported-but-empty `DISPLAY=` is not a session, the same
+/// reading as the platform session predicate.
+fn env_value_set(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| !value.is_empty())
+}
+
 /// Upstream's USB passthrough udev rule; `host_setup` writes it verbatim.
 pub(crate) const UDEV_RULE: &str = "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{bDeviceClass}!=\"09\", GROUP=\"kvm\", MODE=\"0664\", TAG+=\"uaccess\"";
 /// Where upstream's USB passthrough rule lives.
@@ -459,7 +466,11 @@ pub fn collect(root: &Path) -> Facts {
             .ok()
             .and_then(|meta| group_name(&meta)),
         desktop_session: if linux {
-            std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
+            // Any graphical session variable counts, not the native-Wayland
+            // predicate: an X11 or XWayland desktop is a session too. Empty
+            // values count as unset, like every session check.
+            env_value_set(std::env::var_os("WAYLAND_DISPLAY").as_deref())
+                || env_value_set(std::env::var_os("DISPLAY").as_deref())
         } else {
             win.as_ref().is_none_or(|f| f.desktop_session)
         },
@@ -621,6 +632,24 @@ mod tests {
         assert_eq!(primary_monitor_resolution(&zero), None);
         let zero_height = vec![monitor("eDP-1", 1920, 0, true)];
         assert_eq!(primary_monitor_resolution(&zero_height), None);
+    }
+
+    /// Empty-string display variables are not a session: the desktop fact
+    /// only counts present-and-non-empty values.
+    #[test]
+    fn env_value_set_treats_empty_as_unset() {
+        use super::env_value_set;
+        use std::ffi::OsStr;
+
+        let table = [
+            (None, false),
+            (Some(""), false),
+            (Some(":0"), true),
+            (Some("wayland-0"), true),
+        ];
+        for (value, expected) in table {
+            assert_eq!(env_value_set(value.map(OsStr::new)), expected, "{value:?}");
+        }
     }
 
     #[test]

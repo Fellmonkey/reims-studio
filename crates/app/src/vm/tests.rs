@@ -1104,3 +1104,12 @@ fn xml_escape_escapes_ampersand_first() {
     assert_eq!(xml_escape("&lt;"), "&amp;lt;");
     assert_eq!(xml_escape("plain"), "plain");
 }
+
+/// The arm64 capability is one predicate: the Create button, its
+/// handler and the ambrosia firmware check all read this, and it follows
+/// the Linux-only `reims-ctl` create-arm path (not the launcher's own
+/// CPU architecture).
+#[test]
+fn arm64_vm_support_follows_the_linux_create_path() {
+    assert_eq!(super::arm64_vm_supported(), cfg!(target_os = "linux"));
+}

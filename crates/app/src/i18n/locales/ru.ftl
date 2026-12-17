@@ -669,7 +669,7 @@ net-bridge-linux-missing = На Linux не хватает предусловий
 net-wireless-unsupported = Wi-Fi uplink пока не поддерживается
 net-forwards-nat-only = Перенаправление портов работает только в режиме NAT, поэтому в этом режиме оно отключено.
 net-bridge-stats = Трафик моста: отправлено { $sent } · получено { $received } · отброшено { $dropped }
-net-tap-stats = Трафик TAP: отправлено { $sent } байт · получено { $received } байт
+net-tap-stats = Трафик TAP: отправлено { $sent } байт · получено { $received } байт · отброшено { $dropped }
 act-vm-network-saved = Режим сети сохранён — применится на следующем старте.
 act-vm-network-saved-log = Режим сети сохранён в vm.toml.
 act-vm-network-not-saved = Не удалось сохранить режим сети: { $error }
@@ -1031,6 +1031,7 @@ act-clipboard-files-applied-log =
         *[other] { $count } файла в { $path }
     })
 act-clipboard-files-staged = Файлы гостя сохранены в { $path }
+act-clipboard-files-not-applied = Не удалось поместить файлы гостя в буфер обмена хоста; повтор будет выполнен (сохранены в { $path })
 act-clipboard-image-applied-log = Изображение из буфера обмена гостя помещено в буфер обмена хоста
 act-clipboard-image-not-applied = Не удалось поместить изображение гостя в буфер обмена хоста
 act-clipboard-image-staged = Изображение гостя сохранено в { $path } (помещение изображений в буфер обмена хоста здесь недоступно)

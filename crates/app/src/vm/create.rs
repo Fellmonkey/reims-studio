@@ -73,6 +73,11 @@ pub(crate) fn engine_supports_host_drop(root: &Path, engine_id: &str) -> bool {
 }
 
 /// Hardware fingerprint of the current VM for suspend sealing and validation.
+///
+/// Derived from the VM contract (`vm.toml`), the same source the CLI reads,
+/// so the GUI and `--cli vm suspend/resume` seal and validate the same
+/// identity. The in-memory config is the fallback when the disk read fails,
+/// and the editable form only when no contract exists at all.
 pub(crate) fn suspend_expectation(studio: &Studio) -> suspend::SuspendExpectation {
     let (engine_id, qemu_revision) = studio
         .installed_engine_id
@@ -86,21 +91,22 @@ pub(crate) fn suspend_expectation(studio: &Studio) -> suspend::SuspendExpectatio
             (id.to_owned(), revision)
         })
         .unwrap_or_default();
-    suspend::SuspendExpectation {
-        vm_name: studio.vm_name.clone(),
-        ram_mib: studio.form.ram.trim().parse().unwrap_or(0),
-        vcpus: studio.form.vcpus.trim().parse().unwrap_or(0),
-        resolution: studio.form.resolution.clone(),
-        graphics: studio.vm_config.as_ref().map_or_else(
-            || String::from("unknown"),
-            |config| format!("{:?}", config.graphics),
-        ),
-        disk_bus: studio.vm_config.as_ref().map_or_else(
-            || String::from("unknown"),
-            |config| format!("{:?}", config.disk_bus),
-        ),
-        engine_id,
-        qemu_revision,
+    let config = read_vm_config(&studio.portable_root, &studio.vm_name)
+        .ok()
+        .or_else(|| studio.vm_config.clone())
+        .or_else(|| crate::vm::form::vm_config(studio).ok());
+    match config {
+        Some(config) => suspend::SuspendExpectation::from_config(&config, engine_id, qemu_revision),
+        None => suspend::SuspendExpectation {
+            vm_name: studio.vm_name.clone(),
+            ram_mib: studio.form.ram.trim().parse().unwrap_or(0),
+            vcpus: studio.form.vcpus.trim().parse().unwrap_or(0),
+            resolution: suspend::resolution_label(&studio.form.resolution),
+            graphics: crate::vm::graphics_name(studio.form.graphics).to_owned(),
+            disk_bus: crate::vm::disk_bus_name(studio.form.disk_bus).to_owned(),
+            engine_id,
+            qemu_revision,
+        },
     }
 }
 

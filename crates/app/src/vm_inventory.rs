@@ -359,8 +359,9 @@ fn image_file(vm_dir: &Path, name: &str) -> Option<ImageFile> {
     })
 }
 
-/// Pid named by a folder's `qemu.pid`, when it parses.
-fn pidfile_pid(dir: &Path) -> Option<u32> {
+/// Pid named by a folder's `qemu.pid`, when it parses. Shared by the
+/// inventory, delete and clone paths so one pidfile spelling serves all.
+pub(crate) fn pidfile_pid(dir: &Path) -> Option<u32> {
     std::fs::read_to_string(dir.join("qemu.pid"))
         .ok()?
         .trim()

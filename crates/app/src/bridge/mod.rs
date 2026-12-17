@@ -6,11 +6,13 @@ mod ime;
 mod tasks;
 mod typing;
 
-pub(crate) use ime::{ImeNotice, disable_ime_hook, start_ime_hook, stop_ime_hook};
+pub(crate) use ime::{
+    ImeNotice, disable_ime_hook, ime_bridge_effective, start_ime_hook, stop_ime_hook,
+};
 
 pub(crate) use clipboard_sync::{
-    GuestTypedClipboard, HostTypedCapture, claim_paste, confirm_paste_done, method_for_capture,
-    new_paste_claim_token, post_clipboard,
+    ClipboardWrite, GuestTypedClipboard, HostTypedCapture, claim_paste, confirm_paste_done,
+    method_for_capture, new_paste_claim_token, post_clipboard,
 };
 pub(crate) use dns::dns_test_task;
 #[cfg(test)]

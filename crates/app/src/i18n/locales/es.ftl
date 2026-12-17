@@ -646,7 +646,7 @@ net-bridge-linux-missing = Faltan requisitos previos para el puente TAP en Linux
 net-wireless-unsupported = Enlace Wi-Fi aún no compatible
 net-forwards-nat-only = El reenvío de puertos solo funciona con la red NAT, así que está desactivado en este modo.
 net-bridge-stats = Tráfico del puente: { $sent } enviados · { $received } recibidos · { $dropped } descartados
-net-tap-stats = Tráfico TAP: { $sent } bytes enviados · { $received } bytes recibidos
+net-tap-stats = Tráfico TAP: { $sent } bytes enviados · { $received } bytes recibidos · { $dropped } descartados
 act-vm-network-saved = Modo de red guardado: se aplica en el próximo inicio.
 act-vm-network-saved-log = Modo de red guardado en vm.toml.
 act-vm-network-not-saved = No se pudo guardar el modo de red: { $error }
@@ -1000,6 +1000,7 @@ act-clipboard-files-applied-log =
         *[other] { $count } archivos en { $path }
     })
 act-clipboard-files-staged = Archivos del invitado guardados en { $path }
+act-clipboard-files-not-applied = No se pudieron copiar los archivos del invitado al portapapeles del equipo anfitrión; se reintentará (guardados en { $path })
 act-clipboard-image-applied-log = La imagen del portapapeles del invitado se copió en el portapapeles del equipo anfitrión
 act-clipboard-image-not-applied = No se pudo copiar la imagen del invitado al portapapeles del equipo anfitrión
 act-clipboard-image-staged = Imagen del invitado guardada en { $path } (pegar imágenes en el portapapeles del equipo no está disponible aquí)

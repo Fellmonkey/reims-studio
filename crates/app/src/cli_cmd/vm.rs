@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use reims_core::prelude::{EngineManifest, load_toml};
+use reims_core::prelude::{EngineManifest, load_json};
 use reims_engine_mgr::{engine_dir, vm_dir};
 use serde_json::{Value, json};
 
@@ -11,11 +11,7 @@ use super::{CmdOutcome, Flags, resolve_engine, settings, target_vm, vm_config_fo
 /// Pid from `name`'s pidfile plus process-creation uptime, when QEMU lives.
 fn live_pid(root: &Path, name: &str) -> Option<(u32, Option<u64>)> {
     let dir = crate::actions::ctl::ctl_vm_dir(root, name);
-    let pid: u32 = std::fs::read_to_string(dir.join("qemu.pid"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
+    let pid = crate::vm_inventory::pidfile_pid(&dir)?;
     if !reims_platform::qemu_process_is_alive(pid) {
         return None;
     }
@@ -459,26 +455,31 @@ pub(super) fn vm_clone_outcome(root: &Path, args: &[String], flags: &Flags) -> C
 }
 
 /// The sealed-pair expectation for suspend/resume, from the stored config
-/// of `name`. The engine resolves through [`engine_for_vm`]: the default
-/// VM keeps the historic settings-channel resolution, any other VM uses
-/// the installed bundle its own `engine.id` recorded.
-fn expectation(root: &Path, name: &str) -> Result<crate::suspend::SuspendExpectation, String> {
+/// of `name`. The engine is the one the caller already resolved for the VM
+/// ([`engine_for_vm`]): the default VM keeps the historic settings-channel
+/// resolution, any other VM uses the installed bundle its own `engine.id`
+/// recorded.
+fn expectation(
+    root: &Path,
+    name: &str,
+    engine_id: &str,
+) -> Result<crate::suspend::SuspendExpectation, String> {
     let config = vm_config_for(root, name)?;
-    let engine_id = engine_for_vm(root, name).unwrap_or_default();
+    // The manifest is the JSON contract (`EngineManifest`); reading it as
+    // TOML always failed and left the revision empty, which silently
+    // disabled the QEMU-build guard in `validate_suspend`. A missing or
+    // unparsable manifest still reads as "unknown revision" (empty), the
+    // same tolerance as the GUI path: the guard only compares when both
+    // sides are known.
     let qemu_revision =
-        load_toml::<EngineManifest>(&engine_dir(root, &engine_id).join("manifest.json"))
+        load_json::<EngineManifest>(&engine_dir(root, engine_id).join("manifest.json"))
             .map(|manifest| manifest.qemu_revision)
             .unwrap_or_default();
-    Ok(crate::suspend::SuspendExpectation {
-        vm_name: config.name.clone(),
-        ram_mib: config.ram_mib,
-        vcpus: config.vcpus,
-        resolution: format!("{}x{}", config.resolution.width, config.resolution.height),
-        graphics: format!("{:?}", config.graphics),
-        disk_bus: format!("{:?}", config.disk_bus),
-        engine_id,
+    Ok(crate::suspend::SuspendExpectation::from_config(
+        &config,
+        engine_id.to_owned(),
         qemu_revision,
-    })
+    ))
 }
 
 pub(super) fn vm_suspend_outcome(root: &Path, name: &str) -> CmdOutcome {
@@ -492,7 +493,7 @@ pub(super) fn vm_suspend_outcome(root: &Path, name: &str) -> CmdOutcome {
              suspend is unavailable (see runtime list)",
         );
     }
-    let expected = match expectation(root, name) {
+    let expected = match expectation(root, name, &engine_id) {
         Ok(expected) => expected,
         Err(error) => return CmdOutcome::fail(error),
     };
@@ -517,7 +518,7 @@ pub(super) fn vm_resume_outcome(root: &Path, name: &str) -> CmdOutcome {
         Ok(engine_id) => engine_id,
         Err(error) => return CmdOutcome::fail(error),
     };
-    let expected = match expectation(root, name) {
+    let expected = match expectation(root, name, &engine_id) {
         Ok(expected) => expected,
         Err(error) => return CmdOutcome::fail(error),
     };
@@ -1034,5 +1035,81 @@ mod set_tests {
             "{}",
             outcome.human
         );
+    }
+
+    /// A complete `EngineManifest` JSON document carrying `qemu_revision`.
+    fn manifest_json(qemu_revision: &str) -> String {
+        serde_json::json!({
+            "schema_version": 1,
+            "abi_version": 1,
+            "engine_id": "linux64-master-fake",
+            "os": "linux",
+            "channel": "master",
+            "source_revision": "source-rev",
+            "qemu_revision": qemu_revision,
+            "rom_filename": "reims.rom",
+            "ovmf_code_size": 1,
+            "supported_macos_range": "13-15",
+            "files": {},
+            "guest_kexts": [],
+        })
+        .to_string()
+    }
+
+    /// One VM folder plus one engine bundle on a temp root.
+    fn write_suspend_fixture(root: &Path) -> std::path::PathBuf {
+        let config = reims_core::prelude::VmConfig::new("test-vm");
+        let vm_dir = root.join("vms").join("test-vm");
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        std::fs::write(
+            vm_dir.join("vm.toml"),
+            toml::to_string(&config).expect("serialize"),
+        )
+        .expect("vm.toml");
+        let engine = root.join("engines").join("linux64-master-fake");
+        std::fs::create_dir_all(&engine).expect("engine dir");
+        engine.join("manifest.json")
+    }
+
+    /// The suspend identity must come from the JSON manifest, not a TOML
+    /// read of it: the old loader always failed and left the revision
+    /// empty, silently disabling the QEMU-build guard.
+    #[test]
+    fn suspend_expectation_reads_the_json_manifest_qemu_revision() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let manifest = write_suspend_fixture(root);
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        std::fs::write(&manifest, manifest_json(revision)).expect("manifest");
+
+        let expected = super::expectation(root, "test-vm", "linux64-master-fake")
+            .expect("expectation from a valid manifest");
+        assert_eq!(expected.qemu_revision, revision);
+        // The rest of the identity is the contract's canonical spelling,
+        // shared with the GUI producer (`SuspendExpectation::from_config`).
+        assert_eq!(expected.resolution, "1920x1080");
+        assert_eq!(expected.graphics, "reims");
+        assert_eq!(expected.disk_bus, "nvme");
+        assert_eq!(expected.vm_name, "test-vm");
+        // The GUI producer derives the same identity from the same
+        // contract: one config, one sealed expectation, whichever entry
+        // point reads it.
+        let config: reims_core::prelude::VmConfig =
+            reims_core::contracts::load_toml(&root.join("vms").join("test-vm").join("vm.toml"))
+                .expect("vm config");
+        let gui = crate::suspend::SuspendExpectation::from_config(
+            &config,
+            String::from("linux64-master-fake"),
+            revision.to_owned(),
+        );
+        assert_eq!(expected, gui, "GUI and CLI identity must be equal");
+
+        // An unreadable manifest is an unknown QEMU build, never a panic
+        // or a made-up revision: the sealed-record check then skips the
+        // comparison, exactly like the GUI path.
+        std::fs::write(&manifest, "not a manifest").expect("garbage manifest");
+        let unknown = super::expectation(root, "test-vm", "linux64-master-fake")
+            .expect("expectation with an unreadable manifest");
+        assert_eq!(unknown.qemu_revision, "");
     }
 }

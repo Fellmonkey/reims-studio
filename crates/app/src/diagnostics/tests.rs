@@ -246,6 +246,7 @@ fn regression_local_112() {
     let input = DiagnosticsInput {
         generated_at_unix: 1_700_000_000,
         app_version: "9.9.9-test".to_owned(),
+        host: HostSummary::default(),
         config_json: None,
         doctor_findings: Vec::new(),
         logs: vec![(
@@ -496,6 +497,7 @@ fn build_bundle_contains_expected_entries_without_secrets_or_roots() {
     let input = DiagnosticsInput {
         generated_at_unix: 1_700_000_000,
         app_version: "9.9.9-test".to_owned(),
+        host: HostSummary::default(),
         config_json: Some(serde_json::json!({
             "api_token": "TOPSECRETVALUE",
             "nested": {
@@ -613,6 +615,7 @@ fn build_bundle_detailed_entries_match_the_zip_and_stay_deterministic() {
     let input = DiagnosticsInput {
         generated_at_unix: 1_700_000_000,
         app_version: "9.9.9-test".to_owned(),
+        host: HostSummary::default(),
         config_json: Some(serde_json::json!({ "keep": "yes" })),
         doctor_findings: vec![String::from("[ok] host: fine")],
         logs: vec![(
@@ -741,6 +744,7 @@ fn build_bundle_without_config_uses_findings_fallback() {
     let input = DiagnosticsInput {
         generated_at_unix: 42,
         app_version: "1.0.0".to_owned(),
+        host: HostSummary::default(),
         config_json: None,
         doctor_findings: Vec::new(),
         logs: Vec::new(),
@@ -836,4 +840,37 @@ fn tail_chunk_reads_from_offset_capped_and_reports_size() {
     let missing = tail_chunk(&directory.path().join("nope.log"), 5, 3);
     assert_eq!(missing.file_size, 0);
     assert!(missing.bytes.is_empty());
+}
+
+/// The summary carries the host facts triage needs: OS, architecture,
+/// session, monitor count and locale, one line each.
+#[test]
+fn summary_records_the_host_facts() {
+    let input = DiagnosticsInput {
+        generated_at_unix: 1,
+        app_version: "9.9.9-test".to_owned(),
+        host: HostSummary {
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            session: "wayland".to_owned(),
+            monitors: 2,
+            locale: "ru".to_owned(),
+        },
+        config_json: None,
+        doctor_findings: Vec::new(),
+        logs: Vec::new(),
+        roots: Vec::new(),
+    };
+
+    let entry = build_summary(&input, 3, 100, "none");
+    let text = String::from_utf8_lossy(&entry.body);
+    for expected in [
+        "host_os: linux",
+        "host_arch: x86_64",
+        "session: wayland",
+        "monitors: 2",
+        "locale: ru",
+    ] {
+        assert!(text.contains(expected), "{expected} missing from: {text}");
+    }
 }

@@ -110,8 +110,13 @@ impl Request {
     }
 
     /// Serializes the request as one JSON line (without the newline).
-    pub(crate) fn encode(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+    ///
+    /// # Errors
+    ///
+    /// Returns the serializer error. An empty frame would desync the pipe
+    /// protocol, so callers must not send a fallback in its place.
+    pub(crate) fn encode(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|error| format!("cannot encode request: {error}"))
     }
 
     /// Parses one request line; versions outside the accepted range
@@ -129,8 +134,27 @@ impl Request {
 
 impl Response {
     /// Serializes the reply as one JSON line (without the newline).
-    pub(crate) fn encode(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+    ///
+    /// # Errors
+    ///
+    /// Returns the serializer error; an empty frame would desync the pipe
+    /// protocol, so callers on the serving side use
+    /// [`encode_or_error_frame`](Self::encode_or_error_frame).
+    pub(crate) fn encode(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|error| format!("cannot encode response: {error}"))
+    }
+
+    /// Serializes the reply, falling back to a minimal valid error frame
+    /// when serialization fails. The fields are scalars, so a failure is
+    /// theoretical, but an empty frame would desync the client: the
+    /// fallback stays a well-formed response with the same version and id.
+    pub(crate) fn encode_or_error_frame(&self) -> String {
+        self.encode().unwrap_or_else(|_| {
+            format!(
+                "{{\"v\":{},\"id\":{},\"ok\":false,\"error\":\"reply could not be encoded\"}}",
+                self.v, self.id
+            )
+        })
     }
 
     /// Parses one reply line.
@@ -372,7 +396,9 @@ fn exchange(
     stream: &mut (impl std::io::Read + Write),
     request: &Request,
 ) -> Result<Response, String> {
-    let mut outgoing = request.encode();
+    let mut outgoing = request
+        .encode()
+        .map_err(|error| format!("cannot send the request: {error}"))?;
     outgoing.push('\n');
     stream
         .write_all(outgoing.as_bytes())
@@ -712,7 +738,7 @@ mod tests {
     #[test]
     fn request_response_round_trip_and_version_gate() {
         let request = Request::new(&["vm", "status"], vec![String::from("--json")], true, false);
-        let encoded = request.encode();
+        let encoded = request.encode().expect("request encodes");
         let decoded = Request::decode(&encoded).expect("decode request");
         assert_eq!(decoded, request);
 
@@ -723,12 +749,30 @@ mod tests {
             data: Some(serde_json::json!({ "launched": false })),
             error: None,
         };
-        let decoded = Response::decode(&response.encode()).expect("decode response");
+        let decoded = Response::decode(&response.encode().expect("response encodes"))
+            .expect("decode response");
         assert_eq!(decoded, response);
 
         let mut future = request.clone();
         future.v = PROTOCOL_VERSION + 1;
-        assert!(Request::decode(&future.encode()).is_err());
+        assert!(Request::decode(&future.encode().expect("request encodes")).is_err());
+    }
+
+    /// The serving side never sends an empty frame: a response encodes to
+    /// a decodable line, and the error-frame fallback stays a valid
+    /// response carrying the same version and id.
+    #[test]
+    fn response_encoding_falls_back_to_a_valid_error_frame() {
+        let response = Response {
+            v: PROTOCOL_VERSION,
+            id: 9,
+            ok: false,
+            data: None,
+            error: Some(String::from("boom")),
+        };
+        let decoded = Response::decode(&response.encode_or_error_frame()).expect("reply decodes");
+        assert_eq!(decoded.id, 9);
+        assert_eq!(decoded.error.as_deref(), Some("boom"));
     }
 
     /// A request written by an older client (no `force`/`keep_files`
@@ -754,13 +798,17 @@ mod tests {
         assert_eq!(request.v, 2);
         assert_eq!(request.vm, None);
         assert!(
-            !request.encode().contains("\"vm\":"),
+            !request
+                .encode()
+                .expect("request encodes")
+                .contains("\"vm\":"),
             "an absent vm is skipped on the wire: {}",
-            request.encode()
+            request.encode().expect("request encodes")
         );
 
         request.vm = Some(String::from("other-vm"));
-        let decoded = Request::decode(&request.encode()).expect("v2 request decodes");
+        let decoded = Request::decode(&request.encode().expect("request encodes"))
+            .expect("v2 request decodes");
         assert_eq!(decoded, request);
         assert_eq!(decoded.vm.as_deref(), Some("other-vm"));
 
@@ -774,7 +822,7 @@ mod tests {
         );
         let mut future = request.clone();
         future.v = PROTOCOL_VERSION + 1;
-        assert!(Request::decode(&future.encode()).is_err());
+        assert!(Request::decode(&future.encode().expect("request encodes")).is_err());
     }
 
     /// The fallback rule: in-process execution only when no instance was

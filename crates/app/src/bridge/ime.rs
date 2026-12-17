@@ -59,6 +59,14 @@ pub(crate) fn is_control_only(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| matches!(c, '\n' | '\t' | '\r'))
 }
 
+/// Whether the IME bridge is effectively enabled: a stored `true` carried
+/// over from a Windows folder means nothing where the hook cannot run
+/// (the platform capability const), so it reads as off there while the
+/// stored `vm.toml` value survives for the move back.
+pub(crate) fn ime_bridge_effective(stored: bool, supported: bool) -> bool {
+    stored && supported
+}
+
 /// Installs the platform IME hook (when the setting is on and this
 /// is Windows) and spawns the dispatcher feeding on its phrases.
 ///
@@ -333,5 +341,24 @@ mod tests {
         assert!(!is_control_only("a\n"));
         assert!(!is_control_only("\nabc"));
         assert!(!is_control_only(" "));
+    }
+
+    /// A portable `vm.toml` moved from Windows may carry
+    /// `ime_bridge = true`; the effective state is off where the hook
+    /// cannot run.
+    #[test]
+    fn ime_bridge_effective_requires_platform_support() {
+        for (stored, supported, expected) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            assert_eq!(
+                super::ime_bridge_effective(stored, supported),
+                expected,
+                "stored={stored} supported={supported}"
+            );
+        }
     }
 }

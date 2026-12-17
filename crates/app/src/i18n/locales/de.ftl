@@ -650,7 +650,7 @@ net-bridge-linux-missing = Unter Linux fehlen Voraussetzungen für die TAP-Bridg
 net-wireless-unsupported = WLAN-Uplink noch nicht unterstützt
 net-forwards-nat-only = Portweiterleitungen funktionieren nur mit NAT-Netzwerk und sind in diesem Modus aus.
 net-bridge-stats = Bridge-Verkehr: { $sent } gesendet · { $received } empfangen · { $dropped } verworfen
-net-tap-stats = TAP-Verkehr: { $sent } Bytes gesendet · { $received } Bytes empfangen
+net-tap-stats = TAP-Verkehr: { $sent } Bytes gesendet · { $received } Bytes empfangen · { $dropped } verworfen
 act-vm-network-saved = Netzwerkmodus gespeichert — er gilt ab dem nächsten Start.
 act-vm-network-saved-log = Netzwerkmodus in vm.toml gespeichert.
 act-vm-network-not-saved = Netzwerkmodus konnte nicht gespeichert werden: { $error }
@@ -1004,6 +1004,7 @@ act-clipboard-files-applied-log =
         *[other] { $count } Dateien in { $path }
     })
 act-clipboard-files-staged = Dateien des Gasts gespeichert unter { $path }
+act-clipboard-files-not-applied = Die Dateien des Gasts konnten nicht in die Zwischenablage des Wirtssystems übernommen werden; es wird erneut versucht (gespeichert unter { $path })
 act-clipboard-image-applied-log = Das Bild aus der Zwischenablage des Gasts wurde in die Zwischenablage des Wirtsystems übernommen
 act-clipboard-image-not-applied = Das Bild des Gasts konnte nicht in die Zwischenablage des Wirtsystems übernommen werden
 act-clipboard-image-staged = Gastbild gespeichert unter { $path } (Bilder können hier nicht in die Zwischenablage des Wirtsystems übernommen werden)

@@ -259,6 +259,58 @@ fn short_id(id: &str) -> String {
     id.chars().take(12).collect()
 }
 
+/// Canonical comparison key for a persisted graphics label. Older builds
+/// sealed `Debug` output (`"SvgaSafe"`); the current producer stores the
+/// serde spelling (`"svga_safe"`). Both map to one key, so a variant rename
+/// never makes an existing snapshot unresumable.
+fn graphics_key(label: &str) -> &str {
+    match label {
+        "Reims" | "reims" => "reims",
+        "SvgaSafe" | "svga_safe" => "svga_safe",
+        "Lavapipe" | "lavapipe" => "lavapipe",
+        other => other,
+    }
+}
+
+/// Canonical comparison key for a persisted disk-controller label, the
+/// [`graphics_key`] migration for `"Nvme"`/`"SataLegacy"` records.
+fn disk_bus_key(label: &str) -> &str {
+    match label {
+        "Nvme" | "nvme" => "nvme",
+        "SataLegacy" | "sata_legacy" | "ahci" => "sata_legacy",
+        other => other,
+    }
+}
+
+/// Parsed `WxH` of a persisted resolution label, either case and with
+/// surrounding spaces. The GUI historically sealed the raw form text while
+/// the CLI sealed the canonical contract value, so validation compares
+/// parsed values when both sides parse.
+fn resolution_key(label: &str) -> Option<(u32, u32)> {
+    let (width, height) = label.trim().split_once(['x', 'X'])?;
+    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+}
+
+/// Whether two persisted resolution labels name the same mode: parsed
+/// `WxH` equality when both parse, plain text equality otherwise (an
+/// unknown label only matches itself).
+fn same_resolution(left: &str, right: &str) -> bool {
+    match (resolution_key(left), resolution_key(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// Canonical `WxH` label of free-form resolution text: the producer-side
+/// twin of [`resolution_key`], for the form fallback where no validated
+/// contract exists. Unparsable text is kept trimmed, never invented.
+pub(crate) fn resolution_label(text: &str) -> String {
+    resolution_key(text).map_or_else(
+        || text.trim().to_owned(),
+        |(width, height)| format!("{width}x{height}"),
+    )
+}
+
 /// Validates a sealed snapshot against the current hardware fingerprint.
 ///
 /// Returns the state file to load and the media it was sealed with.
@@ -296,19 +348,19 @@ pub(crate) fn validate_suspend(
     if info.vcpus != expected.vcpus {
         diffs.push(format!("vCPUs ({} -> {})", info.vcpus, expected.vcpus));
     }
-    if info.resolution != expected.resolution {
+    if !same_resolution(&info.resolution, &expected.resolution) {
         diffs.push(format!(
             "resolution ({} -> {})",
             info.resolution, expected.resolution
         ));
     }
-    if info.graphics != expected.graphics {
+    if graphics_key(&info.graphics) != graphics_key(&expected.graphics) {
         diffs.push(format!(
             "graphics ({} -> {})",
             info.graphics, expected.graphics
         ));
     }
-    if info.disk_bus != expected.disk_bus {
+    if disk_bus_key(&info.disk_bus) != disk_bus_key(&expected.disk_bus) {
         diffs.push(format!(
             "disk controller ({} -> {})",
             info.disk_bus, expected.disk_bus

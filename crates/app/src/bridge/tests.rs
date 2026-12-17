@@ -949,11 +949,7 @@ fn guest_typed_clipboard_downloads_spaced_names_percent_encoded() {
     drop(finish);
     server.join().expect("fake bridge thread");
     match outcome {
-        super::GuestTypedClipboard::Files {
-            id,
-            dir,
-            applied: _,
-        } => {
+        super::GuestTypedClipboard::Files { id, dir, write: _ } => {
             assert_eq!(id, 7);
             assert_eq!(dir, root.join("clipboard-guest").join("7"));
             let delivered = std::fs::read(dir.join("my notes.txt")).expect("delivered file");
@@ -1067,11 +1063,7 @@ fn guest_typed_clipboard_stages_images_before_applying() {
     drop(finish);
     server.join().expect("fake bridge thread");
     match outcome {
-        super::GuestTypedClipboard::Image {
-            id,
-            dir,
-            applied: _,
-        } => {
+        super::GuestTypedClipboard::Image { id, dir, write: _ } => {
             assert_eq!(id, 9);
             assert_eq!(dir, root.join("clipboard-guest").join("9"));
             let staged = std::fs::read(dir.join("image.png")).expect("staged image");

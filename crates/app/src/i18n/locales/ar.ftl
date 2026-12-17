@@ -718,7 +718,7 @@ net-bridge-linux-missing = تنقص متطلبات جسر TAP على Linux: { $m
 net-wireless-unsupported = رابط Wi-Fi الصاعد غير مدعوم بعد
 net-forwards-nat-only = إعادة توجيه المنافذ تعمل فقط مع شبكة NAT، لذا هي معطّلة في هذا الوضع.
 net-bridge-stats = حركة الجسر: أُرسل { $sent } · استُلم { $received } · أُسقط { $dropped }
-net-tap-stats = حركة TAP: تم إرسال { $sent } بايت · تم استلام { $received } بايت
+net-tap-stats = حركة TAP: تم إرسال { $sent } بايت · تم استلام { $received } بايت · تم إسقاط { $dropped }
 act-vm-network-saved = حُفظ وضع الشبكة — سيُطبَّق عند التشغيل التالي.
 act-vm-network-saved-log = حُفظ وضع الشبكة في vm.toml.
 act-vm-network-not-saved = تعذّر حفظ وضع الشبكة: { $error }
@@ -1088,6 +1088,7 @@ act-clipboard-files-applied-log =
         *[other] { $count } ملف في { $path }
     })
 act-clipboard-files-staged = تم حفظ ملفات الضيف في { $path }
+act-clipboard-files-not-applied = تعذّر نسخ ملفات الضيف إلى حافظة المضيف؛ ستُعاد المحاولة (محفوظة في { $path })
 act-clipboard-image-applied-log = نُسخت صورة حافظة الضيف إلى حافظة المضيف
 act-clipboard-image-not-applied = تعذّر نسخ صورة الضيف إلى حافظة المضيف
 act-clipboard-image-staged = تم حفظ صورة الضيف في { $path } (نسخ الصور إلى حافظة المضيف غير متاح هنا)

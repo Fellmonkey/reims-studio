@@ -433,6 +433,11 @@ fn create_without_an_engine_fails_before_creating_a_folder() {
         !root.join("vms").join("new-vm").exists(),
         "no folder before engine preflight"
     );
+    assert!(
+        outcome.human.contains("engine catalog"),
+        "the refusal names the unreadable catalog instead of a phantom empty one: {}",
+        outcome.human
+    );
 }
 
 #[test]

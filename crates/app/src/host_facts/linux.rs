@@ -250,17 +250,26 @@ fn parse_xdpyinfo_depth(output: &str) -> Option<u32> {
     None
 }
 
-/// Parses the `current W x H` marker from `xrandr --query` output.
+/// Parses the `current W x H` marker from `xrandr --query` output: lines
+/// without the marker and unparsable `current` lines are skipped, so a
+/// leading banner or a garbage line cannot hide a later valid marker.
 fn parse_xrandr_current(output: &str) -> Option<(u32, u32)> {
     for line in output.lines() {
-        let rest = line.split("current").nth(1)?;
+        let Some(rest) = line.split("current").nth(1) else {
+            continue;
+        };
         let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() >= 3 {
-            let width = parts[0].parse::<u32>().ok()?;
-            let height = parts[2].trim_end_matches(',').parse::<u32>().ok()?;
-            if width > 0 && height > 0 {
-                return Some((width, height));
-            }
+        if parts.len() < 3 {
+            continue;
+        }
+        let (Ok(width), Ok(height)) = (
+            parts[0].parse::<u32>(),
+            parts[2].trim_end_matches(',').parse::<u32>(),
+        ) else {
+            continue;
+        };
+        if width > 0 && height > 0 {
+            return Some((width, height));
         }
     }
     None
@@ -309,6 +318,17 @@ mod tests {
         assert_eq!(parse_xrandr_current("no current line here"), None);
         assert_eq!(parse_xrandr_current("current garbage x y"), None);
         assert_eq!(parse_xrandr_current(""), None);
+
+        // A banner or garbage line before the valid marker must not abort
+        // the scan: xrandr output starts with non-marker lines by design.
+        let after_banner = "\
+            Monitors: 2\n\
+            Screen 0: minimum 320 x 200, current 2560 x 1440, maximum 7680 x 4320\n";
+        assert_eq!(parse_xrandr_current(after_banner), Some((2560, 1440)));
+        let after_garbage = "\
+            current not-a-number x nope\n\
+            Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 7680 x 4320\n";
+        assert_eq!(parse_xrandr_current(after_garbage), Some((1920, 1080)));
     }
 
     #[test]

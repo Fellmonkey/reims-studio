@@ -152,7 +152,7 @@ fn delete_vm_sync_inner(
 
     // Running guard, before any mutation: deleting the folders of a live
     // QEMU would strand the process without its configuration.
-    if let Some(pid) = pidfile_pid(&ctl_dir)
+    if let Some(pid) = crate::vm_inventory::pidfile_pid(&ctl_dir)
         && qemu_is_alive(pid)
     {
         return Err(VmDeleteError::Running);
@@ -224,15 +224,6 @@ fn delete_vm_sync_inner(
         provision_wiped,
         provision_wipe_pending,
     })
-}
-
-/// The pid named by `dir/qemu.pid`, when the pidfile parses.
-fn pidfile_pid(dir: &Path) -> Option<u32> {
-    std::fs::read_to_string(dir.join("qemu.pid"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
 }
 
 /// Removes a directory tree, retrying briefly against transient Windows

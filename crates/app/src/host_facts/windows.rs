@@ -71,7 +71,7 @@ fn windows_facts_slow_script() -> String {
          $fw=$cpu.VirtualizationFirmwareEnabled; \
          $vm=$cpu.VMMonitorModeExtensions; \
          $lc=$cpu.NumberOfLogicalProcessors; \
-         $cc=$cpu.NumberOfOfCores; \
+         $cc=$cpu.NumberOfCores; \
          $of=Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform' OR Name='Microsoft-Hyper-V-Hypervisor'\" -ErrorAction SilentlyContinue; \
          $s=($of | Where-Object Name -eq 'HypervisorPlatform').InstallState; \
          $hv=($of | Where-Object Name -eq 'Microsoft-Hyper-V-Hypervisor').InstallState; \
@@ -225,7 +225,11 @@ mod tests {
         assert!(slow.contains("VMMonitorModeExtensions"), "{slow}");
         assert!(fast.contains("HypervisorPresent"), "{fast}");
         assert!(slow.contains("NumberOfLogicalProcessors"), "{slow}");
-        assert!(slow.contains("NumberOfOfCores"), "{slow}");
+        assert!(slow.contains("$cc=$cpu.NumberOfCores"), "{slow}");
+        assert!(
+            !slow.contains("NumberOfOfCores"),
+            "Win32_Processor has no NumberOfOfCores property: {slow}"
+        );
         assert!(fast.contains("CurrentHorizontalResolution"), "{fast}");
         assert!(
             !fast.contains("$d=32"),
@@ -263,6 +267,19 @@ mod tests {
         assert!(facts.desktop_session);
         assert!(facts.elevated);
     }
+    /// The physical count is an enhancement over the logical one: when WMI
+    /// returns nothing for it, the logical count stays instead of zero.
+    #[test]
+    fn windows_facts_zero_physical_cores_falls_back_to_logical() {
+        let facts = parse_windows_facts(
+            "NTFS|32|1920|1080|False|Running|2|True|True",
+            "GenuineIntel|True|True|8|0|1|1",
+        )
+        .expect("fixture");
+        assert_eq!(facts.logical_cpus, 8);
+        assert_eq!(facts.physical_cpus, 8);
+    }
+
     #[test]
     fn windows_facts_rejects_a_short_line() {
         assert!(parse_windows_facts("NTFS|32", "").is_none());

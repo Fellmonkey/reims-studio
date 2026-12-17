@@ -72,18 +72,11 @@ pub(super) fn build_create_job(
 }
 
 pub(crate) fn graphics_name(graphics: GraphicsMode) -> &'static str {
-    match graphics {
-        GraphicsMode::Reims => "reims",
-        GraphicsMode::SvgaSafe => "svga_safe",
-        GraphicsMode::Lavapipe => "lavapipe",
-    }
+    crate::vm::graphics_name(graphics)
 }
 
 pub(crate) fn disk_bus_name(bus: DiskBus) -> &'static str {
-    match bus {
-        DiskBus::Nvme => "nvme",
-        DiskBus::SataLegacy => "sata_legacy",
-    }
+    crate::vm::disk_bus_name(bus)
 }
 
 fn sizing_json(sizing: &ResolvedSizing) -> Value {

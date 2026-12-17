@@ -646,7 +646,7 @@ net-bridge-linux-missing = Linux bridge prerequisites are missing: { $missing }.
 net-wireless-unsupported = Wi-Fi uplink not supported yet
 net-forwards-nat-only = Port forwards work only with NAT networking, so they are off in this mode.
 net-bridge-stats = Bridge traffic: { $sent } sent · { $received } received · { $dropped } dropped
-net-tap-stats = TAP traffic: { $sent } bytes sent · { $received } bytes received
+net-tap-stats = TAP traffic: { $sent } bytes sent · { $received } bytes received · { $dropped } dropped
 act-vm-network-saved = Network mode saved — it applies at the next start.
 act-vm-network-saved-log = Network mode saved to vm.toml.
 act-vm-network-not-saved = Could not save the network mode: { $error }
@@ -1000,6 +1000,7 @@ act-clipboard-files-applied-log =
         *[other] { $count } files in { $path }
     })
 act-clipboard-files-staged = Guest files saved to { $path }
+act-clipboard-files-not-applied = Guest files could not be placed on the host clipboard; they will be retried (saved in { $path })
 act-clipboard-image-applied-log = Guest clipboard image applied to the host clipboard
 act-clipboard-image-not-applied = Guest image could not be placed on the host clipboard
 act-clipboard-image-staged = Guest image saved to { $path } (placing images on the host clipboard is unavailable here)
