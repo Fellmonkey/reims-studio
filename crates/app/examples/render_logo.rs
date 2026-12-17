@@ -42,12 +42,7 @@ fn main() {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
 
     if is_svg {
-        let tree = usvg::Tree::from_data(
-            &data,
-            &usvg::Options::default(),
-            &usvg::Resolvers::default(),
-        )
-        .expect("parse svg");
+        let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).expect("parse svg");
         let rgba = render_tree(&tree, PNG_SIZE, PNG_SIZE);
         save_png(&png_path, &rgba, PNG_SIZE, PNG_SIZE);
 

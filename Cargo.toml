@@ -24,6 +24,11 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 fluent-bundle = "0.16.0"
 unic-langid = "0.9"
 sys-locale = "0.3.2"
+# Base versions only: each crate keeps its own feature set (image codecs,
+# Windows API areas) on top of these additive features.
+sha2 = "0.11.2"
+image = { version = "0.25", default-features = false }
+windows-sys = "0.101.0"
 # Shared with crates/platform (Linux-only X11) and crates/clip-tool: same
 # pinned version everywhere so the bundled helper reuses the tree's x11rb.
 x11rb = "0.14"
@@ -47,6 +52,13 @@ cast_possible_wrap = "warn"
 cast_sign_loss = "warn"
 cast_precision_loss = "warn"
 cast_lossless = "warn"
+
+# Dev/test profile tuned for disk: line tables keep file:line backtraces but
+# drop variable/type debug info, which dominates target/debug (multi-GB PDBs,
+# rlibs and incremental caches for the iced/vello graph). Cargo already
+# compiles build scripts and proc macros with debug = false by default.
+[profile.dev]
+debug = "line-tables-only"
 
 # Release profile tuned for binary size (launcher GUI, not perf-critical).
 # LTO + a single codegen unit let the linker drop dead code (e.g. the unused

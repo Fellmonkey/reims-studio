@@ -5,3 +5,12 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 too-many-arguments-threshold = 7
 cognitive-complexity-threshold = 25
+# RUST_STYLE §2: process-wide environment mutation is unsound while
+# threads run (edition 2024 makes it unsafe for that reason), and
+# catch_unwind hides panics instead of propagating an error. Tests that
+# must exercise already-unsafe code carry a targeted #[expect] with a
+# reason.
+disallowed-methods = [
+    { path = "std::env::set_var", reason = "process-wide env mutation under threads; pass configuration explicitly or use Command::env" },
+    { path = "std::panic::catch_unwind", reason = "panics are not control flow; propagate a Result instead" },
+]

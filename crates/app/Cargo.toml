@@ -18,7 +18,7 @@ reims-engine-mgr = { version = "0.6.1", path = "../engine-mgr" }
 reims-guest-bridge = { version = "0.6.1", path = "../guest-bridge" }
 reims-packetbridge = { version = "0.6.1", path = "../packetbridge" }
 rand.workspace = true
-sha2 = "0.11.2"
+sha2.workspace = true
 toml.workspace = true
 ureq.workspace = true
 tokio.workspace = true
@@ -29,7 +29,7 @@ unic-langid.workspace = true
 sys-locale.workspace = true
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
 # Decodes the bundled app icon PNG for the system tray.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { workspace = true, features = ["png", "jpeg"] }
 rfd = "0.18.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -40,7 +40,7 @@ ksni = { version = "0.3", features = ["blocking"] }
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.28"
 muda = { version = "0.22", default-features = false }
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
 # `reims-ctl` gives QEMU a Unix-domain socket on Windows too; std has no
 # AF_UNIX stream there, so use the same shim zbus already links into this app.
 uds_windows = "1.2.1"
@@ -50,8 +50,11 @@ proptest.workspace = true
 criterion.workspace = true
 tempfile.workspace = true
 reims-testkit = { version = "0.6.1", path = "../testkit" }
-resvg = "0.51.0"
-usvg = "0.51.0"
+# Aligned with the resvg/usvg 0.48 chain that iced_vello_cpu already links
+# (`default-features = false` like iced: the logo SVG has no text, raster
+# images or fonts). The render_logo example is the only user.
+resvg = { version = "0.48.1", default-features = false }
+usvg = { version = "0.48.1", default-features = false }
 
 [[bench]]
 name = "monitor_advice"
