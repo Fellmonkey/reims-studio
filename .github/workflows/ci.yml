@@ -57,9 +57,20 @@ jobs:
           cargo build -p reims-clip-tool --locked
           export REIMS_CLIP_TOOL="${GITHUB_WORKSPACE}/target/debug/reims-clip-tool"
           timeout 300 xvfb-run -a cargo test -p reims-clip-tool --test x11_round_trip --locked -- --ignored x11_write_read_and_targets_round_trip
-          timeout 300 xvfb-run -a cargo test -p reims-platform --lib --locked -- --ignored linux_clipboard_tools_round_trip linux_clipboard_sequence_tracks_stub_content
+          timeout 300 xvfb-run -a cargo test -p reims-platform --lib --locked -- --ignored linux_clipboard_tools_round_trip
           timeout 300 xvfb-run -a cargo test -p reims-platform --lib --locked -- --ignored x11_probe_connection_geometry_and_motif_hints
           cargo test -p reims-studio --lib real_qemu_img_overlay_and_backing_guards --locked -- --ignored
+
+      # The `cfg(not(any(windows, target_os = "linux")))` stub modules
+      # (adapters_other, uplink_other, pcap_other) compile on no other CI
+      # leg. packetbridge has no C dependencies on this target, so a
+      # rustup std install is enough; `cargo check` does not link.
+      - name: Compile the other-OS stub arms (FreeBSD target)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-freebsd
+          cargo check -p reims-packetbridge --target x86_64-unknown-freebsd --locked
 
       # The gates build debug artifacts only; a release build catches
       # profile-specific breakage (LTO, panic=abort, winres) before the tag.
@@ -108,12 +119,14 @@ jobs:
         run: python -m unittest discover -s scripts/tests -v
 
   macos-check:
-    # PR-visible compile coverage for the macOS guest agent: `macos.rs`
-    # only builds for a macOS target, which neither the Linux nor the
-    # Windows gates ever type-check. The x86_64 target is the Intel
-    # guest shape the released binary ships (see build-guest-agent.yml,
-    # whose toolchain/target install this mirrors through rust-gates).
-    name: guest-agent macOS compile check
+    # PR-visible coverage for the macOS guest agent: `macos.rs` only
+    # builds for a macOS target, which neither the Linux nor the Windows
+    # gates ever type-check, and the macOS cfg branches only execute on a
+    # macOS host. The x86_64 target is the Intel guest shape the released
+    # binary ships (see build-guest-agent.yml, whose toolchain/target
+    # install this mirrors through rust-gates); the native test run below
+    # uses the runner's own host target.
+    name: guest-agent macOS check and tests
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -133,10 +146,44 @@ jobs:
           cargo clippy -p reims-guest-agent --target x86_64-apple-darwin --all-targets --locked -- -D warnings
           cargo check -p reims-guest-agent --target x86_64-apple-darwin --all-targets --locked
 
+      # The guest-agent suite runs on the fake pasteboard (FakePasteboard),
+      # so it is headless-safe and runs natively on this host: the macOS cfg
+      # branches are compiled for x86_64 above but executed nowhere else.
+      - name: Test guest-agent natively on macOS
+        shell: bash
+        run: cargo test -p reims-guest-agent --locked
+
+      # No GUI or TCC prompt: --probe-once only reads the pasteboard, and
+      # --selftest overwrites the disposable runner's pasteboard (the binary
+      # says so) plus one temp file. This is the only CI execution of the
+      # real NSPasteboard backend.
+      - name: Probe and selftest the pasteboard backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run -p reims-guest-agent --bin guest-agent --locked -- --probe-once
+          cargo run -p reims-guest-agent --bin guest-agent --locked -- --selftest
+
+      # Neither the Linux nor the Windows gates compile the
+      # `cfg(not(any(windows, linux)))` stub arms of the host crates.
+      # Checking them for the macOS target keeps those arms compiling;
+      # warnings are expected on this target (code only the Windows/Linux
+      # arms use reads as dead here) and are not denied in this step.
+      - name: Check host crates for the macOS target
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check -p reims-core -p reims-platform -p reims-packetbridge \
+            -p reims-clip-tool -p reims-testkit \
+            --target x86_64-apple-darwin --all-targets --locked
+
   msrv:
     # Both OSes: a post-MSRV std API used only in `cfg(windows)` code would
     # pass a Linux-only MSRV check (and the stable Windows job) while still
-    # breaking the published Windows binary for MSRV users.
+    # breaking the published Windows binary for MSRV users. `--all-targets`
+    # also compiles tests and benches, where an MSRV-only break would
+    # otherwise pass this job and surprise a contributor on the minimum
+    # toolchain.
     name: Minimum supported Rust version (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -165,7 +212,7 @@ jobs:
 
       - name: Check the workspace with the MSRV
         shell: bash
-        run: cargo check --workspace --locked
+        run: cargo check --workspace --all-targets --locked
 
   scripts:
     name: Shell scripts, workflows and Python

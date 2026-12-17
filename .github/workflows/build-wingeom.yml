@@ -7,7 +7,7 @@ name: Build wingeom
 # the launcher exe at build time (release-app.yml downloads this
 # artifact into crates/app/assets-prebuilt/ before the launcher builds;
 # the guest installer fetches it from the bridge /files/ channel). Run
-# manually, or on pushes touching the helper source.
+# manually, or on pushes and pull requests touching the helper source.
 
 on:
   workflow_dispatch:
@@ -42,6 +42,13 @@ on:
         description: Binary inside the artifact, staged by the caller.
         value: ${{ jobs.build.outputs.artifact_path }}
   push:
+    paths:
+      - guest-agent/wingeom.swift
+      - .github/workflows/build-wingeom.yml
+  # A PR touching the helper compiles it before merge. Fork PRs cannot read
+  # the signing secrets, so the signing step falls back to ad-hoc signing
+  # (require_stable_signing is only true on the release path).
+  pull_request:
     paths:
       - guest-agent/wingeom.swift
       - .github/workflows/build-wingeom.yml
