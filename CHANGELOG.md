@@ -20,6 +20,8 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+## [0.6.2] - 2026-12-17
+
 ### Changed
 
 - Idle footprint: host meters are sampled only while the dashboard (or the

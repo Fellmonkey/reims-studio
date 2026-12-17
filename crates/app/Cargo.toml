@@ -1,6 +1,6 @@
 [package]
 name = "reims-studio"
-version = "0.6.1"
+version = "0.6.2"
 description = "Portable launcher GUI for Reims Studio"
 edition.workspace = true
 rust-version.workspace = true
@@ -12,11 +12,11 @@ iced = { git = "https://github.com/iced-rs/iced", rev = "82c1e9ef77dd14182945b68
 # The iced HEAD port of shadcn-iced (fork branch `iced-0.15-dev`), pinned
 # until it lands upstream and iced 0.15 ships.
 shadcn-iced = { git = "https://github.com/Fellmonkey/shadcn-iced", rev = "7add9957e2dc9dc86f47b98392ac08f7146a5134", version = "0.3.2" }
-reims-core = { version = "0.6.1", path = "../core" }
-reims-platform = { version = "0.6.1", path = "../platform" }
-reims-engine-mgr = { version = "0.6.1", path = "../engine-mgr" }
-reims-guest-bridge = { version = "0.6.1", path = "../guest-bridge" }
-reims-packetbridge = { version = "0.6.1", path = "../packetbridge" }
+reims-core = { version = "0.6.2", path = "../core" }
+reims-platform = { version = "0.6.2", path = "../platform" }
+reims-engine-mgr = { version = "0.6.2", path = "../engine-mgr" }
+reims-guest-bridge = { version = "0.6.2", path = "../guest-bridge" }
+reims-packetbridge = { version = "0.6.2", path = "../packetbridge" }
 rand.workspace = true
 sha2.workspace = true
 toml.workspace = true
@@ -49,7 +49,7 @@ uds_windows = "1.2.1"
 proptest.workspace = true
 criterion.workspace = true
 tempfile.workspace = true
-reims-testkit = { version = "0.6.1", path = "../testkit" }
+reims-testkit = { version = "0.6.2", path = "../testkit" }
 # Aligned with the resvg/usvg 0.48 chain that iced_vello_cpu already links
 # (`default-features = false` like iced: the logo SVG has no text, raster
 # images or fonts). The render_logo example is the only user.
