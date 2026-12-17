@@ -171,6 +171,11 @@ jobs:
       # arms use reads as dead here) and are not denied in this step.
       - name: Check host crates for the macOS target
         shell: bash
+        env:
+          # The runner sets CARGO_BUILD_WARNINGS=deny; this cross-check
+          # exists to prove the stub arms compile, and foreign-target
+          # dead-code warnings are expected here.
+          CARGO_BUILD_WARNINGS: warn
         run: |
           set -euo pipefail
           cargo check -p reims-core -p reims-platform -p reims-packetbridge \
