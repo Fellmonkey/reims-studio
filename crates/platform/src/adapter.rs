@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use reims_core::contracts::{
-    ContractError, EngineManifest, GraphicsMode, HiDpi, HostOs, SLIRP_GATEWAY, Validate, VmConfig,
-    resolution_setting,
+    ContractError, EngineManifest, GraphicsMode, HiDpi, HostArch, HostOs, SLIRP_GATEWAY, Validate,
+    VmConfig, resolution_setting,
 };
 use thiserror::Error;
 
@@ -73,6 +73,8 @@ pub enum AdapterError {
 pub struct VmSpec {
     /// Host the VM will run on.
     pub os: HostOs,
+    /// CPU architecture of the VM host (the running launcher's host).
+    pub arch: HostArch,
     /// Engine folder name from `settings.toml` and `index.json`.
     pub engine_id: String,
     /// Contract of the selected engine bundle.
@@ -190,6 +192,17 @@ impl EngineAdapter {
         if spec.manifest.os != spec.os {
             return Err(AdapterError::InvalidSpec(String::from(
                 "engine OS does not match the target host",
+            )));
+        }
+        if spec.manifest.arch.unwrap_or_default() != spec.arch {
+            return Err(AdapterError::InvalidSpec(String::from(
+                "engine architecture does not match the target host",
+            )));
+        }
+        if spec.arch != HostArch::X86_64 {
+            return Err(AdapterError::InvalidSpec(String::from(
+                "this adapter renders the x86_64 macOS VM command (qemu-system-x86_64, q35, -cpu); \
+                 arm64 macOS VMs are created and started through reims-ctl on ARM hosts",
             )));
         }
         if spec.qmp_port == 0 || spec.bridge_port == 0 {

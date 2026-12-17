@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use reims_core::contracts::{
-    Channel, DiskBus, EngineManifest, GraphicsMode, GuestForward, HiDpi, HostOs, NetworkConfig,
-    NetworkMode, UsbDevice, VmConfig,
+    Channel, DiskBus, EngineManifest, GraphicsMode, GuestForward, HiDpi, HostArch, HostOs,
+    NetworkConfig, NetworkMode, UsbDevice, VmConfig,
 };
 use reims_platform::adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
 
@@ -40,6 +40,7 @@ fn spec(
     vm.audio = audio;
     VmSpec {
         os,
+        arch: HostArch::X86_64,
         engine_id: String::from(ENGINE_ID),
         manifest: manifest(os),
         vm,

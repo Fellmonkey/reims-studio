@@ -7,7 +7,7 @@
 //! # Quick start
 //!
 //! ```no_run
-//! use reims_core::contracts::{EngineManifest, HostOs, VmConfig, load_json};
+//! use reims_core::contracts::{EngineManifest, HostArch, HostOs, VmConfig, load_json};
 //! use reims_platform::adapter::{EngineAdapter, VmSpec};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -15,6 +15,7 @@
 //! let adapter = EngineAdapter::for_manifest(&manifest)?;
 //! let spec = VmSpec {
 //!     os: HostOs::Linux,
+//!     arch: HostArch::X86_64,
 //!     engine_id: manifest.engine_id.clone(),
 //!     manifest,
 //!     vm: VmConfig::new("macos-tahoe"),

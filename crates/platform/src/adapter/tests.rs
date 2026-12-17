@@ -4,7 +4,7 @@ use crate::EngineAdapter;
 use crate::VmSpec;
 
 use reims_core::contracts::{
-    Channel, EngineManifest, GraphicsMode, HiDpi, HostOs, UsbDevice, VmConfig,
+    Channel, EngineManifest, GraphicsMode, HiDpi, HostArch, HostOs, UsbDevice, VmConfig,
 };
 
 fn manifest(os: HostOs) -> EngineManifest {
@@ -26,6 +26,7 @@ fn spec(os: HostOs, graphics: GraphicsMode) -> VmSpec {
     }];
     VmSpec {
         os,
+        arch: HostArch::X86_64,
         engine_id: String::from("linux64-master-abc"),
         manifest: manifest(os),
         vm,
@@ -337,6 +338,58 @@ fn mismatched_os_is_rejected() {
         adapter.build(&input),
         Err(AdapterError::InvalidSpec(_))
     ));
+}
+
+#[test]
+fn aarch64_manifest_on_x86_64_spec_is_rejected() {
+    let adapter = EngineAdapter::for_abi(1).expect("adapter");
+    let mut input = spec(HostOs::Linux, GraphicsMode::Reims);
+    input.manifest.arch = Some(HostArch::Aarch64);
+    assert!(matches!(
+        adapter.build(&input),
+        Err(AdapterError::InvalidSpec(message))
+            if message.contains("architecture does not match")
+    ));
+}
+
+#[test]
+fn x86_spec_with_arch_aarch64_is_rejected() {
+    let adapter = EngineAdapter::for_abi(1).expect("adapter");
+    let mut input = spec(HostOs::Linux, GraphicsMode::Reims);
+    // The legacy manifest has no arch field, so it counts as x86_64.
+    assert_eq!(input.manifest.arch, None);
+    input.arch = HostArch::Aarch64;
+    assert!(matches!(
+        adapter.build(&input),
+        Err(AdapterError::InvalidSpec(message))
+            if message.contains("architecture does not match")
+    ));
+}
+
+#[test]
+fn aarch64_host_is_rejected_with_the_reims_ctl_explanation() {
+    let adapter = EngineAdapter::for_abi(1).expect("adapter");
+    let mut input = spec(HostOs::Linux, GraphicsMode::Reims);
+    input.arch = HostArch::Aarch64;
+    input.manifest.arch = Some(HostArch::Aarch64);
+    assert!(matches!(
+        adapter.build(&input),
+        Err(AdapterError::InvalidSpec(message))
+            if message.contains("reims-ctl") && message.contains("x86_64")
+    ));
+}
+
+#[test]
+fn legacy_manifest_without_arch_is_accepted_on_x86_64() {
+    let adapter = EngineAdapter::for_abi(1).expect("adapter");
+    let mut input = spec(HostOs::Linux, GraphicsMode::Reims);
+    input.manifest.arch = None;
+    assert_eq!(input.arch, HostArch::X86_64);
+    let command = adapter.build(&input).expect("legacy manifest command");
+    assert_eq!(
+        command.program,
+        "../../engines/linux64-master-abc/bin/qemu-system-x86_64"
+    );
 }
 
 /// The disk cache rides from the stored config, and the default
