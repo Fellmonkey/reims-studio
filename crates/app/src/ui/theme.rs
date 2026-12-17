@@ -238,7 +238,7 @@ pub fn card<'a>(rtl: bool, title: impl Into<String>, body: Ui<'a>) -> Ui<'a> {
         .width(Length::Fill)
         .padding(iced::Padding {
             top: 0.0,
-            right: 40.0,
+            right: RTL_CARD_INSET,
             bottom: 0.0,
             left: 0.0,
         })
@@ -269,8 +269,16 @@ pub fn card_headed<'a>(
     let eyebrow_text = eyebrow_text.into();
     let title = title.into();
     let meta = meta.into();
+    // One heading line: an empty eyebrow (or one that repeats the title)
+    // must not leave a dangling separator or read twice.
+    let heading_text = match (eyebrow_text.trim(), title.trim()) {
+        ("", title) => title.to_owned(),
+        (eyebrow, "") => eyebrow.to_owned(),
+        (eyebrow, title) if eyebrow == title => eyebrow.to_owned(),
+        (eyebrow, title) => format!("{eyebrow} · {title}"),
+    };
     if !rtl {
-        let card = si_card::card().title(format!("{eyebrow_text} · {title}"));
+        let card = si_card::card().title(heading_text);
         let card = if meta.is_empty() {
             card
         } else {
@@ -287,14 +295,10 @@ pub fn card_headed<'a>(
         );
     }
     let mut heading_items: Vec<Ui<'a>> = vec![
-        container(
-            text(format!("{eyebrow_text} · {title}"))
-                .size(15.0)
-                .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .align_x(iced::alignment::Horizontal::Right)
-        ._boxed(),
+        container(text(heading_text).size(15.0).width(Length::Fill))
+            .width(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Right)
+            ._boxed(),
     ];
     if !meta.is_empty() {
         heading_items.push(
@@ -312,7 +316,7 @@ pub fn card_headed<'a>(
         .width(Length::Fill)
         .padding(iced::Padding {
             top: 0.0,
-            right: 40.0,
+            right: RTL_CARD_INSET,
             bottom: 0.0,
             left: 0.0,
         })
@@ -325,6 +329,11 @@ pub fn card_headed<'a>(
             .into(),
     )
 }
+
+/// Right inset for RTL cards: Arabic lines measure slightly narrower than
+/// they draw in this renderer, so right-edge text would otherwise overshoot
+/// the card border by a few percent of the line length.
+const RTL_CARD_INSET: f32 = 40.0;
 
 /// Reading-start alignment for a layout direction: right in RTL, left in LTR.
 pub fn align_for(rtl: bool) -> iced::alignment::Horizontal {
@@ -350,6 +359,18 @@ pub fn muted<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
         .size(13.0)
         .color(tokens(theme).palette.muted_foreground)
         .width(Length::Fill)
+        ._boxed()
+}
+
+/// Returns muted text sized to its content, for rows that also hold
+/// controls. [`muted`] fills the row, and inside a wrapping row a Fill
+/// child claims a whole line for itself, pushing sibling controls onto
+/// their own line at every width. The row still bounds this caption, so
+/// it wraps at the card edge instead of stretching it.
+pub fn muted_inline<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
+    text(value.into())
+        .size(13.0)
+        .color(tokens(theme).palette.muted_foreground)
         ._boxed()
 }
 
@@ -564,7 +585,10 @@ pub fn feedback_line<'a>(
             items.push(badge_el);
         }
     }
-    iced::widget::row(items).spacing(tokens::GAP_MD)._boxed()
+    iced::widget::row(items)
+        .spacing(tokens::GAP_SM)
+        .align_y(iced::Alignment::Center)
+        ._boxed()
 }
 
 /// Returns a 1px separator.
@@ -582,7 +606,11 @@ pub fn scroll_box_dir<'a>(
     rtl: bool,
     content: impl iced::advanced::widget::Widget<Message, Theme, Renderer> + 'a,
 ) -> Ui<'a> {
-    let (left, right) = if rtl { (14.0, 0.0) } else { (0.0, 14.0) };
+    let (left, right) = if rtl {
+        (tokens::SCROLL_GUTTER, 0.0)
+    } else {
+        (0.0, tokens::SCROLL_GUTTER)
+    };
     scroll_area::scroll_area(
         container(content._boxed())
             .padding(iced::Padding {
@@ -782,7 +810,7 @@ pub fn code<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
             .font(iced::Font::MONOSPACE)
             .width(Length::Fill),
     )
-    .padding(8)
+    .padding(tokens::GAP_SM)
     .width(Length::Fill)
     .style(move |theme: &Theme| container::Style {
         background: Some(Background::Color(recessed(theme))),
@@ -806,7 +834,7 @@ pub fn list_tray<'a>(
 ) -> Ui<'a> {
     let palette = tokens(theme).palette;
     container(content)
-        .padding(8)
+        .padding(tokens::GAP_SM)
         .width(Length::Fill)
         .style(move |theme: &Theme| container::Style {
             background: Some(Background::Color(recessed(theme))),
@@ -830,7 +858,7 @@ pub fn inset_panel<'a>(
 ) -> Ui<'a> {
     let palette = tokens(theme).palette;
     container(content)
-        .padding(10)
+        .padding(tokens::GAP_MD)
         .width(Length::Fill)
         .style(move |theme: &Theme| container::Style {
             background: Some(Background::Color(recessed(theme))),
@@ -872,7 +900,11 @@ pub fn selectable_row<'a>(
     let hover = blend(palette.muted, palette.card, 0.5);
     button(content)
         .width(Length::Fill)
-        .padding(iced::Padding::new(6.0).left(10.0).right(10.0))
+        .padding(
+            iced::Padding::new(tokens::GAP_XS)
+                .left(tokens::GAP_MD)
+                .right(tokens::GAP_MD),
+        )
         .on_press(on_press)
         .style(move |_theme, status| {
             let background = if selected {
@@ -914,7 +946,11 @@ pub fn primary_choice_row<'a>(
     let selected_surface = blend(palette.card, palette.primary, 0.28);
     button(content)
         .width(Length::Fill)
-        .padding(iced::Padding::new(8.0).left(12.0).right(12.0))
+        .padding(
+            iced::Padding::new(tokens::GAP_SM)
+                .left(tokens::GAP_LG)
+                .right(tokens::GAP_LG),
+        )
         .on_press(on_press)
         .style(move |_theme, status| {
             let (background, border_color, border_width) = if selected {

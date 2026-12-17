@@ -10,13 +10,22 @@
 
 use iced::Theme;
 use iced::advanced::Widget as _;
-use iced::widget::{checkbox, column, row};
+use iced::widget::{checkbox, column, row, text};
 
 use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::tokens;
 use crate::ui::widgets::field;
 use crate::{Field, Message, Studio};
+
+/// Body-sized text that shrinks to its content so a wrapping row can keep
+/// its action button beside it instead of pushing it to the next line.
+fn inline_body<'a>(theme: &Theme, value: impl Into<String>) -> Ui<'a> {
+    text(value.into())
+        .size(14.0)
+        .color(shadcn_iced::tokens(theme).palette.foreground)
+        ._boxed()
+}
 
 /// Additional shared folders beyond the default `share`: the saved
 /// list with per-entry removal, plus the draft form (id, portable-
@@ -47,7 +56,7 @@ pub(super) fn shared_folders_section<'a>(studio: &'a Studio, theme: &'a Theme) -
         };
         items.push(
             row![
-                t::body(theme, label),
+                inline_body(theme, label),
                 t::secondary(tr.tr("dash-remove"), Message::RemoveSharedFolder(index)),
             ]
             .spacing(tokens::GAP_SM)
@@ -102,7 +111,7 @@ pub(super) fn usb_devices_section<'a>(studio: &'a Studio, theme: &'a Theme) -> U
     for (index, device) in devices.iter().enumerate() {
         items.push(
             row![
-                t::body(theme, device.canonical_id()),
+                inline_body(theme, device.canonical_id()),
                 t::secondary(tr.tr("dash-remove"), Message::RemoveUsbDevice(index)),
             ]
             .spacing(tokens::GAP_SM)

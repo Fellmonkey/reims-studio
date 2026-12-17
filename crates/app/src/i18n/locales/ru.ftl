@@ -287,6 +287,9 @@ channel-help-patched = Зафиксированный вышестоящий п�
 cfg-eyebrow = Гость
 cfg-title = Настройка виртуальной машины
 cfg-meta = Значения по умолчанию подойдут
+cfg-system-title = Система
+cfg-hardware-title = Оборудование
+cfg-guest-title = Инструменты гостя и автоматизация
 cfg-name = Имя
 cfg-name-placeholder = имя ВМ
 cfg-version-question = Какую версию macOS вы будете устанавливать?
@@ -900,6 +903,7 @@ toast-done = { $label } — готово
 toast-failed = { $label } — не удалось
 toast-action-review = Просмотреть
 toast-action-reinstall = Переустановить
+toast-dismiss = Закрыть уведомление
 act-completed-in = Выполнено за { $ms } мс
 
 # --- Tray ---

@@ -286,6 +286,9 @@ channel-help-patched = Projet d'origine fixé, plus les correctifs du mainteneur
 cfg-eyebrow = Invité
 cfg-title = Configurer la VM
 cfg-meta = Les valeurs par défaut fonctionnent
+cfg-system-title = Système
+cfg-hardware-title = Matériel
+cfg-guest-title = Outils invité et automatisation
 cfg-name = Nom
 cfg-name-placeholder = nom de la VM
 cfg-version-question = Quelle version de macOS allez-vous installer ?
@@ -875,6 +878,7 @@ toast-done = { $label } — terminé
 toast-failed = { $label } — échec
 toast-action-review = Voir
 toast-action-reinstall = Réinstaller
+toast-dismiss = Fermer la notification
 act-completed-in = Terminé en { $ms } ms
 
 # --- Tray ---

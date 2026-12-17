@@ -137,6 +137,7 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
                 ),
             ]
             .spacing(tokens::GAP_SM)
+            .width(Length::Fill)
             .align_x(studio.locale.start_align())
             ._boxed();
             let items = if studio.locale.rtl() {
@@ -182,8 +183,8 @@ fn update_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
         ._boxed(),
     };
     container(body)
-        .padding(16)
-        .width(Length::Fixed(320.0))
+        .padding(tokens::FLOATING_CARD_PADDING)
+        .width(Length::Fill.max(tokens::FLOATING_CARD_W))
         .style(toast::surface)
         ._boxed()
 }

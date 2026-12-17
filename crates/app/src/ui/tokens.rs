@@ -38,8 +38,27 @@ pub const LABEL_W: f32 = 120.0;
 /// Height of the scrollable changelog preview.
 pub const LOG_VIEW_H: f32 = 120.0;
 
+/// Gutter reserved on the scrollbar side of a scroll area so the overlay
+/// scrollbar never draws over cards, trays or text at the viewport edge.
+pub const SCROLL_GUTTER: f32 = 14.0;
+
 /// Maximum width of the toast stack.
 pub const TOAST_MAX_W: f32 = 384.0;
+
+/// Width of the floating update card and GitHub-star popup; it shrinks with
+/// the window instead of overflowing a narrow viewport.
+pub const FLOATING_CARD_W: f32 = 320.0;
+
+/// Padding inside the floating update card and GitHub-star popup.
+pub const FLOATING_CARD_PADDING: f32 = 16.0;
+
+/// Extra rail width in RTL locales: Arabic page labels ("الجهاز الظاهري")
+/// are wider than the LTR ones and would clip at the tray edge.
+pub const RAIL_RTL_EXTRA_W: f32 = 28.0;
+
+/// Right inset inside RTL rows and trays that absorbs the script renderer's
+/// Arabic draw-vs-measure overshoot before it crosses the right border.
+pub const RTL_ROW_INSET: f32 = 16.0;
 
 /// Expanded toasts shown at once; older ones are peeking behind them.
 pub const TOAST_VISIBLE: usize = 3;

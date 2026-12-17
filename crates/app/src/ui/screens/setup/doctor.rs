@@ -2,12 +2,11 @@
 
 use crate::ui::element::Ui;
 use crate::ui::theme as t;
-use crate::ui::theme::Tone;
 use crate::ui::tokens;
 use crate::{Message, Studio, warning_signature};
 use iced::Theme;
 use iced::advanced::Widget as _;
-use iced::widget::{checkbox, column, container};
+use iced::widget::{checkbox, column, container, row};
 use reims_platform::PreflightReport;
 
 /// Whether the user accepted the advisory findings currently on screen.
@@ -23,19 +22,31 @@ pub(crate) fn acknowledged(studio: &Studio, report: &PreflightReport) -> bool {
 /// Renders the diagnostics card.
 pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
-    let body: Ui<'a> = match &studio.doctor.report {
+    let rtl = tr.rtl();
+    let palette = shadcn_iced::tokens(theme).palette;
+    let checking = studio
+        .pending_action
+        .as_ref()
+        .is_some_and(|job| job.kind == crate::ActionKind::Doctor && job.is_busy());
+    let restart_pending = studio.bridge.restart_pending || studio.doctor.whpx_pending_reboot;
+
+    let report_body: Ui<'a> = match &studio.doctor.report {
         None => {
-            let checking = studio
-                .pending_action
-                .as_ref()
-                .is_some_and(|job| job.kind == crate::ActionKind::Doctor && job.is_busy());
             if checking {
-                column![
-                    t::body(theme, tr.tr("doctor-checking")),
-                    t::muted(theme, tr.tr("doctor-probes-hint")),
-                ]
-                .spacing(tokens::GAP_SM)
-                ._boxed()
+                let spinner: Ui<'a> = shadcn_iced::spinner::spinner()
+                    .size(16.0)
+                    .color(palette.primary)
+                    .into();
+                t::inset_panel(
+                    theme,
+                    column![
+                        row![spinner, t::body(theme, tr.tr("doctor-checking"))]
+                            .spacing(tokens::GAP_SM)
+                            .align_y(iced::Alignment::Center),
+                        t::muted(theme, tr.tr("doctor-probes-hint")),
+                    ]
+                    .spacing(tokens::GAP_XS),
+                )
             } else {
                 t::empty_state(
                     tr.tr("doctor-not-run-title"),
@@ -78,18 +89,6 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             if filtered {
                 items.push(t::muted(theme, tr.tr("doctor-engine-after-choice")));
             }
-            if studio.bridge.restart_pending || studio.doctor.whpx_pending_reboot {
-                items.push(
-                    shadcn_iced::button::button(tr.tr(if studio.bridge.restart_confirm {
-                        "doctor-restart-confirm"
-                    } else {
-                        "doctor-restart"
-                    }))
-                    .variant(shadcn_iced::button::Variant::Secondary)
-                    .on_press(Message::RestartHost)
-                    .into(),
-                );
-            }
             if warning_signature(report).is_some() {
                 let checked = acknowledged(studio, report);
                 let confirm = container(
@@ -101,11 +100,16 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     ]
                     .spacing(tokens::GAP_XS),
                 )
-                .padding(10)
+                .padding(tokens::GAP_MD)
                 .width(iced::Length::Fill)
                 .style(move |_| {
-                    let palette = shadcn_iced::tokens(theme).palette;
+                    let surface = if checked {
+                        palette.muted
+                    } else {
+                        palette.background
+                    };
                     iced::widget::container::Style {
+                        background: Some(iced::Background::Color(surface)),
                         border: iced::Border {
                             color: if checked {
                                 palette.primary
@@ -120,25 +124,41 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 });
                 items.push(confirm._boxed());
             }
-            items.push(t::muted(theme, tr.tr("doctor-best-effort")));
-            t::scroll_box_dir(studio.locale.rtl(), column(items).spacing(tokens::GAP_SM))
+            t::scroll_box_dir(rtl, column(items).spacing(tokens::GAP_SM))
         }
     };
+
+    // Footer actions sit outside the scroll area so Re-run checks and the
+    // restart confirmation stay reachable while the findings list scrolls.
+    let mut actions_vec: Vec<Ui<'a>> =
+        vec![t::secondary(tr.tr("doctor-rerun"), Message::RunDoctor)];
+    if restart_pending {
+        let label = tr.tr(if studio.bridge.restart_confirm {
+            "doctor-restart-confirm"
+        } else {
+            "doctor-restart"
+        });
+        actions_vec.push(t::destructive_enabled(label, Some(Message::RestartHost)));
+    }
+    let footer: Ui<'a> = column![
+        row(actions_vec)
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap(),
+        t::muted(theme, tr.tr("doctor-best-effort")),
+    ]
+    .spacing(tokens::GAP_XS)
+    .width(iced::Length::Fill)
+    ._boxed();
+
     t::card_headed(
-        studio.locale.rtl(),
+        rtl,
         tr.tr("doctor-eyebrow"),
         tr.tr("doctor-title"),
         tr.tr("doctor-meta"),
-        column![
-            if studio.doctor.report.is_some() {
-                t::badge(tr.tr("doctor-badge-complete"), Tone::Success)
-            } else {
-                t::badge(tr.tr("doctor-badge-not-run"), Tone::Warning)
-            },
-            body,
-            t::secondary(tr.tr("doctor-rerun"), Message::RunDoctor)
-        ]
-        .spacing(tokens::GAP_LG)
-        ._boxed(),
+        column![report_body, footer]
+            .spacing(tokens::GAP_MD)
+            .width(iced::Length::Fill)
+            ._boxed(),
     )
 }

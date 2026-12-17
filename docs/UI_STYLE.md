@@ -44,6 +44,9 @@ it in the same pull request.
 | `LABEL_W` | 120 |
 | `TOAST_MAX_W` / `TOAST_VISIBLE` / `TOAST_GAP` | 384 / 3 / 12 |
 | `TOAST_PADDING` / `TOAST_EDGE_PADDING` | 17 / 24 |
+| `SCROLL_GUTTER` | 14 |
+| `FLOATING_CARD_W` / `FLOATING_CARD_PADDING` | 320 / 16 |
+| `RAIL_RTL_EXTRA_W` / `RTL_ROW_INSET` | 28 / 16 |
 
 - Typography: Geist (sans) for UI text, Geist Mono for code. Sizes in
   `ui/theme.rs`: body 14, muted/secondary 13, code 12, and 11 for compact

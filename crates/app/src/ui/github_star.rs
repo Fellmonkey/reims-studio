@@ -196,13 +196,13 @@ fn popup_card<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center),
         t::body(theme, tr.tr("github-star-body")),
-        row(actions).spacing(tokens::GAP_SM),
+        row(actions).spacing(tokens::GAP_SM).wrap(),
     ]
     .spacing(tokens::GAP_MD)
     ._boxed();
     container(body)
-        .padding(16)
-        .width(Length::Fixed(320.0))
+        .padding(tokens::FLOATING_CARD_PADDING)
+        .width(Length::Fill.max(tokens::FLOATING_CARD_W))
         .style(toast::surface)
         ._boxed()
 }

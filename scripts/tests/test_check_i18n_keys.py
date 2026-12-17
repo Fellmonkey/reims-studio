@@ -132,6 +132,7 @@ class SyncRunTests(FixtureTestCase):
                     "missing": [],
                     "extra": [],
                     "duplicates": [],
+                    "invalid": [],
                     "placeholder_mismatches": [],
                     "empty": [],
                 }
@@ -172,6 +173,7 @@ class SyncRunTests(FixtureTestCase):
                 "missing": ["bye"],
                 "extra": ["blank", "surprise"],
                 "duplicates": ["hello"],
+                "invalid": [],
                 "placeholder_mismatches": [
                     {"key": "count", "expected": ["count"], "actual": []},
                     {"key": "hello", "expected": ["name"], "actual": []},
@@ -179,6 +181,33 @@ class SyncRunTests(FixtureTestCase):
                 "empty": ["blank"],
             },
         )
+
+    def test_nested_bundles_are_discovered(self) -> None:
+        self.write("en.ftl", EN_FTL)
+        nested = self.locales / "extra"
+        nested.mkdir()
+        (nested / "ru-RU.ftl").write_text(RU_OK_FTL, encoding="utf-8")
+
+        result = run_script("--root", str(self.root), "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(list(report["locales"]), ["extra/ru-RU"])
+
+    def test_invalid_key_names_are_reported(self) -> None:
+        self.write("en.ftl", "good-key = x\nBad_Key = y\n")
+        self.write("ru.ftl", "good-key = x\nBad_Key = y\n")
+
+        plain = run_script("--root", str(self.root))
+        self.assertEqual(plain.returncode, 1, plain.stderr)
+        self.assertIn("en.ftl (source):", plain.stdout)
+        self.assertIn("invalid (1): Bad_Key", plain.stdout)
+        self.assertIn("ru:", plain.stdout)
+
+        machine = run_script("--root", str(self.root), "--json")
+        self.assertEqual(machine.returncode, 1, machine.stderr)
+        report = json.loads(machine.stdout)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["locales"]["ru"]["invalid"], ["Bad_Key"])
 
     def test_missing_en_ftl_exits_2(self) -> None:
         self.write("ru.ftl", RU_OK_FTL)

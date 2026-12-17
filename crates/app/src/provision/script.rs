@@ -1,6 +1,6 @@
 //! Provision script rendering: the offline Recovery script and the
 //! `provision.pkg` postinstall share one template (embedded verbatim from
-//! the Reims-Go reference `provision_script.sh.tmpl`).
+//! the Reims-Go reference `provision_script.sh`).
 //!
 //! - Offline (`is_postinstall == false`, Recovery, `$1` = target volume):
 //!   never treats live `/` as a target; writes the dslocal user plist
@@ -15,7 +15,7 @@ use super::{
     PROVISION_SERIAL_READY_MARKER, PROVISION_USER_GID, PROVISION_USER_UID, ProvisionConfig,
 };
 
-const TEMPLATE: &str = include_str!("provision_script.sh.tmpl");
+const TEMPLATE: &str = include_str!("provision_script.sh");
 
 /// Renders the provision script for `cfg` with the pre-derived
 /// ShadowHashData (base64) and user UUID.
@@ -28,42 +28,42 @@ pub(crate) fn render_provision_script(
     user_uuid: &str,
     is_postinstall: bool,
 ) -> String {
-    let mut out = String::from("#!/bin/sh\nset -eu\n\n");
+    let mut preamble = String::new();
     if is_postinstall {
-        out.push_str("TARGET_ARG=\"${3:-/}\"\n");
-        out.push_str("SCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n");
-        out.push_str("GT_SRC=\"$SCRIPT_DIR/guest-tools\"\n");
-        out.push_str("GT_PREFIX=\"\"\n");
+        preamble.push_str("TARGET_ARG=\"${3:-/}\"\n");
+        preamble.push_str("SCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n");
+        preamble.push_str("GT_SRC=\"$SCRIPT_DIR/guest-tools\"\n");
+        preamble.push_str("GT_PREFIX=\"\"\n");
     } else {
-        out.push_str("TARGET_ARG=\"${1:-}\"\n");
-        out.push_str("SCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n");
-        out.push_str("GT_SRC=\"$SCRIPT_DIR\"\n");
-        out.push_str("GT_PREFIX=\"gt-\"\n");
+        preamble.push_str("TARGET_ARG=\"${1:-}\"\n");
+        preamble.push_str("SCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n");
+        preamble.push_str("GT_SRC=\"$SCRIPT_DIR\"\n");
+        preamble.push_str("GT_PREFIX=\"gt-\"\n");
     }
-    out.push_str(&format!(
+    preamble.push_str(&format!(
         "ACCOUNT={}\n",
         crate::args::shell_quote_str(&cfg.account_name)
     ));
-    out.push_str(&format!(
+    preamble.push_str(&format!(
         "FULL_NAME={}\n",
         crate::args::shell_quote_str(&cfg.full_name)
     ));
-    out.push_str(&format!(
+    preamble.push_str(&format!(
         "APPEARANCE={}\n",
         crate::args::shell_quote_str(cfg.appearance.as_str())
     ));
-    out.push_str(&format!("USER_UID={PROVISION_USER_UID}\n"));
-    out.push_str(&format!("USER_GID={PROVISION_USER_GID}\n"));
-    out.push_str(&format!(
+    preamble.push_str(&format!("USER_UID={PROVISION_USER_UID}\n"));
+    preamble.push_str(&format!("USER_GID={PROVISION_USER_GID}\n"));
+    preamble.push_str(&format!(
         "USER_UUID={}\n",
         crate::args::shell_quote_str(user_uuid)
     ));
-    out.push_str(&format!(
+    preamble.push_str(&format!(
         "SHADOW_B64={}\n",
         crate::args::shell_quote_str(shadow_b64)
     ));
-    out.push_str(&format!(
-        "SERIAL_MARKER={}\n\n",
+    preamble.push_str(&format!(
+        "SERIAL_MARKER={}\n",
         crate::args::shell_quote_str(PROVISION_SERIAL_READY_MARKER)
     ));
 
@@ -78,12 +78,9 @@ pub(crate) fn render_provision_script(
     // two inserted texts contain neither placeholder, so sequential
     // replacement is equivalent here.
     let body = TEMPLATE.replace("\r\n", "\n");
-    out.push_str(
-        &body
-            .replace("__REIMS_LIVE_ROOT_GUARD__", live_root_guard)
-            .replace("__REIMS_USER_PLIST_XML__", &user_plist_xml),
-    );
-    out
+    body.replace("__REIMS_PREAMBLE__", &preamble)
+        .replace("__REIMS_LIVE_ROOT_GUARD__", live_root_guard)
+        .replace("__REIMS_USER_PLIST_XML__", &user_plist_xml)
 }
 
 /// Builds the dslocal user plist XML directly (rather than in shell) so
@@ -136,7 +133,7 @@ fn render_local_user_plist_xml(cfg: &ProvisionConfig, shadow_b64: &str, user_uui
          <string>{PROVISION_USER_UID}</string>\n  \
          </array>\n\
          </dict>\n\
-         </plist>\n",
+         </plist>",
         cfg.account_name,
         cfg.account_name,
         xml_escape_text(&cfg.full_name),

@@ -100,6 +100,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, opts: PickerOpts) -> Ui<'a
         sections.push(
             input(placeholder, &locale.query)
                 .on_input(Message::LanguageQuery)
+                .width(Length::Fill)
                 .into(),
         );
     }
@@ -192,6 +193,7 @@ fn dropdown_view<'a>(
         items.push(
             input(placeholder, &state.query)
                 .on_input(Message::LanguageQuery)
+                .width(Length::Fill)
                 .into(),
         );
     }
@@ -241,8 +243,9 @@ fn header<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             t::muted(theme, locale.tr("language-subtitle")),
         ]
         .spacing(tokens::GAP_2XS)
+        .width(Length::Fill)
+        .align_x(locale.start_align())
         ._boxed(),
-        iced::widget::Space::new().width(Length::Fill)._boxed(),
     ];
     if !locale.follow_system && locale.system_locale.is_some() {
         items.push(t::secondary(
@@ -259,7 +262,7 @@ fn header<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ._boxed()
 }
 
-/// O._boxed()ne selectable locale row in the primary-tinted selected treatment.
+/// One selectable locale row in the primary-tinted selected treatment.
 fn row_for<'a>(studio: &'a Studio, theme: &'a Theme, locale: Locale) -> Ui<'a> {
     let info = locale.info();
     let state = &studio.locale;

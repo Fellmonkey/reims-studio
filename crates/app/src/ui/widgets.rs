@@ -218,7 +218,11 @@ pub fn overlay_list<'a>(
     // Gutter on the scrollbar side (right in LTR, left in RTL, like
     // scroll_box_dir): the overlay scrollbar draws over the content edge,
     // so rows must stop short of it instead of running underneath.
-    let (left, right) = if rtl { (14.0, 0.0) } else { (0.0, 14.0) };
+    let (left, right) = if rtl {
+        (tokens::SCROLL_GUTTER, 0.0)
+    } else {
+        (0.0, tokens::SCROLL_GUTTER)
+    };
     let list: Ui<'a> = container(column(rows).spacing(tokens::GAP_XS).width(Length::Fill))
         .width(Length::Fill)
         .padding(iced::Padding {
@@ -335,7 +339,7 @@ pub fn modal<'a>(
         .title(title.into())
         .description(description.into())
         .content(body)
-        .footer(row(footer).spacing(tokens::GAP_XS).wrap())
+        .footer(row(footer).spacing(tokens::GAP_SM).wrap())
         .on_close(on_close)
         .into()
 }
@@ -363,7 +367,7 @@ pub fn finding_row<'a>(
             .width(Length::Fill)
             .padding(iced::Padding {
                 top: 0.0,
-                right: 16.0,
+                right: tokens::RTL_ROW_INSET,
                 bottom: 0.0,
                 left: 0.0,
             })
@@ -371,6 +375,7 @@ pub fn finding_row<'a>(
         column![badge, message]
             .spacing(tokens::GAP_XS)
             .width(Length::Fill)
+            .align_x(t::align_for(rtl))
             ._boxed()
     } else {
         row![badge, message].spacing(tokens::GAP_MD)._boxed()
@@ -379,7 +384,10 @@ pub fn finding_row<'a>(
     if let Some(action) = action {
         items.push(action);
     }
-    column(items).spacing(tokens::GAP_XS)._boxed()
+    column(items)
+        .spacing(tokens::GAP_XS)
+        .align_x(t::align_for(rtl))
+        ._boxed()
 }
 
 /// One selectable engine build row, shared by the Engine page and the
@@ -412,15 +420,20 @@ pub fn engine_build_row<'a>(
     {
         badges.push(t::badge(tr.tr("ep-badge-newer"), Tone::Warning));
     }
+    let mut title_items: Vec<Ui<'a>> = vec![
+        text(crate::catalog::engine_label(engine, &tr.translator))
+            .size(14.0)
+            .width(Length::Fill)
+            ._boxed(),
+        row(badges).spacing(tokens::GAP_XS)._boxed(),
+    ];
+    if tr.rtl() {
+        title_items.reverse();
+    }
     let content: Ui<'a> = column![
-        row![
-            text(crate::catalog::engine_label(engine, &tr.translator))
-                .size(14.0)
-                .width(Length::Fill),
-            row(badges).spacing(tokens::GAP_XS),
-        ]
-        .spacing(tokens::GAP_XS)
-        .align_y(iced::Alignment::Center),
+        row(title_items)
+            .spacing(tokens::GAP_XS)
+            .align_y(iced::Alignment::Center),
         t::muted(
             theme,
             tr.tr_args(
@@ -435,7 +448,7 @@ pub fn engine_build_row<'a>(
             ),
         ),
     ]
-    .spacing(2)
+    .spacing(tokens::GAP_2XS)
     ._boxed();
     t::selectable_row(
         theme,
@@ -457,15 +470,13 @@ pub fn doctor_fix_action<'a>(
 ) -> Option<Ui<'a>> {
     let tr = &studio.locale;
     if let Some(title) = fix_title {
-        Some(
-            shadcn_iced::button::button(tr.tr_args(
+        Some(t::secondary(
+            tr.tr_args(
                 "doctor-apply-fix",
                 &crate::i18n::make_args([("title", crate::i18n::str_arg(title))]),
-            ))
-            .variant(shadcn_iced::button::Variant::Secondary)
-            .on_press(Message::ApplyDoctorFix(finding.code.to_string()))
-            .into(),
-        )
+            ),
+            Message::ApplyDoctorFix(finding.code.to_string()),
+        ))
     } else if finding.level != Level::Ok {
         Some(t::secondary(
             tr.tr("doctor-how-to-fix"),

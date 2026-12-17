@@ -1,10 +1,15 @@
+#!/bin/sh
+set -eu
+
+__REIMS_PREAMBLE__
 log() { echo "reims-provision: $*"; }
 
 # Locate the writable macOS Data volume without touching the Sealed System Volume.
 resolve_data_root() {
     cand="$1"
     if [ -n "$cand" ]; then
-__REIMS_LIVE_ROOT_GUARD__        if [ -d "$cand/System/Volumes/Data/private/var/db/dslocal/nodes/Default" ]; then
+__REIMS_LIVE_ROOT_GUARD__
+        if [ -d "$cand/System/Volumes/Data/private/var/db/dslocal/nodes/Default" ]; then
             echo "$cand/System/Volumes/Data"
             return 0
         fi
@@ -133,7 +138,8 @@ else
     mkdir -p "$DS/users"
     if [ ! -f "$USER_PLIST" ]; then
         cat >"$USER_PLIST" <<'REIMS_USER_PLIST_EOF'
-__REIMS_USER_PLIST_XML__REIMS_USER_PLIST_EOF
+__REIMS_USER_PLIST_XML__
+REIMS_USER_PLIST_EOF
         /usr/bin/plutil -convert binary1 "$USER_PLIST" 2>/dev/null || true
         chown 0:0 "$USER_PLIST" 2>/dev/null || true
         chmod 600 "$USER_PLIST"

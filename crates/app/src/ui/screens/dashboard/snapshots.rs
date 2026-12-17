@@ -180,6 +180,7 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
                 // action buttons. Each block reads as one metadata
                 // entry: identity and actions on the first line, a
                 // single joined meta line under it.
+                let mut snapshot_blocks: Vec<Ui<'a>> = Vec::new();
                 for (index, snapshot) in list.snapshots.iter().enumerate() {
                     let restore_btn: Ui<'a> = t::secondary_enabled(
                         tr.tr("dash-restore"),
@@ -232,12 +233,18 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
                         snapshot_age_label(snapshot.created_at_unix, now_unix, &tr.translator),
                         vm_state,
                     );
-                    items.push(
+                    snapshot_blocks.push(
                         column![line1, t::muted(theme, meta)]
                             .spacing(tokens::GAP_2XS)
                             ._boxed(),
                     );
                 }
+                items.push(t::list_tray(
+                    theme,
+                    column(snapshot_blocks)
+                        .spacing(tokens::GAP_SM)
+                        .width(Length::Fill),
+                ));
             }
         }
     }
@@ -303,7 +310,7 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
                     .label(tr.tr("dash-snap-extended-l2"))
                     .on_toggle(Message::ToggleExtendedL2)
                     ._boxed(),
-                t::muted(theme, tr.tr("dash-snap-extended-l2-note")),
+                t::muted_inline(theme, tr.tr("dash-snap-extended-l2-note")),
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)

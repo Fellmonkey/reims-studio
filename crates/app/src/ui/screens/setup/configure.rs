@@ -13,7 +13,7 @@ use crate::ui::{format, tokens, widgets};
 use crate::{Field, InstallerKind, Message, Studio, catalog, selected};
 use iced::advanced::Widget as _;
 use iced::widget::{checkbox, column, container, row, slider, text};
-use iced::{Length, Theme};
+use iced::{Background, Border, Length, Theme};
 use reims_core::contracts::Resolution;
 use reims_core::prelude::EngineRelease;
 use reims_core::prelude::KeymapPreset;
@@ -69,6 +69,7 @@ const DEFAULT_RESOLUTION: &str = "1920x1080";
 /// Renders the guest configuration card.
 pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
+    let rtl = tr.rtl();
     let engine = selected(studio);
     let macos_select = macos_select(studio, engine, theme);
     let kind_labels = vec![
@@ -97,108 +98,237 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let resolution = resolution_picker(studio, theme);
     let display = display_presets(studio, theme);
     let network = network_presets(studio, theme);
+    let guest = guest_presets(studio, theme);
 
-    let mut body = column![
-        field(
-            studio.locale.rtl(),
-            tr.tr("cfg-name"),
-            &studio.vm_name,
-            tr.tr("cfg-name-placeholder"),
-            |value| { Message::Edit(Field::VmName, value) }
-        ),
-        format::maybe((!existing_disk).then(|| t::body(theme, tr.tr("cfg-version-question"))),),
-        format::maybe((!existing_disk).then_some(macos_select)),
-        t::body(theme, tr.tr("cfg-installer-source")),
-        installer_tabs,
-        t::muted(
-            theme,
-            match studio.installer.kind {
-                InstallerKind::Online => tr.tr("cfg-online-note"),
-                InstallerKind::Offline => tr.tr_args(
-                    "cfg-offline-note",
-                    &crate::i18n::make_args([(
-                        "version",
-                        crate::i18n::str_arg(&studio.form.macos_version)
-                    )]),
-                ),
-                InstallerKind::Custom => tr.tr("cfg-custom-note"),
-                InstallerKind::ExistingDisk => tr.tr("cfg-existing-note"),
-            }
-        ),
-        format::maybe(existing_disk.then(|| {
-            display_row(
-                checkbox(studio.form.raw_disk_passthrough)
-                    .label(tr.tr("cfg-raw-disk-toggle"))
-                    .on_toggle(Message::ToggleRawDiskPassthrough)
-                    ._boxed(),
-                tr.tr("cfg-raw-disk-tip"),
-            )
-        })),
-        format::maybe(
-            (existing_disk && studio.form.raw_disk_passthrough)
-                .then(|| { raw_disk_fields(studio, theme) }),
-        ),
-        format::maybe(
-            (studio.installer.kind == InstallerKind::Custom
-                || (existing_disk && !studio.form.raw_disk_passthrough))
-                .then(|| {
-                    row![
-                        container(field(
-                            studio.locale.rtl(),
-                            tr.tr(if existing_disk {
-                                "cfg-existing-path"
-                            } else {
-                                "cfg-image-path"
-                            }),
-                            &studio.installer.source,
-                            if existing_disk {
-                                tr.tr("cfg-existing-path-placeholder")
-                            } else {
-                                tr.tr("cfg-image-path-placeholder")
-                            },
-                            |value| Message::Edit(Field::InstallerSource, value),
-                        ))
-                        .width(Length::Fill),
-                        t::secondary(tr.tr("cfg-image-browse"), Message::PickInstallerImage),
-                    ]
-                    .spacing(tokens::GAP_SM)
-                    .align_y(iced::Alignment::Center)
-                    ._boxed()
-                }),
-        ),
-        t::divider(),
-        ram,
-        cpus,
-        format::maybe((!existing_disk).then_some(disk)),
-        display_row(
-            checkbox(studio.form.disk_extended_l2)
-                .label(tr.tr("cfg-disk-extended-l2"))
-                .on_toggle(Message::ToggleExtendedL2)
+    // System: VM identity, macOS version and what feeds the installer.
+    let mut system_fields: Vec<Ui<'a>> = vec![field(
+        rtl,
+        tr.tr("cfg-name"),
+        &studio.vm_name,
+        tr.tr("cfg-name-placeholder"),
+        |value| Message::Edit(Field::VmName, value),
+    )];
+    if !existing_disk {
+        system_fields.push(
+            column![t::body(theme, tr.tr("cfg-version-question")), macos_select,]
+                .spacing(tokens::GAP_XS)
                 ._boxed(),
-            tr.tr("cfg-disk-extended-l2-tip"),
-        ),
-        resolution,
-        display,
-        network,
-    ]
-    .spacing(tokens::GAP_MD);
+        );
+    }
+    system_fields.push(t::body(theme, tr.tr("cfg-installer-source")));
+    system_fields.push(installer_tabs);
+    system_fields.push(t::muted(
+        theme,
+        match studio.installer.kind {
+            InstallerKind::Online => tr.tr("cfg-online-note"),
+            InstallerKind::Offline => tr.tr_args(
+                "cfg-offline-note",
+                &crate::i18n::make_args([(
+                    "version",
+                    crate::i18n::str_arg(&studio.form.macos_version),
+                )]),
+            ),
+            InstallerKind::Custom => tr.tr("cfg-custom-note"),
+            InstallerKind::ExistingDisk => tr.tr("cfg-existing-note"),
+        },
+    ));
+    if existing_disk {
+        system_fields.push(display_row(
+            checkbox(studio.form.raw_disk_passthrough)
+                .label(tr.tr("cfg-raw-disk-toggle"))
+                .on_toggle(Message::ToggleRawDiskPassthrough)
+                ._boxed(),
+            tr.tr("cfg-raw-disk-tip"),
+        ));
+        if studio.form.raw_disk_passthrough {
+            system_fields.push(raw_disk_fields(studio, theme));
+        }
+    }
+    if studio.installer.kind == InstallerKind::Custom
+        || (existing_disk && !studio.form.raw_disk_passthrough)
+    {
+        system_fields.push(
+            row![
+                container(field(
+                    rtl,
+                    tr.tr(if existing_disk {
+                        "cfg-existing-path"
+                    } else {
+                        "cfg-image-path"
+                    }),
+                    &studio.installer.source,
+                    if existing_disk {
+                        tr.tr("cfg-existing-path-placeholder")
+                    } else {
+                        tr.tr("cfg-image-path-placeholder")
+                    },
+                    |value| Message::Edit(Field::InstallerSource, value),
+                ))
+                .width(Length::Fill),
+                t::secondary(tr.tr("cfg-image-browse"), Message::PickInstallerImage),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            ._boxed(),
+        );
+    }
+    let system = section(
+        theme,
+        rtl,
+        tr.tr("cfg-system-title"),
+        column(system_fields).spacing(tokens::GAP_SM)._boxed(),
+    );
 
+    // Hardware: the sizing sliders plus extended L2.
+    let mut hardware_fields: Vec<Ui<'a>> = vec![ram, cpus];
+    if !existing_disk {
+        hardware_fields.push(disk);
+    }
+    hardware_fields.push(display_row(
+        checkbox(studio.form.disk_extended_l2)
+            .label(tr.tr("cfg-disk-extended-l2"))
+            .on_toggle(Message::ToggleExtendedL2)
+            ._boxed(),
+        tr.tr("cfg-disk-extended-l2-tip"),
+    ));
+    let hardware = section(
+        theme,
+        rtl,
+        tr.tr("cfg-hardware-title"),
+        column(hardware_fields).spacing(tokens::GAP_MD)._boxed(),
+    );
+
+    let display_section = section(
+        theme,
+        rtl,
+        tr.tr("cfg-display-title"),
+        column![resolution, display]
+            .spacing(tokens::GAP_MD)
+            .width(Length::Fill)
+            ._boxed(),
+    );
+    let network_section = section(theme, rtl, tr.tr("cfg-network-title"), network);
+    let guest_section = section(theme, rtl, tr.tr("cfg-guest-title"), guest);
+    let keymap_section = section(
+        theme,
+        rtl,
+        tr.tr("cfg-keymap-title"),
+        column![
+            widgets::enum_tabs(
+                vec![tr.tr("cfg-keymap-raw"), tr.tr("cfg-keymap-mac")],
+                match studio.form.keymap.preset() {
+                    KeymapPreset::Mac => KeymapPreset::Mac,
+                    _ => KeymapPreset::Raw,
+                },
+                |index| match index {
+                    0 => KeymapPreset::Raw,
+                    _ => KeymapPreset::Mac,
+                },
+                Message::SetKeymapPreset,
+            ),
+            t::muted(theme, tr.tr("cfg-keymap-note")),
+        ]
+        .spacing(tokens::GAP_XS)
+        ._boxed(),
+    );
+
+    let mut sections: Vec<Ui<'a>> = Vec::new();
     if studio.form.vm_created {
-        body = body
-            .push(t::body(theme, tr.tr("cfg-created-title")))
-            .push(t::body(theme, tr.tr("recovery-steps")))
-            .push(t::muted(theme, tr.tr("recovery-note")));
+        sections.push(recovery_panel(theme, tr));
+    }
+    sections.extend([
+        system,
+        hardware,
+        display_section,
+        network_section,
+        guest_section,
+        keymap_section,
+    ]);
+    let mut body_items: Vec<Ui<'a>> = Vec::new();
+    for (index, section) in sections.into_iter().enumerate() {
+        if index > 0 {
+            body_items.push(t::divider());
+        }
+        body_items.push(section);
     }
     t::card_headed(
-        studio.locale.rtl(),
+        rtl,
         tr.tr("cfg-eyebrow"),
         tr.tr("cfg-title"),
         tr.tr("cfg-meta"),
         // Scrollable like the Doctor step: the full form (network and
         // display presets included) outgrows the wizard body at the
         // default window size, and the bottom rows must stay reachable.
-        t::scroll_box_dir(studio.locale.rtl(), body),
+        t::scroll_box_dir(rtl, column(body_items).spacing(tokens::GAP_LG)),
     )
+}
+
+/// One form section: a short primary rule beside the heading, then the
+/// group's fields. RTL mirrors the rule to the reading-start side.
+fn section<'a>(theme: &Theme, rtl: bool, title: String, content: Ui<'a>) -> Ui<'a> {
+    let palette = shadcn_iced::tokens(theme).palette;
+    let rule: Ui<'a> = container(text(""))
+        .width(Length::Fixed(3.0))
+        .height(Length::Fixed(14.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.primary)),
+            border: Border {
+                radius: 2.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+        ._boxed();
+    let label: Ui<'a> = text(title)
+        .size(15.0)
+        .color(palette.foreground)
+        .width(Length::Fill)
+        ._boxed();
+    let heading_parts: Vec<Ui<'a>> = if rtl {
+        vec![label, rule]
+    } else {
+        vec![rule, label]
+    };
+    column![
+        row(heading_parts)
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center),
+        content,
+    ]
+    .spacing(tokens::GAP_SM)
+    .width(Length::Fill)
+    ._boxed()
+}
+
+/// The post-creation Recovery checklist, set apart as a callout so it reads
+/// as the next thing to do once the VM exists rather than one more option.
+fn recovery_panel<'a>(theme: &Theme, tr: &LocaleState) -> Ui<'a> {
+    let palette = shadcn_iced::tokens(theme).palette;
+    container(
+        column![
+            t::body(theme, tr.tr("cfg-created-title")),
+            text(tr.tr("recovery-steps"))
+                .size(13.0)
+                .color(palette.foreground)
+                .width(Length::Fill)
+                ._boxed(),
+            t::muted(theme, tr.tr("recovery-note")),
+        ]
+        .spacing(tokens::GAP_XS)
+        .width(Length::Fill),
+    )
+    .padding(tokens::GAP_MD)
+    .width(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.muted)),
+        border: Border {
+            color: palette.primary,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    })
+    ._boxed()
 }
 
 /// Whether port forwards can be offered in `mode`: hostfwd exists
@@ -409,7 +539,6 @@ fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let mode = studio.form.network_mode;
     let forwards_on = forwards_enabled(mode);
     column![
-        t::body(theme, tr.tr("cfg-network-title")),
         t::body(theme, tr.tr("net-mode-title")),
         network_mode_tabs(studio),
         format::maybe((mode == NetworkMode::Bridge).then(|| bridge_section(studio, theme))),
@@ -453,135 +582,125 @@ fn network_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .wrap(),
             tr.tr("cfg-fwd-screen-tip"),
         ),
-        t::hint(
-            row![
-                checkbox(studio.form.auto_guest_setup)
-                    .label(tr.tr("cfg-auto-tools"))
-                    .on_toggle(Message::ToggleAutoGuestSetup),
-                t::badge(tr.tr("cfg-recommended-badge"), t::Tone::Success),
-            ]
-            .spacing(tokens::GAP_SM)
-            .align_y(iced::Alignment::Center)
-            .wrap(),
-            tr.tr("cfg-auto-tools-tip"),
-        ),
-        format::maybe(
-            (studio.installer.kind != InstallerKind::ExistingDisk).then(|| {
-                column![
-                    t::hint(
-                        checkbox(studio.form.autoinstall_enabled)
-                            .label(tr.tr("cfg-autoinstall"))
-                            .on_toggle(Message::ToggleAutoInstall),
-                        tr.tr("cfg-autoinstall-tip"),
-                    ),
-                    t::hint(
-                        row![
-                            checkbox(studio.form.autoinstall_sla_accepted)
-                                .label(tr.tr("cfg-autoinstall-sla"))
-                                .on_toggle(Message::ToggleAutoInstallSla),
-                        ]
-                        .spacing(tokens::GAP_SM)
-                        .align_y(iced::Alignment::Center)
-                        .wrap(),
-                        tr.tr("cfg-autoinstall-sla-tip"),
-                    ),
-                    field(
-                        studio.locale.rtl(),
-                        tr.tr("cfg-autoinstall-lang"),
-                        &studio.form.autoinstall_guest_lang,
-                        "en-US",
-                        |value| Message::Edit(Field::AutoInstallGuestLang, value),
-                    ),
-                    t::muted(theme, tr.tr("cfg-autoinstall-lang-tip")),
-                ]
-                .spacing(tokens::GAP_XS)
-                ._boxed()
-            })
-        ),
-        format::maybe(
-            (studio.installer.kind != InstallerKind::ExistingDisk).then(|| {
-                column![
-                    t::hint(
-                        checkbox(studio.form.provision_enabled)
-                            .label(tr.tr("cfg-provision"))
-                            .on_toggle(Message::ToggleProvision),
-                        tr.tr("cfg-provision-tip"),
-                    ),
-                    format::maybe(studio.form.provision_enabled.then(|| {
-                        column![
-                            t::muted(theme, tr.tr("cfg-provision-note")),
-                            field(
-                                studio.locale.rtl(),
-                                tr.tr("cfg-provision-full-name"),
-                                &studio.form.provision_full_name,
-                                tr.tr("cfg-provision-full-name-placeholder"),
-                                |value| Message::Edit(Field::ProvisionFullName, value),
-                            ),
-                            field(
-                                studio.locale.rtl(),
-                                tr.tr("cfg-provision-account"),
-                                &studio.form.provision_account_name,
-                                tr.tr("cfg-provision-account-placeholder"),
-                                |value| Message::Edit(Field::ProvisionAccountName, value),
-                            ),
-                            provision_password_field(studio),
-                            t::body(theme, tr.tr("cfg-provision-appearance")),
-                            widgets::enum_tabs(
-                                vec![
-                                    tr.tr("cfg-provision-appearance-auto"),
-                                    tr.tr("cfg-provision-appearance-light"),
-                                    tr.tr("cfg-provision-appearance-dark"),
-                                ],
-                                studio.form.provision_appearance,
-                                |index| match index {
-                                    0 => reims_core::contracts::ProvisionAppearance::Auto,
-                                    1 => reims_core::contracts::ProvisionAppearance::Light,
-                                    _ => reims_core::contracts::ProvisionAppearance::Dark,
-                                },
-                                provision_appearance_message,
-                            ),
-                            t::muted(theme, tr.tr("cfg-provision-appearance-tip")),
-                            t::hint(
-                                row![
-                                    checkbox(studio.form.provision_sla_accepted)
-                                        .label(tr.tr("cfg-provision-sla"))
-                                        .on_toggle(Message::ToggleProvisionSla),
-                                ]
-                                .spacing(tokens::GAP_SM)
-                                .align_y(iced::Alignment::Center)
-                                .wrap(),
-                                tr.tr("cfg-provision-sla-tip"),
-                            ),
-                        ]
-                        .spacing(tokens::GAP_XS)
-                        ._boxed()
-                    })),
-                ]
-                .spacing(tokens::GAP_XS)
-                ._boxed()
-            })
-        ),
-        column![
-            t::body(theme, tr.tr("cfg-keymap-title")),
-            widgets::enum_tabs(
-                vec![tr.tr("cfg-keymap-raw"), tr.tr("cfg-keymap-mac")],
-                match studio.form.keymap.preset() {
-                    KeymapPreset::Mac => KeymapPreset::Mac,
-                    _ => KeymapPreset::Raw,
-                },
-                |index| match index {
-                    0 => KeymapPreset::Raw,
-                    _ => KeymapPreset::Mac,
-                },
-                Message::SetKeymapPreset,
-            ),
-            t::muted(theme, tr.tr("cfg-keymap-note")),
-        ]
-        .spacing(tokens::GAP_XS),
         t::muted(theme, tr.tr("cfg-network-note")),
     ]
     .spacing(tokens::GAP_XS)
     ._boxed()
+}
+
+/// Guest extras: automatic guest tools, the unattended installer and the
+/// first-boot account provisioning. Grouped apart from networking so the
+/// network section stays about reachability.
+fn guest_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    let rtl = studio.locale.rtl();
+    let existing_disk = studio.installer.kind == InstallerKind::ExistingDisk;
+    let mut rows: Vec<Ui<'a>> = vec![t::hint(
+        row![
+            checkbox(studio.form.auto_guest_setup)
+                .label(tr.tr("cfg-auto-tools"))
+                .on_toggle(Message::ToggleAutoGuestSetup),
+            t::badge(tr.tr("cfg-recommended-badge"), t::Tone::Success),
+        ]
+        .spacing(tokens::GAP_SM)
+        .align_y(iced::Alignment::Center)
+        .wrap(),
+        tr.tr("cfg-auto-tools-tip"),
+    )];
+    if !existing_disk {
+        rows.push(t::divider());
+        rows.push(
+            column![
+                t::hint(
+                    checkbox(studio.form.autoinstall_enabled)
+                        .label(tr.tr("cfg-autoinstall"))
+                        .on_toggle(Message::ToggleAutoInstall),
+                    tr.tr("cfg-autoinstall-tip"),
+                ),
+                t::hint(
+                    row![
+                        checkbox(studio.form.autoinstall_sla_accepted)
+                            .label(tr.tr("cfg-autoinstall-sla"))
+                            .on_toggle(Message::ToggleAutoInstallSla),
+                    ]
+                    .spacing(tokens::GAP_SM)
+                    .align_y(iced::Alignment::Center)
+                    .wrap(),
+                    tr.tr("cfg-autoinstall-sla-tip"),
+                ),
+                field(
+                    rtl,
+                    tr.tr("cfg-autoinstall-lang"),
+                    &studio.form.autoinstall_guest_lang,
+                    "en-US",
+                    |value| Message::Edit(Field::AutoInstallGuestLang, value),
+                ),
+                t::muted(theme, tr.tr("cfg-autoinstall-lang-tip")),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed(),
+        );
+        rows.push(t::divider());
+        let mut provision_rows: Vec<Ui<'a>> = vec![t::hint(
+            checkbox(studio.form.provision_enabled)
+                .label(tr.tr("cfg-provision"))
+                .on_toggle(Message::ToggleProvision),
+            tr.tr("cfg-provision-tip"),
+        )];
+        if studio.form.provision_enabled {
+            let detail: Vec<Ui<'a>> = vec![
+                t::muted(theme, tr.tr("cfg-provision-note")),
+                field(
+                    rtl,
+                    tr.tr("cfg-provision-full-name"),
+                    &studio.form.provision_full_name,
+                    tr.tr("cfg-provision-full-name-placeholder"),
+                    |value| Message::Edit(Field::ProvisionFullName, value),
+                ),
+                field(
+                    rtl,
+                    tr.tr("cfg-provision-account"),
+                    &studio.form.provision_account_name,
+                    tr.tr("cfg-provision-account-placeholder"),
+                    |value| Message::Edit(Field::ProvisionAccountName, value),
+                ),
+                provision_password_field(studio),
+                t::body(theme, tr.tr("cfg-provision-appearance")),
+                widgets::enum_tabs(
+                    vec![
+                        tr.tr("cfg-provision-appearance-auto"),
+                        tr.tr("cfg-provision-appearance-light"),
+                        tr.tr("cfg-provision-appearance-dark"),
+                    ],
+                    studio.form.provision_appearance,
+                    |index| match index {
+                        0 => reims_core::contracts::ProvisionAppearance::Auto,
+                        1 => reims_core::contracts::ProvisionAppearance::Light,
+                        _ => reims_core::contracts::ProvisionAppearance::Dark,
+                    },
+                    provision_appearance_message,
+                ),
+                t::muted(theme, tr.tr("cfg-provision-appearance-tip")),
+                t::hint(
+                    row![
+                        checkbox(studio.form.provision_sla_accepted)
+                            .label(tr.tr("cfg-provision-sla"))
+                            .on_toggle(Message::ToggleProvisionSla),
+                    ]
+                    .spacing(tokens::GAP_SM)
+                    .align_y(iced::Alignment::Center)
+                    .wrap(),
+                    tr.tr("cfg-provision-sla-tip"),
+                ),
+            ];
+            provision_rows.push(t::inset_panel(
+                theme,
+                column(detail).spacing(tokens::GAP_XS),
+            ));
+        }
+        rows.push(column(provision_rows).spacing(tokens::GAP_XS)._boxed());
+    }
+    column(rows).spacing(tokens::GAP_SM)._boxed()
 }
 
 /// Maps an appearance tab pick onto the generic edit channel (the
@@ -628,7 +747,6 @@ fn provision_password_field<'a>(studio: &'a Studio) -> Ui<'a> {
 fn display_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     column![
-        t::body(theme, tr.tr("cfg-display-title")),
         display_row(
             row![
                 t::body(theme, tr.tr("cfg-display-count")),
@@ -815,7 +933,7 @@ fn raw_disk_fields<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 tr.tr("cfg-raw-disk-probe"),
                 (!studio.form.raw_disks_probing).then_some(Message::ProbeRawDisks),
             ),
-            t::muted(theme, tr.tr("cfg-raw-disk-note")),
+            t::muted_inline(theme, tr.tr("cfg-raw-disk-note")),
         ]
         .spacing(tokens::GAP_SM)
         .align_y(iced::Alignment::Center)
@@ -1221,19 +1339,26 @@ fn slider_block<'a>(
     hint: String,
     recommended: bool,
 ) -> Ui<'a> {
-    let value_row = row![
-        text(label.into())
-            .size(13.0)
-            .width(Length::Fixed(tokens::LABEL_W)),
-        text(value).size(13.0),
-        if recommended {
-            t::badge(studio.locale.tr("cfg-recommended-badge"), t::Tone::Success)
-        } else {
-            widgets::placeholder()
-        },
-    ]
-    .spacing(tokens::GAP_SM)
-    .align_y(iced::Alignment::Center);
+    let rtl = studio.locale.rtl();
+    let label: Ui<'a> = text(label.into())
+        .size(13.0)
+        .width(Length::Fixed(tokens::LABEL_W))
+        .align_x(t::align_for(rtl))
+        ._boxed();
+    let value: Ui<'a> = text(value).size(13.0)._boxed();
+    let mut parts: Vec<Ui<'a>> = vec![label, value];
+    if recommended {
+        parts.push(t::badge(
+            studio.locale.tr("cfg-recommended-badge"),
+            t::Tone::Success,
+        ));
+    }
+    if rtl {
+        parts.reverse();
+    }
+    let value_row = row(parts)
+        .spacing(tokens::GAP_SM)
+        .align_y(iced::Alignment::Center);
     column![value_row, control, t::muted(theme, hint)]
         .spacing(tokens::GAP_XS)
         ._boxed()

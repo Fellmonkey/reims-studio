@@ -15,12 +15,19 @@ use reims_core::prelude::EngineRelease;
 /// Renders the engine selection card.
 pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
+    let rtl = studio.locale.rtl();
     if studio.engines.is_empty() {
-        return t::empty_state(
-            tr.tr("engine-empty-title"),
-            tr.tr("engine-empty-hint"),
-            tr.tr("engine-empty-action"),
-            Message::RefreshCatalog,
+        return t::card_headed(
+            rtl,
+            tr.tr("engine-eyebrow"),
+            tr.tr("engine-title"),
+            tr.tr("engine-meta"),
+            t::empty_state(
+                tr.tr("engine-empty-title"),
+                tr.tr("engine-empty-hint"),
+                tr.tr("engine-empty-action"),
+                Message::RefreshCatalog,
+            ),
         );
     }
     let rows: Vec<Ui<'a>> = studio
@@ -31,15 +38,16 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .map(|(index, engine)| widgets::engine_build_row(studio, theme, index, engine, false))
         .collect();
     let engine_items: Ui<'a> = if rows.is_empty() {
-        t::muted(theme, tr.tr("engine-none-channel"))
+        t::inset_panel(theme, t::muted(theme, tr.tr("engine-none-channel")))
     } else {
         let list = t::list_tray(
             theme,
             column(rows).spacing(tokens::GAP_XS).width(Length::Fill),
         );
+        let list_height = if widgets::wide(studio) { 360.0 } else { 280.0 };
         shadcn_iced::scroll_area::scroll_area(list)
             .width(Length::Fill)
-            .height(Length::Fixed(360.0))
+            .height(Length::Fixed(list_height))
             .into()
     };
     let detail: Ui<'a> = match selected(studio) {
@@ -57,7 +65,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     column![
                         t::badge(tr.tr("engine-ai-summary"), Tone::Success),
                         container(t::scroll_box_dir(
-                            studio.locale.rtl(),
+                            rtl,
                             text(summary).size(12.0).width(Length::Fill)
                         ))
                         .height(tokens::LOG_VIEW_H),
@@ -68,7 +76,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             let changelog_view: Ui<'a> = if entries.is_empty() {
                 match engine.changelog.as_deref() {
                     Some(changelog) => container(t::scroll_box_dir(
-                        studio.locale.rtl(),
+                        rtl,
                         text(changelog).size(12.0).width(Length::Fill),
                     ))
                     .height(tokens::LOG_VIEW_H)
@@ -92,7 +100,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         .spacing(tokens::GAP_XS),
                     );
                 }
-                container(t::scroll_box_dir(studio.locale.rtl(), Ui::from(accordion)))
+                container(t::scroll_box_dir(rtl, Ui::from(accordion)))
                     .height(tokens::LOG_VIEW_H)
                     .width(Length::Fill)
                     ._boxed()
@@ -101,7 +109,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             // history. Everything else about the build (channel, host,
             // size, macOS range, date) already reads in the list rows, so
             // no metadata block repeats it here.
-            column![
+            let inner: Ui<'a> = column![
                 text(catalog::engine_label(engine, &tr.translator))
                     .size(15.0)
                     .width(Length::Fill),
@@ -115,9 +123,10 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 changelog_view,
             ]
             .spacing(tokens::GAP_SM)
-            ._boxed()
+            ._boxed();
+            t::inset_panel(theme, inner)
         }
-        None => t::muted(theme, tr.tr("engine-select-hint")),
+        None => t::inset_panel(theme, t::muted(theme, tr.tr("engine-select-hint"))),
     };
     let actions: Ui<'a> = match selected(studio) {
         Some(engine) => row![
@@ -130,23 +139,30 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             t::secondary(tr.tr("engine-open-release"), Message::OpenRelease),
         ]
         .spacing(tokens::GAP_SM)
+        .align_y(iced::Alignment::Center)
         .wrap()
         ._boxed(),
         None => widgets::placeholder(),
     };
     // Two columns: the build list and the selected build's
-    // summary/history (mirrored in RTL).
-    let list_col: Ui<'a> = container(engine_items)
-        .width(Length::FillPortion(2))
-        ._boxed();
-    let detail_col: Ui<'a> = container(detail).width(Length::FillPortion(3))._boxed();
-    let two_cols: Ui<'a> = {
-        let items: Vec<Ui<'a>> = if studio.locale.rtl() {
+    // summary/history (mirrored in RTL). Narrow windows stack them so the
+    // detail keeps a readable width instead of being squeezed.
+    let two_cols: Ui<'a> = if widgets::wide(studio) {
+        let list_col: Ui<'a> = container(engine_items)
+            .width(Length::FillPortion(2))
+            ._boxed();
+        let detail_col: Ui<'a> = container(detail).width(Length::FillPortion(3))._boxed();
+        let items: Vec<Ui<'a>> = if rtl {
             vec![detail_col, list_col]
         } else {
             vec![list_col, detail_col]
         };
         row(items).spacing(tokens::GAP_LG)._boxed()
+    } else {
+        column![engine_items, detail]
+            .spacing(tokens::GAP_LG)
+            .width(Length::Fill)
+            ._boxed()
     };
     let channel_help = tr.tr(match studio.channel {
         reims_core::prelude::Channel::Master => "channel-help-master",
@@ -154,12 +170,12 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         reims_core::prelude::Channel::Patched => "channel-help-patched",
     });
     t::card_headed(
-        studio.locale.rtl(),
+        rtl,
         tr.tr("engine-eyebrow"),
         tr.tr("engine-title"),
         tr.tr("engine-meta"),
         t::scroll_box_dir(
-            studio.locale.rtl(),
+            rtl,
             column![
                 widgets::enum_tabs(
                     widgets::labels_vec(&CHANNEL_LABELS),
@@ -172,7 +188,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 actions,
                 row![
                     t::secondary(tr.tr("engine-refresh"), Message::RefreshCatalog),
-                    t::muted(
+                    t::muted_inline(
                         theme,
                         tr.tr(match studio.catalog_state {
                             crate::CatalogState::Remote => "engine-source-remote",
@@ -181,7 +197,9 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         })
                     ),
                 ]
-                .spacing(tokens::GAP_MD),
+                .spacing(tokens::GAP_MD)
+                .align_y(iced::Alignment::Center)
+                .wrap(),
             ]
             .spacing(tokens::GAP_LG)
             .width(Length::Fill),
@@ -191,20 +209,28 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 
 /// Install control for the selected build: progress while downloading,
 /// retry after a failure, an installed badge, or the download button.
-fn install_control<'a>(studio: &'a Studio, _theme: &'a Theme, engine: &EngineRelease) -> Ui<'a> {
+fn install_control<'a>(studio: &'a Studio, theme: &'a Theme, engine: &EngineRelease) -> Ui<'a> {
     let tr = &studio.locale;
     let installed = catalog::engine_is_installed(&studio.portable_root, engine);
     if studio.engine_install.installing {
-        // The bar is the only progress display; the busy toast carries
-        // the same numbers, so the card does not repeat them.
+        let downloaded = studio.engine_install.downloaded;
+        let total = studio.engine_install.total;
+        // The bar and byte counter keep the download state legible in the
+        // step itself, alongside the busy toast with the same numbers.
         column![
-            t::bytes(
-                studio.engine_install.downloaded,
-                studio.engine_install.total
-            ),
-            t::secondary(tr.tr("engine-cancel-download"), Message::CancelInstall),
+            t::bytes(downloaded, total),
+            row![
+                t::muted_inline(
+                    theme,
+                    format!("{} / {}", format::bytes(downloaded), format::bytes(total)),
+                ),
+                t::secondary(tr.tr("engine-cancel-download"), Message::CancelInstall),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            .wrap(),
         ]
-        .spacing(tokens::GAP_SM)
+        .spacing(tokens::GAP_XS)
         ._boxed()
     } else if studio.engine_install.failed {
         column![

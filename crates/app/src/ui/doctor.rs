@@ -239,7 +239,14 @@ pub(crate) fn panel<'a>(
     let mut items: Vec<Ui<'a>> = Vec::with_capacity(groups.len() + 2);
     items.push(summary(theme, tr, blockers, warnings, passed, total));
     if total > 0 {
-        items.push(status_bar(theme, blockers, warnings, passed, total));
+        items.push(status_bar(
+            theme,
+            tr.locale().is_rtl(),
+            blockers,
+            warnings,
+            passed,
+            total,
+        ));
     }
     for group in &groups {
         items.push(area_section(theme, tr, group, action));
@@ -256,7 +263,7 @@ fn summary<'a>(
     passed: usize,
     total: usize,
 ) -> Ui<'a> {
-    let badges: Vec<Ui<'a>> = vec![
+    let mut badges: Vec<Ui<'a>> = vec![
         t::badge(
             tr.format_count(
                 "doctor-blockers",
@@ -276,7 +283,10 @@ fn summary<'a>(
             Tone::Success,
         ),
     ];
-    let badges_row: Ui<'a> = row(badges).spacing(layout::GAP_SM)._boxed();
+    if tr.locale().is_rtl() {
+        badges.reverse();
+    }
+    let badges_row: Ui<'a> = row(badges).spacing(layout::GAP_SM).wrap()._boxed();
     column![
         badges_row,
         t::muted(
@@ -297,6 +307,7 @@ fn summary<'a>(
 /// A thin segmented bar showing the share of blockers, warnings and passes.
 fn status_bar<'a>(
     theme: &Theme,
+    rtl: bool,
     blockers: usize,
     warnings: usize,
     passed: usize,
@@ -327,11 +338,14 @@ fn status_bar<'a>(
             })
             ._boxed()
     };
-    let parts: Vec<Ui<'a>> = vec![
+    let mut parts: Vec<Ui<'a>> = vec![
         segment(blockers, palette.destructive),
         segment(warnings, palette.chart[1]),
         segment(passed, palette.primary),
     ];
+    if rtl {
+        parts.reverse();
+    }
     container(row(parts))
         .width(Length::Fill)
         .height(6.0)
@@ -430,21 +444,41 @@ fn area_header<'a, 'g>(
             ),
         )
     };
+    let rtl = tr.locale().is_rtl();
     let chevron: Ui<'a> = match Icon::from_name(if expanded {
         "chevron-down"
+    } else if rtl {
+        "chevron-left"
     } else {
         "chevron-right"
     }) {
         Some(icon) => icon.sized(14)._boxed(),
-        None => text(if expanded { "▾" } else { "▸" }).size(12.0)._boxed(),
+        None => text(if expanded {
+            "▾"
+        } else if rtl {
+            "◂"
+        } else {
+            "▸"
+        })
+        .size(12.0)
+        ._boxed(),
     };
-    row![glyph, text(group.area.title(tr)).size(14.0), status]
+    let mut items: Vec<Ui<'a>> = vec![
+        glyph,
+        text(group.area.title(tr)).size(14.0)._boxed(),
+        status,
+        iced::widget::Space::new().width(Length::Fill)._boxed(),
+        chevron,
+    ];
+    // In LTR the chevron sits at the row's right edge (reading end); in
+    // RTL the whole header mirrors so the glyph starts at the right and the
+    // chevron lands at the left, still at the reading end.
+    if rtl {
+        items.reverse();
+    }
+    row(items)
         .spacing(layout::GAP_SM)
         .align_y(iced::Alignment::Center)
-        // The chevron sits at the row's right edge on every section, whatever
-        // the status beside the title happens to be.
-        .push(iced::widget::Space::new().width(Length::Fill)._boxed())
-        .push(chevron)
         .width(Length::Fill)
         .padding(2)
         ._boxed()

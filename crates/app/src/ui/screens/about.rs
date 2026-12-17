@@ -236,7 +236,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                                     .width(Length::Fill)
                                     .padding(iced::Padding {
                                         top: 0.0,
-                                        right: 16.0,
+                                        right: tokens::RTL_ROW_INSET,
                                         bottom: 0.0,
                                         left: 0.0,
                                     })

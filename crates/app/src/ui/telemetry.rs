@@ -384,7 +384,7 @@ fn meter_row<'a>(meter: &Meter, theme: &Theme, rtl: bool) -> Ui<'a> {
             .width(Length::Fill)
             .padding(iced::Padding {
                 top: 0.0,
-                right: 16.0,
+                right: layout::RTL_ROW_INSET,
                 bottom: 0.0,
                 left: 0.0,
             })
@@ -396,8 +396,12 @@ fn meter_row<'a>(meter: &Meter, theme: &Theme, rtl: bool) -> Ui<'a> {
     // wrapped awkwardly mid-phrase in LTR and overflowed the narrow card
     // in RTL (long Arabic captions are single lines wider than the
     // remaining row space).
+    let mut title_items: Vec<Ui<'a>> = vec![glyph, text(meter.title.clone()).size(13.0)._boxed()];
+    if rtl {
+        title_items.reverse();
+    }
     let header: Ui<'a> = Column::with_children([
-        row![glyph, text(meter.title.clone()).size(13.0)]
+        row(title_items)
             .spacing(layout::GAP_SM)
             .align_y(iced::Alignment::Center)
             ._boxed(),
@@ -405,13 +409,13 @@ fn meter_row<'a>(meter: &Meter, theme: &Theme, rtl: bool) -> Ui<'a> {
     ])
     .spacing(layout::GAP_2XS)
     ._boxed();
-    let legend: Vec<Ui<'a>> = meter
+    let mut legend: Vec<Ui<'a>> = meter
         .segments
         .iter()
         .filter(|segment| segment.value > 0)
         .map(|segment| {
             let fill = color(segment.kind, tokens(theme));
-            let dot = container(text(""))
+            let dot: Ui<'a> = container(text(""))
                 .width(8.0)
                 .height(8.0)
                 .style(move |_| container::Style {
@@ -421,31 +425,38 @@ fn meter_row<'a>(meter: &Meter, theme: &Theme, rtl: bool) -> Ui<'a> {
                         ..Border::default()
                     },
                     ..container::Style::default()
-                });
-            row![
-                dot,
-                text(format!(
-                    "{} {}",
-                    segment.label,
-                    format_value(meter.unit, segment.value)
-                ))
-                .size(12.0),
-            ]
-            .spacing(layout::GAP_2XS)
-            .align_y(iced::Alignment::Center)
-            ._boxed()
+                })
+                ._boxed();
+            let label: Ui<'a> = text(format!(
+                "{} {}",
+                segment.label,
+                format_value(meter.unit, segment.value)
+            ))
+            .size(12.0)
+            ._boxed();
+            let mut items = vec![dot, label];
+            if rtl {
+                items.reverse();
+            }
+            row(items)
+                .spacing(layout::GAP_2XS)
+                .align_y(iced::Alignment::Center)
+                ._boxed()
         })
         .collect();
+    if rtl {
+        legend.reverse();
+    }
     Column::with_children([
         header,
-        bar(meter, theme),
+        bar(meter, theme, rtl),
         row(legend).spacing(layout::GAP_MD).wrap()._boxed(),
     ])
     .spacing(layout::GAP_XS)
     ._boxed()
 }
 
-fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
+fn bar<'a>(meter: &Meter, theme: &Theme, rtl: bool) -> Ui<'a> {
     let palette = tokens(theme).palette;
     if meter.total == 0 {
         return container(text(""))
@@ -480,7 +491,7 @@ fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
         portions.push(portion);
         colors.push(color(segment.kind, tokens(theme)));
     }
-    let parts: Vec<Ui<'a>> = colors
+    let mut parts: Vec<Ui<'a>> = colors
         .into_iter()
         .zip(portions)
         .map(|(fill, portion)| {
@@ -498,6 +509,9 @@ fn bar<'a>(meter: &Meter, theme: &Theme) -> Ui<'a> {
                 ._boxed()
         })
         .collect();
+    if rtl {
+        parts.reverse();
+    }
     // The track is the groove the segments sit in: recessed a step below
     // the panel they are drawn on, with the border to say so.
     container(row(parts).spacing(1.0))

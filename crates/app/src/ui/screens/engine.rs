@@ -35,6 +35,15 @@ pub(crate) fn channel_at(index: usize) -> Channel {
     CHANNELS.get(index).copied().unwrap_or(Channel::Patched)
 }
 
+/// Localized channel name for tabs, values and sentences.
+pub(crate) fn channel_label(tr: &crate::state::LocaleState, channel: Channel) -> String {
+    tr.tr(match channel {
+        Channel::Master => "engine-channel-master",
+        Channel::Development => "engine-channel-development",
+        Channel::Patched => "engine-channel-patched",
+    })
+}
+
 /// Renders the engine page.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
@@ -53,7 +62,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let detail = detail(studio, theme);
     // Wide windows keep the list/detail row; narrow ones stack them so the
     // detail card keeps a readable width instead of being squeezed.
-    let body: Ui<'a> = if widgets::wide(studio) {
+    let body: Ui<'a> = if widgets::extra_wide(studio) {
         row![
             column![builds].width(Length::Fixed(380.0)),
             column![detail].width(Length::Fill),
@@ -101,41 +110,52 @@ fn summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         CatalogState::Cached => "ep-src-cached",
         CatalogState::Empty => "ep-src-empty",
     });
+    let rtl = studio.locale.rtl();
+    let stats = [
+        (tr.tr("ep-kv-active"), active),
+        (tr.tr("kv-channel"), channel_label(tr, studio.channel)),
+        (tr.tr("ep-kv-installed-here"), format!("{installed}")),
+        (tr.tr("ep-kv-catalog"), source),
+    ];
+    let overview: Ui<'a> = if widgets::wide(studio) {
+        let cell = |(label, value): &(String, String)| {
+            widgets::kv_cell(theme, rtl, label.clone(), value.clone())
+        };
+        column![
+            row![cell(&stats[0]), cell(&stats[1])]
+                .spacing(tokens::GAP_LG)
+                ._boxed(),
+            row![cell(&stats[2]), cell(&stats[3])]
+                .spacing(tokens::GAP_LG)
+                ._boxed(),
+        ]
+        .spacing(tokens::GAP_SM)
+        ._boxed()
+    } else {
+        column(
+            stats
+                .into_iter()
+                .map(|(label, value)| widgets::kv(theme, rtl, label, value))
+                .collect::<Vec<_>>(),
+        )
+        .spacing(tokens::GAP_SM)
+        ._boxed()
+    };
     t::card_headed(
-        studio.locale.rtl(),
-        tr.tr("page-engine"),
+        rtl,
+        "",
         tr.tr("ep-summary-title"),
         tr.tr("ep-summary-meta"),
         column![
-            row![
-                widgets::kv(theme, studio.locale.rtl(), tr.tr("ep-kv-active"), active),
-                widgets::kv(
-                    theme,
-                    studio.locale.rtl(),
-                    tr.tr("kv-channel"),
-                    studio.channel.to_string()
-                ),
-                widgets::kv(
-                    theme,
-                    studio.locale.rtl(),
-                    tr.tr("ep-kv-installed-here"),
-                    format!("{installed}")
-                ),
-                widgets::kv(theme, studio.locale.rtl(), tr.tr("ep-kv-catalog"), source),
-            ]
-            .spacing(tokens::GAP_LG)
-            .wrap(),
+            overview,
             t::muted(theme, tr.tr("ep-summary-body")),
-            row![
-                t::secondary(tr.tr("engine-refresh"), Message::RefreshCatalog),
-                t::secondary(
-                    tr.tr("ep-build-docs"),
-                    Message::OpenDoc(
-                        "https://github.com/Fellmonkey/reims-studio/blob/main/docs/ENGINE.md"
-                            .to_owned(),
-                    ),
+            row![t::secondary(
+                tr.tr("ep-build-docs"),
+                Message::OpenDoc(
+                    "https://github.com/Fellmonkey/reims-studio/blob/main/docs/ENGINE.md"
+                        .to_owned(),
                 ),
-            ]
+            ),]
             .spacing(tokens::GAP_SM)
             .wrap(),
         ]
@@ -148,7 +168,10 @@ fn summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 fn build_list<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     let channel_tabs = widgets::enum_tabs(
-        widgets::labels_vec(&CHANNEL_LABELS),
+        CHANNELS
+            .iter()
+            .map(|channel| channel_label(tr, *channel))
+            .collect(),
         studio.channel,
         channel_at,
         Message::Channel,
@@ -184,7 +207,7 @@ fn build_list<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     });
     t::card_headed(
         studio.locale.rtl(),
-        tr.tr("page-engine"),
+        "",
         tr.tr("ep-builds-title"),
         tr.tr("engine-meta"),
         column![
@@ -193,9 +216,10 @@ fn build_list<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             rows,
             row![
                 t::secondary(tr.tr("engine-refresh"), Message::RefreshCatalog),
-                t::muted(theme, source),
+                t::muted_inline(theme, source),
             ]
             .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
             .wrap(),
         ]
         .spacing(tokens::GAP_MD)
@@ -206,10 +230,11 @@ fn build_list<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 /// Right column: everything about the selected build.
 fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
+    let rtl = tr.rtl();
     let Some(engine) = selected(studio) else {
         return t::card_headed(
             studio.locale.rtl(),
-            tr.tr("page-engine"),
+            "",
             tr.tr("ep-none-title"),
             tr.tr("engine-meta"),
             t::empty_state(
@@ -222,7 +247,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     };
     let installed = crate::catalog::engine_is_installed(&studio.portable_root, engine);
     let active = studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str());
-    let mut badges: Vec<Ui<'a>> = vec![t::badge(engine.channel.to_string(), Tone::Info)];
+    let mut badges: Vec<Ui<'a>> = vec![t::badge(channel_label(tr, engine.channel), Tone::Info)];
     if active {
         badges.push(t::badge(tr.tr("ep-active-vm"), Tone::Success));
     } else if installed {
@@ -293,9 +318,12 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     // above it (the actions were unreachable).
     let changelog_view: Ui<'a> = if entries.is_empty() {
         match engine.changelog.as_deref() {
-            Some(raw) => container(text(raw).size(12.0).width(Length::Fill))
-                .height(tokens::LOG_VIEW_H)
-                ._boxed(),
+            Some(raw) => container(t::scroll_box_dir(
+                studio.locale.rtl(),
+                text(raw).size(12.0).width(Length::Fill),
+            ))
+            .height(tokens::LOG_VIEW_H)
+            ._boxed(),
             None => t::muted(theme, tr.tr("engine-no-changelog")),
         }
     } else {
@@ -349,7 +377,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                             ),
                             (
                                 "channel",
-                                crate::i18n::owned_arg(candidate.channel.to_string()),
+                                crate::i18n::owned_arg(channel_label(tr, candidate.channel)),
                             ),
                         ]),
                     ),
@@ -387,7 +415,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                                 ),
                                 (
                                     "channel",
-                                    crate::i18n::owned_arg(candidate.channel.to_string()),
+                                    crate::i18n::owned_arg(channel_label(tr, candidate.channel)),
                                 ),
                             ]),
                         ),
@@ -407,130 +435,128 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         _ => None,
     };
 
-    t::card_headed(
-        studio.locale.rtl(),
-        tr.tr("page-engine"),
-        tr.tr("ep-detail-title"),
-        tr.tr("ep-detail-meta"),
-        column![
+    let pairs: Vec<(String, String)> = vec![
+        (tr.tr("kv-host"), engine.os.to_string()),
+        (String::from("ABI"), engine.abi_version.to_string()),
+        (String::from("macOS"), engine.supported_macos_range.clone()),
+        (tr.tr("ep-kv-archive"), format::bytes(engine.archive_size)),
+        (
+            tr.tr("kv-built"),
+            engine
+                .built_at
+                .as_deref()
+                .map(|built| catalog::human_datetime(built, &tr.translator))
+                .unwrap_or_else(|| tr.tr("dash-unknown")),
+        ),
+        (
+            String::from("reims-vgpu"),
+            engine
+                .source_revision
+                .as_deref()
+                .map(short_revision)
+                .unwrap_or_else(|| tr.tr("dash-unknown")),
+        ),
+        (
+            tr.tr("ep-kv-qemu-fork"),
+            engine
+                .qemu_revision
+                .as_deref()
+                .map(short_revision)
+                .unwrap_or_else(|| tr.tr("dash-unknown")),
+        ),
+    ];
+    let checksum: Ui<'a> = row![
+        container(widgets::kv(
+            theme,
+            rtl,
+            "SHA-256",
+            engine.archive_sha256.chars().take(16).collect::<String>(),
+        ))
+        .width(Length::FillPortion(1))
+        ._boxed(),
+        t::secondary(
+            tr.tr("action-copy"),
+            Message::CopyText(engine.archive_sha256.clone()),
+        ),
+    ]
+    .spacing(tokens::GAP_SM)
+    .wrap()
+    ._boxed();
+    let metadata: Vec<Ui<'a>> = if widgets::wide(studio) {
+        let mut rows: Vec<Ui<'a>> = pairs[..6]
+            .chunks(2)
+            .map(|chunk| {
+                row![
+                    widgets::kv_cell(theme, rtl, chunk[0].0.clone(), chunk[0].1.clone()),
+                    widgets::kv_cell(theme, rtl, chunk[1].0.clone(), chunk[1].1.clone()),
+                ]
+                .spacing(tokens::GAP_LG)
+                ._boxed()
+            })
+            .collect();
+        rows.push(
             row![
-                text(catalog::engine_label(engine, &tr.translator))
-                    .size(18.0)
-                    .width(Length::Fill),
-                row(badges).spacing(tokens::GAP_XS)
+                widgets::kv_cell(theme, rtl, pairs[6].0.clone(), pairs[6].1.clone()),
+                container(checksum).width(Length::FillPortion(1))._boxed(),
             ]
-            .spacing(tokens::GAP_SM)
-            .align_y(iced::Alignment::Center)
-            .wrap(),
-            text(&engine.engine_id)
-                .size(11.0)
-                .font(iced::Font::MONOSPACE)
-                .color(shadcn_iced::tokens(theme).palette.muted_foreground)
+            .spacing(tokens::GAP_LG)
+            ._boxed(),
+        );
+        rows
+    } else {
+        let mut rows: Vec<Ui<'a>> = pairs
+            .into_iter()
+            .map(|(label, value)| widgets::kv(theme, rtl, label, value))
+            .collect();
+        rows.push(checksum);
+        rows
+    };
+    let mut detail_items: Vec<Ui<'a>> = vec![
+        row![
+            text(catalog::engine_label(engine, &tr.translator))
+                .size(18.0)
                 .width(Length::Fill),
-            t::muted(theme, tr.tr("ep-provenance")),
-            row![
-                widgets::kv_cell(
-                    theme,
-                    studio.locale.rtl(),
-                    tr.tr("kv-host"),
-                    engine.os.to_string()
-                ),
-                widgets::kv_cell(
-                    theme,
-                    studio.locale.rtl(),
-                    "ABI",
-                    engine.abi_version.to_string()
-                ),
-            ]
-            .spacing(tokens::GAP_LG),
-            row![
-                widgets::kv_cell(
-                    theme,
-                    studio.locale.rtl(),
-                    "macOS",
-                    engine.supported_macos_range.clone()
-                ),
-                widgets::kv_cell(
-                    theme,
-                    studio.locale.rtl(),
-                    tr.tr("ep-kv-archive"),
-                    format::bytes(engine.archive_size),
-                ),
-            ]
-            .spacing(tokens::GAP_LG),
-            row![
-                widgets::kv_cell(
-                    theme,
-                    studio.locale.rtl(),
-                    tr.tr("kv-built"),
-                    engine
-                        .built_at
-                        .as_deref()
-                        .map(|built| catalog::human_datetime(built, &tr.translator))
-                        .unwrap_or_else(|| tr.tr("dash-unknown")),
-                ),
-                widgets::kv_cell(
-                    theme,
-                    studio.locale.rtl(),
-                    "reims-vgpu",
-                    engine
-                        .source_revision
-                        .as_deref()
-                        .map(short_revision)
-                        .unwrap_or_else(|| tr.tr("dash-unknown")),
-                ),
-            ]
-            .spacing(tokens::GAP_LG),
-            row![
-                widgets::kv_cell(
-                    theme,
-                    studio.locale.rtl(),
-                    tr.tr("ep-kv-qemu-fork"),
-                    engine
-                        .qemu_revision
-                        .as_deref()
-                        .map(short_revision)
-                        .unwrap_or_else(|| tr.tr("dash-unknown")),
-                ),
-                container(
-                    row![
-                        container(widgets::kv(
-                            theme,
-                            studio.locale.rtl(),
-                            "SHA-256",
-                            engine.archive_sha256.chars().take(16).collect::<String>(),
-                        ))
-                        .width(Length::FillPortion(1)),
-                        t::secondary(
-                            tr.tr("action-copy"),
-                            Message::CopyText(engine.archive_sha256.clone()),
-                        ),
-                    ]
-                    .spacing(tokens::GAP_SM)
-                    .wrap(),
-                )
-                .width(Length::FillPortion(1)),
-            ]
-            .spacing(tokens::GAP_LG),
-            row![
-                install_control,
-                use_for_vm,
-                t::icon_action(
-                    "copy",
-                    tr.tr("engine-copy-url"),
-                    Some(Message::CopyEngineUrl),
-                ),
-                t::secondary(tr.tr("ep-release-page"), Message::OpenRelease),
-            ]
-            .spacing(tokens::GAP_SM)
-            .wrap(),
-            format::maybe(update_callout),
-            format::maybe(summary_view),
-            t::muted(theme, tr.tr("engine-history")),
-            changelog_view,
+            row(badges).spacing(tokens::GAP_XS)
         ]
         .spacing(tokens::GAP_SM)
+        .align_y(iced::Alignment::Center)
+        .wrap()
         ._boxed(),
+        text(&engine.engine_id)
+            .size(11.0)
+            .font(iced::Font::MONOSPACE)
+            .color(shadcn_iced::tokens(theme).palette.muted_foreground)
+            .width(Length::Fill)
+            ._boxed(),
+        t::muted(theme, tr.tr("ep-provenance")),
+    ];
+    detail_items.extend(metadata);
+    detail_items.extend([
+        row![
+            install_control,
+            use_for_vm,
+            t::icon_action(
+                "copy",
+                tr.tr("engine-copy-url"),
+                Some(Message::CopyEngineUrl),
+            ),
+            t::secondary(tr.tr("ep-release-page"), Message::OpenRelease),
+        ]
+        .spacing(tokens::GAP_SM)
+        .wrap()
+        ._boxed(),
+        format::maybe(update_callout),
+        format::maybe(summary_view),
+        t::muted(theme, tr.tr("engine-history")),
+        changelog_view,
+    ]);
+
+    t::card_headed(
+        rtl,
+        "",
+        tr.tr("ep-detail-title"),
+        tr.tr("ep-detail-meta"),
+        column(detail_items).spacing(tokens::GAP_SM)._boxed(),
     )
 }
 

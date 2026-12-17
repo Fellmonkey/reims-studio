@@ -92,7 +92,7 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         column![
             row![
                 t::badge(tr.tr("dash-clip-active"), t::Tone::Success),
-                t::muted(theme, tr.tr("dash-clip-active-hint")),
+                t::muted_inline(theme, tr.tr("dash-clip-active-hint")),
             ]
             .spacing(tokens::GAP_XS)
             .wrap()
@@ -156,7 +156,7 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let body: Ui<'a> = column![
         row![
             t::badge(bridge_state, bridge_tone),
-            t::muted(theme, tr.tr("dash-tools-intro")),
+            t::muted_inline(theme, tr.tr("dash-tools-intro")),
         ]
         .spacing(tokens::GAP_XS)
         .wrap(),
@@ -177,7 +177,7 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         format::maybe(ime_active.then(|| {
             row![
                 t::badge(tr.tr("dash-ime-active"), t::Tone::Success),
-                t::muted(theme, tr.tr("dash-ime-active-hint")),
+                t::muted_inline(theme, tr.tr("dash-ime-active-hint")),
             ]
             .spacing(tokens::GAP_XS)
             .wrap()
@@ -209,34 +209,39 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         network,
         format::maybe(studio.bridge.network_report.as_ref().map(|report| {
             let lines = report.trim().replace('\n', " · ");
-            column![
-                t::muted(theme, tr.tr("dash-guest-network")),
-                t::muted(theme, lines),
-            ]
-            .spacing(tokens::GAP_XS)
-            ._boxed()
+            widgets::kv(
+                theme,
+                studio.locale.rtl(),
+                tr.tr("dash-guest-network"),
+                lines,
+            )
         })),
-        format::maybe(studio.bridge.guest_activity.as_ref().map(|activity| {
-            column![
-                format::maybe(activity.frontmost_app.as_ref().map(|app| {
-                    widgets::kv(
-                        theme,
-                        studio.locale.rtl(),
-                        tr.tr("dash-kv-frontmost"),
-                        app.clone(),
-                    )
-                })),
-                format::maybe(activity.window_count.map(|count| {
-                    widgets::kv(
-                        theme,
-                        studio.locale.rtl(),
-                        tr.tr("dash-kv-guest-windows"),
-                        count.to_string(),
-                    )
-                })),
-            ]
-            .spacing(tokens::GAP_XS)
-            ._boxed()
+        format::maybe(studio.bridge.guest_activity.as_ref().and_then(|activity| {
+            if activity.frontmost_app.is_none() && activity.window_count.is_none() {
+                return None;
+            }
+            Some(
+                column![
+                    format::maybe(activity.frontmost_app.as_ref().map(|app| {
+                        widgets::kv(
+                            theme,
+                            studio.locale.rtl(),
+                            tr.tr("dash-kv-frontmost"),
+                            app.clone(),
+                        )
+                    })),
+                    format::maybe(activity.window_count.map(|count| {
+                        widgets::kv(
+                            theme,
+                            studio.locale.rtl(),
+                            tr.tr("dash-kv-guest-windows"),
+                            count.to_string(),
+                        )
+                    })),
+                ]
+                .spacing(tokens::GAP_XS)
+                ._boxed(),
+            )
         })),
         t::divider(),
         t::muted(theme, tr.tr("dash-tools-share-title")),

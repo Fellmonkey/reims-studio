@@ -298,6 +298,9 @@ channel-help-patched = المشروع الأصلي المثبَّت بالإضا
 cfg-eyebrow = نظام الضيف
 cfg-title = تكوين الجهاز الظاهري
 cfg-meta = القيم الافتراضية تعمل
+cfg-system-title = النظام
+cfg-hardware-title = العتاد
+cfg-guest-title = أدوات الضيف والأتمتة
 cfg-name = الاسم
 cfg-name-placeholder = اسم الجهاز الظاهري
 cfg-version-question = أي إصدار من macOS ستثبّت؟
@@ -955,6 +958,7 @@ toast-done = { $label } — تم
 toast-failed = { $label } — فشل
 toast-action-review = مراجعة
 toast-action-reinstall = إعادة التثبيت
+toast-dismiss = إغلاق الإشعار
 act-completed-in = اكتمل في { $ms } مللي ثانية
 
 # --- Tray ---

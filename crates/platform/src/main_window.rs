@@ -89,9 +89,10 @@ fn set_main_window_hidden(raw_handle: u64, hidden: bool) -> bool {
     reason = "ShowWindow on an iced-owned HWND is the whole point of this module; the handle is checked with IsWindow first"
 )]
 mod windows_impl {
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsWindow, IsWindowVisible, SW_HIDE, SW_SHOW, ShowWindow,
+        GetClientRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+        SIZE_MAXIMIZED, SIZE_RESTORED, SW_HIDE, SW_SHOW, ShowWindow, WM_SIZE,
     };
 
     /// `ShowWindow` the window hidden/shown, then read the fact back:
@@ -111,8 +112,75 @@ mod windows_impl {
             }
             ShowWindow(hwnd, if hidden { SW_HIDE } else { SW_SHOW });
             let visible = IsWindowVisible(hwnd) != 0;
+            if !hidden && visible {
+                request_full_redraw(hwnd);
+            }
             visible != hidden
         }
+    }
+
+    /// Force iced to treat the re-shown window as freshly resized so it
+    /// reconfigures the softbuffer surface (which drops `vello-cpu`'s frame
+    /// history) and paints a full frame.
+    ///
+    /// A raw `ShowWindow(SW_SHOW)` bypasses winit, so no `Resized` or
+    /// `RedrawRequested` event is generated; and even a redraw request is
+    /// skipped by the compositor's damage tracking when the UI layers are
+    /// unchanged since the last frame (the hidden window comes back blank).
+    /// Posting `WM_SIZE` with the *current* client size is processed by
+    /// winit's window procedure as a genuine `Resized` event with the same
+    /// dimensions: iced bumps its surface version, which clears the frame
+    /// history and schedules a redraw, without resizing or flickering the
+    /// window. Posting is asynchronous, so it cannot re-enter the message
+    /// loop from inside iced's action handling.
+    ///
+    /// # Safety
+    ///
+    /// `hwnd` must be a live window owned by the current thread (already
+    /// checked with `IsWindow` by the caller).
+    unsafe fn request_full_redraw(hwnd: HWND) {
+        // SAFETY: `hwnd` is live and thread-owned per the caller's contract;
+        // all calls are read-only queries except the final posted message.
+        unsafe {
+            // A minimized window has no meaningful client rect; restoring it
+            // emits its own real `WM_SIZE` through winit.
+            if IsIconic(hwnd) != 0 {
+                return;
+            }
+            let mut rect = std::mem::zeroed::<RECT>();
+            if GetClientRect(hwnd, &mut rect) == 0 {
+                return;
+            }
+            let Ok(width) = u32::try_from(rect.right - rect.left) else {
+                return;
+            };
+            let Ok(height) = u32::try_from(rect.bottom - rect.top) else {
+                return;
+            };
+            let Some((wparam, lparam)) = wm_size_params(IsZoomed(hwnd) != 0, width, height)
+            else {
+                return;
+            };
+            PostMessageW(hwnd, WM_SIZE, wparam, lparam);
+        }
+    }
+
+    /// The `wparam`/`lparam` of the synthetic `WM_SIZE`: `lparam` packs the
+    /// current client width/height exactly as winit's `loword`/`hiword`
+    /// unpack it, and `wparam` preserves the maximized flag winit derives
+    /// from `SIZE_MAXIMIZED`/`SIZE_RESTORED`.
+    pub(super) fn wm_size_params(
+        zoomed: bool,
+        width: u32,
+        height: u32,
+    ) -> Option<(WPARAM, LPARAM)> {
+        let width = u16::try_from(width).ok().filter(|&value| value > 0)?;
+        let height = u16::try_from(height).ok().filter(|&value| value > 0)?;
+        let kind = if zoomed { SIZE_MAXIMIZED } else { SIZE_RESTORED };
+        let wparam = usize::try_from(kind).ok()?;
+        let packed = i64::from(width) | (i64::from(height) << 16);
+        let lparam = isize::try_from(packed).ok()?;
+        Some((wparam, lparam))
     }
 }
 
@@ -166,5 +234,28 @@ mod tests {
     fn null_handle_is_never_hidden_or_shown() {
         assert!(!super::hide_main_window(0));
         assert!(!super::show_main_window(0));
+    }
+
+    /// The synthetic `WM_SIZE` carries the current client size in winit's
+    /// `loword`/`hiword` packing and preserves the maximized state; a
+    /// zero-sized client cannot produce a useful resize event.
+    #[cfg(windows)]
+    #[test]
+    fn wm_size_params_packs_client_size_and_state() {
+        use super::windows_impl::wm_size_params;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SIZE_MAXIMIZED, SIZE_RESTORED};
+
+        let restored = usize::try_from(SIZE_RESTORED).unwrap_or(usize::MAX);
+        let maximized = usize::try_from(SIZE_MAXIMIZED).unwrap_or(usize::MAX);
+        assert_eq!(
+            wm_size_params(false, 1280, 720),
+            Some((restored, 720 * 65_536 + 1280))
+        );
+        assert_eq!(
+            wm_size_params(true, 1920, 1080),
+            Some((maximized, 1080 * 65_536 + 1920))
+        );
+        assert_eq!(wm_size_params(false, 0, 720), None);
+        assert_eq!(wm_size_params(false, 1280, 0), None);
     }
 }

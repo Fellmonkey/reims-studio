@@ -9,8 +9,8 @@ use crate::Studio;
 use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::tokens;
+use crate::ui::widgets;
 use crate::ui::widgets::language_picker::{self, PickerOpts};
-use iced::advanced::Widget as _;
 use iced::widget::{Image, column, container};
 use iced::{Length, Theme};
 
@@ -32,17 +32,30 @@ fn banner_handle() -> iced::widget::image::Handle {
 
 /// Renders the welcome card: banner, pitch and the language picker.
 pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let banner = Image::new(banner_handle()).width(BANNER_W).height(BANNER_H);
+    let tr = &studio.locale;
+    // The banner keeps its aspect ratio while shrinking to the space the
+    // current window leaves for the card (the sidebar takes 220px plus page
+    // padding/gaps on wide windows; narrow windows put the header on top).
+    let available = if widgets::wide(studio) {
+        studio.theme.viewport_w - tokens::SIDEBAR_W - 3.0 * tokens::PAGE_PADDING
+    } else {
+        studio.theme.viewport_w - 2.0 * tokens::PAGE_PADDING
+    };
+    let banner_w = available.clamp(200.0, BANNER_W);
+    let banner_h = banner_w * (BANNER_H / BANNER_W);
+    let banner = Image::new(banner_handle())
+        .width(Length::Fixed(banner_w))
+        .height(Length::Fixed(banner_h));
     let pitch = column![
         container(banner)
             .width(Length::Fill)
             .align_x(iced::Alignment::Center),
-        t::body(theme, studio.locale.tr("welcome-body-lead")),
-        t::body(theme, studio.locale.tr("welcome-body-detail")),
-        t::muted(theme, studio.locale.tr("welcome-body-note")),
+        t::body(theme, tr.tr("welcome-body-lead")),
+        t::body(theme, tr.tr("welcome-body-detail")),
+        t::muted(theme, tr.tr("welcome-body-note")),
     ]
-    .spacing(tokens::GAP_MD)
-    .align_x(iced::Alignment::Center);
+    .spacing(tokens::GAP_SM)
+    .width(Length::Fill);
     let picker =
         container(language_picker::view(studio, theme, PickerOpts::WELCOME)).width(Length::Fill);
     // Scrollable: with a long locale registry the picker (heading,
@@ -52,12 +65,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         studio.locale.rtl(),
         column![pitch, t::divider(), picker]
             .spacing(tokens::GAP_LG)
-            .align_x(iced::Alignment::Center)
             .width(Length::Fill),
     );
-
-    container(column![body].spacing(tokens::GAP_LG).height(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        ._boxed()
+    t::card_headed(studio.locale.rtl(), "", tr.tr("welcome-title"), "", body)
 }

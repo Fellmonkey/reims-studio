@@ -20,6 +20,37 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- UI polish across the whole launcher: the dashboard now keeps the preview
+  and telemetry side by side with the cards from the normal two-column width
+  upward and stacks them only on narrower windows, machine cards drop the
+  repeated page heading, the setup wizard gets grouped Configure sections,
+  progress bars for downloads/imports and a compact header on narrow windows,
+  and shared chrome, RTL mirroring, wrapping, spacing tokens and empty states
+  were tightened across all screens and overlays.
+- The dashboard automatic-installation card is hidden when no run can act on
+  the active VM (stopped/suspended guest or another VM's stale checkpoint),
+  drops its duplicated heading, and the Install step now carries the live
+  status and Start/Pause/Resume/Stop controls.
+- CI now runs the localization key check (`scripts/check_i18n_keys.py`, with
+  recursive bundle discovery and key-name validation) in the scripts job, and
+  `.gitattributes` marks `*.ftl` as not detectable so Fluent bundles stay out
+  of GitHub language statistics.
+
+### Fixed
+
+- Opening the window from the tray now paints the UI immediately instead of
+  showing a blank window until a resize or interaction; the platform window
+  layer posts a `WM_SIZE` with the current client dimensions after showing so
+  iced clears its damage history and presents a full frame.
+
+### Internal
+
+- Renamed `crates/app/src/provision/provision_script.sh.tmpl` to
+  `provision_script.sh`; the template is standalone-parseable shell for CI
+  linting while the generated preamble is injected through a placeholder.
+
 ## [0.6.0] - 2026-12-16
 
 ### Highlights

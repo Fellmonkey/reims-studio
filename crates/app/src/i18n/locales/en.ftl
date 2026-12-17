@@ -286,6 +286,9 @@ channel-help-patched = Pinned upstream plus maintainer patches from `patches/*.p
 cfg-eyebrow = Guest
 cfg-title = Configure the VM
 cfg-meta = Defaults work
+cfg-system-title = System
+cfg-hardware-title = Hardware
+cfg-guest-title = Guest tools and automation
 cfg-name = Name
 cfg-name-placeholder = vm name
 cfg-version-question = Which macOS version will you install?
@@ -871,6 +874,7 @@ toast-done = { $label } done
 toast-failed = { $label } failed
 toast-action-review = Review
 toast-action-reinstall = Reinstall
+toast-dismiss = Dismiss notification
 act-completed-in = Completed in { $ms } ms
 
 # --- Tray ---

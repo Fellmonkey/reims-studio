@@ -1,7 +1,7 @@
 //! Network editor: forwarded host ports and their reachable addresses.
 
 use iced::advanced::Widget as _;
-use iced::widget::{checkbox, column, container, row};
+use iced::widget::{checkbox, column, container, row, text};
 use iced::{Background, Length, Theme};
 use shadcn_iced::tokens;
 
@@ -118,20 +118,19 @@ pub(super) fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
         rows.push(raised_row(
             theme,
             row![
-                t::body(
-                    theme,
-                    tr.tr_args(
-                        "dash-fwd-line",
-                        &crate::i18n::make_args([
-                            (
-                                "label",
-                                crate::i18n::owned_arg(forward_label(forward, &tr.translator,))
-                            ),
-                            ("addr", crate::i18n::owned_arg(reachable)),
-                            ("port", crate::i18n::num_arg(u64::from(forward.guest_port))),
-                        ]),
-                    )
-                ),
+                text(tr.tr_args(
+                    "dash-fwd-line",
+                    &crate::i18n::make_args([
+                        (
+                            "label",
+                            crate::i18n::owned_arg(forward_label(forward, &tr.translator))
+                        ),
+                        ("addr", crate::i18n::owned_arg(reachable)),
+                        ("port", crate::i18n::num_arg(u64::from(forward.guest_port))),
+                    ]),
+                ))
+                .size(14.0)
+                .color(shadcn_iced::tokens(theme).palette.foreground),
                 t::secondary_enabled(
                     scope,
                     forwards_on.then_some(Message::CycleForwardBind(index)),
@@ -142,6 +141,7 @@ pub(super) fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
                 ),
             ]
             .spacing(tokens::GAP_XS)
+            .align_y(iced::Alignment::Center)
             .wrap()
             ._boxed(),
         ));
@@ -213,10 +213,10 @@ fn raised_row<'a>(theme: &'a Theme, content: Ui<'a>) -> Ui<'a> {
     let palette = tokens(theme).palette;
     container(content)
         .padding(iced::Padding {
-            top: 6.0,
-            bottom: 6.0,
-            left: 10.0,
-            right: 10.0,
+            top: tokens::GAP_XS,
+            bottom: tokens::GAP_XS,
+            left: tokens::GAP_MD,
+            right: tokens::GAP_MD,
         })
         .width(Length::Fill)
         .style(move |_| container::Style {

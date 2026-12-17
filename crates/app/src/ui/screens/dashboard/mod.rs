@@ -29,7 +29,8 @@ use crate::ui::theme as t;
 use crate::ui::{format, telemetry, tokens, widgets};
 use crate::{Message, Studio, catalog, selected};
 
-use autoinstall::autoinstall_panel;
+pub(crate) use autoinstall::{autoinstall_configured, autoinstall_status_and_controls};
+use autoinstall::{autoinstall_panel, should_show_autoinstall_panel};
 use engine_update::engine_update_banner;
 use guest_tools::guest_tools;
 use inspector::{inspector_card, log_card};
@@ -226,7 +227,10 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     ),
                     (
                         "channel",
-                        crate::i18n::owned_arg(engine.channel.to_string()),
+                        crate::i18n::owned_arg(crate::ui::screens::engine::channel_label(
+                            tr,
+                            engine.channel,
+                        )),
                     ),
                 ]),
             )
@@ -322,9 +326,12 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .on_toggle(Message::ToggleDeleteKeepFiles)
         .into();
     let danger_row: Ui<'a> = row![
-        row![t::muted(theme, tr.tr("dash-keep-files")), keep_switch,]
-            .spacing(tokens::GAP_XS)
-            .align_y(iced::Alignment::Center),
+        row![
+            t::muted_inline(theme, tr.tr("dash-keep-files")),
+            keep_switch,
+        ]
+        .spacing(tokens::GAP_XS)
+        .align_y(iced::Alignment::Center),
         t::destructive_enabled(
             tr.tr("dash-delete-vm"),
             enabled.delete.then_some(Message::AskDeleteVm),
@@ -403,6 +410,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 row(items)
                     .spacing(tokens::GAP_MD)
                     .align_y(iced::Alignment::Center)
+                    .wrap()
             },
             t::muted(
                 theme,
@@ -452,6 +460,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_XS)
             .wrap(),
+            // Lifecycle row: one primary start/stop/resume next to the
+            // running-VM controls, kept apart from the utility icons below.
             row![
                 t::primary_icon(
                     if enabled.resume {
@@ -472,11 +482,6 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         None
                     },
                 ),
-                t::icon_action(
-                    "camera",
-                    tr.tr("dash-tip-snapshot"),
-                    enabled.snapshot.then_some(Message::SnapshotVm),
-                ),
                 t::secondary_icon(
                     tr.tr("dash-suspend"),
                     "pause",
@@ -496,6 +501,17 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     tr.tr("act-force-stop-vm"),
                     "octagon-alert",
                     enabled.force_stop.then_some(Message::AskForceStopVm),
+                ),
+            ]
+            .spacing(tokens::GAP_XS)
+            .wrap(),
+            // Utilities: disk snapshot, saved-state discard, status
+            // refresh, installer eject/prepare.
+            row![
+                t::icon_action(
+                    "camera",
+                    tr.tr("dash-tip-snapshot"),
+                    enabled.snapshot.then_some(Message::SnapshotVm),
                 ),
                 t::icon_action(
                     "trash-2",
@@ -528,60 +544,82 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     );
     // On extra-wide windows the right column packs cards masonry-style
     // (each column stacks at natural heights); otherwise they stack.
+    // The preview column is a fixed 404px, so keep it side by side with the
+    // cards from the normal two-column width (1024px) upward; only narrower
+    // windows stack everything into one scroll column. Masonry pairing of
+    // the cards themselves still waits for the extra-wide width.
     let paired = widgets::extra_wide(studio);
+    let side_by_side = widgets::wide(studio);
     let right_items: Vec<Ui<'a>> = if paired {
-        vec![widgets::masonry(
-            true,
-            studio.locale.rtl(),
-            vec![
-                (34.0, machine_card),
-                (85.0, guest_tools(studio, theme)),
-                (40.0, snapshots_card(studio, theme, enabled)),
-                (30.0, autoinstall_panel(studio, theme)),
-                // Inspector and log travel together in the middle column,
-                // inspector above the log: guest tools outgrew its old
-                // weight estimate, and packing them separately put the
-                // log in the middle column with the inspector under the
-                // guest tools instead.
-                (
-                    23.0 + if studio.show_logs {
-                        8.0 + studio.logs_ui.height_px / 24.0
-                    } else {
-                        3.0
-                    },
-                    column![inspector_card(studio, theme), log_card(studio, theme),]
-                        .spacing(tokens::GAP_MD)
-                        ._boxed(),
-                ),
-            ],
-        )]
+        let mut cards: Vec<(f32, Ui<'a>)> = vec![
+            (34.0, machine_card),
+            (85.0, guest_tools(studio, theme)),
+            (40.0, snapshots_card(studio, theme, enabled)),
+        ];
+        if should_show_autoinstall_panel(studio) {
+            cards.push((30.0, autoinstall_panel(studio, theme)));
+        }
+        // Inspector and log travel together in the middle column,
+        // inspector above the log: guest tools outgrew its old
+        // weight estimate, and packing them separately put the
+        // log in the middle column with the inspector under the
+        // guest tools instead.
+        cards.push((
+            23.0 + if studio.show_logs {
+                8.0 + studio.logs_ui.height_px / 24.0
+            } else {
+                3.0
+            },
+            column![inspector_card(studio, theme), log_card(studio, theme),]
+                .spacing(tokens::GAP_MD)
+                ._boxed(),
+        ));
+        vec![widgets::masonry(true, studio.locale.rtl(), cards)]
     } else {
-        vec![
+        let mut cards: Vec<Ui<'a>> = vec![
             machine_card,
             snapshots_card(studio, theme, enabled),
             guest_tools(studio, theme),
-            autoinstall_panel(studio, theme),
-            inspector_card(studio, theme),
-            log_card(studio, theme),
-        ]
+        ];
+        if should_show_autoinstall_panel(studio) {
+            cards.push(autoinstall_panel(studio, theme));
+        }
+        cards.push(inspector_card(studio, theme));
+        cards.push(log_card(studio, theme));
+        cards
     };
-    let base: Ui<'a> = row![
-        column![
+    let base: Ui<'a> = if side_by_side {
+        row![
+            column![
+                preview_card(studio, theme, enabled),
+                telemetry::card(studio, theme),
+            ]
+            .spacing(tokens::GAP_MD)
+            .width(Length::Fixed(404.0)),
+            t::scroll_box_dir(
+                studio.locale.rtl(),
+                column(right_items)
+                    .spacing(tokens::GAP_MD)
+                    .width(Length::Fill),
+            ),
+        ]
+        .spacing(tokens::GAP_LG)
+        .height(Length::Fill)
+        ._boxed()
+    } else {
+        // Below the two-column width: stack the preview and telemetry over
+        // the cards in one scroll area instead of squeezing the cards into
+        // the strip beside a fixed-width preview column.
+        let mut stacked: Vec<Ui<'a>> = vec![
             preview_card(studio, theme, enabled),
             telemetry::card(studio, theme),
-        ]
-        .spacing(tokens::GAP_MD)
-        .width(Length::Fixed(404.0)),
+        ];
+        stacked.extend(right_items);
         t::scroll_box_dir(
             studio.locale.rtl(),
-            column(right_items)
-                .spacing(tokens::GAP_MD)
-                .width(Length::Fill),
-        ),
-    ]
-    .spacing(tokens::GAP_LG)
-    .height(Length::Fill)
-    ._boxed();
+            column(stacked).spacing(tokens::GAP_MD).width(Length::Fill),
+        )
+    };
     if studio.snapshots.start_confirm_installer {
         use crate::state::Load;
 

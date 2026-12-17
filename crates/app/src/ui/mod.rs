@@ -62,12 +62,14 @@ pub fn view(studio: &Studio) -> Ui<'_> {
     };
     let modal = update_card_overlay(modal, studio, theme);
     let modal = github_star::overlay(modal, studio, theme);
+    let dismiss_toast = studio.locale.tr("toast-dismiss");
     toast::toaster(
         modal,
         &studio.toasts,
         Message::DismissToast,
         theme,
         studio.locale.rtl(),
+        &dismiss_toast,
     )
 }
 
@@ -116,11 +118,11 @@ fn fix_help<'a>(
         .iter()
         .enumerate()
         .map(|(index, step)| {
-            let number: Ui<'a> = text(studio.locale.digits(&format!("{}.", index + 1)))
-                .size(13.0)
-                ._boxed();
+            let number =
+                theme::muted_inline(theme, studio.locale.digits(&format!("{}.", index + 1)));
             let body: Ui<'a> = text(studio.locale.tr(step))
                 .size(14.0)
+                .width(Length::Fill)
                 .align_x(studio.locale.start_align())
                 ._boxed();
             let items = if studio.locale.rtl() {
@@ -128,15 +130,16 @@ fn fix_help<'a>(
             } else {
                 vec![number, body]
             };
-            row(items).spacing(tokens::GAP_SM)._boxed()
+            row(items)
+                .spacing(tokens::GAP_SM)
+                .align_y(iced::Alignment::Start)
+                ._boxed()
         })
         .collect();
-    let mut buttons: Vec<Ui<'a>> = vec![
-        si_button::button(studio.locale.tr("help-close"))
-            .variant(si_button::Variant::Outline)
-            .on_press(Message::CloseFixHelp)
-            .into(),
-    ];
+    let mut buttons: Vec<Ui<'a>> = vec![theme::secondary(
+        studio.locale.tr("help-close"),
+        Message::CloseFixHelp,
+    )];
     for (label, url) in help.docs {
         buttons.push(
             si_button::button(studio.locale.tr(label))
@@ -146,12 +149,12 @@ fn fix_help<'a>(
         );
     }
     let body: Ui<'a> = column![
-        text(studio.locale.tr("help-steps")).size(13.0),
+        theme::muted_inline(theme, studio.locale.tr("help-steps")),
         theme::list_tray(
             theme,
             column(steps).spacing(tokens::GAP_SM).width(Length::Fill),
         ),
-        text(studio.locale.tr("help-docs")).size(13.0),
+        theme::muted_inline(theme, studio.locale.tr("help-docs")),
     ]
     .spacing(tokens::GAP_MD)
     ._boxed();

@@ -42,32 +42,31 @@ pub(crate) fn forward_label(
 /// Renders the current setup step.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a> {
     let rtl = studio.locale.rtl();
+    let wide = crate::ui::widgets::wide(studio);
     let index = step.index();
     let number = index + 1;
-    let start_align = if rtl {
-        iced::alignment::Horizontal::Right
-    } else {
-        iced::alignment::Horizontal::Left
+    let total = SetupStep::ALL.len();
+    let step_of = studio.locale.tr_args(
+        "setup-step-of",
+        &crate::i18n::make_args([
+            ("current", crate::i18n::num_arg(number as u64)),
+            ("total", crate::i18n::num_arg(total as u64)),
+        ]),
+    );
+    let start_row = |content: Ui<'a>| {
+        container(content)
+            .width(Length::Fill)
+            .align_x(t::align_for(rtl))
     };
-    let start_row = |content: Ui<'a>| container(content).width(Length::Fill).align_x(start_align);
     let sidebar = container(
         column![
             start_row(text(studio.locale.tr("setup-title")).size(19.0)._boxed()),
             start_row(t::muted(theme, studio.locale.tr("setup-subtitle"))),
             t::divider(),
-            rail::view(index, &studio.locale.translator),
+            rail::view(index, rtl, theme, &studio.locale.translator),
             iced::widget::Space::new().height(Length::Fill),
-            t::steps(number, SetupStep::ALL.len()),
-            start_row(t::muted(
-                theme,
-                studio.locale.tr_args(
-                    "setup-step-of",
-                    &crate::i18n::make_args([
-                        ("current", crate::i18n::num_arg(number as u64)),
-                        ("total", crate::i18n::num_arg(SetupStep::ALL.len() as u64)),
-                    ]),
-                ),
-            )),
+            t::steps(number, total),
+            start_row(t::muted(theme, step_of.clone())),
         ]
         .spacing(tokens::GAP_LG),
     )
@@ -75,6 +74,29 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
     .width(tokens::SIDEBAR_W)
     .height(Length::Fill)
     .style(t::panel_style);
+
+    // Narrow windows cannot spare 220px for the rail: collapse it into a
+    // compact header with the title, progress bar and step counter. The card
+    // below keeps the full width so forms and lists stay readable.
+    let header: Ui<'a> = container(
+        column![
+            row![
+                text(studio.locale.tr("setup-title")).size(17.0),
+                iced::widget::Space::new().width(Length::Fill),
+                t::muted_inline(theme, step_of),
+            ]
+            .spacing(tokens::GAP_SM)
+            .align_y(Vertical::Center),
+            t::muted_inline(theme, studio.locale.tr("setup-subtitle")),
+            t::steps(number, total),
+        ]
+        .spacing(tokens::GAP_XS)
+        .width(Length::Fill),
+    )
+    .padding(tokens::PAGE_PADDING)
+    .width(Length::Fill)
+    .style(t::panel_style)
+    ._boxed();
 
     let body = match step {
         SetupStep::Welcome => welcome::view(studio, theme),
@@ -118,6 +140,9 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
             allowed.then_some(Message::SetupNext),
         ));
     }
+    if rtl {
+        controls.reverse();
+    }
 
     // Progress and one-shot results now live in toasts. The footer only has
     // the controls and the reason why Continue is disabled, left-aligned.
@@ -130,12 +155,21 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
             studio.installer.state,
             crate::InstallerState::Downloading(_)
         );
-    let reason_view: Ui<'a> = format::maybe((!allowed && !busy).then(|| t::muted(theme, reason)));
+    let show_reason = !allowed && !busy;
+    let reason_view: Ui<'a> = format::maybe(show_reason.then(|| t::muted(theme, reason.clone())));
     // RTL mirrors the footer: the primary action sits at the left (the
     // reading end), Back at the right start, and the disabled-reason
-    // fills from the right-aligned start side.
-    let footer: Ui<'a> = if rtl {
-        controls.reverse();
+    // fills from the right-aligned start side. Narrow windows stack the
+    // reason above a wrapping row of actions.
+    let footer: Ui<'a> = if !wide {
+        column![
+            format::maybe(show_reason.then(|| t::muted(theme, reason))),
+            row(controls).spacing(tokens::GAP_MD).wrap(),
+        ]
+        .spacing(tokens::GAP_XS)
+        .width(Length::Fill)
+        ._boxed()
+    } else if rtl {
         row![
             container(reason_view)
                 .width(Length::Fill)
@@ -162,7 +196,13 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
     ]
     .spacing(tokens::GAP_LG)
     .height(Length::Fill);
-    if rtl {
+    if !wide {
+        column![header, main]
+            .spacing(tokens::GAP_MD)
+            .height(Length::Fill)
+            .width(Length::Fill)
+            ._boxed()
+    } else if rtl {
         row![main, sidebar]
             .spacing(tokens::GAP_XL)
             .height(Length::Fill)

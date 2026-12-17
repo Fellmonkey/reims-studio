@@ -1,8 +1,8 @@
 //! Engine update banner for a newer subscribed engine build.
 
-use iced::Theme;
 use iced::advanced::Widget as _;
-use iced::widget::{column, row, text};
+use iced::widget::{column, container, row, text};
+use iced::{Length, Theme};
 
 use crate::state::EngineUpdateState;
 use crate::ui::element::Ui;
@@ -27,7 +27,9 @@ pub(super) fn engine_update_banner<'a>(studio: &'a Studio, theme: &'a Theme) -> 
         return Some(
             row![
                 t::badge(tr.tr("engine-update-available"), t::Tone::Warning),
-                text(catalog::engine_label(candidate, &tr.translator)).size(13.0),
+                container(text(catalog::engine_label(candidate, &tr.translator)).size(13.0))
+                    .width(Length::Fill)
+                    ._boxed(),
                 t::icon_action(
                     "chevron-down",
                     tr.tr("engine-update-expand"),
@@ -39,7 +41,7 @@ pub(super) fn engine_update_banner<'a>(studio: &'a Studio, theme: &'a Theme) -> 
             ._boxed(),
         );
     }
-    let channel = candidate.channel.to_string();
+    let channel = crate::ui::screens::engine::channel_label(tr, candidate.channel);
     let body = if ready {
         tr.tr_args(
             "engine-update-ready-body",
@@ -133,7 +135,7 @@ pub(super) fn engine_update_banner<'a>(studio: &'a Studio, theme: &'a Theme) -> 
                     .map(|summary| t::muted(theme, summary))
             ),
             format::maybe(wait_note.map(|note| t::muted(theme, note))),
-            row(buttons).spacing(tokens::GAP_SM).wrap(),
+            row(buttons).spacing(tokens::GAP_SM).wrap()._boxed(),
         ]
         .spacing(tokens::GAP_XS)
         ._boxed(),

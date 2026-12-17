@@ -181,37 +181,47 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         let errors_switch: Ui<'a> = shadcn_iced::switch::switch(ui.errors_only)
             .on_toggle(Message::LogErrorsOnly)
             .into();
-        let errors_row: Ui<'a> = row![
+        let mut errors_items: Vec<Ui<'a>> = vec![
             errors_switch,
-            text(tr.tr("dash-log-errors-only")).size(13.0),
-        ]
-        .spacing(tokens::GAP_XS)
-        .align_y(iced::Alignment::Center)
-        ._boxed();
+            text(tr.tr("dash-log-errors-only")).size(13.0)._boxed(),
+        ];
+        if rtl {
+            errors_items.reverse();
+        }
+        let errors_row: Ui<'a> = row(errors_items)
+            .spacing(tokens::GAP_XS)
+            .align_y(iced::Alignment::Center)
+            .wrap()
+            ._boxed();
         let mut controls: Vec<Ui<'a>> = vec![tabs, search, errors_row];
         if !ui.query.trim().is_empty() {
             let page_size = visible_page_size(ui.height_px);
             let pages = crate::log_view::page_count(ui.filtered_cache.len(), page_size);
             let at_first = ui.match_page == 0;
             let at_last = pages == 0 || ui.match_page + 1 >= pages;
+            let mut match_items: Vec<Ui<'a>> = vec![
+                t::muted_inline(
+                    theme,
+                    tr.tr_count("dash-log-matches", ui.filtered_cache.len() as u64),
+                ),
+                t::secondary_enabled(
+                    tr.tr("dash-log-match-prev"),
+                    (!at_first).then_some(Message::LogMatchesPage(-1)),
+                ),
+                t::secondary_enabled(
+                    tr.tr("dash-log-match-next"),
+                    (!at_last).then_some(Message::LogMatchesPage(1)),
+                ),
+            ];
+            if rtl {
+                match_items.reverse();
+            }
             controls.push(
-                row![
-                    t::muted(
-                        theme,
-                        tr.tr_count("dash-log-matches", ui.filtered_cache.len() as u64),
-                    ),
-                    t::secondary_enabled(
-                        tr.tr("dash-log-match-prev"),
-                        (!at_first).then_some(Message::LogMatchesPage(-1)),
-                    ),
-                    t::secondary_enabled(
-                        tr.tr("dash-log-match-next"),
-                        (!at_last).then_some(Message::LogMatchesPage(1)),
-                    ),
-                ]
-                .spacing(tokens::GAP_XS)
-                .align_y(iced::Alignment::Center)
-                ._boxed(),
+                row(match_items)
+                    .spacing(tokens::GAP_XS)
+                    .align_y(iced::Alignment::Center)
+                    .wrap()
+                    ._boxed(),
             );
         }
         if let Some(tail) = ui.tail(ui.tab)

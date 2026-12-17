@@ -2,10 +2,12 @@
 """Checks that every locale bundle stays in sync with ``en.ftl``.
 
 ``en.ftl`` is the source of truth. For every other ``.ftl`` file in
-``crates/app/src/i18n/locales/`` the checker reports missing keys,
-extra keys, duplicate keys, empty values, and placeholder mismatches
-(the ``{ $name }`` set of a key must match English; numeric ``{0}``
-placeables count too).
+``crates/app/src/i18n/locales/`` (including nested folders) the checker
+reports missing keys, extra keys, duplicate keys, empty values, invalid
+key names, and placeholder mismatches (the ``{ $name }`` set of a key must
+match English; numeric ``{0}`` placeables count too). Locale names in the
+report are relative paths without the ``.ftl`` suffix (``ru``,
+``pt-BR``, ``team/ru``).
 
 Usage::
 
@@ -40,6 +42,10 @@ LOCALES_RELATIVE = Path("crates") / "app" / "src" / "i18n" / "locales"
 
 #: Message key at column 0: ``name =`` (name charset follows the spec).
 KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*=(.*)$")
+
+#: Repository key convention (matches the Rust bundle integrity test):
+#: lowercase ASCII letters, digits and hyphens, starting with a letter.
+KEY_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 
 #: Fluent variable placeables: ``{$name}``, ``{ $name }``, ``{ $name ->``.
 PLACEHOLDER_RE = re.compile(r"\{\s*\$([A-Za-z0-9_-]+)")
@@ -117,6 +123,9 @@ class Bundle:
         self.keys = set(self.values)
         self.duplicates = sorted(duplicates)
         self.empty = sorted(empty)
+        self.invalid = sorted(
+            key for key in self.values if KEY_NAME_RE.match(key) is None
+        )
         self.placeholders = {
             key: placeholders(value) for key, value in self.values.items()
         }
@@ -136,6 +145,7 @@ def check_locale(source: Bundle, locale: Bundle) -> dict:
         "missing": sorted(source.keys - locale.keys),
         "extra": sorted(locale.keys - source.keys),
         "duplicates": locale.duplicates,
+        "invalid": locale.invalid,
         "placeholder_mismatches": mismatches,
         "empty": locale.empty,
     }
@@ -149,11 +159,11 @@ def find_locales_dir(root: Path) -> Path:
     """
     if not root.exists():
         raise FileNotFoundError(f"root does not exist: {root}")
-    if root.is_dir() and any(root.glob("*.ftl")):
-        return root
     nested = root / LOCALES_RELATIVE
     if nested.is_dir():
         return nested
+    if root.is_dir() and any(root.rglob("*.ftl")):
+        return root
     raise FileNotFoundError(
         f"no locale bundles under {root} "
         f"(expected {LOCALES_RELATIVE} or a folder of .ftl files)"
@@ -173,8 +183,8 @@ def build_report(locales_dir: Path) -> tuple[dict, dict]:
 
     locale_files = sorted(
         path
-        for path in locales_dir.glob("*.ftl")
-        if path.name != "en.ftl"
+        for path in locales_dir.rglob("*.ftl")
+        if path != source_path
     )
     if not locale_files:
         raise FileNotFoundError(
@@ -184,7 +194,8 @@ def build_report(locales_dir: Path) -> tuple[dict, dict]:
     locales: dict[str, dict] = {}
     for path in locale_files:
         bundle = Bundle(parse_ftl(path.read_text(encoding="utf-8-sig")))
-        locales[path.stem] = check_locale(source, bundle)
+        name = path.relative_to(locales_dir).with_suffix("").as_posix()
+        locales[name] = check_locale(source, bundle)
 
     def clean(report: dict) -> bool:
         return not any(
@@ -193,12 +204,13 @@ def build_report(locales_dir: Path) -> tuple[dict, dict]:
                 "missing",
                 "extra",
                 "duplicates",
+                "invalid",
                 "placeholder_mismatches",
                 "empty",
             )
         )
 
-    source_clean = not source.duplicates and not source.empty
+    source_clean = not source.duplicates and not source.empty and not source.invalid
     report = {
         "source": "en.ftl",
         "locales": locales,
@@ -207,6 +219,7 @@ def build_report(locales_dir: Path) -> tuple[dict, dict]:
     meta = {
         "key_count": len(source.keys),
         "source_duplicates": source.duplicates,
+        "source_invalid": source.invalid,
         "source_empty": source.empty,
     }
     return report, meta
@@ -227,13 +240,18 @@ def format_human(report: dict, meta: dict) -> str:
         return "\n".join(lines)
 
     lines.append("i18n sync: DRIFT (against en.ftl)")
-    if meta["source_duplicates"] or meta["source_empty"]:
+    if meta["source_duplicates"] or meta["source_empty"] or meta["source_invalid"]:
         lines.append("")
         lines.append("en.ftl (source):")
         if meta["source_duplicates"]:
             lines.append(
                 f"  duplicates ({len(meta['source_duplicates'])}): "
                 f"{_names(meta['source_duplicates'])}"
+            )
+        if meta["source_invalid"]:
+            lines.append(
+                f"  invalid ({len(meta['source_invalid'])}): "
+                f"{_names(meta['source_invalid'])}"
             )
         if meta["source_empty"]:
             lines.append(
@@ -258,6 +276,11 @@ def format_human(report: dict, meta: dict) -> str:
             lines.append(
                 f"  duplicates ({len(item['duplicates'])}): "
                 f"{_names(item['duplicates'])}"
+            )
+        if item["invalid"]:
+            lines.append(
+                f"  invalid ({len(item['invalid'])}): "
+                f"{_names(item['invalid'])}"
             )
         if item["empty"]:
             lines.append(

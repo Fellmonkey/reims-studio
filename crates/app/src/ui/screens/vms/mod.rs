@@ -11,7 +11,7 @@
 //! come from the theme layer.
 
 use iced::advanced::Widget as _;
-use iced::widget::{column, row, text};
+use iced::widget::{column, container, row, text};
 use iced::{Length, Theme};
 
 use super::dashboard;
@@ -215,16 +215,26 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             }
         }
     };
-    let mut items: Vec<Ui<'a>> = vec![
-        row![
-            t::muted(theme, summary),
-            row(header_items).spacing(tokens::GAP_XS)._boxed()
-        ]
-        .spacing(tokens::GAP_MD)
-        .align_y(iced::Alignment::Center)
-        .wrap()
-        ._boxed(),
-    ];
+    let actions_row: Ui<'a> = row(header_items).spacing(tokens::GAP_XS)._boxed();
+    let header: Ui<'a> = if widgets::wide(studio) {
+        let summary_el: Ui<'a> = container(t::muted(theme, summary))
+            .width(Length::Fill)
+            ._boxed();
+        let items = if rtl {
+            vec![actions_row, summary_el]
+        } else {
+            vec![summary_el, actions_row]
+        };
+        row(items)
+            .spacing(tokens::GAP_MD)
+            .align_y(iced::Alignment::Center)
+            ._boxed()
+    } else {
+        column![t::muted(theme, summary), actions_row]
+            .spacing(tokens::GAP_SM)
+            ._boxed()
+    };
+    let mut items: Vec<Ui<'a>> = vec![header];
     match &studio.vms.list {
         Load::Idle | Load::Loading { .. } => {
             items.push(t::skeleton_block(90.0));
@@ -586,7 +596,7 @@ fn card<'a>(studio: &'a Studio, theme: &'a Theme, entry: &'a VmEntry) -> Ui<'a> 
     }
     t::card_headed(
         rtl,
-        tr.tr("page-vms"),
+        "",
         entry.name.clone(),
         "",
         column(body).spacing(tokens::GAP_SM)._boxed(),

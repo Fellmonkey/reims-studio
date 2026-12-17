@@ -26,7 +26,7 @@ fn log_finding_slug(code: &str) -> String {
 /// One modal section: a small heading over a recessed tray.
 fn section<'a>(theme: &Theme, studio: &Studio, title_key: &str, body: Ui<'a>) -> Ui<'a> {
     column![
-        text(studio.locale.tr(title_key)).size(13.0),
+        t::muted_inline(theme, studio.locale.tr(title_key)),
         t::list_tray(theme, body),
     ]
     .spacing(tokens::GAP_XS)
@@ -57,6 +57,11 @@ pub(crate) fn view<'a>(page: Ui<'a>, studio: &Studio, theme: &'a Theme) -> Ui<'a
             files_section(theme, studio, data),
             summary_section(theme, studio, data),
             checklist_section(theme, studio),
+        ],
+        None if exporting => vec![
+            t::skeleton_block(72.0),
+            t::skeleton_block(72.0),
+            t::skeleton_block(72.0),
         ],
         None => vec![],
     };
@@ -179,7 +184,7 @@ fn log_section<'a>(theme: &Theme, studio: &Studio, data: &crate::DiagnosticsDial
             };
             let mut items: Vec<Ui<'a>> = vec![
                 text(title).size(14.0).width(Length::Fill)._boxed(),
-                t::body(theme, desc),
+                format::maybe((!desc.is_empty()).then(|| t::body(theme, desc))),
             ];
             if !finding.detail.is_empty() {
                 items.push(t::muted(theme, finding.detail.clone()));
@@ -214,7 +219,7 @@ fn files_section<'a>(
         .map(|entry| {
             row![
                 text(entry.name.clone()).size(13.0).width(Length::Fill),
-                t::muted(theme, format::bytes(entry.size)),
+                t::muted_inline(theme, format::bytes(entry.size)),
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)

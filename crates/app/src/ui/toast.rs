@@ -20,8 +20,10 @@ use iced::{
 };
 use shadcn_iced::animation;
 use shadcn_iced::icon::{Icon, lucide};
+use shadcn_iced::primitive::Side;
 use shadcn_iced::primitive::layer::{self, Layer};
 use shadcn_iced::primitive::toaster::{self as stack, Action, Direction, Hotkey, Motion, Origin};
+use shadcn_iced::tooltip::tooltip;
 use shadcn_iced::{Element, button, font, spinner, style, tokens};
 
 /// Swallows the canvas spinner's own `RedrawRequested` messages. Those force
@@ -417,6 +419,7 @@ fn view<'a>(
     title_color: iced::Color,
     muted_color: iced::Color,
     rtl: bool,
+    dismiss_label: &str,
 ) -> Element<'a, Action<Message>> {
     let kind = toast.kind;
     let icon: Element<'a, Action<Message>> = if kind == Kind::Loading {
@@ -468,6 +471,11 @@ fn view<'a>(
         .on_press(Action::Dismiss);
 
     let close: Element<'_, Action<Message>> = close.into();
+    let close: Element<'_, Action<Message>> = close.into();
+    let close: Element<'_, Action<Message>> = tooltip(close, dismiss_label.to_owned())
+        .side(Side::Top)
+        .offset(6.0)
+        .into();
     // The optional action button (stock shadcn placement: between the
     // body and the close control, mirrored in RTL). Its press publishes
     // the stored app message through the stack (`Action::Publish`).
@@ -559,6 +567,7 @@ pub fn toaster<'a>(
     on_close: impl Fn(u64) -> Message + 'a,
     theme: &Theme,
     rtl: bool,
+    dismiss_label: &str,
 ) -> Element<'a, Message> {
     let t = tokens(theme);
     let title_color = t.palette.popover_foreground;
@@ -568,8 +577,11 @@ pub fn toaster<'a>(
         .items()
         .iter()
         .map(|toast| {
-            stack::Toast::new(toast.id, view(toast, title_color, muted_color, rtl))
-                .duration(duration(toast.kind))
+            stack::Toast::new(
+                toast.id,
+                view(toast, title_color, muted_color, rtl, dismiss_label),
+            )
+            .duration(duration(toast.kind))
         })
         .collect();
     let swipe = if rtl {

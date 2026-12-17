@@ -8,3 +8,6 @@ guest-agent/*.plist text eol=lf
 *.sh text eol=lf
 *.py text eol=lf
 *.applescript text eol=lf
+# Fluent translation bundles are localization data, not source code: keep them
+# out of GitHub's language statistics.
+*.ftl linguist-detectable=false

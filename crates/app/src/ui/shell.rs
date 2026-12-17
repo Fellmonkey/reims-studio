@@ -92,8 +92,11 @@ pub(crate) fn frame<'a>(studio: &'a Studio, theme: &Theme, content: Ui<'a>) -> U
     // affordance. The fill space pushes it there; reversing for RTL
     // mirrors it to the left. Once starred the button is gone entirely.
     let mut header_items: Vec<Ui<'a>> = vec![
-        text("Reims Studio").size(20.0)._boxed(),
-        theme::muted(theme, studio.stage.title(&studio.locale.translator)),
+        text("Reims Studio")
+            .size(18.0)
+            .font(shadcn_iced::font::semibold())
+            ._boxed(),
+        theme::muted_inline(theme, studio.stage.title(&studio.locale.translator)),
         Space::new()
             .width(Length::Fill)
             .height(Length::Shrink)
@@ -124,13 +127,27 @@ pub(crate) fn frame<'a>(studio: &'a Studio, theme: &Theme, content: Ui<'a>) -> U
                 .width(Length::Fill)
         )
         .width(Length::Fill)
+        .padding(iced::Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: tokens::GAP_SM,
+            left: 0.0,
+        })
         .align_x(if rtl {
             Horizontal::Right
         } else {
             Horizontal::Left
         }),
         theme::divider(),
-        body,
+        container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                top: tokens::GAP_LG,
+                right: 0.0,
+                bottom: tokens::GAP_LG,
+                left: 0.0,
+            }),
         theme::divider(),
         container(theme::feedback_line(
             theme,
@@ -139,13 +156,19 @@ pub(crate) fn frame<'a>(studio: &'a Studio, theme: &Theme, content: Ui<'a>) -> U
             studio.last_action.as_ref()
         ))
         .width(Length::Fill)
+        .padding(iced::Padding {
+            top: tokens::GAP_SM,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
         .align_x(if rtl {
             Horizontal::Left
         } else {
             Horizontal::Right
         }),
     ]
-    .spacing(tokens::GAP_LG)
+    .spacing(0)
     .height(Length::Fill)
     ._boxed()
 }
@@ -171,7 +194,12 @@ fn rail<'a>(studio: &Studio, theme: &Theme) -> Ui<'a> {
     // RTL labels (e.g. "الجهاز الظاهري") are wider than the LTR ones; give
     // the rail the extra room instead of clipping label starts.
     .width(Length::Fixed(
-        tokens::RAIL_W + if studio.locale.rtl() { 28.0 } else { 0.0 },
+        tokens::RAIL_W
+            + if studio.locale.rtl() {
+                tokens::RAIL_RTL_EXTRA_W
+            } else {
+                0.0
+            },
     ))
     .height(Length::Fill)
     ._boxed()
@@ -185,7 +213,14 @@ fn rail_button<'a>(studio: &Studio, theme: &Theme, item: &NavItem, active: bool)
     };
     // No explicit alignment: right-aligning Arabic Fill text here drew
     // the label past the tray's right edge, over the icon.
-    let label = text(label_text).size(13.0).width(Length::Fill);
+    let label = text(label_text)
+        .size(13.0)
+        .font(if active {
+            shadcn_iced::font::medium()
+        } else {
+            shadcn_iced::font::sans()
+        })
+        .width(Length::Fill);
     let mut items = if studio.locale.rtl() {
         vec![label._boxed(), glyph]
     } else {
@@ -255,7 +290,11 @@ fn exit_button<'a>(studio: &Studio) -> Ui<'a> {
     theme::hint_side(
         Ui::from(button),
         studio.locale.tr("nav-exit-tooltip"),
-        shadcn_iced::primitive::Side::Right,
+        if studio.locale.rtl() {
+            shadcn_iced::primitive::Side::Left
+        } else {
+            shadcn_iced::primitive::Side::Right
+        },
     )
 }
 

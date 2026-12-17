@@ -21,7 +21,7 @@ use crate::ui::theme as t;
 use crate::ui::theme::Tone;
 use crate::ui::widgets::language_picker::{PickerOpts, view as language_picker};
 use crate::ui::widgets::{
-    dropdown_trigger, enum_tabs, field, icon_choice_row, masonry, overlay_list, wide,
+    dropdown_trigger, enum_tabs, extra_wide, field, icon_choice_row, masonry, overlay_list, wide,
 };
 use crate::ui::{format, tokens};
 use crate::{Field, Message, Stage, Studio, catalog, selected};
@@ -97,7 +97,7 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     studio.theme.follow_system,
                     Message::SetThemeSystem,
                 ),
-                t::muted(
+                t::muted_inline(
                     theme,
                     studio.locale.tr_args(
                         if studio.theme.follow_system {
@@ -113,7 +113,8 @@ fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 ),
             ]
             .spacing(tokens::GAP_SM)
-            .align_y(iced::Alignment::Center),
+            .align_y(iced::Alignment::Center)
+            .wrap(),
             color_columns(studio, theme),
             column![
                 t::muted(theme, studio.locale.tr("appearance-radius")),
@@ -412,12 +413,20 @@ fn color_columns<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let accent_col: Ui<'a> = container(accent_dropdown(studio, theme))
         .width(Length::FillPortion(1))
         ._boxed();
-    let items = if studio.locale.rtl() {
-        vec![accent_col, base_col]
+    if extra_wide(studio) {
+        let items = if studio.locale.rtl() {
+            vec![accent_col, base_col]
+        } else {
+            vec![base_col, accent_col]
+        };
+        row(items).spacing(tokens::GAP_LG)._boxed()
     } else {
-        vec![base_col, accent_col]
-    };
-    row(items).spacing(tokens::GAP_LG)._boxed()
+        // Stacked, base first in both directions: the pickers read top to
+        // bottom regardless of the horizontal reading direction.
+        column![base_col, accent_col]
+            .spacing(tokens::GAP_SM)
+            ._boxed()
+    }
 }
 
 /// Representative color of a base preset: its muted tint. The palette
@@ -613,25 +622,6 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     } else {
         format::verdict(studio.doctor.report.as_ref(), &tr.translator)
     };
-    let counts = studio.doctor.report.as_ref().map_or_else(
-        || tr.tr("set-no-report"),
-        |report| {
-            let (blockers, warnings, passed) = report.counts();
-            format!(
-                "{} · {} · {}",
-                tr.translator.format_count(
-                    "doctor-blockers",
-                    u64::try_from(blockers).unwrap_or(u64::MAX)
-                ),
-                tr.translator.format_count(
-                    "doctor-warnings",
-                    u64::try_from(warnings).unwrap_or(u64::MAX)
-                ),
-                tr.translator
-                    .format_count("doctor-passed", u64::try_from(passed).unwrap_or(u64::MAX))
-            )
-        },
-    );
     let findings: Ui<'a> = match &studio.doctor.report {
         Some(report) => {
             // Settings localizes the fix title, unlike the setup wizard,
@@ -661,7 +651,7 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         column![
             row![
                 t::badge(verdict, verdict_tone),
-                t::muted(
+                t::muted_inline(
                     theme,
                     tr.tr_args(
                         "set-last-run",
@@ -675,7 +665,6 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
             .wrap(),
-            t::muted(theme, counts),
             row![
                 t::primary_enabled(
                     tr.tr(if studio.doctor.busy {
@@ -685,7 +674,7 @@ fn host_checks<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     }),
                     (!studio.doctor.busy).then_some(Message::RunDoctor),
                 ),
-                t::muted(theme, tr.tr("set-blockers-note")),
+                t::muted_inline(theme, tr.tr("set-blockers-note")),
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
@@ -720,7 +709,7 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     tr.tr("set-fix-all"),
                     (!studio.doctor.fix_busy).then_some(Message::ApplyAllFixes),
                 ),
-                t::muted(theme, tr.tr("set-fix-all-note")),
+                t::muted_inline(theme, tr.tr("set-fix-all-note")),
             ]
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Center)
@@ -729,6 +718,9 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         );
     }
     for (index, fix) in studio.doctor.fixes.iter().enumerate() {
+        if index > 0 || quick_pending > 1 {
+            fix_items.push(t::divider());
+        }
         fix_items.push(
             column![
                 row![
@@ -749,7 +741,8 @@ fn host_tuning<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         }
                     ),
                 ]
-                .spacing(tokens::GAP_SM),
+                .spacing(tokens::GAP_SM)
+                .align_y(iced::Alignment::Center),
                 t::muted(
                     theme,
                     crate::ui::doctor::localized_fix_detail(fix, &tr.translator)
@@ -932,7 +925,7 @@ fn keymap_bindings_section<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     for (index, (host, guest)) in drafts.iter().enumerate() {
         items.push(binding_row(studio, theme, index, host, guest));
     }
-    let mut chips: Vec<Ui<'a>> = vec![
+    let chips: Vec<Ui<'a>> = vec![
         t::secondary(
             tr.tr("settings-keymap-chip-alt-space"),
             Message::AddKeymapBindingPreset("alt+space", "cmd+space"),
@@ -946,7 +939,7 @@ fn keymap_bindings_section<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             Message::AddKeymapBinding,
         ),
     ];
-    items.push(row(chips.drain(..)).spacing(tokens::GAP_XS).wrap()._boxed());
+    items.push(row(chips).spacing(tokens::GAP_XS).wrap()._boxed());
     column(items).spacing(tokens::GAP_SM)._boxed()
 }
 
@@ -1183,7 +1176,7 @@ pub(crate) fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                         tr.tr("settings-display-target-save"),
                         Message::SaveTargetDisplay,
                     ),
-                    t::muted(theme, tr.tr("settings-display-target-note")),
+                    t::muted_inline(theme, tr.tr("settings-display-target-note")),
                 ]
                 .spacing(tokens::GAP_SM)
                 .align_y(iced::Alignment::Center)
@@ -1590,7 +1583,7 @@ pub(crate) fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 ),
                 row![
                     t::secondary(tr.tr("settings-vm-save-mac"), Message::SaveVmMac),
-                    t::muted(theme, tr.tr("settings-vm-mac-note")),
+                    t::muted_inline(theme, tr.tr("settings-vm-mac-note")),
                 ]
                 .spacing(tokens::GAP_SM)
                 .align_y(iced::Alignment::Center)
@@ -1662,7 +1655,7 @@ fn data_folder_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let running = state.running;
     let copied = state.copied.load(std::sync::atomic::Ordering::Relaxed);
     let total = state.total.load(std::sync::atomic::Ordering::Relaxed);
-    let confirm_row: Ui<'a> = if state.delete_old_confirm {
+    let confirm_row: Option<Ui<'a>> = state.delete_old_confirm.then(|| {
         column![
             t::muted(theme, tr.tr("set-data-delete-old-confirm")),
             row![
@@ -1680,10 +1673,8 @@ fn data_folder_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ]
         .spacing(tokens::GAP_XS)
         ._boxed()
-    } else {
-        crate::ui::widgets::placeholder()
-    };
-    let progress_row: Ui<'a> = if running {
+    });
+    let progress_row: Option<Ui<'a>> = running.then(|| {
         column![
             t::muted(
                 theme,
@@ -1703,10 +1694,8 @@ fn data_folder_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ]
         .spacing(tokens::GAP_XS)
         ._boxed()
-    } else {
-        crate::ui::widgets::placeholder()
-    };
-    let done_panel: Ui<'a> = match (&state.report, &state.done_dst) {
+    });
+    let done_panel: Option<Ui<'a>> = match (&state.report, &state.done_dst) {
         (Some(report), Some(dst)) => {
             let mut lines: Vec<Ui<'a>> = vec![t::body(
                 theme,
@@ -1735,12 +1724,12 @@ fn data_folder_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     ),
                 ));
             }
-            column(lines).spacing(tokens::GAP_XS)._boxed()
+            Some(column(lines).spacing(tokens::GAP_XS)._boxed())
         }
-        _ => match &state.error {
-            Some(error) => t::muted(theme, error.clone()),
-            None => crate::ui::widgets::placeholder(),
-        },
+        _ => state
+            .error
+            .as_ref()
+            .map(|error| t::muted(theme, error.clone())),
     };
     t::card_headed(
         tr.rtl(),
@@ -1791,7 +1780,7 @@ fn data_folder_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_SM)
             .wrap(),
-            progress_row,
+            format::maybe(progress_row),
             toggle_row_with_note_enabled(
                 studio,
                 theme,
@@ -1807,8 +1796,8 @@ fn data_folder_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 },
                 tr.tr("set-data-delete-old-note"),
             ),
-            confirm_row,
-            done_panel,
+            format::maybe(confirm_row),
+            format::maybe(done_panel),
         ]
         .spacing(tokens::GAP_MD)
         ._boxed(),
