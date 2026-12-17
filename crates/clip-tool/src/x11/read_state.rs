@@ -115,8 +115,10 @@ impl SelectionAccumulator {
             self.atoms.extend(
                 chunk
                     .value
-                    .chunks_exact(4)
-                    .map(|word| u32::from_ne_bytes([word[0], word[1], word[2], word[3]])),
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| u32::from_ne_bytes(*word)),
             );
         } else {
             self.data.extend_from_slice(chunk.value);
