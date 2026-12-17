@@ -10,6 +10,34 @@
 //! The caller (the launcher's hidden `--tap-create` mode) runs
 //! elevated; every SetupAPI failure surfaces its Win32 code.
 
+/// Why TAP adapter creation failed.
+///
+/// The `Display` text is the exact message the previous
+/// `Result<(), String>` API produced, so callers that only print it
+/// are unaffected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TapCreateError {
+    /// The driver INF named by the caller does not exist.
+    #[error("driver INF {} does not exist", .0.display())]
+    InfMissing(std::path::PathBuf),
+    /// A SetupAPI call failed with the Win32 code it reported.
+    #[error("{step}: Win32 error {code}")]
+    SetupApi {
+        /// The failing SetupAPI call.
+        step: &'static str,
+        /// The Win32 error code.
+        code: u32,
+    },
+    /// No staged DriverStore driver matches `root\tap0901`.
+    #[error(
+        "no staged TAP-Windows driver matches root\\tap0901; stage the driver package first (pnputil /add-driver)"
+    )]
+    NoMatchingDriver,
+    /// TAP-Windows adapters only exist on Windows.
+    #[error("TAP adapter creation is Windows-only")]
+    Unsupported,
+}
+
 /// Creates one TAP-Windows adapter instance if none exists yet.
 ///
 /// `inf` is the staged driver package's INF; the driver must
@@ -19,17 +47,19 @@
 ///
 /// # Errors
 ///
-/// Returns `step: Win32 error N` for the first failing SetupAPI
-/// call, or a plain message when no staged driver matches.
+/// Returns [`TapCreateError::SetupApi`] for the first failing
+/// SetupAPI call, [`TapCreateError::InfMissing`] for a missing INF,
+/// [`TapCreateError::NoMatchingDriver`] when no staged driver
+/// matches, or [`TapCreateError::Unsupported`] off Windows.
 #[cfg(windows)]
-pub fn create_tap_adapter(inf: &std::path::Path) -> Result<(), String> {
+pub fn create_tap_adapter(inf: &std::path::Path) -> Result<(), TapCreateError> {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList,
     };
     use windows_sys::Win32::Foundation::GetLastError;
 
     if !inf.is_file() {
-        return Err(format!("driver INF {} does not exist", inf.display()));
+        return Err(TapCreateError::InfMissing(inf.to_path_buf()));
     }
     if tap_adapter_present() {
         return Ok(());
@@ -40,10 +70,10 @@ pub fn create_tap_adapter(inf: &std::path::Path) -> Result<(), String> {
     if hdev == -1 {
         // SAFETY: GetLastError has no preconditions and reads the
         // code of the SetupAPI call that just failed on this thread.
-        return Err(format!(
-            "SetupDiCreateDeviceInfoList: Win32 error {}",
-            unsafe { GetLastError() }
-        ));
+        return Err(TapCreateError::SetupApi {
+            step: "SetupDiCreateDeviceInfoList",
+            code: unsafe { GetLastError() },
+        });
     }
     let result = create_inner(hdev, inf);
     // SAFETY: hdev came from SetupDiCreateDeviceInfoList above and
@@ -56,8 +86,8 @@ pub fn create_tap_adapter(inf: &std::path::Path) -> Result<(), String> {
 
 /// Non-Windows builds have no TAP-Windows adapters to create.
 #[cfg(not(windows))]
-pub fn create_tap_adapter(_inf: &std::path::Path) -> Result<(), String> {
-    Err(String::from("TAP adapter creation is Windows-only"))
+pub fn create_tap_adapter(_inf: &std::path::Path) -> Result<(), TapCreateError> {
+    Err(TapCreateError::Unsupported)
 }
 
 /// The Net setup class GUID (`{4d36e972-e325-11ce-bfc1-08002be10318}`).
@@ -66,11 +96,11 @@ const NET_CLASS_GUID: windows_sys::core::GUID =
     windows_sys::core::GUID::from_u128(0x4d36e972_e325_11ce_bfc1_08002be10318);
 
 #[cfg(windows)]
-fn win32_error(step: &str) -> String {
+fn win32_error(step: &'static str) -> TapCreateError {
     // SAFETY: GetLastError has no preconditions; called directly
     // after the failing SetupAPI call on this thread.
     let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-    format!("{step}: Win32 error {code}")
+    TapCreateError::SetupApi { step, code }
 }
 
 #[cfg(windows)]
@@ -145,7 +175,7 @@ fn tap_adapter_present() -> bool {
 fn create_inner(
     hdev: windows_sys::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
     inf: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<(), TapCreateError> {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DICD_GENERATE_ID, DIF_INSTALLDEVICE, DIF_REGISTERDEVICE, SP_DEVINFO_DATA,
         SP_DRVINFO_DATA_V2_W, SP_DRVINFO_DETAIL_DATA_W, SPDIT_CLASSDRIVER, SPDRP_HARDWAREID,
@@ -267,9 +297,7 @@ fn create_inner(
         }
     }
     if !selected {
-        return Err(String::from(
-            "no staged TAP-Windows driver matches root\\tap0901; stage the driver package first (pnputil /add-driver)",
-        ));
+        return Err(TapCreateError::NoMatchingDriver);
     }
     // SAFETY: dev_info is registered for the class installer below.
     if unsafe { SetupDiCallClassInstaller(DIF_REGISTERDEVICE, hdev, &dev_info) } == 0 {
@@ -283,10 +311,9 @@ fn create_inner(
 }
 
 /// Lowercases a fixed-size NUL-terminated UTF-16 array.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn utf16z(chars: &[u16]) -> String {
-    let end = chars.iter().position(|c| *c == 0).unwrap_or(chars.len());
-    String::from_utf16_lossy(&chars[..end]).to_lowercase()
+    crate::wide::utf16z_lossy(chars).to_lowercase()
 }
 
 /// Lowercases a NUL-terminated UTF-16 string with a hard bound.
@@ -304,5 +331,69 @@ fn utf16z_bounded(ptr: *const u16, bound: usize) -> String {
         }
         units.push(unit);
     }
-    String::from_utf16_lossy(&units).to_lowercase()
+    crate::wide::utf16z_lossy(&units).to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TapCreateError, create_tap_adapter};
+    use std::path::{Path, PathBuf};
+
+    /// The typed error keeps the exact text the old string API
+    /// produced, so a caller that only prints it is unaffected.
+    #[test]
+    fn error_display_keeps_the_previous_message_text() {
+        assert_eq!(
+            TapCreateError::InfMissing(PathBuf::from(r"C:\drivers\tap.inf")).to_string(),
+            r"driver INF C:\drivers\tap.inf does not exist"
+        );
+        assert_eq!(
+            TapCreateError::SetupApi {
+                step: "SetupDiCallClassInstaller(INSTALLDEVICE)",
+                code: 87,
+            }
+            .to_string(),
+            "SetupDiCallClassInstaller(INSTALLDEVICE): Win32 error 87"
+        );
+        assert_eq!(
+            TapCreateError::NoMatchingDriver.to_string(),
+            r"no staged TAP-Windows driver matches root\tap0901; stage the driver package first (pnputil /add-driver)"
+        );
+        assert_eq!(
+            TapCreateError::Unsupported.to_string(),
+            "TAP adapter creation is Windows-only"
+        );
+    }
+
+    /// The NUL-terminated decode keeps its lowercasing policy at the
+    /// caller; runs on every host through the shared wide helper.
+    #[test]
+    fn utf16z_decodes_then_lowercases() {
+        assert_eq!(super::utf16z(&[u16::from(b'A'), u16::from(b'B'), 0]), "ab");
+        assert_eq!(super::utf16z(&[u16::from(b'A')]), "a");
+        assert_eq!(super::utf16z(&[]), "");
+    }
+
+    /// The non-Windows arm is the honest unsupported error.
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_creation_is_unsupported() {
+        assert_eq!(
+            create_tap_adapter(Path::new("tap.inf")),
+            Err(TapCreateError::Unsupported)
+        );
+    }
+
+    /// A missing INF is rejected before any SetupAPI call (so this
+    /// runs unelevated).
+    #[cfg(windows)]
+    #[test]
+    fn missing_inf_is_rejected_before_setupapi() {
+        assert_eq!(
+            create_tap_adapter(Path::new("reims-no-such-tap-driver.inf")),
+            Err(TapCreateError::InfMissing(PathBuf::from(
+                "reims-no-such-tap-driver.inf"
+            )))
+        );
+    }
 }

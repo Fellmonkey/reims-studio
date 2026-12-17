@@ -12,11 +12,9 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-pub(super) type XResult<T> = Result<T, String>;
+use super::read_state::err_str;
 
-pub(super) fn err_str<E: std::fmt::Debug>(error: E) -> String {
-    format!("{error:?}")
-}
+pub(super) type XResult<T> = Result<T, String>;
 
 /// Interns (creating if needed) the atom named `name`.
 pub(super) fn intern(conn: &RustConnection, name: &str) -> XResult<u32> {

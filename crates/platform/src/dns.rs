@@ -113,15 +113,9 @@ const DNS_CAP: usize = 4;
 
 /// The first [`DNS_CAP`] servers of `servers`, order preserved.
 /// Off Windows the probe caps through here; on Windows the cap is
-/// applied inside [`ordered_dns_servers`], so this helper is only
-/// exercised by the tests there.
-#[cfg_attr(
-    windows,
-    allow(
-        dead_code,
-        reason = "Windows caps via ordered_dns_servers; kept symmetric and test-covered"
-    )
-)]
+/// applied inside [`ordered_dns_servers`], so this helper is compiled
+/// there only for the tests that exercise it.
+#[cfg(any(not(windows), test))]
 fn cap_servers(servers: Vec<IpAddr>) -> Vec<IpAddr> {
     servers.into_iter().take(DNS_CAP).collect()
 }

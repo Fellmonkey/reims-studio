@@ -11,6 +11,8 @@ mod conn;
 mod daemon;
 #[cfg(target_os = "linux")]
 mod read;
+#[cfg(any(target_os = "linux", test))]
+mod read_state;
 
 #[cfg(target_os = "linux")]
 use crate::args::{Mode, ParsedArgs};

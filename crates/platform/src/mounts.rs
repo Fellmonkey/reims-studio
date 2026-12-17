@@ -167,11 +167,7 @@ fn windows_filesystem_at(path: &Path) -> Option<String> {
     if ok == 0 {
         return None;
     }
-    let len = name_buffer
-        .iter()
-        .position(|&ch| ch == 0)
-        .unwrap_or(name_buffer.len());
-    let kind = String::from_utf16_lossy(&name_buffer[..len]);
+    let kind = crate::wide::utf16z_lossy(&name_buffer);
     let kind = kind.trim();
     (!kind.is_empty()).then(|| kind.to_owned())
 }

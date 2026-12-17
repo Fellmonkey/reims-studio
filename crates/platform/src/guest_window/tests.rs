@@ -444,6 +444,10 @@ fn guest_window_ops_on_a_real_window() {
     }
     let handle = GuestWindowHandle(usize::try_from(hwnd_value).expect("probe HWND fits usize"));
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the live probe must contain a panic from the WinForms message loop and report it as a skip"
+    )]
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         std::thread::sleep(Duration::from_millis(300));
         let found = find_guest_window(pid).expect("find guest window by owner pid");

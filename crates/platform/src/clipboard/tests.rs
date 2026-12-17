@@ -741,6 +741,10 @@ fn linux_clipboard_sequence_tracks_stub_content() {
     // SAFETY: edition 2024 makes env mutation unsafe; this probe
     // holds the env lock for its whole body and restores the
     // override on return.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the clipboard probe needs the override in the environment; the env lock is held for the whole test"
+    )]
     unsafe {
         std::env::set_var("REIMS_CLIP_TOOL", &paste);
     }
@@ -770,6 +774,10 @@ fn linux_clipboard_sequence_tracks_stub_content() {
     );
 
     // SAFETY: see the set_var above; the override is restored here.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "restores the clipboard override captured above, completing the scoped override"
+    )]
     unsafe {
         match old_override {
             Some(old) => std::env::set_var("REIMS_CLIP_TOOL", old),

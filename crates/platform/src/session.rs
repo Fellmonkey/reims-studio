@@ -48,9 +48,14 @@ pub fn guest_window_session_is_wayland_live() -> bool {
     guest_window_session_is_wayland(env_nonempty("WAYLAND_DISPLAY"), env_nonempty("DISPLAY"))
 }
 
+/// Whether an environment value counts: present and non-empty.
+fn nonempty(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| !value.is_empty())
+}
+
 /// Whether `name` is set to a non-empty value in the environment.
 fn env_nonempty(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+    nonempty(std::env::var_os(name).as_deref())
 }
 
 #[cfg(test)]
@@ -74,6 +79,29 @@ mod tests {
                 guest_window_session_is_wayland(wayland, display),
                 expected,
                 "wayland_nonempty={wayland} display_nonempty={display}"
+            );
+        }
+    }
+
+    /// Empty-string variables count as unset before the predicate runs.
+    #[test]
+    fn empty_environment_values_count_as_unset() {
+        use std::ffi::OsStr;
+
+        let table = [
+            (None, false),
+            (Some(""), false),
+            (Some("wayland-0"), true),
+            (Some(":0"), true),
+            // Whitespace is a (bogus but) non-empty value: the
+            // predicate treats it as set, exactly like var_os does.
+            (Some(" "), true),
+        ];
+        for (value, expected) in table {
+            assert_eq!(
+                super::nonempty(value.map(OsStr::new)),
+                expected,
+                "value={value:?}"
             );
         }
     }

@@ -39,7 +39,9 @@ use crate::args::ParsedArgs;
 use crate::targets::{ResolvedTarget, resolve_requested_target, targets_for};
 
 #[cfg(target_os = "linux")]
-use super::conn::{XResult, acquire_timestamp, atom_name, connect_window, err_str, intern};
+use super::conn::{XResult, acquire_timestamp, atom_name, connect_window, intern};
+#[cfg(target_os = "linux")]
+use super::read_state::err_str;
 
 /// Bounded parent wait for the serving child's readiness file.
 #[cfg(target_os = "linux")]

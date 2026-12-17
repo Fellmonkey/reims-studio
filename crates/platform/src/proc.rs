@@ -134,7 +134,7 @@ fn run_bounded_output_inner(
     env_removes: &[OsString],
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
-    let run = run_bounded_inner(
+    let (run, _stdin_written) = run_bounded_inner(
         program,
         args,
         env_sets,
@@ -151,7 +151,9 @@ fn run_bounded_output_inner(
     })
 }
 
-/// One bounded invocation's full outcome (the unified inner runner).
+/// One bounded invocation's status and captured streams (the unified
+/// inner runner); the stdin-write verdict travels beside it so it can
+/// be left out of this struct where no caller reads it.
 struct BoundedRun {
     /// Process exit status.
     status: std::process::ExitStatus,
@@ -159,17 +161,6 @@ struct BoundedRun {
     stdout: Vec<u8>,
     /// Captured stderr bytes (empty when stderr was discarded).
     stderr: Vec<u8>,
-    /// Whether the stdin payload (when any) was written completely.
-    /// Read only by the non-Windows `run_bounded` mapping into
-    /// `ToolRun`; the output runners discard it.
-    #[cfg_attr(
-        windows,
-        expect(
-            dead_code,
-            reason = "on Windows only the discarded-stdin output runners consume BoundedRun; run_bounded (which reads it) is cfg(not(windows))"
-        )
-    )]
-    stdin_written: bool,
 }
 
 /// The one bounded runner every probe funnels through: spawn (with
@@ -200,7 +191,7 @@ fn run_bounded_inner(
     capture_stdout: bool,
     capture_stderr: bool,
     timeout: std::time::Duration,
-) -> Option<BoundedRun> {
+) -> Option<(BoundedRun, bool)> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::time::Instant;
@@ -324,16 +315,21 @@ fn run_bounded_inner(
         None => Vec::new(),
     };
     let stdin_written = writer_rx.recv_timeout(remaining()).unwrap_or(false);
-    Some(BoundedRun {
-        status,
-        stdout,
-        stderr,
+    Some((
+        BoundedRun {
+            status,
+            stdout,
+            stderr,
+        },
         stdin_written,
-    })
+    ))
 }
 
-/// One bounded tool invocation's outcome (non-Windows probes).
-#[cfg(not(windows))]
+/// One bounded tool invocation's outcome.
+///
+/// Compiled off Windows in production and everywhere under `test`, so
+/// the stdin/stderr contract is exercised by tests on both hosts.
+#[cfg(any(not(windows), test))]
 pub(crate) struct ToolRun {
     /// Process exit status.
     pub(crate) status: std::process::ExitStatus,
@@ -353,7 +349,7 @@ pub(crate) struct ToolRun {
 /// `capture_stdout` selects whether stdout is drained into the result
 /// (writes discard it, so a daemonized tool holding the pipe cannot
 /// delay them).
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 pub(crate) fn run_bounded(
     tool: &Path,
     args: &[&str],
@@ -366,7 +362,7 @@ pub(crate) fn run_bounded(
     // stderr discarded — the exact split the previous standalone
     // implementation spelled out.
     let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let run = run_bounded_inner(
+    let (run, stdin_written) = run_bounded_inner(
         tool,
         &owned,
         &[],
@@ -379,13 +375,13 @@ pub(crate) fn run_bounded(
     Some(ToolRun {
         status: run.status,
         stdout: run.stdout,
-        stdin_written: run.stdin_written,
+        stdin_written,
     })
 }
 
 /// Captures `tool args...` stdout on Linux, bounded by `timeout`;
 /// `Some(bytes)` only on a successful exit.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn run_read_bounded(
     tool: &Path,
     args: &[&str],
@@ -397,8 +393,9 @@ pub(crate) fn run_read_bounded(
 
 #[cfg(test)]
 mod tests {
-    use super::{find_executable, is_executable_file};
-    use std::path::PathBuf;
+    use super::{find_executable, is_executable_file, run_bounded, run_read_bounded};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     /// A stub directory under the shared temp dir, unique to `tag` so
     /// parallel tests never share files (the clipboard tests' pattern;
@@ -408,6 +405,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("stub dir");
         dir
+    }
+
+    /// Drops a stub directory; best effort because a still-running
+    /// (killed but not yet reaped by the OS) shim may hold a handle
+    /// briefly on Windows.
+    fn drop_stub_dir(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn write_stub(dir: &std::path::Path, name: &str) -> PathBuf {
@@ -420,6 +424,12 @@ mod tests {
                 .expect("stub executable");
         }
         path
+    }
+
+    /// Writes an executable shim through the shared testkit helper:
+    /// `.cmd` on Windows, a `0o755` script elsewhere.
+    fn write_shim(dir: &Path, name: &str, windows_body: &str, unix_body: &str) -> PathBuf {
+        reims_testkit::write_executable(dir, name, windows_body, unix_body)
     }
 
     #[test]
@@ -472,6 +482,10 @@ mod tests {
         // SAFETY: edition 2024 makes env mutation unsafe; PATH is restored
         // below before any assertion can panic, and the stub names are
         // unique to this test so no other probe can match them.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "PATH must be overridden to exercise the real executable lookup, and it is restored below"
+        )]
         unsafe {
             std::env::set_var("PATH", std::env::join_paths(&entries).expect("join PATH"));
         }
@@ -479,6 +493,10 @@ mod tests {
         let beta_only = find_executable(&["beta"]);
         let missing = find_executable(&["reims-proc-no-such-tool"]);
         // SAFETY: see the set_var above; PATH is restored here.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "restores the PATH captured above, completing the scoped override"
+        )]
         unsafe {
             match old_path {
                 Some(old) => std::env::set_var("PATH", old),
@@ -513,5 +531,161 @@ mod tests {
             "{}",
             elevation_helper()
         );
+    }
+
+    /// The stdin contract, now compiled on both hosts: the payload
+    /// reaches the child, stdout carries the child's answer, and the
+    /// writer verdict reports the completed write.
+    #[test]
+    fn run_bounded_feeds_stdin_and_captures_stdout() {
+        let dir = stub_dir("stdin-echo");
+        let shim = write_shim(
+            &dir,
+            "echo-stdin",
+            "@echo off\r\nmore\r\necho marker\r\n",
+            "#!/bin/sh\ncat\necho marker\n",
+        );
+        let run = run_bounded(
+            &shim,
+            &[],
+            Some(b"hello stdin\n"),
+            true,
+            Duration::from_secs(30),
+        )
+        .expect("the shim runs");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success(), "the shim exits 0: {stdout}");
+        assert!(run.stdin_written, "the whole payload was written");
+        assert!(stdout.contains("hello stdin"), "stdin was echoed: {stdout}");
+        assert!(
+            stdout.contains("marker"),
+            "the shim ran to the end: {stdout}"
+        );
+        drop_stub_dir(&dir);
+    }
+
+    /// A non-zero exit still yields the run (callers decide), while the
+    /// success-only `run_read_bounded` wrapper drops its stdout.
+    #[test]
+    fn run_bounded_reports_a_nonzero_exit_and_run_read_bounded_rejects_it() {
+        let dir = stub_dir("nonzero");
+        let shim = write_shim(
+            &dir,
+            "fail",
+            "@echo off\r\necho partial\r\nexit /b 3\r\n",
+            "#!/bin/sh\necho partial\nexit 3\n",
+        );
+        let run =
+            run_bounded(&shim, &[], None, true, Duration::from_secs(30)).expect("the shim runs");
+        assert_eq!(run.status.code(), Some(3));
+        assert!(
+            run.stdin_written,
+            "no stdin payload counts as a completed write"
+        );
+        assert!(
+            String::from_utf8_lossy(&run.stdout).contains("partial"),
+            "stdout is captured even on failure"
+        );
+        assert_eq!(
+            run_read_bounded(&shim, &[], Duration::from_secs(30)),
+            None,
+            "a non-zero exit must not surface as a read"
+        );
+        drop_stub_dir(&dir);
+    }
+
+    /// `run_bounded` never captures stderr: a noisy child cannot leak
+    /// its diagnostics into the stdout the probes parse.
+    #[test]
+    fn run_bounded_discards_stderr() {
+        let dir = stub_dir("stderr");
+        let shim = write_shim(
+            &dir,
+            "noisy",
+            "@echo off\r\necho noise 1>&2\r\necho done\r\n",
+            "#!/bin/sh\necho noise >&2\necho done\n",
+        );
+        let run =
+            run_bounded(&shim, &[], None, true, Duration::from_secs(30)).expect("the shim runs");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(stdout.contains("done"), "{stdout}");
+        assert!(
+            !stdout.contains("noise"),
+            "stderr must not be captured: {stdout}"
+        );
+        drop_stub_dir(&dir);
+    }
+
+    /// A wedged tool (or one that never reads its stdin) is killed at
+    /// the deadline and answers `None`; the call cannot outlive it by
+    /// more than the kill/reap.
+    #[test]
+    fn run_bounded_kills_a_wedged_tool_at_the_timeout() {
+        let dir = stub_dir("timeout");
+        let shim = write_shim(
+            &dir,
+            "slow",
+            "@echo off\r\nping -n 11 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\nsleep 10\n",
+        );
+        let started = Instant::now();
+        let run = run_bounded(&shim, &[], None, false, Duration::from_millis(200));
+        assert!(run.is_none(), "a wedged tool must hit the timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the deadline bounds the call, took {:?}",
+            started.elapsed()
+        );
+        drop_stub_dir(&dir);
+    }
+
+    /// The timeout also bounds a child that ignores a piped stdin.
+    #[test]
+    fn run_bounded_times_out_a_child_that_ignores_stdin() {
+        let dir = stub_dir("timeout-stdin");
+        let shim = write_shim(
+            &dir,
+            "slow-stdin",
+            "@echo off\r\nping -n 11 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\nsleep 10\n",
+        );
+        let run = run_bounded(
+            &shim,
+            &[],
+            Some(b"payload"),
+            false,
+            Duration::from_millis(200),
+        );
+        assert!(run.is_none(), "the deadline still bounds stdin writers");
+        drop_stub_dir(&dir);
+    }
+
+    /// `run_read_bounded` answers the captured stdout on success.
+    #[test]
+    fn run_read_bounded_returns_stdout_on_success() {
+        let dir = stub_dir("read");
+        let shim = write_shim(
+            &dir,
+            "print",
+            "@echo off\r\necho payload\r\n",
+            "#!/bin/sh\necho payload\n",
+        );
+        let stdout = run_read_bounded(&shim, &[], Duration::from_secs(30))
+            .expect("a successful read is captured");
+        assert!(
+            String::from_utf8_lossy(&stdout).contains("payload"),
+            "{}",
+            String::from_utf8_lossy(&stdout)
+        );
+        drop_stub_dir(&dir);
+    }
+
+    /// Spawn failure is the same honest `None` as a timeout (callers
+    /// keep their fallback answer for both).
+    #[test]
+    fn run_bounded_answers_none_when_the_tool_is_missing() {
+        let missing = std::env::temp_dir().join("reims-proc-no-such-tool-exec");
+        assert!(run_bounded(&missing, &[], None, true, Duration::from_secs(1)).is_none());
+        assert!(run_read_bounded(&missing, &[], Duration::from_secs(1)).is_none());
     }
 }

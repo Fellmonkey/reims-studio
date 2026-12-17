@@ -17,41 +17,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::BOOL;
 
 use crate::fullscreen::{
-    SavedFullscreenState, WINDOW_FRAME_EX_STYLES, WINDOW_FRAME_STYLES, WindowRect,
-    fullscreen_exit_restores_saved, fullscreen_fallback_rect, fullscreen_state_on_enter,
-    is_borderless_fullscreen_rect, minimized_rect_for_detection,
+    SavedFullscreenState, SavedWindowState, WINDOW_FRAME_EX_STYLES, WINDOW_FRAME_STYLES,
+    WindowRect, fullscreen_exit_restores_saved, fullscreen_fallback_rect,
+    fullscreen_state_on_enter, is_borderless_fullscreen_rect, minimized_rect_for_detection,
+    positive_span,
 };
 use crate::guest_window::{GuestWindowHandle, SavedTable, select_largest_visible_for_pid};
 
-/// Style and placement saved when borderless mode is turned on.
-#[derive(Clone, Copy)]
-struct SavedState {
-    /// Owning process at save time; a recycled handle value under a
-    /// new pid must not restore this entry.
-    pid: u32,
-    /// Original `GWL_STYLE` value.
-    style: u32,
-    /// Original `GWL_EXSTYLE` value.
-    ex_style: u32,
-    /// `WINDOWPLACEMENT.flags`.
-    flags: u32,
-    /// `WINDOWPLACEMENT.showCmd`.
-    show_cmd: u32,
-    /// Minimised position.
-    min_position: POINT,
-    /// Maximised position.
-    max_position: POINT,
-    /// Normal (windowed) outer rectangle.
-    normal_position: RECT,
-    /// Monitor rectangle the window was placed on when fullscreen
-    /// (or borderless) mode was entered.
-    fullscreen_rect: RECT,
-    /// Whether the window already read as fullscreen at save time.
-    was_fullscreen: bool,
-}
-
 /// Saved states keyed by raw window handle value.
-static SAVED_STATES: SavedTable<usize, SavedState> = SavedTable::new();
+static SAVED_STATES: SavedTable<usize, SavedWindowState> = SavedTable::new();
 
 /// Converts a handle wrapper to an `HWND`.
 fn hwnd_of(handle: &GuestWindowHandle) -> HWND {
@@ -71,12 +45,6 @@ pub(super) fn forget_saved_window_style(handle: &GuestWindowHandle) {
 /// Whether a saved entry exists for `raw`.
 fn has_saved(raw: usize) -> bool {
     SAVED_STATES.contains(&raw)
-}
-
-/// Span of a rectangle side as a positive pixel count.
-fn positive_span(start: i32, end: i32) -> Option<u32> {
-    let span = end.checked_sub(start)?;
-    u32::try_from(span).ok().filter(|value| *value > 0)
 }
 
 /// Finds the largest visible top-level window of `pid`.
@@ -226,16 +194,16 @@ fn set_borderless_on(handle: &GuestWindowHandle, hwnd: HWND) -> bool {
     };
     let was_fullscreen =
         current.is_some_and(|r| is_borderless_fullscreen_rect(style, r, to_window_rect(rect)));
-    let saved = SavedState {
+    let saved = SavedWindowState {
         pid,
         style,
         ex_style,
         flags: placement.flags,
         show_cmd: placement.showCmd,
-        min_position: placement.ptMinPosition,
-        max_position: placement.ptMaxPosition,
-        normal_position: placement.rcNormalPosition,
-        fullscreen_rect: rect,
+        min_position: (placement.ptMinPosition.x, placement.ptMinPosition.y),
+        max_position: (placement.ptMaxPosition.x, placement.ptMaxPosition.y),
+        normal_position: to_window_rect(placement.rcNormalPosition),
+        fullscreen_rect: to_window_rect(rect),
         was_fullscreen,
     };
     {
@@ -318,9 +286,20 @@ fn set_borderless_off(handle: &GuestWindowHandle, hwnd: HWND) -> bool {
         length: u32::try_from(core::mem::size_of::<WINDOWPLACEMENT>()).unwrap_or(0),
         flags: saved.flags,
         showCmd: saved.show_cmd,
-        ptMinPosition: saved.min_position,
-        ptMaxPosition: saved.max_position,
-        rcNormalPosition: saved.normal_position,
+        ptMinPosition: POINT {
+            x: saved.min_position.0,
+            y: saved.min_position.1,
+        },
+        ptMaxPosition: POINT {
+            x: saved.max_position.0,
+            y: saved.max_position.1,
+        },
+        rcNormalPosition: RECT {
+            left: saved.normal_position.left,
+            top: saved.normal_position.top,
+            right: saved.normal_position.right,
+            bottom: saved.normal_position.bottom,
+        },
     };
     // SAFETY: `hwnd` is validated as above; `placement` is fully
     // initialised from the saved state with `length` set, as the
@@ -513,19 +492,8 @@ fn window_rect_of(hwnd: HWND) -> Option<WindowRect> {
     Some(to_window_rect(rect))
 }
 
-/// The fullscreen-relevant projection of a saved entry.
-fn saved_pure(state: &SavedState) -> SavedFullscreenState {
-    SavedFullscreenState {
-        pid: state.pid,
-        style: state.style,
-        ex_style: state.ex_style,
-        was_fullscreen: state.was_fullscreen,
-        fullscreen_rect: to_window_rect(state.fullscreen_rect),
-    }
-}
-
 /// The saved entry for `raw`, when present.
-fn saved_entry(raw: usize) -> Option<SavedState> {
+fn saved_entry(raw: usize) -> Option<SavedWindowState> {
     SAVED_STATES.get(&raw)
 }
 
@@ -671,16 +639,16 @@ fn enter_fullscreen(
         was_fullscreen: false,
         fullscreen_rect: to_window_rect(monitor),
     };
-    let gathered = SavedState {
+    let gathered = SavedWindowState {
         pid,
         style,
         ex_style,
         flags: placement.flags,
         show_cmd: placement.showCmd,
-        min_position: placement.ptMinPosition,
-        max_position: placement.ptMaxPosition,
-        normal_position: placement.rcNormalPosition,
-        fullscreen_rect: monitor,
+        min_position: (placement.ptMinPosition.x, placement.ptMinPosition.y),
+        max_position: (placement.ptMaxPosition.x, placement.ptMaxPosition.y),
+        normal_position: to_window_rect(placement.rcNormalPosition),
+        fullscreen_rect: to_window_rect(monitor),
         was_fullscreen: false,
     };
     {
@@ -689,7 +657,8 @@ fn enter_fullscreen(
             .iter()
             .find(|(key, _)| *key == handle.0)
             .map(|(_, state)| *state);
-        let decision = fullscreen_state_on_enter(existing_raw.map(|s| saved_pure(&s)), current);
+        let decision =
+            fullscreen_state_on_enter(existing_raw.map(|s| s.fullscreen_view()), current);
         // The decision above keeps the existing entry exactly when
         // it is the same pid gathered windowed (then only its
         // fullscreen rect refreshes below, mirroring the pure rule);
@@ -698,8 +667,8 @@ fn enter_fullscreen(
             .is_some_and(|existing| existing.pid == pid && !existing.was_fullscreen)
             && decision.pid == pid;
         let to_store = match existing_raw {
-            Some(existing) if keep_existing => SavedState {
-                fullscreen_rect: monitor,
+            Some(existing) if keep_existing => SavedWindowState {
+                fullscreen_rect: to_window_rect(monitor),
                 ..existing
             },
             _ => gathered,
@@ -757,7 +726,7 @@ fn exit_fullscreen(
     let saved = saved_entry(handle.0).filter(|state| state.pid == pid);
     let restore_saved = saved
         .as_ref()
-        .is_some_and(|state| fullscreen_exit_restores_saved(Some(saved_pure(state))));
+        .is_some_and(|state| fullscreen_exit_restores_saved(Some(state.fullscreen_view())));
     if restore_saved {
         let Some(saved) = saved else {
             return Err(fail("saved window state vanished"));
@@ -768,9 +737,20 @@ fn exit_fullscreen(
             length: u32::try_from(core::mem::size_of::<WINDOWPLACEMENT>()).unwrap_or(0),
             flags: saved.flags,
             showCmd: saved.show_cmd,
-            ptMinPosition: saved.min_position,
-            ptMaxPosition: saved.max_position,
-            rcNormalPosition: saved.normal_position,
+            ptMinPosition: POINT {
+                x: saved.min_position.0,
+                y: saved.min_position.1,
+            },
+            ptMaxPosition: POINT {
+                x: saved.max_position.0,
+                y: saved.max_position.1,
+            },
+            rcNormalPosition: RECT {
+                left: saved.normal_position.left,
+                top: saved.normal_position.top,
+                right: saved.normal_position.right,
+                bottom: saved.normal_position.bottom,
+            },
         };
         // SAFETY: `hwnd` is validated; `placement` is fully
         // initialised from the saved state with `length` set.

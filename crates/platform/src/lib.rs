@@ -69,10 +69,13 @@ pub mod session;
     )
 )]
 pub mod tap_create;
+mod wide;
 
 pub use adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
 pub use autostart::apply_autostart;
-pub use main_window::{hide_main_window, main_window_hide_supported, show_main_window};
+pub use main_window::{
+    hide_main_window, main_window_hide_supported, prime_main_window_background, show_main_window,
+};
 // The pure clipboard codecs (build_hdrop/parse_hdrop/dib_to_png/png_to_dib/
 // rgba_to_dib) stay module-internal: nothing outside this crate uses them,
 // and a crate-root re-export would be dead surface.

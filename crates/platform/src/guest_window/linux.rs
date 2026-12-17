@@ -49,6 +49,12 @@ pub(super) fn find_guest_window(pid: u32) -> Option<GuestWindowHandle> {
     if pid == 0 {
         return None;
     }
+    // Native Wayland exposes no X11 window to enumerate (the module
+    // docs); the shared session predicate is the one spelling of that
+    // fact, and under XWayland it is false so the X11 walk still runs.
+    if crate::session::guest_window_session_is_wayland_live() {
+        return None;
+    }
     let (conn, root) = connect()?;
     let wm_pid = intern(&conn, b"_NET_WM_PID")?;
     let window = find_in_client_list(&conn, root, wm_pid, pid)
@@ -674,6 +680,10 @@ mod tests {
             let _ = conn.flush();
         };
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the X11 probe must contain a panic from the test window and report it instead of aborting"
+        )]
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let handle =
                 GuestWindowHandle::from_raw(usize::try_from(window).expect("window id fits usize"));

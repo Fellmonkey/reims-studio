@@ -58,6 +58,7 @@ pub struct GuestWindowHandle(
     pub(crate) usize,
 );
 
+#[cfg(any(windows, target_os = "linux", test))]
 impl GuestWindowHandle {
     /// Wraps a raw window handle value (0 is never a valid window).
     pub(crate) fn from_raw(raw: usize) -> Self {
@@ -379,6 +380,7 @@ pub(crate) fn window_style(handle: &GuestWindowHandle) -> Option<u32> {
 /// target client height is `round(client_w * guest_h / guest_w)` clamped
 /// to at least 300 pixels. The returned outer size is frame plus target
 /// client. Zero guest dimensions return the outer size unchanged.
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn corrected_outer_size(
     client_w: u32,
     client_h: u32,

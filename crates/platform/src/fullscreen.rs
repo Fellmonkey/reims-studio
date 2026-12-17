@@ -34,6 +34,16 @@ impl WindowRect {
     }
 }
 
+/// Span of a rectangle side as a positive pixel count: `end - start`,
+/// `None` for a reversed, zero or overflowing span. Shared by the
+/// Windows guest-window geometry reads; compiled under `test`
+/// everywhere so the table is pinned on Linux CI too.
+#[cfg(any(windows, test))]
+pub(crate) fn positive_span(start: i32, end: i32) -> Option<u32> {
+    let span = end.checked_sub(start)?;
+    u32::try_from(span).ok().filter(|value| *value > 0)
+}
+
 /// Why a fullscreen toggle could not be applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FullscreenError {
@@ -151,6 +161,53 @@ pub(crate) struct SavedFullscreenState {
     pub was_fullscreen: bool,
     /// Monitor rectangle the fullscreen window was placed on.
     pub fullscreen_rect: WindowRect,
+}
+
+/// One window's saved windowed state (the Windows saved table's value),
+/// in platform-neutral types: the fullscreen-relevant projection the
+/// enter/exit rules read, plus the placement halves a restore writes
+/// back. Neutral types keep the projection table-tested on every host,
+/// while the Win32 conversion stays at the Windows edge.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SavedWindowState {
+    /// Owning process at save time; a recycled handle value under a
+    /// new pid must not restore this entry.
+    pub pid: u32,
+    /// Original `GWL_STYLE` value.
+    pub style: u32,
+    /// Original `GWL_EXSTYLE` value.
+    pub ex_style: u32,
+    /// `WINDOWPLACEMENT.flags`.
+    pub flags: u32,
+    /// `WINDOWPLACEMENT.showCmd`.
+    pub show_cmd: u32,
+    /// Minimised position (`ptMinPosition`).
+    pub min_position: (i32, i32),
+    /// Maximised position (`ptMaxPosition`).
+    pub max_position: (i32, i32),
+    /// Normal (windowed) outer rectangle.
+    pub normal_position: WindowRect,
+    /// Monitor rectangle the window was placed on when fullscreen
+    /// (or borderless) mode was entered.
+    pub fullscreen_rect: WindowRect,
+    /// Whether the window already read as fullscreen at save time.
+    pub was_fullscreen: bool,
+}
+
+#[cfg(any(windows, test))]
+impl SavedWindowState {
+    /// The fullscreen-relevant projection the enter/exit decisions
+    /// read (the fields a second enter keeps and an exit restores).
+    pub(crate) fn fullscreen_view(&self) -> SavedFullscreenState {
+        SavedFullscreenState {
+            pid: self.pid,
+            style: self.style,
+            ex_style: self.ex_style,
+            was_fullscreen: self.was_fullscreen,
+            fullscreen_rect: self.fullscreen_rect,
+        }
+    }
 }
 
 /// The saved state an enter should keep: an existing entry for the same pid
@@ -387,6 +444,25 @@ mod tests {
     }
 
     #[test]
+    fn positive_span_accepts_only_forward_nonzero_nonoverflowing_spans() {
+        // Ordinary and negative-origin rectangles.
+        assert_eq!(super::positive_span(0, 1920), Some(1920));
+        assert_eq!(super::positive_span(-1920, 0), Some(1920));
+        assert_eq!(super::positive_span(-100, 100), Some(200));
+        // Zero, reversed and negative spans have no positive width.
+        assert_eq!(super::positive_span(10, 10), None);
+        assert_eq!(super::positive_span(20, 10), None);
+        assert_eq!(super::positive_span(0, -1), None);
+        // `i32::MAX - i32::MIN` overflows i32: refused, never wrapped.
+        assert_eq!(super::positive_span(i32::MIN, i32::MAX), None);
+        // The extreme one-sided span still fits u32.
+        assert_eq!(
+            super::positive_span(0, i32::MAX),
+            Some(u32::try_from(i32::MAX).expect("i32::MAX fits u32"))
+        );
+    }
+
+    #[test]
     fn fullscreen_fallback_rect_is_centered_85_percent_of_work_area() {
         // 85% of 1920x1080 is 1632x918, centred at (144, 81).
         assert_eq!(
@@ -557,5 +633,46 @@ mod tests {
             fullscreen_saved
         )));
         assert!(!super::fullscreen_exit_restores_saved(None));
+    }
+
+    /// The saved-table value projects exactly the five decision fields;
+    /// placement halves never reach the enter/exit rules.
+    #[test]
+    fn saved_window_state_projects_the_fullscreen_facts() {
+        use super::{SavedWindowState, WindowRect};
+
+        let state = SavedWindowState {
+            pid: 42,
+            style: 0x16CF_0000,
+            ex_style: 0x0000_0100,
+            flags: 7,
+            show_cmd: 1,
+            min_position: (1, 2),
+            max_position: (3, 4),
+            normal_position: WindowRect {
+                left: 10,
+                top: 20,
+                right: 110,
+                bottom: 220,
+            },
+            fullscreen_rect: rect(0, 0, 1920, 1080),
+            was_fullscreen: true,
+        };
+        let view = state.fullscreen_view();
+        assert_eq!(view.pid, state.pid);
+        assert_eq!(view.style, state.style);
+        assert_eq!(view.ex_style, state.ex_style);
+        assert_eq!(view.was_fullscreen, state.was_fullscreen);
+        assert_eq!(view.fullscreen_rect, rect(0, 0, 1920, 1080));
+        // Flipping only a placement half leaves the decision input alone.
+        let moved = SavedWindowState {
+            flags: 0,
+            show_cmd: 0,
+            min_position: (0, 0),
+            max_position: (0, 0),
+            normal_position: rect(1, 2, 3, 4),
+            ..state
+        };
+        assert_eq!(moved.fullscreen_view(), view);
     }
 }

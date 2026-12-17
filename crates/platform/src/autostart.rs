@@ -116,13 +116,7 @@ fn windows_autostart_script(exe: &Path, workdir: &Path, shortcut: &Path) -> Stri
 /// (`"`, `` ` ``, `$`, `\`) backslash-escaped. Newlines/carriage
 /// returns (never valid in an executable path here) fold to spaces so
 /// one token can never smuggle a second entry line.
-#[cfg_attr(
-    not(any(target_os = "linux", test)),
-    allow(
-        dead_code,
-        reason = "only the Linux backend uses it in production; compiled everywhere so tests cover it; expect unfulfilled on MSRV 1.95 where this lint does not fire yet"
-    )
-)]
+#[cfg(any(target_os = "linux", test))]
 fn desktop_exec_token(value: &str) -> String {
     let mut token = String::with_capacity(value.len() + 2);
     token.push('"');
@@ -143,13 +137,7 @@ fn desktop_exec_token(value: &str) -> String {
 /// The autostart `.desktop` content for `exe`, following the shipped
 /// `assets/reims-studio.desktop` template with an absolute quoted
 /// `Exec` and the `--background` flag.
-#[cfg_attr(
-    not(any(target_os = "linux", test)),
-    expect(
-        dead_code,
-        reason = "only the Linux backend uses it in production; compiled everywhere so tests cover it"
-    )
-)]
+#[cfg(any(target_os = "linux", test))]
 fn linux_desktop_content(exe: &Path) -> String {
     format!(
         "[Desktop Entry]\n\
@@ -168,13 +156,7 @@ fn linux_desktop_content(exe: &Path) -> String {
 
 /// `$XDG_CONFIG_HOME/autostart/reims-studio.desktop` when the XDG
 /// value is absolute, else the `~/.config` fallback under `home`.
-#[cfg_attr(
-    not(any(target_os = "linux", test)),
-    expect(
-        dead_code,
-        reason = "only the Linux backend uses it in production; compiled everywhere so tests cover it"
-    )
-)]
+#[cfg(any(target_os = "linux", test))]
 fn linux_autostart_path(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     let base = match xdg_config_home.filter(|path| path.is_absolute()) {
         Some(path) => path.to_path_buf(),

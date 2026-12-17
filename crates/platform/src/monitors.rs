@@ -232,11 +232,7 @@ fn monitor_info_from_fields(
     dpi_x: u32,
     current_mode: Option<(u32, u32)>,
 ) -> MonitorInfo {
-    let name_end = device_name
-        .iter()
-        .position(|unit| *unit == 0)
-        .unwrap_or(device_name.len());
-    let name = String::from_utf16_lossy(&device_name[..name_end]);
+    let name = crate::wide::utf16z_lossy(device_name);
     let (left, top, right, bottom) = monitor_rect;
     let (work_left, work_top, work_right, work_bottom) = work_rect;
     let (width, height) = current_mode.unwrap_or((span(left, right), span(top, bottom)));
@@ -821,6 +817,10 @@ mod windows_impl {
     const MONITORINFOF_PRIMARY: u32 = 1;
 
     /// Collects `HMONITOR` handles through the enumeration callback.
+    // SAFETY: matches the `MONITORENUMPROC` signature `EnumDisplayMonitors`
+    // expects; the callback runs synchronously on the enumerating thread
+    // and only dereferences the live `Vec<HMONITOR>` pointer passed as
+    // `data` (checked in the body below).
     unsafe extern "system" fn collect_monitor(
         monitor: HMONITOR,
         _dc: HDC,

@@ -24,6 +24,7 @@
 //! pinned by pure tests on every host.
 
 use std::path::Path;
+#[cfg(any(windows, target_os = "linux"))]
 use std::time::Duration;
 
 use thiserror::Error;
@@ -63,6 +64,7 @@ pub struct RawDiskCandidate {
 }
 
 /// One probed physical disk, normalized across both host probes.
+#[cfg(any(windows, target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiskProbe {
     /// Whole-disk device path.
@@ -88,6 +90,7 @@ pub(crate) struct DiskProbe {
 }
 
 /// One probed partition, normalized across both host probes.
+#[cfg(any(windows, target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PartitionProbe {
     /// Partition device path.
@@ -110,6 +113,7 @@ pub(crate) struct PartitionProbe {
 
 /// GPT partition type GUIDs that must never be offered: EFI system,
 /// Microsoft reserved (MSR) and Windows Recovery (WinRE).
+#[cfg(any(windows, target_os = "linux", test))]
 const EXCLUDED_TYPE_MARKERS: [&str; 8] = [
     "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}",
     "{e3c9e316-0b5c-4db8-817d-f92df00215ae}",
@@ -122,8 +126,10 @@ const EXCLUDED_TYPE_MARKERS: [&str; 8] = [
 ];
 
 /// The GPT type GUID of an APFS container partition.
+#[cfg(any(windows, target_os = "linux", test))]
 const APFS_TYPE_MARKER: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
 
+#[cfg(any(windows, target_os = "linux", test))]
 fn type_is_excluded(type_label: &str) -> bool {
     let lower = type_label.to_ascii_lowercase();
     EXCLUDED_TYPE_MARKERS
@@ -131,6 +137,7 @@ fn type_is_excluded(type_label: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
 fn type_is_apfs(type_label: &str) -> bool {
     let lower = type_label.to_ascii_lowercase();
     lower.contains("apfs") || lower.contains(APFS_TYPE_MARKER)
@@ -140,6 +147,7 @@ fn type_is_apfs(type_label: &str) -> bool {
 /// the root or an ancestor of it (drive letter on Windows, mountpoint on
 /// Linux). Both sides are normalized (separators, trailing slash, case)
 /// because the probes spell paths their own way.
+#[cfg(any(windows, target_os = "linux", test))]
 fn holds_portable_root(mount_paths: &[String], portable_root: &Path) -> bool {
     let normalize = |path: &str| {
         path.replace('\\', "/")
@@ -162,14 +170,9 @@ fn holds_portable_root(mount_paths: &[String], portable_root: &Path) -> bool {
 
 /// The fail-closed candidate filter over normalized probe rows, with
 /// no per-device access probe (the Windows path: its `IsOffline`/
-/// `IsReadOnly` probe answers stay authoritative).
-#[cfg_attr(
-    not(windows),
-    allow(
-        dead_code,
-        reason = "called by the Windows listing path; the pure filter is pinned by tests on every host"
-    )
-)]
+/// `IsReadOnly` probe answers stay authoritative). Compiled for the
+/// Windows listing path and everywhere for the pure tests.
+#[cfg(any(windows, test))]
 #[must_use]
 pub(crate) fn filter_candidates(
     disks: &[DiskProbe],
@@ -191,7 +194,9 @@ pub(crate) fn filter_candidates(
 /// candidate whose device it rejects (the account cannot open it
 /// read/write — wrong group, busy device) never lists, on top of every
 /// exclusion above. The Linux listing passes the real device probe;
-/// tests pass closures.
+/// tests pass closures. Compiled where a listing exists (Windows,
+/// Linux) and everywhere for the pure tests.
+#[cfg(any(windows, target_os = "linux", test))]
 #[must_use]
 pub(crate) fn filter_candidates_with_probe(
     disks: &[DiskProbe],
@@ -355,6 +360,7 @@ Size=[uint64]$d.Size; IsOffline=[bool]$d.IsOffline; IsReadOnly=[bool]$d.IsReadOn
 NumberOfPartitions=[int]$d.NumberOfPartitions; Parts=$parts} }); \
 ConvertTo-Json -InputObject $disks -Depth 4 -Compress";
 
+#[cfg(any(windows, target_os = "linux", test))]
 fn json_u64(value: Option<&serde_json::Value>) -> u64 {
     match value {
         Some(serde_json::Value::Number(number)) => number.as_u64().unwrap_or(0),
@@ -363,6 +369,7 @@ fn json_u64(value: Option<&serde_json::Value>) -> u64 {
     }
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
 fn json_u32(value: Option<&serde_json::Value>) -> Option<u32> {
     match value {
         Some(serde_json::Value::Number(number)) => {
@@ -373,6 +380,7 @@ fn json_u32(value: Option<&serde_json::Value>) -> Option<u32> {
     }
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
 fn json_bool(value: Option<&serde_json::Value>) -> bool {
     match value {
         Some(serde_json::Value::Bool(flag)) => *flag,
@@ -384,6 +392,7 @@ fn json_bool(value: Option<&serde_json::Value>) -> bool {
     }
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
 fn json_str(value: Option<&serde_json::Value>) -> String {
     value
         .and_then(serde_json::Value::as_str)
