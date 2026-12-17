@@ -1302,7 +1302,11 @@ pub(crate) fn subscription(studio: &Studio) -> Subscription<Message> {
     // The window closes only through this message (see `window_settings`):
     // the handler hides/minimizes to the tray or exits for real.
     let closes = iced::window::close_requests().map(Message::WindowCloseRequested);
-    let mut subscriptions = vec![tick, window_events, closes];
+    // Tray interactions arrive event-driven instead of waiting for the
+    // relaxed idle tick, so clicking Open brings the window back at once.
+    let tray_events =
+        iced::Subscription::run(crate::tray::tray_event_stream).map(Message::TrayEvent);
+    let mut subscriptions = vec![tick, window_events, closes, tray_events];
     // ~60 fps: the toast's canvas spinner follows these full redraws, so the
     // stream only exists while a toast actually animates — or while the
     // update card's progress ring is downloading, or while the GitHub-star

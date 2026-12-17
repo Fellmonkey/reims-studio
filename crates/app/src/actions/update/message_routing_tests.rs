@@ -376,6 +376,7 @@ fn every_message() -> Vec<Message> {
         Message::ToggleUpdateCard,
         Message::SetAutoUpdate(true),
         Message::TrayOpen,
+        Message::TrayEvent(crate::tray::TrayEvent::Open),
         Message::WindowCloseRequested(iced::window::Id::unique()),
         Message::WindowHiddenApplied(iced::window::Id::unique(), true),
         Message::SetHideToTray(true),
@@ -462,6 +463,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ToggleUpdateCard
         | Message::SetAutoUpdate(_)
         | Message::TrayOpen
+        | Message::TrayEvent(_)
         | Message::WindowCloseRequested(_)
         | Message::WindowHiddenApplied(_, _)
         | Message::WindowResized(_)

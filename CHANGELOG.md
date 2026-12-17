@@ -20,6 +20,8 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+## [0.6.1] - 2026-12-17
+
 ### Changed
 
 - UI polish across the whole launcher: the dashboard now keeps the preview
@@ -44,6 +46,9 @@ All notable changes to Reims Studio are recorded here. The format follows
   showing a blank window until a resize or interaction; the platform window
   layer posts a `WM_SIZE` with the current client dimensions after showing so
   iced clears its damage history and presents a full frame.
+- Opening the launcher from the tray is now immediate: tray clicks and menu
+  actions arrive through an event-driven subscription instead of waiting for
+  the relaxed one-second idle tick to drain them.
 
 ### Internal
 

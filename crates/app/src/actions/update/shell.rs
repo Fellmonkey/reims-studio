@@ -479,6 +479,10 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::SetAutoUpdate(enabled) => on_set_autoupdate(studio, enabled),
         Message::TrayOpen => crate::tray::tray_open_task(studio),
+        Message::TrayEvent(event) => match crate::tray::message_for_tray_event(studio, event) {
+            Some(message) => Task::done(message),
+            None => Task::none(),
+        },
         Message::WindowCloseRequested(id) => on_window_close_requested(studio, id),
         Message::WindowHiddenApplied(id, applied) => on_window_hidden_applied(studio, id, applied),
         Message::SetHideToTray(enabled) => on_set_hide_to_tray(studio, enabled),

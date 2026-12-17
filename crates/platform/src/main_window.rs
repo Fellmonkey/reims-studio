@@ -91,8 +91,8 @@ fn set_main_window_hidden(raw_handle: u64, hidden: bool) -> bool {
 mod windows_impl {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-        SIZE_MAXIMIZED, SIZE_RESTORED, SW_HIDE, SW_SHOW, ShowWindow, WM_SIZE,
+        GetClientRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SIZE_MAXIMIZED,
+        SIZE_RESTORED, SW_HIDE, SW_SHOW, ShowWindow, WM_SIZE,
     };
 
     /// `ShowWindow` the window hidden/shown, then read the fact back:
@@ -157,8 +157,7 @@ mod windows_impl {
             let Ok(height) = u32::try_from(rect.bottom - rect.top) else {
                 return;
             };
-            let Some((wparam, lparam)) = wm_size_params(IsZoomed(hwnd) != 0, width, height)
-            else {
+            let Some((wparam, lparam)) = wm_size_params(IsZoomed(hwnd) != 0, width, height) else {
                 return;
             };
             PostMessageW(hwnd, WM_SIZE, wparam, lparam);
@@ -176,7 +175,11 @@ mod windows_impl {
     ) -> Option<(WPARAM, LPARAM)> {
         let width = u16::try_from(width).ok().filter(|&value| value > 0)?;
         let height = u16::try_from(height).ok().filter(|&value| value > 0)?;
-        let kind = if zoomed { SIZE_MAXIMIZED } else { SIZE_RESTORED };
+        let kind = if zoomed {
+            SIZE_MAXIMIZED
+        } else {
+            SIZE_RESTORED
+        };
         let wparam = usize::try_from(kind).ok()?;
         let packed = i64::from(width) | (i64::from(height) << 16);
         let lparam = isize::try_from(packed).ok()?;

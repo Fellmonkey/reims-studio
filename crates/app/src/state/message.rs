@@ -717,6 +717,9 @@ pub(crate) enum Message {
     SetEngineUpdateChannel(Channel, bool),
     /// Show/focus the main window (tray Open item or tray icon click).
     TrayOpen,
+    /// A tray interaction delivered by the event-driven tray subscription;
+    /// translated to its concrete message against the current state.
+    TrayEvent(crate::tray::TrayEvent),
     /// The window's close button was requested; intercepted so the
     /// hide-to-tray preference can keep the launcher running instead.
     WindowCloseRequested(iced::window::Id),

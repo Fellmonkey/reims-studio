@@ -471,7 +471,6 @@ fn view<'a>(
         .on_press(Action::Dismiss);
 
     let close: Element<'_, Action<Message>> = close.into();
-    let close: Element<'_, Action<Message>> = close.into();
     let close: Element<'_, Action<Message>> = tooltip(close, dismiss_label.to_owned())
         .side(Side::Top)
         .offset(6.0)

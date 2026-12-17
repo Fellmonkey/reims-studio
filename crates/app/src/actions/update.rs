@@ -211,6 +211,7 @@ fn domain(message: &Message) -> Domain {
         | Message::ToggleUpdateCard
         | Message::SetAutoUpdate(_)
         | Message::TrayOpen
+        | Message::TrayEvent(_)
         | Message::WindowCloseRequested(_)
         | Message::WindowHiddenApplied(_, _)
         | Message::WindowResized(_)

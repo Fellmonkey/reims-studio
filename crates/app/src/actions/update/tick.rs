@@ -581,10 +581,11 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
         ));
     }
     // System tray: rebuild the platform menu only when the model changed
-    // (VM state flips are rare), then route any queued tray interaction
-    // through the existing messages. Both are no-ops without a tray
-    // (other platforms, tray creation failed, or tests), and the model
-    // is computed after the liveness updates above so it is fresh.
+    // (VM state flips are rare). Tray interactions themselves arrive
+    // event-driven through the tray subscription, never on this tick.
+    // Both are no-ops without a tray (other platforms, tray creation
+    // failed, or tests), and the model is computed after the liveness
+    // updates above so it is fresh.
     // A tray that could not be created at boot (e.g. no
     // StatusNotifierWatcher on a stock GNOME session yet) is retried
     // here: boot already called `init_tray` once, so the first tick
@@ -613,11 +614,6 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
                 // of believing the new menu/icon is already in place.
                 if crate::tray::rebuild_tray(&tray_model, tray_status, &tray_tooltip) {
                     studio.tray.menu_signature = signature;
-                }
-            }
-            for event in crate::tray::poll_tray_events() {
-                if let Some(message) = crate::tray::message_for_tray_event(studio, event) {
-                    tasks.push(Task::done(message));
                 }
             }
         }

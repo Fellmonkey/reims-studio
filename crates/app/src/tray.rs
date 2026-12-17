@@ -20,15 +20,19 @@
 //!   opens the launcher; the menu carries the same entries.
 //! - Other platforms: a no-op stub with the same API.
 //!
-//! Events never run a second event loop: tray/menu callbacks only enqueue
-//! [`TrayEvent`]s, which the existing 250 ms `Tick` handler drains via
-//! [`poll_tray_events`] and routes through the normal `Message` handlers.
-//! Platform state lives in thread-locals because the Windows backend is
+//! Events never run a second event loop and never wait for the slow idle
+//! `Tick`: platform callbacks are forwarded by a blocking listener thread
+//! into the iced subscription built by [`tray_event_stream`], so a click
+//! reaches `update` immediately as [`Message::TrayEvent`]. Platform state
+//! still lives in thread-locals because the Windows tray handle is
 //! main-thread-only (`Rc`-based) and iced drives `boot`/`update` on the
-//! event-loop thread; tests never initialise a tray, so polling there is
-//! always an empty no-op.
+//! event-loop thread; tests never initialise a tray, so no listener ever
+//! reports an event there.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+use iced::futures::channel::mpsc;
+use iced::futures::{SinkExt, Stream, StreamExt};
 
 use crate::{Message, Studio};
 
@@ -486,10 +490,35 @@ pub(crate) fn rebuild_tray(items: &[TrayItem], status: TrayVmStatus, tooltip: &s
     platform::rebuild(items, status, tooltip)
 }
 
-/// Drains pending tray interactions without blocking (non-empty only
-/// after a successful [`init_tray`] on this thread).
-pub(crate) fn poll_tray_events() -> Vec<TrayEvent> {
-    platform::poll_events()
+/// The sink the platform listener threads push [`TrayEvent`]s into; set
+/// when the iced subscription stream starts and replaced if it restarts.
+static TRAY_EVENT_SINK: Mutex<Option<mpsc::UnboundedSender<TrayEvent>>> = Mutex::new(None);
+
+/// Delivers a platform tray interaction to the UI subscription without
+/// blocking (a no-op until the subscription stream is running).
+pub(crate) fn emit_tray_event(event: TrayEvent) {
+    let sink = TRAY_EVENT_SINK.lock().ok().and_then(|sink| sink.clone());
+    if let Some(sink) = sink {
+        let _ = sink.unbounded_send(event);
+    }
+}
+
+/// Event-driven tray subscription stream: wakes the UI the moment a
+/// menu item or tray icon is activated instead of waiting for the next
+/// `Tick` poll.
+pub(crate) fn tray_event_stream() -> impl Stream<Item = TrayEvent> + 'static {
+    iced::stream::channel(64, async |mut output| {
+        let (sender, mut receiver) = mpsc::unbounded();
+        if let Ok(mut sink) = TRAY_EVENT_SINK.lock() {
+            *sink = Some(sender);
+        }
+        platform::start_forwarding();
+        while let Some(event) = receiver.next().await {
+            if output.send(event).await.is_err() {
+                break;
+            }
+        }
+    })
 }
 
 /// Parses `gdbus call ... org.freedesktop.DBus.NameHasOwner` output:
@@ -737,6 +766,7 @@ fn tray_icon_rgba_for_status(status: TrayVmStatus) -> Option<&'static [u8]> {
 #[cfg(windows)]
 mod platform {
     use std::cell::RefCell;
+    use std::sync::OnceLock;
 
     use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -877,53 +907,108 @@ mod platform {
         })
     }
 
-    /// Drains queued muda menu events and tray-icon click events.
-    pub(super) fn poll_events() -> Vec<TrayEvent> {
-        let ready = TRAY.with(|slot| slot.borrow().is_some());
-        if !ready {
-            return Vec::new();
+    /// Maps a muda menu item id to its tray interaction.
+    fn menu_event_to_tray(id: &str) -> Option<TrayEvent> {
+        if id == ID_OPEN {
+            Some(TrayEvent::Open)
+        } else if id == ID_VM {
+            Some(TrayEvent::VmAction(TrayVmKind::Primary))
+        } else if id == ID_VM_RESTART {
+            Some(TrayEvent::VmAction(TrayVmKind::Restart))
+        } else if id == ID_VM_FULLSCREEN {
+            Some(TrayEvent::VmAction(TrayVmKind::Fullscreen))
+        } else if id == ID_VM_SCREENSHOT {
+            Some(TrayEvent::VmAction(TrayVmKind::Screenshot))
+        } else if id == ID_VM_STOP {
+            Some(TrayEvent::VmAction(TrayVmKind::Stop))
+        } else if id == ID_QUIT {
+            Some(TrayEvent::Quit)
+        } else {
+            None
         }
-        let mut events = Vec::new();
-        while let Ok(event) = muda::MenuEvent::receiver().try_recv() {
-            let id: &str = event.id.as_ref();
-            if id == ID_OPEN {
-                events.push(TrayEvent::Open);
-            } else if id == ID_VM {
-                events.push(TrayEvent::VmAction(TrayVmKind::Primary));
-            } else if id == ID_VM_RESTART {
-                events.push(TrayEvent::VmAction(TrayVmKind::Restart));
-            } else if id == ID_VM_FULLSCREEN {
-                events.push(TrayEvent::VmAction(TrayVmKind::Fullscreen));
-            } else if id == ID_VM_SCREENSHOT {
-                events.push(TrayEvent::VmAction(TrayVmKind::Screenshot));
-            } else if id == ID_VM_STOP {
-                events.push(TrayEvent::VmAction(TrayVmKind::Stop));
-            } else if id == ID_QUIT {
-                events.push(TrayEvent::Quit);
+    }
+
+    /// Maps a tray-icon click/double-click to its tray interaction.
+    fn icon_event_to_tray(event: &TrayIconEvent) -> Option<TrayEvent> {
+        match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Down,
+                ..
             }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => Some(TrayEvent::Open),
+            _ => None,
         }
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            match event {
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Down,
-                    ..
-                }
-                | TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                } => events.push(TrayEvent::Open),
-                _ => {}
-            }
-        }
-        events
+    }
+
+    /// Starts the blocking listener threads for muda and tray-icon events
+    /// once: each thread parks on its channel and forwards interactions
+    /// straight into the iced subscription stream.
+    pub(super) fn start_forwarding() {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            let menu_events = muda::MenuEvent::receiver().clone();
+            let _ = std::thread::Builder::new()
+                .name(String::from("reims-tray-menu"))
+                .spawn(move || {
+                    while let Ok(event) = menu_events.recv() {
+                        if let Some(tray_event) = menu_event_to_tray(event.id.as_ref()) {
+                            super::emit_tray_event(tray_event);
+                        }
+                    }
+                });
+            let icon_events = TrayIconEvent::receiver().clone();
+            let _ = std::thread::Builder::new()
+                .name(String::from("reims-tray-icon"))
+                .spawn(move || {
+                    while let Ok(event) = icon_events.recv() {
+                        if let Some(tray_event) = icon_event_to_tray(&event) {
+                            super::emit_tray_event(tray_event);
+                        }
+                    }
+                });
+        });
     }
 
     #[cfg(test)]
     mod tests {
         use super::{
             ID_OPEN, ID_QUIT, ID_VM, ID_VM_FULLSCREEN, ID_VM_RESTART, ID_VM_SCREENSHOT, ID_VM_STOP,
+            menu_event_to_tray,
         };
+        use crate::tray::{TrayEvent, TrayVmKind};
+
+        /// Every tray menu id maps to the interaction of its own item, and
+        /// unknown ids are ignored.
+        #[test]
+        fn menu_ids_map_to_tray_events() {
+            assert_eq!(menu_event_to_tray(ID_OPEN), Some(TrayEvent::Open));
+            assert_eq!(
+                menu_event_to_tray(ID_VM),
+                Some(TrayEvent::VmAction(TrayVmKind::Primary))
+            );
+            assert_eq!(
+                menu_event_to_tray(ID_VM_RESTART),
+                Some(TrayEvent::VmAction(TrayVmKind::Restart))
+            );
+            assert_eq!(
+                menu_event_to_tray(ID_VM_FULLSCREEN),
+                Some(TrayEvent::VmAction(TrayVmKind::Fullscreen))
+            );
+            assert_eq!(
+                menu_event_to_tray(ID_VM_SCREENSHOT),
+                Some(TrayEvent::VmAction(TrayVmKind::Screenshot))
+            );
+            assert_eq!(
+                menu_event_to_tray(ID_VM_STOP),
+                Some(TrayEvent::VmAction(TrayVmKind::Stop))
+            );
+            assert_eq!(menu_event_to_tray(ID_QUIT), Some(TrayEvent::Quit));
+            assert_eq!(menu_event_to_tray("some-other-menu"), None);
+        }
 
         /// Every menu item owns a distinct id, so a click can never be
         /// routed to the wrong item.
@@ -951,7 +1036,7 @@ mod platform {
 #[cfg(target_os = "linux")]
 mod platform {
     use std::cell::RefCell;
-    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::mpsc::{Sender, channel};
 
     use ksni::blocking::TrayMethods as _;
 
@@ -960,13 +1045,11 @@ mod platform {
         tray_icon_rgba_for_status, tray_init_outcome,
     };
 
-    /// Live ksni state: the service handle plus the event receiver the
-    /// menu callbacks send into.
+    /// Live ksni state: the service handle used to push menu/model
+    /// changes to the D-Bus service.
     struct State {
         /// Handle used to push menu model changes to the D-Bus service.
         handle: ksni::blocking::Handle<LinuxTray>,
-        /// Tray interactions queued by ksni callbacks, drained on Tick.
-        events: Receiver<TrayEvent>,
     }
 
     thread_local! {
@@ -976,9 +1059,9 @@ mod platform {
 
     /// The `ksni::Tray` implementation: its `menu()` renders whatever
     /// model snapshot `items` currently holds, and its callbacks only
-    /// enqueue [`TrayEvent`]s for the tick handler.
+    /// enqueue [`TrayEvent`]s for the forwarding listener thread.
     struct LinuxTray {
-        /// Channel to the tick handler.
+        /// Channel to the forwarding listener thread.
         sender: Sender<TrayEvent>,
         /// Current menu model snapshot.
         items: Vec<TrayItem>,
@@ -1113,7 +1196,17 @@ mod platform {
             // only the indeterminate-probe fallback spawned it.
             match tray.assume_sni_available(assume_sni_available).spawn() {
                 Ok(handle) => {
-                    *slot = Some(State { handle, events });
+                    *slot = Some(State { handle });
+                    // `ksni` callbacks run on its own service thread and
+                    // push into the std channel; this listener parks on the
+                    // receiver and wakes the iced subscription immediately.
+                    let _ = std::thread::Builder::new()
+                        .name(String::from("reims-tray-events"))
+                        .spawn(move || {
+                            while let Ok(event) = events.recv() {
+                                super::emit_tray_event(event);
+                            }
+                        });
                     tray_init_outcome(has_watcher, true)
                 }
                 Err(_) => tray_init_outcome(has_watcher, false),
@@ -1155,25 +1248,15 @@ mod platform {
         })
     }
 
-    /// Drains interactions queued by ksni callbacks.
-    pub(super) fn poll_events() -> Vec<TrayEvent> {
-        STATE.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let mut events = Vec::new();
-            if let Some(state) = slot.as_mut() {
-                while let Ok(event) = state.events.try_recv() {
-                    events.push(event);
-                }
-            }
-            events
-        })
-    }
+    /// The Linux listener thread starts with the tray service itself
+    /// (see `init_inner`), so there is nothing to start here.
+    pub(super) fn start_forwarding() {}
 }
 
 /// Stub backend for platforms without a tray implementation.
 #[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
-    use super::{TrayEvent, TrayInit, TrayItem, TrayVmStatus};
+    use super::{TrayInit, TrayItem, TrayVmStatus};
 
     /// No tray on this platform.
     pub(super) fn init(_items: &[TrayItem], _status: TrayVmStatus, _tooltip: &str) -> bool {
@@ -1196,9 +1279,7 @@ mod platform {
     }
 
     /// No tray events on this platform.
-    pub(super) fn poll_events() -> Vec<TrayEvent> {
-        Vec::new()
-    }
+    pub(super) fn start_forwarding() {}
 }
 
 /// The raw handle of an iced main window as a platform `u64` (Win32
