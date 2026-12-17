@@ -3,17 +3,19 @@
 //! # Quick start
 //!
 //! ```
-//! use reims_core::contracts::{Channel, EngineIndex, HostOs};
+//! use reims_core::contracts::{Channel, EngineIndex, HostArch, HostOs};
 //! use reims_engine_mgr::select_release;
 //!
 //! let index = EngineIndex { schema_version: 1, engines: Vec::new() };
-//! assert!(select_release(&index, HostOs::Linux, Channel::Master).is_none());
+//! assert!(
+//!     select_release(&index, HostOs::Linux, HostArch::X86_64, Channel::Master).is_none()
+//! );
 //! ```
 
 use std::io::Read;
 use std::path::Path;
 
-use reims_core::contracts::{Channel, EngineIndex, EngineRelease, HostOs};
+use reims_core::contracts::{Channel, EngineIndex, EngineRelease, HostArch, HostOs};
 use reims_core::error::IoError;
 use reims_core::units::hex_lower;
 use sha2::{Digest, Sha256};
@@ -50,17 +52,23 @@ impl EngineError {
     }
 }
 
-/// Returns the first release matching host and channel.
+/// Returns the first release matching host OS, architecture and channel.
 ///
-/// `index.json` is curated by release automation; its order defines priority.
-/// Returns `None` when the index has no release for `os` and `channel`. The
-/// index is assumed to be validated by
+/// A release without an [`arch`](EngineRelease::arch) field counts as
+/// x86_64. `index.json` is curated by release automation; its order defines
+/// priority. Returns `None` when the index has no release for `os`, `arch`
+/// and `channel`. The index is assumed to be validated by
 /// [`reims_core::contracts::Validate::validate`].
-pub fn select_release(index: &EngineIndex, os: HostOs, channel: Channel) -> Option<&EngineRelease> {
+pub fn select_release(
+    index: &EngineIndex,
+    os: HostOs,
+    arch: HostArch,
+    channel: Channel,
+) -> Option<&EngineRelease> {
     index
         .engines
         .iter()
-        .find(|release| release.os == os && release.channel == channel)
+        .find(|release| release.runs_on(os, arch) && release.channel == channel)
 }
 
 /// Computes the lowercase SHA256 digest of in-memory bytes.
@@ -114,50 +122,98 @@ mod tests {
     use std::io::Write as _;
 
     use reims_core::contracts::{
-        Channel, EngineIndex, EngineRelease, HostOs, INDEX_SCHEMA_VERSION, Validate,
+        Channel, EngineIndex, EngineRelease, HostArch, HostOs, INDEX_SCHEMA_VERSION, Validate,
     };
+
+    fn release(
+        engine_id: &str,
+        os: HostOs,
+        arch: Option<HostArch>,
+        channel: Channel,
+    ) -> EngineRelease {
+        EngineRelease {
+            engine_id: String::from(engine_id),
+            os,
+            arch,
+            channel,
+            abi_version: 1,
+            archive_sha256: String::new(),
+            archive_size: 1,
+            url: String::from("https://example.invalid/engine.tar.zst"),
+            supported_macos_range: String::from("26.4+"),
+            changelog: None,
+            built_at: None,
+            source_revision: None,
+            qemu_revision: None,
+            min_launcher_version: None,
+        }
+    }
 
     #[test]
     fn selects_the_first_matching_release() {
         let index = EngineIndex {
             schema_version: INDEX_SCHEMA_VERSION,
             engines: vec![
-                EngineRelease {
-                    engine_id: String::from("win64-development-a"),
-                    os: HostOs::Windows,
-                    channel: Channel::Development,
-                    abi_version: 1,
-                    archive_sha256: String::new(),
-                    archive_size: 1,
-                    url: String::from("https://example.invalid/a"),
-                    supported_macos_range: String::from("26.4+"),
-                    changelog: None,
-                    built_at: None,
-                    source_revision: None,
-                    qemu_revision: None,
-                    min_launcher_version: None,
-                },
-                EngineRelease {
-                    engine_id: String::from("linux64-master-b"),
-                    os: HostOs::Linux,
-                    channel: Channel::Master,
-                    abi_version: 1,
-                    archive_sha256: String::new(),
-                    archive_size: 1,
-                    url: String::from("https://example.invalid/b"),
-                    supported_macos_range: String::from("26.4+"),
-                    changelog: None,
-                    built_at: None,
-                    source_revision: None,
-                    qemu_revision: None,
-                    min_launcher_version: None,
-                },
+                release(
+                    "win64-development-a",
+                    HostOs::Windows,
+                    None,
+                    Channel::Development,
+                ),
+                release("linux64-master-b", HostOs::Linux, None, Channel::Master),
             ],
         };
-        let selected = select_release(&index, HostOs::Windows, Channel::Development)
-            .expect("windows development release");
+        let selected = select_release(
+            &index,
+            HostOs::Windows,
+            HostArch::X86_64,
+            Channel::Development,
+        )
+        .expect("windows development release");
         assert_eq!(selected.engine_id, "win64-development-a");
-        assert!(select_release(&index, HostOs::Linux, Channel::Patched).is_none());
+        assert!(
+            select_release(&index, HostOs::Linux, HostArch::X86_64, Channel::Patched).is_none()
+        );
+    }
+
+    #[test]
+    fn legacy_release_without_arch_is_selected_only_on_x86_64() {
+        let index = EngineIndex {
+            schema_version: INDEX_SCHEMA_VERSION,
+            engines: vec![release(
+                "linux64-master-legacy",
+                HostOs::Linux,
+                None,
+                Channel::Master,
+            )],
+        };
+        let selected = select_release(&index, HostOs::Linux, HostArch::X86_64, Channel::Master)
+            .expect("a legacy entry is an x86_64 release");
+        assert_eq!(selected.engine_id, "linux64-master-legacy");
+        assert!(
+            select_release(&index, HostOs::Linux, HostArch::Aarch64, Channel::Master).is_none(),
+            "a legacy entry must not be offered on ARM"
+        );
+    }
+
+    #[test]
+    fn arm_release_is_selected_only_on_aarch64() {
+        let index = EngineIndex {
+            schema_version: INDEX_SCHEMA_VERSION,
+            engines: vec![release(
+                "linuxarm64-master-arm",
+                HostOs::Linux,
+                Some(HostArch::Aarch64),
+                Channel::Master,
+            )],
+        };
+        let selected = select_release(&index, HostOs::Linux, HostArch::Aarch64, Channel::Master)
+            .expect("an aarch64 release is selected on ARM");
+        assert_eq!(selected.engine_id, "linuxarm64-master-arm");
+        assert!(
+            select_release(&index, HostOs::Linux, HostArch::X86_64, Channel::Master).is_none(),
+            "an aarch64 entry must not be offered on x86_64"
+        );
     }
 
     #[test]

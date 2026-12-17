@@ -57,6 +57,53 @@ impl FromStr for HostOs {
     }
 }
 
+/// Supported host CPU architectures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum HostArch {
+    /// 64-bit x86, the only architecture shipped before ARM support.
+    #[default]
+    #[serde(rename = "x86_64")]
+    X86_64,
+    /// 64-bit ARM.
+    #[serde(rename = "aarch64")]
+    Aarch64,
+}
+
+impl HostArch {
+    /// Returns the architecture this binary was built for.
+    pub fn current() -> Self {
+        if cfg!(target_arch = "aarch64") {
+            Self::Aarch64
+        } else {
+            Self::X86_64
+        }
+    }
+}
+
+impl fmt::Display for HostArch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::X86_64 => formatter.write_str("x86_64"),
+            Self::Aarch64 => formatter.write_str("aarch64"),
+        }
+    }
+}
+
+impl FromStr for HostArch {
+    type Err = ContractError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "x86_64" => Ok(Self::X86_64),
+            "aarch64" => Ok(Self::Aarch64),
+            other => Err(ContractError::UnknownVariant {
+                field: "arch",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
 /// Engine release channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -116,6 +163,15 @@ pub struct EngineManifest {
     pub engine_id: String,
     /// Host the bundle was built for.
     pub os: HostOs,
+    /// Host CPU architecture the bundle was built for. Absent means
+    /// x86_64: every bundle published before ARM support is x86_64.
+    ///
+    /// Publish-timing caveat: older launchers use `deny_unknown_fields`
+    /// and reject the whole manifest over this field, so bundles carrying
+    /// it must not be published to the shared index until every supported
+    /// launcher understands it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<HostArch>,
     /// Release channel of the bundle.
     pub channel: Channel,
     /// Pinned `reims-vgpu` revision.
@@ -157,6 +213,14 @@ pub struct EngineManifest {
 }
 
 impl EngineManifest {
+    /// Returns true when this bundle targets `os` and `arch`.
+    ///
+    /// An absent [`arch`](Self::arch) counts as x86_64.
+    #[must_use]
+    pub fn runs_on(&self, os: HostOs, arch: HostArch) -> bool {
+        self.os == os && self.arch.unwrap_or_default() == arch
+    }
+
     /// Returns true when this bundle requires a newer launcher than
     /// `app_version`.
     ///
@@ -248,6 +312,15 @@ pub struct EngineRelease {
     pub engine_id: String,
     /// Host the bundle was built for.
     pub os: HostOs,
+    /// Host CPU architecture the bundle was built for. Absent means
+    /// x86_64: every bundle published before ARM support is x86_64.
+    ///
+    /// Publish-timing caveat: older launchers use `deny_unknown_fields`
+    /// and reject the whole index over this field, so bundles carrying
+    /// it must not be published to the shared index until every supported
+    /// launcher understands it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<HostArch>,
     /// Release channel of the bundle.
     pub channel: Channel,
     /// ABI version declared by the bundle.
@@ -282,6 +355,14 @@ pub struct EngineRelease {
 }
 
 impl EngineRelease {
+    /// Returns true when this bundle targets `os` and `arch`.
+    ///
+    /// An absent [`arch`](Self::arch) counts as x86_64.
+    #[must_use]
+    pub fn runs_on(&self, os: HostOs, arch: HostArch) -> bool {
+        self.os == os && self.arch.unwrap_or_default() == arch
+    }
+
     /// Returns true when this bundle requires a newer launcher than
     /// `app_version`. Same contract as
     /// [`EngineManifest::launcher_too_old`].
@@ -407,7 +488,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::contracts::{
-        Channel, ContractError, EngineIndex, EngineManifest, EngineRelease, HostOs,
+        Channel, ContractError, EngineIndex, EngineManifest, EngineRelease, HostArch, HostOs,
         INDEX_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION, Validate,
     };
 
@@ -421,6 +502,7 @@ mod tests {
             abi_version: 1,
             engine_id: String::from("linux64-master-abc"),
             os: HostOs::Linux,
+            arch: None,
             channel: Channel::Master,
             source_revision: String::from("abc"),
             qemu_revision: String::from("def"),
@@ -456,6 +538,7 @@ mod tests {
         let release = EngineRelease {
             engine_id: String::from("linux64-master-abc"),
             os: HostOs::Linux,
+            arch: None,
             channel: Channel::Master,
             abi_version: 1,
             archive_sha256: sha('a'),
@@ -492,9 +575,33 @@ mod tests {
             "patched".parse::<Channel>().expect("channel"),
             Channel::Patched
         );
+        assert_eq!(
+            "x86_64".parse::<HostArch>().expect("arch"),
+            HostArch::X86_64
+        );
+        assert_eq!(
+            "aarch64".parse::<HostArch>().expect("arch"),
+            HostArch::Aarch64
+        );
+        assert_eq!(HostArch::default(), HostArch::X86_64);
+        assert_eq!(HostArch::X86_64.to_string(), "x86_64");
+        assert_eq!(HostArch::Aarch64.to_string(), "aarch64");
+        // `current` always names a variant its own parser accepts.
+        let current = HostArch::current();
+        assert_eq!(
+            current
+                .to_string()
+                .parse::<HostArch>()
+                .expect("current arch"),
+            current
+        );
         assert!(matches!(
             "macos".parse::<HostOs>(),
             Err(ContractError::UnknownVariant { field: "os", .. })
+        ));
+        assert!(matches!(
+            "arm64".parse::<HostArch>(),
+            Err(ContractError::UnknownVariant { field: "arch", .. })
         ));
         assert!(matches!(
             "nightly".parse::<Channel>(),
@@ -503,6 +610,53 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn arch_is_optional_and_round_trips() {
+        // An absent arch serializes away, so an x86_64 bundle stays
+        // byte-identical to the pre-ARM format and older launchers keep
+        // parsing it.
+        let manifest = fixture_manifest();
+        let raw = serde_json::to_string(&manifest).expect("serialize");
+        assert!(!raw.contains("\"arch\":"), "{raw}");
+        let parsed: EngineManifest = serde_json::from_str(&raw).expect("parse");
+        assert_eq!(parsed.arch, None);
+
+        let release = fixture_release();
+        let raw = serde_json::to_string(&release).expect("serialize");
+        assert!(!raw.contains("\"arch\":"), "{raw}");
+        let parsed: EngineRelease = serde_json::from_str(&raw).expect("parse");
+        assert_eq!(parsed.arch, None);
+
+        // aarch64 round-trips through its explicit rename.
+        let mut manifest = fixture_manifest();
+        manifest.arch = Some(HostArch::Aarch64);
+        let raw = serde_json::to_string(&manifest).expect("serialize");
+        assert!(raw.contains("\"arch\":\"aarch64\""), "{raw}");
+        let parsed: EngineManifest = serde_json::from_str(&raw).expect("parse");
+        assert_eq!(parsed.arch, Some(HostArch::Aarch64));
+
+        let mut release = fixture_release();
+        release.arch = Some(HostArch::Aarch64);
+        let raw = serde_json::to_string(&release).expect("serialize");
+        assert!(raw.contains("\"arch\":\"aarch64\""), "{raw}");
+        let parsed: EngineRelease = serde_json::from_str(&raw).expect("parse");
+        assert_eq!(parsed.arch, Some(HostArch::Aarch64));
+    }
+
+    #[test]
+    fn runs_on_treats_absent_arch_as_x86_64() {
+        let manifest = fixture_manifest();
+        assert!(manifest.runs_on(HostOs::Linux, HostArch::X86_64));
+        assert!(!manifest.runs_on(HostOs::Linux, HostArch::Aarch64));
+        assert!(!manifest.runs_on(HostOs::Windows, HostArch::X86_64));
+
+        let mut release = fixture_release();
+        release.arch = Some(HostArch::Aarch64);
+        assert!(release.runs_on(HostOs::Linux, HostArch::Aarch64));
+        assert!(!release.runs_on(HostOs::Linux, HostArch::X86_64));
+        assert!(!release.runs_on(HostOs::Windows, HostArch::Aarch64));
     }
 
     #[test]
@@ -524,6 +678,7 @@ mod tests {
         EngineRelease {
             engine_id: String::from("linux64-master-abc"),
             os: HostOs::Linux,
+            arch: None,
             channel: Channel::Master,
             abi_version: 1,
             archive_sha256: sha('a'),

@@ -36,7 +36,7 @@ pub mod prelude {
         AutoInstallConfig, AutoInstallMode, Channel, ClipKind, ClipboardDirection, ClipboardLimits,
         ClipboardPolicy, ContractError, CpuVendor, DEFAULT_DOH_ENDPOINT, DEFAULT_GUEST_LANG,
         DiskBus, DiskCache, DiskKind, DnsConfig, DnsMode, EngineIndex, EngineManifest,
-        EngineRelease, ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, HostOs,
+        EngineRelease, ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, HostArch, HostOs,
         HostProfile, KeyBinding, KeymapConfig, KeymapPreset, ModTarget, NetworkConfig, NetworkMode,
         ProvisionAppearance, ProvisionState, Resolution, ResolutionParseError, SHAPE_STEP_MAX,
         Settings, SharedFolder, SignatureCatalog, SmbiosConfig, StoredProvision, Validate,

@@ -360,6 +360,7 @@ pub fn manifest_for(os: HostOs, channel: Channel, engine_id: &str) -> EngineMani
         abi_version: 1,
         engine_id: engine_id.to_owned(),
         os,
+        arch: None,
         channel,
         source_revision: "abc123".to_owned(),
         qemu_revision: "def456".to_owned(),
@@ -395,6 +396,7 @@ fn release_for(engine_id: &str, os: HostOs, channel: Channel) -> EngineRelease {
     EngineRelease {
         engine_id: engine_id.to_owned(),
         os,
+        arch: None,
         channel,
         abi_version: 1,
         archive_sha256: sha256(engine_id),

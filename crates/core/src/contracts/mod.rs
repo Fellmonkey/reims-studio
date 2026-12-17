@@ -20,7 +20,7 @@ pub mod settings;
 pub mod signatures;
 pub mod vm;
 
-pub use engine::{Channel, EngineIndex, EngineManifest, EngineRelease, HostOs};
+pub use engine::{Channel, EngineIndex, EngineManifest, EngineRelease, HostArch, HostOs};
 pub use io::{
     ContractError, IoError, PNG_SIGNATURE, Validate, has_png_signature, has_windows_prefix,
     is_mac_address, is_safe_name, is_sha256, is_valid_clipboard_name, load_json, load_toml,
