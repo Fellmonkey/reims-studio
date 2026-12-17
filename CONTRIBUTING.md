@@ -80,7 +80,7 @@ The engine factory is separate from the launcher and never builds on a user mach
 - Anything larger than a small fix needs an agreed issue first.
 - Commits are signed and verified. GitHub shows `Verified`. Unsigned commits are not accepted.
 - An AI agent is not a contributor. A person is the author and owns the change. AI tools may be used, but the description must state whether they were used, which parts they wrote, and why.
-- Every bug fix adds a named regression check that fails without the fix and passes with it. The check is a test function named `regression_<area>_<number>` matching its row in `tests/regressions.tsv`, for example the row `local/003` maps to `regression_local_003`. Add the row with one line on what broke and the issue or pull request that reports it. Removing a name from that file is an error.
+- Every bug fix adds a named regression check that fails without the fix and passes with it. The check is a test function whose name is listed in `tests/regressions.tsv` with one line on what broke and the issue or pull request that reports it; descriptive test names are the norm, and a test named `regression_<area>_<number>` (for example `regression_local_003` for row `local/003`) must always be registered. Removing a name from that file is an error.
 - Structural changes in hot paths include a before and after measurement on the same host: `cargo test --release`, a timing loop, or a profiling trace. The workspace has no criterion benches and you do not need to add one; a measurement that can be repeated is enough.
 - A bug report without a reproduction on a real machine may be closed. Include exact commands, a minimal `vm.toml`, and captured output.
 

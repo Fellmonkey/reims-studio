@@ -112,9 +112,9 @@ link set <uplink> master reimsbr0 && ip link set reimsbr0 up && ip link
 set <tap> master reimsbr0 && ip link set <tap> up'`.
 
 Linux bridge counters have no hub: the dashboard reads the TAP
-device's kernel byte counters (`tx_bytes`/`rx_bytes` under
-`/sys/class/net/<tap>/statistics`) and reports dropped as 0 (sysfs has
-no frame-drop number for the pair).
+device's kernel counters under `/sys/class/net/<tap>/statistics` -
+`tx_bytes`/`rx_bytes` for traffic and `rx_dropped`/`tx_dropped`
+(summed) for drops - and shows both on the TAP stats line.
 
 ### Enslavement survives a VM stop
 

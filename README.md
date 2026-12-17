@@ -13,7 +13,7 @@
 
 **Run GPU-accelerated macOS Tahoe on Windows and Linux — portable and prebuilt, with a lightweight native UI that needs no GPU at all.**
 
-Reims Studio is a portable Rust launcher for GPU-accelerated macOS Tahoe on Windows and Linux, built on [**reims-vgpu**](https://github.com/steelbrain/reims-vgpu), [**metal2vulkan**](https://github.com/steelbrain/metal2vulkan) and QEMU. Prebuilt, verified engines — no compilation, no browser runtime — and macOS graphics translated from Metal to Vulkan on your real GPU instead of being emulated on the CPU. The launcher itself is a ~13 MB native binary that renders on the CPU and idles at ~16 MB RAM, so your GPU stays reserved for the guest.
+Reims Studio is a portable Rust launcher for GPU-accelerated macOS Tahoe on Windows and Linux, built on [**reims-vgpu**](https://github.com/steelbrain/reims-vgpu), [**metal2vulkan**](https://github.com/steelbrain/metal2vulkan) and QEMU. Prebuilt, verified engines — no compilation, no browser runtime — and macOS graphics translated from Metal to Vulkan on your real GPU instead of being emulated on the CPU. The launcher itself is a ~16 MB native binary that renders on the CPU and idles at ~64 MB working set (~44 MB on the setup wizard), so your GPU stays reserved for the guest.
 
 **Download the latest ([release](https://github.com/Fellmonkey/reims-studio/releases/latest)):**
 - **Windows (x64):** [`reims-studio-windows-x64.exe`](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-windows-x64.exe) (~13 MB)
@@ -45,7 +45,7 @@ Our goal is a **predictable, cross-platform macOS VM manager** without runtime b
 </p>
 
 <p align="center">
-  <img src="crates/app/assets/reims-overview-portable.svg" alt="Overview 4 of 4 — portable, lightweight, yours: one folder moves between Windows (WHPX) and Linux (KVM) with no installer, registry edits or background services, and the macOS installer comes from Apple; a folder move is healed by boot auto-repair or `data migrate`, which copies the whole data folder to a new home and rewrites the generated paths; a Rust/iced CPU-rendered UI at ~13 MB with ~16 MB idle RAM and no Electron/WebView runtime; seven interface languages including right-to-left Arabic; tray controls with close-to-tray where the desktop provides a tray host, verified autoupdate with a kill-switch, and a headless CLI in the same binary" width="100%">
+  <img src="crates/app/assets/reims-overview-portable.svg" alt="Overview 4 of 4 — portable, lightweight, yours: one folder moves between Windows (WHPX) and Linux (KVM) with no installer, registry edits or background services, and the macOS installer comes from Apple; a folder move is healed by boot auto-repair or `data migrate`, which copies the whole data folder to a new home and rewrites the generated paths; a Rust/iced CPU-rendered UI at ~16 MB with ~64 MB idle working set and no Electron/WebView runtime; seven interface languages including right-to-left Arabic; tray controls with close-to-tray where the desktop provides a tray host, verified autoupdate with a kill-switch, and a headless CLI in the same binary" width="100%">
 </p>
 
 ## Quick Start

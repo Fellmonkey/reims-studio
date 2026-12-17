@@ -20,6 +20,40 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- Idle footprint: host meters are sampled only while the dashboard (or the
+  Configure step) is visible - every 2 s with a VM running, 5 s stopped - the
+  idle tick is relaxed to 2 s visible and 5 s hidden, the tray menu is rebuilt
+  only when its inputs change, the VM pidfile probe and the Linux tray-watcher
+  probe run off the UI thread, animation frames stop while hidden, and hiding
+  to the tray releases transient buffers (preview frame, log tails, filtered
+  caches). Measured visible idle CPU fell from ~4% to ~1.5% of one core.
+- The launcher log buffer is bounded by bytes (1 MiB) as well as by lines.
+- Linux TAP statistics now show the kernel dropped counters, and a failed
+  clipboard write is retried instead of being acknowledged.
+- Windows host facts report physical cores correctly; ARM64 VM creation
+  follows one Linux predicate; fullscreen-hotkey and IME settings stored by a
+  Windows install stay off on Linux, where their services cannot run.
+- The dev profile keeps line tables only, which cut the local build directory
+  from ~70 GB to ~31 GB.
+
+### Fixed
+
+- CLI suspend/resume parsed `manifest.json` with the TOML loader, so the
+  QEMU-build guard silently never ran; the GUI and CLI now derive one suspend
+  identity from `vm.toml`, and legacy Debug-spelled records still validate.
+- The DAV share and the `/files` portal reject traversal, separator, control
+  and colon/drive-prefixed segments; on Windows a `C:` segment used to replace
+  the share root in `Path::join`.
+- The guest bounded runner no longer blocks forever on a grandchild holding
+  stdout, the Windows `Overlapped` buffer matches the real 32-byte x64 layout,
+  and the staged paste hold no longer blocks the async runtime.
+- `xrandr` parsing skips unparsable lines instead of aborting, and empty
+  `DISPLAY`/`WAYLAND_DISPLAY` values count as unset in every Wayland check.
+- A direct-TAP start no longer skips bridge membership silently when the
+  adapter state is unknown, and the VM preview is not captured while hidden.
+
 ## [0.6.1] - 2026-12-17
 
 ### Changed
