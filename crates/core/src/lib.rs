@@ -21,6 +21,7 @@ pub mod contracts;
 pub mod error;
 pub mod fsutil;
 pub mod log;
+pub mod sync;
 pub mod units;
 
 pub use error::IoError;
@@ -37,14 +38,16 @@ pub mod prelude {
         DiskBus, DiskCache, DiskKind, DnsConfig, DnsMode, EngineIndex, EngineManifest,
         EngineRelease, ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, HostOs,
         HostProfile, KeyBinding, KeymapConfig, KeymapPreset, ModTarget, NetworkConfig, NetworkMode,
-        ProvisionAppearance, ProvisionState, Resolution, SHAPE_STEP_MAX, Settings, SharedFolder,
-        SignatureCatalog, SmbiosConfig, StoredProvision, Validate, VmConfig,
-        effective_clipboard_policy, effective_dns_config, effective_network_config,
+        ProvisionAppearance, ProvisionState, Resolution, ResolutionParseError, SHAPE_STEP_MAX,
+        Settings, SharedFolder, SignatureCatalog, SmbiosConfig, StoredProvision, Validate,
+        VmConfig, effective_clipboard_policy, effective_dns_config, effective_network_config,
         effective_resolution, is_raw_device_path, is_sha256, load_json, load_toml, nearest_shape,
         parse_json, parse_toml, reduced_ratio, resolution_setting, shape_step,
     };
     pub use crate::log::LogBuffer;
+    pub use crate::sync::{lock_read_unpoisoned, lock_unpoisoned, lock_write_unpoisoned};
     pub use crate::units::{
-        MONTH_ABBR, civil_from_days, fnv1a, fnv1a_update, hex_lower, size, split_unix,
+        MONTH_ABBR, civil_from_days, days_from_civil, fnv1a, fnv1a_update, format_unix_utc,
+        hex_lower, http_date, parse_http_date, size, split_unix, unix_now, utf16z_lossy,
     };
 }

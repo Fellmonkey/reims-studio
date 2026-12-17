@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use proptest::prelude::*;
+
 use crate::contracts::{
     ContractError, DEFAULT_DISK_SIZE_GIB, DISK_SIZE_GIB_RANGE, ForwardBind, ForwardProtocol,
     GraphicsMode, GuestForward, NetworkConfig, NetworkMode, RAM_MIB_RANGE, RESOLUTION_HEIGHT_RANGE,
@@ -1239,4 +1241,54 @@ fn vm_config_network_round_trips_and_validates() {
          mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\
          [resolution]\nwidth = 1920\nheight = 1080\n[network]\nmode = \"bridge\"\nnope = 1\n";
     assert!(parse_toml::<VmConfig>(raw_bad_net, Path::new("vm.toml")).is_err());
+}
+
+/// `WIDTHxHEIGHT` text parses in either `x` case with surrounding
+/// whitespace, formats back canonically, and round-trips; malformed text and
+/// zero sides carry distinct typed errors.
+#[test]
+fn resolution_parses_formats_and_round_trips() {
+    use crate::contracts::{Resolution, ResolutionParseError};
+
+    for (text, expected) in [
+        ("1920x1080", (1920, 1080)),
+        ("1920X1080", (1920, 1080)),
+        (" 2560 x 1440 ", (2560, 1440)),
+        ("640x480", (640, 480)),
+    ] {
+        let parsed: Resolution = text.parse().expect(text);
+        assert_eq!((parsed.width, parsed.height), expected, "{text}");
+        assert_eq!(parsed.to_string(), format!("{}x{}", expected.0, expected.1));
+        assert_eq!(parsed.to_string().parse::<Resolution>(), Ok(parsed));
+    }
+
+    for (text, expected) in [
+        ("", ResolutionParseError::Format),
+        ("1920", ResolutionParseError::Format),
+        ("x1080", ResolutionParseError::Format),
+        ("1920x", ResolutionParseError::Format),
+        ("ax1080", ResolutionParseError::Format),
+        ("-1920x1080", ResolutionParseError::Format),
+        ("1920x1080x1", ResolutionParseError::Format),
+        ("0x1080", ResolutionParseError::Zero),
+        ("1920x0", ResolutionParseError::Zero),
+        ("0x0", ResolutionParseError::Zero),
+    ] {
+        assert_eq!(text.parse::<Resolution>(), Err(expected), "{text:?}");
+    }
+}
+
+proptest! {
+    /// Every non-zero `u32` pair round-trips through the `WxH` spelling.
+    #[test]
+    fn resolution_text_round_trips_every_size(
+        width in 1u32..=u32::MAX,
+        height in 1u32..=u32::MAX,
+    ) {
+        use crate::contracts::Resolution;
+
+        let resolution = Resolution { width, height };
+        let text = resolution.to_string();
+        prop_assert_eq!(text.parse::<Resolution>(), Ok(resolution), "{}", text);
+    }
 }

@@ -20,6 +20,8 @@ use thiserror::Error;
 
 /// Default number of retained logical lines.
 pub const DEFAULT_CAPACITY: usize = 256;
+/// Default byte budget for all retained line text.
+pub const DEFAULT_MAX_BYTES: usize = 1024 * 1024;
 /// Maximum size of one log file before rotation.
 pub const MAX_LOG_BYTES: u64 = 25 * 1024 * 1024;
 /// Number of rotated files to keep.
@@ -32,24 +34,51 @@ struct LogEntry {
 }
 
 /// A bounded ring buffer that collapses consecutive duplicate lines.
+///
+/// Bounded twice: by the number of logical lines and by the total bytes of
+/// retained text ([`DEFAULT_MAX_BYTES`] unless set with
+/// [`LogBuffer::with_max_bytes`]), so a chatty producer cannot grow the
+/// process without limit. An oversized single line is truncated on a UTF-8
+/// boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogBuffer {
     entries: std::collections::VecDeque<LogEntry>,
     capacity: usize,
+    max_bytes: usize,
+    bytes: usize,
 }
 
 impl LogBuffer {
-    /// Creates an empty buffer that keeps at most `capacity` logical lines.
+    /// Creates an empty buffer that keeps at most `capacity` logical lines
+    /// and [`DEFAULT_MAX_BYTES`] bytes of text.
     pub fn new(capacity: usize) -> Self {
         Self {
             entries: std::collections::VecDeque::new(),
             capacity: capacity.max(1),
+            max_bytes: DEFAULT_MAX_BYTES,
+            bytes: 0,
         }
+    }
+
+    /// Sets the byte budget for retained line text (at least one byte, and
+    /// always enough for the newest line).
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes.max(1);
+        self.trim();
+        self
     }
 
     /// Appends a line, merging it into the previous entry when identical.
     pub fn push(&mut self, line: impl Into<String>) {
-        let line = line.into();
+        let mut line = line.into();
+        if line.len() > self.max_bytes {
+            let mut end = self.max_bytes;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+        }
         if let Some(last) = self.entries.back_mut()
             && last.text == line
         {
@@ -57,12 +86,33 @@ impl LogBuffer {
             return;
         }
         if self.entries.len() == self.capacity {
-            self.entries.pop_front();
+            self.pop_front();
         }
+        self.bytes += line.len();
         self.entries.push_back(LogEntry {
             text: line,
             repeats: 1,
         });
+        self.trim();
+    }
+
+    fn pop_front(&mut self) {
+        if let Some(entry) = self.entries.pop_front() {
+            self.bytes -= entry.text.len();
+        }
+    }
+
+    /// Evicts the oldest lines until the byte budget holds; the newest line
+    /// always stays.
+    fn trim(&mut self) {
+        while self.bytes > self.max_bytes && self.entries.len() > 1 {
+            self.pop_front();
+        }
+    }
+
+    /// Returns the number of bytes of retained line text.
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// Returns the number of logical lines in the buffer.
@@ -100,6 +150,7 @@ impl LogBuffer {
     /// Removes all buffered lines.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.bytes = 0;
     }
 }
 
@@ -251,6 +302,34 @@ mod tests {
         let entries: Vec<(&str, usize)> = buffer.entries().collect();
         assert_eq!(entries, vec![("one", 2), ("two", 1)]);
         assert_eq!(buffer.page(0, 10), "one (x2)\ntwo");
+    }
+
+    #[test]
+    fn byte_budget_evicts_the_oldest_entries() {
+        let mut buffer = LogBuffer::new(8).with_max_bytes(10);
+        buffer.push("0123456789");
+        assert_eq!(buffer.bytes(), 10);
+        buffer.push("abc");
+        assert_eq!(buffer.page(0, 10), "abc");
+        assert_eq!(buffer.bytes(), 3);
+    }
+
+    #[test]
+    fn oversized_line_is_truncated_on_a_char_boundary() {
+        let mut buffer = LogBuffer::new(4).with_max_bytes(5);
+        buffer.push("привет");
+        assert_eq!(buffer.page(0, 4), "пр");
+        assert_eq!(buffer.bytes(), 4);
+    }
+
+    #[test]
+    fn duplicates_do_not_grow_the_byte_budget() {
+        let mut buffer = LogBuffer::new(4);
+        buffer.push("same");
+        buffer.push("same");
+        buffer.push("same");
+        assert_eq!(buffer.bytes(), 4);
+        assert_eq!(buffer.page(0, 4), "same (x3)");
     }
 
     #[test]

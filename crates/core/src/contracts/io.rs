@@ -274,7 +274,15 @@ pub fn has_png_signature(bytes: &[u8]) -> bool {
 ///
 /// A safe name is non-empty, at most 255 bytes long, is neither `.` nor `..`,
 /// does not start with `.`, and contains no `/`, `\`, NUL or other control
-/// character. It can be joined onto a directory without escaping it.
+/// character. It never contains a path separator, so it names exactly one
+/// component.
+///
+/// It is not a Windows drive check: `:` is legal in macOS/Linux file names,
+/// so `C:foo` passes here, yet `PathBuf::push` on Windows treats it as
+/// drive-relative and *replaces* the base directory. Callers that join
+/// untrusted names onto a directory on Windows must also reject
+/// [`has_windows_prefix`] segments (the guest bridge does) or verify the
+/// joined path still starts with the base.
 ///
 /// This is the *permissive* policy (unicode and internal spaces allowed):
 /// the guest bridge's `/files/` portal uses it directly. Clipboard file
@@ -583,6 +591,30 @@ mod tests {
         ] {
             assert!(is_safe_name(name), "{name:?} should be safe");
         }
+    }
+
+    /// G-01 characterization: `:` is legal on macOS/Linux, so the permissive
+    /// predicate accepts drive-prefixed segments, while a Windows join of one
+    /// replaces the base. Pinned so a future semantic change is deliberate;
+    /// the guest bridge guards its joins separately.
+    #[test]
+    fn safe_names_accept_drive_prefixed_segments_that_joiners_must_guard() {
+        use super::has_windows_prefix;
+
+        assert!(is_safe_name("C:foo"));
+        assert!(is_safe_name("C:"));
+        assert!(has_windows_prefix("C:foo"));
+        #[cfg(windows)]
+        {
+            let joined = Path::new(r"C:\share").join("C:foo");
+            assert_eq!(joined, Path::new("C:foo"), "push replaces the base");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            Path::new("/share").join("C:foo"),
+            Path::new("/share/C:foo"),
+            "only Windows reads the colon as a drive"
+        );
     }
 
     #[test]

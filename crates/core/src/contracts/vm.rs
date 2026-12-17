@@ -1,8 +1,11 @@
 //! VM configuration (`vm.toml`) and its sub-contracts.
 
+use std::fmt;
 use std::net::Ipv4Addr;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use super::engine::HostOs;
 use super::io::{
@@ -17,6 +20,20 @@ use super::{
 };
 
 /// Screen resolution stored in `vm.toml`.
+///
+/// Parses from the `WIDTHxHEIGHT` form the CLI flags and the setup form use
+/// (either `x` case, surrounding whitespace trimmed) and formats back to the
+/// canonical lowercase spelling:
+///
+/// ```
+/// use reims_core::contracts::Resolution;
+///
+/// let resolution: Resolution = " 1920X1080 ".parse()?;
+/// assert_eq!(resolution.width, 1920);
+/// assert_eq!(resolution.height, 1080);
+/// assert_eq!(resolution.to_string(), "1920x1080");
+/// # Ok::<(), reims_core::contracts::ResolutionParseError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct Resolution {
@@ -32,6 +49,38 @@ impl Default for Resolution {
             width: 1920,
             height: 1080,
         }
+    }
+}
+
+/// Failure to parse a [`Resolution`] from `WIDTHxHEIGHT` text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ResolutionParseError {
+    /// The text is not two unsigned numbers around one `x`/`X` separator.
+    #[error("expected WIDTHxHEIGHT, e.g. 1920x1080")]
+    Format,
+    /// One side parsed as zero pixels; no display has a zero dimension.
+    #[error("width and height must be non-zero")]
+    Zero,
+}
+
+impl FromStr for Resolution {
+    type Err = ResolutionParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid = || ResolutionParseError::Format;
+        let (width, height) = value.trim().split_once(['x', 'X']).ok_or_else(invalid)?;
+        let width: u32 = width.trim().parse().map_err(|_| invalid())?;
+        let height: u32 = height.trim().parse().map_err(|_| invalid())?;
+        if width == 0 || height == 0 {
+            return Err(ResolutionParseError::Zero);
+        }
+        Ok(Self { width, height })
+    }
+}
+
+impl fmt::Display for Resolution {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}x{}", self.width, self.height)
     }
 }
 
@@ -1511,6 +1560,11 @@ impl Validate for AutoInstallConfig {
 }
 
 /// Virtual machine configuration stored in `vm.toml`.
+///
+/// Unknown keys are refused at every level: this struct and each sub-contract
+/// carry `deny_unknown_fields`, so a typo (`ram_mb`, `[resolution] widht`)
+/// fails to load with a parse error instead of silently falling back to a
+/// default, and optional fields are absent by design (defaults fill them).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct VmConfig {

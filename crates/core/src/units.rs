@@ -1,6 +1,7 @@
 //! Shared formatting primitives: binary byte sizes, abbreviated month
-//! names, the days-to-civil-date conversion behind date labels, and the
-//! small byte helpers (lowercase hex, FNV-1a) several callers hash with.
+//! names, the days-to-civil-date conversion behind date labels and the
+//! UTC/HTTP date spellings built on it, and the small byte helpers
+//! (lowercase hex, FNV-1a, base64, percent encoding) several callers share.
 //!
 //! # Quick start
 //!
@@ -265,6 +266,20 @@ pub fn percent_encode_with(input: &str, extra: &[u8]) -> String {
     percent_encode_bytes(input, extra)
 }
 
+/// Decodes a NUL-terminated UTF-16 buffer (a Windows `WCHAR` array) at the
+/// first NUL, lossily: unpaired surrogates become `U+FFFD` instead of
+/// failing. Without a NUL the whole slice is decoded. This is the one
+/// spelling of the Win32 string hand-off (`&[u16]` in, `String` out) that
+/// the platform probes each used to inline.
+#[must_use]
+pub fn utf16z_lossy(units: &[u16]) -> String {
+    let end = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
 /// Splits Unix `seconds` into `(days since 1970-01-01, seconds of day)`,
 /// with the second component always in `0..86_400`.
 ///
@@ -276,6 +291,94 @@ pub fn percent_encode_with(input: &str, extra: &[u8]) -> String {
 pub fn split_unix(seconds: u64) -> (i64, i64) {
     let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
     (seconds.div_euclid(86_400), seconds.rem_euclid(86_400))
+}
+
+/// Seconds since the Unix epoch from the host clock, saturating at zero
+/// when it reads before 1970 (a clock that has not been set yet). The
+/// shared spelling of "now" for callers that only need a timestamp;
+/// code that must be deterministic takes the clock as a parameter.
+#[must_use]
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Formats Unix `seconds` as a UTC `YYYY-MM-DD<separator>HH:MM:SS` stamp.
+///
+/// The separator is the caller's: `' '` for a log-style label, `'T'` for
+/// an ISO-8601 spelling (append `Z` yourself). Seconds are split with
+/// Euclidean division, so a pre-epoch value renders as its proleptic
+/// Gregorian date (`-1` is `1969-12-31 23:59:59`) instead of wrapping;
+/// callers that want an epoch floor clamp first.
+#[must_use]
+pub fn format_unix_utc(seconds: i64, separator: char) -> String {
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}{separator}{:02}:{:02}:{:02}",
+        day_seconds / 3_600,
+        (day_seconds % 3_600) / 60,
+        day_seconds % 60
+    )
+}
+
+/// Formats Unix `seconds` as an IMF-fixdate
+/// (`Mon, 05 Jan 2026 12:00:00 GMT`), the `Last-Modified` spelling of
+/// HTTP. Values before the epoch clamp to it: HTTP dates are not defined
+/// earlier, and 1970-01-01 was a Thursday.
+#[must_use]
+pub fn http_date(seconds: i64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let seconds = seconds.max(0);
+    let (days, day_seconds) = split_unix(seconds.cast_unsigned());
+    let weekday = WEEKDAYS[usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0)];
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{weekday}, {day:02} {} {year:04} {:02}:{:02}:{:02} GMT",
+        MONTH_ABBR[usize::try_from(month - 1).unwrap_or(0)],
+        day_seconds / 3_600,
+        (day_seconds % 3_600) / 60,
+        day_seconds % 60
+    )
+}
+
+/// Parses an HTTP date (`Mon, 05 Jan 2026 12:00:00 GMT`) back to Unix
+/// seconds, the inverse of [`http_date`].
+///
+/// The weekday token is structural only and not validated (HTTP recipients
+/// do the same), the zone token is ignored, and the year must be a
+/// four-digit-era value (`0..=9999`) so the arithmetic cannot overflow.
+/// The date must exist in the proleptic Gregorian calendar (`31 Feb` is
+/// rejected); a leap second (`:60`) folds into the next minute. Any
+/// malformed field reads as `None`.
+#[must_use]
+pub fn parse_http_date(text: &str) -> Option<i64> {
+    let mut fields = text.split_whitespace();
+    let _weekday = fields.next()?;
+    let day: u32 = fields.next()?.parse().ok()?;
+    let month_name = fields.next()?;
+    let month = u32::try_from(MONTH_ABBR.iter().position(|name| *name == month_name)?).ok()? + 1;
+    let year: i64 = fields.next()?.parse().ok()?;
+    let time = fields.next()?;
+    let _zone = fields.next()?;
+    if fields.next().is_some() || !(0..=9999).contains(&year) {
+        return None;
+    }
+    let mut parts = time.split(':');
+    let hour: u32 = parts.next()?.parse().ok()?;
+    let minute: u32 = parts.next()?.parse().ok()?;
+    let second: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    // Only a real calendar date inverts back to itself (`31 Feb` does not).
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    Some(days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))
 }
 
 const KIB: u64 = 1024;
@@ -307,6 +410,8 @@ pub fn size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
 
+    use proptest::prelude::*;
+
     use crate::prelude::MONTH_ABBR;
     use crate::prelude::civil_from_days;
     use crate::prelude::fnv1a;
@@ -319,6 +424,36 @@ mod tests {
     use crate::units::crc32_ieee;
     use crate::units::percent_encode_path;
     use crate::units::percent_encode_segment;
+
+    /// Parses the `YYYY-MM-DDTHH:MM:SS` stamp [`super::format_unix_utc`]
+    /// emits with `'T'`, so the formatter round-trips against a reader
+    /// independent of its own arithmetic.
+    fn parse_utc_stamp(stamp: &str) -> Option<i64> {
+        let bytes = stamp.as_bytes();
+        if bytes.len() != 19
+            || bytes[4] != b'-'
+            || bytes[7] != b'-'
+            || bytes[10] != b'T'
+            || bytes[13] != b':'
+            || bytes[16] != b':'
+        {
+            return None;
+        }
+        let number = |start: usize, len: usize| -> Option<i64> {
+            let part = stamp.get(start..start + len)?;
+            if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            part.parse().ok()
+        };
+        let days = super::days_from_civil(
+            number(0, 4)?,
+            u32::try_from(number(5, 2)?).ok()?,
+            u32::try_from(number(8, 2)?).ok()?,
+        );
+        Some(days * 86_400 + number(11, 2)? * 3_600 + number(14, 2)? * 60 + number(17, 2)?)
+    }
+
     #[test]
     fn formats_every_unit_boundary() {
         assert_eq!(size(0), "0 B");
@@ -500,5 +635,114 @@ mod tests {
     fn floating_point_part_never_rounds_units_away() {
         // The GiB branch must keep the unit even for very large values.
         assert!(size(u64::MAX).ends_with(" GiB"));
+    }
+
+    #[test]
+    fn utc_stamps_format_known_instants_including_pre_epoch() {
+        use super::format_unix_utc;
+
+        assert_eq!(format_unix_utc(0, ' '), "1970-01-01 00:00:00");
+        assert_eq!(format_unix_utc(0, 'T'), "1970-01-01T00:00:00");
+        assert_eq!(format_unix_utc(86_399, 'T'), "1970-01-01T23:59:59");
+        assert_eq!(format_unix_utc(86_400, 'T'), "1970-01-02T00:00:00");
+        // 2000-02-29T12:34:56Z: the leap day of a leap century.
+        assert_eq!(format_unix_utc(951_827_696, 'T'), "2000-02-29T12:34:56");
+        // The vector the day split already pins: 2023-11-14T22:13:20Z.
+        assert_eq!(format_unix_utc(1_700_000_000, 'T'), "2023-11-14T22:13:20");
+        // Pre-epoch seconds render the proleptic Gregorian date, not a wrap.
+        assert_eq!(format_unix_utc(-1, ' '), "1969-12-31 23:59:59");
+        assert_eq!(format_unix_utc(-86_400, 'T'), "1969-12-31T00:00:00");
+    }
+
+    #[test]
+    fn http_dates_match_the_rfc_spelling_and_parse_back() {
+        use super::{http_date, parse_http_date};
+
+        assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        // The RFC 9110 IMF-fixdate example.
+        assert_eq!(http_date(784_111_777), "Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(
+            http_date(-5),
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "pre-epoch values clamp to the epoch"
+        );
+        assert_eq!(http_date(253_402_300_799), "Fri, 31 Dec 9999 23:59:59 GMT");
+
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        // The weekday is structural only, as HTTP recipients treat it.
+        assert_eq!(
+            parse_http_date("Mon, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        for malformed in [
+            "",
+            "not a date",
+            "Sun, 06 Nov 1994 08:49 GMT",
+            "Sun, 06 Xxx 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 24:00:00 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT extra",
+            "Sun, 31 Feb 1994 08:49:37 GMT",
+            "Sun, 06 Nov 10000 08:49:37 GMT",
+            "Sun, 06 Nov -1 08:49:37 GMT",
+        ] {
+            assert_eq!(parse_http_date(malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn utf16z_stops_at_the_first_nul_and_is_lossy() {
+        use super::utf16z_lossy;
+
+        assert_eq!(utf16z_lossy(&[]), "");
+        assert_eq!(utf16z_lossy(&[72, 105]), "Hi");
+        assert_eq!(utf16z_lossy(&[72, 105, 0, 33]), "Hi");
+        assert_eq!(utf16z_lossy(&[0xd83d, 0xde00, 0]), "😀");
+        assert_eq!(
+            utf16z_lossy(&[0xd800]),
+            "\u{fffd}",
+            "a lone surrogate is lossy"
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn civil_dates_round_trip(days in -800_000i64..=800_000) {
+            let (year, month, day) = civil_from_days(days);
+            prop_assert!((1..=12).contains(&month), "month {month}");
+            prop_assert!((1..=31).contains(&day), "day {day}");
+            prop_assert_eq!(super::days_from_civil(year, month, day), days);
+        }
+
+        #[test]
+        fn http_dates_round_trip(seconds in 0i64..=253_402_300_799) {
+            let text = super::http_date(seconds);
+            prop_assert_eq!(super::parse_http_date(&text), Some(seconds), "{}", text);
+        }
+
+        #[test]
+        fn utc_stamps_round_trip(seconds in -1_000_000_000i64..=253_402_300_799) {
+            let stamp = super::format_unix_utc(seconds, 'T');
+            prop_assert_eq!(parse_utc_stamp(&stamp), Some(seconds), "{}", stamp);
+        }
+
+        #[test]
+        fn base64_round_trips(bytes in prop::collection::vec(any::<u8>(), 0..=128)) {
+            let encoded = super::base64_encode(&bytes);
+            prop_assert_eq!(super::base64_decode_lenient(encoded.as_bytes()), Some(bytes));
+        }
+
+        #[test]
+        fn utf16z_decodes_up_to_the_first_nul(
+            prefix in prop::collection::vec(1u16..=u16::MAX, 0..64),
+            suffix in prop::collection::vec(any::<u16>(), 0..64),
+        ) {
+            let mut units = prefix.clone();
+            units.push(0);
+            units.extend_from_slice(&suffix);
+            prop_assert_eq!(super::utf16z_lossy(&units), String::from_utf16_lossy(&prefix));
+        }
     }
 }

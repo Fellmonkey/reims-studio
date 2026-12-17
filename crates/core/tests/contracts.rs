@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use proptest::prelude::*;
 use reims_core::contracts::{
     ContractError, EngineIndex, EngineManifest, HostProfile, Settings, SignatureCatalog,
     SmbiosConfig, Validate, VmConfig, load_json, load_toml, parse_json, parse_toml,
@@ -132,6 +133,80 @@ fn unknown_fields_are_rejected_by_the_parsers() {
         parse::<Settings>(&settings, "settings.toml", Format::Toml),
         Err(ContractError::Toml { .. })
     ));
+}
+
+/// `deny_unknown_fields` holds inside nested tables too, not only at the
+/// top level covered by [`unknown_fields_are_rejected_by_the_parsers`].
+#[test]
+fn vm_config_denies_unknown_keys_nested_too() {
+    // `[resolution]` last so the extra key stays inside that table.
+    let vm = "schema_version = 1\nname = \"macos-tahoe\"\nram_mib = 8192\nvcpus = 4\n\
+         disk_bus = \"nvme\"\ninstaller_attached = false\ngraphics = \"reims\"\n\
+         audio = true\nverbose = false\nhidpi = \"1x\"\n\
+         mac = \"52:54:00:11:22:33\"\nusb_devices = []\nscan_policy = 983299\n\
+         [resolution]\nwidth = 1920\nheight = 1080\nunknown_key = 1\n";
+    match parse::<VmConfig>(vm, "vm.toml", Format::Toml) {
+        Err(error) => assert!(error.to_string().contains("unknown_key"), "{error}"),
+        Ok(_) => panic!("a nested unknown key must be denied"),
+    }
+}
+
+proptest! {
+    /// A generated valid `VmConfig` round-trips through TOML: the serializer
+    /// writes every non-default field under its key and the parser reads the
+    /// same value back, defaults and skip rules included.
+    #[test]
+    fn vm_config_round_trips_through_toml(
+        name in "[A-Za-z0-9_-][A-Za-z0-9_.-]{0,30}",
+        ram_mib in 2_048u64..=262_144,
+        disk_size_gib in 32u64..=16_384,
+        vcpus in 1u32..=64,
+        disk_bus_index in 0usize..2,
+        graphics_index in 0usize..3,
+        disk_cache_index in 0usize..4,
+        width in 640u32..=7_680,
+        height in 480u32..=4_320,
+        displays in 1u32..=4,
+        hidpi_two_x in any::<bool>(),
+        audio in any::<bool>(),
+        verbose in any::<bool>(),
+        auto_resolution in any::<bool>(),
+        lock_aspect_ratio in any::<bool>(),
+        ime_bridge in any::<bool>(),
+    ) {
+        use reims_core::contracts::{DiskBus, DiskCache, GraphicsMode, HiDpi, Resolution};
+
+        let mut config = VmConfig::new(name);
+        config.ram_mib = ram_mib;
+        config.disk_size_gib = disk_size_gib;
+        config.vcpus = vcpus;
+        config.disk_bus = [DiskBus::Nvme, DiskBus::SataLegacy][disk_bus_index];
+        config.graphics = [GraphicsMode::Reims, GraphicsMode::SvgaSafe, GraphicsMode::Lavapipe][graphics_index];
+        config.disk_cache = [
+            DiskCache::Default,
+            DiskCache::Writeback,
+            DiskCache::None,
+            DiskCache::Unsafe,
+        ][disk_cache_index];
+        config.resolution = Resolution { width, height };
+        config.displays = displays;
+        config.hidpi = if hidpi_two_x { HiDpi::TwoX } else { HiDpi::OneX };
+        config.audio = audio;
+        config.verbose = verbose;
+        config.auto_resolution = auto_resolution;
+        config.lock_aspect_ratio = lock_aspect_ratio;
+        config.ime_bridge = ime_bridge;
+        if config.graphics == GraphicsMode::SvgaSafe {
+            // Safe mode caps the resolution and supports one display.
+            config.resolution.width = config.resolution.width.min(1920);
+            config.resolution.height = config.resolution.height.min(1080);
+            config.displays = 1;
+        }
+        config.validate().expect("generated config is valid");
+        let raw = toml::to_string(&config).expect("serialize vm config");
+        let parsed: VmConfig = parse_toml(&raw, Path::new("vm.toml")).expect("parse vm config");
+        prop_assert_eq!(parsed, config);
+    }
 }
 
 #[test]
