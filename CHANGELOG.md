@@ -20,6 +20,48 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- ARM engine channel (beta): `.github/workflows/build-engines-arm.yml`
+  builds the arm64 engine on `ubuntu-22.04-arm` - `linux_aarch64` prefix,
+  QEMU `aarch64-softmmu`, arm64e guest payload, `reims-ctl` +
+  `reims-restore` - and publishes it to the separate `engines-arm-<channel>`
+  release with its own `index.json`, `build-state.json` and changelogs.
+  Manual runs take `channel`, `publish` and `skip_unchanged`; an
+  `engines-arm/**` tag push builds and publishes. The workflow never writes
+  the shared `engines-<channel>` release. Beta: untested on real hardware.
+- Linux ARM is the usable beta platform end to end: install the ARM engine
+  from the ARM channel, then create (and start) an arm64 macOS VM through
+  the bundled `reims-ctl` (KVM on ARM Linux). Windows ARM64 has the beta
+  launcher but no engine - upstream `reims-vgpu` has no Windows ARM64
+  support, so its catalog stays empty.
+- ARM64 beta launcher builds: `release-app.yml` gains two
+  `continue-on-error` legs (`windows-arm64-beta` on `windows-11-arm`,
+  `linux-arm64-beta` on `ubuntu-22.04-arm`) that publish
+  `reims-studio-windows-arm64-beta.exe` and
+  `reims-studio-linux-arm64-beta.tar.gz` when they succeed, never blocking
+  the x64 assets; the x64 asset names are unchanged. The autoupdater maps
+  (OS, architecture) to those names and offers nothing when a release lacks
+  the beta asset. Untested on real hardware, no support claim.
+
+### Changed
+
+- Engine selection is architecture-aware: the engine contract gains
+  `HostArch` (`x86_64`/`aarch64`) and an optional `arch` field on manifests
+  and index entries (absent means x86_64). The launcher only offers,
+  installs and checks bundles matching the host's OS and architecture. On
+  aarch64 it reads `engines-arm-<channel>/index.json` and caches
+  `index-<channel>-aarch64.json`; x86_64 keeps `engines-<channel>` and
+  `index-<channel>.json`. A missing ARM master index is an empty catalog,
+  not an error, and the ARM master fallback never points at the x64 index.
+  Old launchers reject the whole index over the field, so ARM entries stay
+  out of the shared index (`make_index.py` hard-fails on ARM engine
+  prefixes and builds the ARM index with `--arch aarch64`).
+- On ARM hosts the x86_64 VM start path is refused with a message naming
+  the host and pointing at `reims-ctl` for arm64 macOS VMs (arm64 VM
+  creation remains Linux-only); the platform adapter renders only the
+  x86_64 command.
+
 ## [0.6.2] - 2026-12-17
 
 ### Changed

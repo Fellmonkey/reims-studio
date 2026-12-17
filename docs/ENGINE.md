@@ -105,6 +105,10 @@ Only `engines-master` is published at the moment. The launcher falls back to
 its `index.json` when another channel returns 404, so selecting an unpublished
 channel cannot produce a catalog error.
 
+ARM bundles use a parallel set of tags, `engines-arm-<channel>`; they are
+never published under `engines-<channel>` (see
+[ARM channel (beta)](#arm-channel-beta)).
+
 - A manual run takes the channel from the `channel` input.
 - A tag push takes it from the tag name: pushing `engines/development` builds
   the `development` channel and publishes it. Any other `engines/**` tag name is
@@ -170,6 +174,134 @@ inside. The build id is the UTC stamp of the run (`20261202T180000Z`), so
 archive names are readable and sort chronologically. The launcher only ever
 sees these bundles.
 
+### ARM channel (beta)
+
+`.github/workflows/build-engines-arm.yml` is the ARM engine channel: the same
+factory as `build-engines.yml`, but every output lives in the separate
+`engines-arm-<channel>` release. It is beta: the pipeline is wired end to
+end, but the bundles are untested on real hardware (caveats below).
+
+Triggers, jobs and artifacts:
+
+- `workflow_dispatch` takes `channel` (`master`, `development` or `patched`,
+  required), `publish` (upload to GitHub Releases), `skip_unchanged` (compare
+  only) and an optional base64 `changelog` summary; a tag push
+  `engines-arm/**` builds and publishes the channel named in the tag
+  (`engines-arm/development`). There is no schedule. `gh workflow run
+  build-engines-arm.yml -f channel=master -f publish=true` is the manual
+  equivalent.
+- `decide` (`ubuntu-22.04`) resolves the channel, reads the previous
+  `build-state.json` from `engines-arm-<channel>` and runs
+  `scripts/ci/check_rebuild.py`. `linux-arm64` (`ubuntu-22.04-arm`, only when
+  a rebuild is needed) builds QEMU with `--target-list=aarch64-softmmu` plus
+  `qemu-img`, collects the bundle, builds the Vulkan selection layer, writes
+  the manifest and packs the archive. `publish-index` (`ubuntu-22.04`, the
+  only `contents: write` job) runs only for `publish` or a tag push after a
+  successful build; its first step refuses any release tag except
+  `engines-arm-<channel>`.
+- The runner is `ubuntu-22.04-arm`, the prefix `linux_aarch64`, the emulator
+  `qemu-system-aarch64` (an ARM host runs arm64 macOS guests under KVM), the
+  guest payload the arm64e one from `guest/prebuilt-arm64e/set.toml`, and
+  the tools `reims-ctl` + `reims-restore` - no `reims-util`, no OVMF (arm64
+  VMs boot through the `reims-ctl`/Ambrosia restore path). The manifest is
+  generated with `ENGINE_PREFIX=linux_aarch64`, `OS_NAME=linux` and
+  `ARCH=aarch64` (so it carries `"arch": "aarch64"`) and the channel's usual
+  capabilities plus the literal `arm-beta` marker that flags the bundle
+  as untested.
+- The archive is `linux_aarch64-<channel>-<build-id>.tar.zst`; the workflow
+  artifacts are `arm-engine-linux_aarch64-<channel>` and
+  `arm-engine-build-state`.
+- `engines-arm-<channel>` (release title `ARM engines <channel>`) is a
+  separate release with its own `index.json`, `build-state.json` and
+  per-build `CHANGELOG-<build-id>.md`, written by `make_index.py --arch
+  aarch64` (every entry carries `"arch": "aarch64"`, and a shared/x64
+  previous index is rejected instead of merged). It is cumulative like the
+  x64 release: archives and changelogs stay, only the index, the build state
+  and the release notes are replaced. The workflow never reads or writes
+  `engines-<channel>`.
+
+The launcher's catalog is per architecture: on `aarch64` it fetches
+`https://github.com/Fellmonkey/reims-studio/releases/download/engines-arm-<channel>/index.json`
+and caches it as `index-<channel>-aarch64.json`; on `x86_64` it keeps
+`engines-<channel>` and `index-<channel>.json`. Catalog selection and the
+install checks filter by (OS, architecture), so an ARM host never sees an x64
+engine and vice versa. On aarch64 a 404 - from the channel index or from the
+ARM master fallback - is the expected "no ARM engine published for this
+channel yet" state: empty catalog, nothing cached, no error. A master
+fallback on aarch64 points at the ARM master index, never the x86_64 one.
+
+Why the separation: ARM entries carry `"arch": "aarch64"` (`HostArch`;
+absent means `x86_64`, so every already-published bundle keeps its meaning).
+Launchers that predate the field parse the index and the manifest with
+`deny_unknown_fields`, so one ARM entry in the shared index would take down
+every x64 engine for them. `scripts/make_index.py` therefore hard-fails on
+ARM engine prefixes (`linux_aarch64-*`, `win_aarch64-*`, `win_arm64-*`, ...)
+in the shared mode instead of skipping them with a warning; `--arch aarch64`
+builds the ARM index and accepts only `linux_aarch64` and `win_aarch64`
+archives.
+
+The ARM64 launcher builds are beta assets too: `release-app.yml` gains two
+`continue-on-error` legs (`windows-arm64-beta` on `windows-11-arm`,
+`aarch64-pc-windows-msvc`, and `linux-arm64-beta` on `ubuntu-22.04-arm`,
+`aarch64-unknown-linux-gnu`) that publish
+`reims-studio-windows-arm64-beta.exe` and
+`reims-studio-linux-arm64-beta.tar.gz` when they succeed, never blocking the
+x64 assets; the x64 asset names are unchanged and remain what old launchers
+autoupdate from. The autoupdater maps (OS, architecture) to exactly those
+names, so a release without a beta asset offers ARM users no update - the
+safe outcome.
+
+Windows ARM64 has the launcher but no engine: upstream `reims-vgpu` has no
+Windows ARM64 support (table below), so its catalog stays empty.
+
+Keep these invariants when touching the workflow:
+
+- Never publish an ARM archive or an `arch` field to `engines-<channel>`:
+  `scripts/ci/publish-index.sh` derives the release tag from the build
+  architecture and refuses anything except `engines-arm-<channel>` for an
+  ARM build.
+- Never push an `engines/**` tag for it: the ARM channel uses
+  `engines-arm/**`.
+- Never reuse the `win64` or `linux64` prefixes: `linux_aarch64` keeps the
+  ARM bundle distinguishable from every shipping engine.
+
+What a green run proves: the engine sources compile on an ARM host, QEMU
+builds with `aarch64-softmmu`, the bundle collects and packs with the arm64
+layout, the manifest is generated, and a publishing run updates the ARM
+release. The launcher's own ARM coverage rides the existing CI jobs as beta
+matrix legs in `ci.yml` (`gates` and `windows` on `ubuntu-22.04-arm` and
+`windows-11-arm`, the same gate list as x64, `continue-on-error: true`,
+skipped on the release path): they compile and test the workspace on ARM
+hosts.
+
+What neither proves: KVM/WHPX/HVF acceleration, the GPU/Metal-Vulkan path or
+booting macOS. An ARM build can only be smoke-tested, not verified, in an ARM
+VM: an arm64 VM on an x86 host runs under QEMU TCG and cannot provide nested
+KVM/WHPX or the GPU path, and GitHub's ARM runners are VMs without nested
+virtualization too. Real verification needs ARM hardware (KVM on ARM Linux,
+HVF on Apple Silicon).
+
+Upstream support status (from upstream recon - this describes the upstream
+engine, not a Reims Studio support claim):
+
+| Host | Upstream `reims-vgpu` | Notes |
+|---|---|---|
+| Linux arm64 | supported | Ships a `linux-arm64` archive; QEMU `aarch64-softmmu`; arm64 macOS guests under KVM |
+| macOS arm64 | supported | HVF |
+| Windows arm64 | explicitly unsupported | `install.ps1` requires AMD64, MSYS2 CLANG64 only, the xtask Windows dist is `x86_64-pc-windows-gnullvm`, no VM profile for Windows/aarch64 |
+
+Linux ARM is the usable beta platform end to end: on Linux you can install
+the ARM engine from `engines-arm-<channel>` and create (and start) an arm64
+macOS VM through the bundled `reims-ctl` (KVM on ARM Linux; the arm64 create
+path is Linux-only). On ARM hosts the x86_64 VM start path is refused with an
+explanation and the platform adapter renders only the x86_64 command.
+
+The beta caveats are real: the embedded macOS guest helpers (`guest-agent`,
+`wingeom`, `overlayd`) are x86_64 Mach-O builds, so they do not run inside an
+arm64 guest, and the Windows TAP driver is x64-only. The ARM launcher builds
+and the ARM engine bundles are untested on real hardware and carry no support
+claim.
+
 ## Triggers
 
 | Trigger | Behaviour |
@@ -179,7 +311,10 @@ sees these bundles.
 | Weekly `schedule` | Compares watched inputs only; compiles when something changed and never publishes |
 
 `decide` prints why a rebuild is or is not needed. Set `skip_unchanged` on a
-manual run to get the same compare-only behaviour.
+manual run to get the same compare-only behaviour. The
+[ARM channel](#arm-channel-beta) is a separate workflow with its own release:
+manual dispatch or `engines-arm/**` tags, and it never touches
+`engines-<channel>`.
 
 ## What a build does
 

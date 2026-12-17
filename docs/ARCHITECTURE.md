@@ -42,7 +42,7 @@ Contract fork, stated plainly: new QEMU/reims-ctl arguments are routinely added 
 
 `patched` means the engine build applies every `patches/*.patch` to the pinned upstream checkout with `git apply --check` first. The directory must exist and contain at least one patch; the build fails otherwise, so an unpatched engine is never published under the `patched` name. The repository currently ships no patches and the channel is not yet usable (see [ENGINE.md](ENGINE.md)).
 
-The channel is stored in `settings.toml` and survives restarts. Each channel has its own release tag (`engines-<channel>`), so the launcher downloads `index.json` from `engines-<channel>` for the selected channel and then filters engines by host and channel. A release keeps every build: `index.json` accumulates entries, archive names carry the UTC build stamp (`win64-master-20261202T180000Z`), and each build publishes its own `CHANGELOG-<build-id>.md`. Updates download to `.part` files, verify SHA256, then replace the active engine folder.
+The channel is stored in `settings.toml` and survives restarts. Each channel has its own release tag per architecture: `engines-<channel>` for x64 and the parallel `engines-arm-<channel>` for ARM bundles, so the launcher downloads `index.json` from the tag matching its host architecture (cached as `index-<channel>.json` on x86_64, `index-<channel>-aarch64.json` on aarch64) and then filters engines by host, architecture and channel. A release keeps every build: `index.json` accumulates entries, archive names carry the UTC build stamp (`win64-master-20261202T180000Z`), and each build publishes its own `CHANGELOG-<build-id>.md`. Updates download to `.part` files, verify SHA256, then replace the active engine folder.
 
 Engine update offers mirror the launcher autoupdate: the dashboard banner offers the newest build strictly newer than the VM's recorded engine (`engine.id` + bundle manifest, never the catalog selection), but only from channels the user subscribes to. The subscription lives in `ui_settings.toml` (`engine_update_channels`, comma-separated; absent defaults to Master only, empty turns offers off) and is edited in Settings → Engine updates. Subscribed channels beyond the current catalog channel are fetched silently and merged for evaluation only, without disturbing the Engine page's current-channel list. Downloading reuses the verified engine install; applying (reprovisioning `engine.id`) waits until the VM is stopped and not suspended.
 
@@ -162,6 +162,10 @@ inventory and verification expectations — is [UI_STYLE.md](UI_STYLE.md). A UI
 change that contradicts it must update the document in the same pull request.
 
 ## Host requirements
+
+The shipped hosts are Windows x64 and Linux x86-64. ARM64 launcher builds are published as a beta (`reims-studio-windows-arm64-beta.exe`, `reims-studio-linux-arm64-beta.tar.gz`), untested on real hardware and with no support claim. Beta does not mean stripped down: on Linux ARM the ARM engine from the separate `engines-arm-<channel>` release runs arm64 macOS VMs through `reims-ctl` (KVM), while Windows ARM64 has only the launcher - upstream `reims-vgpu` has no Windows ARM64 support, so its catalog stays empty.
+
+Engine bundles are selected by host OS *and* CPU architecture (`HostArch`; an absent `arch` means x86_64), so an ARM host only accepts `aarch64` bundles from the ARM index and an x64 host only `x86_64`/absent ones from the shared index. On ARM hosts the x86_64 VM start path is refused with an explanation: the platform adapter only renders the x86_64 command (`qemu-system-x86_64`, q35), and arm64 macOS VMs are created and started through `reims-ctl` instead (creation remains Linux-only). See [ENGINE.md](ENGINE.md#arm-channel-beta).
 
 | Windows | Linux |
 |---|---|

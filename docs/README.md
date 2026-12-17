@@ -33,6 +33,7 @@ Planned behaviour is marked as planned in the text; a claim in these documents i
 | Quality gates and CI (Linux and Windows) | `.github/actions/rust-gates`, `.github/workflows/ci.yml`, CONTRIBUTING.md |
 | Nightly ignored tests | `.github/workflows/nightly.yml` |
 | Release artifacts, checksums, provenance | RESULT.md; `.github/workflows/release-app.yml` |
+| ARM64 beta (launcher assets, ARM engine channel, autoupdate mapping) | ENGINE.md, "ARM channel (beta)"; ARCHITECTURE.md, "Host requirements"; README.md |
 | Release notes and history | [CHANGELOG.md](../CHANGELOG.md) |
 | Vulnerability reporting | [SECURITY.md](../SECURITY.md) |
 

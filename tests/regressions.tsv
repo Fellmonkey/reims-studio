@@ -38,7 +38,7 @@ local/039	Closing the launcher mid-run made the next start claim the VM was stop
 local/037	Starting with the installer still attached booted Recovery instead of the installed system, confusing users after a completed install	installer_boot_warning_requires_attached_installer_and_installed_disk
 local/038	Start VM launched the installer over an installed system with no confirmation, and ejecting from the prompt did not clear it	start_vm_asks_before_booting_installer_over_installed_system
 local/040	An unparseable or merely equal release tag was offered as an update, or version parts compared as text	version_compare_ignores_unparseable_and_missing_parts
-local/041	The update asset for the host OS was not the published per-OS file, or a missing checksum asset downloaded unverified bytes	asset_selection_picks_the_published_names_per_os
+local/041	The update asset for the host OS/architecture was not the published file, or a missing checksum asset downloaded unverified bytes	asset_selection_picks_the_published_names_per_host
 local/042	A release without a usable SHA256SUMS entry could install a corrupt update	download_without_checksums_fails_before_streaming
 local/043	The periodic update check fired on every tick instead of after boot and every 15 minutes	check_gating_respects_boot_delay_interval_and_state
 local/044	Dismissing an update offer re-showed the same version at the next check	update_check_offers_a_collapsed_pill_and_dismiss_suppresses_that_version
@@ -146,3 +146,10 @@ local/145	Tick phase order lived only inside one 600-line function	on_tick_runs_
 local/146	Shell message routing was one giant match with no per-group guard	log_messages_reach_the_logs_group
 local/147	VM start/disk blocking decisions were inline and untested as a table	entry_named_reads_only_a_ready_scan
 local/148	Frontmost paste deadlines were untested decision logic	frontmost_paste_presses_only_after_publication_grace_and_soft_deadline
+local/149	ARM and x86 engine bundles were indistinguishable by host architecture	legacy_release_without_arch_is_selected_only_on_x86_64
+local/150	The x86_64 VM start path ran on an ARM host instead of refusing with the reims-ctl explanation	x86_64_vm_support_follows_the_host_arch
+local/151	The x86_64 QEMU command was rendered on an ARM host	aarch64_host_is_rejected_with_the_reims_ctl_explanation
+local/152	An ARM engine manifest was accepted on an x86_64 host	aarch64_manifest_on_x86_64_spec_is_rejected
+local/153	The ARM host fetched the shared engines-<channel> index or cached it under the x64 file name	aarch64_index_url_and_cache_use_the_arm_tag
+local/154	The ARM master fallback pointed at the x86_64 master index	arm_master_fallback_never_points_at_the_x64_master
+local/155	A missing ARM master index was a catalog error instead of an empty catalog	arm_master_404_yields_an_empty_catalog

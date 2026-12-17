@@ -99,6 +99,8 @@ The launcher's sizing presets are **recommendations**, not hard limits—you can
 
 *Verified hosts: **Windows 10** on an **Intel Pentium Gold 7505** (using its **integrated UHD graphics**, 2 GB RAM minimum tested) and **Windows 11** on an **AMD Ryzen 7 5800X**.*
 
+**ARM64 (beta):** ARM64 launcher builds are published as beta assets: [`reims-studio-windows-arm64-beta.exe`](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-windows-arm64-beta.exe) and [`reims-studio-linux-arm64-beta.tar.gz`](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-linux-arm64-beta.tar.gz). Beta means untested on real hardware, not a stripped-down build: Linux ARM is the usable beta platform end to end — install the ARM engine from the separate `engines-arm-<channel>` engine channel and create/start an arm64 macOS VM through `reims-ctl` (KVM on ARM Linux). Windows ARM64 has the launcher but no engine: upstream `reims-vgpu` has no Windows ARM64 support, so its catalog stays empty. The embedded macOS guest helpers are x86_64 builds and do not run inside an arm64 guest. See [docs/ENGINE.md](docs/ENGINE.md#arm-channel-beta).
+
 ## FAQ
 
 **Does it touch my system?**

@@ -8,16 +8,18 @@ A Reims Studio release publishes a launcher, engine bundles and a JSON engine in
 |---|---|
 | `reims-studio-windows-x64.exe` | Windows x64 launcher, MSVC, UTF-8 and `longPathAware`, `asInvoker`, published as an executable file |
 | `reims-studio-linux-x64.tar.gz` | Linux x64 launcher with the executable bit preserved, the bundled `reims-clip-tool` helper beside the launcher, the layer `.so` and its JSON, the `reims-studio.desktop` desktop entry, branded icons under `icons/`, and `LICENSE`/`NOTICE` |
-| `SHA256SUMS` | Checksums of both platform files, merged by the single publish job (the only checksum asset; the autoupdater verifies against it) |
+| `reims-studio-windows-arm64-beta.exe` | Windows ARM64 **beta** launcher (same packaging as the x64 exe); published only when its non-blocking beta leg succeeds, untested on real hardware, no support claim |
+| `reims-studio-linux-arm64-beta.tar.gz` | Linux ARM64 **beta** launcher with the x64 tarball layout; same beta caveats as the Windows ARM64 asset |
+| `SHA256SUMS` | Checksums of the launcher files the release actually carries (x64 always; the ARM64 beta legs only when they succeeded), merged by the single publish job (the only checksum asset; the autoupdater verifies against it) |
+| Engine archives | Per OS, channel, architecture and pinned revision (`win64-<channel>-<revision>.tar.zst`, `linux64-...` under `engines-<channel>`; `linux_aarch64-...` under the separate ARM release `engines-arm-<channel>`, beta); SHA256 in the matching `index.json` ([ENGINE.md](ENGINE.md#arm-channel-beta)) |
+| `index.json` | Available engines, checksums, supported macOS range; one per channel and architecture (`engines-<channel>` for x64, `engines-arm-<channel>` for ARM) |
+| `build-state.json` | Last built upstream revisions per channel release |
+| Guest assets | OVMF, option ROM, OpenCore template, guest kexts (inside the x64 engine bundle; the ARM bundle carries the arm64e guest payload instead) |
 
 The GPU-selection layer (`VkLayer_reims_gpu_select`) is not a loose release
 asset: the launcher points `VK_ADD_LAYER_PATH` at the engine bundle's `bin/`,
 which carries its own copy, and the Linux tarball also packs the layer
 inside the archive.
-| Engine archives | Per OS, channel and pinned revision (`win64-<channel>-<revision>.tar.zst`, `linux64-...`); SHA256 in `index.json` |
-| `index.json` | Available engines, checksums, supported macOS range |
-| `build-state.json` | Last built upstream revisions per channel |
-| Guest assets | OVMF, option ROM, OpenCore template, guest kexts (inside the engine bundle) |
 
 Every launcher asset carries build provenance attested by
 `actions/attest-build-provenance`; verify one with
@@ -30,7 +32,7 @@ Every launcher asset carries build provenance attested by
 ## First-run flow
 
 1. Start the launcher. The UI runs on the `vello-cpu` software renderer (no GPU required); `ui_booting.flag` is removed after three seconds.
-2. Select the engine channel in `settings.toml`. Both hosts default to `master`, the only published release; other channels fall back to it when their release is absent.
+2. Select the engine channel in `settings.toml`. Both hosts default to `master`, the only published release; other channels fall back to it when their release is absent. On ARM hosts the catalog comes from `engines-arm-<channel>` instead, and a missing ARM master index is an empty catalog, not an error.
 3. Doctor runs automatically in the background on every start; the setup wizard still shows it as a step with inline fixes. Settings keeps a visible result card and a **Run host checks** button.
 4. Create a VM. A thin 128 GiB disk goes directly on NVMe. RAM, vCPU count, resolution, HiDPI, MAC and USB IDs live in `vm.toml`. The Configure step also carries: **network mode tabs** (NAT / Bridge / Off, with the uplink picker in Bridge mode — the missing capture driver is named inline on Windows, and Linux bridge prerequisites are Doctor's business; full treatment in [BRIDGE.md](BRIDGE.md)); an optional **raw disk passthrough** choice (pick from probed candidates or type the device path, validated as a raw device path); an optional **unattended install** toggle (`recovery_only`, with its own Apple SLA checkbox that must be accepted before the form validates, plus a guest language field); and optional **offline provisioning** fields (full name, account name, password — held in memory only, never written to `vm.toml` — appearance auto/light/dark, and its own SLA acceptance).
 5. Attach the macOS installer, boot with `ScanPolicy=983811`, then follow the mandatory Recovery checklist and the Post-Install steps.
