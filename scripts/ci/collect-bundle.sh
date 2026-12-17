@@ -19,7 +19,14 @@ require_env GITHUB_OUTPUT
 cd upstream/reims-vgpu
 root="$(pwd)"
 suffix="${BINARY_SUFFIX:-}"
-qemu_name="qemu-system-x86_64${suffix}"
+# Guest architecture this bundle targets: x86_64 is the shipping default,
+# arm64 is the ARM beta (an arm64e macOS guest on an ARM host).
+guest_arch="${ENGINE_GUEST_ARCH:-x86_64}"
+case "$guest_arch" in
+  x86_64) qemu_name="qemu-system-x86_64${suffix}" ;;
+  arm64) qemu_name="qemu-system-aarch64${suffix}" ;;
+  *) die "ENGINE_GUEST_ARCH must be x86_64 or arm64, got '${guest_arch}'" ;;
+esac
 img_name="qemu-img${suffix}"
 helper_name="reims-vgpu-compile${suffix}"
 
@@ -33,25 +40,33 @@ cp "build/qemu/$qemu_name" "$root/bundle/bin/"
 cp "build/qemu/$img_name" "$root/bundle/bin/"
 cp "target/dist-vulkan/bin/$helper_name" "$root/bundle/bin/"
 cp firmware/prebuilt/*.rom "$root/bundle/firmware/"
-cp -r guest/prebuilt/. "$root/bundle/firmware/guest/"
+if [[ "$guest_arch" == "x86_64" ]]; then
+  cp -r guest/prebuilt/. "$root/bundle/firmware/guest/"
+else
+  # The arm64e guest payload: arm64 VMs restore an arm64e macOS image.
+  cp -r guest/prebuilt-arm64e/. "$root/bundle/firmware/guest/"
+fi
 
 # OVMF is optional in the bundle: newer upstream revisions generate it on
 # first VM creation via reims-util (edk2-ovmf). When a prebuilt copy exists,
 # ship it and record its size for the manifest; otherwise the manifest uses
 # the standard 4 MiB edk2-ovmf size and the launcher's OVMF-pair check is
 # skipped (bundle_ovmf_code returns None).
-for candidate in firmware/prebuilt/OVMF_CODE.fd firmware/OVMF_CODE.fd \
-  firmware/prebuilt/OVMF_CODE.secboot.fd; do
-  if [[ -f "$candidate" ]]; then
-    cp "$candidate" "$root/bundle/firmware/OVMF_CODE.fd"
-    if [[ -f "$root/bundle/firmware/OVMF_VARS.fd" ]]; then
-      : # pair already present
-    elif [[ -f firmware/prebuilt/OVMF_VARS.fd ]]; then
-      cp firmware/prebuilt/OVMF_VARS.fd "$root/bundle/firmware/OVMF_VARS.fd"
+# x86_64 only: arm64 VMs boot through the reims-ctl/Ambrosia restore path.
+if [[ "$guest_arch" == "x86_64" ]]; then
+  for candidate in firmware/prebuilt/OVMF_CODE.fd firmware/OVMF_CODE.fd \
+    firmware/prebuilt/OVMF_CODE.secboot.fd; do
+    if [[ -f "$candidate" ]]; then
+      cp "$candidate" "$root/bundle/firmware/OVMF_CODE.fd"
+      if [[ -f "$root/bundle/firmware/OVMF_VARS.fd" ]]; then
+        : # pair already present
+      elif [[ -f firmware/prebuilt/OVMF_VARS.fd ]]; then
+        cp firmware/prebuilt/OVMF_VARS.fd "$root/bundle/firmware/OVMF_VARS.fd"
+      fi
+      break
     fi
-    break
-  fi
-done
+  done
+fi
 
 # QEMU looks up kvmvapic.bin / efi-virtio.rom in its data directory. A plain
 # ninja build leaves those in build/qemu/pc-bios; reims-ctl is started with
@@ -67,44 +82,55 @@ for rom in vendor/qemu/pc-bios/*.bin vendor/qemu/pc-bios/*.rom; do
   cp "$rom" "$root/bundle/share/qemu/"
 done
 shopt -u nullglob
-test -f "$root/bundle/share/qemu/kvmvapic.bin" || \
-  echo "warning: kvmvapic.bin is missing from QEMU's pc-bios" >&2
+# kvmvapic is an x86 device; the warning is meaningless for the arm64 guest.
+if [[ "$guest_arch" == "x86_64" ]]; then
+  test -f "$root/bundle/share/qemu/kvmvapic.bin" || \
+    echo "warning: kvmvapic.bin is missing from QEMU's pc-bios" >&2
+fi
+
+# Read by the Windows DLL loop below; an arm64 bundle carries no reims-util,
+# so an empty name skips it instead of tripping `set -u`.
+util_name=""
 
 # CI only compiles tools. The launcher performs install-time work with them,
 # just like upstream install-ctl.sh does on a user's machine. Take the pin from
 # the very reims-ctl source this bundle was built from, not a copy that can
 # drift: crates/reims-ctl/src/reims_util.rs declares REV.
-util_ref="$(grep 'pub const REV:' crates/reims-ctl/src/reims_util.rs \
-  | grep -oE '[0-9a-f]{40}' | head -n 1)"
-test -n "$util_ref" || { echo "no reims-util pin in reims-ctl source" >&2; exit 1; }
-echo "reims-util pin: $util_ref"
-util_name="reims-util"
-[[ "${RUNNER_OS:-}" == "Windows" ]] && util_name="reims-util.exe"
-# Clone outside every workspace tree (engine checkout and this repository):
-# otherwise cargo refuses to build the standalone crate.
-util_dir="${RUNNER_TEMP:-/tmp}/reims-util-build"
-if [[ "${REIMS_KEEP_UTIL_SRC:-}" != "1" ]]; then
-  trap 'rm -rf "$util_dir"' EXIT
-fi
-rm -rf "$util_dir"
-if [[ "${RUNNER_OS:-}" == "Windows" ]] && command -v cygpath >/dev/null 2>&1; then
-  # MSYS2 bash does not inherit the Windows rustup bin directory by default.
-  export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
-fi
-# A bundle without reims-util would install but fail on first launch, so a
-# missing toolchain is an error rather than a warning (SH-01).
-command -v git >/dev/null 2>&1 || die "git is required to build reims-util"
-command -v cargo >/dev/null 2>&1 || die "cargo is required to build reims-util"
-# Full clone, not --depth 1: the pin is usually older than the tip, and a
-# shallow clone cannot check it out when GitHub refuses the on-demand fetch
-# ("unable to read tree"). The repository is small; correctness over seconds.
-git clone "$REIMS_UTIL_REPO" "$util_dir"
-git -C "$util_dir" checkout "$util_ref"
-(cd "$util_dir" && cargo build --release --locked)
-cp "$util_dir/target/release/$util_name" "$root/bundle/bin/"
-mkdir -p "$root/bundle/licenses"
-if [[ -f "$util_dir/LICENSE" ]]; then
-  cp "$util_dir/LICENSE" "$root/bundle/licenses/reims-util.LICENSE"
+# x86_64 only: reims-util emits x86-64 macOS artifacts; arm64 VMs are driven
+# by reims-ctl/Ambrosia instead.
+if [[ "$guest_arch" == "x86_64" ]]; then
+  util_ref="$(grep 'pub const REV:' crates/reims-ctl/src/reims_util.rs \
+    | grep -oE '[0-9a-f]{40}' | head -n 1)"
+  test -n "$util_ref" || { echo "no reims-util pin in reims-ctl source" >&2; exit 1; }
+  echo "reims-util pin: $util_ref"
+  util_name="reims-util"
+  [[ "${RUNNER_OS:-}" == "Windows" ]] && util_name="reims-util.exe"
+  # Clone outside every workspace tree (engine checkout and this repository):
+  # otherwise cargo refuses to build the standalone crate.
+  util_dir="${RUNNER_TEMP:-/tmp}/reims-util-build"
+  if [[ "${REIMS_KEEP_UTIL_SRC:-}" != "1" ]]; then
+    trap 'rm -rf "$util_dir"' EXIT
+  fi
+  rm -rf "$util_dir"
+  if [[ "${RUNNER_OS:-}" == "Windows" ]] && command -v cygpath >/dev/null 2>&1; then
+    # MSYS2 bash does not inherit the Windows rustup bin directory by default.
+    export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
+  fi
+  # A bundle without reims-util would install but fail on first launch, so a
+  # missing toolchain is an error rather than a warning (SH-01).
+  command -v git >/dev/null 2>&1 || die "git is required to build reims-util"
+  command -v cargo >/dev/null 2>&1 || die "cargo is required to build reims-util"
+  # Full clone, not --depth 1: the pin is usually older than the tip, and a
+  # shallow clone cannot check it out when GitHub refuses the on-demand fetch
+  # ("unable to read tree"). The repository is small; correctness over seconds.
+  git clone "$REIMS_UTIL_REPO" "$util_dir"
+  git -C "$util_dir" checkout "$util_ref"
+  (cd "$util_dir" && cargo build --release --locked)
+  cp "$util_dir/target/release/$util_name" "$root/bundle/bin/"
+  mkdir -p "$root/bundle/licenses"
+  if [[ -f "$util_dir/LICENSE" ]]; then
+    cp "$util_dir/LICENSE" "$root/bundle/licenses/reims-util.LICENSE"
+  fi
 fi
 
 # Third-party licence texts, mirroring upstream reims-vgpu's release layout
@@ -147,11 +173,13 @@ copy_licence_if_present .github/third-party/p11-kit/COPYING \
 copy_licence_if_present .github/third-party/p11-kit/SOURCE \
   "$root/bundle/licenses/third-party/p11-kit"
 # reims-util's texts under third-party/ as upstream ships them, beside the
-# flat licenses/reims-util.LICENSE copied above.
-copy_licence_if_present "$util_dir/LICENSE" \
-  "$root/bundle/licenses/third-party/reims-util"
-copy_licence_dir_if_present "$util_dir/LICENSES" \
-  "$root/bundle/licenses/third-party/reims-util/LICENSES"
+# flat licenses/reims-util.LICENSE copied above (x86_64 bundles only).
+if [[ "$guest_arch" == "x86_64" ]]; then
+  copy_licence_if_present "$util_dir/LICENSE" \
+    "$root/bundle/licenses/third-party/reims-util"
+  copy_licence_dir_if_present "$util_dir/LICENSES" \
+    "$root/bundle/licenses/third-party/reims-util/LICENSES"
+fi
 
 # arm64 VMs are created by reims-ctl itself (IPSW restore + Ambrosia), the same
 # way upstream install-ctl.sh does it. Windows hosts do not run arm64 VMs, so
@@ -162,6 +190,14 @@ if [[ "${RUNNER_OS:-}" == "Linux" ]]; then
   CARGO_TARGET_DIR="$root/target" \
     cargo build --release --locked --manifest-path "$root/crates/reims-ctl/Cargo.toml"
   cp "$root/target/release/reims-ctl" "$root/bundle/bin/"
+  if [[ "$guest_arch" == "arm64" ]]; then
+    # Upstream installs reims-restore beside reims-ctl where arm64 VMs run
+    # (the IPSW restore), so the ARM beta bundle carries it too. Same
+    # target dir: shared dependencies are not rebuilt.
+    CARGO_TARGET_DIR="$root/target" \
+      cargo build --release --locked --manifest-path "$root/crates/reims-restore/Cargo.toml"
+    cp "$root/target/release/reims-restore" "$root/bundle/bin/"
+  fi
 fi
 
 for binary in "$qemu_name" "$img_name" "$helper_name"; do

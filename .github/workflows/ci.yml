@@ -28,10 +28,27 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The ARM leg is beta (untested) and non-blocking: `continue-on-error`
+  # keeps a red ARM leg from blocking a PR or a release. Remove the ARM leg
+  # from `continue-on-error` only when it is observed green. Not run in the
+  # release path: inside a called workflow `github.event_name` is the
+  # caller's event (`workflow_call` is never the value), so the guard below
+  # excludes release-app.yml's triggers - tag pushes and manual dispatches -
+  # instead of testing for `workflow_call` itself.
   gates:
-    name: Format, lints, tests, docs and dependency policy
-    runs-on: ubuntu-22.04
+    name: Format, lints, tests, docs and dependency policy (${{ matrix.os }})
+    continue-on-error: ${{ matrix.beta || false }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04]
+        # ARM is a beta leg and is skipped on the release path (tag push or a
+        # manual dispatch of another workflow): it could only delay a release.
+        # `matrix` is not available in a job-level `if` (it is evaluated before
+        # the matrix expands), so the leg itself is conditional.
+        include: ${{ (github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')) && fromJSON('[{"os":"ubuntu-22.04-arm","beta":true}]') || fromJSON('[]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -78,10 +95,20 @@ jobs:
         shell: bash
         run: cargo build --release --locked --workspace
 
+  # The ARM leg is beta and non-blocking, same as the gates job above; the
+  # conditional `include` there explains why it is skipped on release-like
+  # events.
   windows:
-    name: Windows build and tests
-    runs-on: windows-latest
+    name: Windows build and tests (${{ matrix.os }})
+    continue-on-error: ${{ matrix.beta || false }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        # Same conditional beta leg as the gates job above.
+        include: ${{ (github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')) && fromJSON('[{"os":"windows-11-arm","beta":true}]') || fromJSON('[]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

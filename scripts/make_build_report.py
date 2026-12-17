@@ -19,10 +19,10 @@ toolchain strings.
   after the per-OS artifacts and the merged ``SHA256SUMS`` are collected. It
   recomputes size and SHA-256 for every asset in ``dist/``, verifies the
   merged checksums cover the shipped files, and merges the per-leg fragments
-  (``--kind leg-fragment``, one per OS build leg: smoke result only). The
+  (``--kind leg-fragment``, one per build leg: smoke result only). The
   report itself is a CI artifact (workflow artifact + run summary), not a
-  release asset: the release page carries only the two platform files and
-  ``SHA256SUMS``, which are what the build-provenance attestation signs.
+  release asset: the release page carries only the platform launcher files
+  and ``SHA256SUMS``, which are what the build-provenance attestation signs.
   Verify a downloaded release with ``sha256sum -c SHA256SUMS`` and
   ``gh attestation verify``.
 
@@ -68,11 +68,18 @@ SCHEMA_VERSION = 1
 REPORT_JSON = "BUILD_REPORT.json"
 REPORT_MD = "BUILD_REPORT.md"
 CHECKSUMS_FILE = "SHA256SUMS"
-#: The published asset each release leg must contribute, by suffix.
-EXPECTED_MAIN_ASSETS = {
-    "windows-x64": "reims-studio-windows-x64.exe",
-    "linux-x64": "reims-studio-linux-x64.tar.gz",
-}
+#: Legs every release must contain. Extra legs (the ARM beta legs, which are
+#: allowed to fail) are optional: a missing fragment drops them from the
+#: report instead of failing the release.
+REQUIRED_LEG_SUFFIXES = ("windows-x64", "linux-x64")
+
+
+def expected_main_asset(suffix: str) -> str:
+    """The published launcher asset a leg with ``suffix`` ships."""
+    extension = ".exe" if suffix.startswith("windows-") else ".tar.gz"
+    return f"reims-studio-{suffix}{extension}"
+
+
 #: Report files never list themselves (see module docstring).
 REPORT_NAMES = {REPORT_JSON, REPORT_MD}
 
@@ -429,10 +436,11 @@ def make_release_report(args: argparse.Namespace) -> int:
     fragments = load_fragments(args.fragments)
     legs = [fragment for fragment in fragments if fragment.get("kind") == "leg"]
     by_suffix = {str(leg.get("suffix")): leg for leg in legs}
-    if set(by_suffix) != set(EXPECTED_MAIN_ASSETS):
+    missing = [suffix for suffix in REQUIRED_LEG_SUFFIXES if suffix not in by_suffix]
+    if missing:
         raise ReleaseError(
-            "release report needs exactly the fragments for "
-            f"{sorted(EXPECTED_MAIN_ASSETS)}, got {sorted(by_suffix)}"
+            f"release report is missing the fragments for {missing}; "
+            f"got {sorted(by_suffix)}"
         )
     artifacts = list_artifacts(args.dist)
     entries = verify_checksums(args.dist, artifacts)
@@ -440,9 +448,15 @@ def make_release_report(args: argparse.Namespace) -> int:
     merged_legs = []
     for suffix in sorted(by_suffix):
         leg = by_suffix[suffix]
-        main_asset = EXPECTED_MAIN_ASSETS[suffix]
+        main_asset = expected_main_asset(suffix)
         if main_asset not in names:
-            raise ReleaseError(f"leg {suffix} did not ship {main_asset}")
+            if suffix in REQUIRED_LEG_SUFFIXES:
+                raise ReleaseError(f"leg {suffix} did not ship {main_asset}")
+            # An optional (beta) leg may upload its fragment and then fail
+            # before its assets: dropping it keeps that failure from
+            # blocking the x64 release.
+            LOGGER.warning("dropping optional leg %s: %s is missing", suffix, main_asset)
+            continue
         merged_legs.append(
             {
                 "suffix": suffix,
@@ -586,7 +600,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--dist", type=Path, default=Path("dist"), help="release assets dir")
     parser.add_argument("--fragments", type=Path, default=Path("fragments"), help="fragment dir")
-    parser.add_argument("--suffix", default="", help="leg suffix (windows-x64/linux-x64)")
+    parser.add_argument("--suffix", default="", help="leg suffix (for example windows-x64)")
     parser.add_argument("--os", default="", help="runner OS label (defaults to $RUNNER_OS)")
     parser.add_argument("--smoke-test", default="", help="smoke result recorded by the leg")
     parser.add_argument("--conclusion", default="", help="nightly leg conclusion (step outcome)")

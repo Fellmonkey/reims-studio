@@ -238,6 +238,68 @@ class ReleaseReportTests(TempDirTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("linux-x64", result.stderr)
 
+    def test_beta_legs_are_optional_and_merged_when_present(self) -> None:
+        dist = self._dist()
+        fragments = self._fragments()
+        # A failed beta leg uploads nothing: the report still passes with the
+        # two required x64 legs alone.
+        result = run_script(*self._release_args(dist, fragments))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        # A successful beta leg adds its asset, its checksum fragment and its
+        # report fragment; the report then carries all four legs.
+        for asset, suffix in (
+            ("reims-studio-windows-arm64-beta.exe", "windows-arm64-beta"),
+            ("reims-studio-linux-arm64-beta.tar.gz", "linux-arm64-beta"),
+        ):
+            (dist / asset).write_bytes(b"beta")
+            write_checksums(dist, asset, target=f"SHA256SUMS-{suffix}")
+            digest = hashlib.sha256(b"beta").hexdigest()
+            with (dist / "SHA256SUMS").open("a", encoding="utf-8") as handle:
+                handle.write(f"{digest}  {asset}\n")
+            write_fragment(
+                fragments,
+                f"build-report-{suffix}.json",
+                {
+                    "schema_version": 1,
+                    "kind": "leg",
+                    "suffix": suffix,
+                    "smoke_test": "pass",
+                    "artifacts": [],
+                },
+            )
+        result = run_script(*self._release_args(dist, fragments))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((self.tmp / "BUILD_REPORT.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            [leg["suffix"] for leg in report["legs"]],
+            ["linux-arm64-beta", "linux-x64", "windows-arm64-beta", "windows-x64"],
+        )
+
+    def test_beta_fragment_without_asset_is_dropped(self) -> None:
+        # A beta leg that uploaded its fragment and then failed before its
+        # assets must not block the release: the optional leg is dropped with
+        # a warning instead of failing the report.
+        fragments = self._fragments()
+        write_fragment(
+            fragments,
+            "build-report-windows-arm64-beta.json",
+            {
+                "schema_version": 1,
+                "kind": "leg",
+                "suffix": "windows-arm64-beta",
+                "smoke_test": "pass",
+                "artifacts": [],
+            },
+        )
+        result = run_script(*self._release_args(self._dist(), fragments))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("dropping optional leg windows-arm64-beta", result.stderr)
+        report = json.loads((self.tmp / "BUILD_REPORT.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            [leg["suffix"] for leg in report["legs"]], ["linux-x64", "windows-x64"]
+        )
+
     def test_leg_fragment_lists_dist_files(self) -> None:
         dist = self._dist()
         output = self.tmp / "fragment.json"

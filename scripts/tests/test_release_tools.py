@@ -438,6 +438,185 @@ class MakeIndexCliTests(TempDirTestCase):
         index = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual([engine["engine_id"] for engine in index["engines"]], [f"win64-development-{BUILD_ID}"])
 
+    def test_arm_archive_is_a_hard_error(self) -> None:
+        # Old launchers reject the whole index on an unknown prefix, so an ARM
+        # archive must never be mixed into the shared x64 index -- not even as
+        # a skipped-with-warning entry.
+        assets = self._assets(
+            f"win64-development-{BUILD_ID}.tar.zst",
+            f"linux_aarch64-master-{BUILD_ID}.tar.zst",
+        )
+        output = self.tmp / "index.json"
+        result = run_script(
+            "make_index.py",
+            "--assets", str(assets),
+            "--base-url", "https://example.test/rel",
+            "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("separate ARM index", result.stderr)
+        self.assertIn("linux_aarch64", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_default_mode_x64_output_is_unchanged(self) -> None:
+        # No --arch keeps the exact pre-ARM entry shape and key order: old
+        # launchers use deny_unknown_fields and reject the whole index.
+        assets = self._assets(f"win64-development-{BUILD_ID}.tar.zst")
+        meta = self.tmp / "engine-meta.toml"
+        meta.write_text('abi_version = 1\nsupported_macos_range = "26.4+"\n', encoding="utf-8")
+        output = self.tmp / "index.json"
+        result = run_script(
+            "make_index.py",
+            "--assets", str(assets),
+            "--base-url", "https://example.test/rel",
+            "--engine-meta", str(meta),
+            "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entry = json.loads(output.read_text(encoding="utf-8"))["engines"][0]
+        self.assertEqual(
+            entry,
+            {
+                "engine_id": f"win64-development-{BUILD_ID}",
+                "os": "windows",
+                "channel": "development",
+                "abi_version": 1,
+                "archive_sha256": hashlib.sha256(b"engine archive").hexdigest(),
+                "archive_size": len(b"engine archive"),
+                "url": f"https://example.test/rel/win64-development-{BUILD_ID}.tar.zst",
+                "supported_macos_range": "26.4+",
+            },
+        )
+        self.assertEqual(
+            list(entry),
+            [
+                "engine_id",
+                "os",
+                "channel",
+                "abi_version",
+                "archive_sha256",
+                "archive_size",
+                "url",
+                "supported_macos_range",
+            ],
+        )
+
+    def test_arm_mode_emits_arch_and_arm_os(self) -> None:
+        assets = self._assets(
+            f"linux_aarch64-master-{BUILD_ID}.tar.zst",
+            f"win_aarch64-development-{BUILD_ID}.tar.zst",
+        )
+        output = self.tmp / "index.json"
+        result = run_script(
+            "make_index.py",
+            "--assets", str(assets),
+            "--base-url", "https://example.test/engines-arm-master",
+            "--arch", "aarch64",
+            "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        index = json.loads(output.read_text(encoding="utf-8"))
+        engines = {engine["engine_id"]: engine for engine in index["engines"]}
+        self.assertEqual(
+            set(engines),
+            {
+                f"linux_aarch64-master-{BUILD_ID}",
+                f"win_aarch64-development-{BUILD_ID}",
+            },
+        )
+        # The OS comes from the ARM-only prefix mapping, the rest from the
+        # shared id rules.
+        self.assertEqual(engines[f"linux_aarch64-master-{BUILD_ID}"]["os"], "linux")
+        self.assertEqual(engines[f"win_aarch64-development-{BUILD_ID}"]["os"], "windows")
+        self.assertEqual(engines[f"win_aarch64-development-{BUILD_ID}"]["channel"], "development")
+        for engine in engines.values():
+            self.assertEqual(engine["arch"], "aarch64")
+        # arch follows os, mirroring the manifest and the Rust contract.
+        self.assertEqual(
+            list(index["engines"][0])[:4], ["engine_id", "os", "arch", "channel"]
+        )
+
+    def test_arm_mode_rejects_x64_archive(self) -> None:
+        # A mixed asset directory means the wrong thing is being published,
+        # so the x64 archive is a hard error naming the file.
+        assets = self._assets(
+            f"linux_aarch64-master-{BUILD_ID}.tar.zst",
+            f"win64-development-{BUILD_ID}.tar.zst",
+        )
+        output = self.tmp / "index.json"
+        result = run_script(
+            "make_index.py",
+            "--assets", str(assets),
+            "--base-url", "https://example.test/engines-arm-master",
+            "--arch", "aarch64",
+            "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"win64-development-{BUILD_ID}.tar.zst", result.stderr)
+        self.assertFalse(output.exists())
+
+    def _previous_index(self, *entries: dict) -> Path:
+        path = self.tmp / "previous-index.json"
+        path.write_text(
+            json.dumps({"schema_version": 1, "engines": list(entries)}), encoding="utf-8"
+        )
+        return path
+
+    def _entry(self, engine_id: str, os_name: str, arch: str | None = None) -> dict:
+        entry = {
+            "engine_id": engine_id,
+            "os": os_name,
+            "channel": "master",
+            "abi_version": 1,
+            "archive_sha256": "a" * 64,
+            "archive_size": 1,
+            "url": f"https://example.test/{engine_id}.tar.zst",
+            "supported_macos_range": "26.4+",
+        }
+        if arch is not None:
+            entry["arch"] = arch
+        return entry
+
+    def test_arm_mode_rejects_x64_previous_index(self) -> None:
+        assets = self._assets(f"linux_aarch64-master-{BUILD_ID}.tar.zst")
+        previous = self._previous_index(
+            self._entry(f"win64-master-{BUILD_ID}", "windows")
+        )
+        output = self.tmp / "index.json"
+        result = run_script(
+            "make_index.py",
+            "--assets", str(assets),
+            "--base-url", "https://example.test/engines-arm-master",
+            "--arch", "aarch64",
+            "--previous-index", str(previous),
+            "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not an aarch64 engine", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_arm_mode_merges_arm_previous_index(self) -> None:
+        older = "20261201T120000Z"
+        assets = self._assets(f"linux_aarch64-master-{BUILD_ID}.tar.zst")
+        previous = self._previous_index(
+            self._entry(f"linux_aarch64-master-{older}", "linux", "aarch64")
+        )
+        output = self.tmp / "index.json"
+        result = run_script(
+            "make_index.py",
+            "--assets", str(assets),
+            "--base-url", "https://example.test/engines-arm-master",
+            "--arch", "aarch64",
+            "--previous-index", str(previous),
+            "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ids = [
+            engine["engine_id"]
+            for engine in json.loads(output.read_text(encoding="utf-8"))["engines"]
+        ]
+        self.assertEqual(ids, [f"linux_aarch64-master-{BUILD_ID}", f"linux_aarch64-master-{older}"])
+
     def test_empty_assets_fail(self) -> None:
         assets = self.tmp / "assets"
         assets.mkdir()
@@ -504,6 +683,29 @@ class BuildIndexTests(TempDirTestCase):
 
         without = make_index.build_index(self._args(None), None)
         self.assertNotIn("min_launcher_version", without["engines"][0])
+
+
+class ArmEnginePrefixTests(unittest.TestCase):
+    def test_arm_prefixes_are_detected(self) -> None:
+        for name in (
+            f"linux_aarch64-master-{BUILD_ID}.tar.zst",
+            f"win_aarch64-master-{BUILD_ID}.tar.zst",
+            f"linux_arm64-master-{BUILD_ID}.tar.zst",
+            f"aarch64-master-{BUILD_ID}.tar.zst",
+            f"win_arm64-development-{BUILD_ID}.tar.zst",
+        ):
+            with self.subTest(name=name):
+                self.assertIsNotNone(make_index.arm_engine_prefix(name))
+
+    def test_x64_and_unknown_prefixes_are_not_arm(self) -> None:
+        for name in (
+            f"win64-master-{BUILD_ID}.tar.zst",
+            f"linux64-master-{BUILD_ID}.tar.zst",
+            "unexpected.tar.zst",
+            f"arm64x-master-{BUILD_ID}.tar.zst",
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(make_index.arm_engine_prefix(name))
 
 
 class MergePreviousTests(TempDirTestCase):
@@ -844,6 +1046,34 @@ class MakeManifestCliTests(TempDirTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads(output.read_text(encoding="utf-8"))
         self.assertNotIn("capabilities", manifest)
+
+    def test_arch_emitted_only_when_requested(self) -> None:
+        # No --arch keeps the exact x64 manifest shape (no key at all); the ARM
+        # preview passes --arch aarch64 through generate-manifest.sh.
+        bundle = self._bundle()
+        output = self.tmp / "manifest.json"
+        result = run_script("make_manifest.py", *self._manifest_args(bundle, output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(output.read_text(encoding="utf-8"))
+        self.assertNotIn("arch", manifest)
+
+        result = run_script(
+            "make_manifest.py",
+            *self._manifest_args(bundle, output, "--arch", "aarch64"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["arch"], "aarch64")
+
+    def test_arch_rejects_unknown_value(self) -> None:
+        result = run_script(
+            "make_manifest.py",
+            *self._manifest_args(
+                self._bundle(), self.tmp / "manifest.json", "--arch", "arm64"
+            ),
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--arch", result.stderr)
 
     def test_manifest_allows_missing_video_prop(self) -> None:
         # Newer engines have no video-disable property; the manifest must

@@ -1,0 +1,383 @@
+name: Build engines (ARM)
+
+# ARM engine channel: the same factory as build-engines.yml, but every output
+# lives in the separate `engines-arm-<channel>` release.
+#
+# ARM64 engine archives cannot enter the shared `engines-<channel>` index:
+# launchers that predate the `arch` field parse the index with
+# deny_unknown_fields and reject the WHOLE document over one unknown field,
+# which would hide every x64 engine too. This workflow therefore publishes to
+# its own release tag `engines-arm-<channel>`, with its own index.json,
+# build-state.json and changelogs. The launcher on aarch64 fetches that index;
+# x64 launchers never see it.
+#
+# ARM is beta: the pipeline exists end to end, but the bundles are untested on
+# real hardware (KVM/GPU behavior on ARM hosts is unverified).
+#
+# Revisions come from repository variables so a pinned upstream SHA can be
+# changed without editing the workflow; the defaults below are pinned commits,
+# not branches. The pin block is kept in sync with build-engines.yml by hand:
+# both pipelines build the same sources, so the pins must not drift.
+#
+# Action refs are pinned to commit SHAs with the tag in a comment.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Engine channel to build
+        required: true
+        type: choice
+        default: master
+        options: [master, development, patched]
+      publish:
+        description: Publish archives to GitHub Releases
+        required: false
+        type: boolean
+        default: false
+      skip_unchanged:
+        description: Skip compilation when no watched build input changed
+        required: false
+        type: boolean
+        default: false
+      changelog:
+        description: "Base64-encoded AI summary prose for this build's changelog (optional)"
+        required: false
+        type: string
+        default: ""
+  push:
+    tags:
+      - "engines-arm/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  # Distinct from the shared workflow's `engines-...` group: the ARM channel
+  # has its own release, so its builds queue separately. One build per
+  # channel/ref; a queued run waits instead of cancelling a half-finished
+  # compile or a release upload.
+  group: engines-arm-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  VGPU_REPO: https://github.com/steelbrain/reims-vgpu.git
+  QEMU_REPO: https://github.com/steelbrain/qemu-reims-vgpu.git
+  VGPU_REF: ${{ vars.VGPU_REF || '2d9abe049b8c4fc7717fabd8cb6893d875b9c7b1' }}
+  QEMU_REF: ${{ vars.QEMU_REF || '91ce80c21e447543ae4002243cdcbb3dea89b646' }}
+  # The ARM host builds one QEMU target, so there is no Windows QEMU pin here.
+  # master/development build the Fellmonkey device-snapshot forks; patched
+  # keeps the steelbrain pins.
+  VGPU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/reims-vgpu.git
+  QEMU_REPO_DEVELOPMENT: https://github.com/steelbrain/qemu-reims-vgpu.git
+  VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || 'cb995b897491b810535a4f637ed2f495fbdcf17d' }}
+  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || 'cb715e98d789477d58aaf8c825466f86ceaa88ab' }}
+  NIGHTLY: nightly-2026-11-03
+
+jobs:
+  decide:
+    name: Check whether an ARM rebuild is needed
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    outputs:
+      rebuild: ${{ steps.check.outputs.rebuild }}
+      previous_revision: ${{ steps.previous.outputs.revision }}
+      channel: ${{ steps.channel.outputs.channel }}
+      build_id: ${{ steps.build.outputs.build_id }}
+      built_at: ${{ steps.build.outputs.built_at }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The shared Python helpers import tomllib, which needs Python >= 3.11
+      # (ubuntu-22.04 ships 3.10).
+      - name: Install Python for the release scripts
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # A tag push (`engines-arm/development`) carries the channel in its name;
+      # a manual run carries it in the input. Both are validated with the same
+      # names build-engines.yml accepts and exported as one output so every
+      # later job uses the same channel (CI-10).
+      - name: Resolve the engine channel
+        id: channel
+        shell: bash
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          case "${GITHUB_EVENT_NAME}" in
+            push)
+              channel="${GITHUB_REF_NAME#engines-arm/}"
+              ;;
+            *)
+              channel="${INPUT_CHANNEL:-master}"
+              ;;
+          esac
+          case "$channel" in
+            master|development|patched) ;;
+            *)
+              echo "::error::unknown engine channel '${channel}'"
+              exit 1
+              ;;
+          esac
+          printf 'channel=%s\n' "$channel" >> "$GITHUB_OUTPUT"
+          # Later steps in this job read CHANNEL from the environment.
+          printf 'CHANNEL=%s\n' "$channel" >> "$GITHUB_ENV"
+
+      # The master and development channels build the Fellmonkey
+      # device-snapshot forks; later steps (and the build job, which repeats
+      # this) then read the fork repositories/refs instead of the steelbrain
+      # pins.
+      - name: Point master/development at the snapshot forks
+        if: ${{ env.CHANNEL == 'development' || env.CHANNEL == 'master' }}
+        uses: ./.github/actions/point-snapshot-forks
+        with:
+          vgpu-repo-development: ${{ env.VGPU_REPO_DEVELOPMENT }}
+          vgpu-ref-development: ${{ env.VGPU_REF_DEVELOPMENT }}
+          qemu-repo-development: ${{ env.QEMU_REPO_DEVELOPMENT }}
+          qemu-ref-development: ${{ env.QEMU_REF_DEVELOPMENT }}
+
+      # One UTC stamp for the whole run. Archives, changelogs and build state
+      # carry it so builds accumulate instead of replacing each other.
+      - name: Assign the build id
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+          built_at="${stamp:0:4}-${stamp:4:2}-${stamp:6:2}T${stamp:9:2}:${stamp:11:2}:${stamp:13:2}Z"
+          printf 'build_id=%s\n' "$stamp" >> "$GITHUB_OUTPUT"
+          printf 'built_at=%s\n' "$built_at" >> "$GITHUB_OUTPUT"
+
+      - name: Clone the engine source for input comparison
+        run: |
+          set -euo pipefail
+          if [[ "$VGPU_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            git clone --filter=blob:none "$VGPU_REPO" upstream/reims-vgpu
+            git -C upstream/reims-vgpu checkout "$VGPU_REF"
+          else
+            git clone --depth 1 --branch "$VGPU_REF" "$VGPU_REPO" upstream/reims-vgpu
+          fi
+
+      # The ARM channel is a separate release: its build state is read from
+      # `engines-arm-<channel>`, never from the shared `engines-<channel>`
+      # release. A channel's first run has no state yet, so absence is fine.
+      - name: Download the previous ARM build state
+        id: previous
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p state
+          gh release download "engines-arm-$CHANNEL" --repo "$GITHUB_REPOSITORY" \
+            --dir state --pattern 'build-state.json' || true
+          revision=""
+          if [ -f state/build-state.json ]; then
+            revision="$(python3 -c 'import json; print(json.load(open("state/build-state.json")).get("revision", ""))' 2>/dev/null || true)"
+          fi
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Compare watched build inputs
+        id: check
+        run: |
+          set -euo pipefail
+          force=()
+          # A scheduled run only builds when a watched input changed; manual
+          # and tag runs rebuild unless `skip_unchanged` is set.
+          if [ "${{ inputs.skip_unchanged }}" != "true" ] && [ "${GITHUB_EVENT_NAME}" != "schedule" ]; then
+            force=(--force)
+          fi
+          # Store a real SHA, not the branch name, so the next changelog has a base.
+          revision="$(git -C upstream/reims-vgpu rev-parse HEAD)"
+          # One ARM guest architecture: both QEMU refs are the same Linux ref,
+          # so a change to either pin is visible in the ARM fingerprint.
+          python3 scripts/ci/check_rebuild.py \
+            --upstream upstream/reims-vgpu \
+            --local . \
+            --state state/build-state.json \
+            --output state/build-state.json \
+            --vgpu-ref "$VGPU_REF" \
+            --revision "$revision" \
+            --build-id "${{ steps.build.outputs.build_id }}" \
+            --qemu-ref "$QEMU_REF" \
+            --qemu-ref-windows "$QEMU_REF" \
+            --channel "$CHANNEL" "${force[@]}"
+
+      - name: Upload the new ARM build state
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: arm-engine-build-state
+          path: state/build-state.json
+          if-no-files-found: error
+
+  linux-arm64:
+    name: ARM64 engine (ubuntu-22.04-arm)
+    needs: decide
+    if: ${{ needs.decide.outputs.rebuild == 'true' }}
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 120
+    env:
+      CHANNEL: ${{ needs.decide.outputs.channel }}
+      ENGINE_BUILD_ID: ${{ needs.decide.outputs.build_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          df -h .
+
+      - name: Install build dependencies
+        # Mirrors apt_pkgs in upstream scripts/install-ctl.sh; SDL3's cmake
+        # build needs the X11/Wayland/EGL development headers.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git curl ca-certificates pkg-config python3 python3-venv \
+            ninja-build flex bison bzip2 cmake binutils clang lld make \
+            libglib2.0-dev libpixman-1-dev libslirp-dev zlib1g-dev libfdt-dev \
+            libpipewire-0.3-dev libpulse-dev libasound2-dev libusb-1.0-0-dev \
+            libspice-server-dev libgnutls28-dev libvulkan1 vulkan-tools zstd \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libwayland-dev libwayland-bin libdecor-0-dev \
+            libegl-dev libgl-dev libdrm-dev libgbm-dev libdbus-1-dev \
+            libudev-dev libgtk-3-dev
+
+      - name: Point master/development at the snapshot forks
+        if: ${{ needs.decide.outputs.channel == 'development' || needs.decide.outputs.channel == 'master' }}
+        uses: ./.github/actions/point-snapshot-forks
+        with:
+          vgpu-repo-development: ${{ env.VGPU_REPO_DEVELOPMENT }}
+          vgpu-ref-development: ${{ env.VGPU_REF_DEVELOPMENT }}
+          qemu-repo-development: ${{ env.QEMU_REPO_DEVELOPMENT }}
+          qemu-ref-development: ${{ env.QEMU_REF_DEVELOPMENT }}
+
+      - name: Clone pinned upstream revisions
+        run: bash scripts/ci/clone-upstream.sh
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install "$NIGHTLY" --profile minimal \
+            -c rustfmt -c clippy --no-self-update
+          rustup default "$NIGHTLY"
+
+      # Same patch-queue contract as build-engines.yml (CI-11): applied on
+      # every channel, idempotently, so a future upstream merge of the fixes
+      # is a no-op.
+      - name: Apply the patch queue
+        uses: ./.github/actions/apply-patch-queue
+        with:
+          channel: ${{ needs.decide.outputs.channel }}
+
+      - name: Install Python 3.12 for QEMU's meson
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # An ARM host builds the arm64 guest: upstream's linux-arm64 install
+      # configures aarch64-softmmu only (an ARM host runs only arm64 macOS VMs
+      # under KVM). RUSTUP_TOOLCHAIN is registered under the host triple,
+      # aarch64-unknown-linux-gnu; stock GNU binutils nm is used with the LLVM
+      # plugin hidden and Python >= 3.12 from setup-python, exactly like the
+      # x64 Linux leg of build-engines.yml.
+      - name: Build QEMU and the engine tools
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY }}-aarch64-unknown-linux-gnu
+          QEMU_TARGETS: aarch64-softmmu
+          QEMU_BINARIES: qemu-system-aarch64
+        run: bash scripts/ci/build-qemu.sh
+
+      - name: Collect binaries and assert device support
+        id: collect
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY }}-aarch64-unknown-linux-gnu
+          BINARY_SUFFIX: ""
+          ENGINE_GUEST_ARCH: arm64
+        run: bash scripts/ci/collect-bundle.sh
+
+      - name: Build the static GPU selection layer
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY }}-aarch64-unknown-linux-gnu
+          TARGET: aarch64-unknown-linux-gnu
+        run: bash scripts/ci/build-layer.sh
+
+      # Same capability union as build-engines.yml: $GITHUB_ENV contributes
+      # vm-suspend on master/development (unset on patched), this step adds
+      # host-drop, and arm-beta marks an untested ARM bundle so no consumer
+      # mistakes it for a shipping x64 engine. ENGINE_CAPABILITIES must never
+      # be set in this step's env or it shadows $GITHUB_ENV.
+      - name: Generate manifest.json
+        env:
+          OS_NAME: linux
+          ENGINE_PREFIX: linux_aarch64
+          # This leg runs on an ARM host, so the manifest records arm64.
+          ARCH: aarch64
+          # The bundle carries the arm64e guest payload, so its kext set is
+          # the arm64e one, not guest/prebuilt/set.toml.
+          SET_TOML: upstream/reims-vgpu/guest/prebuilt-arm64e/set.toml
+          VIDEO_PROP: ${{ steps.collect.outputs.video_prop }}
+        run: |
+          export ENGINE_CAPABILITIES="${ENGINE_CAPABILITIES:+$ENGINE_CAPABILITIES }host-drop arm-beta"
+          bash scripts/ci/generate-manifest.sh
+
+      - name: Pack the archive
+        env:
+          ENGINE_PREFIX: linux_aarch64
+        run: bash scripts/ci/pack.sh
+
+      # The `arm-engine-` prefix keeps these artifacts apart from the shared
+      # workflow's `engine-*` ones; the publish job downloads `arm-engine-*`.
+      - name: Upload the ARM engine archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: arm-engine-linux_aarch64-${{ needs.decide.outputs.channel }}
+          path: upstream/reims-vgpu/*.tar.zst
+          if-no-files-found: error
+
+  publish-index:
+    name: Publish the ARM index
+    needs: [decide, linux-arm64]
+    if: ${{ always() && needs.decide.outputs.rebuild == 'true' && (inputs.publish || github.event_name == 'push') && needs.linux-arm64.result == 'success' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    # The only job that writes to Releases; decide and the build stay read-only.
+    permissions:
+      contents: write
+    env:
+      CHANNEL: ${{ needs.decide.outputs.channel }}
+      BUILD_ID: ${{ needs.decide.outputs.build_id }}
+      BUILT_AT: ${{ needs.decide.outputs.built_at }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Python for the release scripts
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # One self-contained step: download the built artifacts, merge the
+      # previous ARM release metadata, build the changelog/index/release notes,
+      # validate the index and publish. scripts/ci/publish-index.sh derives the
+      # `engines-arm-<channel>` tag and carries the body shared with the x64
+      # channel.
+      - name: Prepare and publish the ARM engines
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ENGINE_ARCH: aarch64
+          ARTIFACT_PATTERN: arm-engine-*
+          BUILD_STATE_ARTIFACT: arm-engine-build-state
+          PREVIOUS_REVISION: ${{ needs.decide.outputs.previous_revision }}
+          # An optional prepared summary travels as base64: the raw Markdown
+          # can contain single quotes and other shell-breaking characters
+          # that would corrupt the generated script. It is composed above
+          # the automatically collected commits, never replacing them.
+          CUSTOM_CHANGELOG_B64: ${{ inputs.changelog }}
+        run: bash scripts/ci/publish-index.sh

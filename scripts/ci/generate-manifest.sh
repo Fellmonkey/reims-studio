@@ -28,6 +28,10 @@ else
   ovmf="${OVMF_CODE_SIZE:-4194304}"
 fi
 
+# The kext set follows the guest payload shipped in the bundle; the ARM
+# preview overrides it with the arm64e set via SET_TOML.
+set_toml="${SET_TOML:-upstream/reims-vgpu/guest/prebuilt/set.toml}"
+
 args=(
   --bundle "$bundle"
   --output "$bundle/manifest.json"
@@ -40,7 +44,7 @@ args=(
   --rom-filename "$rom"
   --ovmf-size "$ovmf"
   --supported-macos-range "$macos_range"
-  --set-toml upstream/reims-vgpu/guest/prebuilt/set.toml
+  --set-toml "$set_toml"
 )
 if [ -n "$min_launcher_version" ]; then
   args+=(--min-launcher-version "$min_launcher_version")
@@ -50,6 +54,11 @@ if [ -n "${VIDEO_PROP:-}" ]; then
 fi
 if [ -n "${VA_DRIVER:-}" ]; then
   args+=(--va-driver-name "$VA_DRIVER" --va-drivers-relpath vaapi)
+fi
+# Optional host architecture (the ARM channel sets ARCH=aarch64); unset keeps
+# the manifest without an arch key, byte-identical to the x64 builds.
+if [ -n "${ARCH:-}" ]; then
+  args+=(--arch "$ARCH")
 fi
 # Space-separated advertised capabilities (for example "host-drop
 # vm-suspend"); the workflow unions channel contributions into this one

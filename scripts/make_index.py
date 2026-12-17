@@ -13,6 +13,11 @@ copy — kept for manual runs only, the launcher does not read that asset.
 
 ``--previous-index`` merges an earlier index into the new one. A release is a
 growing catalog: every build adds its engines instead of removing older ones.
+
+``--arch aarch64`` builds the separate ARM index (``engines-arm-<channel>``):
+every archive must be an ARM one and every entry carries ``"arch": "aarch64"``
+(plus a matching ``--previous-index``). The shared index stays x64-only because
+old launchers reject the whole document over the unknown ``arch`` field.
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -38,12 +44,71 @@ from release_tools import (
 
 LOGGER = logging.getLogger("make_index")
 
+#: Engine prefixes that identify an ARM build (``linux_aarch64``,
+#: ``win_arm64``, ...). They must never enter the shared index: an x64
+#: launcher that does not know the prefix rejects the whole index, hiding
+#: every x64 engine too.
+_ARM_PREFIX_RE = re.compile(r"(?:^|_)(?:aarch64|arm64)(?:$|_)")
+
+#: ARM engine archive prefix -> launcher ``HostOs`` value, used only by
+#: ``--arch aarch64``. Kept local to the ARM mode: the shared index never
+#: accepts these prefixes (see :data:`release_tools.OS_PREFIXES` for x64).
+_ARM_OS_PREFIXES: dict[str, str] = {
+    "linux_aarch64": "linux",
+    "win_aarch64": "windows",
+}
+
+
+def arm_engine_prefix(archive_name: str) -> str | None:
+    """Returns the archive's prefix when it identifies an ARM engine build."""
+    prefix = archive_name.split("-", 1)[0]
+    return prefix if _ARM_PREFIX_RE.search(prefix) else None
+
+
+def parse_arm_engine(archive_name: str) -> tuple[str, str, str]:
+    """Returns ``(engine_id, os_name, channel)`` for an ARM engine archive.
+
+    Only ``linux_aarch64`` and ``win_aarch64`` are accepted. The channel and
+    build id still go through :func:`parse_engine_id` (with a placeholder x64
+    prefix that is reattached afterwards), so ARM ids cannot drift from the
+    shared id rules.
+
+    Raises:
+        ReleaseError: when the archive is not an ARM one or its id is
+            malformed.
+    """
+    prefix, _, rest = archive_name.removesuffix(".tar.zst").partition("-")
+    os_name = _ARM_OS_PREFIXES.get(prefix)
+    if os_name is None:
+        arm_prefix = arm_engine_prefix(archive_name)
+        if arm_prefix is not None:
+            raise ReleaseError(
+                f"{archive_name}: unsupported ARM engine prefix '{arm_prefix}'; "
+                f"--arch aarch64 expects {', '.join(sorted(_ARM_OS_PREFIXES))}"
+            )
+        raise ReleaseError(
+            f"{archive_name}: not an ARM engine archive; --arch aarch64 expects "
+            f"{', '.join(sorted(_ARM_OS_PREFIXES))} (a mixed asset directory "
+            "means the wrong thing is being published)"
+        )
+    try:
+        parsed = parse_engine_id(f"linux64-{rest}")
+    except ReleaseError as error:
+        raise ReleaseError(f"{archive_name}: {error}") from error
+    return f"{prefix}-{parsed.channel}-{parsed.build}", os_name, parsed.channel
+
 
 def parse_args() -> argparse.Namespace:
     meta = load_engine_meta()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assets", required=True, type=Path)
     parser.add_argument("--base-url", required=True)
+    parser.add_argument(
+        "--arch",
+        choices=("x86_64", "aarch64"),
+        help="engine architecture; omitted (or x86_64) keeps the shared x64 "
+        "index, aarch64 builds the separate ARM index (ARM archive prefixes only)",
+    )
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument(
         "--abi-version",
@@ -161,27 +226,51 @@ def publish_changelog(args: argparse.Namespace) -> str | None:
 def build_index(args: argparse.Namespace, changelog: str | None) -> dict[str, Any]:
     """Returns the ``index.json`` document for the archives in ``args.assets``.
 
-    Archives whose names are not ``<prefix>-<channel>-<sha>`` are skipped with
-    a warning instead of being mislabelled as a Linux ``master`` engine.
+    Default mode (no ``--arch``, or ``x86_64``) is the shared x64 index:
+    archives whose names are not ``<prefix>-<channel>-<sha>`` are skipped with
+    a warning instead of being mislabelled as a Linux ``master`` engine, and an
+    ARM archive is a hard error, because old launchers reject the whole index
+    on an unknown prefix.
+
+    ``--arch aarch64`` builds the separate ARM index: every archive must be an
+    ARM one (a mixed directory means the wrong thing is being published) and
+    every entry carries ``"arch": "aarch64"``.
     """
+    arch = getattr(args, "arch", None)
+    arm_mode = arch == "aarch64"
     engines: list[dict[str, Any]] = []
     seen: set[str] = set()
     min_launcher_version = getattr(args, "min_launcher_version", None)
     for archive in sorted(args.assets.glob("*.tar.zst")):
-        try:
-            engine = parse_engine_id(archive.name.removesuffix(".tar.zst"))
-        except ReleaseError as error:
-            LOGGER.warning("skipping %s: %s", archive.name, error)
-            continue
-        engine_id = str(engine)
+        if arm_mode:
+            engine_id, os_name, channel = parse_arm_engine(archive.name)
+        else:
+            arm_prefix = arm_engine_prefix(archive.name)
+            if arm_prefix is not None:
+                raise ReleaseError(
+                    f"{archive.name}: '{arm_prefix}' is an ARM engine prefix; ARM engine "
+                    "archives must go to a separate ARM index, never the shared one "
+                    "(old launchers reject the whole index when they meet an unknown prefix)"
+                )
+            try:
+                engine = parse_engine_id(archive.name.removesuffix(".tar.zst"))
+            except ReleaseError as error:
+                LOGGER.warning("skipping %s: %s", archive.name, error)
+                continue
+            engine_id = str(engine)
+            os_name = engine.os_name
+            channel = engine.channel
         if engine_id in seen:
             raise ReleaseError(f"duplicate engine id in {args.assets}: {engine_id}")
         seen.add(engine_id)
         engines.append(
             {
                 "engine_id": engine_id,
-                "os": engine.os_name,
-                "channel": engine.channel,
+                "os": os_name,
+                # ARM entries only: the shared index keeps the exact
+                # pre-ARM shape, which old launchers can still parse.
+                **({"arch": arch} if arm_mode else {}),
+                "channel": channel,
                 "abi_version": args.abi_version,
                 "archive_sha256": sha256_file(archive),
                 "archive_size": archive.stat().st_size,
@@ -201,11 +290,16 @@ def build_index(args: argparse.Namespace, changelog: str | None) -> dict[str, An
     return {"schema_version": 1, "engines": engines}
 
 
-def merge_previous(index: dict[str, Any], previous: Path | None) -> dict[str, Any]:
+def merge_previous(
+    index: dict[str, Any], previous: Path | None, arch: str | None = None
+) -> dict[str, Any]:
     """Adds entries from an earlier index and sorts newest build first.
 
     A build with the same engine id replaces the older entry. A malformed
     previous index fails the publish step instead of silently dropping builds.
+    With ``arch="aarch64"`` every previous entry must be an ARM one: merging a
+    shared/x64 index into the ARM index means the wrong release channel is
+    being published.
     """
     if previous is None:
         return index
@@ -220,6 +314,12 @@ def merge_previous(index: dict[str, Any], previous: Path | None) -> dict[str, An
     for entry in old["engines"]:
         if not isinstance(entry, dict) or not isinstance(entry.get("engine_id"), str):
             raise ReleaseError(f"invalid engine entry in {previous}")
+        if arch == "aarch64" and entry.get("arch") != "aarch64":
+            raise ReleaseError(
+                f"{previous}: {entry['engine_id']} is not an aarch64 engine; "
+                "--arch aarch64 merges only the ARM index (a shared/x64 index "
+                "means the wrong release channel is being published)"
+            )
         engine_id = entry["engine_id"]
         if engine_id in fresh:
             # A build with the same engine id replaces the older entry:
@@ -240,7 +340,9 @@ def main() -> int:
     resolve_meta(args)
     validate(args)
     changelog = publish_changelog(args)
-    index = merge_previous(build_index(args, changelog), args.previous_index)
+    index = merge_previous(
+        build_index(args, changelog), args.previous_index, getattr(args, "arch", None)
+    )
     if not index["engines"]:
         raise ReleaseError(f"no engine archives found in {args.assets}")
     atomic_write_json(args.output, index)

@@ -459,30 +459,9 @@ jobs:
         # LLVM plugin hidden and Python >= 3.12 from setup-python.
         env:
           RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY }}-x86_64-unknown-linux-gnu
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
-          which cargo nm
-          nm --version | head -n 1
-          # EPHEMERAL RUNNER MUTATION (CI-23): GNU nm loads LLVMgold from
-          # /usr/lib/bfd-plugins and aborts on the bitcode rustc embeds in the
-          # staticlib. Hide it for this build only; the runner is disposable.
-          if [ -d /usr/lib/bfd-plugins ]; then
-            sudo mv /usr/lib/bfd-plugins /usr/lib/bfd-plugins.disabled
-          fi
-          cd upstream/reims-vgpu
-          # EPHEMERAL CHECKOUT MUTATION (CI-23): xtask calls `nm` by bare name;
-          # call GNU binutils absolutely instead. Only the throwaway checkout is
-          # edited, never the upstream repository. Candidate for patches/.
-          grep -rl 'output("nm"\|run("nm"' xtask/src | while read -r source_file; do
-            sed -i 's/output("nm",/output("\/usr\/bin\/nm",/g; s/run("nm",/run("\/usr\/bin\/nm",/g' "$source_file"
-          done
-          rustc --version
-          rm -rf build/qemu
-          make qemu QEMU_CONFIGURE="--target-list=x86_64-softmmu --enable-libusb --disable-docs --disable-debug-info --disable-guest-agent --disable-werror"
-          # `make qemu` builds only qemu-system-x86_64; the bundle needs
-          # qemu-img too, as upstream's install-ctl.sh gets from ninja all.
-          ninja -C build/qemu qemu-img || ninja -C build/qemu
+          QEMU_TARGETS: x86_64-softmmu
+          QEMU_BINARIES: qemu-system-x86_64
+        run: bash scripts/ci/build-qemu.sh
 
       - name: Collect binaries and assert device support
         id: collect
@@ -547,134 +526,18 @@ jobs:
 
       # One self-contained step: download the built artifacts, merge the
       # previous release metadata, build the changelog/index/release notes,
-      # validate the index and publish. Doing this in a single step avoids
-      # losing files between steps (observed with split steps).
-      #
-      # `gh run download` is used instead of download-artifact@v8, which in
-      # some runs extracts none of the files into the target directory even
-      # though it reports success (actions/download-artifact regression reports).
+      # validate the index and publish. scripts/ci/publish-index.sh carries
+      # the body shared with the ARM channel.
       - name: Prepare and publish engines
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ENGINE_ARCH: x86_64
+          ARTIFACT_PATTERN: engine-*
+          BUILD_STATE_ARTIFACT: engine-build-state
+          PREVIOUS_REVISION: ${{ needs.decide.outputs.previous_revision }}
           # An optional prepared summary travels as base64: the raw Markdown
           # can contain single quotes and other shell-breaking characters
           # that would corrupt the generated script. It is composed above
           # the automatically collected commits, never replacing them.
           CUSTOM_CHANGELOG_B64: ${{ inputs.changelog }}
-        run: |
-          set -euo pipefail
-          mkdir -p dl assets state previous changelogs
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --dir dl --pattern 'engine-*'
-          cp dl/engine-build-state/build-state.json state/
-          find dl -name '*.tar.zst' -type f -exec cp -v {} assets/ \;
-          echo "assets:"; ls -la assets
-          test -n "$(find assets -name '*.tar.zst' | head -n 1)"
-
-          # Keep earlier builds in the catalog and in the release notes. A
-          # fresh release has neither file, so a missing asset is not an error.
-          gh release download "engines-$CHANNEL" --repo "$GITHUB_REPOSITORY" \
-            --dir previous --pattern 'index.json' || true
-          gh release download "engines-$CHANNEL" --repo "$GITHUB_REPOSITORY" \
-            --dir changelogs --pattern 'CHANGELOG-*.md' || true
-
-          # The build state records the resolved upstream HEAD; use that one
-          # revision for the changelog range and the index so a branch-valued
-          # VGPU_REF never leaks into the published metadata (PY-01).
-          revision="$(python3 -c 'import json; print(json.load(open("state/build-state.json"))["revision"])')"
-          changelog_args=(--repo "$VGPU_REPO" \
-            --from "${{ needs.decide.outputs.previous_revision }}" \
-            --to "$revision")
-          if [ -n "$CUSTOM_CHANGELOG_B64" ]; then
-            printf '%s' "$CUSTOM_CHANGELOG_B64" | base64 --decode > prepared-summary.md
-            changelog_args+=(--summary-file prepared-summary.md)
-          fi
-          # One changelog asset per build, named after that build. There is
-          # deliberately no shared CHANGELOG.md asset: it would be rewritten
-          # by every build and lose earlier summaries. The launcher reads
-          # the embedded copy in index.json, not this asset.
-          python3 scripts/make_changelog.py "${changelog_args[@]}" \
-            --build-id "$BUILD_ID" --output "changelogs/CHANGELOG-$BUILD_ID.md"
-          python3 scripts/make_index.py \
-            --assets assets \
-            --base-url "https://github.com/${{ github.repository }}/releases/download/engines-$CHANNEL" \
-            --changelog "changelogs/CHANGELOG-$BUILD_ID.md" \
-            --changelog-mode embed \
-            --previous-index previous/index.json \
-            --built-at "$BUILT_AT" \
-            --source-revision "$revision" \
-            --qemu-revision "$QEMU_REF" \
-            --output index.json
-
-          # ABI version and supported macOS range are release-wide constants.
-          # They live in engine-meta.toml (read by make_manifest.py and
-          # make_index.py); this check catches a hardcoded value drifting away
-          # from that file before the index is published.
-          python3 - <<'PY'
-          import json
-          import tomllib
-
-          with open("engine-meta.toml", "rb") as handle:
-              meta = tomllib.load(handle)
-          with open("index.json", encoding="utf-8") as handle:
-              index = json.load(handle)
-
-          engines = index.get("engines") or []
-          if not engines:
-              raise SystemExit("index.json contains no engines")
-          for engine in engines:
-              if engine["abi_version"] != meta["abi_version"]:
-                  raise SystemExit(
-                      f'{engine["engine_id"]}: abi_version {engine["abi_version"]} '
-                      f'!= engine-meta.toml {meta["abi_version"]}'
-                  )
-              if engine["supported_macos_range"] != meta["supported_macos_range"]:
-                  raise SystemExit(
-                      f'{engine["engine_id"]}: supported_macos_range '
-                      f'{engine["supported_macos_range"]} != engine-meta.toml '
-                      f'{meta["supported_macos_range"]}'
-                  )
-              # Merged entries from before the field existed carry no
-              # min_launcher_version and pass through untouched; an entry
-              # that does carry it must agree with engine-meta.toml.
-              if "min_launcher_version" in engine:
-                  if engine["min_launcher_version"] != meta.get("min_launcher_version"):
-                      raise SystemExit(
-                          f'{engine["engine_id"]}: min_launcher_version '
-                          f'{engine["min_launcher_version"]} != engine-meta.toml '
-                          f'{meta.get("min_launcher_version")}'
-                      )
-          PY
-
-          python3 scripts/make_release_notes.py \
-            --changelogs changelogs --output RELEASE_NOTES.md
-
-          shopt -s nullglob
-          archives=(assets/*.tar.zst)
-          if [ "${#archives[@]}" -eq 0 ]; then
-            echo "::error::no engine archives were downloaded"
-            exit 1
-          fi
-          tag="engines-$CHANNEL"
-          asset_list=(index.json state/build-state.json "changelogs/CHANGELOG-$BUILD_ID.md" "${archives[@]}")
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # A release accumulates: new builds are added, older archives and
-            # their changelogs stay. Only the index, build state and the
-            # release notes are replaced with the new build.
-            # One-time cleanup: builds before the per-build-only change also
-            # published a shared CHANGELOG.md asset that every later build
-            # rewrote; delete it from releases that still carry it.
-            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
-                 --jq '.assets[].name' | grep -qx 'CHANGELOG.md'; then
-              gh release delete-asset "$tag" CHANGELOG.md \
-                --repo "$GITHUB_REPOSITORY" --yes
-            fi
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" \
-              --notes-file RELEASE_NOTES.md
-            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
-              "${asset_list[@]}"
-          else
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
-              --title "Engines $CHANNEL" --notes-file RELEASE_NOTES.md \
-              "${asset_list[@]}"
-          fi
+        run: bash scripts/ci/publish-index.sh

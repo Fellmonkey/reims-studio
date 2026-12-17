@@ -56,6 +56,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--engine-id", required=True)
     parser.add_argument("--os", required=True, choices=("windows", "linux"))
+    parser.add_argument(
+        "--arch",
+        choices=("x86_64", "aarch64"),
+        help="host architecture; omitted keeps the manifest without an arch key "
+        "(the x64 build shape)",
+    )
     parser.add_argument("--channel", required=True, choices=("master", "development", "patched"))
     parser.add_argument(
         "--abi-version",
@@ -124,6 +130,9 @@ def main() -> int:
         "abi_version": args.abi_version,
         "engine_id": args.engine_id,
         "os": args.os,
+        # Conditional so an x64 build (no --arch) keeps the exact previous
+        # manifest layout byte for byte.
+        **({"arch": args.arch} if args.arch else {}),
         "channel": args.channel,
         "source_revision": args.source_revision,
         "qemu_revision": args.qemu_revision,

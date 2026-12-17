@@ -123,6 +123,10 @@ jobs:
     needs: [prepare, verify, guest_agent, wingeom, overlayd]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # The ARM64 legs are a beta: untested on real hardware, allowed to fail,
+    # and never a support claim. continue-on-error keeps a failing beta leg
+    # from blocking x64 publishing or failing the release workflow.
+    continue-on-error: ${{ matrix.beta || false }}
     strategy:
       fail-fast: false
       matrix:
@@ -133,6 +137,16 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             suffix: linux-x64
+          # Beta legs: the -beta suffix keeps their assets distinct from the
+          # x64 names old launchers autoupdate from.
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            suffix: windows-arm64-beta
+            beta: true
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            suffix: linux-arm64-beta
+            beta: true
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -193,13 +207,13 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --target ${{ matrix.target }} \
             -p reims-studio -p vk-gpu-select \
-            ${{ matrix.suffix == 'linux-x64' && '-p reims-clip-tool' || '' }}
+            ${{ startsWith(matrix.suffix, 'linux-') && '-p reims-clip-tool' || '' }}
           mkdir -p dist
           binary="target/${{ matrix.target }}/release/reims-studio"
           suffix="${{ matrix.suffix }}"
-          if [ "$suffix" = "windows-x64" ]; then binary="$binary.exe"; fi
+          case "$suffix" in windows-*) binary="$binary.exe" ;; esac
           cp "$binary" "dist/reims-studio-$suffix"
-          # The release page carries exactly one launcher file per platform
+          # The release page carries exactly one launcher file per leg
           # plus SHA256SUMS; the guest binaries travel inside the launcher
           # exe (embedded at build time from assets-prebuilt/), so they are
           # not release assets of their own. Everything else is internal to
@@ -207,30 +221,33 @@ jobs:
           # tarball (layer, license texts) or travels inside the engine
           # bundle (the GPU-selection layer, which the launcher loads from
           # the engine's bin/), so no loose side files are staged here.
-          if [ "$suffix" = "windows-x64" ]; then
-            # Windows publishes the launcher as an executable file, not a bare
-            # extensionless blob, so a downloaded asset can be started.
-            mv "dist/reims-studio-$suffix" "dist/reims-studio-$suffix.exe"
-          else
-            cp "target/${{ matrix.target }}/release/libvk_gpu_select.so" dist/VkLayer_reims_gpu_select.so
-            cp crates/vk-gpu-select/VkLayer_reims_gpu_select_linux.json dist/VkLayer_reims_gpu_select.json
-            # Bundled clipboard helper: the platform resolver looks it up as
-            # exe_dir/reims-clip-tool, so the name and tarball-root placement
-            # (via `cp dist/*` at packaging) are part of the contract.
-            cp "target/${{ matrix.target }}/release/reims-clip-tool" dist/reims-clip-tool
-          fi
+          case "$suffix" in
+            windows-*)
+              # Windows publishes the launcher as an executable file, not a bare
+              # extensionless blob, so a downloaded asset can be started.
+              mv "dist/reims-studio-$suffix" "dist/reims-studio-$suffix.exe"
+              ;;
+            *)
+              cp "target/${{ matrix.target }}/release/libvk_gpu_select.so" dist/VkLayer_reims_gpu_select.so
+              cp crates/vk-gpu-select/VkLayer_reims_gpu_select_linux.json dist/VkLayer_reims_gpu_select.json
+              # Bundled clipboard helper: the platform resolver looks it up as
+              # exe_dir/reims-clip-tool, so the name and tarball-root placement
+              # (via `cp dist/*` at packaging) are part of the contract.
+              cp "target/${{ matrix.target }}/release/reims-clip-tool" dist/reims-clip-tool
+              ;;
+          esac
 
       # The Linux launcher ships as a tar.gz so the executable bit survives the
       # download; a bare binary loses it. The archive also carries the desktop
       # entry and icons so Linux desktops show the brand in app menus.
       - name: Package the Linux build
-        if: matrix.suffix == 'linux-x64'
+        if: startsWith(matrix.suffix, 'linux-')
         shell: bash
         run: |
           set -euo pipefail
           staging="$(mktemp -d)"
           cp dist/* "$staging/"
-          chmod +x "$staging/reims-studio-linux-x64" "$staging/reims-clip-tool"
+          chmod +x "$staging/reims-studio-${{ matrix.suffix }}" "$staging/reims-clip-tool"
           cp crates/app/assets/reims-studio.desktop "$staging/"
           # Apache-2.0 section 4: the license and notice travel inside the
           # archive, not as loose assets on the release page.
@@ -238,29 +255,29 @@ jobs:
           mkdir -p "$staging/icons"
           cp crates/app/assets/reims-studio.png "$staging/icons/reims-studio.png"
           cp crates/app/assets/reims-studio.svg "$staging/icons/reims-studio.svg"
-          tar -czf "dist/reims-studio-linux-x64.tar.gz" -C "$staging" .
+          tar -czf "dist/reims-studio-${{ matrix.suffix }}.tar.gz" -C "$staging" .
           rm -rf "$staging"
           # The archive is the deliverable; the loose files stay only for checksums.
           find dist -maxdepth 1 -type f \
-            ! -name 'reims-studio-linux-x64.tar.gz' ! -name 'SHA256SUMS-*' -delete
+            ! -name "reims-studio-${{ matrix.suffix }}.tar.gz" ! -name 'SHA256SUMS-*' -delete
 
-      # Same smoke on both OSes: Windows runs the loose .exe, Linux runs the
+      # Same smoke on every leg: Windows runs the loose .exe, Linux runs the
       # binary extracted from the shipped tar.gz, so the archive itself (not
       # just the build tree) is what gets verified.
       - name: Smoke test the built launcher (extracted archive)
-        if: matrix.suffix == 'linux-x64'
+        if: startsWith(matrix.suffix, 'linux-')
         shell: bash
         run: |
           set -euo pipefail
           smoke_dir="$(mktemp -d)"
-          tar -xzf dist/reims-studio-linux-x64.tar.gz -C "$smoke_dir"
+          tar -xzf "dist/reims-studio-${{ matrix.suffix }}.tar.gz" -C "$smoke_dir"
           python scripts/e2e_harness.py \
-            --launcher "$smoke_dir/reims-studio-linux-x64" \
+            --launcher "$smoke_dir/reims-studio-${{ matrix.suffix }}" \
             --root "$RUNNER_TEMP/reims-release-e2e" \
             --wait 0
 
       - name: Smoke test the built launcher
-        if: matrix.suffix == 'windows-x64'
+        if: startsWith(matrix.suffix, 'windows-')
         shell: bash
         # Runs the real binary against a generated portable folder: it must see a
         # finished engine build and must reject a corrupted archive (CI-24).
@@ -281,7 +298,7 @@ jobs:
           sha256sum -- * > "SHA256SUMS-${{ matrix.suffix }}"
 
       # The leg owes the publish job one fragment (smoke result, shipped
-      # files); the publish job merges both legs into BUILD_REPORT.
+      # files); the publish job merges every leg's fragment into BUILD_REPORT.
       # `pass` is accurate by construction: this step only runs after the
       # smoke step above succeeded.
       - name: Record the leg in a report fragment
@@ -355,14 +372,16 @@ jobs:
 
       # One merged SHA256SUMS is the only checksum asset on the release page;
       # the per-leg files were merge inputs and are deleted before upload.
-      # The guest binaries are embedded in the launcher exes, so the two
-      # platform files are the whole manifest.
+      # The guest binaries are embedded in the launcher exes, so the platform
+      # launcher files are the whole manifest. The glob collects whatever legs
+      # arrived: a failed beta leg contributes no fragment, and the merge must
+      # not assume it exists.
       - name: Merge the checksums
         shell: bash
         run: |
           set -euo pipefail
-          cat dist/SHA256SUMS-windows-x64 dist/SHA256SUMS-linux-x64 > dist/SHA256SUMS
-          rm -f dist/SHA256SUMS-windows-x64 dist/SHA256SUMS-linux-x64
+          cat dist/SHA256SUMS-* > dist/SHA256SUMS
+          rm -f dist/SHA256SUMS-*
           cat dist/SHA256SUMS
 
       # The previous tag and the commit subjects since it: the notes/report
@@ -453,7 +472,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        # A single job owns release creation, so the two build legs can no
+        # A single job owns release creation, so the build legs can no
         # longer race on `gh release create`.
         run: |
           set -euo pipefail

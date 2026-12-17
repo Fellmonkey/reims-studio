@@ -30,12 +30,16 @@ from release_tools import (  # noqa: E402
 
 # Upstream files and trees that feed the engine bundle. Documentation changes do
 # not rebuild an engine (PY-21), so only build inputs are listed here.
+# guest/prebuilt-arm64e is the arm64 guest payload the ARM channel bundles;
+# adding it changes the fingerprint once, so both channels rebuild exactly once
+# on their next run (expected, not a regression).
 UPSTREAM_WATCH = (
     "Makefile",
     "Cargo.toml",
     "scripts/install-ctl.sh",
     "xtask/src",
     "guest/prebuilt",
+    "guest/prebuilt-arm64e",
     "firmware/prebuilt",
 )
 
@@ -51,6 +55,10 @@ LOCAL_WATCH = (
     "scripts/make_index.py",
     "scripts/make_changelog.py",
     ".github/workflows/build-engines.yml",
+    # The ARM pipeline builds the same sources into its own channel. Watching
+    # it here re-fingerprints both channels once when this entry is added or
+    # the ARM workflow changes (expected: one rebuild, then stable).
+    ".github/workflows/build-engines-arm.yml",
 )
 
 SCHEMA_VERSION = 1

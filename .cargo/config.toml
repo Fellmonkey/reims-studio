@@ -20,5 +20,10 @@ protocol = "sparse"
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 
+# ARM64 Windows beta mirror of the x64 section: the static CRT keeps the
+# shipped exe free of a separate MSVC runtime dependency.
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
 [env]
 RUST_BACKTRACE = { value = "1", force = true }
