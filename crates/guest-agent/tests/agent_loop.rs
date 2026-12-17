@@ -347,7 +347,9 @@ fn http_request(method: &str, path: &str, body: &[u8], extra_headers: &str) -> V
 }
 
 async fn raw_request(address: SocketAddr, raw: &[u8]) -> Vec<u8> {
-    let mut stream = TcpStream::connect(address).await.expect("connect");
+    let mut stream = reims_testkit::connect_with_retry(address)
+        .await
+        .expect("connect");
     stream.write_all(raw).await.expect("write");
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await.expect("read");
@@ -558,7 +560,7 @@ async fn spawn_proxy(real: SocketAddr, mode: ProxyMode, state_dir: PathBuf) -> P
                     let _ = client.shutdown().await;
                     return;
                 }
-                let Ok(mut upstream) = TcpStream::connect(real).await else {
+                let Ok(mut upstream) = reims_testkit::connect_with_retry(real).await else {
                     return;
                 };
                 if upstream.write_all(&request).await.is_err() {

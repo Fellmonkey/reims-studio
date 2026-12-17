@@ -209,9 +209,30 @@ async fn oversized_headers_are_rejected() {
 #[tokio::test]
 async fn unsafe_file_names_are_rejected() {
     let fixture = fixture().await;
-    for name in [".", "..", ".hidden", "a\0b"] {
+    for name in [
+        ".",
+        "..",
+        ".hidden",
+        "a\0b",
+        "C:",
+        "C:evil",
+        "c:evil",
+        "a:b",
+        "%43%3Aevil",
+    ] {
         let raw = format!(
             "GET /files/{name} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n"
+        );
+        let response = request(fixture.address, raw.as_bytes()).await;
+        assert!(
+            response.contains("400 Bad Request"),
+            "{name} was not rejected: {response}"
+        );
+    }
+    // The POST portal arm applies the same policy before writing.
+    for name in ["C:", "C:evil", "a:b"] {
+        let raw = format!(
+            "POST /files/{name} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nContent-Length: 1\r\n\r\nx"
         );
         let response = request(fixture.address, raw.as_bytes()).await;
         assert!(

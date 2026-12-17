@@ -115,7 +115,7 @@ const KEYSTROKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// channel-drained runner, so a descendant holding stdout open
 /// after `osascript` exits cannot stall the drain past the budget.
 fn run_keystroke_snippet(text_path: &Path) -> bool {
-    let args: [&OsStr; 2] = [OsStr::new("-"), text_path.as_os_str()];
+    let args = crate::osascript_stdin_argv([text_path.as_os_str()]);
     let run = run_bounded_with_stdin(
         "osascript",
         &args,
@@ -145,6 +145,20 @@ enum RestoreOutcome {
     KeptUserCopy,
 }
 
+/// Sleeps one staged-paste hold (the shell `sleep "$hold_secs"` after
+/// a confirmed paste signal): the injected test sleeper runs
+/// synchronously (deterministic tests observe the hold without
+/// waiting), otherwise the hold awaits the tokio timer so the
+/// current-thread agent runtime keeps serving the bridge and pasteboard
+/// work while it waits.
+async fn sleep_paste_hold(sleeper: Option<&mut HoldSleeper>, hold: Duration) {
+    if let Some(sleeper) = sleeper {
+        sleeper(hold);
+    } else {
+        tokio::time::sleep(hold).await;
+    }
+}
+
 impl Agent {
     /// Records a queued-typing outcome tag (the shell
     /// `set_input_last_error`): sanitized to `[a-z0-9-]`, empty reads
@@ -169,16 +183,6 @@ impl Agent {
         }
         let _ = fs::write(self.state_path("input-last-error"), &sanitized);
         self.input_last_error = sanitized;
-    }
-
-    /// Sleeps one staged-paste hold (the shell `sleep "$hold_secs"`
-    /// after a confirmed paste signal), or runs the test sleeper.
-    fn sleep_paste_hold(&mut self, hold: Duration) {
-        if let Some(sleeper) = self.hold_sleeper.as_mut() {
-            sleeper(hold);
-        } else {
-            std::thread::sleep(hold);
-        }
     }
 
     /// The retained snapshot directory (`paste-snap`).
@@ -536,7 +540,7 @@ impl Agent {
         let _ = fs::write(&status_path, &signal_status);
         let signal_ok = signal_result.is_ok();
         if signal_ok {
-            self.sleep_paste_hold(staged.hold);
+            sleep_paste_hold(self.hold_sleeper.as_mut(), staged.hold).await;
         } else {
             // 504 = the bridge held the request and the host never
             // confirmed; a client timeout is the same question.
@@ -645,6 +649,79 @@ impl Agent {
                 self.set_input_last_error("keystroke-failed");
                 self.note_typing_event(decoded_len, "failed", "keystroke-failed");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn paste_hold_awaits_the_timer_without_blocking_the_runtime() {
+        // Current-thread runtime (tokio::test's default): a blocking sleep
+        // inside the hold would starve the ticker, so observing a tick
+        // before the hold returns proves the hold yielded to the runtime.
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        sleep_paste_hold(None, Duration::from_millis(150)).await;
+        let seen = ticks.load(Ordering::SeqCst);
+        ticker.abort();
+        assert!(
+            seen >= 1,
+            "the hold must yield to the runtime, saw {seen} ticks"
+        );
+    }
+
+    #[tokio::test]
+    async fn injected_hold_sleeper_replaces_the_timer() {
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&recorded);
+        let mut sleeper: HoldSleeper = Box::new(move |hold| {
+            sink.lock().expect("recorded holds").push(hold);
+        });
+        sleep_paste_hold(Some(&mut sleeper), Duration::from_millis(1200)).await;
+        assert_eq!(
+            *recorded.lock().expect("recorded holds"),
+            vec![Duration::from_millis(1200)]
+        );
+    }
+
+    #[test]
+    fn base64_decode_line_matches_the_core_lenient_decoder() {
+        // Pin the guest mirror to the host-side canonical decoder
+        // (`reims-core` is a dev-dependency only: the guest binary keeps
+        // no production core dependency).
+        for input in [
+            &b""[..],
+            b"YQ==",
+            b"YQ",
+            b"YWI=",
+            b"YWI",
+            b"aGVsbG8=",
+            b"aGVsbG8",
+            b"Y=W=I",
+            b"Y",
+            b"8J+agA==",
+            b"a!b",
+            b"****",
+        ] {
+            assert_eq!(
+                base64_decode_line(input),
+                reims_core::units::base64_decode_lenient(input),
+                "{input:?}"
+            );
         }
     }
 }

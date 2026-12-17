@@ -421,3 +421,97 @@ impl AgentConfig {
         &self.home_dir
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_home_dir_reads_the_layout_not_the_platform() {
+        // Production layout: state lives at <home>/.local/share/reims.
+        assert_eq!(
+            derive_home_dir(Path::new("/home/user/.local/share/reims")),
+            PathBuf::from("/home/user")
+        );
+        // Fixture layout: one level under the fixture root.
+        assert_eq!(
+            derive_home_dir(Path::new("/tmp/root/state")),
+            PathBuf::from("/tmp/root")
+        );
+        assert_eq!(
+            derive_home_dir(Path::new("relative/state")),
+            PathBuf::from("relative")
+        );
+        // A bare directory name has no parent to derive from: the
+        // environment home decides.
+        assert_eq!(derive_home_dir(Path::new("state")), env_home_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn derive_home_dir_understands_windows_separators() {
+        assert_eq!(
+            derive_home_dir(Path::new(r"C:\Users\me\.local\share\reims")),
+            PathBuf::from(r"C:\Users\me")
+        );
+        assert_eq!(
+            derive_home_dir(Path::new(r"C:\root\state")),
+            PathBuf::from(r"C:\root")
+        );
+    }
+
+    #[test]
+    fn guest_clip_name_ok_matches_the_core_policy() {
+        // Pin the guest mirror to core's shared clipboard-name policy
+        // (`reims-core` is a dev-dependency only: the guest binary keeps
+        // no production core dependency).
+        for name in [
+            "a",
+            "note.txt",
+            "ВМ-1",
+            "отчёт (1).pdf",
+            ".hidden",
+            " lead",
+            "trail ",
+            "trail.",
+            ".",
+            "..",
+            "",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a*b",
+            "a?b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "tab\there",
+            "newline\nhere",
+        ] {
+            assert_eq!(
+                guest_clip_name_ok(name),
+                reims_core::contracts::is_valid_clipboard_name(name),
+                "{name:?}"
+            );
+        }
+        for long in [
+            "a".repeat(255),
+            "a".repeat(256),
+            "ä".repeat(127),
+            "ä".repeat(128),
+        ] {
+            assert_eq!(
+                guest_clip_name_ok(&long),
+                reims_core::contracts::is_valid_clipboard_name(&long),
+                "length {}",
+                long.len()
+            );
+        }
+    }
+
+    #[test]
+    fn slirp_gateway_host_matches_the_core_contract() {
+        assert_eq!(SLIRP_GATEWAY_HOST, reims_core::contracts::SLIRP_GATEWAY);
+    }
+}

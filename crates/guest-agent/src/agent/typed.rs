@@ -9,6 +9,19 @@
 
 use super::*;
 
+/// Persists one marker file and reports (never hides) a failure: a lost
+/// marker makes the next tick repeat the work it was meant to suppress
+/// (re-apply or re-upload the same clipboard item), so the error must
+/// reach the agent log instead of being discarded.
+fn write_marker(path: PathBuf, contents: impl AsRef<[u8]>) {
+    if let Err(error) = fs::write(&path, contents) {
+        eprintln!(
+            "guest-agent: marker {} not written: {error}",
+            path.display()
+        );
+    }
+}
+
 impl Agent {
     /// Uploads every file on the guest pasteboard to the bridge file
     /// portal and registers them as ONE files payload (the shell
@@ -92,11 +105,11 @@ impl Agent {
             return;
         }
         if all_echo {
-            let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
+            write_marker(self.state_path("clipboard-guest-files.hash"), &sig);
             return;
         }
         if count > GUEST_FILES_MAX_COUNT {
-            let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
+            write_marker(self.state_path("clipboard-guest-files.hash"), &sig);
             self.guest_note_reject(&first_name, total_size, "too-many-files");
             return;
         }
@@ -106,7 +119,7 @@ impl Agent {
         if !self.policy.guest_upload_allowed("files") {
             let marker = format!("{sig}|policy-files-off");
             if read_state_text(&self.state_path("clipboard-guest-files.reject")) != marker {
-                let _ = fs::write(self.state_path("clipboard-guest-files.reject"), &marker);
+                write_marker(self.state_path("clipboard-guest-files.reject"), &marker);
                 self.guest_note_reject(&first_name, total_size, "policy-files-off");
             }
             return;
@@ -177,12 +190,12 @@ impl Agent {
         if uploads.is_empty() {
             // Everything was permanently refused (or echoed): this
             // copy is handled; a re-copy (new cc) re-evaluates.
-            let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
+            write_marker(self.state_path("clipboard-guest-files.hash"), &sig);
             return;
         }
         if upload_bytes_total > GUEST_FILES_MAX_TOTAL_BYTES {
             self.guest_note_reject(&first_upload_base, upload_bytes_total, "too-large");
-            let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
+            write_marker(self.state_path("clipboard-guest-files.hash"), &sig);
             return;
         }
         self.overlay_note_event_full(
@@ -270,7 +283,7 @@ impl Agent {
                     // Cancelled copy: store its signature so the same
                     // pasteboard content is not resent unprompted; a
                     // re-copy (new cc) sends.
-                    let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
+                    write_marker(self.state_path("clipboard-guest-files.hash"), &sig);
                     self.guest_note_reject(&entry.base, entry.size, "cancelled");
                     return;
                 }
@@ -316,7 +329,7 @@ impl Agent {
             }
             Ok(server_id) => {
                 self.clear_retry_record("clipboard-guest-files.retry", &sig);
-                let _ = fs::write(
+                write_marker(
                     self.state_path("clipboard-guest-counter"),
                     guest_counter_next.to_string(),
                 );
@@ -324,11 +337,11 @@ impl Agent {
                 // bridge-assigned id as already applied so the
                 // host-to-guest step does not download the same
                 // files back.
-                let _ = fs::write(
+                write_marker(
                     self.state_path("clipboard-host-last-id"),
                     server_id.to_string(),
                 );
-                let _ = fs::write(self.state_path("clipboard-guest-files.hash"), &sig);
+                write_marker(self.state_path("clipboard-guest-files.hash"), &sig);
                 for _ in 0..upload_count {
                     self.bump_counter("guest_files_uploaded");
                 }
@@ -508,7 +521,7 @@ impl Agent {
             // User cancelled: nothing from this payload reaches the
             // pasteboard; the cancelled-id marker keeps later ticks
             // from re-downloading it until the host posts a new id.
-            let _ = fs::write(
+            write_marker(
                 self.state_path("clipboard-host-cancelled"),
                 meta_id.to_string(),
             );
@@ -584,7 +597,7 @@ impl Agent {
                 // Record before the ack: an ack failure must never
                 // re-apply this payload and clobber copies the user
                 // made meanwhile.
-                let _ = fs::write(
+                write_marker(
                     self.state_path("clipboard-host-last-id"),
                     meta_id.to_string(),
                 );
@@ -688,7 +701,7 @@ impl Agent {
         let downloaded_bytes = match result {
             Ok(TransferOutcome::Cancelled { bytes }) => {
                 let _ = fs::remove_file(&img_part);
-                let _ = fs::write(
+                write_marker(
                     self.state_path("clipboard-host-cancelled"),
                     meta_id.to_string(),
                 );
@@ -781,7 +794,7 @@ impl Agent {
         if !host_png_sum.is_empty()
             && host_png_sum == read_state_text(&self.state_path("clipboard-guest-image.hash"))
         {
-            let _ = fs::write(
+            write_marker(
                 self.state_path("clipboard-host-last-id"),
                 meta_id.to_string(),
             );
@@ -801,7 +814,7 @@ impl Agent {
             // Record before the ack (see the files branch): an ack
             // failure must not cause a re-apply over interim user
             // copies.
-            let _ = fs::write(
+            write_marker(
                 self.state_path("clipboard-host-last-id"),
                 meta_id.to_string(),
             );
@@ -816,7 +829,7 @@ impl Agent {
                 // Seed the guest-to-host image hash with the bytes
                 // just applied so capturing this same pasteboard
                 // image is not uploaded straight back.
-                let _ = fs::write(self.state_path("clipboard-guest-image.hash"), &applied_sum);
+                write_marker(self.state_path("clipboard-guest-image.hash"), &applied_sum);
             }
             if self.client.ack(meta_id).await.is_ok() {
                 self.bump_counter("typed_image_applied");

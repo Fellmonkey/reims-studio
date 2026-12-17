@@ -67,6 +67,7 @@ pub use bridge::{
     poll_and_apply, upload_guest_files, upload_guest_image, upload_guest_text, verify_size,
 };
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
@@ -260,6 +261,58 @@ pub fn finder_folder_from_script_output(text: &str) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(path))
+}
+
+/// The Finder front-window folder snippet (the keystroke fallback's
+/// sibling): prints the POSIX path of Finder's front window folder, or
+/// of the Desktop when Finder has no window. It compiles under the
+/// `check-applescripts` workflow's osacompile gate
+/// (`crates/guest-agent/src/finder-frontmost-folder.applescript`).
+#[cfg(any(target_os = "macos", test))]
+const FINDER_FOLDER_SNIPPET: &str = include_str!("finder-frontmost-folder.applescript");
+
+/// The bounded-runner budget of the Finder-folder probe (the same 10 s
+/// the shell `run_osascript_bounded` allows the keystroke fallback):
+/// Finder scripting is normally sub-second, but a first-run Automation
+/// consent prompt gets the same grace.
+#[cfg(any(target_os = "macos", test))]
+const FINDER_FOLDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The `osascript` argv for a script fed on stdin: `-` first (read the
+/// script from stdin), then every extra argument in order (osascript
+/// exposes them to the script's `on run argv` handler). Pure so the argv
+/// shape is pinned by unit tests on every host; the macOS backend and
+/// the keystroke fallback both spawn through it.
+#[must_use]
+pub(crate) fn osascript_stdin_argv<'a>(
+    args: impl IntoIterator<Item = &'a OsStr>,
+) -> Vec<&'a OsStr> {
+    let mut argv = vec![OsStr::new("-")];
+    argv.extend(args);
+    argv
+}
+
+/// Runs the Finder-folder snippet through `run` (`osascript` reading
+/// the snippet on stdin) and parses its one-line POSIX path answer.
+/// Every failure — spawn error, timeout, non-zero exit, unparsable
+/// output — reads as unresolved (`None`); the caller falls back to the
+/// pasteboard delivery. The runner is a parameter so the argv/stdin
+/// contract is testable off macOS (the real spawn stays in `macos.rs`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn finder_folder_via(
+    run: impl FnOnce(&[&OsStr], Option<&[u8]>, std::time::Duration) -> crate::agent::BoundedRun,
+) -> Option<PathBuf> {
+    let args = osascript_stdin_argv(std::iter::empty());
+    let result = run(
+        &args,
+        Some(FINDER_FOLDER_SNIPPET.as_bytes()),
+        FINDER_FOLDER_TIMEOUT,
+    );
+    if !result.success() {
+        return None;
+    }
+    let output = String::from_utf8(result.stdout).ok()?;
+    finder_folder_from_script_output(&output)
 }
 
 /// True for promised (lazy) flavours bound to a live owner process:
@@ -1132,6 +1185,57 @@ mod tests {
         // unresolved, never a folder to copy into.
         for bad in ["", "\n", "missing value", "relative/path\n", "/a\n/b"] {
             assert_eq!(finder_folder_from_script_output(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn osascript_stdin_argv_puts_the_script_marker_before_every_argument() {
+        let spaced = PathBuf::from("/tmp/My Paste/clip 1.txt");
+        let argv = osascript_stdin_argv([spaced.as_os_str()]);
+        assert_eq!(argv, vec![OsStr::new("-"), spaced.as_os_str()]);
+        assert_eq!(
+            osascript_stdin_argv(std::iter::empty()),
+            vec![OsStr::new("-")],
+            "no extra arguments still reads the script from stdin"
+        );
+    }
+
+    #[test]
+    fn finder_folder_via_pins_the_argv_stdin_and_parse() {
+        let mut seen_args: Vec<String> = Vec::new();
+        let folder = finder_folder_via(|args, stdin, timeout| {
+            seen_args = args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(stdin, Some(FINDER_FOLDER_SNIPPET.as_bytes()));
+            assert_eq!(timeout, FINDER_FOLDER_TIMEOUT);
+            crate::agent::BoundedRun {
+                code: Some(0),
+                timed_out: false,
+                stdout: b"/Users/me/Desktop\n".to_vec(),
+                stdin_written: true,
+            }
+        });
+        assert_eq!(seen_args, vec![String::from("-")]);
+        assert_eq!(folder, Some(PathBuf::from("/Users/me/Desktop")));
+    }
+
+    #[test]
+    fn finder_folder_via_reads_every_failure_as_unresolved() {
+        let run = |code, timed_out, stdout: &[u8], stdin_written| crate::agent::BoundedRun {
+            code,
+            timed_out,
+            stdout: stdout.to_vec(),
+            stdin_written,
+        };
+        for failure in [
+            run(None, true, b"", true),
+            run(Some(1), false, b"/Users/me\n", true),
+            run(Some(0), false, b"error: Finder got an error\n", true),
+            run(Some(0), false, b"/Users/me\n", false),
+        ] {
+            assert_eq!(finder_folder_via(|_, _, _| failure), None);
         }
     }
 

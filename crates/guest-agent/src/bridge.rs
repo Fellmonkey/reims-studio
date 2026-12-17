@@ -1564,6 +1564,14 @@ pub async fn apply_files_with_expected(
     let mut paths: Vec<PathBuf> = Vec::with_capacity(downloads.len());
     for (name, bytes) in &downloads {
         let path = dir.join(name);
+        // Defense in depth behind `is_safe_download_name`: the joined
+        // path must stay inside the per-payload directory (a Windows
+        // drive-relative name would replace it).
+        if !path.starts_with(&dir) {
+            return Err(ExchangeError::BadResponse(format!(
+                "clipboard file name {name:?} escapes the download directory"
+            )));
+        }
         tokio::fs::write(&path, bytes).await?;
         paths.push(path);
     }

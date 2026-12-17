@@ -41,6 +41,14 @@ mod supervision;
 mod typed;
 
 pub use config::{AgentConfig, AgentConfigError, json_escape, read_number_file};
+#[cfg_attr(
+    not(any(target_os = "macos", test)),
+    expect(
+        unused_imports,
+        reason = "only the macOS Finder runner seam and its platform-free tests name the type"
+    )
+)]
+pub(crate) use share::BoundedRun;
 pub(crate) use share::run_bounded_with_stdin;
 pub use share::{
     FileLockGuard, MountBackend, RealMountBackend, cksum_signature, file_checksum_bytes,

@@ -24,7 +24,6 @@ use reims_guest_agent::{
 };
 use reims_guest_bridge::{BridgeConfig, BridgeError, serve_on};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 
 /// Delegating pasteboard so a test keeps a handle to the fake after
 /// the agent takes ownership of the trait object.
@@ -126,8 +125,9 @@ async fn fixture() -> Fixture {
     let share = root.path().join("share");
     let state_dir = root.path().join("state");
     std::fs::create_dir_all(&state_dir).expect("state dir");
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("address");
+    let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+        .await
+        .expect("bind");
     let config = BridgeConfig::new(0, "secret", share);
     let server = tokio::spawn(serve_on(listener, config));
     Fixture {
@@ -156,7 +156,9 @@ fn http_request(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
 }
 
 async fn raw_request(address: SocketAddr, raw: &[u8]) -> Vec<u8> {
-    let mut stream = TcpStream::connect(address).await.expect("connect");
+    let mut stream = reims_testkit::connect_with_retry(address)
+        .await
+        .expect("connect");
     stream.write_all(raw).await.expect("write");
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await.expect("read");

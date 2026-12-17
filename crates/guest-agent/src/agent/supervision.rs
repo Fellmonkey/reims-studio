@@ -110,6 +110,8 @@ fn process_alive(pid: u32) -> bool {
         unsafe_code,
         reason = "kill(pid, 0) signalling liveness probe mirrors the shell kill -0 check"
     )]
+    // SAFETY: matches the libc `int kill(pid_t, int)` prototype; called
+    // only with a positive pid and signal 0 (or 15 for our own child).
     unsafe extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
     }

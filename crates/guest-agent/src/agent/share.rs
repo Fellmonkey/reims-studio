@@ -119,28 +119,36 @@ pub(super) fn terminate_child_grace(child: &mut Child) {
 /// reap, reporting `timed_out` (the shell's rc 124). When
 /// `capture_stdout` is set the child's piped stdout is drained on a
 /// reader thread (so a chatty child cannot deadlock on a full pipe)
-/// and returned; otherwise stdout was nulled at spawn.
+/// and collected through a channel drained with `recv_timeout`
+/// bounded by the same deadline, exactly like [`run_bounded_with_stdin`]:
+/// a grandchild that inherited the pipe after the child exited cannot
+/// stall the caller past the budget. Otherwise stdout was nulled at
+/// spawn.
 pub(super) fn wait_bounded_child(
     child: &mut Child,
     timeout: Duration,
     capture_stdout: bool,
 ) -> BoundedRun {
-    let mut stdout_reader = None;
+    use std::io::Read as _;
+    use std::sync::mpsc::channel;
+
+    let deadline = Instant::now() + timeout;
+    let mut stdout_rx = None;
     if capture_stdout && let Some(mut pipe) = child.stdout.take() {
-        stdout_reader = Some(std::thread::spawn(move || {
-            use std::io::Read as _;
+        let (sender, receiver) = channel::<Vec<u8>>();
+        std::thread::spawn(move || {
             let mut bytes = Vec::new();
             let _ = pipe.read_to_end(&mut bytes);
-            bytes
-        }));
+            let _ = sender.send(bytes);
+        });
+        stdout_rx = Some(receiver);
     }
-    let started = Instant::now();
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
-                if started.elapsed() >= timeout {
+                if Instant::now() >= deadline {
                     timed_out = true;
                     terminate_child_grace(child);
                     break child.wait().ok();
@@ -151,19 +159,38 @@ pub(super) fn wait_bounded_child(
         }
     };
     if timed_out {
-        let _ = child.wait();
+        // The reader thread is left detached: it ends when the last
+        // writer of the pipe (a grandchild included) closes it, and
+        // nothing waits on it here.
+        return BoundedRun {
+            code: None,
+            timed_out: true,
+            stdout: Vec::new(),
+            stdin_written: true,
+        };
     }
-    let stdout = match stdout_reader {
-        Some(handle) => handle.join().unwrap_or_default(),
+    let stdout = match stdout_rx {
+        Some(receiver) => {
+            match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    // The child exited inside the budget but a descendant
+                    // still holds the stdout pipe open past the deadline:
+                    // report the timeout instead of blocking on the reader.
+                    return BoundedRun {
+                        code: None,
+                        timed_out: true,
+                        stdout: Vec::new(),
+                        stdin_written: true,
+                    };
+                }
+            }
+        }
         None => Vec::new(),
     };
     BoundedRun {
-        code: if timed_out {
-            None
-        } else {
-            status.and_then(|status| status.code())
-        },
-        timed_out,
+        code: status.and_then(|status| status.code()),
+        timed_out: false,
         stdout,
         stdin_written: true,
     }
@@ -411,6 +438,9 @@ const MOUNT_SRC: &str = "mount";
     unsafe_code,
     reason = "the dup2/flock declarations are the fd-3 and lock primitives themselves"
 )]
+// SAFETY: both declarations match the libc prototypes
+// (`int dup2(int, int)` and `int flock(int, int)`) and are only called
+// with our own valid descriptors.
 unsafe extern "C" {
     /// `dup2(2)`: installs the credential descriptor on fd 3 in the
     /// `mount_webdav` child (the shell's `exec 3<>` inheritance).
@@ -468,9 +498,12 @@ impl Drop for FileLockGuard {
             let mut overlapped = Overlapped::zeroed();
             // SAFETY: the handle comes from this guard's own `File`,
             // which outlives the call (`Drop::drop` runs before the
-            // fields drop); `overlapped` is a zeroed stack value
-            // whose pointer is used only for this synchronous call
-            // on our own handle.
+            // fields drop); `overlapped` is a zeroed stack value with
+            // the exact Win32 `OVERLAPPED` size, alignment and field
+            // offsets (pinned by the const assertions above), passed by
+            // pointer only for this synchronous call on our own handle
+            // (opened without `FILE_FLAG_OVERLAPPED`, so no completion
+            // port ever reads `hEvent`).
             unsafe {
                 UnlockFileEx(
                     self.file.as_raw_handle(),
@@ -538,9 +571,12 @@ pub fn try_acquire_file_lock(path: &Path) -> Option<FileLockGuard> {
             use std::os::windows::io::AsRawHandle as _;
             let mut overlapped = Overlapped::zeroed();
             // SAFETY: `file` was just opened by this function and
-            // stays alive for the call; the zeroed `overlapped` is
-            // passed by pointer only for this synchronous
-            // `LockFileEx` on our own handle.
+            // stays alive for the call; `overlapped` is a zeroed stack
+            // value with the exact Win32 `OVERLAPPED` layout (pinned by
+            // the const assertions above), passed by pointer only for
+            // this synchronous `LockFileEx` on our own handle (opened
+            // without `FILE_FLAG_OVERLAPPED`, so no completion port ever
+            // reads `hEvent`).
             let locked = unsafe {
                 LockFileEx(
                     file.as_raw_handle(),
@@ -559,18 +595,37 @@ pub fn try_acquire_file_lock(path: &Path) -> Option<FileLockGuard> {
     }
 }
 
+/// Faithful `#[repr(C)]` mirror of the Win32 `OVERLAPPED` structure:
+/// `Internal`/`InternalHigh` (`ULONG_PTR`), the offset union (spelled as
+/// its two `DWORD` halves, the same 8-byte payload as the `PVOID` arm on
+/// both 32- and 64-bit Windows) and `hEvent`. `hEvent` is unused because
+/// the locked handles are synchronous (opened without
+/// `FILE_FLAG_OVERLAPPED`), but it must exist: `LockFileEx` is handed the
+/// whole structure, and the size/alignment assertions below pin the
+/// layout so a future async handle cannot silently overflow it.
 #[cfg(windows)]
 #[repr(C)]
 struct Overlapped {
-    offset: u64,
-    offset_high: u64,
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
     event: usize,
 }
+
+#[cfg(windows)]
+const _: () = {
+    // x64: 8 + 8 + 4 + 4 + 8 = 32 bytes; x86: 4 + 4 + 4 + 4 + 4 = 20.
+    assert!(std::mem::size_of::<Overlapped>() == 3 * std::mem::size_of::<usize>() + 8);
+    assert!(std::mem::align_of::<Overlapped>() == std::mem::align_of::<usize>());
+};
 
 #[cfg(windows)]
 impl Overlapped {
     fn zeroed() -> Self {
         Self {
+            internal: 0,
+            internal_high: 0,
             offset: 0,
             offset_high: 0,
             event: 0,
@@ -583,6 +638,10 @@ impl Overlapped {
     unsafe_code,
     reason = "the LockFileEx declarations are the byte-range lock primitive itself"
 )]
+// SAFETY: both declarations match the Win32 prototypes
+// (`BOOL LockFileEx(HANDLE, DWORD, DWORD, DWORD, DWORD, LPOVERLAPPED)`
+// and the UnlockFileEx counterpart); callers pass our own file handle and
+// a stack `Overlapped` whose layout is asserted above.
 unsafe extern "system" {
     fn LockFileEx(
         handle: *mut std::ffi::c_void,
@@ -822,12 +881,15 @@ impl MountBackend for RealMountBackend {
 /// True when a manifest relative path must never be joined onto the
 /// sync directory: absolute paths, backslashes, a `..` component
 /// (the whole path, a `../` prefix, a `/..` suffix or a `/../`
-/// infix), or any control character including DEL (the shell
-/// `case` + `tr` checks in `sync_one_root`). Paths like `a/./b`,
-/// `a..b` or `.hidden/x` stay inside and pass, exactly as before.
+/// infix), a Windows drive prefix (defense in depth: `Path::join`
+/// would replace the base with it on Windows), or any control
+/// character including DEL (the shell `case` + `tr` checks in
+/// `sync_one_root`). Paths like `a/./b`, `a..b` or `.hidden/x` stay
+/// inside and pass, exactly as before.
 fn rel_escapes(rel: &str) -> bool {
     rel.starts_with('/')
         || rel.contains('\\')
+        || has_windows_prefix(rel)
         || rel == ".."
         || rel.starts_with("../")
         || rel.ends_with("/..")
@@ -835,6 +897,16 @@ fn rel_escapes(rel: &str) -> bool {
         || rel
             .chars()
             .any(|character| character < ' ' || character == '\u{7f}')
+}
+
+/// True for a Windows drive prefix (`C:...`, like
+/// `reims_core::contracts::has_windows_prefix`): the first two bytes are
+/// an ASCII letter and a colon. The guest keeps its own copy because it
+/// ships without a production `reims-core` dependency; the mirror is
+/// pinned by a unit test.
+fn has_windows_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 /// True when `id` is a usable named-root id: non-empty, not `.` or
@@ -1640,7 +1712,16 @@ impl ShareRuntime {
             published.push('\n');
         }
         if fs::write(&newstate_path, &published).is_ok() {
-            let _ = fs::rename(&newstate_path, &state_path);
+            // The publish is this pass's result: when the rename fails
+            // the previous state file stays in place (the next pass
+            // re-diffs from it), but the failure must not vanish
+            // silently, or the caller believes the pass was persisted.
+            if let Err(error) = fs::rename(&newstate_path, &state_path) {
+                eprintln!(
+                    "guest-agent: publishing sync state {} failed: {error}",
+                    state_path.display()
+                );
+            }
         }
     }
 
@@ -1959,391 +2040,4 @@ impl super::Agent {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_runtime(dir: &Path) -> (ShareRuntime, PathBuf) {
-        let home = dir.join("home");
-        let state = home.join("state");
-        fs::create_dir_all(&state).expect("state dir");
-        let config = super::super::AgentConfig::new("127.0.0.1:9", "secret", state.clone())
-            .with_home_dir(home.clone());
-        let runtime = ShareRuntime {
-            config,
-            client: BridgeClient::new("127.0.0.1:9", "secret"),
-            backend: Arc::new(RealMountBackend::new(
-                "http://127.0.0.1:9",
-                "secret",
-                &state,
-            )),
-        };
-        (runtime, home)
-    }
-
-    #[test]
-    fn cred_field_is_big_endian_length_plus_bytes() {
-        // Golden bytes of the shell cred_field for the mount user.
-        assert_eq!(
-            RealMountBackend::cred_field("reims"),
-            vec![0, 0, 0, 5, b'r', b'e', b'i', b'm', b's']
-        );
-        assert_eq!(RealMountBackend::cred_field(""), vec![0, 0, 0, 0]);
-        let multibyte = RealMountBackend::cred_field("é");
-        // Length counts BYTES (printf '%s' | wc -c), not chars.
-        assert_eq!(multibyte, vec![0, 0, 0, 2, 0xC3, 0xA9]);
-    }
-
-    #[test]
-    fn base64_encode_matches_the_shell_spelling() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
-        assert_eq!(base64_encode(b"sub/note.txt"), "c3ViL25vdGUudHh0");
-    }
-
-    #[test]
-    fn valid_root_id_matches_the_shell_class() {
-        assert!(valid_root_id("extra"));
-        assert!(valid_root_id("a.b_c-1"));
-        assert!(!valid_root_id(""));
-        assert!(!valid_root_id("."));
-        assert!(!valid_root_id(".."));
-        assert!(!valid_root_id("a/b"));
-        assert!(!valid_root_id("a b"));
-        assert!(!valid_root_id("привет"));
-    }
-
-    #[test]
-    fn root_paths_match_the_shell_layout() {
-        let home = Path::new("/home/guest");
-        let state = Path::new("/home/guest/.local/share/reims");
-        assert_eq!(
-            root_link_path(home, "share"),
-            Path::new("/home/guest/ReimsShare")
-        );
-        assert_eq!(
-            root_link_path(home, "extra"),
-            Path::new("/home/guest/ReimsShare-extra")
-        );
-        assert_eq!(root_node_path(state, "share"), state.join("mount-node"));
-        assert_eq!(
-            root_node_path(state, "extra"),
-            state.join("mount-node-extra")
-        );
-        assert_eq!(root_sync_path(state, "share"), state.join("share-sync"));
-        assert_eq!(
-            root_sync_path(state, "extra"),
-            state.join("share-sync-extra")
-        );
-        assert_eq!(root_dav_path("share"), "/dav");
-        assert_eq!(root_dav_path("extra"), "/davf/extra");
-    }
-
-    #[test]
-    fn root_mode_defaults_to_sync_and_persists_without_newline() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (runtime, _home) = test_runtime(dir.path());
-        assert_eq!(runtime.root_mode("share"), RootMode::Sync, "missing file");
-        runtime.set_root_mode("share", RootMode::Webdav);
-        assert_eq!(runtime.root_mode("share"), RootMode::Webdav);
-        assert_eq!(
-            fs::read_to_string(runtime.state_path("mount-mode-share")).expect("mode file"),
-            "webdav",
-            "no trailing newline, like the shell printf"
-        );
-        runtime.set_root_mode("share", RootMode::Sync);
-        assert_eq!(
-            fs::read_to_string(runtime.state_path("mount-mode-share")).expect("mode file"),
-            "sync"
-        );
-        fs::write(runtime.state_path("mount-mode-share"), "bogus").expect("seed");
-        assert_eq!(runtime.root_mode("share"), RootMode::Sync, "unknown value");
-        fs::write(runtime.state_path("mount-mode-share"), "webdav\n").expect("seed");
-        assert_eq!(
-            runtime.root_mode("share"),
-            RootMode::Webdav,
-            "trailing newline tolerated like $(cat)"
-        );
-    }
-
-    #[test]
-    fn listing_shows_mounted_matches_only_the_exact_mountpoint() {
-        let listing = "\
-            /dev/disk1s1 on / (apfs, sealed, local, journaled)\n\
-            //reims@10.0.2.2/dav on /Users/guest/.local/share/reims/mount-node (webdav, nodev, nosuid)\n\
-            //reims@10.0.2.2/davf/x on /Users/guest/My Share (webdav, nodev)\n";
-        assert!(listing_shows_mounted(
-            listing,
-            Path::new("/Users/guest/.local/share/reims/mount-node")
-        ));
-        assert!(
-            listing_shows_mounted(listing, Path::new("/Users/guest/My Share")),
-            "a mountpoint with a space still matches literally"
-        );
-        // A sibling sharing the path as a prefix is not this mount:
-        // the required ` (` after the path keeps it out.
-        assert!(!listing_shows_mounted(
-            listing,
-            Path::new("/Users/guest/.local/share/reims/mount-nod")
-        ));
-        assert!(!listing_shows_mounted(
-            listing,
-            Path::new("/Users/guest/.local/share/reims/mount-node-extra")
-        ));
-        assert!(!listing_shows_mounted(
-            listing,
-            Path::new("/Users/guest/Share")
-        ));
-        assert!(!listing_shows_mounted("", Path::new("/")));
-    }
-
-    #[test]
-    fn cred_bytes_builds_the_golden_fd3_blob_and_refuses_long_tokens() {
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&[0, 0, 0, 5, b'r', b'e', b'i', b'm', b's']);
-        expected.extend_from_slice(&[0, 0, 0, 6, b's', b'e', b'c', b'r', b'e', b't']);
-        expected.extend_from_slice(&[0, 0, 0, 0]);
-        expected.extend_from_slice(&[0, 0, 0, 0]);
-        expected.extend_from_slice(&[0, 0, 0, 0]);
-        assert_eq!(cred_bytes("secret"), Some(expected));
-        assert!(cred_bytes(&"t".repeat(255)).is_some(), "255 bytes fits");
-        assert_eq!(cred_bytes(&"t".repeat(256)), None, "256+ refuses");
-    }
-
-    #[test]
-    fn rel_escapes_pins_the_manifest_rejection_class() {
-        for bad in [
-            "/abs/path",
-            "a\\b",
-            "..",
-            "../up",
-            "a/..",
-            "a/../b",
-            "a\tb",
-            "a\u{1f}b",
-            "a\u{7f}b",
-            "\u{0}name",
-        ] {
-            assert!(rel_escapes(bad), "reject {bad:?}");
-        }
-        for good in [
-            "a/b.txt",
-            "a..b",
-            ".hidden/x",
-            "a/./b",
-            "sub dir/отчёт.pdf",
-            "x",
-        ] {
-            assert!(!rel_escapes(good), "allow {good:?}");
-        }
-    }
-
-    #[test]
-    fn decide_sync_action_covers_the_presence_change_table() {
-        use SyncAction::{DeleteRemote, Download, Skip, Upload};
-        // (local_present, has_state, remote_changed, local_changed)
-        // -> (action, conflict). With no state line the caller
-        // defaults both changed flags to true.
-        let cases = [
-            // Missing locally.
-            ((false, false, false, false), (Download, false)),
-            ((false, false, false, true), (Download, false)),
-            ((false, false, true, false), (Download, false)),
-            ((false, false, true, true), (Download, false)),
-            ((false, true, false, false), (DeleteRemote, false)),
-            ((false, true, false, true), (DeleteRemote, false)),
-            ((false, true, true, false), (Download, false)),
-            ((false, true, true, true), (Download, false)),
-            // Present locally.
-            ((true, false, false, false), (Skip, false)),
-            ((true, false, false, true), (Upload, false)),
-            ((true, false, true, false), (Download, false)),
-            ((true, false, true, true), (Download, false)),
-            ((true, true, false, false), (Skip, false)),
-            ((true, true, false, true), (Upload, false)),
-            ((true, true, true, false), (Download, false)),
-            ((true, true, true, true), (Download, true)),
-        ];
-        for ((present, state, remote, local), expected) in cases {
-            assert_eq!(
-                decide_sync_action(present, state, remote, local),
-                expected,
-                "present={present} state={state} remote_changed={remote} local_changed={local}"
-            );
-        }
-    }
-
-    #[test]
-    fn run_bounded_with_stdin_missing_binary_reads_as_failed_run() {
-        let run = run_bounded_with_stdin(
-            "reims-guest-agent-nonexistent-binary",
-            &[],
-            Some(b"payload"),
-            Duration::from_secs(1),
-        );
-        assert!(!run.timed_out);
-        assert_eq!(run.code, None);
-        assert!(run.stdout.is_empty());
-        assert!(
-            !run.stdin_written,
-            "nothing could be fed to a missing binary"
-        );
-        assert!(!run.success());
-    }
-
-    #[cfg(unix)]
-    fn write_stub_script(dir: &Path, name: &str, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-        let path = dir.join(name);
-        fs::write(&path, script).expect("write stub script");
-        let mut permissions = fs::metadata(&path).expect("stub stat").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).expect("stub chmod");
-        path
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn run_bounded_with_stdin_echoes_the_payload_to_stdout() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let script = write_stub_script(dir.path(), "echo-stdin", "#!/bin/sh\ncat\n");
-        let run = run_bounded_with_stdin(
-            script.to_str().expect("script path"),
-            &[],
-            Some(b"hello stdin"),
-            Duration::from_secs(5),
-        );
-        assert!(
-            run.success(),
-            "code={:?} timed_out={}",
-            run.code,
-            run.timed_out
-        );
-        assert!(run.stdin_written);
-        assert_eq!(run.stdout, b"hello stdin");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn run_bounded_with_stdin_kills_a_child_past_the_deadline() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let script = write_stub_script(dir.path(), "sleeper", "#!/bin/sh\nsleep 30\n");
-        let started = Instant::now();
-        let run = run_bounded_with_stdin(
-            script.to_str().expect("script path"),
-            &[],
-            None,
-            Duration::from_millis(300),
-        );
-        assert!(run.timed_out, "the sleeper must be killed as timed out");
-        assert_eq!(run.code, None);
-        assert!(!run.success());
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "TERM grace plus kill must stay bounded: {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn run_bounded_with_stdin_grandchild_holding_stdout_still_returns() {
-        // The child exits at once, but its background grandchild
-        // inherits (and holds) the stdout pipe: the reader thread
-        // never sees EOF, so the run must come back at the deadline
-        // as timed out instead of blocking on the pipe.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let script = write_stub_script(dir.path(), "spawner", "#!/bin/sh\nsleep 5 &\necho done\n");
-        let started = Instant::now();
-        let run = run_bounded_with_stdin(
-            script.to_str().expect("script path"),
-            &[],
-            None,
-            Duration::from_secs(1),
-        );
-        let elapsed = started.elapsed();
-        assert!(
-            run.timed_out,
-            "stdout held by the grandchild reads as timed out"
-        );
-        assert!(!run.success());
-        assert!(
-            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(4),
-            "returns at the deadline, not when the grandchild ends: {elapsed:?}"
-        );
-    }
-
-    #[test]
-    fn state_line_finds_the_first_tab_prefixed_match() {
-        let contents = "Zg==\t1\t2\t3\t4\nZm9v\t10\t20\t30\t40\nZm9vYmFy\t5\t5\t5\t5\n";
-        let found = find_state_line(contents, "Zm9v").expect("state line");
-        assert_eq!(found.local_mtime, "10");
-        assert_eq!(found.local_size, "20");
-        assert_eq!(found.remote_mtime, "30");
-        assert_eq!(found.remote_size, "40");
-        assert_eq!(found.raw, "Zm9v\t10\t20\t30\t40");
-        assert!(find_state_line(contents, "Zm9").is_none());
-        let partial = find_state_line("Zm9vYmFy\t5\t5\t5\t5\n", "Zm9v");
-        assert!(partial.is_none(), "prefix without TAB must not match");
-    }
-
-    #[test]
-    fn append_state_line_writes_the_five_field_tsv() {
-        let mut lines = Vec::new();
-        append_state_line(
-            &mut lines,
-            "aGVsbG8=",
-            &LocalStat {
-                mtime: 111,
-                size: 22,
-                inode: 333,
-            },
-            "444",
-            "22",
-        );
-        assert_eq!(lines, ["aGVsbG8=\t111\t22\t444\t22"]);
-    }
-
-    #[test]
-    fn file_lock_excludes_a_second_acquire_and_releases_on_drop() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let lock = dir.path().join("sync.lock");
-        let first = try_acquire_file_lock(&lock).expect("first lock");
-        assert!(
-            try_acquire_file_lock(&lock).is_none(),
-            "second acquire fails while held"
-        );
-        drop(first);
-        let second = try_acquire_file_lock(&lock).expect("lock after release");
-        drop(second);
-        assert!(lock.exists(), "the lock file itself is never deleted");
-    }
-
-    #[test]
-    fn link_root_flips_the_canonical_symlink_atomically() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (runtime, home) = test_runtime(dir.path());
-        let state = runtime.config.state_dir().to_path_buf();
-        let node = root_node_path(&state, "share");
-        let sync_dir = root_sync_path(&state, "share");
-        fs::create_dir_all(&node).expect("node dir");
-        fs::create_dir_all(&sync_dir).expect("sync dir");
-
-        assert!(runtime.link_root("share", &sync_dir));
-        assert_eq!(
-            fs::read_link(home.join("ReimsShare")).expect("link target"),
-            sync_dir
-        );
-        assert!(runtime.link_root("share", &node));
-        assert_eq!(
-            fs::read_link(home.join("ReimsShare")).expect("link target after flip"),
-            node
-        );
-        // A real directory at the link path is never replaced.
-        let extra_link = root_link_path(&home, "extra");
-        fs::create_dir_all(&extra_link).expect("real dir at link path");
-        assert!(!runtime.link_root("extra", &sync_dir));
-        assert!(extra_link.is_dir() && !extra_link.is_symlink());
-    }
-}
+mod tests;

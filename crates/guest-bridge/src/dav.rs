@@ -70,21 +70,40 @@ fn normalized_segments<'a>(
 ) -> impl Iterator<Item = &'a str> + 'a {
     segments.filter(|segment| !segment.is_empty() && *segment != ".")
 }
+/// Whether one decoded path segment may be pushed onto a share root: a
+/// plain file name with no traversal, separators, controls, drive prefix
+/// or colon.
+///
+/// The colon rule covers the Windows prefix (`C:`, `C:foo`, `c:`) and NTFS
+/// alternate data streams (`name:stream`): `PathBuf::push` *replaces* the
+/// whole accumulated path for a prefixed segment, so a colon must be
+/// refused on every host, not only under `cfg(windows)` (the bridge runs on
+/// Windows hosts and the path is resolved there too).
+fn is_plain_segment(segment: &str) -> bool {
+    segment != ".."
+        && !reims_core::contracts::has_windows_prefix(segment)
+        && !segment.contains(['\\', '\0', ':'])
+        && !segment.chars().any(|character| character < '\u{20}')
+}
+
 /// Resolves a decoded WebDAV relative path inside the share directory.
 ///
-/// Every segment must be a plain component: no traversal, separators, absolute
-/// roots or controls, so a request can never escape the shared folder.
+/// Every segment must be a plain component (see [`is_plain_segment`]), and
+/// after each push the accumulated path must still start with the share
+/// root: a prefixed segment that replaced the base is refused as defense in
+/// depth even if a new push-replacing spelling appears. The check is
+/// component-wise and lexical, so it also holds for not-yet-existing targets
+/// (PUT/DELETE/MKCOL) where canonicalization is impossible.
 fn resolve_share_path(share_dir: &std::path::Path, relative: &str) -> Result<PathBuf, String> {
     let mut resolved = share_dir.to_path_buf();
     for segment in normalized_segments(relative.split('/')) {
-        if segment == ".."
-            || segment.contains('\\')
-            || segment.contains('\0')
-            || segment.chars().any(|character| character < '\u{20}')
-        {
+        if !is_plain_segment(segment) {
             return Err(String::from("unsafe path"));
         }
         resolved.push(segment);
+        if !resolved.starts_with(share_dir) {
+            return Err(String::from("unsafe path"));
+        }
     }
     Ok(resolved)
 }
@@ -1244,7 +1263,8 @@ pub(crate) async fn handle_dav_put(
 
 #[cfg(test)]
 mod tests {
-    use super::lock_key_segments;
+    use super::{lock_key_segments, percent_decode, resolve_share_path};
+    use std::path::Path;
 
     fn owned(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
@@ -1270,5 +1290,74 @@ mod tests {
         let input = owned(&["", ".", "a", "", ".", "b"]);
         assert_eq!(lock_key_segments(&input, true), owned(&["a", "b"]));
         assert_eq!(lock_key_segments(&input, false), owned(&["a", "b"]));
+    }
+
+    #[test]
+    fn resolve_share_path_rejects_traversal_separators_controls_and_colons() {
+        let root = Path::new("share-root");
+        for relative in [
+            "..",
+            "a/../b",
+            "../up",
+            "a\\b",
+            "a\0b",
+            "a\tb",
+            "a:b",
+            "C:",
+            "C:foo",
+            "C:..",
+            "c:",
+            "sub/C:foo",
+        ] {
+            assert!(
+                resolve_share_path(root, relative).is_err(),
+                "{relative:?} must not resolve"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_share_path_keeps_plain_segments_under_the_root() {
+        let root = Path::new("share-root");
+        for relative in [
+            "",
+            "a",
+            "a/b.txt",
+            "./a/./b",
+            "sub dir/отчёт.pdf",
+            "a..b",
+            ".hidden/x",
+        ] {
+            let resolved = resolve_share_path(root, relative).expect("plain path");
+            assert!(
+                resolved.starts_with(root),
+                "{relative:?} resolved outside: {resolved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn percent_decoded_drive_prefix_is_rejected_after_decoding() {
+        let decoded = percent_decode("%43%3Aevil").expect("valid escape");
+        assert_eq!(decoded, "C:evil");
+        assert!(resolve_share_path(Path::new("share-root"), &decoded).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_share_path_refuses_windows_push_replacement() {
+        // On Windows `PathBuf::push("C:")` replaces the whole base, so the
+        // resolver must refuse before the join and every accepted path must
+        // stay under the root.
+        let root = Path::new(r"C:\share-root");
+        for relative in ["C:", "C:foo", "C:..", "c:", "a:b", "sub/C:evil"] {
+            assert!(
+                resolve_share_path(root, relative).is_err(),
+                "{relative:?} must not resolve"
+            );
+        }
+        let resolved = resolve_share_path(root, "sub/ok.txt").expect("inside");
+        assert!(resolved.starts_with(root), "{resolved:?}");
+        assert_eq!(resolved, root.join("sub").join("ok.txt"));
     }
 }

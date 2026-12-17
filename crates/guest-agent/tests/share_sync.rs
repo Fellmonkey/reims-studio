@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use reims_guest_agent::{Agent, AgentConfig, FakePasteboard, MountBackend, try_acquire_file_lock};
 use reims_guest_bridge::{BridgeConfig, BridgeError, SharedFolderMount, serve_on};
-use tokio::net::TcpListener;
 
 /// Scriptable mount backend: the test steers the mounted set, the
 /// probe verdict and the `mount_webdav` outcome, and reads back the
@@ -102,8 +101,9 @@ async fn fixture() -> Fixture {
     std::fs::create_dir_all(&share_dir).expect("share dir");
     std::fs::create_dir_all(&extra_dir).expect("extra dir");
     std::fs::create_dir_all(&state_dir).expect("state dir");
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("address");
+    let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+        .await
+        .expect("bind");
     let config = BridgeConfig::new(0, "secret", share_dir.clone()).with_folder(SharedFolderMount {
         id: String::from("extra"),
         dir: extra_dir.clone(),

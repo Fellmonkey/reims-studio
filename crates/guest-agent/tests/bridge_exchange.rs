@@ -24,7 +24,6 @@ use reims_guest_agent::{
 };
 use reims_guest_bridge::{BridgeConfig, BridgeError, ClipboardKind, serve_on};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -44,8 +43,9 @@ impl Drop for Fixture {
 async fn fixture_with_policy(policy: Option<ClipboardPolicy>) -> Fixture {
     let directory = tempfile::tempdir().expect("temp dir");
     let share = directory.path().join("share");
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("address");
+    let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+        .await
+        .expect("bind");
     let mut config = BridgeConfig::new(0, "secret", share.clone());
     if let Some(policy) = policy {
         config = config.with_clipboard_policy(policy);
@@ -80,7 +80,9 @@ fn http_request(method: &str, path: &str, body: &[u8], extra_headers: &str) -> V
 }
 
 async fn raw_request(address: SocketAddr, raw: &[u8]) -> Vec<u8> {
-    let mut stream = TcpStream::connect(address).await.expect("connect");
+    let mut stream = reims_testkit::connect_with_retry(address)
+        .await
+        .expect("connect");
     stream.write_all(raw).await.expect("write");
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await.expect("read");

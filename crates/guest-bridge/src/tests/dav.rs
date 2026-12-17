@@ -105,6 +105,32 @@ async fn dav_requires_auth_and_rejects_traversal() {
     .await;
     assert!(response.contains("400 Bad Request"), "got: {response}");
 
+    // Drive-prefixed and colon segments are refused on every host: on
+    // Windows `PathBuf::push("C:...")` would replace the share root.
+    for target in [
+        "/dav/C:secret",
+        "/dav/c:",
+        "/dav/%43%3Asecret",
+        "/dav/sub/C:evil",
+    ] {
+        let raw = format!(
+            "GET {target} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n"
+        );
+        let response = request(fixture.address, raw.as_bytes()).await;
+        assert!(
+            response.contains("400 Bad Request"),
+            "{target}: got: {response}"
+        );
+    }
+    // A PUT through the same spelling must be refused before any write.
+    let response = request(
+        fixture.address,
+        &http_request("PUT", "/dav/C:evil.txt", b"x"),
+    )
+    .await;
+    assert!(response.contains("400 Bad Request"), "got: {response}");
+    assert!(!fixture.share.join("evil.txt").exists());
+
     let response = request(
         fixture.address,
         b"OPTIONS /dav/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n",

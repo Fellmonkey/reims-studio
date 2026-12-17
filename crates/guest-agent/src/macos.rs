@@ -8,7 +8,6 @@
 //! across calls; callers run on the binary's main thread.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use objc2::AnyThread as _;
 use objc2::ClassType as _;
@@ -22,7 +21,7 @@ use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
 
 use crate::{
     FrontmostApp, Pasteboard, PasteboardError, PasteboardSnapshot, Probe, SnapshotFlavor,
-    finder_folder_from_script_output, has_png_signature, is_finder_bundle_id, is_promised_flavor,
+    has_png_signature, is_finder_bundle_id, is_promised_flavor,
 };
 
 fn general() -> Retained<NSPasteboard> {
@@ -157,41 +156,15 @@ fn tiff_to_png(tiff: &NSData) -> Option<Vec<u8>> {
     has_png_signature(&bytes).then_some(bytes)
 }
 
-/// The Finder front-window folder snippet (the keystroke fallback's
-/// sibling): prints the POSIX path of Finder's front window folder,
-/// or of the Desktop when Finder has no window. It compiles under
-/// the `check-applescripts` workflow's osacompile gate
-/// (`crates/guest-agent/src/finder-frontmost-folder.applescript`).
-/// AppKit exposes no public API for another application's window
-/// folders, so — like the keystroke snippet — this stays a thin
-/// scripted probe behind a bounded spawn.
-const FINDER_FOLDER_SNIPPET: &str = include_str!("finder-frontmost-folder.applescript");
-
-/// The bounded-runner budget of the Finder-folder probe (the shell
-/// `run_osascript_bounded 10` keystroke budget): Finder scripting is
-/// normally sub-second, but a first-run Automation consent prompt
-/// gets the same grace the keystroke fallback allows.
-const FINDER_FOLDER_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Runs the Finder-folder snippet through `osascript` on stdin
-/// (`osascript -`, the keystroke snippet's argv shape) under the
-/// bounded budget and parses its one-line POSIX path answer. Every
-/// failure — spawn error, timeout, non-zero exit, unparsable
-/// output — reads as unresolved (`None`); the caller falls back to
-/// the pasteboard delivery.
+/// Runs the Finder-folder probe through the shared, platform-free
+/// runner seam ([`crate::finder_folder_via`]): the snippet goes to
+/// `osascript` on stdin under the bounded budget and its one-line POSIX
+/// path answer is parsed there. Every failure reads as unresolved
+/// (`None`); the caller falls back to the pasteboard delivery.
 fn run_finder_folder_snippet() -> Option<PathBuf> {
-    let args: [&std::ffi::OsStr; 1] = [std::ffi::OsStr::new("-")];
-    let run = crate::agent::run_bounded_with_stdin(
-        "osascript",
-        &args,
-        Some(FINDER_FOLDER_SNIPPET.as_bytes()),
-        FINDER_FOLDER_TIMEOUT,
-    );
-    if !run.success() {
-        return None;
-    }
-    let output = String::from_utf8(run.stdout).ok()?;
-    finder_folder_from_script_output(&output)
+    crate::finder_folder_via(|args, stdin, timeout| {
+        crate::agent::run_bounded_with_stdin("osascript", args, stdin, timeout)
+    })
 }
 
 /// The stateless macOS backend; each operation re-acquires the

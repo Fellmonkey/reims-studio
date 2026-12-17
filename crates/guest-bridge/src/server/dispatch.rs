@@ -1,6 +1,6 @@
 use tokio::net::TcpStream;
 
-use reims_core::contracts::is_safe_name;
+use reims_core::contracts::{has_windows_prefix, is_safe_name};
 
 use super::clipboard_http;
 use super::dns;
@@ -17,9 +17,15 @@ use crate::{
 /// percent-encode names containing spaces (a raw space cannot appear in
 /// a request target), and the decoded form must satisfy the shared
 /// safe-name policy before it joins the share directory.
+///
+/// `is_safe_name` alone is not join-safe on Windows: a drive-prefixed
+/// segment (`C:`, `C:foo`) makes `Path::join` replace the base, and any
+/// colon names an NTFS alternate data stream. Both are refused here; the
+/// DAV resolver in `dav.rs` applies the same rule to its segments.
 fn portal_name(segment: &str) -> Option<String> {
     let decoded = crate::dav::percent_decode(segment).ok()?;
-    is_safe_name(&decoded).then_some(decoded)
+    let join_safe = !has_windows_prefix(&decoded) && !decoded.contains(':');
+    (is_safe_name(&decoded) && join_safe).then_some(decoded)
 }
 
 pub(super) async fn dispatch(
@@ -218,6 +224,12 @@ pub(super) async fn dispatch(
                 return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
             };
             let file = state.share_dir.join(&name);
+            // Defense in depth behind `portal_name`: the joined path must
+            // stay inside the share root (component-wise, so a Windows
+            // drive-relative name could never pass).
+            if !file.starts_with(&state.share_dir) {
+                return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
+            }
             match tokio::fs::read(&file).await {
                 Ok(content) => {
                     respond(stream, "200 OK", "application/octet-stream", &content).await
@@ -246,8 +258,14 @@ pub(super) async fn dispatch(
                     || state.share_dir.clone(),
                     |id| portal_upload_dir(&state.share_dir, id),
                 );
+            let file = target_dir.join(&name);
+            // Same defense as the GET arm: whatever the staging dir, the
+            // final path must stay inside the share root.
+            if !file.starts_with(&state.share_dir) {
+                return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
+            }
             tokio::fs::create_dir_all(&target_dir).await?;
-            tokio::fs::write(target_dir.join(&name), body).await?;
+            tokio::fs::write(&file, body).await?;
             respond(stream, "204 No Content", "text/plain", b"").await
         }
         _ => respond(stream, "404 Not Found", "text/plain", b"not found").await,
