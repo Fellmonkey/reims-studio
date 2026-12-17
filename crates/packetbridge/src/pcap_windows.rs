@@ -52,6 +52,10 @@ struct BpfProgram {
 type PcapHandle = *mut RawVoid;
 type RawVoid = std::ffi::c_void;
 
+// SAFETY: these are the documented wpcap entry-point signatures. Values of
+// these types are only produced by transmuting a non-null `GetProcAddress`
+// result (see the `resolve!` macro) and are called with live handles and
+// buffers, never across a thread without the ownership rules above.
 type FnCreate = unsafe extern "system" fn(*const c_char, *mut c_char) -> PcapHandle;
 type FnSetSnaplen = unsafe extern "system" fn(PcapHandle, i32) -> i32;
 type FnSetPromisc = unsafe extern "system" fn(PcapHandle, i32) -> i32;
@@ -74,6 +78,9 @@ type FnClose = unsafe extern "system" fn(PcapHandle);
     unsafe_code,
     reason = "kernel32 FFI declarations: called only with validated handles from the wrappers in this module"
 )]
+// SAFETY: plain declarations of kernel32 functions with their documented
+// Win32 signatures; every call site in this module passes live handles and
+// buffers that outlive the call (see the wrappers below).
 unsafe extern "system" {
     fn LoadLibraryExW(name: *const u16, file: *mut RawVoid, flags: u32) -> *mut RawVoid;
     fn GetProcAddress(module: *mut RawVoid, name: *const c_char) -> *mut RawVoid;
@@ -113,14 +120,18 @@ struct PcapProcs {
     close: FnClose,
 }
 
-// The function pointers are plain code addresses loaded from wpcap.dll; the
-// module handle is intentionally never freed (leaked for process lifetime,
-// like the Go implementation keeps its DLL handle).
+// SAFETY: `PcapProcs` is a table of function pointers resolved once from
+// `wpcap.dll`. Code addresses are immutable and valid for the process
+// lifetime because the module handle is intentionally never freed; the
+// handle itself is only ever read, so sharing the table across threads
+// cannot race.
 #[expect(
     unsafe_code,
     reason = "wpcap FFI: loaded function pointers are thread-safe code addresses; the module handle is never freed"
 )]
 unsafe impl Send for PcapProcs {}
+// SAFETY: same argument as the `Send` impl: shared access only reads
+// immutable code addresses and the never-freed module handle.
 #[expect(
     unsafe_code,
     reason = "wpcap FFI: loaded function pointers are thread-safe code addresses; the module handle is never freed"
@@ -380,13 +391,20 @@ fn open_capture_pair(
     }
 }
 
-// Raw pcap handles are only ever touched under the state mutex, and the
-// loaded code addresses are immutable, so the capture is safe to share.
+// SAFETY: every raw pcap handle lives in `state: Mutex<CaptureState>` and is
+// only passed to wpcap while that lock is held; `procs` is a shared
+// immutable table of code addresses; `guid`/`promiscuous` are plain data.
+// `close_event` is only closed in `Drop` (`&mut self`), so a `wait_impl`
+// snapshot of it stays valid. Moving the capture to another thread hands
+// over exclusive ownership of the handles with no aliased mutation.
 #[expect(
     unsafe_code,
     reason = "wpcap FFI: handles are accessed only under the state mutex; dropping closes them under the same lock"
 )]
 unsafe impl Send for PcapCapture {}
+// SAFETY: same discipline as the `Send` impl: `&self` methods either take the
+// state lock before touching a handle, or only wait on snapshot event handles
+// that stay open until `Drop`; concurrent callers cannot race.
 #[expect(
     unsafe_code,
     reason = "wpcap FFI: handles are accessed only under the state mutex; dropping closes them under the same lock"

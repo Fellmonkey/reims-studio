@@ -111,20 +111,11 @@ fn bridge_members(dir: &Path) -> Vec<String> {
     members
 }
 
-/// Human-readable link speed from sysfs Mbit/s, mirroring the Windows
-/// spelling (`"1000 Mbps"`, `"10 Gbps"`). Unknown speeds stay empty so
-/// the picker shows no trailing separator for them.
+/// Human-readable link speed from sysfs Mbit/s, through the same shared
+/// spelling as the Windows backend (`""` unknown, Gbps only for exact
+/// multiples of 1000).
 fn format_speed(speed_mbps: Option<i64>) -> String {
-    match speed_mbps {
-        Some(mbps) if mbps > 0 => {
-            if mbps >= 1000 && mbps % 1000 == 0 {
-                format!("{} Gbps", mbps / 1000)
-            } else {
-                format!("{mbps} Mbps")
-            }
-        }
-        _ => String::new(),
-    }
+    crate::link_speed::format_link_speed_mbps(speed_mbps.and_then(|mbps| u64::try_from(mbps).ok()))
 }
 
 impl LinuxAdapter {
@@ -234,7 +225,7 @@ pub fn list_adapters() -> Result<Vec<crate::Adapter>, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LinuxAdapter, OperState, list_from_sysfs_root};
+    use super::{LinuxAdapter, OperState, format_speed, list_from_sysfs_root};
 
     fn iface(root: &std::path::Path, name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
         let dir = root.join(name);
@@ -419,6 +410,18 @@ mod tests {
             !by_name(&adapters, "eth9").loopback,
             "unparseable flags fall back to the name, not loopback"
         );
+    }
+
+    #[test]
+    fn speed_formatting_shares_the_windows_policy() {
+        assert_eq!(format_speed(None), "");
+        assert_eq!(format_speed(Some(-1)), "");
+        assert_eq!(format_speed(Some(0)), "");
+        assert_eq!(format_speed(Some(100)), "100 Mbps");
+        assert_eq!(format_speed(Some(1000)), "1 Gbps");
+        assert_eq!(format_speed(Some(1500)), "1500 Mbps");
+        assert_eq!(format_speed(Some(2500)), "2500 Mbps");
+        assert_eq!(format_speed(Some(10_000)), "10 Gbps");
     }
 
     #[test]

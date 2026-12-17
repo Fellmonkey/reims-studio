@@ -107,19 +107,15 @@ pub(crate) fn is_wireless(if_type: u32, physical_medium: u32) -> bool {
 }
 
 /// Human-readable transmit link speed. `0` and the `u64::MAX` sentinel
-/// both read as `"0 Mbps"` (the host does not report a real rate then);
-/// otherwise the value rounds to the nearest whole Gbps/Mbps, mirroring
-/// the Go formatting.
+/// both mean "the host did not report a rate"; the Mbps value is then
+/// rendered by the shared [`crate::link_speed::format_link_speed_mbps`]
+/// policy (empty for unknown, Gbps only for exact multiples of 1000).
 pub(crate) fn format_link_speed(bits_per_sec: u64) -> String {
-    if bits_per_sec == 0 || bits_per_sec == u64::MAX {
-        return "0 Mbps".to_string();
-    }
-    // Integer rounding mirrors Go's %.0f for display purposes.
-    if bits_per_sec >= 1_000_000_000 {
-        format!("{} Gbps", (bits_per_sec + 500_000_000) / 1_000_000_000)
-    } else {
-        format!("{} Mbps", (bits_per_sec + 500_000) / 1_000_000)
-    }
+    let mbps = match bits_per_sec {
+        0 | u64::MAX => None,
+        bits => Some(bits / 1_000_000),
+    };
+    crate::link_speed::format_link_speed_mbps(mbps)
 }
 
 /// BFS over the interface stack from `index`; returns the single reachable
@@ -189,14 +185,14 @@ mod tests {
     }
 
     #[test]
-    fn link_speed_formats_and_rounds_like_the_go_display() {
-        assert_eq!(format_link_speed(0), "0 Mbps");
-        assert_eq!(format_link_speed(u64::MAX), "0 Mbps");
+    fn link_speed_formats_through_the_shared_policy() {
+        assert_eq!(format_link_speed(0), "");
+        assert_eq!(format_link_speed(u64::MAX), "");
         assert_eq!(format_link_speed(1_000_000), "1 Mbps");
-        assert_eq!(format_link_speed(999_999_999), "1000 Mbps");
+        assert_eq!(format_link_speed(999_999_999), "999 Mbps");
         assert_eq!(format_link_speed(1_000_000_000), "1 Gbps");
-        assert_eq!(format_link_speed(1_499_999_999), "1 Gbps");
-        assert_eq!(format_link_speed(1_500_000_000), "2 Gbps");
+        assert_eq!(format_link_speed(1_499_999_999), "1499 Mbps");
+        assert_eq!(format_link_speed(1_500_000_000), "1500 Mbps");
         assert_eq!(format_link_speed(10_000_000_000), "10 Gbps");
     }
 

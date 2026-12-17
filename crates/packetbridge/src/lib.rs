@@ -89,6 +89,18 @@ mod uplink_windows;
 )]
 mod windows_pure;
 
+// The TAP-Windows registry-row/ioctl/wait helpers behind `tap_windows` are
+// pure too, so they also compile under `cfg(test)` on every host (same
+// pattern as `windows_pure` above): their tables run on the Linux CI leg
+// while the FFI wrappers stay `cfg(windows)`-only in `tap_windows`.
+#[cfg(any(windows, test))]
+mod tap_pure;
+
+// One link-speed spelling for the Windows and Linux adapter backends;
+// compiled only where at least one backend (or a test) uses it.
+#[cfg(any(windows, target_os = "linux", test))]
+mod link_speed;
+
 #[cfg(target_os = "linux")]
 use adapters_linux as adapters_impl;
 #[cfg(not(any(windows, target_os = "linux")))]

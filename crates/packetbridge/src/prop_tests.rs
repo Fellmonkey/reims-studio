@@ -384,4 +384,76 @@ proptest! {
         let once = normalize_adapter_key(&candidate);
         prop_assert_eq!(normalize_adapter_key(&once), once);
     }
+
+    // -- Translator invariants ----------------------------------------------
+
+    #[test]
+    fn translator_wired_passthrough_is_verbatim_and_never_echoes(
+        guest in any::<[u8; 6]>(),
+        host in any::<[u8; 6]>(),
+        frame in prop::collection::vec(any::<u8>(), 0..=600),
+    ) {
+        let translator = crate::frame::Translator::new(guest, host);
+        prop_assert_eq!(translator.guest_mac(), guest);
+        prop_assert_eq!(translator.host_mac(), host);
+        let outbound = translator.outbound(&frame);
+        let inbound = translator.inbound(&frame);
+        // Wired translation is byte-identical whenever it accepts.
+        if let Some(out) = &outbound {
+            prop_assert_eq!(out, &frame);
+            prop_assert!(frame.len() >= 14);
+            prop_assert_eq!(&frame[6..12], &guest[..]);
+            prop_assert!(valid_frame_type(&frame));
+        }
+        if let Some(inc) = &inbound {
+            prop_assert_eq!(inc, &frame);
+            prop_assert!(frame.len() >= 14);
+            prop_assert_ne!(&frame[6..12], &guest[..]);
+            prop_assert!(valid_frame_type(&frame));
+        }
+        // The guest's own frame is never reflected back to it.
+        prop_assert!(outbound.is_none() || inbound.is_none());
+        // A valid non-guest multicast frame is always accepted inbound.
+        if frame.len() >= 14
+            && frame[0] & 1 == 1
+            && frame[6..12] != guest
+            && valid_frame_type(&frame)
+        {
+            prop_assert!(inbound.is_some());
+        }
+    }
+
+    #[test]
+    fn translator_learning_owns_only_host_addresses_and_unmaps_v4(
+        addr in any_ip(),
+        repeats in 1..=3usize,
+    ) {
+        let translator =
+            crate::frame::Translator::new([0x52, 0x54, 0, 0, 0, 1], [2, 0, 0, 0, 0, 0xf0]);
+        for _ in 0..repeats {
+            translator.learn_addr_value(addr);
+        }
+        let learnable = !addr.is_unspecified() && !addr.is_multicast();
+        prop_assert_eq!(translator.owns_addr(addr), learnable);
+        // An IPv4-mapped IPv6 spelling is the same address.
+        if let std::net::IpAddr::V4(v4) = addr {
+            prop_assert_eq!(
+                translator.owns_addr(std::net::IpAddr::V6(v4.to_ipv6_mapped())),
+                learnable
+            );
+        }
+        // The raw-byte entry point agrees with the parsed one.
+        match addr {
+            std::net::IpAddr::V4(v4) => prop_assert_eq!(translator.owns(&v4.octets()), learnable),
+            std::net::IpAddr::V6(v6) => prop_assert_eq!(translator.owns(&v6.octets()), learnable),
+        }
+    }
+}
+
+/// Any unicast/multicast/unspecified IPv4 or IPv6 address.
+fn any_ip() -> impl Strategy<Value = std::net::IpAddr> {
+    prop_oneof![
+        any::<[u8; 4]>().prop_map(std::net::IpAddr::from),
+        any::<[u8; 16]>().prop_map(std::net::IpAddr::from),
+    ]
 }

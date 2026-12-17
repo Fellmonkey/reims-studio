@@ -158,6 +158,9 @@ struct UnicastAddressTable {
     unsafe_code,
     reason = "IP Helper FFI declarations: called only from the guarded wrappers in this module"
 )]
+// SAFETY: plain declarations of IP Helper functions with their documented
+// Win32 signatures; the wrappers below pass out-pointers to valid stack slots
+// and free every returned table exactly once through `MibTable`.
 unsafe extern "system" {
     fn GetIfTable2(out: *mut *mut MibIfTable2) -> u32;
     fn GetIfEntry2(row: *mut MibIfRow2) -> u32;

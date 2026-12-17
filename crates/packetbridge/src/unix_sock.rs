@@ -203,6 +203,9 @@ mod imp {
         unsafe_code,
         reason = "Winsock FFI declarations: called only with validated handles and live buffers from the wrappers below"
     )]
+    // SAFETY: plain declarations of Winsock functions with their documented
+    // signatures; the wrappers below pass owned socket handles and buffers
+    // that outlive each call.
     unsafe extern "system" {
         fn WSAStartup(version_requested: u16, data: *mut u8) -> i32;
         fn socket(domain: i32, ty: i32, protocol: i32) -> usize;
@@ -234,6 +237,8 @@ mod imp {
         unsafe_code,
         reason = "Winsock FFI declarations: called only with validated handles and live buffers from the wrappers below"
     )]
+    // SAFETY: plain declaration of a kernel32 getter with its documented
+    // signature; it takes no arguments and returns the process id by value.
     unsafe extern "system" {
         fn GetCurrentProcessId() -> u32;
     }
