@@ -12,8 +12,16 @@ name: Nightly
 # stays informative instead of permanently red.
 #
 # Each leg uploads a report fragment; the `report` job merges them into
-# BUILD_REPORT.json/.md (scripts/make_build_report.py), shows it in the run
-# summary and keeps it as a workflow artifact for 30 days.
+# BUILD_REPORT.json/.md (`cargo run -p xtask -- build-report`), shows it in
+# the run summary and keeps it as a workflow artifact for 30 days.
+#
+# Alongside the ignored tests, nightly runs three slow quality jobs that do
+# not belong on a pull request: Miri over the pure core tests (undefined
+# behaviour), mutation testing of reims-core (test gaps coverage cannot see)
+# and an llvm-cov coverage report artifact. It also runs the real-`reims-ctl`
+# end-to-end contract against the latest published `engines-master` bundle,
+# unpacked from the release the launcher's catalog points at; that job skips
+# cleanly while no such release is published.
 
 on:
   schedule:
@@ -40,10 +48,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
 
       # gates: "false" skips the gate list itself, but this job still needs
       # cargo-nextest; install-tools keeps the pinned version in rust-gates
@@ -122,7 +126,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/make_build_report.py \
+          cargo run --quiet -p xtask --locked -- build-report \
             --kind nightly-fragment \
             --os "${{ runner.os }}" \
             --conclusion "${{ steps.tests.outcome }}" \
@@ -146,6 +150,242 @@ jobs:
             exit 1
           fi
 
+  # Real `reims-ctl` contract on the latest published engine bundle. The
+  # archived bundle is downloaded from the `engines-master` release (the tag
+  # and `<base>/engines-<channel>/index.json` layout the launcher catalog
+  # builds in `crates/app/src/catalog.rs`), its archive SHA256 is checked
+  # against the index before unpacking into a portable `engines/<id>` layout,
+  # and the ignored e2e test drives the real binary through the launcher's
+  # own argument builders. A missing release is a clean skip; a digest
+  # mismatch fails. No guest boots on the hosted runner (no KVM/WHPX).
+  ctl-e2e:
+    name: reims-ctl e2e (engines-master)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # gates: "false" skips the gate list, but cargo-nextest still comes
+      # from the pinned rust-gates action instead of being repeated here.
+      - uses: ./.github/actions/rust-gates
+        with:
+          gates: "false"
+          install-tools: "true"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Fetch and verify the engines-master bundle
+        id: bundle
+        shell: bash
+        env:
+          CHANNEL: master
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/reims-ctl-e2e"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          python - "$dest" <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          dest = Path(sys.argv[1])
+          channel = os.environ["CHANNEL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          index_url = f"https://github.com/{repo}/releases/download/engines-{channel}/index.json"
+
+
+          def announce(key, value):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write(f"{key}={value}\n")
+
+
+          def skip(message):
+              print(f"::warning::{message}; skipping the reims-ctl e2e")
+              announce("available", "false")
+              sys.exit(0)
+
+
+          try:
+              with urllib.request.urlopen(index_url, timeout=60) as response:
+                  index = json.load(response)
+          except urllib.error.HTTPError as error:
+              if error.code == 404:
+                  skip(f"release engines-{channel} is not published")
+              raise
+          except urllib.error.URLError as error:
+              skip(f"cannot reach {index_url}: {error.reason}")
+
+          matches = [
+              engine
+              for engine in index["engines"]
+              if engine["os"] == "windows" and engine.get("arch") in (None, "x86_64")
+          ]
+          if not matches:
+              skip(f"engines-{channel} publishes no windows x86_64 bundle")
+          engine = matches[0]
+          archive = dest / "engine.tar.zst"
+          with urllib.request.urlopen(engine["url"], timeout=600) as response:
+              with archive.open("wb") as target:
+                  while chunk := response.read(1024 * 1024):
+                      target.write(chunk)
+          digest = hashlib.sha256()
+          with archive.open("rb") as downloaded:
+              while chunk := downloaded.read(1024 * 1024):
+                  digest.update(chunk)
+          expected = engine["archive_sha256"].lower()
+          if digest.hexdigest() != expected:
+              print(f"::error::archive sha256 {digest.hexdigest()} != index {expected}")
+              sys.exit(1)
+          announce("available", "true")
+          announce("engine_id", engine["engine_id"])
+          announce("macos_range", engine.get("supported_macos_range", ""))
+          print(
+              f"engines-{channel}: {engine['engine_id']} "
+              f"(macOS {engine.get('supported_macos_range', '')})"
+          )
+          PY
+
+      - name: Note a skipped bundle
+        if: steps.bundle.outputs.available != 'true'
+        shell: bash
+        run: echo "engines-master bundle unavailable; the reims-ctl e2e was skipped" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Unpack the engine bundle
+        if: steps.bundle.outputs.available == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/reims-ctl-e2e"
+          engine="$dest/engines/${{ steps.bundle.outputs.engine_id }}"
+          mkdir -p "$engine"
+          cargo run --quiet -p reims-engine-mgr --locked --example unpack_cli -- \
+            "$dest/engine.tar.zst" "$engine"
+          test -f "$engine/bin/reims-ctl.exe"
+
+      - name: Run the reims-ctl end-to-end test
+        if: steps.bundle.outputs.available == 'true'
+        shell: bash
+        env:
+          REIMS_TEST_CTL: ${{ runner.temp }}/reims-ctl-e2e/engines/${{ steps.bundle.outputs.engine_id }}/bin/reims-ctl.exe
+        run: |
+          set -euo pipefail
+          cargo nextest run -p reims-studio --test e2e_reims_ctl \
+            --profile nightly --run-ignored all --locked
+
+  # Undefined behaviour in unsafe code: Miri interprets the pure core tests
+  # on nightly. Only reims-core's library unit tests run here - they are
+  # deterministic and touch no host service - so the job stays fast and
+  # hermetic; host-dependent crates would need isolation off and are left
+  # to the normal test legs.
+  miri:
+    name: Miri (UB in unsafe code)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          # Miri ships as a nightly component; rust-toolchain.toml pins
+          # stable, so the toolchain is chosen explicitly here.
+          toolchain: nightly
+          components: miri
+          cache: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: miri
+
+      - name: Run the core tests under Miri
+        shell: bash
+        env:
+          # Strict provenance catches integer-to-pointer casts; isolation
+          # stays on so any accidental environment or network access fails
+          # loudly instead of silently working.
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: |
+          set -euo pipefail
+          cargo +nightly miri setup
+          cargo +nightly miri test -p reims-core --lib --locked
+
+  # Mutation testing: cargo-mutants injects small changes into the source and
+  # fails when no test notices them - the gaps coverage cannot see. Scoped to
+  # the pure core crate: a whole-workspace run would take many hours. Each
+  # survivor is a missing assertion; fix it with a test rather than widening
+  # the exclusions.
+  mutants:
+    name: Mutation testing (reims-core)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/rust-gates
+        with:
+          gates: "false"
+
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          # The action pin fixes the tool version too (see the action README).
+          tool: cargo-mutants
+
+      - name: Run cargo-mutants on reims-core
+        working-directory: crates/core
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo mutants --timeout-multiplier 2 -j 2
+
+  # Line coverage as a report artifact (not a gate yet): the number is only
+  # meaningful once it is tracked over time. The `ci` nextest profile is the
+  # same one the pull-request legs use, so the coverage matches what CI runs.
+  coverage:
+    name: Coverage (llvm-cov)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/rust-gates
+        with:
+          gates: "false"
+          install-tools: "true"
+
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Measure coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo llvm-cov nextest --workspace --profile ci --locked \
+            --lcov --output-path lcov.info
+
+      - name: Upload the coverage report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          retention-days: 30
+          if-no-files-found: warn
+
   report:
     name: Nightly build report
     needs: ignored
@@ -157,9 +397,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/rust-gates
         with:
-          python-version: "3.12"
+          gates: "false"
 
       - name: Collect the leg fragments
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -173,7 +413,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/make_build_report.py \
+          cargo run --quiet -p xtask --locked -- build-report \
             --kind nightly-report \
             --fragments fragments \
             --output-json BUILD_REPORT.json \
