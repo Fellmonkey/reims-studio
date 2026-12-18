@@ -1,0 +1,1108 @@
+//! End-to-end contract against a real bundled `reims-ctl`.
+//!
+//! One ignored test drives the actual tool the launcher shells out to, using
+//! the launcher's own argv builders (`actions/ctl/argv.rs`, included by path
+//! so no command line is duplicated here):
+//!
+//! * every subcommand the launcher runs documents the flags it passes, and
+//!   optional flags it does not document are refused by the tool rather than
+//!   emitted;
+//! * a full `create -> show -> command -> set -> delete` cycle runs against a
+//!   tiny, never-booted SVGA VM in isolated temp directories;
+//! * the launcher's headless `vm create` entry point (the same `create_vm`
+//!   the setup wizard uses) creates and registers a VM with no installer,
+//!   accepts the advertised macOS range and refuses versions below it before
+//!   creating anything;
+//! * the bundled QEMU advertises the SVGA and stream-netdev building blocks,
+//!   and the bundled `qemu-img` round-trips a small qcow2 image.
+//!
+//! No guest is booted, no installer is downloaded and no network is touched:
+//! the staged catalog points at an `example.invalid` URL so any fetch would
+//! fail loudly.
+//!
+//! The test skips itself when no `reims-ctl` bundle is installed, looking at
+//! `REIMS_TEST_CTL`, then `REIMS_PORTABLE_DIR/engines`, then the checkout's
+//! `engines/*/bin`.
+
+// Fixture setup failures are test failures; expect names the broken step.
+#![allow(clippy::expect_used, reason = "end-to-end fixture setup fails loudly")]
+
+#[path = "../src/actions/ctl/argv.rs"]
+#[allow(
+    dead_code,
+    reason = "the test drives the shared builders a single bundle's help reaches"
+)]
+mod argv;
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use reims_core::contracts::{
+    Channel, EngineIndex, EngineRelease, HostOs, INDEX_SCHEMA_VERSION, SETTINGS_SCHEMA_VERSION,
+    Settings, Validate,
+};
+
+// ---------------------------------------------------------------------
+// Bundle discovery
+// ---------------------------------------------------------------------
+
+/// The real tool and the bundle pieces this test drives.
+struct Bundle {
+    engine_id: String,
+    engine_dir: PathBuf,
+    ctl: PathBuf,
+    qemu: PathBuf,
+    qemu_img: PathBuf,
+    util: Option<PathBuf>,
+    firmware: PathBuf,
+    share_qemu: PathBuf,
+    supported_macos_range: String,
+}
+
+fn exe_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn ctl_candidates() -> Vec<PathBuf> {
+    if let Some(explicit) = std::env::var_os("REIMS_TEST_CTL") {
+        let path = PathBuf::from(explicit);
+        assert!(
+            path.is_file(),
+            "REIMS_TEST_CTL points to {}, which is not a file",
+            path.display()
+        );
+        return vec![path];
+    }
+    let mut roots = Vec::new();
+    if let Some(portable) = std::env::var_os("REIMS_PORTABLE_DIR") {
+        roots.push(PathBuf::from(portable));
+    }
+    roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let mut found = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root.join("engines")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("bin").join(exe_name("reims-ctl"));
+            if candidate.is_file() {
+                found.push(candidate);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn advertised_macos_range(engine_dir: &Path) -> String {
+    let raw =
+        std::fs::read(engine_dir.join("manifest.json")).expect("read the bundle manifest.json");
+    let value: serde_json::Value =
+        serde_json::from_slice(&raw).expect("parse the bundle manifest.json");
+    value
+        .get("supported_macos_range")
+        .and_then(serde_json::Value::as_str)
+        .filter(|range| !range.trim().is_empty())
+        .unwrap_or("26.4+")
+        .to_owned()
+}
+
+fn discover_bundle() -> Option<Bundle> {
+    let Some(ctl) = ctl_candidates().pop() else {
+        eprintln!(
+            "e2e_reims_ctl: skipped: no reims-ctl found \
+             (set REIMS_TEST_CTL or install an engine bundle under engines/)"
+        );
+        return None;
+    };
+    let bin = ctl
+        .parent()
+        .expect("reims-ctl has a bin directory")
+        .to_path_buf();
+    let engine_dir = bin
+        .parent()
+        .expect("bin has an engine directory")
+        .to_path_buf();
+    let engine_id = engine_dir
+        .file_name()
+        .expect("engine directory has a name")
+        .to_string_lossy()
+        .into_owned();
+    let qemu = bin.join(exe_name("qemu-system-x86_64"));
+    let qemu_img = bin.join(exe_name("qemu-img"));
+    let firmware = engine_dir.join("firmware");
+    if !qemu.is_file() || !qemu_img.is_file() || !firmware.is_dir() {
+        eprintln!(
+            "e2e_reims_ctl: skipped: {} is not inside an engine bundle \
+             (no qemu-system-x86_64, qemu-img or firmware beside it)",
+            ctl.display()
+        );
+        return None;
+    }
+    let util = [bin.join(exe_name("reims-util"))]
+        .into_iter()
+        .find(|path| path.is_file());
+    let share_qemu = engine_dir.join("share").join("qemu");
+    let supported_macos_range = advertised_macos_range(&engine_dir);
+    Some(Bundle {
+        engine_id,
+        engine_dir,
+        ctl,
+        qemu,
+        qemu_img,
+        util,
+        firmware,
+        share_qemu,
+        supported_macos_range,
+    })
+}
+
+// ---------------------------------------------------------------------
+// Process helpers
+// ---------------------------------------------------------------------
+
+fn combined(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// One `reims-ctl` invocation with an isolated home/registry environment.
+struct Ctl<'a> {
+    ctl: &'a Path,
+    env: Vec<(String, OsString)>,
+}
+
+impl Ctl<'_> {
+    fn output<I, S>(&self, args: I) -> Output
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = Command::new(self.ctl);
+        command.envs(self.env.iter().map(|(key, value)| (key, value)));
+        command.args(args);
+        command.output().expect("spawn reims-ctl")
+    }
+
+    fn ok<I, S>(&self, args: I) -> String
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let output = self.output(args);
+        assert!(
+            output.status.success(),
+            "reims-ctl failed: {}",
+            combined(&output)
+        );
+        combined(&output)
+    }
+}
+
+fn ctl_env(base: &Path, bundle: &Bundle) -> Vec<(String, OsString)> {
+    for name in ["home", "data", "config", "cache", "localappdata", "appdata"] {
+        std::fs::create_dir_all(base.join(name)).expect("create an isolated ctl directory");
+    }
+    let mut env: Vec<(String, OsString)> = [
+        ("NO_COLOR", OsString::from("1")),
+        ("HOME", base.join("home").into_os_string()),
+        ("USERPROFILE", base.join("home").into_os_string()),
+        ("XDG_DATA_HOME", base.join("data").into_os_string()),
+        ("XDG_CONFIG_HOME", base.join("config").into_os_string()),
+        ("XDG_CACHE_HOME", base.join("cache").into_os_string()),
+        ("LOCALAPPDATA", base.join("localappdata").into_os_string()),
+        ("APPDATA", base.join("appdata").into_os_string()),
+        ("REIMS_CTL_QEMU", bundle.qemu.clone().into_os_string()),
+        ("REIMS_CTL__QEMU", bundle.qemu.clone().into_os_string()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (String::from(key), value))
+    .collect();
+    if let Some(util) = &bundle.util {
+        env.push((
+            String::from("REIMS_CTL_UTIL"),
+            util.clone().into_os_string(),
+        ));
+    }
+    env
+}
+
+// ---------------------------------------------------------------------
+// Help contract
+// ---------------------------------------------------------------------
+
+struct Help {
+    root: String,
+    create: String,
+    set: String,
+    usb: String,
+    delete: String,
+    stop: String,
+    start: String,
+    show: String,
+    command: String,
+}
+
+fn help_text(ctl: &Ctl<'_>, command: &str) -> String {
+    let output = ctl.output([command, "--help"]);
+    assert!(
+        output.status.success(),
+        "reims-ctl {command} --help failed: {}",
+        combined(&output)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn probe_help(ctl: &Ctl<'_>) -> Help {
+    let root = ctl.ok(["--help"]);
+    let heading = |command: &str| -> String {
+        let text = help_text(ctl, command);
+        assert!(
+            text.contains("<NAME>") || text.contains("[NAME]"),
+            "reims-ctl {command} --help no longer takes a positional NAME:\n{text}"
+        );
+        text
+    };
+    let create = heading("create");
+    let set = heading("set");
+    let usb = heading("usb");
+    let delete = heading("delete");
+    let stop = heading("stop");
+    let start = heading("start");
+    let show = heading("show");
+    let command = heading("command");
+    Help {
+        root,
+        create,
+        set,
+        usb,
+        delete,
+        stop,
+        start,
+        show,
+        command,
+    }
+}
+
+fn assert_flags(help: &str, flags: &[&str], context: &str) {
+    for flag in flags {
+        assert!(
+            help.contains(flag),
+            "{context} does not document `{flag}`, which the launcher passes:\n{help}"
+        );
+    }
+}
+
+fn assert_root_lists(help: &Help) {
+    for command in [
+        "create", "delete", "set", "usb", "start", "stop", "show", "command", "list",
+    ] {
+        let listed = help
+            .root
+            .lines()
+            .any(|line| line.trim_start().starts_with(&format!("{command} ")));
+        assert!(
+            listed,
+            "reims-ctl --help does not list `{command}`:\n{}",
+            help.root
+        );
+    }
+}
+
+fn assert_required_help_flags(help: &Help) {
+    // Always passed by `plan_registration` / `set` / `delete` / `stop`.
+    assert_flags(
+        &help.create,
+        &[
+            "--dir",
+            "--disk",
+            "--disk-mode",
+            "--opencore",
+            "--cpus",
+            "--memory",
+            "--resolution",
+            "--audio",
+            "--network",
+            "--mac",
+        ],
+        "reims-ctl create --help",
+    );
+    // The installer/version surface the launcher advertises (macOS range).
+    assert_flags(
+        &help.create,
+        &["--macos", "--offline", "--ipsw", "--installer"],
+        "reims-ctl create --help",
+    );
+    assert_flags(
+        &help.set,
+        &["--extra-args", "--resolution", "--network"],
+        "reims-ctl set --help",
+    );
+    assert_flags(
+        &help.delete,
+        &["-y", "--yes", "--keep-files"],
+        "reims-ctl delete --help",
+    );
+    assert_flags(&help.stop, &["--force"], "reims-ctl stop --help");
+    // `start`, `show` and `command` pass only the positional name, already
+    // checked by `probe_help`; make sure their help is a real usage text.
+    assert!(
+        help.start.contains("Usage:"),
+        "start --help:\n{}",
+        help.start
+    );
+    assert!(help.show.contains("Usage:"), "show --help:\n{}", help.show);
+    assert!(
+        help.command.contains("Usage:"),
+        "command --help:\n{}",
+        help.command
+    );
+}
+
+/// The help-gated optional flags: the production planner probes `--help`
+/// before emitting one of these and refuses the feature when the flag is
+/// absent. Prove the gate is real: when the flag is missing, the tool itself
+/// rejects it as an unknown argument.
+fn assert_unsupported_flags_are_refused(ctl: &Ctl<'_>, help: &Help) {
+    let reject = |args: &[&str], flag: &str, context: &str| {
+        let output = ctl.output(args);
+        let text = combined(&output);
+        assert!(
+            !output.status.success(),
+            "reims-ctl accepted `{flag}` although {context} omits it: {text}"
+        );
+        assert!(
+            text.contains("unexpected argument") && text.contains(flag),
+            "reims-ctl did not reject `{flag}` as unknown (help changed without a launcher gate?): {text}"
+        );
+    };
+    let probe = "e2e-unknown-flag";
+    for flag in [
+        "--graphics",
+        "--displays",
+        "--forward",
+        "--gpu",
+        "--disk-cache",
+    ] {
+        if !help.create.contains(flag) {
+            reject(
+                &["create", probe, flag, "1"],
+                flag,
+                "reims-ctl create --help",
+            );
+        }
+    }
+    for flag in ["--disk-controller", "--disk-cache"] {
+        if !help.set.contains(flag) {
+            reject(&["set", probe, flag, "1"], flag, "reims-ctl set --help");
+        }
+    }
+    if !help.usb.contains("--add") {
+        reject(
+            &["usb", probe, "--add", "1:2"],
+            "--add",
+            "reims-ctl usb --help",
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
+// Bundled QEMU and qemu-img
+// ---------------------------------------------------------------------
+
+fn plain_output<I, S>(exe: &Path, args: I) -> Output
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    Command::new(exe)
+        .args(args)
+        .output()
+        .expect("spawn a bundled tool")
+}
+
+fn assert_qemu_capabilities(bundle: &Bundle) {
+    let devices = plain_output(&bundle.qemu, argv::qemu_help_args("-device"));
+    assert!(
+        devices.status.success(),
+        "qemu-system-x86_64 -device help failed: {}",
+        combined(&devices)
+    );
+    let devices = String::from_utf8_lossy(&devices.stdout);
+    for device in ["vmware-svga", "virtio-net-pci"] {
+        let listed = devices.lines().any(|line| {
+            line.trim_start()
+                .starts_with(&format!("name \"{device}\","))
+        });
+        assert!(
+            listed,
+            "bundled QEMU does not advertise `{device}`:\n{devices}"
+        );
+    }
+    let netdevs = plain_output(&bundle.qemu, argv::qemu_help_args("-netdev"));
+    assert!(
+        netdevs.status.success(),
+        "qemu-system-x86_64 -netdev help failed: {}",
+        combined(&netdevs)
+    );
+    let netdevs = String::from_utf8_lossy(&netdevs.stdout);
+    for netdev in ["stream", "user"] {
+        let listed = netdevs.lines().any(|line| line.trim() == netdev);
+        assert!(
+            listed,
+            "bundled QEMU does not advertise the `{netdev}` netdev:\n{netdevs}"
+        );
+    }
+}
+
+fn qemu_img_round_trip(bundle: &Bundle, dir: &Path) {
+    std::fs::create_dir_all(dir).expect("create the qemu-img scratch directory");
+    let disk = dir.join("tiny.qcow2");
+    make_blank_qcow2(&bundle.qemu_img, &disk);
+    assert!(disk.is_file(), "qemu-img create wrote no image");
+    let info = plain_output(
+        &bundle.qemu_img,
+        [
+            OsStr::new("info"),
+            OsStr::new("--output=json"),
+            disk.as_os_str(),
+        ],
+    );
+    assert!(
+        info.status.success(),
+        "qemu-img info failed: {}",
+        combined(&info)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&info.stdout).expect("qemu-img info --output=json is JSON");
+    assert_eq!(parsed["format"], "qcow2", "unexpected qemu-img format");
+    assert_eq!(
+        parsed["virtual-size"],
+        64 * 1024 * 1024,
+        "unexpected qemu-img virtual size"
+    );
+    let check = plain_output(&bundle.qemu_img, [OsStr::new("check"), disk.as_os_str()]);
+    assert!(
+        check.status.success(),
+        "qemu-img check failed: {}",
+        combined(&check)
+    );
+}
+
+// ---------------------------------------------------------------------
+// Standalone reims-ctl lifecycle
+// ---------------------------------------------------------------------
+
+fn dummy(bytes: usize) -> Vec<u8> {
+    vec![0u8; bytes]
+}
+
+/// A small but structurally valid qcow2 (a blank system or placeholder
+/// OpenCore image), made by the bundled `qemu-img` itself.
+fn make_blank_qcow2(qemu_img: &Path, path: &Path) {
+    let output = plain_output(
+        qemu_img,
+        [OsStr::new("create"), OsStr::new("-f"), OsStr::new("qcow2")]
+            .into_iter()
+            .chain([path.as_os_str(), OsStr::new("64M")]),
+    );
+    assert!(
+        output.status.success(),
+        "qemu-img create failed for {}: {}",
+        path.display(),
+        combined(&output)
+    );
+}
+
+/// Seeds a launcher-shaped VM directory: the OpenCore image and firmware
+/// beside it, plus a tiny disk the bundled `qemu-img` creates.
+fn seed_vm_dir(bundle: &Bundle, vm_dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(vm_dir).expect("create the VM directory");
+    let opencore = vm_dir.join("OpenCore.qcow2");
+    make_blank_qcow2(&bundle.qemu_img, &opencore);
+    std::fs::copy(
+        bundle.firmware.join("OVMF_CODE.fd"),
+        vm_dir.join("OVMF_CODE.fd"),
+    )
+    .expect("copy OVMF_CODE.fd beside OpenCore");
+    std::fs::write(vm_dir.join("OVMF_VARS.fd"), dummy(4096)).expect("write OVMF_VARS.fd");
+    let disk = vm_dir.join("disk.qcow2");
+    make_blank_qcow2(&bundle.qemu_img, &disk);
+    disk
+}
+
+/// Asserts `show` has a line starting with `field` that contains `needle`.
+fn assert_field(text: &str, field: &str, needle: &str) {
+    let found = text
+        .lines()
+        .any(|line| line.trim_start().starts_with(field) && line.contains(needle));
+    assert!(
+        found,
+        "expected a `{field}` line containing `{needle}`:\n{text}"
+    );
+}
+
+/// Every flag in a built `create` argv must be documented by `create --help`:
+/// an emitted flag the tool does not know is a hard failure, never a guess.
+fn assert_emitted_flags_documented(argv: &[OsString], help: &str) {
+    for arg in argv {
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        if text.starts_with("--") {
+            assert!(
+                help.contains(text),
+                "create argv emits `{text}` that create --help does not document:\n{help}"
+            );
+        }
+    }
+}
+
+fn run_svga_lifecycle(bundle: &Bundle, ctl: &Ctl<'_>, help: &Help, base: &Path) {
+    let name = "e2e-ctl";
+    let vm_dir = base.join("vms").join(name);
+    let disk = seed_vm_dir(bundle, &vm_dir);
+    let opencore = vm_dir.join("OpenCore.qcow2");
+    // `reims-ctl create --dir` creates its own new/empty directory.
+    let ctl_dir = base.join("ctl-vms").join(name);
+    let graphics = help.create.contains("--graphics").then_some("vmware-svga");
+    let spec = argv::CreateSpec {
+        name,
+        ctl_dir: &ctl_dir,
+        disk_path: disk.as_os_str(),
+        opencore_path: &opencore,
+        vcpus: 2,
+        ram_mib: 2048,
+        resolution: "1280x800",
+        audio: false,
+        network: false,
+        mac: "52:54:00:12:34:56",
+        graphics,
+        displays: 1,
+        forwards: &[],
+        gpu_select: None,
+        disk_cache: None,
+        installer_path: None,
+    };
+    let argv = argv::create_args(&spec);
+    assert_emitted_flags_documented(&argv, &help.create);
+    let created = ctl.ok(argv);
+    assert!(
+        created.contains(&format!("created {name}")),
+        "unexpected create output:\n{created}"
+    );
+    assert!(ctl_dir.join("vm.toml").is_file(), "create wrote no vm.toml");
+
+    let show = ctl.ok(argv::show_args(name));
+    assert_field(&show, "state", "stopped");
+    assert_field(&show, "cpus", "2");
+    assert_field(&show, "memory", "2G");
+    assert_field(&show, "disk", "qcow2");
+    assert_field(&show, "audio", "off");
+    assert_field(&show, "network", "off");
+    if graphics.is_some() {
+        assert_field(&show, "graphics", "VMware SVGA");
+    } else {
+        assert_field(&show, "graphics", "reims-vgpu");
+    }
+
+    let command = ctl.ok(argv::command_args(name));
+    assert!(
+        command.trim_start().starts_with("#!/bin/sh"),
+        "command is not a shell script:\n{command}"
+    );
+    assert!(
+        command.contains("qemu-system-x86_64"),
+        "command:\n{command}"
+    );
+    assert!(command.contains("disk.qcow2"), "command:\n{command}");
+    assert!(command.contains("-display"), "command:\n{command}");
+    if graphics.is_some() {
+        assert!(command.contains("vmware-svga"), "command:\n{command}");
+    } else {
+        assert!(
+            command.contains("reims-graphics-pci"),
+            "command:\n{command}"
+        );
+    }
+
+    // The launcher always applies its `-L <bundle>/share/qemu` tail with
+    // `set --extra-args`; exercise the quoted spelling and read it back.
+    let bios = bundle.share_qemu.to_string_lossy().replace('\\', "/");
+    let extra = format!("-L \"{bios}\"");
+    let saved = ctl.ok(argv::set_extra_args(name, &extra));
+    assert!(saved.contains("saved"), "unexpected set output:\n{saved}");
+    let show = ctl.ok(argv::show_args(name));
+    assert_field(&show, "extra args", "-L");
+    assert_field(&show, "extra args", "share/qemu");
+
+    let saved = ctl.ok(argv::set_resolution_args(name, "1440x900"));
+    assert!(saved.contains("saved"), "unexpected set output:\n{saved}");
+    let saved = ctl.ok(argv::set_network_args(name, false));
+    assert!(saved.contains("saved"), "unexpected set output:\n{saved}");
+    if help.set.contains("--disk-controller") {
+        let saved = ctl.ok(argv::disk_controller_set_args(name, "ahci"));
+        assert!(saved.contains("saved"), "unexpected set output:\n{saved}");
+    }
+    if help.set.contains("--disk-cache") {
+        let saved = ctl.ok(argv::disk_cache_set_args(name, "writeback"));
+        assert!(saved.contains("saved"), "unexpected set output:\n{saved}");
+    }
+
+    let deleted = ctl.ok(argv::delete_args(name, false));
+    assert!(
+        deleted.contains("deleted"),
+        "unexpected delete output:\n{deleted}"
+    );
+    assert!(
+        !ctl_dir.exists(),
+        "delete left the ctl directory behind: {}",
+        ctl_dir.display()
+    );
+    let missing = ctl.output(argv::show_args(name));
+    assert!(
+        !missing.status.success(),
+        "show still found a deleted VM: {}",
+        combined(&missing)
+    );
+    assert!(
+        combined(&missing).contains("no VM named"),
+        "unexpected show error after delete: {}",
+        combined(&missing)
+    );
+}
+
+/// A second, tiny registration with the accelerated device and two displays
+/// so the `--displays` argv shape is exercised when the tool documents it.
+fn run_multi_display_lifecycle(bundle: &Bundle, ctl: &Ctl<'_>, help: &Help, base: &Path) {
+    if !(help.create.contains("--displays") && help.create.contains("--graphics")) {
+        return;
+    }
+    let name = "e2e-displays";
+    let vm_dir = base.join("vms").join(name);
+    let disk = seed_vm_dir(bundle, &vm_dir);
+    let opencore = vm_dir.join("OpenCore.qcow2");
+    let ctl_dir = base.join("ctl-vms").join(name);
+    let spec = argv::CreateSpec {
+        name,
+        ctl_dir: &ctl_dir,
+        disk_path: disk.as_os_str(),
+        opencore_path: &opencore,
+        vcpus: 2,
+        ram_mib: 2048,
+        resolution: "1280x800",
+        audio: false,
+        network: false,
+        mac: "52:54:00:12:34:57",
+        graphics: Some("reims-vgpu"),
+        displays: 2,
+        forwards: &[],
+        gpu_select: None,
+        disk_cache: None,
+        installer_path: None,
+    };
+    let argv = argv::create_args(&spec);
+    assert_emitted_flags_documented(&argv, &help.create);
+    let created = ctl.ok(argv);
+    assert!(
+        created.contains(&format!("created {name}")),
+        "unexpected create output:\n{created}"
+    );
+    let show = ctl.ok(argv::show_args(name));
+    assert_field(&show, "state", "stopped");
+    assert_field(&show, "displays", "2");
+    let command = ctl.ok(argv::command_args(name));
+    assert!(
+        command.contains("displays=2"),
+        "two-display command did not register displays=2:\n{command}"
+    );
+    let deleted = ctl.ok(argv::delete_args(name, false));
+    assert!(
+        deleted.contains("deleted"),
+        "unexpected delete output:\n{deleted}"
+    );
+    assert!(!ctl_dir.exists(), "delete left {}", ctl_dir.display());
+}
+
+// ---------------------------------------------------------------------
+// Launcher `--cli vm create` (the setup wizard's creation entry point)
+// ---------------------------------------------------------------------
+
+/// Hard-links `src` to `dst` when both share a volume, else copies.
+fn link_or_copy(src: &Path, dst: &Path) {
+    if dst.exists() {
+        return;
+    }
+    if std::fs::hard_link(src, dst).is_err() {
+        std::fs::copy(src, dst).expect("copy a bundle file into the staged root");
+    }
+}
+
+fn mirror_files(src: &Path, dst: &Path, skip: Option<&str>) {
+    if !src.is_dir() {
+        return;
+    }
+    std::fs::create_dir_all(dst).expect("create a staged mirror directory");
+    for entry in std::fs::read_dir(src)
+        .expect("read a bundle directory")
+        .flatten()
+    {
+        let name = entry.file_name();
+        if skip.is_some_and(|skip| name.to_string_lossy() == skip) {
+            continue;
+        }
+        let path = entry.path();
+        let target = dst.join(&name);
+        if path.is_dir() {
+            mirror_files(&path, &target, skip);
+        } else if path.is_file() {
+            link_or_copy(&path, &target);
+        }
+    }
+}
+
+/// Stages the bundle pieces the headless create path needs in a temp
+/// portable root: the real tools (minus `reims-util`, so provisioning takes
+/// the plain firmware-copy branch with no util cache or network), the
+/// firmware plus synthetic OpenCore/VARS placeholders, a catalog index with
+/// the bundle's advertised macOS range, and settings pinned to `master`.
+fn stage_portable_root(bundle: &Bundle, root: &Path, channel: Channel) -> String {
+    let engine_id = bundle.engine_id.clone();
+    let engine = root.join("engines").join(&engine_id);
+    mirror_files(
+        &bundle.engine_dir.join("bin"),
+        &engine.join("bin"),
+        Some(&exe_name("reims-util")),
+    );
+    let firmware = engine.join("firmware");
+    std::fs::create_dir_all(&firmware).expect("create staged firmware directory");
+    for entry in std::fs::read_dir(&bundle.firmware)
+        .expect("read the bundle firmware directory")
+        .flatten()
+    {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_file() && name != "OpenCore.qcow2" && name != "OVMF_VARS.fd" {
+            link_or_copy(&path, &firmware.join(name));
+        }
+    }
+    make_blank_qcow2(&bundle.qemu_img, &firmware.join("OpenCore.qcow2"));
+    std::fs::write(firmware.join("OVMF_VARS.fd"), dummy(4096))
+        .expect("write a synthetic OVMF_VARS.fd");
+    if bundle.share_qemu.is_dir() {
+        mirror_files(&bundle.share_qemu, &engine.join("share").join("qemu"), None);
+    }
+
+    let os = HostOs::current();
+    let mut manifest = reims_testkit::manifest_for(os, channel, &engine_id);
+    manifest.supported_macos_range = bundle.supported_macos_range.clone();
+    manifest
+        .validate()
+        .expect("the staged manifest is a valid contract");
+    std::fs::write(
+        engine.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).expect("serialize the staged manifest"),
+    )
+    .expect("write the staged manifest");
+
+    let release = EngineRelease {
+        engine_id: engine_id.clone(),
+        os,
+        arch: None,
+        channel,
+        abi_version: 1,
+        archive_sha256: reims_testkit::sha256(b"reims-e2e-staged-bundle"),
+        archive_size: 1,
+        url: String::from("https://example.invalid/reims-e2e-bundle.tar.zst"),
+        supported_macos_range: bundle.supported_macos_range.clone(),
+        changelog: None,
+        built_at: None,
+        source_revision: None,
+        qemu_revision: None,
+        min_launcher_version: None,
+    };
+    let index = EngineIndex {
+        schema_version: INDEX_SCHEMA_VERSION,
+        engines: vec![release],
+    };
+    index
+        .validate()
+        .expect("the staged index is a valid contract");
+    let index_json = serde_json::to_string_pretty(&index).expect("serialize the staged index");
+    for name in [
+        "index-master.json",
+        "index.json",
+        "index-master-aarch64.json",
+    ] {
+        std::fs::write(root.join(name), &index_json).expect("write the staged index cache");
+    }
+
+    let settings = Settings {
+        schema_version: SETTINGS_SCHEMA_VERSION,
+        channel,
+        bridge_port: 8080,
+        qmp_port: 4444,
+        gpu_select: String::new(),
+    };
+    settings
+        .validate()
+        .expect("the staged settings are a valid contract");
+    std::fs::write(
+        root.join("settings.toml"),
+        toml::to_string(&settings).expect("serialize the staged settings"),
+    )
+    .expect("write the staged settings");
+    engine_id
+}
+
+fn studio(root: &Path, args: &[&str]) -> Output {
+    for name in ["home", "data", "config", "cache", "localappdata", "appdata"] {
+        std::fs::create_dir_all(root.join(name)).expect("create an isolated launcher directory");
+    }
+    Command::new(env!("CARGO_BIN_EXE_reims-studio"))
+        .args(args)
+        .env("REIMS_PORTABLE_DIR", root)
+        .env("NO_COLOR", "1")
+        .env("HOME", root.join("home"))
+        .env("USERPROFILE", root.join("home"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("LOCALAPPDATA", root.join("localappdata"))
+        .env("APPDATA", root.join("appdata"))
+        .output()
+        .expect("spawn reims-studio --cli")
+}
+
+/// The ctl environment that sees the VMs the launcher registered inside
+/// `root`: `register` runs `reims-ctl` with `set_portable_env` +
+/// `prepare_ctl_command` (`HOME` and `XDG_DATA_HOME` under the portable root).
+fn registered_ctl<'a>(bundle: &'a Bundle, root: &'a Path) -> Ctl<'a> {
+    let mut env: Vec<(String, OsString)> = [
+        ("NO_COLOR", OsString::from("1")),
+        ("HOME", root.as_os_str().to_owned()),
+        ("USERPROFILE", root.as_os_str().to_owned()),
+        ("XDG_DATA_HOME", root.join("reims-ctl").into_os_string()),
+        ("XDG_CONFIG_HOME", root.join("config").into_os_string()),
+        ("XDG_CACHE_HOME", root.join("cache").into_os_string()),
+        ("LOCALAPPDATA", root.join("localappdata").into_os_string()),
+        ("APPDATA", root.join("appdata").into_os_string()),
+        ("REIMS_CTL_QEMU", bundle.qemu.clone().into_os_string()),
+        ("REIMS_CTL__QEMU", bundle.qemu.clone().into_os_string()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (String::from(key), value))
+    .collect();
+    if let Some(util) = &bundle.util {
+        env.push((
+            String::from("REIMS_CTL_UTIL"),
+            util.clone().into_os_string(),
+        ));
+    }
+    Ctl {
+        ctl: &bundle.ctl,
+        env,
+    }
+}
+
+/// The minimum of an advertised `X.Y+` macOS range, or `None` when the
+/// bundle advertises an exact version instead.
+fn range_minimum(range: &str) -> Option<String> {
+    let minimum = range.trim().strip_suffix('+')?;
+    let (major, minor) = minimum.split_once('.')?;
+    let major: u32 = major.parse().ok()?;
+    let minor: u32 = minor.parse().ok()?;
+    Some(format!("{major}.{minor}"))
+}
+
+fn version_below(minimum: &str) -> String {
+    let (major, minor) = minimum.split_once('.').expect("X.Y minimum");
+    let major: u32 = major.parse().expect("numeric major");
+    let minor: u32 = minor.parse().expect("numeric minor");
+    if minor > 0 {
+        format!("{major}.{}", minor - 1)
+    } else {
+        format!("{}.0", major - 1)
+    }
+}
+
+fn run_launcher_cli_create(bundle: &Bundle, help: &Help, root: &Path) {
+    let engine_id = stage_portable_root(bundle, root, Channel::Master);
+    let Some(minimum) = range_minimum(&bundle.supported_macos_range) else {
+        eprintln!(
+            "e2e_reims_ctl: bundle advertises an exact macOS range `{}`; \
+             skipping the version-window checks",
+            bundle.supported_macos_range
+        );
+        return;
+    };
+    assert!(
+        help.create.contains("--macos")
+            && help.create.contains("--offline")
+            && help.create.contains("--ipsw"),
+        "create --help contradicts the advertised macOS range `{}` by not documenting the version/install paths",
+        bundle.supported_macos_range
+    );
+
+    // The same entry point the wizard shares (`create_vm`): explicit SVGA
+    // graphics, no installer, the advertised range's minimum version.
+    let name = "e2e-cli";
+    let args = [
+        "--cli",
+        "vm",
+        "create",
+        name,
+        "--cpus",
+        "2",
+        "--memory",
+        "2G",
+        "--disk-size",
+        "32G",
+        "--resolution",
+        "1280x800",
+        "--graphics",
+        "svga-safe",
+        "--no-audio",
+        "--macos-version",
+        &minimum,
+        "--skip-installer",
+    ];
+    let created = studio(root, &args);
+    let text = combined(&created);
+    assert!(
+        created.status.success(),
+        "reims-studio --cli vm create failed: {text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "VM {name} created, registered and no installer attached."
+        )),
+        "unexpected create output:\n{text}"
+    );
+    let vm_dir = root.join("vms").join(name);
+    assert!(vm_dir.join("vm.toml").is_file(), "no vm.toml was written");
+    assert!(vm_dir.join("disk.qcow2").is_file(), "no disk was created");
+    assert!(
+        vm_dir.join("OpenCore.qcow2").is_file(),
+        "the bundle firmware was not copied into the VM directory"
+    );
+    let ctl_dir = root.join("reims-ctl").join("vms").join(name);
+    assert!(ctl_dir.is_dir(), "the VM was not registered with reims-ctl");
+    assert!(
+        !root.join("installers").exists(),
+        "--skip-installer must not create an installer directory"
+    );
+
+    // Read the registration back with the launcher's own ctl environment.
+    let ctl = registered_ctl(bundle, root);
+    let show = ctl.ok(argv::show_args(name));
+    assert_field(&show, "state", "stopped");
+    assert_field(&show, "graphics", "VMware SVGA");
+    assert_field(&show, "installer", "none");
+    if bundle.share_qemu.is_dir() {
+        // `register` passed `-L "<root>/engines/<id>/share/qemu"` through
+        // `set --extra-args`; the root path contains spaces on purpose so a
+        // lost quote would truncate the path here.
+        assert_field(&show, "extra args", "-L");
+        assert_field(&show, "extra args", "share/qemu");
+        let root_text = root.to_string_lossy().replace('\\', "/");
+        assert!(
+            show.replace('\\', "/").contains(&root_text),
+            "the `-L` share path lost the space-containing portable root:\n{show}"
+        );
+    }
+    let command = ctl.ok(argv::command_args(name));
+    assert!(
+        command.contains("vmware-svga"),
+        "the launcher did not register Safe Mode's vmware-svga device:\n{command}"
+    );
+    assert!(
+        command.contains("qemu-system-x86_64"),
+        "the registered command does not use the bundled QEMU:\n{command}"
+    );
+    // Impossible macOS versions are refused as usage errors before any VM
+    // directory (launcher or ctl) exists.
+    for version in [String::from("10.15"), version_below(&minimum)] {
+        let bad = "e2e-bad-version";
+        let args = [
+            "--cli",
+            "vm",
+            "create",
+            bad,
+            "--cpus",
+            "2",
+            "--memory",
+            "2G",
+            "--disk-size",
+            "32G",
+            "--no-audio",
+            "--macos-version",
+            &version,
+            "--skip-installer",
+        ];
+        let output = studio(root, &args);
+        let text = combined(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "macOS {version} should be a usage refusal (exit 2): {text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "macOS {version} is not supported by engine {engine_id}"
+            )),
+            "unexpected refusal for macOS {version}:\n{text}"
+        );
+        assert!(
+            !root.join("vms").join(bad).exists(),
+            "refused macOS {version} still created a launcher VM directory"
+        );
+        assert!(
+            !root.join("reims-ctl").join("vms").join(bad).exists(),
+            "refused macOS {version} still created a ctl directory"
+        );
+    }
+}
+
+// The single ignored end-to-end test.
+#[test]
+#[ignore = "needs a real reims-ctl engine bundle (REIMS_TEST_CTL or engines/<id>/bin)"]
+fn launcher_reims_ctl_end_to_end() {
+    let Some(bundle) = discover_bundle() else {
+        return;
+    };
+    let scratch = reims_testkit::temp_root();
+
+    let solo_base = scratch.join("solo");
+    let solo = Ctl {
+        ctl: &bundle.ctl,
+        env: ctl_env(&solo_base, &bundle),
+    };
+    let help = probe_help(&solo);
+    assert_root_lists(&help);
+    assert_required_help_flags(&help);
+    assert_unsupported_flags_are_refused(&solo, &help);
+
+    assert_qemu_capabilities(&bundle);
+    qemu_img_round_trip(&bundle, &scratch.join("qemu-img"));
+
+    run_svga_lifecycle(&bundle, &solo, &help, &solo_base);
+    run_multi_display_lifecycle(&bundle, &solo, &help, &solo_base);
+
+    // A space in the portable root is deliberate: `-L` quotes the path.
+    run_launcher_cli_create(&bundle, &help, &scratch.join("reims studio e2e"));
+
+    eprintln!(
+        "e2e_reims_ctl: engine {} (macOS {}): help contract, QEMU capabilities, \
+         qemu-img round-trip, reims-ctl lifecycle and launcher create passed",
+        bundle.engine_id, bundle.supported_macos_range
+    );
+}

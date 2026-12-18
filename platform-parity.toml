@@ -1,0 +1,106 @@
+# Declared platform parity.
+#
+# Read by crates/app/tests/parity.rs through reims_testkit::parity. Every
+# crate with #[cfg] platform gates must appear under [matrix]; every public
+# item that exists on one declared platform and not another must be listed
+# under [[os_divergence]] or [[arch_divergence]] with a reason. The
+# [pure_budget] counts are exact: a pure function behind a platform gate is
+# shareable logic, so the count may only move deliberately (extract it, or
+# raise the budget in the same change that justifies it).
+#
+# [matrix] is the set of platforms a crate SHIPS for, not every host CI
+# compiles it on: the workspace is cargo-checked on Windows and Linux alike,
+# while the guest agent only ships inside the macOS guest. Cross-host test
+# builds therefore never define the matrix.
+#
+# build.rs files are scanned too: a cfg name emitted with cargo:rustc-cfg (or
+# declared with cargo:rustc-check-cfg) is treated as unknown for that crate,
+# never as proof that the platform atom is set.
+
+schema = 1
+
+[matrix]
+"crates/app" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
+"crates/clip-tool" = { os = ["linux"], arch = ["x86_64"] }
+"crates/core" = { os = ["windows", "linux", "macos"], arch = ["x86_64", "aarch64"] }
+"crates/engine-mgr" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
+"crates/guest-agent" = { os = ["macos"], arch = ["x86_64"] }
+"crates/guest-bridge" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
+"crates/packetbridge" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
+"crates/platform" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
+"crates/testkit" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
+"crates/vk-gpu-select" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
+"crates/xtask" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
+
+# Exact number of pure functions behind a platform gate per crate. A pure
+# body under cfg is shareable logic: lower the budget by extracting it, or
+# raise it in the same change that explains why the logic is platform-bound.
+[pure_budget]
+"crates/app" = 44
+"crates/clip-tool" = 6
+"crates/engine-mgr" = 1
+"crates/guest-agent" = 14
+"crates/packetbridge" = 10
+"crates/platform" = 86
+
+# Public items that exist on one declared OS and not another. Each entry is
+# a ratchet: when a counterpart lands, the entry goes stale and fails.
+[[os_divergence]]
+family = "crates/app/src/actions/ctl/network"
+item = "fn bridge_tap_ifname"
+missing = ["linux"]
+reason = "Bridges through the Windows TAP-Windows adapter by name; Linux prepares a kernel TAP device with a different naming path."
+
+[[os_divergence]]
+family = "crates/app/src/actions/ctl/socket"
+item = "fn parse_user_id"
+missing = ["windows"]
+reason = "Parses /proc/self/loginuid to match reims-ctl's Unix socket ownership; Windows talks to the control pipe with named pipes and has no uid."
+
+[[os_divergence]]
+family = "crates/app/src/actions/ctl/socket"
+item = "fn qmp_runtime_dir_in"
+missing = ["windows"]
+reason = "Builds the Unix-domain QMP socket path from XDG_RUNTIME_DIR/TMPDIR; Windows QMP uses named pipes."
+
+[[os_divergence]]
+family = "crates/app/src/actions/ctl/socket"
+item = "fn qmp_socket_made_at"
+missing = ["windows"]
+reason = "Reads Unix socket metadata to decide when a QMP socket was created; Windows named pipes carry no such file metadata."
+
+[[os_divergence]]
+family = "crates/app/src/host_facts/mod"
+item = "fn tap_adapter_bridged"
+missing = ["linux"]
+reason = "Queries the Windows TAP-Windows adapter state; Linux reads the kernel TAP link state with iproute2."
+
+[[os_divergence]]
+family = "crates/app/src/host_facts/mod"
+item = "fn xkbcommon_x11_present"
+missing = ["windows"]
+reason = "Probes the Linux X11 keyboard library named by Doctor; Windows uses its own input stack."
+
+[[os_divergence]]
+family = "crates/app/src/host_setup"
+item = "fn ensure_tap_bridged"
+missing = ["linux"]
+reason = "Prepares the Windows TAP-Windows bridge; Linux prepares a kernel TAP device through pkexec instead."
+
+[[os_divergence]]
+family = "crates/app/src/pipe_proto"
+item = "struct IdleReadGuard"
+missing = ["linux"]
+reason = "Guards idle reads on Windows named-pipe handles; the Unix socket path has no equivalent handle state."
+
+[[os_divergence]]
+family = "crates/packetbridge/src/unix_sock"
+item = "fn os_str_bytes"
+missing = ["linux"]
+reason = "Encodes a path for Winsock's sockaddr_un; on Unix the OsStr bytes are passed directly."
+
+[[os_divergence]]
+family = "crates/platform/src/lib"
+item = "mod x11"
+missing = ["windows"]
+reason = "The X11 backend is Linux-only; Windows uses the Win32 window APIs."

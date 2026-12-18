@@ -27,6 +27,9 @@
     reason = "test fixtures fail loudly: a broken builder must fail the test that uses it"
 )]
 
+pub mod parity;
+pub mod source;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;

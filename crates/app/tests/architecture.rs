@@ -13,6 +13,8 @@
 
 use std::path::{Path, PathBuf};
 
+use reims_testkit::source::strip_cfg_test_regions;
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -56,286 +58,6 @@ fn src_files(root: &Path) -> Vec<PathBuf> {
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
-}
-
-/// Removes `#[cfg(test)]` regions from Rust source so test-only code
-/// (fixture probes spawning processes, printing, …) does not trip the
-/// production ratchets: a `#[cfg(test)]` attribute line preceding
-/// `mod tests` skips from the `mod tests` line until its matching
-/// closing brace, and an item-level `#[cfg(test)]` (a `fn`, possibly
-/// with the item starting on the attribute line) skips that one item
-/// the same way.
-///
-/// Per-line brace deltas for `text`, counting only braces in code:
-/// line/block comments (nested), normal and raw string literals, and
-/// char literals are lexed over, so a `"{"` or a `// }` inside a test
-/// body cannot skew the depth. The vector is indexed like
-/// `text.lines()` (one entry per line, trailing newline excluded).
-/// This has to stay a small hand lexer rather than a real Rust parser:
-/// it only needs to be right about token boundaries, and the
-/// always-balance check in [`strip_cfg_test_regions`] turns any
-/// residual miscount into a loud failure instead of a silent pass.
-fn line_brace_deltas(text: &str) -> Vec<i64> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Lex {
-        Normal,
-        LineComment,
-        BlockComment(usize),
-        Str,
-        Raw(usize),
-    }
-    fn utf8_len(first: u8) -> usize {
-        if first < 0x80 {
-            1
-        } else if first >= 0xF0 {
-            4
-        } else if first >= 0xE0 {
-            3
-        } else {
-            2
-        }
-    }
-    fn is_ident(byte: u8) -> bool {
-        byte.is_ascii_alphanumeric() || byte == b'_'
-    }
-    /// `(prefix_len, hashes)` if a raw-string opening (`r#"`, `br##"`)
-    /// starts at `i`, else `None`.
-    fn raw_string_at(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
-        if i > 0 && is_ident(bytes[i - 1]) {
-            return None;
-        }
-        let prefix = if bytes[i] == b'r' {
-            1
-        } else if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'r') {
-            2
-        } else {
-            return None;
-        };
-        let mut j = i + prefix;
-        let mut hashes = 0;
-        while bytes.get(j) == Some(&b'#') {
-            hashes += 1;
-            j += 1;
-        }
-        (bytes.get(j) == Some(&b'"')).then_some((prefix, hashes))
-    }
-    /// Index just past the closing `'` if a char literal starts at `i`
-    /// (which indexes the opening `'`), else `None` (a lifetime).
-    fn char_literal_end(bytes: &[u8], i: usize) -> Option<usize> {
-        let first = *bytes.get(i + 1)?;
-        if first == b'\n' {
-            return None;
-        }
-        if first == b'\\' {
-            let mut j = i + 2;
-            match bytes.get(j) {
-                Some(b'u') if bytes.get(j + 1) == Some(&b'{') => {
-                    j += 2;
-                    while matches!(bytes.get(j), Some(b) if *b != b'}') {
-                        j += 1;
-                    }
-                    j += 1;
-                }
-                Some(b'x') => {
-                    j += 1;
-                    for _ in 0..2 {
-                        if bytes.get(j).is_some_and(|b| b.is_ascii_hexdigit()) {
-                            j += 1;
-                        }
-                    }
-                }
-                Some(_) => j += 1,
-                None => return None,
-            }
-            (bytes.get(j) == Some(&b'\'')).then_some(j + 1)
-        } else {
-            let j = i + 1 + utf8_len(first);
-            (bytes.get(j) == Some(&b'\'')).then_some(j + 1)
-        }
-    }
-
-    let bytes = text.as_bytes();
-    let mut lex = Lex::Normal;
-    let mut deltas: Vec<i64> = vec![0];
-    let mut i = 0;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        let next = bytes.get(i + 1).copied();
-        match lex {
-            Lex::Normal => {
-                if byte == b'\n' {
-                    deltas.push(0);
-                    i += 1;
-                } else if byte == b'/' && next == Some(b'/') {
-                    lex = Lex::LineComment;
-                    i += 2;
-                } else if byte == b'/' && next == Some(b'*') {
-                    lex = Lex::BlockComment(1);
-                    i += 2;
-                } else if let Some((prefix, hashes)) = raw_string_at(bytes, i) {
-                    lex = Lex::Raw(hashes);
-                    i += prefix + hashes + 1;
-                } else if byte == b'"' {
-                    lex = Lex::Str;
-                    i += 1;
-                } else if byte == b'\'' {
-                    // Char literal (consume whole) or lifetime (skip quote).
-                    i = char_literal_end(bytes, i).unwrap_or(i + 1);
-                } else {
-                    if byte == b'{' {
-                        *deltas.last_mut().expect("delta") += 1;
-                    } else if byte == b'}' {
-                        *deltas.last_mut().expect("delta") -= 1;
-                    }
-                    i += 1;
-                }
-            }
-            Lex::LineComment => {
-                if byte == b'\n' {
-                    lex = Lex::Normal;
-                    deltas.push(0);
-                }
-                i += 1;
-            }
-            Lex::BlockComment(depth) => {
-                if byte == b'/' && next == Some(b'*') {
-                    lex = Lex::BlockComment(depth + 1);
-                    i += 2;
-                } else if byte == b'*' && next == Some(b'/') {
-                    lex = if depth == 1 {
-                        Lex::Normal
-                    } else {
-                        Lex::BlockComment(depth - 1)
-                    };
-                    i += 2;
-                } else {
-                    if byte == b'\n' {
-                        deltas.push(0);
-                    }
-                    i += 1;
-                }
-            }
-            Lex::Str => match byte {
-                b'\\' => {
-                    if next == Some(b'\n') {
-                        deltas.push(0);
-                    }
-                    i += 2;
-                }
-                b'"' => {
-                    lex = Lex::Normal;
-                    i += 1;
-                }
-                b'\n' => {
-                    deltas.push(0);
-                    i += 1;
-                }
-                _ => i += 1,
-            },
-            Lex::Raw(hashes) => {
-                if byte == b'"' && (0..hashes).all(|k| bytes.get(i + 1 + k) == Some(&b'#')) {
-                    lex = Lex::Normal;
-                    i += 1 + hashes;
-                } else {
-                    if byte == b'\n' {
-                        deltas.push(0);
-                    }
-                    i += 1;
-                }
-            }
-        }
-    }
-    deltas
-}
-
-/// Brace depth is counted with [`line_brace_deltas`], which lexes over
-/// comments and literals, so braces inside strings/chars/comments do
-/// not skew it. A skipped region that never balances before EOF is a
-/// hard failure (panic with the region's start line) rather than a
-/// silent overskip that could hide production code. Blank and comment
-/// lines between the attribute and its item do not break the
-/// association.
-fn strip_cfg_test_regions(text: &str) -> String {
-    let deltas = line_brace_deltas(text);
-    let mut kept = String::with_capacity(text.len());
-    let mut depth: i64 = 0;
-    // Depth to return to for the region currently being skipped.
-    let mut skip_until: Option<i64> = None;
-    // 1-based line where the current skipped region started (for the
-    // unbalanced-region failure below).
-    let mut skip_start_line: usize = 0;
-    let mut pending_test_attr = false;
-    for (index, line) in text.lines().enumerate() {
-        let delta = deltas.get(index).copied().unwrap_or(0);
-        let trimmed = line.trim();
-        if let Some(until) = skip_until {
-            depth += delta;
-            if depth <= until {
-                skip_until = None;
-            }
-            continue;
-        }
-        if pending_test_attr && (trimmed.is_empty() || trimmed.starts_with("//")) {
-            continue;
-        }
-        // Normalize whitespace away before matching, so spellings like
-        // `#[ cfg ( test ) ]` match too, and allow a trailing comment
-        // after the attribute (`#[cfg(test)] // fixture probe`) — the
-        // item then starts on the next line, as with a bare attribute.
-        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-        if pending_test_attr && compact.starts_with("#[") {
-            // Stacked attributes belong to the same item: `#[cfg(test)]`
-            // followed by `#[must_use]` (or another cfg) must keep
-            // waiting for the real item, not treat the attribute as one.
-            continue;
-        }
-        if let Some(rest) = compact
-            .strip_prefix("#[cfg(test)]")
-            .or_else(|| compact.strip_prefix("#[cfg(all(test"))
-        {
-            if rest.is_empty()
-                || rest.starts_with("//")
-                || rest.starts_with(',')
-                || rest.starts_with(')')
-            {
-                pending_test_attr = true;
-                continue;
-            }
-            // The item starts on the attribute line itself.
-            let before = depth;
-            depth += delta;
-            if depth > before {
-                skip_until = Some(before);
-                skip_start_line = index + 1;
-            }
-            continue;
-        }
-        if pending_test_attr {
-            // First real line after the attribute: `mod tests` or a
-            // `#[cfg(test)]` item — skip it (and its body) entirely.
-            pending_test_attr = false;
-            let before = depth;
-            depth += delta;
-            if depth > before {
-                skip_until = Some(before);
-                skip_start_line = index + 1;
-            }
-            continue;
-        }
-        depth += delta;
-        kept.push_str(line);
-        kept.push('\n');
-    }
-    assert!(
-        skip_until.is_none(),
-        "#[cfg(test)] region starting at line {skip_start_line} never balances \
-         before EOF (depth {depth}); refusing to guess where it ends"
-    );
-    assert!(
-        !pending_test_attr,
-        "#[cfg(test)] attribute at end of file has no item to skip"
-    );
-    kept
 }
 
 fn offenders(root: &Path, files: &[PathBuf], needle: &str, allow: &[&str]) -> Vec<String> {
@@ -397,6 +119,10 @@ fn win32_bindings_stay_in_the_platform_layer() {
         // outside the inline #[cfg(test)] stripping (the same
         // convention as the flow_tests/engine.rs entries below).
         "crates/app/src/bridge/tests.rs",
+        // Testkit parity scanner: names `windows_sys` as one of the
+        // impurity tokens it searches for in gated bodies. It is a
+        // table entry (a string literal), not a binding use.
+        "crates/testkit/src/parity/mod.rs",
     ];
     let mut needed = Vec::new();
     for path in &files {
@@ -426,6 +152,86 @@ fn win32_bindings_stay_in_the_platform_layer() {
         "windows_sys used outside the platform layer:\n{}",
         bad.join("\n")
     );
+}
+
+#[test]
+fn vulkan_loader_stays_in_the_platform_layer() {
+    let root = workspace_root();
+    let files = src_files(&root);
+    // The whole platform crate is the Vulkan host-API layer; vk-gpu-select
+    // is the standalone Vulkan layer and names the loader entry points it
+    // implements. No other crate may name ash or call the loader directly.
+    // Existing exceptions go here as (path, reason) pairs, each a ratchet:
+    // a stale entry (file gone or no longer naming any loader token) fails
+    // the build until it is removed.
+    const ALLOWLIST: &[(&str, &str)] = &[];
+    const NEEDLES: &[&str] = &[
+        "ash::",
+        "Entry::load",
+        "vkGetInstanceProcAddr",
+        "vkGetDeviceProcAddr",
+        "vkCreateInstance",
+        "vkDestroyInstance",
+        "vkEnumerateInstanceVersion",
+        "vkEnumeratePhysicalDevices",
+        "vkGetPhysicalDeviceProperties",
+        "vkNegotiateLoaderLayerInterfaceVersion",
+        "vulkan-1.dll",
+        "libvulkan.so",
+    ];
+    let mut bad = Vec::new();
+    let mut needed: Vec<&str> = Vec::new();
+    for path in &files {
+        let rel = relative(&root, path);
+        if rel.starts_with("crates/platform/") || rel.starts_with("crates/vk-gpu-select/") {
+            continue;
+        }
+        let text = strip_cfg_test_regions(&read(path));
+        if !NEEDLES.iter().any(|needle| text.contains(needle)) {
+            continue;
+        }
+        match ALLOWLIST.iter().find(|(entry, _)| *entry == rel.as_str()) {
+            Some((entry, reason)) => {
+                assert!(
+                    !reason.trim().is_empty(),
+                    "Vulkan loader allowlist entry {entry} must carry a written reason"
+                );
+                if !needed.contains(entry) {
+                    needed.push(entry);
+                }
+            }
+            None => bad.push(rel),
+        }
+    }
+    let stale: Vec<&str> = ALLOWLIST
+        .iter()
+        .map(|(entry, _)| *entry)
+        .filter(|entry| !needed.contains(entry))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "stale Vulkan loader allowlist entries (file gone or no longer naming the loader API):\n{}",
+        stale.join("\n")
+    );
+    assert!(
+        bad.is_empty(),
+        "Vulkan loader API named outside the platform layer (keep ash and loader entry points behind reims-platform):\n{}",
+        bad.join("\n")
+    );
+    // The manifest edge is part of the boundary too: only the platform crate
+    // (or the standalone Vulkan layer) may depend on ash.
+    let workspace_toml = read(&root.join("Cargo.toml"));
+    for dir in workspace_members(&workspace_toml) {
+        let manifest_rel = format!("{dir}/Cargo.toml");
+        let cargo_toml = read(&root.join(&manifest_rel));
+        if section_references_dep(&dependencies_section(&cargo_toml), "ash") {
+            assert!(
+                manifest_rel == "crates/platform/Cargo.toml"
+                    || manifest_rel == "crates/vk-gpu-select/Cargo.toml",
+                "{manifest_rel}: ash dependency is allowed only in reims-platform or vk-gpu-select"
+            );
+        }
+    }
 }
 
 #[test]
@@ -514,6 +320,10 @@ fn process_spawning_stays_in_known_modules() {
         // overlayd spawn, and the `ps`/`mkfifo` liveness probes).
         // Split out of agent.rs for the same line cap.
         "crates/guest-agent/src/agent/supervision.rs",
+        // Testkit parity scanner: names `Command::new(` as one of the
+        // impurity tokens it searches for in gated bodies. It is a
+        // table entry (a string literal), not a spawn.
+        "crates/testkit/src/parity/mod.rs",
     ];
     let bad = offenders(&root, &files, "Command::new(", ALLOWLIST);
     assert!(
@@ -594,6 +404,9 @@ fn console_printing_stays_at_the_cli_surface() {
         "crates/clip-tool/src/main.rs",
         "crates/clip-tool/src/x11/mod.rs",
         "crates/clip-tool/src/x11/daemon.rs",
+        // xtask is a dev-only task runner CLI (publish = false): usage,
+        // progress and errors on stdout/stderr are its whole interface.
+        "crates/xtask/src/main.rs",
     ];
     let mut bad = Vec::new();
     let mut needed = Vec::new();
@@ -775,50 +588,190 @@ fn crate_depends_on_banned_dep(member_toml: &str, workspace_toml: &str, dep: &st
     section_references_dep(&workspace_deps, dep) && member_inherits_dep(&deps, dep)
 }
 
-fn assert_no_dependency(root: &Path, crate_dir: &str, banned: &[&str]) {
-    let text = read(&root.join(crate_dir).join("Cargo.toml"));
-    let workspace_text = read(&root.join("Cargo.toml"));
-    for dep in banned {
-        assert!(
-            !crate_depends_on_banned_dep(&text, &workspace_text, dep),
-            "{crate_dir} must not depend on {dep} (directly or via \
-             [workspace.dependencies] inheritance):\n{}",
-            dependencies_section(&text)
-        );
+/// The `name` of a member manifest's `[package]` table: the workspace
+/// identity the dependency table is keyed by.
+fn package_name(cargo_toml: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_package = normalize_header(trimmed) == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "name" {
+            return Some(value.trim().trim_matches('"').trim_matches('\'').to_owned());
+        }
     }
+    None
+}
+
+/// Workspace member directories from the root `[workspace]` `members`
+/// array, in both the one-line and multi-line spellings (comments and
+/// trailing commas dropped).
+fn workspace_members(workspace_toml: &str) -> Vec<String> {
+    let mut members = Vec::new();
+    let mut in_workspace = false;
+    let mut collecting = false;
+    let mut array = String::new();
+    for line in workspace_toml.lines() {
+        let trimmed = line.trim();
+        if collecting {
+            array.push_str(trimmed.split('#').next().unwrap_or(""));
+        } else {
+            if trimmed.starts_with('[') {
+                in_workspace = normalize_header(trimmed) == "[workspace]";
+                continue;
+            }
+            if !in_workspace {
+                continue;
+            }
+            let code = trimmed.split('#').next().unwrap_or("").trim();
+            let Some(rest) = code.strip_prefix("members") else {
+                continue;
+            };
+            let Some(rest) = rest.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            array.push_str(rest);
+            collecting = true;
+        }
+        if let Some(end) = array.find(']') {
+            let list = array[..end].trim_start_matches(|c: char| c == '[' || c.is_whitespace());
+            for piece in list.split(',') {
+                let piece = piece.trim().trim_matches('"').trim_matches('\'');
+                if !piece.is_empty() {
+                    members.push(piece.to_owned());
+                }
+            }
+            break;
+        }
+    }
+    members
+}
+
+/// Compares a workspace's real internal dependency edges against the
+/// exhaustive [`crate_dependencies_point_downwards`] table. Each violation
+/// is one human-readable line; an empty result means every real edge is
+/// declared and every declared edge is real.
+fn dependency_table_violations(
+    manifests: &[(String, String)],
+    workspace_toml: &str,
+    allowed: &[(&str, &[&str])],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let names: Vec<&str> = manifests.iter().map(|(name, _)| name.as_str()).collect();
+    // Exactly one table entry per crate: a new crate cannot land with no
+    // declared edges, and a removed crate cannot leave a stale entry.
+    for name in &names {
+        if !allowed.iter().any(|(entry, _)| entry == name) {
+            violations.push(format!(
+                "{name}: no ALLOWED entry (declare the new crate's edges)"
+            ));
+        }
+    }
+    for (entry, _) in allowed {
+        if !names.contains(entry) {
+            violations.push(format!(
+                "{entry}: stale ALLOWED entry (no such workspace crate)"
+            ));
+        }
+    }
+    for (name, cargo_toml) in manifests {
+        for dep in &names {
+            if *dep == name.as_str() {
+                continue;
+            }
+            let depends = crate_depends_on_banned_dep(cargo_toml, workspace_toml, dep);
+            let declared = allowed
+                .iter()
+                .any(|(entry, deps)| *entry == name.as_str() && deps.contains(dep));
+            match (depends, declared) {
+                (true, false) => violations.push(format!(
+                    "{name} -> {dep}: internal dependency missing from ALLOWED"
+                )),
+                (false, true) => violations.push(format!(
+                    "{name} -> {dep}: stale ALLOWED entry (dependency gone)"
+                )),
+                _ => {}
+            }
+        }
+    }
+    violations
 }
 
 #[test]
 fn crate_dependencies_point_downwards() {
     let root = workspace_root();
-    // The core contracts know nothing about hosts, engines, or the app.
-    assert_no_dependency(
-        &root,
-        "crates/core",
-        &[
+    // One entry per workspace crate: the internal crates it may depend on,
+    // whether direct, dev, build or target-scoped (ADR 0001). Every edge is
+    // a deliberate decision: an unlisted edge fails, and a listed edge that
+    // disappears fails until its entry is deleted. The testkit entries are
+    // [dev-dependencies]-only edges (test fixtures), never linked into the
+    // shipped crate; guest-agent's other entries are dev-only too.
+    const ALLOWED: &[(&str, &[&str])] = &[
+        // Contracts sit at the bottom; testkit is a dev-only fixture crate.
+        ("reims-core", &["reims-testkit"]),
+        // Host APIs sit on core; testkit is dev-only.
+        ("reims-platform", &["reims-core", "reims-testkit"]),
+        // Leaf helper binary: no workspace crate at all.
+        ("reims-clip-tool", &[]),
+        // Engine releases sit on core contracts; testkit is dev-only.
+        ("reims-engine-mgr", &["reims-core", "reims-testkit"]),
+        // Vulkan layer selector: standalone by design.
+        ("vk-gpu-select", &[]),
+        // Loopback guest portal sits on core; testkit is dev-only.
+        ("reims-guest-bridge", &["reims-core", "reims-testkit"]),
+        // Guest endpoint: core, the host-side bridge and testkit appear
+        // only in [dev-dependencies] (integration fixtures over the wire).
+        (
+            "reims-guest-agent",
+            &["reims-core", "reims-guest-bridge", "reims-testkit"],
+        ),
+        // The launcher composes every host crate it drives; testkit is
+        // dev-only.
+        (
             "reims-studio",
-            "reims-platform",
-            "reims-engine-mgr",
-            "reims-guest-bridge",
-            "iced",
-            "tokio",
-        ],
+            &[
+                "reims-core",
+                "reims-platform",
+                "reims-engine-mgr",
+                "reims-guest-bridge",
+                "reims-packetbridge",
+                "reims-testkit",
+            ],
+        ),
+        // Shared test fixtures: core contracts only.
+        ("reims-testkit", &["reims-core"]),
+        // User-space Ethernet bridge sits on core.
+        ("reims-packetbridge", &["reims-core"]),
+        // Dev-only task runner (publish = false): no workspace crate.
+        ("xtask", &[]),
+    ];
+    let workspace_toml = read(&root.join("Cargo.toml"));
+    let manifests: Vec<(String, String)> = workspace_members(&workspace_toml)
+        .into_iter()
+        .map(|dir| {
+            let text = read(&root.join(&dir).join("Cargo.toml"));
+            let name = package_name(&text)
+                .unwrap_or_else(|| panic!("{dir}/Cargo.toml has no [package] name"));
+            (name, text)
+        })
+        .collect();
+    assert!(
+        !manifests.is_empty(),
+        "no workspace members parsed from the root Cargo.toml"
     );
-    assert_no_dependency(
-        &root,
-        "crates/platform",
-        &["reims-studio", "reims-engine-mgr", "reims-guest-bridge"],
-    );
-    assert_no_dependency(
-        &root,
-        "crates/engine-mgr",
-        &["reims-studio", "reims-platform", "reims-guest-bridge"],
-    );
-    // The guest bridge is a standalone loopback server: no app, no engine.
-    assert_no_dependency(
-        &root,
-        "crates/guest-bridge",
-        &["reims-studio", "reims-platform", "reims-engine-mgr", "iced"],
+    let violations = dependency_table_violations(&manifests, &workspace_toml, ALLOWED);
+    assert!(
+        violations.is_empty(),
+        "workspace dependency edges disagree with the ADR 0001 table:\n{}",
+        violations.join("\n")
     );
     // The Vulkan layer selector depends on nothing in the workspace.
     let vk = dependencies_section(&read(&root.join("crates/vk-gpu-select/Cargo.toml")));
@@ -826,6 +779,95 @@ fn crate_dependencies_point_downwards() {
         !vk.contains("reims-"),
         "vk-gpu-select must stay dependency-free:\n{vk}"
     );
+}
+
+#[test]
+fn dependency_table_reports_undeclared_and_stale_edges() {
+    // Synthetic manifests: the table logic is pure, so it can be pinned
+    // without touching the real workspace.
+    let manifests = vec![
+        (
+            "reims-core".to_owned(),
+            "[package]\nname = \"reims-core\"\n".to_owned(),
+        ),
+        (
+            "reims-app".to_owned(),
+            "[package]\nname = \"reims-app\"\n\
+             [dependencies]\nreims-core = { path = \"../core\" }\n"
+                .to_owned(),
+        ),
+    ];
+    let workspace = "[workspace]\nmembers = [\"crates/core\", \"crates/app\"]\n";
+    let matching: &[(&str, &[&str])] = &[("reims-core", &[]), ("reims-app", &["reims-core"])];
+    assert_eq!(
+        dependency_table_violations(&manifests, workspace, matching),
+        Vec::<String>::new()
+    );
+    // An edge missing from the table names both crates.
+    let missing: &[(&str, &[&str])] = &[("reims-core", &[]), ("reims-app", &[])];
+    let violations = dependency_table_violations(&manifests, workspace, missing);
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(
+        violations[0].contains("reims-app") && violations[0].contains("reims-core"),
+        "{violations:?}"
+    );
+    // An entry whose edge disappeared is stale.
+    let stale: &[(&str, &[&str])] = &[
+        ("reims-core", &["reims-app"]),
+        ("reims-app", &["reims-core"]),
+    ];
+    let violations = dependency_table_violations(&manifests, workspace, stale);
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(violations[0].contains("stale"), "{violations:?}");
+    // A crate without any table entry is reported.
+    let absent: &[(&str, &[&str])] = &[("reims-core", &[])];
+    let violations = dependency_table_violations(&manifests, workspace, absent);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("reims-app") && line.contains("no ALLOWED entry")),
+        "{violations:?}"
+    );
+    // Inheritance from [workspace.dependencies] is an edge too.
+    let inheriting = vec![
+        (
+            "reims-core".to_owned(),
+            "[package]\nname = \"reims-core\"\n".to_owned(),
+        ),
+        (
+            "reims-app".to_owned(),
+            "[package]\nname = \"reims-app\"\n\
+             [dependencies]\nreims-core = { workspace = true }\n"
+                .to_owned(),
+        ),
+    ];
+    let workspace = "[workspace]\nmembers = []\n\
+        [workspace.dependencies]\nreims-core = { path = \"../core\" }\n";
+    assert_eq!(
+        dependency_table_violations(&inheriting, workspace, matching),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn workspace_manifest_parsers_read_members_and_package_names() {
+    assert_eq!(
+        workspace_members(
+            "[workspace]\nmembers = [\"crates/core\", \"crates/app\"]\nresolver = \"3\"\n"
+        ),
+        vec!["crates/core", "crates/app"]
+    );
+    assert_eq!(
+        workspace_members(
+            "[workspace]\nmembers = [\n  \"crates/core\", # contracts\n  \"crates/app\",\n]\n"
+        ),
+        vec!["crates/core", "crates/app"]
+    );
+    assert_eq!(
+        package_name("[package]\nname = \"reims-core\"\nversion = \"0.6.2\"\n"),
+        Some("reims-core".to_owned())
+    );
+    assert_eq!(package_name("[package]\nversion = \"0.6.2\"\n"), None);
 }
 
 #[test]
@@ -881,86 +923,6 @@ fn dependency_parser_catches_trailing_comment_headers_and_workspace_deps() {
         "[workspace.dependencies]\ntokio = \"1\"\n[workspace]\nmembers = []\n",
     );
     assert!(section_references_dep(&workspace, "tokio"), "{workspace}");
-}
-
-#[test]
-fn cfg_test_region_stripping_hides_test_probes_only() {
-    let source = "fn prod() { Command::new(\"x\"); }\n\
-#[cfg(test)]\n\
-mod tests {\n\
-    fn probe() { Command::new(\"powershell.exe\"); }\n\
-}\n\
-#[cfg(test)]\n\
-fn helper() { Command::new(\"y\"); }\n\
-fn after() {}\n";
-    let stripped = strip_cfg_test_regions(source);
-    assert!(stripped.contains("fn prod()"), "{stripped}");
-    assert!(stripped.contains("fn after()"), "{stripped}");
-    assert!(!stripped.contains("powershell.exe"), "{stripped}");
-    assert!(!stripped.contains("mod tests"), "{stripped}");
-    assert!(!stripped.contains("fn probe"), "{stripped}");
-    assert!(!stripped.contains("fn helper"), "{stripped}");
-
-    // A trailing comment after the attribute, and whitespace inside the
-    // attribute brackets, must not break detection: the item on the
-    // next line is still test-only.
-    let commented = "fn prod() {}\n\
-        #[cfg(test)] // fixture probe below\n\
-        mod tests {\n\
-            fn probe() { Command::new(\"powershell.exe\"); }\n\
-        }\n\
-        #[ cfg ( test ) ]\n\
-        fn spaced_helper() { Command::new(\"y\"); }\n\
-        fn after() {}\n";
-    let stripped = strip_cfg_test_regions(commented);
-    assert!(stripped.contains("fn prod()"), "{stripped}");
-    assert!(stripped.contains("fn after()"), "{stripped}");
-    assert!(!stripped.contains("powershell.exe"), "{stripped}");
-    assert!(!stripped.contains("mod tests"), "{stripped}");
-    assert!(!stripped.contains("fn probe"), "{stripped}");
-    assert!(!stripped.contains("spaced_helper"), "{stripped}");
-
-    // Stacked attributes on the same item (`#[cfg(test)]` then
-    // `#[must_use]`) and `#[cfg(all(test, ...))]` are test-only too: the
-    // attribute in between must not end the wait, and `all(test, ..)`
-    // implies test.
-    let stacked = "fn prod() {}\n\
-        #[cfg(test)]\n\
-        #[must_use]\n\
-        fn stacked_helper() -> usize { 1 }\n\
-        #[cfg(all(test, windows))]\n\
-        fn all_helper() { Command::new(\"powershell.exe\"); }\n\
-        fn after() {}\n";
-    let stripped = strip_cfg_test_regions(stacked);
-    assert!(stripped.contains("fn prod()"), "{stripped}");
-    assert!(stripped.contains("fn after()"), "{stripped}");
-    assert!(!stripped.contains("stacked_helper"), "{stripped}");
-    assert!(!stripped.contains("all_helper"), "{stripped}");
-    assert!(!stripped.contains("powershell.exe"), "{stripped}");
-
-    // Braces inside strings, char literals, raw strings, and comments
-    // must not skew the depth: production code after the test module
-    // stays visible to the ratchets.
-    let braced = r##"fn prod() { windows_sys::before(); }
-#[cfg(test)]
-mod tests {
-    fn probe() { let s = "{"; let c = '}'; let r = r#"{"#; let sl = "g//{"; /* } */ Command::new("powershell.exe"); }
-}
-fn after() { windows_sys::after(); }
-"##;
-    let stripped = strip_cfg_test_regions(braced);
-    assert!(stripped.contains("windows_sys::before"), "{stripped}");
-    assert!(
-        stripped.contains("windows_sys::after"),
-        "production code after the test module must not be skipped: {stripped}"
-    );
-    assert!(!stripped.contains("powershell.exe"), "{stripped}");
-}
-
-#[test]
-#[should_panic(expected = "never balances")]
-fn cfg_test_region_stripping_fails_loudly_when_unbalanced() {
-    let _ = strip_cfg_test_regions("#[cfg(test)]\nmod tests {\n    fn probe() {\n");
 }
 
 #[test]
@@ -1074,10 +1036,13 @@ fn production_lines_stay_reviewable() {
         // so stripping cannot see their test regions and the whole
         // file counts as production (the flow_tests/engine.rs spawn
         // precedent). Their size is bounded by the 2400-line backstop.
-        ("crates/app/src/actions/update/tests.rs", 2184),
+        // update/tests.rs cap rose 2184 -> 2212 with the release-channel
+        // persistence and stale-result tests; cli_cmd/tests.rs 1477 -> 1583
+        // and mcp/tests.rs 1952 -> 1955 with the typed per-command options.
+        ("crates/app/src/actions/update/tests.rs", 2212),
         ("crates/app/src/actions/ctl/tests.rs", 2104),
-        ("crates/app/src/mcp/tests.rs", 1952),
-        ("crates/app/src/cli_cmd/tests.rs", 1477),
+        ("crates/app/src/mcp/tests.rs", 1955),
+        ("crates/app/src/cli_cmd/tests.rs", 1583),
         ("crates/app/src/flow_tests/setup.rs", 1379),
         ("crates/app/src/http/tests.rs", 1328),
         ("crates/core/src/contracts/vm/tests.rs", 1294),
@@ -1182,5 +1147,405 @@ fn inline_test_lines_stay_reviewable() {
         "source files over {MAX_INLINE_TEST_LINES} inline-test lines (move tests \
          to a sibling tests.rs or allowlist the debt here):\n{}",
         bad.join("\n")
+    );
+}
+
+/// Net `(` minus `)` on one line, outside string literals and after a
+/// `//` comment starts. Attribute spans are delimited with it, so a paren
+/// inside a `reason = "…"` string cannot end the span early.
+fn paren_delta(line: &str) -> i64 {
+    let bytes = line.as_bytes();
+    let mut delta = 0;
+    let mut in_string = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' if in_string && bytes.get(index.wrapping_sub(1)) != Some(&b'\\') => {
+                in_string = false;
+            }
+            b'"' => in_string = true,
+            b'(' if !in_string => delta += 1,
+            b')' if !in_string => delta -= 1,
+            b'/' if !in_string && bytes.get(index + 1) == Some(&b'/') => break,
+            _ => {}
+        }
+        index += 1;
+    }
+    delta
+}
+
+/// Every `#[name(...)]` (or inner `#![name(...)]`) attribute in `text`,
+/// as `(1-based start line, full attribute text)`. Multi-line attributes
+/// are joined until their parentheses balance.
+fn attributes(text: &str, name: &str) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let trimmed = lines[index].trim_start();
+        let Some(rest) = trimmed
+            .strip_prefix("#[")
+            .or_else(|| trimmed.strip_prefix("#!["))
+            .and_then(|inner| inner.strip_prefix(name))
+            .and_then(|inner| inner.strip_prefix('('))
+        else {
+            index += 1;
+            continue;
+        };
+        let start = index + 1;
+        let mut span = String::from(rest);
+        // The opening paren was consumed by the prefix.
+        let mut depth = 1 + paren_delta(rest);
+        while depth > 0 && index + 1 < lines.len() {
+            index += 1;
+            span.push('\n');
+            span.push_str(lines[index]);
+            depth += paren_delta(lines[index]);
+        }
+        found.push((start, span));
+        index += 1;
+    }
+    found
+}
+
+/// Whether an attribute carries a non-empty `reason = "…"`.
+fn has_reason(span: &str) -> bool {
+    let mut from = 0;
+    while let Some(found) = span[from..].find("reason") {
+        let at = from + found;
+        from = at + "reason".len();
+        let whole_word = span[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if !whole_word {
+            continue;
+        }
+        let rest = span[from..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('"') else {
+            continue;
+        };
+        if rest.chars().next().is_some_and(|first| first != '"') {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn expect_attributes_carry_a_reason() {
+    let root = workspace_root();
+    let mut bad = Vec::new();
+    for path in src_files(&root) {
+        let text = strip_cfg_test_regions(&read(&path));
+        for (_, span) in attributes(&text, "expect") {
+            if !has_reason(&span) {
+                bad.push(format!(
+                    "{}: {}",
+                    relative(&root, &path),
+                    span.lines().next().unwrap_or("").trim()
+                ));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "`#[expect]` without a non-empty reason (explain why the lint is expected \
+         instead of suppressed):\n{}",
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn allow_attributes_stay_on_a_ratchet() {
+    let root = workspace_root();
+    // `#[allow]` disables a lint silently and hides when it stops being
+    // needed; `#[expect]` (with a reason) is the house style. These files
+    // still carry a plain allow, each a debt to convert or delete. An entry
+    // must keep matching a real attribute, so converting the last one fails
+    // here until the entry is removed.
+    const ALLOWLIST: &[(&str, &str)] = &[
+        (
+            "crates/app/src/console.rs",
+            "inner unsafe_code allow: attaches a console before the first stdio use",
+        ),
+        (
+            "crates/app/src/lib.rs",
+            "inner unsafe_code allow: selects the iced backend before window init",
+        ),
+        (
+            "crates/app/src/diagnostics/mod.rs",
+            "unused_imports for names consumed only by the diagnostics tests",
+        ),
+        (
+            "crates/app/src/diagnostics/zip.rs",
+            "two pinned bundle-bytes/dead_code contract allows",
+        ),
+        (
+            "crates/app/src/disk/import.rs",
+            "too_many_arguments: exactly at the lint threshold on some toolchains, so allow not expect",
+        ),
+        (
+            "crates/app/src/provision/lifecycle.rs",
+            "permissions_set_readonly_false: off-Unix only clears the read-only attribute",
+        ),
+        (
+            "crates/app/src/host_setup/mod.rs",
+            "unreachable_patterns on the future-host arm; the arm documents hosts the match does not know yet",
+        ),
+        (
+            "crates/app/src/qimg.rs",
+            "too_many_arguments: the convert worker mirrors the import/compact call sites",
+        ),
+        (
+            "crates/app/src/tray/model.rs",
+            "large_enum_variant: the menu holds eight items; the VM payload is the point",
+        ),
+        (
+            "crates/app/src/vm/create.rs",
+            "dead_code: the no-preference spelling is pinned by provision tests",
+        ),
+    ];
+    let mut bad = Vec::new();
+    let mut needed: Vec<&str> = Vec::new();
+    for path in src_files(&root) {
+        let rel = relative(&root, &path);
+        let text = strip_cfg_test_regions(&read(&path));
+        for (_, span) in attributes(&text, "allow") {
+            match ALLOWLIST.iter().find(|(entry, _)| *entry == rel.as_str()) {
+                Some((entry, _)) => {
+                    if !needed.contains(entry) {
+                        needed.push(entry);
+                    }
+                }
+                None => bad.push(format!(
+                    "{}: {}",
+                    rel,
+                    span.lines().next().unwrap_or("").trim()
+                )),
+            }
+        }
+    }
+    let stale: Vec<&str> = ALLOWLIST
+        .iter()
+        .map(|(entry, _)| *entry)
+        .filter(|entry| !needed.contains(entry))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "stale `#[allow]` allowlist entries (converted or removed):\n{}",
+        stale.join("\n")
+    );
+    assert!(
+        bad.is_empty(),
+        "new `#[allow]` attribute (use `#[expect(..., reason = \"…\")]` or \
+         allowlist the debt deliberately):\n{}",
+        bad.join("\n")
+    );
+}
+
+/// One `[...]` pattern of the CLI dispatch match.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CommandArm {
+    path: Vec<String>,
+    wildcard: bool,
+}
+
+/// Bracket groups in `text`. CLI patterns contain no brackets inside
+/// strings, so plain depth counting is exact there.
+fn bracket_groups(text: &str) -> Vec<&str> {
+    let mut groups = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'[' => {
+                if depth == 0 {
+                    start = index;
+                }
+                depth += 1;
+            }
+            b']' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    groups.push(&text[start..=index]);
+                }
+            }
+            _ => {}
+        }
+    }
+    groups
+}
+
+/// Parses one `["vm", "create", ..]` pattern.
+fn parse_arm(group: &str) -> CommandArm {
+    let mut arm = CommandArm {
+        path: Vec::new(),
+        wildcard: false,
+    };
+    for token in group[1..group.len() - 1].split(',') {
+        let token = token.trim();
+        if token == ".." {
+            arm.wildcard = true;
+        } else if let Some(word) = token.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+            arm.path.push(word.to_owned());
+        }
+    }
+    arm
+}
+
+/// The match patterns of the CLI dispatcher: every line of the source with
+/// `=>` and a bracket group. In `cli_cmd.rs` that is exactly the dispatch
+/// match (checked by the callers' expectations).
+fn cli_arms(source: &str) -> Vec<CommandArm> {
+    let mut arms = Vec::new();
+    for line in source.lines() {
+        if !line.contains("=>") || !line.contains('[') {
+            continue;
+        }
+        let pattern = line.split("=>").next().unwrap_or("");
+        for group in bracket_groups(pattern) {
+            arms.push(parse_arm(group));
+        }
+    }
+    arms
+}
+
+/// String literals on one line.
+fn string_literals(line: &str) -> Vec<&str> {
+    let mut literals = Vec::new();
+    let mut parts = line.split('"');
+    parts.next();
+    while let Some(literal) = parts.next() {
+        literals.push(literal);
+        parts.next();
+    }
+    literals
+}
+
+/// The command paths of the `"commands"` array in `help_outcome`, as
+/// `["vm", "create"]`-shaped word lists.
+fn help_command_paths(source: &str) -> Vec<Vec<String>> {
+    let mut paths = Vec::new();
+    let mut inside = false;
+    for line in source.lines() {
+        if !inside {
+            inside = line.contains("\"commands\": [");
+            continue;
+        }
+        if line.trim_start().starts_with(']') {
+            break;
+        }
+        for literal in string_literals(line) {
+            paths.push(literal.split_whitespace().map(str::to_owned).collect());
+        }
+    }
+    paths
+}
+
+/// Whether a dispatch arm serves the command path.
+fn arm_covers(arm: &CommandArm, command: &[String]) -> bool {
+    arm.path.len() <= command.len()
+        && arm.path.iter().zip(command).all(|(arm, word)| arm == word)
+        && (arm.wildcard || arm.path.len() == command.len())
+}
+
+#[test]
+fn cli_arm_parsing_reads_patterns_and_commands() {
+    let source = "[\"vm\", \"list\"] => a,\n\
+                  [\"vm\", \"create\", ..] => b,\n\
+                  [] | [\"help\"] => c,\n\
+                  [\"compact\"] | [\"disk\", \"compact\"] => d,\n\
+                  _ => e,\n";
+    let arms = cli_arms(source);
+    let words = |items: &[&str]| {
+        items
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(arms.len(), 6, "{arms:?}");
+    assert!(
+        arms.iter()
+            .any(|arm| arm_covers(arm, &words(&["vm", "list"])))
+    );
+    // A wildcard arm covers extra words; an exact arm does not.
+    assert!(
+        arms.iter()
+            .any(|arm| arm_covers(arm, &words(&["vm", "create", "name"])))
+    );
+    assert!(
+        !arms
+            .iter()
+            .any(|arm| arm_covers(arm, &words(&["vm", "list", "extra"])))
+    );
+    // A command no arm serves is exactly what the ratchet reports.
+    assert!(
+        !arms
+            .iter()
+            .any(|arm| arm_covers(arm, &words(&["vm", "bogus"])))
+    );
+
+    let commands =
+        help_command_paths("json!({ \"commands\": [\n  \"vm list\", \"update check\",\n] });");
+    assert_eq!(
+        commands,
+        vec![words(&["vm", "list"]), words(&["update", "check"])]
+    );
+}
+
+#[test]
+fn cli_help_and_dispatch_agree() {
+    let root = workspace_root();
+    let source = strip_cfg_test_regions(&read(&root.join("crates/app/src/cli_cmd.rs")));
+    let commands = help_command_paths(&source);
+    assert!(!commands.is_empty(), "no commands parsed from help_outcome");
+    let arms = cli_arms(&source);
+    assert!(!arms.is_empty(), "no dispatch arms parsed from cli_cmd.rs");
+
+    // Documented but not dispatched: the user would read help and get
+    // "unknown command".
+    let undocumented: Vec<Vec<String>> = commands
+        .iter()
+        .filter(|command| !arms.iter().any(|arm| arm_covers(arm, command)))
+        .cloned()
+        .collect();
+    assert!(
+        undocumented.is_empty(),
+        "help lists commands the dispatcher does not serve:\n{}",
+        undocumented
+            .iter()
+            .map(|command| command.join(" "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    // Dispatched but not listed: reachable commands stay undocumented.
+    // The held-input and help-alias arms are documented in prose instead
+    // of the machine list, so they are named here with that reason.
+    const PROSE_ONLY: &[&str] = &["key-down", "key-up", "button-down", "button-up", "release"];
+    let unlisted: Vec<String> = arms
+        .iter()
+        .filter(|arm| !arm.path.is_empty())
+        .filter(|arm| arm.path[0] != "help" && !arm.path[0].starts_with('-'))
+        .filter(|arm| !PROSE_ONLY.contains(&arm.path[0].as_str()))
+        .filter(|arm| !commands.iter().any(|command| arm_covers(arm, command)))
+        .map(|arm| {
+            let mut words = arm.path.join(" ");
+            if arm.wildcard {
+                words.push_str(" ..");
+            }
+            words
+        })
+        .collect();
+    assert!(
+        unlisted.is_empty(),
+        "dispatch serves commands missing from the help list (add them or \
+         document them in prose):\n{}",
+        unlisted.join("\n")
     );
 }
