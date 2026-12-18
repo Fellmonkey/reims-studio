@@ -143,7 +143,7 @@ for engine in engines:
             )
 PY
 
-python3 scripts/make_release_notes.py \
+cargo run --quiet -p xtask --locked -- release-notes \
   --changelogs changelogs --output RELEASE_NOTES.md
 
 shopt -s nullglob

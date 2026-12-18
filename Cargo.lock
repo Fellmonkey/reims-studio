@@ -3823,6 +3823,7 @@ dependencies = [
 name = "reims-platform"
 version = "0.6.2"
 dependencies = [
+ "ash",
  "image",
  "proptest",
  "reims-core",
@@ -3838,7 +3839,6 @@ dependencies = [
 name = "reims-studio"
 version = "0.6.2"
 dependencies = [
- "ash",
  "criterion",
  "embed-resource",
  "fluent-bundle",
@@ -5816,6 +5816,10 @@ name = "xkeysym"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
+
+[[package]]
+name = "xtask"
+version = "0.0.0"
 
 [[package]]
 name = "y4m"

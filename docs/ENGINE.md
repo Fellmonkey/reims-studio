@@ -353,8 +353,9 @@ manual dispatch or `engines-arm/**` tags, and it never touches
    `CHANGELOG-<build-id>.md` asset; older builds stay downloadable and the
    index keeps them. Only `index.json`, `build-state.json` and the
    aggregated `RELEASE_NOTES.md` are replaced.
-   `scripts/make_release_notes.py` builds a one-line-per-build timeline (build
-   time, build id, commit count, range) for the GitHub release notes.
+   `cargo run -p xtask -- release-notes` builds a one-line-per-build
+   timeline (build time, build id, commit count, range) for the GitHub
+   release notes.
 
 Only `publish-index` has `contents: write`. Both compile jobs run upstream code
 with a read-only token.

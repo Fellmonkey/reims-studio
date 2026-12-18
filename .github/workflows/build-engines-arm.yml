@@ -363,6 +363,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The release-notes aggregate is the Rust `xtask` crate now; install
+      # the toolchain without re-running the gates.
+      - uses: ./.github/actions/rust-gates
+        with:
+          gates: "false"
+
       # One self-contained step: download the built artifacts, merge the
       # previous ARM release metadata, build the changelog/index/release notes,
       # validate the index and publish. scripts/ci/publish-index.sh derives the
