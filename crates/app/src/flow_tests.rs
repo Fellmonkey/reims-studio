@@ -7,6 +7,7 @@ mod bridge_clipboard;
 mod delete;
 mod engine;
 mod setup;
+mod setup_names;
 mod snapshots;
 
 use crate::Studio;

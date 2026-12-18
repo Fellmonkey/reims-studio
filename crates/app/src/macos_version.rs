@@ -260,16 +260,21 @@ fn parse_numeric_key(value: &str) -> Option<NumericRelease> {
     }
 }
 
-/// Whether `range` is an exact prerelease range such as `26.4-Beta`.
+/// Whether `range` is an exact prerelease range such as `26.4-Beta` or
+/// `26.4-beta.1`.
 fn is_prerelease_range(range: &str) -> bool {
     let Some((base, channel)) = range.split_once('-') else {
         return false;
     };
+    // A SemVer prerelease is dot-separated identifiers (`beta.1`,
+    // `rc.2.hotfix`), so dots and inner hyphens are part of the channel.
     channel
         .bytes()
         .next()
         .is_some_and(|byte| byte.is_ascii_alphabetic())
-        && channel.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && channel
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
         && parse_numeric_key(base).is_some()
 }
 
@@ -319,6 +324,14 @@ pub fn supports_macos_range(range: &str, version: &str) -> bool {
 /// run of minor releases from that range, `latest`, and finally the current
 /// selector when it is not already present (for example a marketing name or
 /// a value outside the derived set).
+///
+/// The label is the value itself. The version field is an editable
+/// combobox that filters its list by matching the typed text against the
+/// labels, and it does so only while that text differs from the selected
+/// option's label. A decorated label (`macOS 26.4`) therefore hides every
+/// other suggestion the moment the field holds a version, leaving a
+/// one-item list; the plain value keeps the whole set one click away and
+/// shows exactly what the field hands to the engine.
 pub fn offered_versions(engine: Option<&EngineRelease>, current: &str) -> Vec<(String, String)> {
     let mut values = Vec::new();
     if let Some(engine) = engine {
@@ -332,10 +345,7 @@ pub fn offered_versions(engine: Option<&EngineRelease>, current: &str) -> Vec<(S
     }
     values
         .into_iter()
-        .map(|value| {
-            let label = display_label(&value);
-            (value, label)
-        })
+        .map(|value| (value.clone(), value))
         .collect()
 }
 
@@ -393,32 +403,55 @@ fn minimum_parts(minimum: &str) -> Option<(String, u32, u32)> {
     }
 }
 
-fn display_label(value: &str) -> String {
-    match MacOsVersion::parse(value) {
-        Ok(MacOsVersion::Latest) => String::from("Latest macOS"),
-        Ok(MacOsVersion::Name(name)) => format!("macOS {}", display_name(&name)),
-        Ok(MacOsVersion::Build(build)) => format!("Build {build}"),
-        Ok(MacOsVersion::Major(_) | MacOsVersion::Release { .. }) => format!("macOS {value}"),
-        Err(_) => value.to_owned(),
+/// The marketing name a selector resolves to, in the canonical lowercase
+/// hyphenated spelling (`tahoe`, `big-sur`).
+///
+/// A marketing name maps to itself and a numeric release to the name Apple
+/// gave that major (`26.4` → `tahoe`, `15` → `sequoia`, `10.15.7` →
+/// `catalina`). Selectors whose concrete release is only resolved later
+/// (`latest`, a build id) and releases with no name yet (`27.0`) have none.
+pub fn marketing_name(version: &str) -> Option<&'static str> {
+    match MacOsVersion::parse(version).ok()? {
+        MacOsVersion::Name(name) => MARKETING_NAMES.iter().copied().find(|known| *known == name),
+        MacOsVersion::Major(major) => name_for_release(major, 0),
+        MacOsVersion::Release { major, minor, .. } => name_for_release(major, minor),
+        MacOsVersion::Latest | MacOsVersion::Build(_) => None,
     }
 }
 
-fn display_name(name: &str) -> String {
-    name.split('-')
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// The name Apple gave a `major.minor` release, when it has one.
+///
+/// Kept in step with [`crate::installer::installer_version`], which maps
+/// the same majors to the `reims-util online-installer` slugs; the tests
+/// compare the two tables.
+fn name_for_release(major: u32, minor: u32) -> Option<&'static str> {
+    match (major, minor) {
+        (26, _) => Some("tahoe"),
+        (15, _) => Some("sequoia"),
+        (14, _) => Some("sonoma"),
+        (13, _) => Some("ventura"),
+        (12, _) => Some("monterey"),
+        (11, _) => Some("big-sur"),
+        (10, 15) => Some("catalina"),
+        (10, 14) => Some("mojave"),
+        (10, 13) => Some("high-sierra"),
+        _ => None,
+    }
+}
+
+/// The VM name the wizard derives from a macOS selector: `macos-<name>`
+/// when the release has a marketing name (`macos-tahoe` for 26.x) and
+/// plain `macos` when it has none (`latest`, a build, an unnamed major).
+pub fn default_vm_name(version: &str) -> String {
+    marketing_name(version).map_or_else(|| String::from("macos"), |name| format!("macos-{name}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MacOsVersion, MacOsVersionError, offered_versions, supports_macos_range};
+    use super::{
+        MacOsVersion, MacOsVersionError, default_vm_name, marketing_name, offered_versions,
+        supports_macos_range,
+    };
 
     #[test]
     fn parses_every_accepted_form_and_normalizes_spelling() {
@@ -541,6 +574,9 @@ mod tests {
             ("26.4-Beta", "26.4-beta", true),
             ("26.4-Beta", "26.4", false),
             ("26.4-Beta", "26.4.1", false),
+            ("26.4-beta.1", "26.4-beta.1", true),
+            ("26.4-beta.1", "26.4-beta", false),
+            ("26.4-beta.1", "26.4", false),
             ("garbage+", "26.4", false),
             ("garbage", "26.4", false),
             ("garbage", "latest", false),
@@ -604,20 +640,43 @@ mod tests {
             offered.first().map(|(value, _)| value.as_str()),
             Some("26.4")
         );
-        assert_eq!(
-            offered.first().map(|(_, label)| label.as_str()),
-            Some("macOS 26.4")
+        // Labels repeat the values: a decorated label would make the editable
+        // combobox filter out every other suggestion.
+        assert!(
+            offered
+                .iter()
+                .all(|(value, label)| !label.is_empty() && value == label),
+            "{offered:?}"
         );
         let values: Vec<&str> = offered.iter().map(|(value, _)| value.as_str()).collect();
         assert!(values.contains(&"26.5"), "{values:?}");
         assert!(values.contains(&"27.0"), "{values:?}");
         assert_eq!(values.last().copied(), Some("latest"));
         assert_eq!(values.len(), 13, "{values:?}");
+    }
+
+    #[test]
+    fn offered_versions_derive_twelve_releases_from_an_open_range() {
+        let engine = range_engine("26.4+");
+        let offered = offered_versions(Some(&engine), "");
+        let values: Vec<&str> = offered.iter().map(|(value, _)| value.as_str()).collect();
         assert_eq!(
-            offered.last().map(|(_, label)| label.as_str()),
-            Some("Latest macOS")
+            values,
+            vec![
+                "26.4", "26.5", "26.6", "26.7", "26.8", "26.9", "27.0", "27.1", "27.2", "27.3",
+                "27.4", "27.5", "latest"
+            ]
         );
-        assert!(offered.iter().all(|(_, label)| !label.is_empty()));
+        // Every derived release is inside the engine's advertised range.
+        for value in &values[..12] {
+            assert!(
+                supports_macos_range("26.4+", value),
+                "{value:?} must satisfy the range"
+            );
+        }
+        // The roll-over from 26.9 to 27.0 keeps the list ordered.
+        assert!(supports_macos_range("26.4+", "26.4"));
+        assert!(!supports_macos_range("26.4+", "26.3"));
     }
 
     #[test]
@@ -628,14 +687,14 @@ mod tests {
         assert_eq!(values.iter().filter(|value| **value == "tahoe").count(), 1);
         assert_eq!(values.last().copied(), Some("tahoe"));
         assert_eq!(
-            offered.last().map(|(_, label)| label.as_str()),
-            Some("macOS Tahoe")
+            offered.last(),
+            Some(&(String::from("tahoe"), String::from("tahoe")))
         );
 
         let normalized = offered_versions(Some(&engine), "  Tahoe  ");
         assert_eq!(
             normalized.last(),
-            Some(&(String::from("tahoe"), String::from("macOS Tahoe")))
+            Some(&(String::from("tahoe"), String::from("tahoe")))
         );
 
         let latest = offered_versions(Some(&engine), "latest");
@@ -647,7 +706,7 @@ mod tests {
         let build = offered_versions(Some(&engine), "25G83");
         assert_eq!(
             build.last(),
-            Some(&(String::from("25G83"), String::from("Build 25G83")))
+            Some(&(String::from("25G83"), String::from("25G83")))
         );
     }
 
@@ -662,8 +721,8 @@ mod tests {
         let values: Vec<&str> = none.iter().map(|(value, _)| value.as_str()).collect();
         assert_eq!(values, vec!["latest", "26.6.2"]);
         assert_eq!(
-            none.last().map(|(_, label)| label.as_str()),
-            Some("macOS 26.6.2")
+            none.last(),
+            Some(&(String::from("26.6.2"), String::from("26.6.2")))
         );
 
         let patched = offered_versions(Some(&range_engine("26.4.1+")), "");
@@ -692,6 +751,81 @@ mod tests {
         let exact = range_engine("26.4");
         assert!(crate::vm::macos_version_supported(Some(&exact), "26.4"));
         assert!(!crate::vm::macos_version_supported(Some(&exact), "26.5"));
+    }
+
+    #[test]
+    fn marketing_name_maps_releases_names_and_leaves_the_rest_unnamed() {
+        let cases = [
+            ("26", Some("tahoe")),
+            ("26.4", Some("tahoe")),
+            ("26.4.1", Some("tahoe")),
+            ("macOS 26.6.2", Some("tahoe")),
+            ("Tahoe", Some("tahoe")),
+            ("15.3", Some("sequoia")),
+            ("14", Some("sonoma")),
+            ("13.7.1", Some("ventura")),
+            ("12.0", Some("monterey")),
+            ("11.7.10", Some("big-sur")),
+            ("10.15", Some("catalina")),
+            ("10.15.7", Some("catalina")),
+            ("10.14.6", Some("mojave")),
+            ("10.13", Some("high-sierra")),
+            ("big-sur", Some("big-sur")),
+            ("latest", None),
+            ("25G83", None),
+            ("27.0", None),
+            ("10", None),
+            ("10.12", None),
+            ("bogus", None),
+            ("", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(marketing_name(input), expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn marketing_names_agree_with_the_installer_slug_table() {
+        // Both tables name the same majors: `installer_version` produces the
+        // `reims-util online-installer` slug, `marketing_name` the VM-name
+        // suffix, and neither may drift from the other.
+        for (version, slug) in [
+            ("26.4", "tahoe"),
+            ("26.4.1", "tahoe"),
+            ("15", "sequoia"),
+            ("15.5", "sequoia"),
+            ("14.2", "sonoma"),
+            ("13.0", "ventura"),
+            ("12.1", "monterey"),
+            ("11.6", "big-sur"),
+            ("10.15", "catalina"),
+        ] {
+            assert_eq!(crate::installer::installer_version(version), slug);
+            assert_eq!(marketing_name(version), Some(slug), "{version:?}");
+        }
+    }
+
+    #[test]
+    fn default_vm_name_follows_the_marketing_name() {
+        for (version, expected) in [
+            ("26.4", "macos-tahoe"),
+            ("26.4.1", "macos-tahoe"),
+            ("tahoe", "macos-tahoe"),
+            ("15.2", "macos-sequoia"),
+            ("14", "macos-sonoma"),
+            ("10.15.7", "macos-catalina"),
+            ("11", "macos-big-sur"),
+            ("27.0", "macos"),
+            ("latest", "macos"),
+            ("25G83", "macos"),
+            ("", "macos"),
+            ("bogus", "macos"),
+        ] {
+            assert_eq!(default_vm_name(version), expected, "version {version:?}");
+        }
+        // The wizard's seeded version names the same VM the launcher's
+        // default points at, so an untouched name reads as the default.
+        assert_eq!(default_vm_name("26.4"), reims_engine_mgr::DEFAULT_VM);
     }
 
     #[test]

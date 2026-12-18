@@ -9,6 +9,8 @@ mod display;
 mod guest;
 mod network;
 mod sizing;
+#[cfg(test)]
+mod tests;
 
 use crate::state::LocaleState;
 use crate::ui::element::Ui;
@@ -375,7 +377,13 @@ pub(crate) const fn macos_label_stacks(rtl: bool) -> bool {
 
 /// macOS version suggestions from the selected engine's range: the shared
 /// model in [`crate::macos_version`] owns the grammar and the bounds, and
-/// returns `(value, display label)` pairs the combobox renders directly.
+/// returns `(value, label)` pairs the combobox renders directly.
+///
+/// A label is its own value. The combobox filters its list by matching the
+/// query against the labels whenever the query differs from the selected
+/// option's label, so a decorated label (`macOS 26.4`) collapses the list
+/// to the one option that matches the current value. Plain labels keep
+/// every suggestion in the open dropdown whatever the field holds.
 pub(crate) fn macos_version_options(
     engine: Option<&EngineRelease>,
     current: &str,
@@ -385,7 +393,9 @@ pub(crate) fn macos_version_options(
 
 /// Editable macOS version combobox: accepts any version spelling and
 /// offers the engine range as suggestions, with the supported range and
-/// the form hint underneath.
+/// the form hint underneath. The dropdown always lists the whole
+/// suggestion set: the typed value stays in the input and filters nothing
+/// (see [`macos_version_options`]).
 fn macos_select<'a>(
     studio: &'a Studio,
     engine: Option<&EngineRelease>,

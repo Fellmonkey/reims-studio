@@ -346,6 +346,9 @@ fn installer_version_maps_wizard_versions_to_reims_util_slugs() {
     assert_eq!(installer_version("15"), "sequoia");
     assert_eq!(installer_version("macOS Tahoe"), "tahoe");
     assert_eq!(installer_version(""), "latest");
+    // Build ids are case-sensitive: never lowercase `25G83` into `25g83`.
+    assert_eq!(installer_version("25G83"), "25G83");
+    assert_eq!(installer_version("macOS 25G83"), "25G83");
 }
 
 #[test]

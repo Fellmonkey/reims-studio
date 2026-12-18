@@ -35,7 +35,17 @@ pub(crate) fn setup_succeeded(studio: &Studio) -> bool {
 /// [`Field`] and a string, nothing else.
 pub(crate) fn apply_edit(studio: &mut Studio, field: Field, value: String) {
     match field {
-        Field::MacVersion => studio.form.macos_version = value,
+        Field::MacVersion => {
+            // An untouched name follows the version: `macos-tahoe` for 26.x,
+            // `macos` once the release has no marketing name (`latest`, 27.0).
+            // A name the user typed stands, whatever the version becomes.
+            let untouched =
+                studio.vm.name == crate::macos_version::default_vm_name(&studio.form.macos_version);
+            studio.form.macos_version = value;
+            if untouched {
+                studio.vm.name = crate::macos_version::default_vm_name(&studio.form.macos_version);
+            }
+        }
         Field::VmName => studio.vm.name = value,
         Field::Ram => studio.form.ram = value,
         Field::Vcpus => studio.form.vcpus = value,

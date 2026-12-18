@@ -190,6 +190,13 @@ fn open_on_linux(target: &str, url: bool) -> std::io::Result<()> {
 
 /// Maps the wizard's macOS version to a `reims-util online-installer` version.
 pub(crate) fn installer_version(version: &str) -> String {
+    // Apple build ids are case-sensitive (`25G83`, never `25g83`) and have
+    // no marketing slug: hand the canonical spelling through untouched.
+    if let Ok(crate::macos_version::MacOsVersion::Build(build)) =
+        crate::macos_version::MacOsVersion::parse(version)
+    {
+        return build;
+    }
     let value = version.trim().to_ascii_lowercase();
     let value = value.strip_prefix("macos").unwrap_or(&value).trim();
     let major = value.split('.').next().unwrap_or(value);

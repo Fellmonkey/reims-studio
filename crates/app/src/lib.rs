@@ -59,7 +59,10 @@ mod vm_delete;
 mod vm_inventory;
 
 pub use crate::ui::toast::{Kind, Toast};
-pub use macos_version::{MacOsVersion, MacOsVersionError, offered_versions, supports_macos_range};
+pub use macos_version::{
+    MacOsVersion, MacOsVersionError, default_vm_name, marketing_name, offered_versions,
+    supports_macos_range,
+};
 
 use crate::actions::{
     CtlClient, CtlReplyKind, engine_catalogs_task, evaluate_engine_update, update,
