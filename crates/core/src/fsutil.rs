@@ -37,6 +37,44 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Like [`write_atomic`], but the file is owner-only from the moment it
+/// exists: on Unix the temporary is created with mode `0600` (the umask
+/// cannot widen it back) before the rename, so a bearer token is never
+/// briefly world-readable. Off Unix there is no portable mode: the file
+/// inherits the ACL of the folder, which is why credentials belong under
+/// the user's portable root.
+///
+/// # Errors
+///
+/// Invalid path (no file name), or the create/write/sync/rename failure
+/// itself.
+pub fn write_atomic_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "path has no file name"))?;
+    let temporary = path.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
+    // A stale temporary from an earlier failure could carry wider
+    // permissions; `create_new` below refuses it, so remove it first.
+    let _ = std::fs::remove_file(&temporary);
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+    }
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Whether `path` is an executable file: on Unix, a regular file with
 /// any execute bit; elsewhere, a regular file (the fixture-friendly
 /// reading — Windows has no execute bit). The one spelling every
@@ -57,7 +95,30 @@ pub fn is_executable_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_executable_file, write_atomic};
+    use super::{is_executable_file, write_atomic, write_atomic_private};
+
+    #[test]
+    fn write_atomic_private_replaces_and_is_owner_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "reims-core-fsutil-private-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("bridge.token");
+        write_atomic_private(&path, b"secret-one").expect("first write");
+        assert_eq!(std::fs::read(&path).expect("read back"), b"secret-one");
+        write_atomic_private(&path, b"secret-two").expect("replace");
+        assert_eq!(std::fs::read(&path).expect("read back"), b"secret-two");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "token files are owner-only");
+        }
+        assert!(!dir.join(".bridge.token.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn write_atomic_replaces_and_leaves_no_temporary() {

@@ -18,6 +18,7 @@ use std::path::Path;
 use std::process::Command;
 
 use reims_core::contracts::{EngineIndex, EngineManifest, Validate, load_json};
+use reims_core::prelude::{Channel, HostOs};
 
 const ENGINE_ID: &str = "win64-master-0123456789abcdef0123456789abcdef01234567";
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -141,4 +142,69 @@ fn python_release_scripts_match_rust_contracts() {
         manifest.min_launcher_version.is_some(),
         "engine-meta.toml sets min_launcher_version, so generated files carry it"
     );
+}
+
+/// Shared constants are duplicated between `scripts/release_tools.py` and
+/// the Rust contracts (channels, OS prefixes, the min-launcher version
+/// grammar). This pins the two copies together instead of trusting comments.
+#[test]
+fn python_shared_constants_match_rust_contracts() {
+    if !enabled() {
+        eprintln!("skipping: set REIMS_PYTHON_CONTRACTS=1 to run the Python contract check");
+        return;
+    }
+    let python = python().expect("REIMS_PYTHON_CONTRACTS is set but Python 3.11+ is missing");
+    let root = reims_testkit::workspace_root(env!("CARGO_MANIFEST_DIR"));
+    // Values both sides classify: valid dotted versions, an overflow, a
+    // prefix, a space, an empty string and garbage.
+    let corpus = [
+        "0.6.0",
+        "1",
+        "1.2.3.4",
+        "0.6.0.0.0",
+        "v0.6",
+        "01.2",
+        "1..2",
+        "",
+        "4294967296.0",
+        "0.6.x",
+    ];
+    let snippet = format!(
+        "import sys; sys.path.insert(0, 'scripts'); import release_tools as rt\n\
+         print(','.join(rt.CHANNELS))\n\
+         print(','.join(sorted(rt.OS_PREFIXES.values())))\n\
+         print(','.join('1' if rt.is_valid_min_launcher_version(v) else '0' for v in {corpus:?}))"
+    );
+    let output = run(&root, &python, &["-c", &snippet]);
+    let mut lines = output.lines();
+    let python_channels = lines.next().unwrap_or_default();
+    let python_os = lines.next().unwrap_or_default();
+    let python_valid: Vec<bool> = lines
+        .next()
+        .unwrap_or_default()
+        .split(',')
+        .map(|bit| bit == "1")
+        .collect();
+
+    let rust_channels = [Channel::Master, Channel::Development, Channel::Patched]
+        .map(|channel| channel.to_string())
+        .join(",");
+    assert_eq!(python_channels, rust_channels, "engine channel names");
+    let mut rust_os = [HostOs::Windows.to_string(), HostOs::Linux.to_string()];
+    rust_os.sort();
+    assert_eq!(python_os, rust_os.join(","), "engine id OS prefixes");
+
+    // `launcher_too_old` refuses a malformed stored value and compares a
+    // valid one: at an absurd app version, "accepted" means "well-formed".
+    assert_eq!(python_valid.len(), corpus.len());
+    let manifest = reims_testkit::manifest();
+    for (value, python_accepts) in corpus.iter().zip(python_valid) {
+        let mut probe = manifest.clone();
+        probe.min_launcher_version = Some((*value).to_owned());
+        let rust_accepts = !probe.launcher_too_old("9999.0.0");
+        assert_eq!(
+            rust_accepts, python_accepts,
+            "min_launcher_version grammar disagrees for {value:?}"
+        );
+    }
 }
