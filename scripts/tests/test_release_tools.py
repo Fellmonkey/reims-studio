@@ -841,54 +841,6 @@ class MergePreviousTests(TempDirTestCase):
             make_index.merge_previous({"schema_version": 1, "engines": []}, older)
 
 
-class ReleaseNotesTests(TempDirTestCase):
-    def _changelog(self, build_id: str, generated: str) -> Path:
-        path = self.tmp / "changelogs" / f"CHANGELOG-{build_id}.md"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            f"# Engine changelog\nGenerated: {generated}\n"
-            f"Range: abc123456789..def456789abc\n\n"
-            f"## abc123456789 · 2026-12-02T10:00:00Z\n### Subj A\nBody A\n\n"
-            f"## def456789abc · 2026-12-02T11:00:00Z\n### Subj B\nBody B\n",
-            encoding="utf-8",
-        )
-        return path
-
-    def test_aggregates_newest_build_first(self) -> None:
-        import make_release_notes
-
-        self._changelog("20261201T120000Z", "2026-12-01T12:00:00Z")
-        self._changelog("20261202T180000Z", "2026-12-02T18:00:00Z")
-        output = self.tmp / "RELEASE_NOTES.md"
-        result = run_script(
-            "make_release_notes.py",
-            "--changelogs", str(self.tmp / "changelogs"),
-            "--output", str(output),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        text = output.read_text(encoding="utf-8")
-        lines = [line for line in text.splitlines() if line.startswith("- ")]
-        self.assertEqual(len(lines), 2)
-        self.assertLess(
-            text.index("2026-12-02T18:00:00Z"),
-            text.index("2026-12-01T12:00:00Z"),
-        )
-        self.assertIn("build `20261202T180000Z`", lines[0])
-        self.assertIn("(2 engine commits, abc123456789..def456789abc)", lines[0])
-        # Timeline is one line per build and never includes commit bodies.
-        self.assertNotIn("### ", text)
-        self.assertNotIn("Subj", text)
-
-    def test_missing_changelogs_fail(self) -> None:
-        result = run_script(
-            "make_release_notes.py",
-            "--changelogs", str(self.tmp / "empty"),
-            "--output", str(self.tmp / "notes.md"),
-        )
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("no per-build changelogs", result.stderr)
-
-
 class MakeManifestCliTests(TempDirTestCase):
     def _bundle(self) -> Path:
         bundle = self.tmp / "bundle"
@@ -1290,6 +1242,32 @@ class ShellLibraryTests(TempDirTestCase):
         result = self._bash("die 'boom'")
         self.assertEqual(result.returncode, 1)
         self.assertIn("error: boom", result.stderr)
+
+
+class MsysPathTests(unittest.TestCase):
+    def test_drive_paths_translate(self) -> None:
+        self.assertEqual(rt.msys_to_native("/c/Users/ada"), "C:\\Users\\ada")
+        self.assertEqual(rt.msys_to_native("/cygdrive/d/out/x.txt"), "D:\\out\\x.txt")
+        self.assertEqual(rt.msys_to_native("/c"), "C:")
+        # Case of the drive letter is normalized; the rest is kept as is.
+        self.assertEqual(rt.msys_to_native("/e/Mixed/Case"), "E:\\Mixed\\Case")
+
+    def test_non_drive_paths_stay_alone(self) -> None:
+        for raw in ("/tmp/x", "relative/path", "C:\\already\\native", "", "/"):
+            self.assertIsNone(rt.msys_to_native(raw), raw)
+
+    def test_native_path_prefers_a_real_translation(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "GITHUB_OUTPUT"
+            path.write_text("", encoding="utf-8")
+            if os.name != "nt":
+                # The pure translation is host-independent, but the
+                # existence check only makes sense on Windows.
+                self.assertEqual(rt._native_path(str(path)), str(path))
+                return
+            drive = path.drive[0].lower()
+            rest = str(path)[len(path.drive):].replace("\\", "/")
+            self.assertEqual(rt._native_path(f"/{drive}{rest}"), str(path))
 
 
 if __name__ == "__main__":

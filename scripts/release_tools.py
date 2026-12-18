@@ -62,6 +62,8 @@ REIMS_UTIL_REPO = "https://github.com/steelbrain/reims-util.git"
 ENGINE_META_ENV = "REIMS_ENGINE_META"
 
 _PREFIX_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+# MSYS2/Cygwin drive paths: /c/Users/... and /cygdrive/c/Users/...
+_MSYS_DRIVE_RE = re.compile(r"^/(?:cygdrive/)?([A-Za-z])(/.*)?$")
 # Dotted-numeric launcher versions: 1..=4 numeric components, canonical form
 # without a ``v`` prefix (the Rust contract rejects anything else).
 _MIN_LAUNCHER_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){0,3}$")
@@ -442,10 +444,30 @@ def repo_root(start: str | os.PathLike[str] | None = None) -> Path:
     raise ReleaseError(f"cannot locate the repository root from {current}")
 
 
+def msys_to_native(raw: str) -> str | None:
+    """Returns the Windows spelling of an MSYS2/Cygwin path, or ``None``.
+
+    ``/c/Users/ada`` and ``/cygdrive/c/Users/ada`` both become
+    ``C:\\Users\\ada``. Pure string work: the caller still checks that the
+    result exists, so a path that merely looks like an MSYS path is never
+    trusted blindly. Non-Windows hosts get the same translation (the
+    function is host-independent), but nothing calls it there.
+    """
+    match = _MSYS_DRIVE_RE.match(raw)
+    if match is None:
+        return None
+    drive, rest = match.group(1).upper(), match.group(2) or ""
+    native_rest = rest.replace("/", "\\")
+    return f"{drive}:{native_rest}"
+
+
 def _native_path(raw: str) -> str:
     """Translates an MSYS2/Cygwin path into one the host Python can open."""
     if os.path.exists(raw):
         return raw
+    translated = msys_to_native(raw)
+    if translated is not None and os.path.exists(translated):
+        return translated
     cygpath = shutil.which("cygpath")
     if cygpath is None:
         return raw

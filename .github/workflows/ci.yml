@@ -322,11 +322,13 @@ jobs:
         shell: bash
         run: python -m unittest discover -s scripts/tests -v
 
-      # Locale bundles must stay key-for-key in sync with en.ftl; this
-      # catches drift before the Rust completeness test does.
-      - name: Check localization keys
+      # Remote actions must stay pinned to a full commit SHA.
+      - name: Check GitHub Actions pinning
         shell: bash
-        run: python scripts/check_i18n_keys.py
+        run: python scripts/check_workflow_pins.py
+
+      # Locale bundles and literal tr("…") keys are checked by the Rust
+      # gates now (crates/app/tests/i18n_contracts.rs).
 
       - name: Python to Rust contract check
         shell: bash
