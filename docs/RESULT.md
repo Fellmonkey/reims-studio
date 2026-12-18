@@ -27,7 +27,32 @@ Every launcher asset carries build provenance attested by
 `NOTICE` travel inside the Linux tarball; the Windows launcher is a single
 `.exe` asset.
 
-`signatures.json` is a three-entry test fixture in `crates/core/tests/fixtures`; it is not a release artifact. A production crash-signature dictionary is planned.
+`signatures.json` is a `reims-core` contract format: the launcher embeds its six-entry catalog in the diagnostics analyzer, and `crates/core/tests/fixtures/signatures.json` is a three-entry format sample. A catalog published with engine releases is not shipped yet.
+
+## Launcher release channels
+
+The launcher update check follows a release channel stored as
+`update_channel` in `ui_settings.toml` (`stable` by default, `alpha` or `dev`
+opt-in through Settings → Appearance or `update check --channel <channel>`).
+
+- `stable` reads GitHub's `releases/latest`, which never returns a
+  prerelease.
+- `alpha` and `dev` read the recent releases list and accept only tags with
+  an `-alpha…`/`-dev…` suffix; any other suffix (`-rc.1`) is never offered.
+- `release-app.yml` publishes a tag with a prerelease suffix as a GitHub
+  prerelease, so a prerelease cannot reach stable users.
+- Versions compare with SemVer precedence (`0.7.0-alpha.1 < 0.7.0-alpha.2 <
+  0.7.0`); build metadata is ignored.
+
+Two channel axes exist and are independent:
+
+| Axis | Values | Where |
+|---|---|---|
+| Launcher updates | `stable`, `alpha`, `dev` | `ui_settings.toml` `update_channel`; release tags `vX.Y.Z`, `vX.Y.Z-alpha.N`, `vX.Y.Z-dev.N` |
+| Engine bundles | `master`, `development`, `patched` | `settings.toml` `channel`; `engines-<channel>` releases |
+
+`stable` never sees a prerelease of the launcher; engine `master` is the
+default and has nothing to do with launcher `stable`.
 
 ## First-run flow
 
@@ -50,7 +75,7 @@ The dashboard shows a live VM preview from QMP screendump and three multi-state 
 
 Guest tools on the dashboard open the shared folder, copy its path and copy a bootstrap command that installs the clipboard agent in the guest. The guest bridge runs inside the launcher and synchronises the clipboard under the per-VM policy (text by default; files and images opt-in) in both directions; its badge reports a loopback health probe. The log reader shows 72 lines with deduplication, pause, a page slider and copy buttons, collapsed by default. No scrolling widget is used inside the log itself; the page scrolls as a whole. Logs stay in memory.
 
-Diagnostics export (redacted zip, from About or `--cli diagnostics export`) is delivered; crash decoding is planned — the debug panel offers copy buttons. `SignatureCatalog` in `reims-core` describes the artifact format, but the launcher ships no release catalog and no decoder. Snapshots are internal `qemu-img` snapshots of `disk.qcow2`, not copies of OpenCore, OVMF variables or configuration.
+Diagnostics export (redacted zip, from About or `--cli diagnostics export`) is delivered; crash decoding is delivered as a catalog-driven analyzer over the exported logs (GPU device-lost, Vulkan floor, WHPX unavailable, closed QMP, host-memory limit, out-of-memory) — the catalog is embedded in the launcher, not downloaded. Snapshots are internal `qemu-img` snapshots of `disk.qcow2`, not copies of OpenCore, OVMF variables or configuration.
 
 ## Known limitations
 

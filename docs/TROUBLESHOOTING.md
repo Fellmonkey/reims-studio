@@ -42,7 +42,7 @@ Use **layer isolation**, from the outside in.
    - If it works there but fails on the physical card, the fault is in the GPU driver or shader translation.
    - If two GPUs are present and the wrong one is selected, set `gpu_select = "VID:DID"` in the settings screen (this enables `VkLayer_reims_gpu_select`), or clear it and check the Vulkan loader selection in a diagnostic log. The layer is ignored under UAC elevation.
 
-Crash signatures are not decoded in the launcher: `SignatureCatalog` exists in `reims-core` as a contract, but no release catalog or decoder ships. Attach the relevant log lines instead.
+Crash signatures are decoded in the launcher from the embedded catalog (`SignatureCatalog` in `reims-core`, consumed by the diagnostics analyzer), so a recognized failure is named in the findings. For anything the catalog does not cover, attach the relevant log lines.
 
 ## macOS installed but behaves incorrectly
 

@@ -25,7 +25,7 @@ Planned behaviour is marked as planned in the text; a claim in these documents i
 | GPU selection (`gpu_select`) | ARCHITECTURE.md, "GPU selection"; TROUBLESHOOTING.md |
 | Doctor, toasts, mandatory Recovery checklist | ARCHITECTURE.md, "Diagnostics and safety"; TROUBLESHOOTING.md |
 | Headless `--check` / `--e2e` | ARCHITECTURE.md, "Diagnostics and safety"; CONTRIBUTING.md |
-| MCP server (`--mcp`) | MCP.md |
+| MCP server (`--mcp`) | MCP.md; the tool list is cross-checked by `crates/app/tests/mcp_docs.rs` |
 | Bridge networking (NAT/Bridge/Off, TAP-Windows/Npcap, TAP, relay) | BRIDGE.md; ARCHITECTURE.md, "Runtime model"; TROUBLESHOOTING.md |
 | Unattended install, provisioning, cloning, data migration | ARCHITECTURE.md; TROUBLESHOOTING.md (pause reasons, wipe-pending, backing-parent, migration marker) |
 | iced 0.15 UI rules | ARCHITECTURE.md, "UI layer"; UI_STYLE.md |
@@ -33,6 +33,8 @@ Planned behaviour is marked as planned in the text; a claim in these documents i
 | Quality gates and CI (Linux and Windows) | `.github/actions/rust-gates`, `.github/workflows/ci.yml`, CONTRIBUTING.md |
 | Nightly ignored tests | `.github/workflows/nightly.yml` |
 | Release artifacts, checksums, provenance | RESULT.md; `.github/workflows/release-app.yml` |
+| Launcher release channels (stable/alpha/dev) | RESULT.md; `crates/app/src/update_check` |
+| Platform parity (OS/arch divergence, pure-function budget) | `platform-parity.toml`; `crates/testkit/src/parity.rs` |
 | ARM64 beta (launcher assets, ARM engine channel, autoupdate mapping) | ENGINE.md, "ARM channel (beta)"; ARCHITECTURE.md, "Host requirements"; README.md |
 | Release notes and history | [CHANGELOG.md](../CHANGELOG.md) |
 | Vulnerability reporting | [SECURITY.md](../SECURITY.md) |

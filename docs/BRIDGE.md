@@ -30,11 +30,18 @@ guest connections to `10.222.0.2:<bridge_port>` onto the launcher's
 guest-bridge server at `127.0.0.1:<bridge_port>` over a socket
 chardev (with reconnect, because the server starts around the same
 pipe-driven VM start), so the portal is reachable on-link via the
-management NIC in every mode. No filter-redirector sits on this
-netdev — every wiring tried on the engine QEMU fork starved SLIRP
-DHCP — and the launcher's `ManagementRelay` listeners
-(`mgmt-out.sock`, `mgmt-in.sock`) therefore stay unconnected in
-this shape.
+management NIC in every mode. That `guestfwd` rule is the management
+link the guest tools use — not the relay.
+
+No `filter-redirector` sits on this netdev: every redirector wiring
+tried on the engine QEMU fork starved SLIRP DHCP, so the plain `user`
+netdev is what runs. The rendered command still carries two management
+chardevs (`reimstools-out-chardev`, `reimstools-in-chardev`), and the
+launcher's `ManagementRelay` binds their listeners (`mgmt-out.sock`,
+`mgmt-in.sock`) before start because QEMU's socket chardevs connect as
+clients and a missing listener aborts the launch. No QEMU object
+references those chardevs, so no frames ever reach the relay and its
+DHCP-stripping forwarding path stays dormant in the current shape.
 
 ## Windows: direct TAP, or capture hub (Npcap)
 
@@ -72,10 +79,14 @@ translates host-destined frames to the physical adapter's MAC/upstream
 shape, and rewrites inbound replies back to the guest MAC. Guest
 chardevs speak QEMU stream framing (4-byte big-endian length-prefixed
 Ethernet frames, 14–65536 bytes) over AF_UNIX sockets. Peer
-authorization is the closed-directory model: the socket lives in the
-VM's ctl directory, so any AF_UNIX peer that can connect is that VM's
-QEMU (the full PID/image/pidfile authorization of the reference design
-is a follow-up). Bridge traffic counters on the hub path are the
+authorization is the closed-directory model plus a same-user check on
+Unix: the socket lives in the VM's ctl directory, and on Linux/Android
+the listener reads `SO_PEERCRED` on accept and serves only peers whose
+effective uid equals the launcher's (same user; a peer running as
+another user, root included, is refused and closed). Windows keeps the
+ctl directory's ACL as the restriction. The full PID/image/pidfile
+authorization of the reference design is a follow-up. Bridge traffic
+counters on the hub path are the
 hub's own frame counts (sent / received / dropped), shown in the
 dashboard network card; the direct-TAP path has no hub counters.
 
@@ -144,18 +155,21 @@ adapters are refused too.
 
 ## Sockets and `sun_path` fallback
 
-Bridge/off sessions bind listeners **before** QEMU starts (its chardevs
-connect as clients) and close them on stop/start failure. The socket
-paths (`bridge.sock`, `mgmt-out.sock`, `mgmt-in.sock`) normally live in
-the VM's ctl directory (`reims-ctl/vms/<name>/`). AF_UNIX paths are
-length-capped (`sun_path`: 107 usable bytes on Windows, 103 off
-Windows — the app and the packetbridge crate share the same bound).
-When the ctl-dir path would exceed the cap (deep portable folder), the
-socket falls back deterministically to
-`<temp>/reims-packetbridge/<fnv1a>.sock` (FNV-1a of the directory and
-endpoint tag), the same fallback shape the QMP socket uses — a
-registration written at create time names the sockets the next start
-binds, wherever they landed.
+Bridge/off sessions bind their listeners **before** QEMU starts: the
+management relay's pair on every bridge/off start, and the main
+`bridge.sock` on the Windows capture-hub path (Linux TAP and direct
+TAP render no main chardev). QEMU's socket chardevs connect as clients
+(a missing listener aborts the launch) and the listeners close on
+stop/start failure. The socket paths (`bridge.sock`, `mgmt-out.sock`,
+`mgmt-in.sock`) normally live in the VM's ctl directory
+(`reims-ctl/vms/<name>/`). AF_UNIX paths are length-capped (`sun_path`:
+107 usable bytes on Windows, 103 off Windows — the app and the
+packetbridge crate share the same bound). When the ctl-dir path would
+exceed the cap (deep portable folder), the socket falls back
+deterministically to `<temp>/reims-packetbridge/<fnv1a>.sock` (FNV-1a
+of the directory and endpoint tag), the same fallback shape the QMP
+socket uses — a registration written at create time names the sockets
+the next start binds, wherever they landed.
 
 A launcher crash while a bridge/off VM runs leaves QEMU's chardevs
 pointing at dead sockets; the guest's bridged/off NIC simply has no
@@ -164,7 +178,8 @@ next start. That is the documented MVP limitation.
 
 ## Engine prerequisite
 
-Bridge/off modes render the `stream` netdev on the main NIC, so the
-engine's QEMU must advertise it (`qemu-system-x86_64 -netdev help`); a
-bundle without it is refused at registration, and Doctor carries the
-same fact as the `qemu-stream` finding.
+Bridge/off registration refuses a bundle whose QEMU does not advertise
+the `stream` netdev (`qemu-system-x86_64 -netdev help`) for either
+mode, uniformly, even though only the Windows capture-hub main NIC
+renders a `stream` netdev (Linux TAP, direct TAP and off render none).
+Doctor carries the same fact as the `qemu-stream` finding.
