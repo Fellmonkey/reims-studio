@@ -12,6 +12,9 @@ reims-core = { version = "0.6.2", path = "../core" }
 serde_json.workspace = true
 thiserror.workspace = true
 sysinfo.workspace = true
+# Loads the system Vulkan loader for the direct host GPU probe
+# (host_facts::vulkan delegates here); the app crate never links it.
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
 
 [dev-dependencies]
 reims-testkit = { version = "0.6.2", path = "../testkit" }

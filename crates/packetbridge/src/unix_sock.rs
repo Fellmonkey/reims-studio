@@ -62,6 +62,25 @@ impl<T: StreamWrite + ?Sized> StreamWrite for &T {
     }
 }
 
+/// The Unix peer-authorization policy: a connection is served only when
+/// the peer runs as the same user (same effective uid) as this process.
+/// Root is not special-cased: a root peer is refused by a user-owned
+/// bridge, and a user peer is refused by a root-owned one.
+///
+/// Pure and compiled on every host (so the decision is covered on Windows
+/// too); only the Linux/Android listener and the tests call it, hence the
+/// dead-code expectation elsewhere.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android", test)),
+    expect(
+        dead_code,
+        reason = "only the Linux/Android listener enforces the policy; the tests cover it everywhere"
+    )
+)]
+fn peer_is_allowed(peer_uid: u32, our_uid: u32) -> bool {
+    peer_uid == our_uid
+}
+
 #[cfg(unix)]
 mod imp {
     use super::{Duration, Path, StreamRead, StreamWrite, io};
@@ -78,6 +97,105 @@ mod imp {
         inner: Mutex<std::os::unix::net::UnixStream>,
     }
 
+    /// `SOL_SOCKET` and `SO_PEERCRED` from `socket.h` (the same values on
+    /// Linux and Android).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SOL_SOCKET: i32 = 1;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SO_PEERCRED: i32 = 17;
+
+    /// `struct ucred` from `socket.h`: the connecting peer's pid, effective
+    /// uid and gid, all 32-bit on every Linux architecture.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[repr(C)]
+    struct Ucred {
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[expect(
+        unsafe_code,
+        reason = "SO_PEERCRED and geteuid have no stable std wrapper; declarations only, called with a live ucred buffer and the accepted socket's raw fd below"
+    )]
+    // SAFETY: plain declarations of libc functions with their documented
+    // signatures; libc is already linked by std, so no `#[link]` is needed.
+    unsafe extern "C" {
+        fn getsockopt(
+            sockfd: i32,
+            level: i32,
+            optname: i32,
+            optval: *mut u8,
+            optlen: *mut u32,
+        ) -> i32;
+        fn geteuid() -> u32;
+    }
+
+    /// The effective uid of the peer behind `stream`, read from
+    /// `SO_PEERCRED`: the kernel's snapshot of the connector's credentials,
+    /// mapped into this process's user namespace.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[expect(
+        unsafe_code,
+        reason = "getsockopt(SO_PEERCRED) has no stable std wrapper; the ucred buffer and its length are live and aligned for the call"
+    )]
+    fn peer_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<u32> {
+        use std::os::unix::io::AsRawFd;
+
+        let mut cred = Ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = u32::try_from(std::mem::size_of::<Ucred>()).unwrap_or(0);
+        // SAFETY: `cred` is a live, writable, properly aligned `ucred` and
+        // `len` holds its exact size; the kernel writes at most `len` bytes.
+        let rc = unsafe {
+            getsockopt(
+                stream.as_raw_fd(),
+                SOL_SOCKET,
+                SO_PEERCRED,
+                (&raw mut cred).cast::<u8>(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(cred.uid)
+    }
+
+    /// This process's effective uid (std has no `geteuid` wrapper).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[expect(
+        unsafe_code,
+        reason = "geteuid has no std wrapper; it takes no arguments and cannot fail"
+    )]
+    fn process_uid() -> u32 {
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        unsafe { geteuid() }
+    }
+
+    /// Enforces the same-user policy on an accepted connection, before
+    /// the stream is wrapped: a mismatch (or unreadable credentials)
+    /// returns an error, and the caller's early return drops the stream
+    /// and closes it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn check_peer(stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+        let peer = peer_uid(stream)?;
+        let ours = process_uid();
+        if super::peer_is_allowed(peer, ours) {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "AF_UNIX peer uid {peer} is not this process's uid {ours}: only the same user may connect"
+            ),
+        ))
+    }
+
     impl UnixListener {
         /// Binds a listener at `path`, removing a stale socket file first.
         pub fn bind(path: &Path) -> io::Result<Self> {
@@ -88,9 +206,16 @@ mod imp {
         }
 
         /// Accepts one connection (blocking unless set non-blocking).
+        /// On Linux/Android a peer whose effective uid differs from this
+        /// process's is refused with `PermissionDenied`; the returned
+        /// error drops (closes) the accepted stream, so the rejected
+        /// client sees EOF instead of being served.
         pub fn accept(&self) -> io::Result<UnixStream> {
+            let (stream, _addr) = self.inner.accept()?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            check_peer(&stream)?;
             Ok(UnixStream {
-                inner: Mutex::new(self.inner.accept()?.0),
+                inner: Mutex::new(stream),
             })
         }
 
@@ -775,6 +900,37 @@ mod tests {
             );
             filled += n;
         }
+    }
+
+    /// The same-user policy as a pure decision: only an equal uid passes.
+    /// Runs on every host, including Windows where the real check cannot.
+    #[test]
+    fn peer_is_allowed_only_matches_the_same_uid() {
+        assert!(super::peer_is_allowed(1000, 1000));
+        assert!(super::peer_is_allowed(0, 0));
+        assert!(!super::peer_is_allowed(0, 1000));
+        assert!(!super::peer_is_allowed(1000, 0));
+        assert!(!super::peer_is_allowed(1001, 1000));
+    }
+
+    /// The normal case: a client from this same process (hence the same
+    /// uid) is admitted by the accept-side credential check. A cross-uid
+    /// rejection needs a second user and cannot run here; the decision
+    /// itself is covered by `peer_is_allowed_only_matches_the_same_uid`.
+    /// On Windows the check does not exist (the endpoint is restricted by
+    /// the ctl directory's ACL), so this is gated to Unix.
+    #[cfg(unix)]
+    #[test]
+    fn same_uid_peer_is_accepted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("same-uid.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let client = UnixStream::connect(&path).expect("connect");
+        let server = listener.accept().expect("same-uid peer is accepted");
+        client.write_all(b"ok").expect("client write");
+        let mut buf = [0u8; 2];
+        read_exact(&server, &mut buf);
+        assert_eq!(&buf, b"ok");
     }
 
     /// The shared path bound is enforced identically by both

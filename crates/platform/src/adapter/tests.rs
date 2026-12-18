@@ -669,3 +669,102 @@ fn off_mode_renders_only_the_management_pair() {
         command.args
     );
 }
+
+/// The relay's role in the rendered command: the two management
+/// chardevs are endpoints only. No `filter-redirector` (or any other
+/// QEMU object) references them, so the relay forwards no frames; the
+/// management link the guest tools use is the `user` netdev's
+/// `guestfwd` to the guest-bridge server. Pinned for bridge and off
+/// (which carry the pair) and NAT (which carries no redirector either).
+#[test]
+fn management_chardevs_are_inert_endpoints_without_a_redirector() {
+    use reims_core::contracts::{NetworkConfig, NetworkMode};
+
+    let adapter = EngineAdapter::for_abi(1).expect("adapter");
+    for mode in [NetworkMode::Bridge, NetworkMode::Off] {
+        let mut input = spec(HostOs::Windows, GraphicsMode::Reims);
+        input.vm.set_network_config(NetworkConfig {
+            mode,
+            uplink_guid: Some(String::from("{12345678-9abc-def0-1122-334455667788}")),
+            uplink_name: Some(String::from("Ethernet")),
+            mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+        });
+        input.bridge_socket = Some(String::from("/tmp/vm/bridge.sock"));
+        input.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
+        input.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt-in.sock"));
+        let command = adapter.build(&input).expect("bridge/off command");
+
+        assert!(
+            !command
+                .args
+                .iter()
+                .any(|arg| arg.contains("filter-redirector")),
+            "{mode:?}: no filter-redirector may be rendered: {:?}",
+            command.args
+        );
+        for definition in [
+            "socket,id=reimstools-out-chardev,path=/tmp/vm/mgmt-out.sock",
+            "socket,id=reimstools-in-chardev,path=/tmp/vm/mgmt-in.sock",
+        ] {
+            assert!(
+                has_arg(&command, definition),
+                "{mode:?}: the relay endpoint must be defined: {definition}"
+            );
+        }
+        for id in ["reimstools-out-chardev", "reimstools-in-chardev"] {
+            for (index, arg) in command.args.iter().enumerate() {
+                if arg.contains(id) {
+                    assert_eq!(
+                        index
+                            .checked_sub(1)
+                            .and_then(|previous| command.args.get(previous))
+                            .map(String::as_str),
+                        Some("-chardev"),
+                        "{mode:?}: {id} must be an unattached chardev definition only: {:?}",
+                        command.args
+                    );
+                }
+            }
+        }
+        assert!(
+            !command
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == "-object" && pair[1].contains("reimstools-")),
+            "{mode:?}: no object may be built on the management chardevs: {:?}",
+            command.args
+        );
+        assert!(
+            has_arg(
+                &command,
+                "user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,\
+                 dhcpstart=10.222.0.15,\
+                 guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd"
+            ),
+            "{mode:?}: the management link is guestfwd on the user netdev: {:?}",
+            command.args
+        );
+        assert!(
+            has_arg(
+                &command,
+                "socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080,reconnect-ms=2000"
+            ),
+            "{mode:?}: guestfwd targets the guest-bridge server: {:?}",
+            command.args
+        );
+    }
+
+    let nat = adapter
+        .build(&spec(HostOs::Linux, GraphicsMode::Reims))
+        .expect("NAT command");
+    assert!(
+        !nat.args.iter().any(|arg| arg.contains("filter-redirector")),
+        "NAT renders no redirector: {:?}",
+        nat.args
+    );
+    assert!(
+        !nat.args.iter().any(|arg| arg.contains("reimstools-")),
+        "NAT renders no management pair: {:?}",
+        nat.args
+    );
+}

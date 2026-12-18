@@ -13,9 +13,9 @@
 //!
 //! * Wireless uplinks are rejected (`Error::Unsupported`); only wired
 //!   passthrough translation is implemented (see `frame`).
-//! * Peer authorization is the closed-directory model: the socket lives in
-//!   a per-VM directory only that VM's QEMU should reach. The full
-//!   PID/image/pidfile authorization from Go is a follow-up.
+//! * Peer authorization is the closed-directory model plus a same-user
+//!   check on Unix (`SO_PEERCRED` on Linux/Android; Windows keeps the
+//!   directory ACL). The full PID/image/pidfile check from Go is a follow-up.
 //! * The capture hub above is the Windows path (Npcap). On Linux the
 //!   guest NIC never enters this hub: the kernel TAP + bridge path is
 //!   used instead, and this crate only enumerates adapters, resolves an

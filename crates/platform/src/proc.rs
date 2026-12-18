@@ -6,7 +6,7 @@
 //! worker forever: on expiry the child is killed and reaped and the
 //! caller keeps its no-tool fallback answer.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -87,8 +87,9 @@ pub fn run_bounded_output(
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
-    let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
-    run_bounded_output_inner(Path::new(program), &owned, &[], &[], timeout)
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    run_bounded_output_command(&mut command, timeout).ok()
 }
 
 /// [`run_bounded_output`] for a program named by path (a bundled tool
@@ -100,14 +101,17 @@ pub fn run_bounded_output_path(
     args: &[impl AsRef<OsStr>],
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
-    let owned: Vec<OsString> = args.iter().map(|arg| arg.as_ref().to_os_string()).collect();
-    run_bounded_output_inner(program, &owned, &[], &[], timeout)
+    let mut command = std::process::Command::new(program);
+    for arg in args {
+        command.arg(arg);
+    }
+    run_bounded_output_command(&mut command, timeout).ok()
 }
 
 /// [`run_bounded_output_path`] with explicit environment adjustments:
-/// `sets` are applied on top of the inherited environment (after the
-/// always-stripped clip-tool daemonize vars), `removes` name variables
-/// to unset (a caller that must not inherit e.g. a loader filter).
+/// `sets` are applied on top of the inherited environment, `removes`
+/// name variables to unset (a caller that must not inherit e.g. a
+/// loader filter).
 pub fn run_bounded_output_env(
     program: &Path,
     args: &[impl AsRef<OsStr>],
@@ -115,36 +119,100 @@ pub fn run_bounded_output_env(
     removes: &[impl AsRef<OsStr>],
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
-    let owned_args: Vec<OsString> = args.iter().map(|arg| arg.as_ref().to_os_string()).collect();
-    let owned_sets: Vec<(OsString, OsString)> = sets
-        .iter()
-        .map(|(key, value)| (key.as_ref().to_os_string(), value.as_ref().to_os_string()))
-        .collect();
-    let owned_removes: Vec<OsString> = removes
-        .iter()
-        .map(|key| key.as_ref().to_os_string())
-        .collect();
-    run_bounded_output_inner(program, &owned_args, &owned_sets, &owned_removes, timeout)
+    let mut command = std::process::Command::new(program);
+    for arg in args {
+        command.arg(arg);
+    }
+    for (key, value) in sets {
+        command.env(key, value);
+    }
+    for key in removes {
+        command.env_remove(key);
+    }
+    run_bounded_output_command(&mut command, timeout).ok()
 }
 
-fn run_bounded_output_inner(
-    program: &Path,
-    args: &[OsString],
-    env_sets: &[(OsString, OsString)],
-    env_removes: &[OsString],
+/// One bounded tool invocation's failure, keeping apart the two outcomes
+/// the `Option` runners fold together: a tool that could not start and
+/// one that had to be killed at its deadline.
+#[derive(Debug)]
+pub enum BoundedToolError {
+    /// The tool could not be started (missing binary, permission, or a
+    /// pipe that could not be set up). Displays as the underlying I/O
+    /// error, the text the unbounded `Command::output` callers already
+    /// showed.
+    Spawn {
+        /// Tool that failed to start.
+        tool: PathBuf,
+        /// Underlying I/O failure.
+        source: std::io::Error,
+    },
+    /// The tool overran its deadline and was killed and reaped.
+    Timeout {
+        /// Tool that was killed.
+        tool: PathBuf,
+        /// Deadline it overran.
+        timeout: std::time::Duration,
+    },
+}
+
+impl BoundedToolError {
+    /// The tool this failure belongs to.
+    #[must_use]
+    pub fn tool(&self) -> &Path {
+        match self {
+            Self::Spawn { tool, .. } | Self::Timeout { tool, .. } => tool,
+        }
+    }
+}
+
+impl std::fmt::Display for BoundedToolError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // Bare I/O text: every caller's surrounding message already
+            // names the tool it tried to run.
+            Self::Spawn { source, .. } => write!(formatter, "{source}"),
+            Self::Timeout { tool, timeout } => {
+                write!(formatter, "{} timed out after {timeout:?}", tool.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for BoundedToolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn { source, .. } => Some(source),
+            Self::Timeout { .. } => None,
+        }
+    }
+}
+
+/// Runs a fully configured `command`, capturing stdout/stderr, bounded by
+/// `timeout`: on expiry the child is killed and reaped and
+/// [`BoundedToolError::Timeout`] names the tool and the deadline. Unlike
+/// the `Option` runners nothing is folded into an empty answer: a spawn
+/// failure keeps its I/O error too. The command's program, arguments,
+/// environment and working directory are kept; its own stdin/stdout/stderr
+/// settings are replaced by the runner's pipes (stdin is null, both output
+/// streams are captured).
+///
+/// # Errors
+///
+/// Returns [`BoundedToolError::Spawn`] when the tool cannot be started (or
+/// its pipes cannot be set up) and [`BoundedToolError::Timeout`] when the
+/// deadline expires first.
+pub fn run_bounded_output_command(
+    command: &mut std::process::Command,
     timeout: std::time::Duration,
-) -> Option<std::process::Output> {
-    let (run, _stdin_written) = run_bounded_inner(
-        program,
-        args,
-        env_sets,
-        env_removes,
-        None,
-        true,
-        true,
-        timeout,
-    )?;
-    Some(std::process::Output {
+) -> Result<std::process::Output, BoundedToolError> {
+    let tool = PathBuf::from(command.get_program().to_os_string());
+    let (run, _stdin_written) =
+        run_bounded_inner(command, None, true, true, timeout).map_err(|failure| match failure {
+            BoundedFailure::Spawn(source) => BoundedToolError::Spawn { tool, source },
+            BoundedFailure::Timeout => BoundedToolError::Timeout { tool, timeout },
+        })?;
+    Ok(std::process::Output {
         status: run.status,
         stdout: run.stdout,
         stderr: run.stderr,
@@ -163,6 +231,30 @@ struct BoundedRun {
     stderr: Vec<u8>,
 }
 
+/// Why the bounded child runner produced no result.
+enum BoundedFailure {
+    /// The child could not be spawned, or a requested pipe was absent.
+    Spawn(std::io::Error),
+    /// The deadline expired; the child was killed and reaped.
+    Timeout,
+}
+
+/// Collects one captured stream from its reader thread within
+/// `remaining`: an expired deadline is a timeout, a reader that ended
+/// without reporting is a setup failure.
+fn drain_pipe(
+    receiver: std::sync::mpsc::Receiver<Vec<u8>>,
+    remaining: std::time::Duration,
+) -> Result<Vec<u8>, BoundedFailure> {
+    match receiver.recv_timeout(remaining) {
+        Ok(bytes) => Ok(bytes),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(BoundedFailure::Timeout),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(BoundedFailure::Spawn(
+            std::io::Error::other("pipe reader ended without reporting"),
+        )),
+    }
+}
+
 /// The one bounded runner every probe funnels through: spawn (with
 /// `CREATE_NO_WINDOW` on Windows), optional stdin payload on a writer
 /// thread, optional stdout/stderr capture on reader threads, and a
@@ -170,40 +262,31 @@ struct BoundedRun {
 /// before spawn, so the whole invocation (spawn, stdin write, pipe
 /// reads, wait) is bounded by `timeout`. On expiry (or a pipe/thread
 /// setup failure, or a failed post-exit pipe drain) the child is
-/// killed and reaped and `None` is returned. Pipe work runs on helper
-/// threads reporting through channels, so a child or descendant
+/// killed and reaped and the failure says which. Pipe work runs on
+/// helper threads reporting through channels, so a child or descendant
 /// keeping a pipe open after exit cannot stall the caller past the
 /// deadline. `capture_stdout`/`capture_stderr` select whether each
 /// stream is drained (discarded streams go to `Stdio::null()`, so a
 /// daemonized tool holding the pipe cannot delay the caller either,
 /// and a stderr-filling child cannot deadlock against a full pipe
 /// the caller never reads).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the unified inner takes the two public runners' option sets verbatim (program, args, env, stdin, captures, timeout); a builder for one caller would not simplify either"
-)]
 fn run_bounded_inner(
-    program: &Path,
-    args: &[OsString],
-    env_sets: &[(OsString, OsString)],
-    env_removes: &[OsString],
+    command: &mut std::process::Command,
     stdin_payload: Option<&[u8]>,
     capture_stdout: bool,
     capture_stderr: bool,
     timeout: std::time::Duration,
-) -> Option<(BoundedRun, bool)> {
+) -> Result<(BoundedRun, bool), BoundedFailure> {
     use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::Instant;
 
     let deadline = Instant::now() + timeout;
-    let mut command = Command::new(program);
     // Strip the clip-tool daemonize vars so a leaked launcher env
     // cannot turn a spawned helper into an undying daemon (the helper
     // sets them only on its own serving child; its nonce protocol is
     // defense in depth on top of this strip).
     command
-        .args(args)
         .env_remove("REIMS_CLIP_TOOL_DAEMON")
         .env_remove("REIMS_CLIP_TOOL_READY")
         .stdin(if stdin_payload.is_some() {
@@ -221,25 +304,21 @@ fn run_bounded_inner(
         } else {
             Stdio::null()
         });
-    for (key, value) in env_sets {
-        command.env(key, value);
-    }
-    for key in env_removes {
-        command.env_remove(key);
-    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = command.spawn().ok()?;
+    let mut child = command.spawn().map_err(BoundedFailure::Spawn)?;
     let (writer_tx, writer_rx) = std::sync::mpsc::channel();
     match stdin_payload {
         Some(bytes) => {
             let Some(mut stdin) = child.stdin.take() else {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(BoundedFailure::Spawn(std::io::Error::other(
+                    "stdin pipe missing after spawn",
+                )));
             };
             let payload = bytes.to_vec();
             std::thread::spawn(move || {
@@ -254,7 +333,9 @@ fn run_bounded_inner(
         let Some(mut stdout_pipe) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return Err(BoundedFailure::Spawn(std::io::Error::other(
+                "stdout pipe missing after spawn",
+            )));
         };
         let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -270,7 +351,9 @@ fn run_bounded_inner(
         let Some(mut stderr_pipe) = child.stderr.take() else {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return Err(BoundedFailure::Spawn(std::io::Error::other(
+                "stderr pipe missing after spawn",
+            )));
         };
         let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -289,33 +372,32 @@ fn run_bounded_inner(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    return Err(BoundedFailure::Timeout);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Err(_) => {
+            Err(source) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(BoundedFailure::Spawn(source));
             }
         }
     };
     // Post-exit drains share the same absolute deadline: a descendant
-    // holding a pipe open past it answers `None` for the captured
-    // streams (the caller keeps its fallback), while the stdin
-    // verdict degrades to `false` exactly like the previous
-    // non-Windows runner.
+    // holding a pipe open past it fails the invocation (the caller keeps
+    // its fallback), while the stdin verdict degrades to `false` exactly
+    // like the previous non-Windows runner.
     let remaining = || deadline.saturating_duration_since(Instant::now());
     let stdout = match stdout_rx {
-        Some(receiver) => receiver.recv_timeout(remaining()).ok()?,
+        Some(receiver) => drain_pipe(receiver, remaining())?,
         None => Vec::new(),
     };
     let stderr = match stderr_rx {
-        Some(receiver) => receiver.recv_timeout(remaining()).ok()?,
+        Some(receiver) => drain_pipe(receiver, remaining())?,
         None => Vec::new(),
     };
     let stdin_written = writer_rx.recv_timeout(remaining()).unwrap_or(false);
-    Some((
+    Ok((
         BoundedRun {
             status,
             stdout,
@@ -359,19 +441,11 @@ pub(crate) fn run_bounded(
 ) -> Option<ToolRun> {
     // The shared inner runner with this contract's option shape:
     // stdin payload piped (or null), stdout captured on request,
-    // stderr discarded — the exact split the previous standalone
-    // implementation spelled out.
-    let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let (run, stdin_written) = run_bounded_inner(
-        tool,
-        &owned,
-        &[],
-        &[],
-        payload,
-        capture_stdout,
-        false,
-        timeout,
-    )?;
+    // stderr discarded.
+    let mut command = std::process::Command::new(tool);
+    command.args(args);
+    let (run, stdin_written) =
+        run_bounded_inner(&mut command, payload, capture_stdout, false, timeout).ok()?;
     Some(ToolRun {
         status: run.status,
         stdout: run.stdout,
@@ -393,7 +467,10 @@ pub(crate) fn run_read_bounded(
 
 #[cfg(test)]
 mod tests {
-    use super::{find_executable, is_executable_file, run_bounded, run_read_bounded};
+    use super::{
+        BoundedToolError, find_executable, is_executable_file, run_bounded,
+        run_bounded_output_command, run_read_bounded,
+    };
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
@@ -687,5 +764,106 @@ mod tests {
         let missing = std::env::temp_dir().join("reims-proc-no-such-tool-exec");
         assert!(run_bounded(&missing, &[], None, true, Duration::from_secs(1)).is_none());
         assert!(run_read_bounded(&missing, &[], Duration::from_secs(1)).is_none());
+    }
+
+    /// The checked runner keeps both captured streams and the exit
+    /// status, so routing an `output()` call through it loses nothing
+    /// on a healthy child.
+    #[test]
+    fn run_bounded_output_command_round_trips_stdout_stderr_and_status() {
+        let dir = stub_dir("checked-output");
+        let shim = write_shim(
+            &dir,
+            "chatty",
+            "@echo off\r\necho out-line\r\necho err-line 1>&2\r\n",
+            "#!/bin/sh\necho out-line\necho err-line >&2\n",
+        );
+        let output = run_bounded_output_command(
+            &mut std::process::Command::new(&shim),
+            Duration::from_secs(30),
+        )
+        .expect("the shim runs");
+        assert!(output.status.success(), "{:?}", output.status);
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("out-line"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("err-line"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        drop_stub_dir(&dir);
+    }
+
+    /// A wedged child is killed at the deadline and reported as a
+    /// timeout naming the tool and the deadline it overran.
+    #[test]
+    fn run_bounded_output_command_reports_timeout_with_tool_and_deadline() {
+        let dir = stub_dir("checked-timeout");
+        let shim = write_shim(
+            &dir,
+            "slow",
+            "@echo off\r\nping -n 11 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\nsleep 10\n",
+        );
+        let timeout = Duration::from_millis(200);
+        let started = Instant::now();
+        let error = run_bounded_output_command(&mut std::process::Command::new(&shim), timeout)
+            .expect_err("a wedged tool must hit the timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the deadline bounds the call, took {:?}",
+            started.elapsed()
+        );
+        match error {
+            BoundedToolError::Timeout {
+                tool,
+                timeout: reported,
+            } => {
+                assert_eq!(tool, shim);
+                assert_eq!(reported, timeout);
+            }
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+        drop_stub_dir(&dir);
+    }
+
+    /// A tool that cannot start keeps its I/O error instead of being
+    /// folded into the timeout answer.
+    #[test]
+    fn run_bounded_output_command_reports_spawn_failure_with_the_tool() {
+        let missing = std::env::temp_dir().join("reims-proc-no-such-tool-checked");
+        let error = run_bounded_output_command(
+            &mut std::process::Command::new(&missing),
+            Duration::from_secs(1),
+        )
+        .expect_err("a missing tool cannot run");
+        match error {
+            BoundedToolError::Spawn { tool, .. } => assert_eq!(tool, missing),
+            other => panic!("expected a spawn failure, got {other:?}"),
+        }
+    }
+
+    /// The timeout text names the tool and the deadline; the spawn text
+    /// stays the bare I/O message callers already showed.
+    #[test]
+    fn bounded_tool_error_text_names_a_timeout_only() {
+        let timeout = BoundedToolError::Timeout {
+            tool: PathBuf::from("reims-util"),
+            timeout: Duration::from_secs(600),
+        };
+        let text = timeout.to_string();
+        assert!(text.contains("reims-util"), "{text}");
+        assert!(text.contains("600s"), "{text}");
+        assert_eq!(timeout.tool(), Path::new("reims-util"));
+
+        let spawn = BoundedToolError::Spawn {
+            tool: PathBuf::from("qemu-img"),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "not found"),
+        };
+        assert_eq!(spawn.to_string(), "not found");
+        assert_eq!(spawn.tool(), Path::new("qemu-img"));
     }
 }

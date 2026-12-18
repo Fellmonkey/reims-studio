@@ -70,6 +70,7 @@ pub mod session;
     )
 )]
 pub mod tap_create;
+pub mod vulkan;
 mod wide;
 
 pub use adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
@@ -111,8 +112,9 @@ pub use preflight::{
     map_count_target,
 };
 pub use proc::{
-    elevation_helper, find_executable, is_executable_file, powershell_single_quoted,
-    run_bounded_output, run_bounded_output_env, run_bounded_output_path,
+    BoundedToolError, elevation_helper, find_executable, is_executable_file,
+    powershell_single_quoted, run_bounded_output, run_bounded_output_command,
+    run_bounded_output_env, run_bounded_output_path,
 };
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;
@@ -122,3 +124,7 @@ pub use session::{
     guest_window_session_is_wayland_live,
 };
 pub use tap_create::create_tap_adapter;
+pub use vulkan::{
+    VulkanInfoProbe, VulkanLoaderProbe, parse_vulkaninfo, probe_vulkan_loader, probe_vulkaninfo,
+    vulkan_loader_present,
+};
